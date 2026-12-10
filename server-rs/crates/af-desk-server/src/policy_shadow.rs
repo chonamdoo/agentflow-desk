@@ -303,17 +303,60 @@ pub fn is_blackbox_session_fields(
 const AUTOMATION_AUTONOMY_ACTOR_PREFIX: &str = "automation_autonomy_actor:";
 const BOT_WRITE_MODE_ACTOR_PREFIX: &str = "bot_write_mode_actor:";
 const QUEUED_TURN_PROVENANCE_PREFIX: &str = "queued_turn_prov:";
+const LAST_TURN_PROVENANCE_PREFIX: &str = "last_turn_prov:";
+const ROOM_QUEUE_GRANT_PREFIX: &str = "room_queue_grant:";
+const ROOM_STEER_GRANT_PREFIX: &str = "room_steer_grant:";
 
-pub fn record_automation_autonomy_actor(db: &DeskDb, automation_id: &str, actor: &str) {
-    let key = format!("{AUTOMATION_AUTONOMY_ACTOR_PREFIX}{automation_id}");
-    let _ = db.set_policy_flag(&key, actor.trim());
+pub const fn narrow_turn_provenance(a: TurnProvenance, b: TurnProvenance) -> TurnProvenance {
+    TurnProvenance {
+        grant: narrow_elevation_grant(a.grant, b.grant),
+        attended: a.attended && b.attended,
+    }
+}
+
+pub fn strip_client_policy_start_meta(body: &mut Value) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    for key in ["startMeta", "start_meta"] {
+        if let Some(meta) = obj.get_mut(key).and_then(Value::as_object_mut) {
+            meta.remove("elevationGrant");
+            meta.remove("elevation_grant");
+            meta.remove("blackbox");
+        }
+    }
+}
+
+fn is_legacy_row_before_actor_tracking(db: &DeskDb, row_created_ms: Option<i64>) -> bool {
+    let Some(created_ms) = row_created_ms else {
+        return false;
+    };
+    let tracking_since =
+        match db.get_policy_flag(af_desk_db::write::POLICY_ACTOR_TRACKING_SINCE_KEY) {
+            Ok(Some(raw)) => raw.trim().parse::<i64>().ok(),
+            Ok(None) | Err(_) => return false,
+        };
+    tracking_since.is_some_and(|since_ms| created_ms < since_ms)
 }
 
 pub fn automation_stored_elevation_grant(db: &DeskDb, automation_id: &str) -> ElevationGrant {
     let key = format!("{AUTOMATION_AUTONOMY_ACTOR_PREFIX}{automation_id}");
-    match db.get_policy_flag(&key).ok().flatten() {
-        Some(actor) => elevation_grant_for_actor(&actor),
-        None => ElevationGrant::Owner,
+    match db.get_policy_flag(&key) {
+        Ok(Some(actor)) => elevation_grant_for_actor(&actor),
+        Ok(None) => {
+            let created_ms = db
+                .get_automation_created_at(automation_id)
+                .ok()
+                .flatten()
+                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw.trim()).ok())
+                .map(|dt| dt.timestamp_millis());
+            if is_legacy_row_before_actor_tracking(db, created_ms) {
+                ElevationGrant::Owner
+            } else {
+                ElevationGrant::Absent
+            }
+        }
+        Err(_) => ElevationGrant::Absent,
     }
 }
 
@@ -340,16 +383,19 @@ pub fn build_automation_autonomy_input(
     (input, grant)
 }
 
-pub fn record_bot_write_mode_actor(db: &DeskDb, bot_id: &str, actor: &str) {
-    let key = format!("{BOT_WRITE_MODE_ACTOR_PREFIX}{bot_id}");
-    let _ = db.set_policy_flag(&key, actor.trim());
-}
-
 pub fn bot_write_mode_elevation_grant(db: &DeskDb, bot_id: &str) -> ElevationGrant {
     let key = format!("{BOT_WRITE_MODE_ACTOR_PREFIX}{bot_id}");
-    match db.get_policy_flag(&key).ok().flatten() {
-        Some(actor) => elevation_grant_for_actor(&actor),
-        None => ElevationGrant::Owner,
+    match db.get_policy_flag(&key) {
+        Ok(Some(actor)) => elevation_grant_for_actor(&actor),
+        Ok(None) => {
+            let created_ms = db.get_bot_created_at_ms(bot_id).ok().flatten();
+            if is_legacy_row_before_actor_tracking(db, created_ms) {
+                ElevationGrant::Owner
+            } else {
+                ElevationGrant::Absent
+            }
+        }
+        Err(_) => ElevationGrant::Absent,
     }
 }
 
@@ -388,7 +434,12 @@ pub fn build_bot_or_room_autonomy_input(params: BotRoomAutonomyParams<'_>) -> Au
         .map(permission_policy_to_autonomy_level)
         .unwrap_or(AutonomyLevel::Full);
     let stored_grant = bot_write_mode_elevation_grant(params.db, params.bot_id);
-    let grant = narrow_elevation_grant(stored_grant, params.caller_grant);
+    let effective_caller = if params.attended {
+        params.caller_grant
+    } else {
+        ElevationGrant::Absent
+    };
+    let grant = narrow_elevation_grant(stored_grant, effective_caller);
     AutonomyInput {
         requested,
         owner_cap: read_owner_cap_level(params.settings),
@@ -406,9 +457,22 @@ pub fn park_queued_turn_provenance_db(
     session_id: &str,
     turn_id: &str,
     provenance: TurnProvenance,
-) {
+) -> Result<(), DbError> {
     let key = format!("{QUEUED_TURN_PROVENANCE_PREFIX}{session_id}:{turn_id}");
-    let _ = db.set_policy_flag(&key, &provenance.encode());
+    db.set_policy_flag(&key, &provenance.encode())
+}
+
+pub fn peek_queued_turn_provenance_db(
+    db: &DeskDb,
+    session_id: &str,
+    turn_id: &str,
+) -> Option<TurnProvenance> {
+    let key = format!("{QUEUED_TURN_PROVENANCE_PREFIX}{session_id}:{turn_id}");
+    db.get_policy_flag(&key)
+        .ok()
+        .flatten()
+        .as_deref()
+        .and_then(TurnProvenance::decode)
 }
 
 pub fn take_queued_turn_provenance_db(
@@ -418,13 +482,103 @@ pub fn take_queued_turn_provenance_db(
 ) -> Option<TurnProvenance> {
     let key = format!("{QUEUED_TURN_PROVENANCE_PREFIX}{session_id}:{turn_id}");
     let raw = db.get_policy_flag(&key).ok().flatten();
-    let _ = db.delete_policy_flag(&key);
+    if let Err(err) = db.delete_policy_flag(&key) {
+        eprintln!("policy_shadow: failed to delete queued turn provenance '{key}': {err}");
+    }
     raw.as_deref().and_then(TurnProvenance::decode)
 }
 
 pub fn clear_queued_turn_provenance_db(db: &DeskDb, session_id: &str) {
     let prefix = format!("{QUEUED_TURN_PROVENANCE_PREFIX}{session_id}:");
-    let _ = db.delete_policy_flags_by_prefix(&prefix);
+    if let Err(err) = db.delete_policy_flags_by_prefix(&prefix) {
+        eprintln!("policy_shadow: failed to clear queued turn provenance '{prefix}': {err}");
+    }
+}
+
+pub fn record_last_turn_provenance_db(
+    db: &DeskDb,
+    session_id: &str,
+    provenance: TurnProvenance,
+) -> Result<(), DbError> {
+    let key = format!("{LAST_TURN_PROVENANCE_PREFIX}{session_id}");
+    db.set_policy_flag(&key, &provenance.encode())
+}
+
+pub fn get_last_turn_provenance_db(db: &DeskDb, session_id: &str) -> Option<TurnProvenance> {
+    let key = format!("{LAST_TURN_PROVENANCE_PREFIX}{session_id}");
+    db.get_policy_flag(&key)
+        .ok()
+        .flatten()
+        .as_deref()
+        .and_then(TurnProvenance::decode)
+}
+
+pub fn record_room_queue_grant_db(
+    db: &DeskDb,
+    room_id: &str,
+    queue_item_id: &str,
+    grant: ElevationGrant,
+) -> Result<(), DbError> {
+    let key = format!("{ROOM_QUEUE_GRANT_PREFIX}{room_id}:{queue_item_id}");
+    db.set_policy_flag(&key, elevation_grant_as_str(grant))
+}
+
+pub fn delete_room_queue_grant_db(db: &DeskDb, room_id: &str, queue_item_id: &str) {
+    let key = format!("{ROOM_QUEUE_GRANT_PREFIX}{room_id}:{queue_item_id}");
+    if let Err(err) = db.delete_policy_flag(&key) {
+        eprintln!("policy_shadow: failed to delete room queue grant '{key}': {err}");
+    }
+}
+
+pub fn take_room_queue_grant_db(db: &DeskDb, room_id: &str, queue_item_id: &str) -> ElevationGrant {
+    let key = format!("{ROOM_QUEUE_GRANT_PREFIX}{room_id}:{queue_item_id}");
+    let raw = db.get_policy_flag(&key).ok().flatten();
+    if let Err(err) = db.delete_policy_flag(&key) {
+        eprintln!("policy_shadow: failed to delete room queue grant '{key}': {err}");
+    }
+    raw.as_deref()
+        .and_then(|s| elevation_grant_from_str(Some(s)))
+        .unwrap_or(ElevationGrant::Absent)
+}
+
+pub fn record_room_steer_grant_db(
+    db: &DeskDb,
+    room_id: &str,
+    grant: ElevationGrant,
+) -> Result<(), DbError> {
+    let key = format!("{ROOM_STEER_GRANT_PREFIX}{room_id}");
+    let effective = match db.get_policy_flag(&key) {
+        Ok(Some(prev)) => {
+            let prev_grant =
+                elevation_grant_from_str(Some(&prev)).unwrap_or(ElevationGrant::Absent);
+            narrow_elevation_grant(prev_grant, grant)
+        }
+        Ok(None) => grant,
+        Err(_) => ElevationGrant::Absent,
+    };
+    db.set_policy_flag(&key, elevation_grant_as_str(effective))
+}
+
+pub fn take_room_steer_grant_db(db: &DeskDb, room_id: &str) -> ElevationGrant {
+    let key = format!("{ROOM_STEER_GRANT_PREFIX}{room_id}");
+    let raw = db.get_policy_flag(&key).ok().flatten();
+    if let Err(err) = db.delete_policy_flag(&key) {
+        eprintln!("policy_shadow: failed to delete room steer grant '{key}': {err}");
+    }
+    raw.as_deref()
+        .and_then(|s| elevation_grant_from_str(Some(s)))
+        .unwrap_or(ElevationGrant::Absent)
+}
+
+pub fn clear_room_turn_grants_db(db: &DeskDb, room_id: &str) {
+    let prefix = format!("{ROOM_QUEUE_GRANT_PREFIX}{room_id}:");
+    if let Err(err) = db.delete_policy_flags_by_prefix(&prefix) {
+        eprintln!("policy_shadow: failed to clear room queue grants '{prefix}': {err}");
+    }
+    let steer_key = format!("{ROOM_STEER_GRANT_PREFIX}{room_id}");
+    if let Err(err) = db.delete_policy_flag(&steer_key) {
+        eprintln!("policy_shadow: failed to clear room steer grant '{steer_key}': {err}");
+    }
 }
 
 pub fn is_unattended_session_on_db(db: &DeskDb, session: &SessionRecord) -> bool {
@@ -456,13 +610,13 @@ pub fn session_stored_elevation_grant_on_db(
     db: &DeskDb,
     session: &SessionRecord,
 ) -> ElevationGrant {
-    let stored = session
+    if let Some(raw_val) = session
         .start_meta
         .as_ref()
         .and_then(|meta| meta.get("elevationGrant"))
-        .and_then(Value::as_str);
-    if let Some(parsed) = elevation_grant_from_str(stored) {
-        return parsed;
+        .filter(|v| !v.is_null())
+    {
+        return elevation_grant_from_str(raw_val.as_str()).unwrap_or(ElevationGrant::Absent);
     }
     if let Some(auto_id) = automation_id_for_session_on_db(db, session) {
         return automation_stored_elevation_grant(db, &auto_id);
@@ -475,13 +629,13 @@ pub fn session_stored_elevation_grant_on_db(
 }
 
 pub fn session_stored_elevation_grant(session: &SessionRecord) -> ElevationGrant {
-    let stored = session
+    if let Some(raw_val) = session
         .start_meta
         .as_ref()
         .and_then(|meta| meta.get("elevationGrant"))
-        .and_then(Value::as_str);
-    if let Some(parsed) = elevation_grant_from_str(stored) {
-        return parsed;
+        .filter(|v| !v.is_null())
+    {
+        return elevation_grant_from_str(raw_val.as_str()).unwrap_or(ElevationGrant::Absent);
     }
     if crate::session_runner::is_unattended_session(session) {
         ElevationGrant::Absent
@@ -496,15 +650,62 @@ fn parent_session_id_of(session: &SessionRecord) -> Option<&str> {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            session
-                .forked_from
-                .as_ref()
-                .and_then(|v| v.get("sessionId").or_else(|| v.get("session_id")))
+}
+
+fn forked_from_session_id_of(session: &SessionRecord) -> Option<&str> {
+    let val = session.forked_from.as_ref()?;
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+        Value::Object(_) => val
+            .get("sessionId")
+            .or_else(|| val.get("session_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        _ => None,
+    }
+}
+
+fn forked_from_session_id_on_db(db: &DeskDb, session: &SessionRecord) -> Option<String> {
+    if let Some(id) = forked_from_session_id_of(session) {
+        return Some(id.to_string());
+    }
+    let raw = db.get_session_raw_forked_from(&session.id).ok().flatten()?;
+    if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+        match parsed {
+            Value::String(s) => {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            Value::Object(_) => parsed
+                .get("sessionId")
+                .or_else(|| parsed.get("session_id"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-        })
+                .map(ToString::to_string),
+            _ => None,
+        }
+    } else {
+        Some(raw)
+    }
+}
+
+fn effective_parent_session_id_of(
+    db: &DeskDb,
+    session: &SessionRecord,
+    grant: ElevationGrant,
+) -> Option<String> {
+    let pid = parent_session_id_of(session)?;
+    let fork_src = forked_from_session_id_on_db(db, session);
+    if grant == ElevationGrant::Owner && fork_src.as_deref() == Some(pid) {
+        None
+    } else {
+        Some(pid.to_string())
+    }
 }
 
 pub fn resolve_parent_cap_by_id(
@@ -527,6 +728,7 @@ pub fn resolve_parent_cap_by_id(
         };
         let parent_req =
             crate::session_runner::resolve_raw_session_autonomy_on_db(db, settings, &parent);
+        let parent_grant = session_stored_elevation_grant_on_db(db, &parent);
         let parent_input = AutonomyInput {
             requested: AutonomyLevel::from_str_lossy(Some(&parent_req))
                 .unwrap_or(AutonomyLevel::WorkspaceAuto),
@@ -541,7 +743,7 @@ pub fn resolve_parent_cap_by_id(
                 AutonomyLevel::Full
             },
             parent_cap: AutonomyLevel::Full,
-            grant: session_stored_elevation_grant_on_db(db, &parent),
+            grant: parent_grant,
             attended: !is_unattended_session_on_db(db, &parent),
             is_blackbox: is_blackbox_session_fields(
                 &parent.role,
@@ -553,7 +755,23 @@ pub fn resolve_parent_cap_by_id(
         };
         let (parent_eff, _) = effective_autonomy(&parent_input);
         cap = cap.min(parent_eff);
-        current_id = parent_session_id_of(&parent).map(ToString::to_string);
+        current_id = effective_parent_session_id_of(db, &parent, parent_grant);
+    }
+    cap
+}
+
+fn resolve_parent_cap_for_session(
+    db: &DeskDb,
+    settings: &Value,
+    session: &SessionRecord,
+    grant: ElevationGrant,
+) -> AutonomyLevel {
+    let eff_pid = effective_parent_session_id_of(db, session, grant);
+    let mut cap = resolve_parent_cap_by_id(db, settings, eff_pid.as_deref());
+    if grant != ElevationGrant::Owner
+        && let Some(fork_src_id) = forked_from_session_id_on_db(db, session)
+    {
+        cap = cap.min(resolve_parent_cap_by_id(db, settings, Some(&fork_src_id)));
     }
     cap
 }
@@ -598,15 +816,18 @@ pub fn build_session_body_autonomy_input(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            body.get("forkedFrom")
-                .and_then(|v| v.get("sessionId").or_else(|| v.get("session_id")))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
         });
-    let parent_cap = resolve_parent_cap_by_id(db, settings, resolved_parent_id);
+    let mut parent_cap = resolve_parent_cap_by_id(db, settings, resolved_parent_id);
+    if effective_grant != ElevationGrant::Owner
+        && let Some(fork_src) = body
+            .get("forkedFrom")
+            .and_then(|v| v.get("sessionId").or_else(|| v.get("session_id")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        parent_cap = parent_cap.min(resolve_parent_cap_by_id(db, settings, Some(fork_src)));
+    }
     let requested = AutonomyLevel::from_str_lossy(body.get("autonomy").and_then(Value::as_str))
         .unwrap_or(if unattended {
             AutonomyLevel::Supervised
@@ -636,6 +857,77 @@ pub fn build_session_body_autonomy_input(
     )
 }
 
+pub fn build_fork_session_autonomy_input(
+    db: &DeskDb,
+    settings: &Value,
+    source: &SessionRecord,
+    body: &Value,
+    resolved: &Value,
+    next_role: &str,
+    actor_grant: ElevationGrant,
+) -> (AutonomyInput, ElevationGrant) {
+    let parent_for_cap = (actor_grant != ElevationGrant::Owner).then_some(source.id.as_str());
+    let (mut input, grant) = build_session_body_autonomy_input(
+        db,
+        settings,
+        resolved,
+        next_role,
+        actor_grant,
+        parent_for_cap,
+    );
+    if body.get("autonomy").and_then(Value::as_str).is_none() {
+        let (source_eff, _) = evaluate_session_autonomy_on_db(db, settings, source, None, None);
+        input.requested = source_eff;
+    }
+    (input, grant)
+}
+
+pub fn build_session_patch_autonomy_input(
+    db: &DeskDb,
+    settings: &Value,
+    candidate: &SessionRecord,
+    requested_raw: &str,
+    req_model: Option<&str>,
+    actor_grant: ElevationGrant,
+) -> (AutonomyInput, ElevationGrant) {
+    let stored_grant = session_stored_elevation_grant_on_db(db, candidate);
+    let updated_grant = if actor_grant == ElevationGrant::Owner {
+        ElevationGrant::Owner
+    } else {
+        narrow_elevation_grant(stored_grant, actor_grant)
+    };
+    let mut input = build_session_autonomy_input(
+        db,
+        settings,
+        candidate,
+        requested_raw,
+        req_model,
+        Some(TurnProvenance {
+            grant: updated_grant,
+            attended: !is_unattended_session_on_db(db, candidate),
+        }),
+    );
+    input.grant = updated_grant;
+    (input, updated_grant)
+}
+
+pub fn build_side_chat_autonomy_input(
+    settings: &Value,
+    actor_grant: ElevationGrant,
+    provider: &str,
+    model: Option<&str>,
+) -> AutonomyInput {
+    let mut input = autonomy_input_for_kind(
+        ExecutionAutonomyKind::SessionTurn,
+        settings,
+        actor_grant,
+        is_blackbox_model(settings, provider, model),
+    );
+    input.requested = AutonomyLevel::ReadOnly;
+    input.shape_cap = AutonomyLevel::ReadOnly;
+    input
+}
+
 pub fn build_session_autonomy_input(
     db: &DeskDb,
     settings: &Value,
@@ -649,10 +941,9 @@ pub fn build_session_autonomy_input(
         Some(tp) => narrow_elevation_grant(stored_grant, tp.grant),
         None => stored_grant,
     };
-    let session_attended = !is_unattended_session_on_db(db, session);
     let attended = match turn_provenance {
-        Some(tp) => session_attended && tp.attended,
-        None => session_attended,
+        Some(tp) => tp.attended,
+        None => !is_unattended_session_on_db(db, session),
     };
     let shape_cap = if crate::session_runner::tool_profile_for_session_role(&session.role)
         != crate::session_runner::ToolProfile::WriteWorker
@@ -662,7 +953,7 @@ pub fn build_session_autonomy_input(
     } else {
         AutonomyLevel::Full
     };
-    let parent_cap = resolve_parent_cap_by_id(db, settings, parent_session_id_of(session));
+    let parent_cap = resolve_parent_cap_for_session(db, settings, session, grant);
     let model_for_bb = effective_model
         .and_then(|m| normalize_requested_model(Some(m)))
         .or_else(|| normalize_requested_model(session.model.as_deref()));

@@ -2949,11 +2949,6 @@ impl BotCliTurn {
             } => Some(session_permission.policy()),
             _ => None,
         };
-        let caller_grant = if bot_attended {
-            self.elevation_grant
-        } else {
-            af_protocol::policy::ElevationGrant::Absent
-        };
         let bot_autonomy_input = crate::policy_shadow::build_bot_or_room_autonomy_input(
             crate::policy_shadow::BotRoomAutonomyParams {
                 db: &cancel_ctx.runtime.db,
@@ -2964,7 +2959,7 @@ impl BotCliTurn {
                 permission_policy: turn.permission.policy(),
                 parent_policy,
                 attended: bot_attended,
-                caller_grant,
+                caller_grant: self.elevation_grant,
             },
         );
         let (enforced_bot_autonomy, enforced_bot_ask) =

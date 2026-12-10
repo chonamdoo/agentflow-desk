@@ -285,6 +285,7 @@ pub fn create_starter_set(
     data_dir: &Path,
     project_id: &str,
     enable: bool,
+    actor: &str,
 ) -> Result<Value, DbError> {
     let project = db.get_project(project_id)?;
     let is_github = project.kind.eq_ignore_ascii_case("github")
@@ -332,7 +333,7 @@ pub fn create_starter_set(
                 "guards": tmpl["guards"],
                 "workKey": tmpl["workKey"],
             });
-            db.create_automation(&payload)?
+            db.create_automation_with_actor(&payload, actor)?
         };
         let item = automation_to_list_item(db, &record, None);
         if let Some(auto_json) = item.get("automation") {

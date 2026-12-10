@@ -234,6 +234,8 @@ pub(crate) fn init_connection(
     crate::write_sessions::repair_empty_waiting_sessions_on_conn(conn)?;
     crate::write_sessions::repair_orphaned_running_turns_on_conn(conn)?;
     crate::write_sessions::repair_duplicate_empty_role_sessions_on_conn(conn)?;
+    crate::write::ensure_policy_actor_tracking_since_on_conn(conn)?;
+    let _ = crate::write::prune_orphaned_queued_turn_provenance_on_conn(conn)?;
     crate::qa_nodes_leases::rearm_qa_leases_on_conn(conn)?;
     crate::write_bots::backfill_subscription_bot_channel_bindings_on_conn(conn, data_dir)?;
     crate::factory::migrate_legacy_project_autonomy_mode_on_conn(conn)?;

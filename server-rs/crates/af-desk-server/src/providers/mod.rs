@@ -23,7 +23,7 @@ use crate::agy_routing::RoutingToolset;
 use crate::chat_attachments::SavedChatAttachment;
 use crate::session_runner::{
     CliUsageSnapshot, ToolProfile, TurnPermissionPolicy, effective_permission_policy,
-    effective_tool_profile_for_policy, is_unattended_session,
+    effective_tool_profile_for_policy,
 };
 use crate::setup_status::{SetupCheck, SetupProbeEnv};
 
@@ -989,6 +989,7 @@ pub struct ResolvedPermission {
     policy: TurnPermissionPolicy,
     profile: ToolProfile,
     unattended_non_full: bool,
+    allows_mutating_external_mcp: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1032,44 +1033,35 @@ pub enum BotTurnContext {
 }
 
 impl ResolvedPermission {
-    /// Resolves permission for a session using its stored autonomy setting through `effective_autonomy`.
-    pub fn for_session(session: &SessionRecord) -> Self {
-        use af_protocol::policy::{AutonomyInput, AutonomyLevel, effective_autonomy};
-        let attended = !is_unattended_session(session);
-        let shape_cap = if crate::session_runner::tool_profile_for_session_role(&session.role)
-            != ToolProfile::WriteWorker
-            || session.plan_mode
-        {
-            AutonomyLevel::ReadOnly
-        } else {
-            AutonomyLevel::Full
-        };
-        let input = AutonomyInput {
-            requested: AutonomyLevel::from_str_lossy(Some(&session.autonomy))
-                .unwrap_or(AutonomyLevel::WorkspaceAuto),
-            owner_cap: AutonomyLevel::Full,
-            unattended_cap: AutonomyLevel::Full,
-            shape_cap,
-            parent_cap: AutonomyLevel::Full,
-            grant: crate::policy_shadow::session_stored_elevation_grant(session),
-            attended,
-            is_blackbox: session.role.trim().eq_ignore_ascii_case("blackbox")
-                || crate::policy_shadow::is_blackbox_start_meta(session.start_meta.as_ref()),
-        };
-        let (autonomy, ask) = effective_autonomy(&input);
-        Self::from_session_policy(session, autonomy, ask)
-    }
-
     /// Resolves permission for a session directly from `effective_policy` autonomy and ask outputs.
     pub fn from_session_policy(
         session: &SessionRecord,
         autonomy: af_protocol::policy::AutonomyLevel,
         ask: af_protocol::policy::ApprovalAskPolicy,
     ) -> Self {
-        use af_protocol::policy::{ApprovalAskPolicy, AutonomyLevel};
+        Self::from_session_policy_inner(session, autonomy, ask, None)
+    }
+
+    /// Resolves permission for a session using both the policy input and `effective_policy` outputs.
+    pub fn from_session_policy_with_input(
+        session: &SessionRecord,
+        input: &af_protocol::policy::AutonomyInput,
+        autonomy: af_protocol::policy::AutonomyLevel,
+        ask: af_protocol::policy::ApprovalAskPolicy,
+    ) -> Self {
+        Self::from_session_policy_inner(session, autonomy, ask, Some(input))
+    }
+
+    fn from_session_policy_inner(
+        session: &SessionRecord,
+        autonomy: af_protocol::policy::AutonomyLevel,
+        ask: af_protocol::policy::ApprovalAskPolicy,
+        input: Option<&af_protocol::policy::AutonomyInput>,
+    ) -> Self {
+        use af_protocol::policy::{ApprovalAskPolicy, AutonomyLevel, ElevationGrant};
         let base_profile = crate::session_runner::tool_profile_for_session_role(&session.role);
         let rejects_asks = ask == ApprovalAskPolicy::Reject;
-        match base_profile {
+        let mut perm = match base_profile {
             ToolProfile::ReadOnlyExplorer => Self::from_parts(
                 ToolProfile::ReadOnlyExplorer,
                 TurnPermissionPolicy::ReadOnly,
@@ -1111,7 +1103,15 @@ impl ResolvedPermission {
                     ),
                 }
             }
+        };
+        if perm.policy == TurnPermissionPolicy::Supervised
+            && let Some(policy_input) = input
+        {
+            perm.allows_mutating_external_mcp = !rejects_asks
+                && policy_input.grant == ElevationGrant::Owner
+                && autonomy == policy_input.requested;
         }
+        perm
     }
 
     /// Narrows a bot turn permission according to `effective_policy` autonomy and ask outputs.
@@ -1129,6 +1129,7 @@ impl ResolvedPermission {
                 policy: TurnPermissionPolicy::ReadOnly,
                 profile: ToolProfile::ReadOnlyExplorer,
                 unattended_non_full: rejects_asks,
+                allows_mutating_external_mcp: false,
             }
         } else {
             Self {
@@ -1148,6 +1149,7 @@ impl ResolvedPermission {
             policy: TurnPermissionPolicy::ReadOnly,
             profile: clamped_profile,
             unattended_non_full: false,
+            allows_mutating_external_mcp: false,
         }
     }
 
@@ -1166,6 +1168,7 @@ impl ResolvedPermission {
                     policy: TurnPermissionPolicy::BotWorkspaceWrite,
                     profile: ToolProfile::WriteWorker,
                     unattended_non_full: false,
+                    allows_mutating_external_mcp: true,
                 },
                 BotWriteMode::ReadOnly => Self::for_bot(profile),
             },
@@ -1184,6 +1187,7 @@ impl ResolvedPermission {
                         policy: TurnPermissionPolicy::BotWorkspaceWrite,
                         profile: ToolProfile::WriteWorker,
                         unattended_non_full: false,
+                        allows_mutating_external_mcp: true,
                     }
                 } else {
                     Self::for_bot(profile)
@@ -1198,6 +1202,7 @@ impl ResolvedPermission {
                         policy: TurnPermissionPolicy::BotWorkspaceWrite,
                         profile: ToolProfile::WriteWorker,
                         unattended_non_full: false,
+                        allows_mutating_external_mcp: true,
                     }
                 } else {
                     Self::for_bot(profile)
@@ -1225,10 +1230,18 @@ impl ResolvedPermission {
     ) -> Self {
         let policy = effective_permission_policy(tool_profile, requested_policy);
         let profile = effective_tool_profile_for_policy(tool_profile, policy);
+        let allows_mutating_external_mcp = matches!(
+            policy,
+            TurnPermissionPolicy::WorkspaceAutoEdit
+                | TurnPermissionPolicy::FullBypass
+                | TurnPermissionPolicy::BotWorkspaceWrite
+        ) || (policy == TurnPermissionPolicy::Supervised
+            && !unattended_non_full);
         Self {
             policy,
             profile,
             unattended_non_full,
+            allows_mutating_external_mcp,
         }
     }
 
@@ -1296,12 +1309,7 @@ impl ResolvedPermission {
         if risk_tier.trim().eq_ignore_ascii_case("read_only") {
             return true;
         }
-        matches!(
-            self.policy,
-            TurnPermissionPolicy::WorkspaceAutoEdit
-                | TurnPermissionPolicy::FullBypass
-                | TurnPermissionPolicy::BotWorkspaceWrite
-        )
+        self.allows_mutating_external_mcp
     }
 }
 

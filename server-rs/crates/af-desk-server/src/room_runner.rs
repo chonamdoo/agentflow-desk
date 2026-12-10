@@ -1809,11 +1809,7 @@ async fn run_room_cli_pass(
             permission_policy: turn.permission.policy(),
             parent_policy: None,
             attended: room_attended,
-            caller_grant: if room_attended {
-                params.elevation_grant
-            } else {
-                af_protocol::policy::ElevationGrant::Absent
-            },
+            caller_grant: params.elevation_grant,
         },
     );
     let (enforced_room_autonomy, enforced_room_ask) =
@@ -3398,6 +3394,7 @@ async fn execute_room_chain(
             .unwrap_or(MAX_EXECUTION_HOPS)
             .clamp(1, MAX_EXECUTION_HOPS)
     };
+    let mut active_elevation_grant = req.elevation_grant;
     let mut chain_deep_drill_used = false;
     if req.deep_drill
         && !initial_task_prompt.trim().is_empty()
@@ -3482,7 +3479,7 @@ async fn execute_room_chain(
                 raw_prompt: &initial_task_prompt,
                 effective_max_hops,
                 estop_epoch,
-                elevation_grant: req.elevation_grant,
+                elevation_grant: active_elevation_grant,
             },
             cancel_rx,
         )
@@ -3765,7 +3762,7 @@ async fn execute_room_chain(
                 estop_epoch,
                 suppress_bot_deep_drill,
                 attachments: &req.attachments,
-                elevation_grant: req.elevation_grant,
+                elevation_grant: active_elevation_grant,
             },
             cancel_rx,
         )
@@ -4072,6 +4069,15 @@ async fn execute_room_chain(
                             .await
                             {
                                 Ok(reopened) => {
+                                    let rid_steer_grant = req.room_id.clone();
+                                    active_elevation_grant = run_db(&runtime.db, move |db| {
+                                        Ok(crate::policy_shadow::take_room_steer_grant_db(
+                                            db,
+                                            &rid_steer_grant,
+                                        ))
+                                    })
+                                    .await
+                                    .unwrap_or(af_protocol::policy::ElevationGrant::Absent);
                                     activity_tx.send_modify(|n| *n = n.wrapping_add(1));
                                     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
                                     expected_chain_id =
@@ -4175,6 +4181,23 @@ async fn execute_room_chain(
                         })
                         .await
                         {
+                            let rid_q_grant = req.room_id.clone();
+                            let qid_for_grant = queued_item
+                                .get("queueId")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string);
+                            active_elevation_grant = match qid_for_grant {
+                                Some(qid) => run_db(&runtime.db, move |db| {
+                                    Ok(crate::policy_shadow::take_room_queue_grant_db(
+                                        db,
+                                        &rid_q_grant,
+                                        &qid,
+                                    ))
+                                })
+                                .await
+                                .unwrap_or(af_protocol::policy::ElevationGrant::Absent),
+                                None => af_protocol::policy::ElevationGrant::Absent,
+                            };
                             activity_tx.send_modify(|n| *n = n.wrapping_add(1));
                             sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
                             expected_chain_id = reopened

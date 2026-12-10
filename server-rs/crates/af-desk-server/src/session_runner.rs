@@ -5645,7 +5645,7 @@ async fn run_session_bot_handoff(
     provenance: crate::policy_shadow::TurnProvenance,
     cancel: &mut oneshot::Receiver<()>,
 ) -> Result<(String, Option<Value>), CliTurnError> {
-    let (_, enforced_autonomy, enforced_ask) = load_session_policy_autonomy(
+    let (handoff_autonomy_input, enforced_autonomy, enforced_ask) = load_session_policy_autonomy(
         &runtime.db,
         &runtime.data_dir,
         turn.session,
@@ -5653,8 +5653,12 @@ async fn run_session_bot_handoff(
         Some(provenance),
     )
     .await;
-    let session_permission =
-        ResolvedPermission::from_session_policy(turn.session, enforced_autonomy, enforced_ask);
+    let session_permission = ResolvedPermission::from_session_policy_with_input(
+        turn.session,
+        &handoff_autonomy_input,
+        enforced_autonomy,
+        enforced_ask,
+    );
     let plan_mode = turn.session.plan_mode;
     let cwd_str = resolve_effective_session_cwd(&runtime.db, &runtime.data_dir, turn.session)
         .await
@@ -6388,7 +6392,7 @@ struct GatedSessionAttemptCtx<'a> {
     provider_label: &'a str,
     requested_model: Option<&'a str>,
     requested_account: Option<&'a str>,
-    autonomy_input: af_protocol::policy::AutonomyInput,
+    provenance: crate::policy_shadow::TurnProvenance,
     expected_autonomy: af_protocol::policy::AutonomyLevel,
     expected_ask: af_protocol::policy::ApprovalAskPolicy,
     heartbeat_interval: Duration,
@@ -6418,8 +6422,20 @@ async fn run_gated_session_turn_attempt(
     let gate_provider = ctx.provider_label.to_string();
     let gate_model = ctx.requested_model.map(ToString::to_string);
     let gate_account = ctx.requested_account.map(ToString::to_string);
-    let gate_autonomy = ctx.autonomy_input;
+    let gate_sid = ctx.session_id.to_string();
+    let gate_provenance = ctx.provenance;
     let policy_check = run_db(ctx.db, move |d| {
+        let fresh_session = d.get_session(&gate_sid)?;
+        let fresh_settings = read_settings_json(&gate_data_dir);
+        let fresh_raw = resolve_raw_session_autonomy_on_db(d, &fresh_settings, &fresh_session);
+        let fresh_autonomy = crate::policy_shadow::build_session_autonomy_input(
+            d,
+            &fresh_settings,
+            &fresh_session,
+            &fresh_raw,
+            gate_model.as_deref(),
+            Some(gate_provenance),
+        );
         Ok(crate::policy_shadow::enforce_provider_policy(
             crate::policy_shadow::ProviderPolicyParams {
                 db: d,
@@ -6432,7 +6448,7 @@ async fn run_gated_session_turn_attempt(
                 requested_account: gate_account.as_deref(),
                 account_ready: true,
                 backup_accounts: Vec::new(),
-                autonomy: gate_autonomy,
+                autonomy: fresh_autonomy,
             },
         ))
     })
@@ -6568,12 +6584,17 @@ pub fn spawn_session_turn_with_provenance(
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(active) = active_guard.get(&params.session.id) {
                 if active.turn_id != params.turn_id {
-                    crate::policy_shadow::park_queued_turn_provenance_db(
+                    if let Err(err) = crate::policy_shadow::park_queued_turn_provenance_db(
                         &params.db,
                         &params.session.id,
                         &params.turn_id,
                         provenance,
-                    );
+                    ) {
+                        eprintln!(
+                            "Failed to park queued turn provenance for {}:{}: {err}",
+                            params.session.id, params.turn_id
+                        );
+                    }
                     if let Some(wake) = params.turn_wake.take() {
                         params.state.park_queued_turn_wake(
                             &params.session.id,
@@ -6590,12 +6611,17 @@ pub fn spawn_session_turn_with_provenance(
             .next_queued_session_turn_with_attachments(&params.session.id)
         {
             if turn_id != params.turn_id {
-                crate::policy_shadow::park_queued_turn_provenance_db(
+                if let Err(err) = crate::policy_shadow::park_queued_turn_provenance_db(
                     &params.db,
                     &params.session.id,
                     &params.turn_id,
                     provenance,
-                );
+                ) {
+                    eprintln!(
+                        "Failed to park queued turn provenance for {}:{}: {err}",
+                        params.session.id, params.turn_id
+                    );
+                }
                 provenance = crate::policy_shadow::take_queued_turn_provenance_db(
                     &params.db,
                     &params.session.id,
@@ -6860,8 +6886,12 @@ pub fn spawn_session_turn_with_provenance(
         let effective_session_model =
             crate::policy_shadow::resolved_model_for_cli(&enforced_policy.resolved_model);
         let effective_autonomy = enforced_autonomy.as_str().to_string();
-        let permission =
-            ResolvedPermission::from_session_policy(&session, enforced_autonomy, enforced_ask);
+        let permission = ResolvedPermission::from_session_policy_with_input(
+            &session,
+            &session_autonomy_input,
+            enforced_autonomy,
+            enforced_ask,
+        );
         if let Err(err) = crate::providers::ensure_provider_supports_permission(
             provider, permission,
         )
@@ -7403,7 +7433,7 @@ pub fn spawn_session_turn_with_provenance(
             provider_label: provider.id(),
             requested_model: effective_session_model.as_deref(),
             requested_account: resolved_account_id.as_deref(),
-            autonomy_input: session_autonomy_input,
+            provenance,
             expected_autonomy: enforced_autonomy,
             expected_ask: enforced_ask,
             heartbeat_interval,
@@ -8455,9 +8485,7 @@ pub fn spawn_session_turn_with_provenance(
                             failed_turn_id: &turn_id,
                             resets_at: reset_for_retry.as_deref(),
                             turn_wake: turn_wake.clone(),
-                            provenance: crate::policy_shadow::TurnProvenance::unattended(
-                                provenance.grant,
-                            ),
+                            provenance,
                         },
                     )
                     .await;
@@ -8966,8 +8994,9 @@ async fn execute_session_failover_attempt(
             };
         }
     };
-    let attempt_permission = ResolvedPermission::from_session_policy(
+    let attempt_permission = ResolvedPermission::from_session_policy_with_input(
         &attempt_session,
+        &ctx.autonomy_input,
         enforced_failover.autonomy,
         enforced_failover.ask,
     );
@@ -15854,7 +15883,11 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 "lens": "decision_2x2"
             }))
             .unwrap();
-        let permission = super::ResolvedPermission::for_session(&session);
+        let permission = super::ResolvedPermission::from_session_policy(
+            &session,
+            af_protocol::policy::AutonomyLevel::WorkspaceAuto,
+            af_protocol::policy::ApprovalAskPolicy::Owner,
+        );
         assert!(!super::should_attach_session_work_items_mcp(
             &session, permission
         ));
@@ -15866,7 +15899,11 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 "cwd": dir.display().to_string()
             }))
             .unwrap();
-        let code_permission = super::ResolvedPermission::for_session(&code_session);
+        let code_permission = super::ResolvedPermission::from_session_policy(
+            &code_session,
+            af_protocol::policy::AutonomyLevel::WorkspaceAuto,
+            af_protocol::policy::ApprovalAskPolicy::Owner,
+        );
         assert!(super::should_attach_session_work_items_mcp(
             &code_session,
             code_permission

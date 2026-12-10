@@ -196,6 +196,9 @@
           "bypassPresent": false,
           "bypassFlagsNotContains": [
             "--dangerously-bypass-approvals-and-sandbox"
+          ],
+          "sandboxFlagsContains": [
+            "--sandbox=read-only"
           ]
         }
       }

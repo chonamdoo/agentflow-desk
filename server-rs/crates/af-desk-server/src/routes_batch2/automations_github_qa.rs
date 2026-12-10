@@ -1071,13 +1071,7 @@ async fn handle_automations(
                 };
                 let create_actor = ctx.actor.to_string();
                 let res = run_db(ctx.db, move |db| {
-                    let auto = db.create_automation(&resolved)?;
-                    crate::policy_shadow::record_automation_autonomy_actor(
-                        db,
-                        &auto.id,
-                        &create_actor,
-                    );
-                    Ok(auto)
+                    db.create_automation_with_actor(&resolved, &create_actor)
                 })
                 .await;
                 Some(match res {
@@ -1124,22 +1118,13 @@ async fn handle_automations(
             };
             let import_actor = ctx.actor.to_string();
             let res = run_db(ctx.db, move |db| {
-                let (created, failed) = crate::automation_engine::import_sharing_source(
+                crate::automation_engine::import_sharing_source(
                     db,
                     &source,
                     pid.as_deref(),
                     select.as_deref(),
-                )?;
-                for auto in &created {
-                    if let Some(id) = auto.get("id").and_then(Value::as_str) {
-                        crate::policy_shadow::record_automation_autonomy_actor(
-                            db,
-                            id,
-                            &import_actor,
-                        );
-                    }
-                }
-                Ok((created, failed))
+                    &import_actor,
+                )
             })
             .await;
             return Some(match res {
@@ -1182,11 +1167,7 @@ async fn handle_automations(
         };
         let import_actor = ctx.actor.to_string();
         let res = run_db(ctx.db, move |db| {
-            let imported = db.import_automations(&items)?;
-            for auto in &imported {
-                crate::policy_shadow::record_automation_autonomy_actor(db, &auto.id, &import_actor);
-            }
-            Ok(imported)
+            db.import_automations_with_actor(&items, &import_actor)
         })
         .await;
         return Some(match res {
@@ -1586,12 +1567,14 @@ async fn handle_automations(
                 };
                 let enable = body.get("enable").and_then(Value::as_bool).unwrap_or(false);
                 let data_dir = ctx.data_dir.to_path_buf();
+                let starter_actor = ctx.actor.to_string();
                 let res = run_db(ctx.db, move |db| {
                     crate::automations_catalog::create_starter_set(
                         db,
                         &data_dir,
                         &project_id,
                         enable,
+                        &starter_actor,
                     )
                 })
                 .await;
@@ -1633,14 +1616,9 @@ async fn handle_automations(
                     ));
                 }
                 let patch_actor = ctx.actor.to_string();
+                let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
                 let res = run_db(ctx.db, move |db| {
-                    let updated = db.update_automation(&id, &body)?;
-                    crate::policy_shadow::record_automation_autonomy_actor(
-                        db,
-                        &updated.id,
-                        &patch_actor,
-                    );
-                    Ok(updated)
+                    db.update_automation_with_actor(&id, &body, &patch_actor, is_owner)
                 })
                 .await;
                 return Some(match res {
@@ -1833,21 +1811,18 @@ async fn handle_automations(
                 let dup_actor = ctx.actor.to_string();
                 let res = run_db(ctx.db, move |db| {
                     let orig = db.get_automation(&id)?;
-                    let created = db.create_automation(&json!({
-                        "name": format!("{} (copy)", orig.name),
-                        "description": orig.description,
-                        "enabled": false,
-                        "trigger": orig.trigger,
-                        "action": orig.action,
-                        "target": orig.target,
-                        "guards": orig.guards,
-                    }))?;
-                    crate::policy_shadow::record_automation_autonomy_actor(
-                        db,
-                        &created.id,
+                    db.create_automation_with_actor(
+                        &json!({
+                            "name": format!("{} (copy)", orig.name),
+                            "description": orig.description,
+                            "enabled": false,
+                            "trigger": orig.trigger,
+                            "action": orig.action,
+                            "target": orig.target,
+                            "guards": orig.guards,
+                        }),
                         &dup_actor,
-                    );
-                    Ok(created)
+                    )
                 })
                 .await;
                 return Some(match res {

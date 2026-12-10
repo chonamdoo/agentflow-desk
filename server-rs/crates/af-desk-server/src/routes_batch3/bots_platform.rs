@@ -2683,6 +2683,7 @@ async fn handle_rooms_route(
                 RoomReplyTarget::Bot(id) => Some(id.clone()),
                 RoomReplyTarget::Auto | RoomReplyTarget::All => None,
             };
+            let room_msg_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
                 if should_spawn {
                     let room = db.get_p4_room(&rid_for_db)?;
@@ -2701,7 +2702,24 @@ async fn handle_rooms_route(
                         Some(&rid_for_db),
                     )?;
                 }
-                db.send_p4_room_message(&rid_for_db, &body)
+                let out = db.send_p4_room_message(&rid_for_db, &body)?;
+                if out["queued"].as_bool() == Some(true)
+                    && let Some(qid) = out.pointer("/queueItem/queueId").and_then(Value::as_str)
+                {
+                    crate::policy_shadow::record_room_queue_grant_db(
+                        db,
+                        &rid_for_db,
+                        qid,
+                        room_msg_grant,
+                    )?;
+                } else if out["steered"].as_bool() == Some(true) {
+                    crate::policy_shadow::record_room_steer_grant_db(
+                        db,
+                        &rid_for_db,
+                        room_msg_grant,
+                    )?;
+                }
+                Ok(out)
             })
             .await;
             Some(match res {
@@ -2917,7 +2935,12 @@ async fn handle_rooms_route(
         "delegate-af" => Some(handle_room_delegate_af(&room_id, &body, ctx).await),
         "archive" => {
             cancel_active_room_run(ctx.state, &room_id);
-            let res = run_db(ctx.db, move |db| db.archive_p4_room(&room_id, &body)).await;
+            let res = run_db(ctx.db, move |db| {
+                let archived = db.archive_p4_room(&room_id, &body)?;
+                crate::policy_shadow::clear_room_turn_grants_db(db, &room_id);
+                Ok(archived)
+            })
+            .await;
             Some(match res {
                 Ok(v) => {
                     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
@@ -3903,9 +3926,8 @@ pub async fn handle(
                 .unwrap_or_else(|_| ctx.db.data_dir().unwrap_or(ctx.data_dir).join("bots"));
             let create_actor = ctx.actor.to_string();
             let res = run_db(ctx.db, move |db| {
-                let bot = db.create_bot(&body)?;
+                let bot = db.create_bot_with_actor(&body, &create_actor)?;
                 if let Some(bot_id) = bot.get("botId").and_then(Value::as_str) {
-                    crate::policy_shadow::record_bot_write_mode_actor(db, bot_id, &create_actor);
                     let slug = bot.get("slug").and_then(Value::as_str).unwrap_or("");
                     let origin_template_id = bot.get("originTemplateId").and_then(Value::as_str);
                     if let Err(err) = ensure_default_skills_for_bot(
@@ -4455,18 +4477,9 @@ pub async fn handle(
                 Err(r) => return Some(*r),
             };
             let patch_actor = ctx.actor.to_string();
-            let has_write_mode_patch = body.get("writeMode").is_some();
+            let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
-                let updated = db.update_bot(&bot_id, &body)?;
-                if has_write_mode_patch
-                    && let Some(canonical_id) = updated.get("botId").and_then(Value::as_str)
-                {
-                    crate::policy_shadow::record_bot_write_mode_actor(
-                        db,
-                        canonical_id,
-                        &patch_actor,
-                    );
-                }
+                let updated = db.update_bot_with_actor(&bot_id, &body, &patch_actor, is_owner)?;
                 crate::bot_write_scope::with_effective_write_scope(db, updated)
             })
             .await;

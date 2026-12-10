@@ -741,6 +741,7 @@ pub fn import_sharing_source(
     source: &Value,
     project_id: Option<&str>,
     select: Option<&[String]>,
+    actor: &str,
 ) -> Result<(Vec<Value>, Vec<Value>), DbError> {
     let items = preview_sharing_source(source).map_err(|msg| bad_db("invalid_request", msg))?;
     let target = match project_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -760,11 +761,14 @@ pub fn import_sharing_source(
             continue;
         }
         let d = &item["automation"];
-        let rec = db.create_automation(&json!({
-            "name": d["name"], "description": d["description"], "enabled": false,
-            "source": "database", "createdBy": "import", "trigger": d["trigger"],
-            "action": d["action"], "target": target, "guards": d["guards"], "workKey": d["workKey"],
-        }))?;
+        let rec = db.create_automation_with_actor(
+            &json!({
+                "name": d["name"], "description": d["description"], "enabled": false,
+                "source": "database", "createdBy": "import", "trigger": d["trigger"],
+                "action": d["action"], "target": target, "guards": d["guards"], "workKey": d["workKey"],
+            }),
+            actor,
+        )?;
         created.push(automation_to_list_item(db, &rec, None));
     }
     Ok((created, failed))
@@ -1158,14 +1162,18 @@ pub async fn execute_manual_automation_run(
                 let effective_model =
                     crate::policy_shadow::resolved_model_for_cli(&policy_resolved);
                 let wk = normalize_work_key(auto.work_key.as_deref(), &auto.id);
-                let behind: Vec<String> = db.find_active_automation_runs(&auto.id, &wk, eff.as_deref())?.into_iter().map(|r| r.id).collect();
+                let behind: Vec<String> = db
+                    .find_active_automation_runs(&auto.id, &wk, eff.as_deref())?
+                    .into_iter()
+                    .map(|r| r.id)
+                    .collect();
                 let auto_id_for_shadow = auto.id.clone();
                 let eff_for_shadow = eff.clone();
                 let mut si = json!({
                     "title": format!("[자동화] {}", auto.name),
                     "provider": policy_resolved.provider,
                     "autonomy": policy_enforced.autonomy.as_str(),
-                    "startedBy": { "kind": "automation", "automationId": auto.id, "triggeredBy": "manual" },
+                    "startedBy": { "kind": "user" },
                     "startMeta": {
                         "autonomyExplicit": true,
                         "elevationGrant": crate::policy_shadow::elevation_grant_as_str(auto_grant),
@@ -1179,7 +1187,15 @@ pub async fn execute_manual_automation_run(
                     si["projectId"] = json!(pid);
                 }
                 let (sess, _) = db.create_session(&si)?;
-                let run = db.create_automation_run_with_details(run_spec(&auto.id, eff.as_deref(), "manual", "queued", Some(&sess.id), None, None))?;
+                let run = db.create_automation_run_with_details(run_spec(
+                    &auto.id,
+                    eff.as_deref(),
+                    "manual",
+                    "queued",
+                    Some(&sess.id),
+                    None,
+                    None,
+                ))?;
                 Ok(Ok((
                     run,
                     sess.id,
@@ -1450,7 +1466,7 @@ async fn execute_automation_run_inner(
             "provider": resolved_provider,
             "autonomy": policy_enforced.autonomy.as_str(),
             "role": "worker",
-            "startedBy": { "kind": "automation", "automationId": auto.id, "triggeredBy": trig },
+            "startedBy": { "kind": "user" },
             "startMeta": {
                 "autonomyExplicit": true,
                 "elevationGrant": crate::policy_shadow::elevation_grant_as_str(auto_grant),
@@ -1480,6 +1496,11 @@ async fn execute_automation_run_inner(
             }
         });
         let turn_val = db.append_session_turn_with_model(&session.id, "message", &json!({ "text": prompt, "clientMessageId": format!("auto-run-{}", run.id), "backgroundTrigger": trig != "manual" }), turn_model.as_ref(), &TurnEffortPatch::default(), TurnOrigin::Host)?;
+        crate::policy_shadow::record_last_turn_provenance_db(
+            &db,
+            &session.id,
+            crate::policy_shadow::TurnProvenance::unattended(auto_grant),
+        )?;
         Ok(Ok(ReadyTurn {
             run,
             session: db.get_session(&session.id)?,

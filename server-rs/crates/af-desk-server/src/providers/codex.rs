@@ -257,7 +257,10 @@ impl PermissionMapping for CodexAdapter {
     fn permission_plan(&self, permission: ResolvedPermission) -> CodexPermissionPlan {
         let read_only_sandbox = match permission.profile() {
             ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer => true,
-            ToolProfile::WriteWorker => false,
+            ToolProfile::WriteWorker => {
+                permission.policy() == TurnPermissionPolicy::Supervised
+                    && permission.rejects_interactive_prompts()
+            }
         };
         let mut extra_args = Vec::new();
         match permission.policy() {

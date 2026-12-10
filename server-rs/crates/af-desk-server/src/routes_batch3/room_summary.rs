@@ -345,7 +345,15 @@ async fn handle_room_queue(
                 Err(r) => return Some(*r),
             };
             let rid = room_id.to_string();
-            let res = run_db(ctx.db, move |db| db.enqueue_p4_room_queue(&rid, &body)).await;
+            let queue_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
+            let res = run_db(ctx.db, move |db| {
+                let out = db.enqueue_p4_room_queue(&rid, &body)?;
+                if let Some(qid) = out.pointer("/queueItem/queueId").and_then(Value::as_str) {
+                    crate::policy_shadow::record_room_queue_grant_db(db, &rid, qid, queue_grant)?;
+                }
+                Ok(out)
+            })
+            .await;
             Some(match res {
                 Ok(mut v) => {
                     if let Some(room_val) = v.get_mut("room") {
@@ -361,7 +369,9 @@ async fn handle_room_queue(
             let rid = room_id.to_string();
             let qid_owned = try_decode_uri_component(qid);
             let res = run_db(ctx.db, move |db| {
-                db.delete_p4_room_queued_item(&rid, &qid_owned)
+                let out = db.delete_p4_room_queued_item(&rid, &qid_owned)?;
+                crate::policy_shadow::delete_room_queue_grant_db(db, &rid, &qid_owned);
+                Ok(out)
             })
             .await;
             Some(match res {

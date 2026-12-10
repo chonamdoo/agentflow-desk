@@ -309,6 +309,7 @@ fn apply_start_meta_policy_fields(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    meta_map.remove("elevation_grant");
     meta_map.insert(
         "elevationGrant".to_string(),
         Value::String(crate::policy_shadow::elevation_grant_as_str(grant).to_string()),
@@ -316,6 +317,7 @@ fn apply_start_meta_policy_fields(
     if top_blackbox {
         meta_map.insert("blackbox".to_string(), Value::Bool(true));
     }
+    obj.remove("start_meta");
     obj.insert("startMeta".to_string(), Value::Object(meta_map));
 }
 
@@ -517,6 +519,7 @@ async fn dispatch_session_turn_action_locked(
             && !matches!(act.as_str(), "interrupt" | "stop" | "compact")
             && let Some(prompt) = extract_prompt_text(&body)
         {
+            crate::policy_shadow::record_last_turn_provenance_db(db, &sid_c, turn_provenance)?;
             let session = db.get_session(&sid_c)?;
             let attachments = if saved_attachments.is_empty() {
                 rehydrate_saved_attachments_from_body(&body, &data_dir_for_db, Some(db))
@@ -1112,7 +1115,7 @@ pub async fn handle(
             ));
         }
         let data_dir = ctx.data_dir.to_path_buf();
-        let body_create = body.clone();
+        let mut body_create = body.clone();
         let has_initial_attachments = body
             .get("input")
             .and_then(|v| v.get("attachments"))
@@ -1122,7 +1125,11 @@ pub async fn handle(
         let has_initial_turn = extract_prompt_text(&body).is_some() || has_initial_attachments;
         let host_mode_create = ctx.host_state.current_mode();
         let create_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
-        let top_blackbox_create = body.get("blackbox").and_then(Value::as_bool) == Some(true);
+        let top_blackbox_create = body.get("blackbox").and_then(Value::as_bool) == Some(true)
+            || crate::policy_shadow::is_blackbox_start_meta(
+                body.get("startMeta").or_else(|| body.get("start_meta")),
+            );
+        crate::policy_shadow::strip_client_policy_start_meta(&mut body_create);
         let resolved_res = run_db(ctx.db, move |db| {
             if has_initial_turn
                 && let Err(reason) =
@@ -1296,6 +1303,13 @@ pub async fn handle(
                     initial_guard.as_ref(),
                     TurnOrigin::Owner,
                 )?;
+                if turn_val.get("duplicate").and_then(Value::as_bool) != Some(true) {
+                    crate::policy_shadow::record_last_turn_provenance_db(
+                        db,
+                        &sid_c,
+                        create_provenance,
+                    )?;
+                }
                 if turn_val.get("duplicate").and_then(Value::as_bool) != Some(true)
                     && !saved_attachments.is_empty()
                 {
@@ -1476,6 +1490,14 @@ pub async fn handle(
             let res = run_db(ctx.db, move |db| {
                 let current = db.get_session(&sid)?;
                 let mut patch_body = body;
+                let enable_blackbox = patch_body.get("blackbox").and_then(Value::as_bool)
+                    == Some(true)
+                    || crate::policy_shadow::is_blackbox_start_meta(
+                        patch_body
+                            .get("startMeta")
+                            .or_else(|| patch_body.get("start_meta")),
+                    );
+                crate::policy_shadow::strip_client_policy_start_meta(&mut patch_body);
                 if let Some(Value::String(raw_provider)) = patch_body.get("provider")
                     && let Some(norm) = normalize_session_provider_id(raw_provider)
                 {
@@ -1510,6 +1532,11 @@ pub async fn handle(
                     .and_then(Value::as_bool)
                     .unwrap_or(current.plan_mode);
                 let settings = af_desk_db::read_settings_json(&data_dir_patch);
+                let mut policy_meta =
+                    enable_blackbox.then_some(af_desk_db::write_sessions::SessionPolicyMetaPatch {
+                        elevation_grant: None,
+                        blackbox: Some(true),
+                    });
                 let next_autonomy = if let Some(Value::String(requested_raw)) =
                     patch_body.get("autonomy").cloned()
                 {
@@ -1521,40 +1548,28 @@ pub async fn handle(
                         .get("model")
                         .and_then(Value::as_str)
                         .or(current.model.as_deref());
-                    let stored_grant =
-                        crate::policy_shadow::session_stored_elevation_grant_on_db(db, &current);
-                    let updated_grant =
-                        if patch_actor_grant == af_protocol::policy::ElevationGrant::Owner {
-                            af_protocol::policy::ElevationGrant::Owner
-                        } else {
-                            crate::policy_shadow::narrow_elevation_grant(
-                                stored_grant,
-                                patch_actor_grant,
-                            )
-                        };
-                    let mut input = crate::policy_shadow::build_session_autonomy_input(
-                        db,
-                        &settings,
-                        &candidate,
-                        &requested_raw,
-                        req_model,
-                        Some(crate::policy_shadow::TurnProvenance {
-                            grant: updated_grant,
-                            attended: !crate::policy_shadow::is_unattended_session_on_db(
-                                db, &candidate,
-                            ),
-                        }),
-                    );
-                    input.grant = updated_grant;
+                    let (input, updated_grant) =
+                        crate::policy_shadow::build_session_patch_autonomy_input(
+                            db,
+                            &settings,
+                            &candidate,
+                            &requested_raw,
+                            req_model,
+                            patch_actor_grant,
+                        );
                     let (clamped, _) = af_protocol::policy::effective_autonomy(&input);
                     let clamped_str = clamped.as_str().to_string();
-                    if let Some(obj) = patch_body.as_object_mut() {
-                        apply_start_meta_policy_fields(
-                            obj,
-                            current.start_meta.as_ref(),
-                            updated_grant,
-                            false,
-                        );
+                    let grant_str =
+                        crate::policy_shadow::elevation_grant_as_str(updated_grant).to_string();
+                    match policy_meta.as_mut() {
+                        Some(meta) => meta.elevation_grant = Some(grant_str),
+                        None => {
+                            policy_meta =
+                                Some(af_desk_db::write_sessions::SessionPolicyMetaPatch {
+                                    elevation_grant: Some(grant_str),
+                                    blackbox: None,
+                                });
+                        }
                     }
                     clamped_str
                 } else {
@@ -1572,7 +1587,7 @@ pub async fn handle(
                 ) {
                     return Err(agy_ro_conflict_err());
                 }
-                db.update_session(&sid, &patch_body)
+                db.update_session_with_policy_meta(&sid, &patch_body, policy_meta.as_ref())
             })
             .await;
             if res.is_ok() {
@@ -1620,13 +1635,25 @@ pub async fn handle(
                     let raw = crate::session_runner::resolve_raw_session_autonomy_on_db(
                         db, &settings, &current,
                     );
+                    let preview_stored_prov = if let Some((_, ref q_tid, _, _)) =
+                        db.next_queued_session_turn_with_attachments(&sid_c)?
+                    {
+                        crate::policy_shadow::peek_queued_turn_provenance_db(db, &sid_c, q_tid)
+                    } else {
+                        crate::policy_shadow::get_last_turn_provenance_db(db, &sid_c)
+                    }
+                    .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest);
+                    let preview_eff_prov = crate::policy_shadow::narrow_turn_provenance(
+                        preview_stored_prov,
+                        rec_provenance,
+                    );
                     let autonomy = crate::policy_shadow::build_session_autonomy_input(
                         db,
                         &settings,
                         &current,
                         &raw,
                         current.model.as_deref(),
-                        Some(rec_provenance),
+                        Some(preview_eff_prov),
                     );
                     if let Err(reason) = crate::policy_shadow::enforce_provider_policy(
                         crate::policy_shadow::ProviderPolicyParams {
@@ -1659,6 +1686,13 @@ pub async fn handle(
                         return Ok((val, None));
                     }
                     if val.get("alreadyQueued").and_then(Value::as_bool) == Some(false) {
+                        let stored_last =
+                            crate::policy_shadow::get_last_turn_provenance_db(db, &sid_c)
+                                .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest);
+                        let eff_prov = crate::policy_shadow::narrow_turn_provenance(
+                            stored_last,
+                            rec_provenance,
+                        );
                         let session = db.get_session(&sid_c)?;
                         let (prompt, attachments) =
                             find_last_user_prompt(db, &sid_c, &data_dir_for_rec);
@@ -1675,11 +1709,19 @@ pub async fn handle(
                             .to_string();
                         Ok((
                             val,
-                            Some((session, thread_id, turn_id, prompt, attachments)),
+                            Some((session, thread_id, turn_id, prompt, attachments, eff_prov)),
                         ))
                     } else if let Some((thread_id, turn_id, prompt, raw_attachments)) =
                         db.next_queued_session_turn_with_attachments(&sid_c)?
                     {
+                        let stored_queued = crate::policy_shadow::take_queued_turn_provenance_db(
+                            db, &sid_c, &turn_id,
+                        )
+                        .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest);
+                        let eff_prov = crate::policy_shadow::narrow_turn_provenance(
+                            stored_queued,
+                            rec_provenance,
+                        );
                         let session = db.get_session(&sid_c)?;
                         let attachments = rehydrate_saved_attachments(
                             &raw_attachments,
@@ -1688,7 +1730,7 @@ pub async fn handle(
                         );
                         Ok((
                             val,
-                            Some((session, thread_id, turn_id, prompt, attachments)),
+                            Some((session, thread_id, turn_id, prompt, attachments, eff_prov)),
                         ))
                     } else {
                         Ok((val, None))
@@ -1698,7 +1740,8 @@ pub async fn handle(
                 return Some(match res {
                     Ok((val, spawn_info)) => {
                         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-                        if let Some((session, thread_id, turn_id, prompt, attachments)) = spawn_info
+                        if let Some((session, thread_id, turn_id, prompt, attachments, eff_prov)) =
+                            spawn_info
                         {
                             crate::session_runner::spawn_session_turn_with_provenance(
                                 SpawnTurnParams {
@@ -1714,7 +1757,7 @@ pub async fn handle(
                                     is_queued_recovery: true,
                                     turn_wake: None,
                                 },
-                                rec_provenance,
+                                eff_prov,
                             );
                         }
                         json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp)
@@ -1760,13 +1803,17 @@ pub async fn handle(
                 );
             }
             if action == "fork" && *method == Method::POST {
-                let body = match ctx.parse_json_or_empty() {
+                let mut body = match ctx.parse_json_or_empty() {
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
                 let data_dir = ctx.data_dir.to_path_buf();
                 let fork_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
-                let top_blackbox_fork = body.get("blackbox").and_then(Value::as_bool) == Some(true);
+                let top_blackbox_fork = body.get("blackbox").and_then(Value::as_bool) == Some(true)
+                    || crate::policy_shadow::is_blackbox_start_meta(
+                        body.get("startMeta").or_else(|| body.get("start_meta")),
+                    );
+                crate::policy_shadow::strip_client_policy_start_meta(&mut body);
                 let res = run_db(ctx.db, move |db| {
                     let source = db.get_session(&sid)?;
                     let mut resolved = resolve_session_body_with_enabled_provider(
@@ -1792,23 +1839,16 @@ pub async fn handle(
                         .filter(|s| !s.is_empty())
                         .unwrap_or(&source.role)
                         .to_string();
-                    let (mut fork_input, fork_grant) =
-                        crate::policy_shadow::build_session_body_autonomy_input(
+                    let (fork_input, fork_grant) =
+                        crate::policy_shadow::build_fork_session_autonomy_input(
                             db,
                             &settings,
+                            &source,
+                            &body,
                             &resolved,
                             &next_role,
                             fork_actor_grant,
-                            Some(&source.id),
                         );
-                    if body.get("autonomy").and_then(Value::as_str).is_none() {
-                        let source_eff = crate::session_runner::effective_session_autonomy_on_db(
-                            db, &data_dir, &source,
-                        );
-                        fork_input.requested =
-                            af_protocol::policy::AutonomyLevel::from_str_lossy(Some(&source_eff))
-                                .unwrap_or(fork_input.requested);
-                    }
                     let (clamped_fork, _) = af_protocol::policy::effective_autonomy(&fork_input);
                     let next_autonomy = clamped_fork.as_str().to_string();
                     if let Some(obj) = resolved.as_object_mut() {
@@ -2347,20 +2387,12 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
             .unwrap_or_else(|| source.provider.clone());
         let norm_provider = if question_for_create.is_some() {
             let settings = af_desk_db::read_settings_json(&data_dir_side);
-            let mut side_autonomy = crate::policy_shadow::autonomy_input_for_kind(
-                crate::policy_shadow::ExecutionAutonomyKind::SessionTurn,
+            let side_autonomy = crate::policy_shadow::build_side_chat_autonomy_input(
                 &settings,
                 side_actor_grant,
-                crate::policy_shadow::is_blackbox_model(
-                    &settings,
-                    &norm_provider,
-                    source.model.as_deref(),
-                ),
+                &norm_provider,
+                source.model.as_deref(),
             );
-            side_autonomy.requested = af_protocol::policy::AutonomyLevel::ReadOnly;
-            side_autonomy.shape_cap = af_protocol::policy::AutonomyLevel::ReadOnly;
-            side_autonomy.parent_cap =
-                crate::policy_shadow::resolve_parent_cap_by_id(db, &settings, Some(&source.id));
             let policy_enforced = crate::policy_shadow::enforce_provider_policy(
                 crate::policy_shadow::ProviderPolicyParams {
                     db,
@@ -2419,6 +2451,7 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
         let _guard = lock.lock().await;
         let child_id = side_session.id.clone();
         let prompt_for_db = q.clone();
+        let side_turn_prov = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
         let turn_res = run_db(ctx.db, move |db| {
             let turn_val = db.append_session_turn_message(
                 &child_id,
@@ -2426,6 +2459,13 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
                 &json!({ "text": prompt_for_db }),
                 TurnOrigin::Owner,
             )?;
+            if turn_val.get("duplicate").and_then(Value::as_bool) != Some(true) {
+                crate::policy_shadow::record_last_turn_provenance_db(
+                    db,
+                    &child_id,
+                    side_turn_prov,
+                )?;
+            }
             let refreshed = db.get_session(&child_id)?;
             Ok((refreshed, turn_val))
         })
@@ -2921,6 +2961,15 @@ async fn handle_orchestration(
             .await;
             if let Ok((_, _, Some(archived_id))) = &res {
                 ctx.state.clear_queued_turn_wakes(archived_id);
+                let arch_clr = archived_id.clone();
+                if let Err(err) = run_db(ctx.db, move |db| {
+                    crate::policy_shadow::clear_queued_turn_provenance_db(db, &arch_clr);
+                    Ok(())
+                })
+                .await
+                {
+                    eprintln!("pm/start-fresh queued provenance cleanup failed: {err}");
+                }
             }
             if let Ok((_, seq, _)) = &res
                 && *seq > 0

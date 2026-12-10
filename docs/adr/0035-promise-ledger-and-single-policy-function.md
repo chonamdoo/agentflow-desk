@@ -211,7 +211,7 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 
 ### 5.2 감사 보고에만 있고 다시 확인하지 못한 항목 `[미확인]`
 
-판정은 잠정이다. 각 줄을 처리하는 PR에서 먼저 `파일:라인`으로 확인하고, 사실이 아니면 줄을 지운다. 이번에 다시 확인하다가 감사 보고 두 줄이 틀린 것을 찾았다: "이벤트 트리거를 쏘는 내부 코드가 없다"(`automation_engine.rs:1625`에 존재)와 "한도 자동 재시도가 정지를 다시 확인하지 않음"(`origin/main` 기준 `server-rs/crates/af-desk-server/src/session_runner.rs:8451` `is_estop_active`, `:8465` `maybe_schedule_usage_limit_auto_retry` 내 `enforce_provider_policy`, `:6416` `run_gated_session_turn_attempt`, `:8842`/`:9162` 페일오버 사전 점검에서 모두 정지를 재확인함).
+판정은 잠정이다. 각 줄을 처리하는 PR에서 먼저 `파일:라인`으로 확인하고, 사실이 아니면 줄을 지운다. 이번에 다시 확인하다가 감사 보고 두 줄이 틀린 것을 찾았다: "이벤트 트리거를 쏘는 내부 코드가 없다"(`automation_engine.rs:1625`에 존재)와 "한도 자동 재시도가 정지를 다시 확인하지 않음"(`origin/main` 기준 `server-rs/crates/af-desk-server/src/session_runner.rs:6416` `run_gated_session_turn_attempt`, `:6491` `spawn_session_turn` `enforce_stop_policy`, `:7350` `session_not_found` 재시드 `enforce_stop_policy`, `:8465` `maybe_schedule_usage_limit_auto_retry` 내 `enforce_provider_policy`, `:8842`/`:9162` 페일오버 사전 점검에서 모두 정지를 재확인함).
 
 | 항목 | 잠정 판정 |
 |---|---|
