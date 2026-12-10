@@ -2868,8 +2868,30 @@ mod tests {
             .expect("build_request filters rejected model");
         assert_eq!(req_direct.model, None);
 
+        let unverified_on_caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([
+                (
+                    CapabilityId::AfStageModels.id().to_string(),
+                    CapabilityState::Available,
+                ),
+                (
+                    CapabilityId::AfUnverifiedStartModels.id().to_string(),
+                    CapabilityState::Available,
+                ),
+            ]),
+        };
+        state.set_capabilities(Some(unverified_on_caps));
+        state.select_model(Some("haiku".into()));
+        state.select_effort(Some("low".into()));
+        assert_eq!(state.model_source, AfStartModelSource::ManualOverride);
+        assert_eq!(state.selected_model.as_deref(), Some("haiku"));
+        assert_eq!(state.selected_effort.as_deref(), Some("low"));
+
         state.set_capabilities(Some(stage_only_caps));
+        assert_eq!(state.model_source, AfStartModelSource::ManualOverride);
         assert_eq!(state.selected_model, None);
+        assert_eq!(state.selected_effort, None);
         assert_eq!(
             state
                 .workflow_defaults

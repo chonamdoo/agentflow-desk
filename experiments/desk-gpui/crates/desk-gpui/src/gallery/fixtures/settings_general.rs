@@ -19,7 +19,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: &["settings_pane.rs"],
-        expect: None,
+        expect: Some(|| super::sv(&["id:settings-pr-feedback-row"])),
         min_nodes: None,
     },
     GalleryEntry {
@@ -30,7 +30,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: &["settings_pane.rs"],
-        expect: None,
+        expect: Some(|| super::sv(&["!id:settings-pr-feedback-row", "!text:PR 검사 실패"])),
         min_nodes: None,
     },
     GalleryEntry {
@@ -41,7 +41,23 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: &["settings_pane.rs"],
-        expect: None,
+        expect: Some(|| {
+            super::sv(&[
+                "!id:settings-utility-model-section",
+                "!text:보조(Utility) 모델",
+            ])
+        }),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::SettingsGeneral,
+        state: "models-enabled",
+        class: StateClass::Typical,
+        build: enabled_models,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: &["settings_pane.rs"],
+        expect: Some(|| super::sv(&["id:settings-utility-model-section"])),
         min_nodes: None,
     },
 ];
@@ -64,6 +80,10 @@ fn capability_hidden_models(fx: &mut FixtureCx) -> GalleryView {
         SettingsTab::Models,
         super::adr35_section5_disabled_caps(),
     )
+}
+
+fn enabled_models(fx: &mut FixtureCx) -> GalleryView {
+    build_settings_view(fx, SettingsTab::Models, super::all_available_caps())
 }
 
 fn build_settings_view(fx: &mut FixtureCx, tab: SettingsTab, caps: Capabilities) -> GalleryView {

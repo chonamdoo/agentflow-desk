@@ -18,8 +18,8 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(SidebarTasks, SOURCES;
     "dense", Dense, dense, || sv(&["AgentFlow", "코어 저장소", "연구 보조", "배포 회의실"]), None;
     "blocked", Blocked, blocked, || sv(&["AgentFlow", "서버와 연결이 끊어졌습니다."]), None;
     "long-text", LongText, long_text, || sv(&["AgentFlow", LONG_SIDEBAR_ERROR]), None;
-    "capability-hidden", Typical, capability_hidden, || sv(&["run-rev-1"]), None;
-    "reviewers-enabled", Typical, reviewers_enabled, || sv(&["run-rev-1"]), None;
+    "capability-hidden", Typical, capability_hidden, || sv(&["run-rev-1", "!id:af-run-reviewers", "!id:af-run-review-independence"]), None;
+    "reviewers-enabled", Typical, reviewers_enabled, || sv(&["run-rev-1", "id:af-run-reviewers"]), None;
 );
 
 fn noop_callbacks() -> SidebarCallbacks {

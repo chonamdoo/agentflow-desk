@@ -174,6 +174,7 @@ impl Render for PanelHost {
             self.palette,
             cx,
             |this| &mut this.state,
+            |_| true,
         )
     }
 }
@@ -256,7 +257,7 @@ fn run_state_unit_checks() {
     state.apply_status_result(Ok(build_status(true, 1, "2")));
     assert_eq!(state.max_parallel, 1);
     assert!(state.set_max_parallel(2).is_none());
-    assert!(state.cycle_slot_effort("gemini").is_none());
+    assert!(state.cycle_slot_effort("gemini", true).is_none());
 
     state.apply_status_result(Ok(build_status(true, 2, "2")));
     assert_eq!(state.max_parallel, 2);
@@ -270,7 +271,7 @@ fn run_state_unit_checks() {
         model_req_2.slots[0].model.as_deref(),
         Some("claude-opus-5-5")
     );
-    let eff_req = state.cycle_slot_effort("claude").expect("effort req");
+    let eff_req = state.cycle_slot_effort("claude", true).expect("effort req");
     assert_eq!(eff_req.slots[0].effort.as_deref(), Some("medium"));
 
     state.request_floor_toggle();

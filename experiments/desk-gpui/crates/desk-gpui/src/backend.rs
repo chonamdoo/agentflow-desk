@@ -1448,7 +1448,7 @@ pub struct BackendController {
     pub ui_tx: async_channel::Sender<BackendMsg>,
     pub client_slot: Arc<Mutex<Option<DeskClient>>>,
     realtime_slot: Arc<Mutex<Option<RealtimeHandle>>>,
-    realtime_gen: Arc<AtomicU64>,
+    pub(crate) realtime_gen: Arc<AtomicU64>,
     tailscale_op_gen: Arc<AtomicU64>,
     network_status_gen: Arc<AtomicU64>,
     host_status_epoch: Arc<AtomicU64>,

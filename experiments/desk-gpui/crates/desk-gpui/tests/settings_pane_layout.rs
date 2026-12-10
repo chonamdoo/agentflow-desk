@@ -855,6 +855,186 @@ fn verify_account_failover_real_server_e2e(
     Ok(())
 }
 
+fn verify_adr35_pr10_reconnect_capability_lifecycle(
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<(), String> {
+    use clap::Parser;
+    use desk_app_bin::backend::ConnectionMode;
+    use desk_app_bin::bench::BenchTracker;
+    use desk_app_bin::cli::Args;
+    use desk_protocol::{
+        CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState, ConnectionState,
+        DeskState, Snapshot,
+    };
+
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("tokio runtime: {e}"))?,
+    );
+    let (ui_tx, ui_rx) = async_channel::unbounded();
+    let backend = Arc::new(BackendController::new(rt, ui_tx));
+    let bench = Arc::new(Mutex::new(BenchTracker::new(None, None)));
+    let args = Args::parse_from(["desk-gpui"]);
+    let app = cx.new(|cx| {
+        DeskApp::new(
+            window,
+            cx,
+            &args,
+            backend.clone(),
+            bench,
+            ui_rx,
+            None,
+            ConnectionMode::Local {
+                is_standalone: false,
+                identity: None,
+            },
+            None,
+            None,
+        )
+    });
+    let session_slot = Arc::new(Mutex::new(None::<String>));
+
+    let available_caps = Capabilities {
+        schema: CAPABILITIES_SCHEMA,
+        items: CapabilityId::ALL
+            .iter()
+            .map(|id| (id.id().to_string(), CapabilityState::Available))
+            .collect(),
+    };
+    let snap: Snapshot = serde_json::from_value(json!({
+        "seq": 1,
+        "serverVersion": "0.9.1",
+        "generatedAt": "2026-12-10T00:00:00Z",
+        "settings": {},
+        "projects": [],
+        "sessions": [],
+        "inbox": [],
+        "runner": { "state": "connected", "providers": [] },
+        "capabilities": available_caps,
+    }))
+    .map_err(|e| format!("snapshot json: {e}"))?;
+    let desk_state = DeskState {
+        snapshot: Some(snap),
+        inbox: Vec::new(),
+        last_seq: 1,
+        connection: ConnectionState::Open,
+        resync_count: 0,
+        last_error: None,
+    };
+
+    let assert_all_available = |cx: &App, phase: &str| -> Result<(), String> {
+        let a = app.read(cx);
+        if a.capabilities.as_ref() != Some(&available_caps) {
+            return Err(format!("{phase}: DeskApp.capabilities not Available"));
+        }
+        if a.settings_pane.read(cx).capabilities.as_ref() != Some(&available_caps) {
+            return Err(format!("{phase}: settings_pane capabilities not Available"));
+        }
+        if a.health_studio_pane.read(cx).capabilities.as_ref() != Some(&available_caps) {
+            return Err(format!(
+                "{phase}: health_studio_pane capabilities not Available"
+            ));
+        }
+        if a.task_pane.read(cx).capabilities.as_ref() != Some(&available_caps) {
+            return Err(format!("{phase}: task_pane capabilities not Available"));
+        }
+        if a.workflow_modal.read(cx).state.capabilities.as_ref() != Some(&available_caps) {
+            return Err(format!(
+                "{phase}: workflow_modal capabilities not Available"
+            ));
+        }
+        if a.af_workflow_modal.read(cx).state.capabilities.as_ref() != Some(&available_caps) {
+            return Err(format!(
+                "{phase}: af_workflow_modal capabilities not Available"
+            ));
+        }
+        if a.af_start_modal.read(cx).state.capabilities.as_ref() != Some(&available_caps) {
+            return Err(format!(
+                "{phase}: af_start_modal capabilities not Available"
+            ));
+        }
+        Ok(())
+    };
+
+    let assert_all_cleared = |cx: &App, phase: &str| -> Result<(), String> {
+        let a = app.read(cx);
+        if a.capabilities.is_some() {
+            return Err(format!("{phase}: DeskApp.capabilities must be None"));
+        }
+        if a.settings_pane.read(cx).capabilities.is_some() {
+            return Err(format!("{phase}: settings_pane capabilities must be None"));
+        }
+        if a.health_studio_pane.read(cx).capabilities.is_some() {
+            return Err(format!(
+                "{phase}: health_studio_pane capabilities must be None"
+            ));
+        }
+        if a.task_pane.read(cx).capabilities.is_some() {
+            return Err(format!("{phase}: task_pane capabilities must be None"));
+        }
+        if a.workflow_modal.read(cx).state.capabilities.is_some() {
+            return Err(format!("{phase}: workflow_modal capabilities must be None"));
+        }
+        if a.af_workflow_modal.read(cx).state.capabilities.is_some() {
+            return Err(format!(
+                "{phase}: af_workflow_modal capabilities must be None"
+            ));
+        }
+        if a.af_start_modal.read(cx).state.capabilities.is_some() {
+            return Err(format!("{phase}: af_start_modal capabilities must be None"));
+        }
+        Ok(())
+    };
+
+    let gen0 = backend.connection_generation();
+    app.update(cx, |a, cx| {
+        a.handle_backend_msg(
+            BackendMsg::ConnectionSnapshotUpdated(gen0, Box::new(desk_state.clone())),
+            &session_slot,
+            cx,
+        );
+    });
+    assert_all_available(cx, "initial-enabled")?;
+
+    let gen1 = backend.realtime_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    app.update(cx, |a, cx| {
+        a.handle_backend_msg(BackendMsg::ConnectionGenerationChanged, &session_slot, cx);
+    });
+    assert_all_cleared(cx, "after-reconnect-gen1")?;
+
+    app.update(cx, |a, cx| {
+        a.handle_backend_msg(
+            BackendMsg::ConnectionSnapshotUpdated(gen1, Box::new(desk_state)),
+            &session_slot,
+            cx,
+        );
+    });
+    assert_all_available(cx, "after-snapshot-recovery-gen1")?;
+
+    let _gen2 = backend.realtime_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    app.update(cx, |a, cx| {
+        a.handle_backend_msg(BackendMsg::ConnectionGenerationChanged, &session_slot, cx);
+    });
+    assert_all_cleared(cx, "after-reconnect-gen2")?;
+
+    app.update(cx, |a, cx| {
+        a.handle_backend_msg(
+            BackendMsg::StateError("snapshot failed: 503".to_string()),
+            &session_slot,
+            cx,
+        );
+    });
+    assert_all_cleared(cx, "after-recovery-failure-gen2")?;
+
+    println!(
+        "adr35_pr10_reconnect_capability_lifecycle: PASSED (enabled -> reconnect hidden -> recovered enabled; recovery failure stays hidden)"
+    );
+    Ok(())
+}
+
 struct ProbeRoot;
 
 impl Render for ProbeRoot {
@@ -865,6 +1045,7 @@ impl Render for ProbeRoot {
                     measure_factory_stop_row(window, cx)?;
                     let rows = measure_settings_pane_layout_in_window(window, cx)?;
                     verify_account_failover_real_server_e2e(window, cx)?;
+                    verify_adr35_pr10_reconnect_capability_lifecycle(window, cx)?;
                     Ok::<_, String>(rows)
                 }));
                 match outcome {

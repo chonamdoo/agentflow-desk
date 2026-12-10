@@ -140,7 +140,7 @@ pub struct HealthStudioPane {
     action_notice: Option<String>,
     snapshot: HealthStudioSnapshot,
     scroll_handle: ScrollHandle,
-    capabilities: Option<Capabilities>,
+    pub(crate) capabilities: Option<Capabilities>,
     client_slot: Option<Arc<Mutex<Option<DeskClient>>>>,
     runtime: Option<Arc<Runtime>>,
     repro_loaded_for_gen: Option<u64>,

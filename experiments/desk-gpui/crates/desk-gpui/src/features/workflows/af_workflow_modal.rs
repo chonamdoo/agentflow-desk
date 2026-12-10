@@ -269,7 +269,6 @@ impl AfWorkflowModalState {
 
     pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>) {
         self.capabilities = capabilities;
-        self.review.allow_effort_max = self.effort_max_available();
     }
 
     pub fn stage_models_available(&self) -> bool {
@@ -4715,6 +4714,7 @@ impl AfWorkflowModal {
                                             palette,
                                             cx,
                                             |this| &mut this.state.review,
+                                            |this| this.state.effort_max_available(),
                                         ))
                                     },
                                 )
@@ -6957,6 +6957,110 @@ routes:
                 .get("work")
                 .and_then(|s| s.effort.as_deref()),
             Some("high")
+        );
+    }
+
+    #[test]
+    fn adr35_pr10_r2_set_capabilities_then_reset_for_project_preserves_review_slot_effort_max() {
+        use desk_protocol::{
+            AfReviewDeclaredConfig, AfReviewDeclaredSlot, AfReviewModelOption,
+            AfReviewStatusResponse, CAPABILITIES_SCHEMA, Capabilities, CapabilityId,
+            CapabilityState, CapabilityUnavailableReason,
+        };
+        use std::collections::BTreeMap;
+
+        let make_status = || {
+            let mut available_models = HashMap::new();
+            available_models.insert(
+                "claude".to_string(),
+                vec![AfReviewModelOption {
+                    id: "claude-opus-5-5".to_string(),
+                    label: Some("Opus".to_string()),
+                    efforts: vec!["medium".to_string(), "high".to_string(), "max".to_string()],
+                    default_effort: Some("high".to_string()),
+                }],
+            );
+            let mut supports_effort = HashMap::new();
+            supports_effort.insert("claude".to_string(), true);
+            AfReviewStatusResponse {
+                project_id: "p1".to_string(),
+                supports_review_config: true,
+                degraded_reason: None,
+                kit_capabilities: vec!["afdesk/6".to_string()],
+                profile: Some("2".to_string()),
+                backend: Some("local".to_string()),
+                floor: "single".to_string(),
+                required: 1,
+                usable_count: 1,
+                max_parallel_cap: 1,
+                recommended_max_parallel: 1,
+                drift: "none".to_string(),
+                declared: AfReviewDeclaredConfig {
+                    slots: vec![AfReviewDeclaredSlot {
+                        provider: "claude".to_string(),
+                        model: Some("claude-opus-5-5".to_string()),
+                        effort: Some("high".to_string()),
+                    }],
+                    max_parallel: 1,
+                },
+                units: Vec::new(),
+                available_models,
+                supports_effort,
+                checked_at: "2026-12-10T00:00:00Z".to_string(),
+            }
+        };
+
+        let mut state = AfWorkflowModalState::default();
+        let enabled_caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([(
+                CapabilityId::AfEffortMax.id().to_string(),
+                CapabilityState::Available,
+            )]),
+        };
+        state.set_capabilities(Some(enabled_caps));
+        state.reset_for_project(1, "p1".into(), "Demo".into());
+        state.review.apply_status_result(Ok(make_status()));
+
+        let mut seen_enabled = Vec::new();
+        for _ in 0..5 {
+            let allow_max = state.effort_max_available();
+            let req = state
+                .review
+                .cycle_slot_effort("claude", allow_max)
+                .expect("cycle review slot effort when enabled");
+            seen_enabled.push(req.slots[0].effort.clone());
+        }
+        assert!(
+            seen_enabled.iter().any(|e| e.as_deref() == Some("max")),
+            "set_capabilities(Available) -> reset_for_project must still allow cycling to max"
+        );
+
+        let disabled_caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([(
+                CapabilityId::AfEffortMax.id().to_string(),
+                CapabilityState::Unavailable {
+                    reason: CapabilityUnavailableReason::Disabled,
+                },
+            )]),
+        };
+        state.set_capabilities(Some(disabled_caps));
+        state.reset_for_project(2, "p1".into(), "Demo".into());
+        state.review.apply_status_result(Ok(make_status()));
+
+        let mut seen_disabled = Vec::new();
+        for _ in 0..5 {
+            let allow_max = state.effort_max_available();
+            let req = state
+                .review
+                .cycle_slot_effort("claude", allow_max)
+                .expect("cycle review slot effort when disabled");
+            seen_disabled.push(req.slots[0].effort.clone());
+        }
+        assert!(
+            !seen_disabled.iter().any(|e| e.as_deref() == Some("max")),
+            "Disabled af.effort_max must exclude max after reset_for_project"
         );
     }
 }

@@ -27,7 +27,6 @@ pub struct ReviewSlotsState {
     pub pending_floor_confirm: Option<String>,
     pub slots: Vec<AfReviewDeclaredSlot>,
     pub max_parallel: u64,
-    pub allow_effort_max: bool,
 }
 
 impl ReviewSlotsState {
@@ -131,7 +130,11 @@ impl ReviewSlotsState {
         Some(self.build_save_req(&st))
     }
 
-    pub fn cycle_slot_effort(&mut self, provider: &str) -> Option<UpdateAfReviewConfigRequest> {
+    pub fn cycle_slot_effort(
+        &mut self,
+        provider: &str,
+        allow_effort_max: bool,
+    ) -> Option<UpdateAfReviewConfigRequest> {
         let st = self.status.as_ref()?.clone();
         if !st.supports_review_config || !st.supports_effort.get(provider).copied().unwrap_or(false)
         {
@@ -157,7 +160,7 @@ impl ReviewSlotsState {
         };
         let choices: Vec<String> = raw_choices
             .into_iter()
-            .filter(|e| self.allow_effort_max || e.trim() != "max")
+            .filter(|e| allow_effort_max || e.trim() != "max")
             .collect();
         slot.effort = cycle_next(slot.effort.as_deref(), &choices);
         Some(self.build_save_req(&st))
@@ -453,6 +456,7 @@ pub fn render_review_panel<T: 'static>(
     palette: &'static ThemePalette,
     cx: &mut Context<T>,
     access_state: impl Fn(&mut T) -> &mut ReviewSlotsState + Copy + 'static,
+    allow_effort_max: impl Fn(&T) -> bool + Copy + 'static,
 ) -> AnyElement {
     let mut card = div()
         .id("af-review-panel")
@@ -706,7 +710,10 @@ pub fn render_review_panel<T: 'static>(
                         )))
                         .when_some(cb_effort, |el, cb| {
                             el.on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(req) = access_state(this).cycle_slot_effort(&p_effort) {
+                                let allow_max = allow_effort_max(this);
+                                if let Some(req) =
+                                    access_state(this).cycle_slot_effort(&p_effort, allow_max)
+                                {
                                     cb(connection, req);
                                 }
                                 cx.notify();
@@ -829,14 +836,13 @@ mod tests {
         };
 
         let mut state = ReviewSlotsState::default();
-        assert!(!state.allow_effort_max);
         state.apply_status_result(Ok(status));
         assert_eq!(state.slots[0].effort.as_deref(), Some("max"));
 
         let mut seen_disabled = Vec::new();
         for _ in 0..5 {
             let req = state
-                .cycle_slot_effort("claude")
+                .cycle_slot_effort("claude", false)
                 .expect("cycle when disabled");
             seen_disabled.push(req.slots[0].effort.clone());
         }
@@ -846,11 +852,10 @@ mod tests {
                 .any(|effort| effort.as_deref() == Some("max"))
         );
 
-        state.allow_effort_max = true;
         let mut seen_enabled = Vec::new();
         for _ in 0..5 {
             let req = state
-                .cycle_slot_effort("claude")
+                .cycle_slot_effort("claude", true)
                 .expect("cycle when enabled");
             seen_enabled.push(req.slots[0].effort.clone());
         }

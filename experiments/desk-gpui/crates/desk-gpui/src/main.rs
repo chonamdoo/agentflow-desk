@@ -1834,13 +1834,13 @@ struct ProjectDefaultModel {
 
 pub struct DeskApp {
     args: Args,
-    task_pane: Entity<TaskListPane>,
+    pub(crate) task_pane: Entity<TaskListPane>,
     thread_pane: Entity<ThreadPane>,
     inbox_pane: Entity<InboxPane>,
     bots_pane: Entity<BotsPane>,
-    connections_pane: Entity<ConnectionsPane>,
+    pub(crate) connections_pane: Entity<ConnectionsPane>,
     agent_config_pane: Entity<AgentConfigPane>,
-    diff_pane: Entity<DiffPane>,
+    pub(crate) diff_pane: Entity<DiffPane>,
     qa_pane: Entity<QaPane>,
     new_session_modal: Entity<NewSessionModal>,
     connect_wizard_modal: Entity<ConnectWizardModal>,
@@ -1873,10 +1873,10 @@ pub struct DeskApp {
     routine_modal: Entity<RoutineModal>,
     show_routine_modal: bool,
     pending_routine_focus: bool,
-    workflow_modal: Entity<WorkflowModal>,
+    pub(crate) workflow_modal: Entity<WorkflowModal>,
     show_workflow_modal: bool,
     pending_workflow_focus: bool,
-    af_workflow_modal: Entity<AfWorkflowModal>,
+    pub(crate) af_workflow_modal: Entity<AfWorkflowModal>,
     show_af_workflow_modal: bool,
     pending_af_workflow_focus: bool,
     pub af_start_modal: Entity<AfStartTaskModal>,
@@ -1936,8 +1936,8 @@ pub struct DeskApp {
     workflow_target_project_slot: Arc<Mutex<Option<String>>>,
     schedule_default_bot_slot: Arc<Mutex<Option<String>>>,
     schedule_pane: Entity<SchedulePane>,
-    health_studio_pane: Entity<HealthStudioPane>,
-    settings_pane: Entity<SettingsPane>,
+    pub(crate) health_studio_pane: Entity<HealthStudioPane>,
+    pub(crate) settings_pane: Entity<SettingsPane>,
     reports_pane: Entity<ReportsPane>,
     global_search_modal: Entity<GlobalSearchModal>,
     show_global_search_modal: bool,
@@ -1963,7 +1963,7 @@ pub struct DeskApp {
     archived_project_ids: HashSet<String>,
     pub active_project_id: Option<String>,
     orchestrator_session_id: Option<String>,
-    capabilities: Option<desk_protocol::Capabilities>,
+    pub(crate) capabilities: Option<desk_protocol::Capabilities>,
     ensured_orchestrator: bool,
     project_target_epochs: HashMap<String, String>,
     home_mode_active_slot: Arc<AtomicBool>,
@@ -5681,7 +5681,7 @@ impl DeskApp {
         })
     }
 
-    fn handle_backend_msg(
+    pub(crate) fn handle_backend_msg(
         &mut self,
         msg: BackendMsg,
         session_slot: &Arc<Mutex<Option<String>>>,
@@ -5700,6 +5700,12 @@ impl DeskApp {
             self.settings_document_connection
                 .store(u64::MAX, Ordering::Release);
             self.capabilities = None;
+            self.health_studio_pane
+                .update(cx, |pane, cx| pane.set_capabilities(None, cx));
+            self.connections_pane
+                .update(cx, |pane, cx| pane.set_capabilities(None, cx));
+            self.diff_pane
+                .update(cx, |pane, cx| pane.set_capabilities(None, cx));
             self.task_pane
                 .update(cx, |pane, cx| pane.set_capabilities(None, cx));
             self.workflow_modal

@@ -20,8 +20,8 @@ const LONG_REFUSAL_ERR: &str = "https://ci.internal.example.com/projects/platfor
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(AfStartModal, SOURCES;
     "typical", Typical, typical, || sv(&["새 작업 시작", "기본 1단계", "Claude Sonnet 4.5", "시작하기"]), None;
-    "capability-hidden", Typical, capability_hidden, || sv(&["새 작업 시작", "기본 1단계", "Sonnet", "시작하기"]), None;
-    "review-enabled", Typical, review_enabled, || sv(&["새 작업 시작", "Sonnet", "최대", "Haiku", "시작하기"]), None;
+    "capability-hidden", Typical, capability_hidden, || sv(&["새 작업 시작", "기본 1단계", "Sonnet", "시작하기", "!id:af-review-preflight-banner", "!id:af-start-model-source-badge", "!text:최대", "!text:Haiku"]), None;
+    "review-enabled", Typical, review_enabled, || sv(&["새 작업 시작", "Sonnet", "최대", "Haiku", "시작하기", "id:af-review-preflight-banner", "id:af-start-model-source-badge"]), None;
     "loading", Empty, loading, || sv(&["새 작업 시작", "기본 개발 흐름", "버그 수정"]), None;
     "dense", Dense, dense, || sv(&["새 작업 시작", "Claude", "Claude Sonnet 4.5", "높음", "이 실행에서 직접 변경됨"]), None;
     "blocked", Blocked, blocked, || sv(&["새 작업 시작", "실행 구성을 불러오지 못해 새 작업을 시작할 수 없습니다."]), None;
