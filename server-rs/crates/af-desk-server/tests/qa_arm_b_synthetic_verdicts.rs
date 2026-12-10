@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,12 +11,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use af_desk_db::skill_release::SkillReleaseBinding;
 use af_desk_db::{DbError, DeskDb};
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::providers::drivers::TestProviderExecEnv;
 use af_desk_server::routes_batch3::qa_summary_turn::{
     ModelOneShotRequest, ModelOneShotResponse, ProposedQaToolCall, ProviderTextOnlyCapabilities,
     QaSummaryTurnParams, TextOnlyModelExecutor, TextOnlyProviderTarget, UnwiredModelExecutor,
     execute_qa_summary_turn,
 };
-use af_desk_server::server::{ServerState, ShutdownSignals, serve_with_signals};
+use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_skill_bundle::qa_summary::QA_SUMMARY_NOT_RUN_DONE_FOOTER;
 use http::StatusCode;
 use http_body_util::{BodyExt, Full};
@@ -30,7 +33,40 @@ const BOT: &str = "bot-qa";
 const NOT_INVOKED: &str = "미확정 — QA 조회가 수행되지 않았어요";
 const UNAVAILABLE: &str = "미확정 — QA 요청을 조회할 수 없어요";
 const OVERALL_PASS: &str = "전체: PASS";
+const FAKE_CLAUDE_CHILD_ENV: &str = "AFDESK_QA_ARM_B_LIVE_ISOLATION_CHILD";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write_fake_claude_sentinel(bin_dir: &Path, log_path: &Path) {
+    let script_path = bin_dir.join("claude");
+    let escaped_log = log_path.display().to_string().replace('\'', "'\\''");
+    let script = format!("#!/bin/sh\nprintf 'invoked\\n' >> '{escaped_log}'\nexit 1\n");
+    fs::write(&script_path, script).expect("write fake claude");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake claude");
+    }
+}
+
+fn count_sentinel_invocations(log_path: &Path) -> usize {
+    match fs::read_to_string(log_path) {
+        Ok(content) => content
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(err) => panic!("read sentinel log {}: {err}", log_path.display()),
+    }
+}
 
 fn temp_dir(label: &str) -> PathBuf {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -96,8 +132,7 @@ async fn send_json(
 struct Env {
     root: PathBuf,
     port: u16,
-    state: Arc<ServerState>,
-    task: tokio::task::JoinHandle<()>,
+    server: Option<RunningServer>,
     db: Arc<DeskDb>,
     bots_root: PathBuf,
     project_id: String,
@@ -109,16 +144,16 @@ impl Env {
     async fn start(label: &str) -> Self {
         let root = temp_dir(label);
         let data_dir = root.join("data");
+        let empty_bin_dir = root.join("empty-bin");
+        let empty_home_dir = root.join("empty-home");
         fs::create_dir_all(&data_dir).expect("mkdir data");
+        fs::create_dir_all(&empty_bin_dir).expect("mkdir empty-bin");
+        fs::create_dir_all(&empty_home_dir).expect("mkdir empty-home");
         fs::create_dir_all(root.join("repo/.git")).expect("mkdir repo");
         fs::create_dir_all(root.join("repo-other/.git")).expect("mkdir repo-other");
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let port = listener.local_addr().expect("addr").port();
         let cfg = Config {
             host: "127.0.0.1".to_string(),
-            port,
+            port: 0,
             token: TEST_TOKEN.to_string(),
             version: "0.7.10-qa-arm-b".to_string(),
             host_mode: HostMode::Normal,
@@ -134,16 +169,22 @@ impl Env {
             web_dir: None,
             migrations_dir: Some(migrations_dir()),
         };
-        let state = Arc::new(
-            ServerState::from_config(cfg, port, None)
-                .await
-                .expect("from_config"),
-        );
-        let signals = ShutdownSignals::register().expect("signals");
-        let srv_state = Arc::clone(&state);
-        let task = tokio::spawn(async move {
-            let _ = serve_with_signals(listener, srv_state, signals).await;
-        });
+        let server = spawn_server_with_isolated_discovery(
+            cfg,
+            empty_home_dir.clone(),
+            empty_bin_dir.clone(),
+            true,
+        )
+        .await
+        .expect("spawn server");
+        server.set_test_provider_exec_env(Some(TestProviderExecEnv {
+            bin_dir: empty_bin_dir,
+            home_dir: empty_home_dir,
+            child_env: BTreeMap::new(),
+            stripped_env_prefixes: Vec::new(),
+        }));
+        let port = server.port();
+        let state = server.state();
 
         let project_id = create_project(port, &root.join("repo"), "ArmBProj").await;
         let other_project_id = create_project(port, &root.join("repo-other"), "ArmBOther").await;
@@ -212,8 +253,7 @@ impl Env {
         Self {
             root,
             port,
-            state,
-            task,
+            server: Some(server),
             db,
             bots_root,
             project_id,
@@ -308,10 +348,8 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        self.task.abort();
-        if let Some(db) = self.state.db.as_ref() {
-            let _ = db.close();
-        }
+        let _ = self.server.take();
+        let _ = self.db.close();
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -795,14 +833,7 @@ async fn assert_live_routes_blocked(env: &Env, expected_model_calls: u64) {
         assert_eq!(st, StatusCode::CREATED, "{path}: {turn}");
         let text = turn["assistantMessage"]["content"].as_str().expect("text");
         assert_no_success(text);
-        if expected_model_calls == 0 {
-            assert!(text.contains("capability_unavailable"), "{path}: {text}");
-        } else {
-            assert!(
-                text.contains("capability_unavailable") || text.contains("model_unreachable"),
-                "{path}: {text}"
-            );
-        }
+        assert!(text.contains("capability_unavailable"), "{path}: {text}");
         assert_eq!(turn["modelCallsMade"], expected_model_calls, "{path}");
         assert_eq!(turn["assistantMessage"]["toolEvents"], json!([]), "{path}");
     }
@@ -818,8 +849,52 @@ async fn live_routes_without_provider_binding_are_blocked_by_the_targets_gate_be
 
 #[tokio::test]
 async fn live_routes_with_claude_code_binding_reach_the_unwired_executor_and_end_blocked() {
-    let env = Env::start("live-unwired").await;
-    env.bind_claude_code_provider().await;
-    assert_live_routes_blocked(&env, 1).await;
-    env.finish();
+    if std::env::var_os(FAKE_CLAUDE_CHILD_ENV).as_deref() == Some(OsStr::new("1")) {
+        let env = Env::start("live-unwired").await;
+        env.bind_claude_code_provider().await;
+        assert_live_routes_blocked(&env, 1).await;
+        env.finish();
+        return;
+    }
+
+    let guard_root = TempDirGuard(temp_dir("live-unwired-guard"));
+    let fake_bin_dir = guard_root.0.join("fake-bin");
+    let fake_home_dir = guard_root.0.join("fake-home");
+    let log_path = guard_root.0.join("fake-claude.log");
+    fs::create_dir_all(&fake_bin_dir).expect("mkdir fake-bin");
+    fs::create_dir_all(&fake_home_dir).expect("mkdir fake-home");
+    write_fake_claude_sentinel(&fake_bin_dir, &log_path);
+
+    let mut path_entries = vec![fake_bin_dir];
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing));
+    }
+    let guarded_path = std::env::join_paths(&path_entries).expect("join PATH");
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let output = tokio::process::Command::new(&exe)
+        .arg("--exact")
+        .arg("live_routes_with_claude_code_binding_reach_the_unwired_executor_and_end_blocked")
+        .arg("--nocapture")
+        .env(FAKE_CLAUDE_CHILD_ENV, "1")
+        .env("PATH", &guarded_path)
+        .env("HOME", &fake_home_dir)
+        .env_remove("AFDESK_ISOLATED_BIN_DIR")
+        .env_remove("AFDESK_TEST_PROVIDER_BIN")
+        .output()
+        .await
+        .expect("spawn isolated child test");
+
+    let invocations = count_sentinel_invocations(&log_path);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        invocations, 0,
+        "fake claude CLI on PATH must never be invoked (invocations={invocations})\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        output.status.success(),
+        "isolated child test failed (status={:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
 }
