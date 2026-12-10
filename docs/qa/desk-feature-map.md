@@ -142,7 +142,7 @@
 
 ## 10. 정책·안전 약속 원장 (Policy & Safety Promise Ledger, ADR-0035)
 
-`docs/adr/0035-promise-ledger-and-single-policy-function.md` §1·§6.1과 `design/SPEC/CONTRACTS.md` §30의 안전·정책 약속 6건을 기록합니다. 각 줄의 검증 경로는 약속 단계 요청만 적습니다. `effect` 칸 검사는 ADR-0035 §7 12번에 해당합니다.
+`docs/adr/0035-promise-ledger-and-single-policy-function.md` §1·§6.1·§9.1과 `design/SPEC/CONTRACTS.md` §27·§30의 안전·정책 약속 7건을 기록합니다. 각 줄의 검증 경로는 약속 단계 요청만 적습니다. `effect` 칸 검사는 ADR-0035 §7 12번에 해당합니다.
 
 | 기능 | 약속 (단언 / [미단언]) | 검증 경로 | 상태 | effect |
 |---|---|---|---|---|
@@ -151,6 +151,7 @@
 | X03 꺼진 프로바이더와 자동화 (`P3`) | 단언: 설정에서 끈 `codex`의 자동화 실행 요청이 HTTP 409 `provider_disabled`로 거부되고 프로바이더 호출이 0건임(§30.2·§30.4) | `POST /api/automations/{id}/run` (`api:/api/automations`) | `pass` | `X03-provider-off-must-block-automation`, `R07-provider-model-policy-effects` |
 | X04 봇 프로바이더 대체 금지 (`P5`) | 단언: 설정에서 끈 `codex` 봇의 메시지 요청(HTTP 201)이 비동기 종결 상태 `failed`·사유 코드 `provider_disabled`로 끝나고 다른 프로바이더 대체를 포함한 프로바이더 호출이 0건임(§30.2·§30.4) | `POST /api/bots/{botId}/messages` (`api:/api/bots`) | `pass` | `X04-bot-provider-off-must-not-fallback`, `R07-provider-model-policy-effects` |
 | X05 설정 파일 쓰기의 `.git` 보호 (`P8`) | 단언: `PUT /api/agent-config/file`과 `PUT /api/files`의 프로젝트 `.git/config`, `.git/hooks/*`, `.agent-flow/*`, 대소문자 `.GIT/config`, `a/../.git/config`, 심볼릭 링크 경유 쓰기 요청이 모두 HTTP 403 `forbidden_file`로 거부되고 `.git`·`.agent-flow` 파일 및 백업이 생성·변경되지 않으며, 보호 경로를 쓰기 대상으로 삼는 실행 시작 요청은 HTTP 403 `protected_path`로 거부되고 프로바이더 호출이 0건임(§30.2·§30.6) | `PUT /api/agent-config/file` (`api:/api/agent-config/file`), `PUT /api/files` (`api:/api/files`) | `pass` | `X05-agent-config-must-not-write-git-dir`, `R09-reject-and-protected-path-effects` |
+| X06 QA 임대·결속 증거·세션 승인자 (`§27`) | 단언: 임대 없는 QA 보고는 HTTP 409 `lease_required`로 거부되고 시도가 `queued`로 유지되며, `started` 전 `leased` 보고는 HTTP 409 `invalid_attempt_state`, 증거·`appQaRunId` 누락 `PASS`는 `BLOCKED`(`binding_mismatch`)로 강등되고 6고리 결속과 필수 시험 통과가 모두 맞을 때만 `PASS`(`isAfRunDone: false`)·선기록 우선(`409 result_conflict`)을 지키며, QA 승인자는 본문이 아닌 인증 세션(`desktop_owner:*`, `mobile:standard:*`)에서 기록·CAS 멱등(`mobile:readonly` `403 forbidden`)이고 `af` 투영 PR이 있으면 서버가 `commitSha`를 채우고 불일치(`409 commit_sha_mismatch`)·PR 없는 실행(`409 pr_required`)을 차단함(§27.1–§27.5) | `POST /api/qa/requests` (`api:/api/qa/requests`), `POST /api/qa/requests/{requestId}/approve` (`api:/api/qa/requests`), `POST /api/qa-node/jobs/{requestId}/{platform}/{attempt}/report` (`api:/api/qa/requests`) | `pass` | `X06-qa-pass-requires-lease-and-evidence`, `R10-qa-lease-evidence-and-session-approver-effects` |
 | X07 권한 축소·승격 출처·블랙박스 (`P2·P6·P9`) | 단언: 요청 본문 `approvedAutonomy:"full"`과 `mobile:standard` 승격 시도가 세션 권한 `supervised` 이하로 축소되고 무인 승인 질문은 `--permission-mode=dontAsk`로 닫히며, `mobile:standard`의 권한·블랙박스 설정 변경은 HTTP 403 `owner_required`로 거부되고, 소유자·부모 상한과 블랙박스 노드(`<= auto`) 모두 전체 우회 인자(`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`)를 넘기지 않음(§30.2·§30.5) | `POST /api/automations/{id}/run` (`api:/api/automations`), `POST /api/sessions` (`api:/api/sessions`) | `pass` | `X07-elevation-must-not-grant-full`, `R08-autonomy-and-blackbox-policy-effects` |
 
 ---

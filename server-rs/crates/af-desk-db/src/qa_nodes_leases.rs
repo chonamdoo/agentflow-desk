@@ -101,7 +101,10 @@ fn parse_string_vec(raw: Option<&str>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn normalize_platforms_from_value(val: Option<&Value>, default_all: bool) -> Result<Vec<String>, DbError> {
+fn normalize_platforms_from_value(
+    val: Option<&Value>,
+    default_all: bool,
+) -> Result<Vec<String>, DbError> {
     let Some(arr) = val.and_then(Value::as_array) else {
         return Ok(if default_all {
             vec!["android".to_string(), "ios".to_string()]
@@ -283,7 +286,12 @@ pub(crate) fn is_any_qa_node_online_for_request(
     })?;
     for row in rows {
         let (state, plats_raw, proj_raw, last_seen_at, last_seen_mono_ms) = row?;
-        if !is_node_online(&state, last_seen_at.as_deref(), last_seen_mono_ms, current_mono) {
+        if !is_node_online(
+            &state,
+            last_seen_at.as_deref(),
+            last_seen_mono_ms,
+            current_mono,
+        ) {
             continue;
         }
         let node_plats = parse_string_vec(Some(&plats_raw));
@@ -539,7 +547,12 @@ fn resolve_active_node_on_conn(
     ))
 }
 
-fn touch_node_on_conn(conn: &Connection, node_id: &str, now: &str, mono: i64) -> Result<(), DbError> {
+fn touch_node_on_conn(
+    conn: &Connection,
+    node_id: &str,
+    now: &str,
+    mono: i64,
+) -> Result<(), DbError> {
     conn.execute(
         "UPDATE qa_nodes SET last_seen_at = ?1, last_seen_mono_ms = ?2, updated_at = ?1 WHERE node_id = ?3",
         params![now, mono, node_id],
@@ -547,7 +560,16 @@ fn touch_node_on_conn(conn: &Connection, node_id: &str, now: &str, mono: i64) ->
     Ok(())
 }
 
-type AttemptLeaseRow = (String, String, i64, String, Option<String>, Option<String>, Option<String>, Option<String>);
+type AttemptLeaseRow = (
+    String,
+    String,
+    i64,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 fn find_attempt_for_lease_action(
     conn: &Connection,
@@ -742,7 +764,7 @@ fn parse_report_input(input: &Value) -> Result<ParsedReportInput, DbError> {
     };
     let verdict_raw = match input.get("verdict").or_else(|| input.get("status")) {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::String(s)) => Some(normalize_qa_verdict(s)?.to_string()),
         Some(_) => {
             return Err(DbError::InvalidInput {
                 code: "invalid_verdict",
@@ -836,15 +858,9 @@ fn evaluate_binding_and_verdict(
     attempt: i64,
     approved_commit_sha: &str,
     expected_artifact_sha256: Option<&str>,
-    is_leased: bool,
     parsed: &ParsedReportInput,
-) -> Result<BindingEvaluation, DbError> {
-    let requested_verdict = parsed
-        .verdict_raw
-        .as_deref()
-        .map(normalize_qa_verdict)
-        .transpose()?
-        .unwrap_or("PASS");
+) -> BindingEvaluation {
+    let requested_verdict = parsed.verdict_raw.as_deref().unwrap_or("PASS");
 
     let has_evidence_metadata = parsed.built_commit_sha.is_some()
         || parsed.checkout_sha.is_some()
@@ -900,15 +916,15 @@ fn evaluate_binding_and_verdict(
     };
 
     if !has_evidence_metadata {
-        if (is_leased || expected_artifact_sha256.is_some()) && requested_verdict == "PASS" {
-            return Ok(BindingEvaluation {
+        if requested_verdict == "PASS" {
+            return BindingEvaluation {
                 verdict: "BLOCKED".to_string(),
                 code: Some("binding_mismatch".to_string()),
                 reason_code: Some("binding_mismatch".to_string()),
                 normalized_tests,
                 failed_step: parsed.failed_step.clone(),
                 binding_chain: Some(build_chain_json(false)),
-            });
+            };
         }
         let reason_code = match requested_verdict {
             "BLOCKED" => parsed.reason_code.clone(),
@@ -918,14 +934,14 @@ fn evaluate_binding_and_verdict(
                 .or_else(|| Some("interrupted".to_string())),
             _ => parsed.reason_code.clone(),
         };
-        return Ok(BindingEvaluation {
+        return BindingEvaluation {
             verdict: requested_verdict.to_string(),
             code: parsed.code.clone(),
             reason_code,
             normalized_tests,
             failed_step: parsed.failed_step.clone(),
             binding_chain: None,
-        });
+        };
     }
 
     let expected_run_id = format!("dq-{request_id}-{platform}-{attempt}");
@@ -955,10 +971,10 @@ fn evaluate_binding_and_verdict(
         (Some(a), Some(i))
             if is_valid_sha256_hex(a) && is_valid_sha256_hex(i) && a.eq_ignore_ascii_case(i)
     ) && expected_artifact_ok;
-    let run_id_ok = match parsed.app_qa_run_id.as_deref() {
-        None => true,
-        Some(r) => r == expected_run_id,
-    };
+    let run_id_ok = parsed
+        .app_qa_run_id
+        .as_deref()
+        .is_some_and(|r| r == expected_run_id);
     let chain_links_matched = commit_ok && checkout_ok && artifact_ok && run_id_ok;
 
     if matches!(requested_verdict, "BLOCKED" | "unknown") {
@@ -971,37 +987,37 @@ fn evaluate_binding_and_verdict(
                 Some("infra_error".to_string())
             }
         });
-        return Ok(BindingEvaluation {
+        return BindingEvaluation {
             verdict: requested_verdict.to_string(),
             code: parsed.code.clone().or_else(|| reason.clone()),
             reason_code: reason,
             normalized_tests,
             failed_step: parsed.failed_step.clone(),
             binding_chain: Some(build_chain_json(chain_links_matched)),
-        });
+        };
     }
 
     if !chain_links_matched {
-        return Ok(BindingEvaluation {
+        return BindingEvaluation {
             verdict: "BLOCKED".to_string(),
             code: Some("binding_mismatch".to_string()),
             reason_code: Some("binding_mismatch".to_string()),
             normalized_tests,
             failed_step: parsed.failed_step.clone(),
             binding_chain: Some(build_chain_json(false)),
-        });
+        };
     }
 
     let req_ids = parsed.required_test_ids.as_deref().unwrap_or(&[]);
     if req_ids.is_empty() {
-        return Ok(BindingEvaluation {
+        return BindingEvaluation {
             verdict: "BLOCKED".to_string(),
             code: Some("required_missing".to_string()),
             reason_code: Some("required_missing".to_string()),
             normalized_tests,
             failed_step: parsed.failed_step.clone(),
             binding_chain: Some(build_chain_json(false)),
-        });
+        };
     }
 
     let mut test_status_by_id: HashMap<&str, &str> = HashMap::new();
@@ -1018,14 +1034,14 @@ fn evaluate_binding_and_verdict(
     let mut first_blocked: Option<String> = None;
     for req_id in req_ids {
         let Some(st) = test_status_by_id.get(req_id.as_str()).copied() else {
-            return Ok(BindingEvaluation {
+            return BindingEvaluation {
                 verdict: "BLOCKED".to_string(),
                 code: Some("required_missing".to_string()),
                 reason_code: Some("required_missing".to_string()),
                 normalized_tests,
                 failed_step: parsed.failed_step.clone().or_else(|| Some(req_id.clone())),
                 binding_chain: Some(build_chain_json(false)),
-            });
+            };
         };
         if st == "FAIL" && first_failed.is_none() {
             first_failed = Some(req_id.clone());
@@ -1035,14 +1051,17 @@ fn evaluate_binding_and_verdict(
     }
 
     if let Some(failed_id) = first_failed {
-        return Ok(BindingEvaluation {
+        return BindingEvaluation {
             verdict: "FAIL".to_string(),
-            code: parsed.code.clone().or_else(|| Some("test_failed".to_string())),
+            code: parsed
+                .code
+                .clone()
+                .or_else(|| Some("test_failed".to_string())),
             reason_code: parsed.reason_code.clone(),
             normalized_tests,
             failed_step: parsed.failed_step.clone().or(Some(failed_id)),
             binding_chain: Some(build_chain_json(true)),
-        });
+        };
     }
 
     if let Some(blocked_id) = first_blocked {
@@ -1050,35 +1069,38 @@ fn evaluate_binding_and_verdict(
             .reason_code
             .clone()
             .unwrap_or_else(|| "no_report".to_string());
-        return Ok(BindingEvaluation {
+        return BindingEvaluation {
             verdict: "BLOCKED".to_string(),
             code: Some(reason.clone()),
             reason_code: Some(reason),
             normalized_tests,
             failed_step: parsed.failed_step.clone().or(Some(blocked_id)),
             binding_chain: Some(build_chain_json(true)),
-        });
+        };
     }
 
     if requested_verdict == "FAIL" {
-        return Ok(BindingEvaluation {
+        return BindingEvaluation {
             verdict: "FAIL".to_string(),
-            code: parsed.code.clone().or_else(|| Some("test_failed".to_string())),
+            code: parsed
+                .code
+                .clone()
+                .or_else(|| Some("test_failed".to_string())),
             reason_code: parsed.reason_code.clone(),
             normalized_tests,
             failed_step: parsed.failed_step.clone(),
             binding_chain: Some(build_chain_json(true)),
-        });
+        };
     }
 
-    Ok(BindingEvaluation {
+    BindingEvaluation {
         verdict: "PASS".to_string(),
         code: parsed.code.clone(),
         reason_code: None,
         normalized_tests,
         failed_step: parsed.failed_step.clone(),
         binding_chain: Some(build_chain_json(true)),
-    })
+    }
 }
 
 impl DeskDb {
@@ -1239,7 +1261,10 @@ impl DeskDb {
     }
 
     /// Sweeps expired QA leases at an explicit monotonic timestamp (useful for deterministic tests).
-    pub fn sweep_expired_qa_leases_at(&self, current_mono_ms: i64) -> Result<(usize, usize), DbError> {
+    pub fn sweep_expired_qa_leases_at(
+        &self,
+        current_mono_ms: i64,
+    ) -> Result<(usize, usize), DbError> {
         self.with_conn(|conn| sweep_expired_qa_leases_on_conn(conn, current_mono_ms))
     }
 
@@ -1866,6 +1891,12 @@ impl DeskDb {
                     parsed.node_id.as_deref(),
                     true,
                 )?;
+                if parsed.lease_id.is_none() {
+                    return Err(DbError::Conflict {
+                        code: "lease_required",
+                        message: "QA attempt report requires an active lease".to_string(),
+                    });
+                }
                 let (rid, plat, att, state, active_lid, owner_node, _, existing_result_sha) = row;
                 if parsed.body_request_id.as_deref().is_some_and(|r| r != rid)
                     || parsed.body_platform.as_deref().is_some_and(|p| p != plat)
@@ -1884,9 +1915,7 @@ impl DeskDb {
                         message: "QA attempt is already cancelled".to_string(),
                     });
                 }
-                if parsed.lease_id.is_some()
-                    && !matches!(state.as_str(), "running" | "unknown" | "reported")
-                {
+                if !matches!(state.as_str(), "running" | "unknown" | "reported") {
                     return Err(DbError::Conflict {
                         code: "invalid_attempt_state",
                         message: format!(
@@ -1909,7 +1938,6 @@ impl DeskDb {
                 )?;
                 let expected_artifact_sha256 =
                     extract_expected_artifact_for_platform(&expected_artifacts_json, &plat);
-                let is_leased = parsed.lease_id.is_some();
 
                 let BindingEvaluation {
                     verdict: final_verdict,
@@ -1924,9 +1952,8 @@ impl DeskDb {
                     att,
                     &commit_sha,
                     expected_artifact_sha256.as_deref(),
-                    is_leased,
                     &parsed,
-                )?;
+                );
 
                 let digest_payload = json!({
                     "requestId": rid,
@@ -1949,9 +1976,7 @@ impl DeskDb {
                     .clone()
                     .unwrap_or_else(|| sha256_lower_hex(digest_payload.to_string().as_bytes()));
 
-                let enforce_first_wins =
-                    has_evidence_metadata || parsed.lease_id.is_some();
-                if enforce_first_wins && let Some(prev_sha) = existing_result_sha.as_deref() {
+                if let Some(prev_sha) = existing_result_sha.as_deref() {
                     if prev_sha == computed_result_sha {
                         if let Some(nid) = owner_node.as_deref() {
                             touch_node_on_conn(tx, nid, &now, mono)?;

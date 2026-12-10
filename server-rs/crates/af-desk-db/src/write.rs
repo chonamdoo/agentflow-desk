@@ -2848,11 +2848,13 @@ impl DeskDb {
                     });
                 }
 
-                tx.execute(
-                    "UPDATE qa_requests SET state = 'approved', approved_by = ?1, approved_at = ?2, updated_at = ?2
-                     WHERE request_id = ?3",
-                    params![approver, now, rid],
-                )?;
+                if state == "draft" {
+                    tx.execute(
+                        "UPDATE qa_requests SET state = 'approved', approved_by = ?1, approved_at = ?2, updated_at = ?2
+                         WHERE request_id = ?3 AND state = 'draft'",
+                        params![approver, now, rid],
+                    )?;
+                }
                 let platforms: Vec<String> = serde_json::from_str(&platforms_json)
                     .unwrap_or_else(|_| vec!["android".to_string()]);
                 for pstr in platforms {
@@ -3261,6 +3263,13 @@ fn parse_expected_artifacts(
     Ok(out)
 }
 
+pub fn is_valid_qa_commit_sha(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    (7..=64).contains(&trimmed.len())
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        && !trimmed.bytes().all(|b| b == b'0')
+}
+
 fn parse_qa_request_params(input: &Value) -> Result<QaRequestCreateParams, DbError> {
     let request_id = input
         .get("requestId")
@@ -3300,10 +3309,7 @@ fn parse_qa_request_params(input: &Value) -> Result<QaRequestCreateParams, DbErr
             code: "invalid_request",
             message: "commitSha is required and must be a non-zero git commit SHA".to_string(),
         })?;
-    if !(7..=64).contains(&commit_sha_raw.len())
-        || !commit_sha_raw.bytes().all(|b| b.is_ascii_hexdigit())
-        || commit_sha_raw.bytes().all(|b| b == b'0')
-    {
+    if !is_valid_qa_commit_sha(commit_sha_raw) {
         return Err(DbError::InvalidInput {
             code: "invalid_request",
             message: "commitSha must be a 7-64 char non-zero hex git commit SHA".to_string(),

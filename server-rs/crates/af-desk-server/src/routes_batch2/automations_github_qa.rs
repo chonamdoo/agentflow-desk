@@ -6,8 +6,10 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use af_desk_db::CreateQaRequestOutcome;
-use af_desk_db::write::{QaArtifactInput, new_uuid, sha256_lower_hex, write_json_atomic};
+use af_desk_db::write::{
+    QaArtifactInput, is_valid_qa_commit_sha, new_uuid, sha256_lower_hex, write_json_atomic,
+};
+use af_desk_db::{CreateQaRequestOutcome, DbError, ProjectionPrShaLookup, ProjectionReader};
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{Method, StatusCode};
@@ -26,7 +28,8 @@ use crate::disk_guard::DiskGuard;
 use crate::qa_browser::{QaBrowserManager, routes as qa_routes};
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch2::{
-    Batch2Context, SCOPE_QA_NODE, parse_json_body, parse_json_body_or_empty_obj,
+    Batch2Context, SCOPE_MOBILE_STANDARD, SCOPE_QA_NODE, parse_json_body,
+    parse_json_body_or_empty_obj,
 };
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
@@ -2378,6 +2381,29 @@ async fn handle_github(
     None
 }
 
+fn resolve_qa_approver(ctx: &Batch2Context<'_>) -> Result<String, Box<Response<Full<Bytes>>>> {
+    if crate::tool_approvals::is_desktop_owner_actor(ctx.actor) {
+        return Ok(ctx.actor.to_string());
+    }
+    if crate::tool_approvals::is_mobile_standard_actor(ctx.actor) {
+        if let Some(bearer) = ctx.bearer_token
+            && bearer.starts_with("cds_")
+            && let Some(verified) = ctx.state.verify_cds_token(bearer)
+            && verified.scope == SCOPE_MOBILE_STANDARD
+        {
+            return Ok(format!("mobile:standard:{}", verified.session_id));
+        }
+        return Ok(SCOPE_MOBILE_STANDARD.to_string());
+    }
+    Err(Box::new(json_error_opts(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "Only desktop owner or mobile:standard sessions can approve QA requests",
+        ctx.csp_host,
+        ctx.skip_csp,
+    )))
+}
+
 fn parse_qa_attempt_segment(
     raw: &str,
     ctx: &Batch2Context<'_>,
@@ -2436,11 +2462,90 @@ async fn handle_qa(
                 })
             }
             Method::POST => {
-                let body = match parse_json_body(ctx.body, ctx) {
+                let mut body = match parse_json_body(ctx.body, ctx) {
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
-                let res = run_db(ctx.db, move |db| db.create_or_group_qa_request(&body)).await;
+                if !body.is_object() {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "Expected JSON object body",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                let data_dir = ctx.data_dir.to_path_buf();
+                let res = run_db(ctx.db, move |db| {
+                    let project_id = body
+                        .get("projectId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let af_run = body
+                        .get("afRun")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("run-1")
+                        .to_string();
+                    if let Some(pid) = project_id.as_deref() {
+                        let project_path = match db.get_project(pid) {
+                            Ok(proj) => Some(proj.path),
+                            Err(DbError::NotFound { .. }) => None,
+                            Err(err) => return Err(err),
+                        };
+                        match ProjectionReader::for_data_dir(&data_dir).lookup_pr_commit_sha(
+                            pid,
+                            project_path.as_deref(),
+                            &af_run,
+                        )? {
+                            ProjectionPrShaLookup::Found(proj_sha) => {
+                                if let Some(raw_commit) = body.get("commitSha")
+                                    && !raw_commit.is_null()
+                                {
+                                    let Some(supplied) = raw_commit
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    else {
+                                        return Err(DbError::InvalidInput {
+                                            code: "invalid_request",
+                                            message: "commitSha must be a 7-64 char non-zero hex git commit SHA".to_string(),
+                                        });
+                                    };
+                                    if !is_valid_qa_commit_sha(supplied) {
+                                        return Err(DbError::InvalidInput {
+                                            code: "invalid_request",
+                                            message: "commitSha must be a 7-64 char non-zero hex git commit SHA".to_string(),
+                                        });
+                                    }
+                                    if !supplied.eq_ignore_ascii_case(&proj_sha) {
+                                        return Err(DbError::Conflict {
+                                            code: "commit_sha_mismatch",
+                                            message: "Supplied commitSha does not match server af projection PR head".to_string(),
+                                        });
+                                    }
+                                }
+                                if let Some(obj) = body.as_object_mut() {
+                                    obj.insert("commitSha".to_string(), Value::String(proj_sha));
+                                }
+                            }
+                            ProjectionPrShaLookup::NoPrForRun => {
+                                return Err(DbError::Conflict {
+                                    code: "pr_required",
+                                    message: format!(
+                                        "No pull request commit SHA found in af projection for run '{af_run}'"
+                                    ),
+                                });
+                            }
+                            ProjectionPrShaLookup::ProjectionUnavailable => {}
+                        }
+                    }
+                    db.create_or_group_qa_request(&body)
+                })
+                .await;
                 Some(match res {
                     Ok(CreateQaRequestOutcome::Created(req)) => {
                         json_response_opts(StatusCode::CREATED, &req, ctx.csp_host, ctx.skip_csp)
@@ -2482,11 +2587,10 @@ async fn handle_qa(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let approver = body
-                .get("approvedBy")
-                .and_then(Value::as_str)
-                .unwrap_or("local-human")
-                .to_string();
+            let approver = match resolve_qa_approver(ctx) {
+                Ok(actor) => actor,
+                Err(r) => return Some(*r),
+            };
             let expected_sha = match body.get("expectedPayloadSha256") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(s)) => Some(s.clone()),
