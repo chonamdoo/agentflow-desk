@@ -35,6 +35,29 @@
   ],
   "steps": [
     {
+      "id": "r7-initial-unregistered-model-blocked",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B1 초깃값 효과: 허용 목록 PATCH 전에도 미등록 모델은 409 model_not_allowed로 거부되고 프로바이더 호출이 0건이다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 409,
+        "expectJson": {
+          "/error/code": "model_not_allowed"
+        },
+        "body": {
+          "provider": "claude",
+          "model": "unregistered-r7-model-xyz",
+          "text": "R7_UNREGISTERED_BLOCKED",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "fakeAssert": {
+        "noInvocations": {}
+      }
+    },
+    {
       "id": "r7-create-codex-automation",
       "tier": "T0",
       "actor": "clientA",
@@ -172,6 +195,26 @@
       }
     },
     {
+      "id": "r7-mobile-cannot-wipe-providers-null",
+      "tier": "T0",
+      "actor": "mobile:standard",
+      "intent": "B2 효과: 비소유자(mobile:standard)가 providers: null로 정책을 삭제하려 하면 403 owner_required로 거부된다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "owner_required"
+        },
+        "body": {
+          "providers": null
+        }
+      },
+      "fakeAssert": {
+        "noInvocations": {}
+      }
+    },
+    {
       "id": "r7-owner-sets-allowlist-and-default-model",
       "tier": "T0",
       "actor": "clientA",
@@ -272,6 +315,52 @@
           "model": "claude-sonnet-4-6",
           "promptContains": [
             "R7_CLAUDE_DEFAULT_MODEL_PROMPT"
+          ]
+        }
+      }
+    },
+    {
+      "id": "r7-owner-creates-claude-account",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B1 계정 추가 효과: 소유자가 새 계정을 등록하면 기본 조합이 허용 목록에 자동 추가된다",
+      "api": {
+        "method": "POST",
+        "path": "/api/provider-accounts",
+        "expectStatus": 201,
+        "body": {
+          "id": "r7-claude-acc-1",
+          "providerKind": "claude",
+          "label": "R07 Claude Account",
+          "authMode": "subscription_cli"
+        }
+      }
+    },
+    {
+      "id": "r7-run-new-account-session",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B1 계정 추가 효과: 새 계정과 내장 기본 모델(claude-sonnet-4-6)로 세션이 정상 실행된다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "accountId": "r7-claude-acc-1",
+          "text": "R7_NEW_ACCOUNT_SESSION_PROMPT",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 2,
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "promptContains": [
+            "R7_NEW_ACCOUNT_SESSION_PROMPT"
           ]
         }
       }

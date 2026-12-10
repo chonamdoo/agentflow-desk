@@ -865,10 +865,17 @@ pub fn resolve_bot_provider(
     resolve_bot_provider_with(db, pref, &disabled)
 }
 
-pub fn resolve_bot_provider_with(
+pub fn resolve_bot_provider_target(
+    db: &DeskDb,
+    bot_id: &str,
+) -> Result<(String, Option<String>, Option<String>), DbError> {
+    let pref = db.get_bot_provider_preference(bot_id)?.unwrap_or_default();
+    resolve_bot_provider_target_with(db, pref)
+}
+
+fn resolve_bot_provider_target_with(
     db: &DeskDb,
     pref: BotProviderPreference,
-    disabled: &[String],
 ) -> Result<(String, Option<String>, Option<String>), DbError> {
     let requested = pref
         .harness
@@ -877,12 +884,10 @@ pub fn resolve_bot_provider_with(
         .filter(|harness| !harness.is_empty())
         .map(str::to_ascii_lowercase);
     if let Some(raw) = requested.as_deref() {
-        let provider = SupportedProvider::from_id(raw).map_err(|_| DbError::Conflict {
-            code: "provider_disabled",
-            message: format!("Provider '{raw}' is not supported or disabled."),
+        let provider = SupportedProvider::from_id(raw).map_err(|_| DbError::InvalidInput {
+            code: "unknown_provider",
+            message: format!("Unknown provider '{raw}'"),
         })?;
-        af_protocol::policy::provider_decision(provider.id(), disabled)
-            .map_err(crate::policy_shadow::stop_deny_db_error)?;
         return Ok((provider.id().to_owned(), pref.model, pref.account_id));
     }
     if let Some(ref aid) = pref.account_id
@@ -890,12 +895,11 @@ pub fn resolve_bot_provider_with(
         && let Some(kind) = acct.get("providerKind").and_then(Value::as_str)
     {
         let normalized = normalize_provider_id(&kind.trim().to_ascii_lowercase()).to_string();
-        let provider = SupportedProvider::from_id(&normalized).map_err(|_| DbError::Conflict {
-            code: "provider_disabled",
-            message: format!("Provider '{normalized}' is not supported or disabled."),
-        })?;
-        af_protocol::policy::provider_decision(provider.id(), disabled)
-            .map_err(crate::policy_shadow::stop_deny_db_error)?;
+        let provider =
+            SupportedProvider::from_id(&normalized).map_err(|_| DbError::InvalidInput {
+                code: "unknown_provider",
+                message: format!("Unknown provider '{normalized}'"),
+            })?;
         return Ok((provider.id().to_owned(), pref.model, Some(aid.clone())));
     }
     let default_provider = db
@@ -906,13 +910,22 @@ pub fn resolve_bot_provider_with(
         })
         .unwrap_or_else(|| SupportedProvider::Claude.id().to_string());
     let provider =
-        SupportedProvider::from_id(&default_provider).map_err(|_| DbError::Conflict {
-            code: "provider_disabled",
-            message: format!("Provider '{default_provider}' is not supported or disabled."),
+        SupportedProvider::from_id(&default_provider).map_err(|_| DbError::InvalidInput {
+            code: "unknown_provider",
+            message: format!("Unknown provider '{default_provider}'"),
         })?;
-    af_protocol::policy::provider_decision(provider.id(), disabled)
-        .map_err(crate::policy_shadow::stop_deny_db_error)?;
     Ok((provider.id().to_owned(), pref.model, pref.account_id))
+}
+
+pub fn resolve_bot_provider_with(
+    db: &DeskDb,
+    pref: BotProviderPreference,
+    disabled: &[String],
+) -> Result<(String, Option<String>, Option<String>), DbError> {
+    let (provider_id, model, account_id) = resolve_bot_provider_target_with(db, pref)?;
+    af_protocol::policy::provider_decision(&provider_id, disabled)
+        .map_err(crate::policy_shadow::stop_deny_db_error)?;
+    Ok((provider_id, model, account_id))
 }
 
 pub fn bot_turn_context_for_direct_body(bot: &Value, body: &Value) -> BotTurnContext {
@@ -5804,10 +5817,52 @@ async fn run_single_subagent_task(
                     if !pool.claim_candidate(&mut cursor, &candidate) {
                         continue;
                     }
+                    let mut backup_slot = candidate.clone();
+                    if backup_slot.model.is_none() {
+                        backup_slot.model = used_model.clone();
+                    }
+                    if backup_slot.model != used_model {
+                        continue;
+                    }
+                    let Some(backup_acc_id) = backup_slot.account_id.clone() else {
+                        continue;
+                    };
+                    let policy_data_dir = runtime.data_dir.clone();
+                    let policy_host_mode = runtime.state.current_host_mode();
+                    let policy_bot_id = turn.bot_id().to_owned();
+                    let policy_provider = used_provider.clone();
+                    let policy_model = used_model.clone();
+                    let policy_primary_acc = eff.clone();
+                    let policy_backup_acc = backup_acc_id.clone();
+                    let backup_policy = run_db(&runtime.db, move |db| {
+                        let bot_paused =
+                            crate::policy_shadow::is_bot_scope_paused(db, &policy_bot_id);
+                        Ok(crate::policy_shadow::enforce_provider_policy(
+                            crate::policy_shadow::ProviderPolicyParams {
+                                db,
+                                data_dir: &policy_data_dir,
+                                host_mode: policy_host_mode,
+                                scope_paused: bot_paused,
+                                project_paused: false,
+                                requested_provider: &policy_provider,
+                                requested_model: policy_model.as_deref(),
+                                requested_account: policy_primary_acc.as_deref(),
+                                account_ready: false,
+                                backup_accounts: vec![af_protocol::policy::AccountCandidate {
+                                    account: policy_backup_acc,
+                                    ready: true,
+                                }],
+                            },
+                        ))
+                    })
+                    .await;
+                    if !matches!(backup_policy, Ok(Ok(_))) {
+                        continue;
+                    }
                     let Ok(mut backup_cli) = resolve_cli_for_slot(
                         runtime,
                         turn,
-                        &candidate,
+                        &backup_slot,
                         SlotCliContext {
                             context: None,
                             instructions: base_instructions.clone(),
@@ -7347,6 +7402,26 @@ mod tests {
             resolve_bot_provider(&db, "drill").ok(),
             Some(("claude".to_string(), None, None))
         );
+        db.patch_settings_json(&dir, &json!({"providers": {"default": "codex"}}))
+            .expect("set default provider to codex");
+        assert_eq!(
+            resolve_bot_provider(&db, "drill").ok(),
+            Some(("codex".to_string(), None, None))
+        );
+        db.patch_settings_json(&dir, &json!({"providers": {"disabled": ["codex"]}}))
+            .expect("disable default provider codex");
+        assert!(matches!(
+            resolve_bot_provider(&db, "drill"),
+            Err(DbError::Conflict {
+                code: "provider_disabled",
+                ..
+            })
+        ));
+        db.patch_settings_json(
+            &dir,
+            &json!({"providers": {"default": "claude", "disabled": []}}),
+        )
+        .expect("restore default provider");
 
         assert_eq!(
             db.get_bot_execution_mode("drill").expect("mode"),
@@ -8487,7 +8562,6 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 )
                 .is_empty()
         );
-        let _ = (&mut agy_same_pool, &mut pool);
     }
 
     #[test]

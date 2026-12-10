@@ -1038,10 +1038,10 @@ fn build_automation_prompt(auto: &AutomationRecord, trigger_context: Option<&Val
     }
 }
 
-fn resolve_automation_provider(auto: &AutomationRecord) -> String {
+fn resolve_automation_provider(auto: &AutomationRecord, settings: &Value) -> String {
     jstr(&auto.action, "provider")
-        .unwrap_or("claude")
-        .to_string()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| crate::policy_shadow::read_default_provider_from_settings(settings))
 }
 
 pub async fn execute_manual_automation_run(
@@ -1115,7 +1115,7 @@ pub async fn execute_manual_automation_run(
                     Some(pid) => db.is_automation_project_paused(&auto.id, pid)?,
                     None => false,
                 };
-                let resolved_provider = resolve_automation_provider(&auto);
+                let resolved_provider = resolve_automation_provider(&auto, &settings);
                 let requested_model = jstr(&auto.action, "model").map(ToString::to_string);
                 let requested_account = jstr(&auto.action, "accountId").map(ToString::to_string);
                 let policy_resolved = match crate::policy_shadow::enforce_provider_policy(
@@ -1311,7 +1311,7 @@ async fn execute_automation_run_inner(
             Some(pid) => db.is_automation_project_paused(&auto.id, pid)?,
             None => false,
         };
-        let resolved_provider = resolve_automation_provider(&auto);
+        let resolved_provider = resolve_automation_provider(&auto, &settings);
         let requested_model = jstr(&auto.action, "model").map(ToString::to_string);
         let requested_account = jstr(&auto.action, "accountId").map(ToString::to_string);
         let policy_resolved = match crate::policy_shadow::enforce_provider_policy(

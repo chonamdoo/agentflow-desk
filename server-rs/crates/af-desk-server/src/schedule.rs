@@ -2650,20 +2650,14 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                 .and_then(Value::as_str)
                 .unwrap_or(&bid_req)
                 .to_string();
-            let (pref_harness, pref_model, pref_account, bot_paused) =
-                crate::policy_shadow::bot_requested_harness_and_model(db, &bid);
+            let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bid);
+            let (req_provider, pref_model, pref_account) =
+                crate::bot_chat_runner::resolve_bot_provider_target(db, &bid)?;
             let routine = find_owned_bot_routine(db, &bid, &rid_req)?;
             let resolved_rid = routine["routineId"]
                 .as_str()
                 .unwrap_or(&rid_req)
                 .to_string();
-            let default_provider = crate::policy_shadow::read_default_provider_from_settings(
-                &af_desk_db::read_settings_json(&data_dir_dispatch),
-            );
-            let req_provider = pref_harness
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&default_provider);
             if let Err(reason) = crate::policy_shadow::enforce_provider_policy(
                 crate::policy_shadow::ProviderPolicyParams {
                     db,
@@ -2671,7 +2665,7 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                     host_mode: host_mode_dispatch,
                     scope_paused: bot_paused,
                     project_paused: false,
-                    requested_provider: req_provider,
+                    requested_provider: &req_provider,
                     requested_model: pref_model.as_deref(),
                     requested_account: pref_account.as_deref(),
                     account_ready: true,

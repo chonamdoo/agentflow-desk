@@ -3099,47 +3099,55 @@ async fn run_room_deep_drill_entry_pass1(
     let estop_epoch = params.estop_epoch;
     let bot_id = bot["botId"].as_str().unwrap_or_default().to_string();
     let bot_id_for_db = bot_id.clone();
-    let Ok(RoomBotDbResolution {
-        provider: raw_provider,
-        model: raw_model,
-        account_id,
-        effort,
-        instructions,
-    }) = run_db(&runtime.db, move |db| {
-        resolve_room_bot_execution_context(db, &bot_id_for_db)
+    let dd_data_dir = runtime.data_dir.clone();
+    let dd_host_mode = runtime.state.current_host_mode();
+    let dd_resolved = run_db(&runtime.db, move |db| {
+        let ctx = resolve_room_bot_execution_context(db, &bot_id_for_db)?;
+        let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bot_id_for_db);
+        let policy_result = crate::policy_shadow::enforce_provider_policy(
+            crate::policy_shadow::ProviderPolicyParams {
+                db,
+                data_dir: &dd_data_dir,
+                host_mode: dd_host_mode,
+                scope_paused: bot_paused,
+                project_paused: false,
+                requested_provider: &ctx.provider,
+                requested_model: ctx.model.as_deref(),
+                requested_account: ctx.account_id.as_deref(),
+                account_ready: true,
+                backup_accounts: Vec::new(),
+            },
+        );
+        Ok((ctx, policy_result))
     })
-    .await
+    .await;
+    let Ok((
+        RoomBotDbResolution {
+            provider: raw_provider,
+            model: _,
+            account_id,
+            effort,
+            instructions,
+        },
+        policy_result,
+    )) = dd_resolved
     else {
         return DeepDrillEntryOutcome::Completed {
             rewritten_prompt: None,
             tokens_used: 0,
         };
     };
+    let model = match policy_result {
+        Ok(resolved) => crate::policy_shadow::resolved_model_for_cli(&resolved),
+        Err(reason) => {
+            return DeepDrillEntryOutcome::Stopped(StopTrigger::Policy(reason));
+        }
+    };
     let Ok(provider) = SupportedProvider::from_id(&raw_provider) else {
         return DeepDrillEntryOutcome::Completed {
             rewritten_prompt: None,
             tokens_used: 0,
         };
-    };
-    let dd_settings = af_desk_db::read_settings_json(&runtime.data_dir);
-    let dd_disabled = af_desk_db::read_disabled_providers(&runtime.data_dir);
-    let dd_model_input = crate::policy_shadow::build_model_resolution_input(
-        &dd_settings,
-        &dd_disabled,
-        provider.id(),
-        raw_model.as_deref(),
-        account_id.as_deref(),
-        true,
-        Vec::new(),
-    );
-    let model = match af_protocol::policy::resolve_model(&dd_model_input) {
-        Ok(resolved) => crate::policy_shadow::resolved_model_for_cli(&resolved),
-        Err(_) => {
-            return DeepDrillEntryOutcome::Completed {
-                rewritten_prompt: None,
-                tokens_used: 0,
-            };
-        }
     };
     let Ok(room_cwd) =
         crate::workspace_isolation::ensure_room_workspace_dir(&runtime.data_dir, &snapshot.room_id)
@@ -4914,6 +4922,13 @@ mod tests {
             clear_inherited_env: false,
             test_exec_env: None,
         };
+        db.create_provider_account(&json!({
+            "id": "acct-1",
+            "providerKind": "claude",
+            "label": "Acct 1",
+            "authMode": "subscription_cli"
+        }))
+        .expect("create acct-1");
         let budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
         let account_env = AccountRuntimeEnv::default();
         let params = RoomCliRunParams {

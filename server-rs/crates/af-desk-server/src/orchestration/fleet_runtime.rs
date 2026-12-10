@@ -860,9 +860,18 @@ mod tests {
         );
     }
 
-    #[derive(Default)]
     struct RecordingPort {
+        session_id: String,
         deliveries: std::sync::Mutex<Vec<(String, WakeProvenance, bool, String)>>,
+    }
+
+    impl RecordingPort {
+        fn new(session_id: String) -> Self {
+            Self {
+                session_id,
+                deliveries: std::sync::Mutex::new(Vec::new()),
+            }
+        }
     }
 
     impl RoleWakePort for RecordingPort {
@@ -870,9 +879,9 @@ mod tests {
 
         fn ensure_role_session(
             &self,
-            target: &RoleTarget,
+            _target: &RoleTarget,
         ) -> impl Future<Output = Result<String, Self::Error>> + Send {
-            let id = format!("session-{}", target.project_id().unwrap_or("home"));
+            let id = self.session_id.clone();
             async move { Ok(id) }
         }
 
@@ -900,24 +909,34 @@ mod tests {
         }
     }
 
-    fn db_with_pm(project_name: &str) -> (Arc<DeskDb>, String) {
-        let db = Arc::new(
-            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
-        );
+    fn db_with_pm(project_name: &str) -> (Arc<DeskDb>, String, String) {
         let dir = std::env::temp_dir().join(format!(
             "af-fleet-notice-{project_name}-{}",
-            std::process::id()
+            uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&dir).expect("dir");
+        let db = Arc::new(
+            DeskDb::open(
+                &dir.join("agentflow.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("db"),
+        );
         let (record, _) = db
             .create_project(&serde_json::json!({
                 "name": project_name,
                 "path": dir.to_string_lossy(),
             }))
             .expect("project");
-        db.ensure_role_session_with_archived("pm", Some(&record.id), false, &serde_json::json!({}))
+        let (pm_session, _, _) = db
+            .ensure_role_session_with_archived(
+                "pm",
+                Some(&record.id),
+                false,
+                &serde_json::json!({}),
+            )
             .expect("pm session");
-        (db, record.id)
+        (db, record.id, pm_session.id)
     }
 
     fn notice_wake(project_id: &str) -> CoalescedWake {
@@ -936,8 +955,8 @@ mod tests {
 
     #[tokio::test]
     async fn coalesced_notices_reach_only_existing_project_pms_as_transition_notices() {
-        let (db, project_id) = db_with_pm("notice-pm");
-        let port = RecordingPort::default();
+        let (db, project_id, pm_session_id) = db_with_pm("notice-pm");
+        let port = RecordingPort::new(pm_session_id.clone());
         let delivered = deliver_transition_notices(
             &port,
             &db,
@@ -947,7 +966,7 @@ mod tests {
         assert_eq!(delivered, 1);
         let deliveries = port.deliveries.lock().unwrap();
         assert_eq!(deliveries.len(), 1);
-        assert_eq!(deliveries[0].0, format!("session-{project_id}"));
+        assert_eq!(deliveries[0].0, pm_session_id);
         assert_eq!(deliveries[0].1, WakeProvenance::TransitionNotice);
         assert!(!deliveries[0].2);
         assert!(deliveries[0].3.contains("r-1 -> conflict"));
@@ -955,9 +974,9 @@ mod tests {
 
     #[tokio::test]
     async fn coalesced_notices_are_refused_while_estop_is_active() {
-        let (db, project_id) = db_with_pm("notice-estop");
+        let (db, project_id, pm_session_id) = db_with_pm("notice-estop");
         db.set_estop(true).expect("estop");
-        let port = RecordingPort::default();
+        let port = RecordingPort::new(pm_session_id);
         let delivered =
             deliver_transition_notices(&port, &db, vec![notice_wake(&project_id)]).await;
         assert_eq!(delivered, 0);

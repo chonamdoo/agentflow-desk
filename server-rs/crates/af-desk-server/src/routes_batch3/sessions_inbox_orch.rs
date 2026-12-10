@@ -2143,26 +2143,26 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
         let source = db.get_session(&sid_create)?;
         let norm_provider = normalize_session_provider_id(&source.provider)
             .unwrap_or_else(|| source.provider.clone());
-        let policy_resolved = crate::policy_shadow::enforce_provider_policy(
-            crate::policy_shadow::ProviderPolicyParams {
-                db,
-                data_dir: &data_dir_side,
-                host_mode: if question_for_create.is_some() {
-                    host_mode_side
-                } else {
-                    af_protocol::host_mode::HostMode::Normal
+        let norm_provider = if question_for_create.is_some() {
+            let policy_resolved = crate::policy_shadow::enforce_provider_policy(
+                crate::policy_shadow::ProviderPolicyParams {
+                    db,
+                    data_dir: &data_dir_side,
+                    host_mode: host_mode_side,
+                    scope_paused: false,
+                    project_paused: false,
+                    requested_provider: &norm_provider,
+                    requested_model: source.model.as_deref(),
+                    requested_account: source.account_id.as_deref(),
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
                 },
-                scope_paused: false,
-                project_paused: false,
-                requested_provider: &norm_provider,
-                requested_model: source.model.as_deref(),
-                requested_account: source.account_id.as_deref(),
-                account_ready: true,
-                backup_accounts: Vec::new(),
-            },
-        )
-        .map_err(crate::policy_shadow::stop_deny_db_error)?;
-        let norm_provider = policy_resolved.provider;
+            )
+            .map_err(crate::policy_shadow::stop_deny_db_error)?;
+            policy_resolved.provider
+        } else {
+            norm_provider
+        };
         if crate::providers::is_agy_read_only_session_input(
             &norm_provider,
             "agent",

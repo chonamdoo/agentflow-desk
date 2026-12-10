@@ -275,7 +275,38 @@
           "/error/code": "provider_disabled"
         },
         "body": {}
+      }
+    },
+    {
+      "id": "r5-codex-settle-barrier",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "꺼진 codex 봇·자동화 이후 정상 세션 턴 WS 정착 대기로 비동기 그림자 기록을 정착시킨 뒤 불일치 0건을 단언한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "text": "R5_CODEX_SETTLE_BARRIER",
+          "cwd": "$REPO_MAIN"
+        }
       },
+      "save": {
+        "codex_barrier_sid": "/sessionId"
+      },
+      "wsAssert": [
+        {
+          "client": "clientB",
+          "eventType": "agent.turn.completed",
+          "withinMs": 5000,
+          "payloadEq": {
+            "sessionId": "$VAR_CODEX_BARRIER_SID"
+          }
+        }
+      ],
       "dbAssert": [
         {
           "table": "events",
@@ -418,6 +449,56 @@
           "active": false
         }
       }
+    },
+    {
+      "id": "r5-final-settle-barrier",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "전체 정지 해제 후 정상 세션 턴 WS 정착 대기로 모든 비동기 그림자 기록을 정착시킨 뒤 불일치 0건을 최종 단언한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "text": "R5_FINAL_SETTLE_BARRIER",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "final_barrier_sid": "/sessionId"
+      },
+      "wsAssert": [
+        {
+          "client": "clientB",
+          "eventType": "agent.turn.completed",
+          "withinMs": 5000,
+          "payloadEq": {
+            "sessionId": "$VAR_FINAL_BARRIER_SID"
+          }
+        }
+      ],
+      "dbAssert": [
+        {
+          "table": "events",
+          "where": {
+            "type": "policy.shadow_mismatch",
+            "session_id": null
+          },
+          "minRows": 0,
+          "maxRows": 0
+        },
+        {
+          "table": "events",
+          "where": {
+            "type": "policy.shadow_mismatch"
+          },
+          "minRows": 0,
+          "maxRows": 0
+        }
+      ]
     }
   ]
 }

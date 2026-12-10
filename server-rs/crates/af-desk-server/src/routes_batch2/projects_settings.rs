@@ -342,10 +342,13 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
-        let modifies_owner_provider_policy = body
-            .get("providers")
-            .and_then(Value::as_object)
-            .is_some_and(|p| p.contains_key("allowlist") || p.contains_key("defaultModels"));
+        let modifies_owner_provider_policy = match body.get("providers") {
+            None => false,
+            Some(Value::Object(p)) => {
+                p.contains_key("allowlist") || p.contains_key("defaultModels")
+            }
+            Some(_) => true,
+        };
         if modifies_owner_provider_policy
             && !crate::oncall_repro::is_owner_approval_actor(ctx.actor)
         {

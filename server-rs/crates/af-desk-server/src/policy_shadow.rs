@@ -360,18 +360,12 @@ pub fn resolved_account_for_cli(resolved: &ResolvedModel) -> Option<String> {
 }
 
 pub fn read_default_provider_from_settings(settings: &Value) -> String {
-    settings
-        .get("providers")
-        .and_then(|p| p.get("default"))
-        .and_then(Value::as_str)
-        .map(normalize_provider_key)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-        .unwrap_or_else(|| "claude".to_string())
+    af_desk_db::read_default_provider_from_settings(settings)
 }
 
 pub fn build_model_resolution_input(
     settings: &Value,
-    disabled: &[String],
+    _disabled: &[String],
     provider: &str,
     requested_model: Option<&str>,
     requested_account: Option<&str>,
@@ -383,8 +377,7 @@ pub fn build_model_resolution_input(
     let backup_switch_enabled = failover.is_auto_switch_enabled(&norm_provider);
     let req_account = normalize_policy_account_key(requested_account);
     let req_model_clean = normalize_requested_model(requested_model);
-    let owner_default_model = read_provider_default_model(settings, &norm_provider);
-    let configured_allowlist = read_provider_allowlist(settings);
+    let default_model = read_provider_default_model(settings, &norm_provider);
     let normalized_backups: Vec<AccountCandidate> = backup_accounts
         .into_iter()
         .map(|candidate| AccountCandidate {
@@ -392,52 +385,15 @@ pub fn build_model_resolution_input(
             ready: candidate.ready,
         })
         .collect();
-
-    let (default_model, allowlist) = match configured_allowlist {
-        Some(entries) => {
-            let mapped = entries
-                .into_iter()
-                .map(|entry| AllowlistEntry {
-                    provider: normalize_provider_key(&entry.provider),
-                    model: entry.model,
-                    account: normalize_policy_account_key(Some(&entry.account)),
-                })
-                .collect();
-            (owner_default_model, mapped)
-        }
-        None => {
-            let default_model = owner_default_model.or_else(|| {
-                req_model_clean
-                    .is_none()
-                    .then(|| IMPLICIT_DEFAULT_MODEL.to_string())
-            });
-            let effective_model = req_model_clean
-                .clone()
-                .or_else(|| default_model.clone())
-                .unwrap_or_else(|| IMPLICIT_DEFAULT_MODEL.to_string());
-            let provider_disabled = disabled
-                .iter()
-                .any(|d| normalize_provider_key(d) == norm_provider);
-            let mut list = Vec::new();
-            if !provider_disabled && !norm_provider.is_empty() {
-                list.push(AllowlistEntry {
-                    provider: norm_provider.clone(),
-                    model: effective_model.clone(),
-                    account: req_account.clone(),
-                });
-                if backup_switch_enabled {
-                    for b in &normalized_backups {
-                        list.push(AllowlistEntry {
-                            provider: norm_provider.clone(),
-                            model: effective_model.clone(),
-                            account: b.account.clone(),
-                        });
-                    }
-                }
-            }
-            (default_model, list)
-        }
-    };
+    let allowlist: Vec<AllowlistEntry> = read_provider_allowlist(settings)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| AllowlistEntry {
+            provider: normalize_provider_key(&entry.provider),
+            model: entry.model,
+            account: normalize_policy_account_key(Some(&entry.account)),
+        })
+        .collect();
 
     ModelResolutionInput {
         provider: norm_provider,
@@ -484,7 +440,10 @@ pub fn evaluate_provider_site_shadow(params: ProviderShadowParams<'_>) -> Option
         if norm_provider.is_empty() {
             return None;
         }
-        let settings = read_settings_json(params.data_dir);
+        let settings = params
+            .db
+            .ensure_initial_provider_policy_seeded(params.data_dir)
+            .unwrap_or_else(|_| read_settings_json(params.data_dir));
         let disabled = read_disabled_providers(params.data_dir);
         let estop = read_estop_fail_closed(params.db);
         let model_input = build_model_resolution_input(
@@ -564,7 +523,10 @@ pub struct AfStartShadowParams<'a> {
 pub fn evaluate_af_start_site_shadow(params: AfStartShadowParams<'_>) -> Option<ShadowDiff> {
     let site = params.site;
     let outcome = catch_unwind(AssertUnwindSafe(move || {
-        let settings = read_settings_json(params.data_dir);
+        let settings = params
+            .db
+            .ensure_initial_provider_policy_seeded(params.data_dir)
+            .unwrap_or_else(|_| read_settings_json(params.data_dir));
         let disabled = read_disabled_providers(params.data_dir);
         let estop = read_estop_fail_closed(params.db);
         let explicit_provider =
@@ -697,6 +659,10 @@ pub fn extract_explicit_flag_value<'a>(argv: &'a [String], flag: &str) -> Option
     let prefix = format!("{flag}=");
     let mut iter = argv.iter();
     while let Some(arg) = iter.next() {
+        if arg == "--exec-arg" && flag != "--exec-arg" {
+            let _ = iter.next();
+            continue;
+        }
         if arg == flag {
             return iter.next().map(String::as_str);
         }
@@ -707,10 +673,63 @@ pub fn extract_explicit_flag_value<'a>(argv: &'a [String], flag: &str) -> Option
     None
 }
 
+fn extract_exec_arg_values(argv: &[String]) -> Vec<&str> {
+    let mut values = Vec::new();
+    let mut iter = argv.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--exec-arg" {
+            if let Some(val) = iter.next() {
+                values.push(val.as_str());
+            }
+        } else if let Some(val) = arg.strip_prefix("--exec-arg=") {
+            values.push(val);
+        }
+    }
+    values
+}
+
 pub fn extract_explicit_worker_model(argv: &[String]) -> Option<String> {
-    let raw = extract_explicit_flag_value(argv, "--model")?;
-    let cleaned = raw.strip_prefix("worker=").unwrap_or(raw).trim();
-    (!cleaned.is_empty()).then(|| cleaned.to_string())
+    if let Some(raw) = extract_explicit_flag_value(argv, "--model") {
+        let cleaned = raw.strip_prefix("worker=").unwrap_or(raw).trim();
+        if !cleaned.is_empty() {
+            return Some(cleaned.to_string());
+        }
+    }
+    let exec_args = extract_exec_arg_values(argv);
+    let mut idx = 0usize;
+    while idx < exec_args.len() {
+        let tok = exec_args[idx];
+        if (tok == "--model" || tok == "-m") && idx + 1 < exec_args.len() {
+            let cleaned = exec_args[idx + 1].trim();
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
+            }
+            idx += 2;
+            continue;
+        }
+        if let Some(rest) = tok
+            .strip_prefix("--model=")
+            .or_else(|| tok.strip_prefix("-m="))
+        {
+            let cleaned = rest.trim();
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
+            }
+        }
+        if (tok == "-c" || tok == "--config")
+            && idx + 1 < exec_args.len()
+            && let Some(rest) = exec_args[idx + 1].strip_prefix("model=")
+        {
+            let cleaned = rest.trim().trim_matches('"');
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
+            }
+            idx += 2;
+            continue;
+        }
+        idx += 1;
+    }
+    None
 }
 
 pub fn is_bot_scope_paused(db: &DeskDb, bot_id: &str) -> bool {
@@ -826,6 +845,9 @@ pub fn enforce_provider_policy_with_stop(
 pub fn enforce_provider_policy(
     params: ProviderPolicyParams<'_>,
 ) -> Result<ResolvedModel, PolicyDenyReason> {
+    let _ = params
+        .db
+        .ensure_initial_provider_policy_seeded(params.data_dir);
     enforce_provider_policy_with_stop(
         StopInput {
             host_mode: params.host_mode,
@@ -904,6 +926,9 @@ pub fn enforce_af_start_policy_with_stop(
 pub fn enforce_af_start_policy(
     params: AfStartPolicyParams<'_>,
 ) -> Result<Option<ResolvedModel>, PolicyDenyReason> {
+    let _ = params
+        .db
+        .ensure_initial_provider_policy_seeded(params.data_dir);
     enforce_af_start_policy_with_stop(
         StopInput {
             host_mode: params.host_mode,
@@ -1077,10 +1102,19 @@ pub async fn activate_estop_and_sweep(
 ) -> Result<Value, DbError> {
     let set_res = crate::routes_batch1::run_db(db, |d| d.set_estop(true)).await;
     state.notify_estop_sweep();
-    let cancelled_session_ids = crate::session_runner::cancel_non_af_active_turns_on_estop(state);
+    let (cancelled_session_ids, done_waiters) =
+        crate::session_runner::cancel_non_af_active_turns_on_estop(state);
     crate::bot_chat_runner::cancel_all_active_bot_turns(state);
     crate::room_runner::cancel_all_active_room_runs(state);
     realtime.computer_use.terminate_all_helpers().await;
+    if !done_waiters.is_empty() {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(1200), async {
+            for rx in done_waiters {
+                let _ = rx.await;
+            }
+        })
+        .await;
+    }
 
     let res = set_res?;
     crate::orchestration::fleet_runtime::sync_global_hold_with_estop(

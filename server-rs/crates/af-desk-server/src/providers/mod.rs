@@ -1846,22 +1846,6 @@ impl SupportedProvider {
             })
     }
 
-    /// Returns official provider IDs eligible for automatic fallback ordered by explicit priority.
-    pub fn auto_fallback_ids() -> Vec<&'static str> {
-        let mut eligible: Vec<(u8, &'static str)> = Self::ALL
-            .into_iter()
-            .filter_map(|provider| {
-                let caps = provider.descriptor().capabilities;
-                caps.auto_fallback.then_some((
-                    caps.auto_fallback_priority.unwrap_or(u8::MAX),
-                    provider.id(),
-                ))
-            })
-            .collect();
-        eligible.sort_by_key(|(priority, _)| *priority);
-        eligible.into_iter().map(|(_, id)| id).collect()
-    }
-
     /// Finds a provider and its config root specification by root identifier (`"claude"`, `"codex"`).
     pub fn by_config_root(root_id: &str) -> Option<(Self, ConfigRootSpec)> {
         Self::from_id(root_id).ok().and_then(|provider| {

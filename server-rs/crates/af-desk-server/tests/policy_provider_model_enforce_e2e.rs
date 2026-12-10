@@ -226,6 +226,88 @@ exit 0
 "#;
 
 #[tokio::test]
+async fn b1_initial_allowlist_default_models_and_new_account_seeding() {
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+
+    let (st, initial_unregistered_deny) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "model": "unregistered-pr6-model-xyz",
+                "text": "INITIAL_UNREGISTERED_SHOULD_FAIL",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{initial_unregistered_deny}");
+    assert_eq!(
+        initial_unregistered_deny["error"]["code"],
+        "model_not_allowed"
+    );
+    assert_eq!(fx.invocation_lines().len(), 0);
+
+    let (st, builtin_sess) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "text": "INITIAL_BUILTIN_MODEL_OK",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{builtin_sess}");
+    let builtin_sid = builtin_sess["sessionId"].as_str().expect("sid").to_string();
+    let builtin_settled = fx.wait_session_terminal(&builtin_sid).await;
+    assert_eq!(
+        builtin_settled["turns"][0]["status"], "completed",
+        "{builtin_settled}"
+    );
+    assert_eq!(fx.invocation_lines().len(), 1);
+
+    let (st, created_acc) = fx
+        .req(
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id": "acc-b1-new",
+                "providerKind": "claude",
+                "label": "B1 New Account",
+                "authMode": "subscription_cli"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_acc}");
+    let (st, new_acc_sess) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "accountId": "acc-b1-new",
+                "text": "NEW_ACCOUNT_AUTO_ALLOWLIST_OK",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{new_acc_sess}");
+    let new_acc_sid = new_acc_sess["sessionId"].as_str().expect("sid").to_string();
+    let new_acc_settled = fx.wait_session_terminal(&new_acc_sid).await;
+    assert_eq!(
+        new_acc_settled["turns"][0]["status"], "completed",
+        "{new_acc_settled}"
+    );
+    assert_eq!(fx.invocation_lines().len(), 2);
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
 async fn p3_p4_p5_enforces_disabled_allowlist_default_model_no_fallback_and_owner_only_settings() {
     let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
 
@@ -306,6 +388,7 @@ async fn p3_p4_p5_enforces_disabled_allowlist_default_model_no_fallback_and_owne
             Some(json!({
                 "providers": {
                     "disabled": [],
+                    "defaultModels": { "claude": null },
                     "allowlist": [
                         { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" },
                         { "provider": "codex", "model": "unsupported-codex-model", "account": "default" },
@@ -423,6 +506,33 @@ async fn p3_p4_p5_enforces_disabled_allowlist_default_model_no_fallback_and_owne
     assert_eq!(st, StatusCode::FORBIDDEN, "{mobile_default_deny}");
     assert_eq!(mobile_default_deny["error"]["code"], "owner_required");
 
+    let (st, mobile_null_providers_deny) = fx
+        .req_with_token(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": null })),
+            &mobile_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{mobile_null_providers_deny}");
+    assert_eq!(
+        mobile_null_providers_deny["error"]["code"],
+        "owner_required"
+    );
+
+    let (st, owner_null_providers_deny) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": null })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{owner_null_providers_deny}");
+    assert_eq!(
+        owner_null_providers_deny["error"]["code"],
+        "invalid_settings_patch"
+    );
+
     let (st, _) = fx
         .req(
             Method::PATCH,
@@ -515,6 +625,169 @@ async fn p3_p4_p5_enforces_disabled_allowlist_default_model_no_fallback_and_owne
         invs_after_limit.len(),
         3,
         "autoDowngradeModelOnLimit must be locked false with zero downgrade retries: {invs_after_limit:?}"
+    );
+
+    fx.shutdown().await;
+}
+
+const FAILOVER_FAKE_SCRIPT: &str = r#"#!/bin/sh
+printf 'dir=%s args=%s\n' "${CLAUDE_CONFIG_DIR:-default}" "$(printf '%s ' "$@" | tr '\n' ' ')" >> "__LOG__"
+case "${CLAUDE_CONFIG_DIR:-}" in
+  *acc-m8-primary*)
+    printf '%s\n' '{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","status":"rejected","resetsAt":"2099-01-01T00:00:00Z"}}'
+    printf '%s\n' '{"type":"result","is_error":true,"result":"You have hit your limit · resets 2099-01-01T00:00:00Z"}'
+    exit 0
+    ;;
+  *)
+    printf '%s\n' '{"type":"result","result":"backup ok","session_id":"claude-backup-s1"}'
+    exit 0
+    ;;
+esac
+"#;
+
+#[tokio::test]
+async fn m8_session_backup_account_failover_enforces_allowlist_without_polluting_session() {
+    let fx = ProviderPolicyFx::start(FAILOVER_FAKE_SCRIPT).await;
+    for (id, label) in [
+        ("acc-m8-primary", "M8 Primary"),
+        ("acc-m8-backup-unlisted", "M8 Backup Unlisted"),
+        ("acc-m8-backup-listed", "M8 Backup Listed"),
+    ] {
+        let profile_dir = fx.root.join("data").join("profiles").join(id);
+        fs::create_dir_all(&profile_dir).expect("mkdir profile");
+        let (st, created) = fx
+            .req(
+                Method::POST,
+                "/api/provider-accounts",
+                Some(json!({
+                    "id": id,
+                    "providerKind": "claude",
+                    "label": label,
+                    "authMode": "subscription_cli",
+                    "profileIsolation": "isolated_dir",
+                    "profileDir": format!("profiles/{id}")
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+    }
+
+    let (st, _) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({
+                "providers": {
+                    "allowlist": [
+                        { "provider": "claude", "model": "claude-sonnet-4-6", "account": "acc-m8-primary" }
+                    ],
+                    "accountFailover": {
+                        "claude": {
+                            "autoSwitchOnLimit": true,
+                            "backupAccountIds": ["acc-m8-backup-unlisted"]
+                        }
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, sess_unlisted) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "accountId": "acc-m8-primary",
+                "text": "M8_UNLISTED_BACKUP_MUST_FAIL",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess_unlisted}");
+    let sid_unlisted = sess_unlisted["sessionId"]
+        .as_str()
+        .expect("sid")
+        .to_string();
+    let settled_unlisted = fx.wait_session_terminal(&sid_unlisted).await;
+    assert_eq!(
+        settled_unlisted["turns"][0]["status"], "failed",
+        "{settled_unlisted}"
+    );
+    let stored_unlisted = fx.db().get_session(&sid_unlisted).expect("get session");
+    assert_eq!(
+        stored_unlisted.account_id.as_deref(),
+        Some("acc-m8-primary"),
+        "denied backup account must not overwrite sessions.account_id"
+    );
+    let invs_unlisted = fx.invocation_lines();
+    assert_eq!(invs_unlisted.len(), 1, "{invs_unlisted:?}");
+    assert!(
+        !invs_unlisted
+            .iter()
+            .any(|l| l.contains("acc-m8-backup-unlisted")),
+        "{invs_unlisted:?}"
+    );
+
+    let (st, _) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({
+                "providers": {
+                    "allowlist": [
+                        { "provider": "claude", "model": "claude-sonnet-4-6", "account": "acc-m8-primary" },
+                        { "provider": "claude", "model": "claude-sonnet-4-6", "account": "acc-m8-backup-listed" }
+                    ],
+                    "accountFailover": {
+                        "claude": {
+                            "autoSwitchOnLimit": true,
+                            "backupAccountIds": ["acc-m8-backup-unlisted", "acc-m8-backup-listed"]
+                        }
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, sess_listed) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "accountId": "acc-m8-primary",
+                "text": "M8_LISTED_BACKUP_MUST_SUCCEED",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess_listed}");
+    let sid_listed = sess_listed["sessionId"].as_str().expect("sid").to_string();
+    let settled_listed = fx.wait_session_terminal(&sid_listed).await;
+    assert_eq!(
+        settled_listed["turns"][0]["status"], "completed",
+        "{settled_listed}"
+    );
+    let stored_listed = fx.db().get_session(&sid_listed).expect("get session");
+    assert_eq!(
+        stored_listed.account_id.as_deref(),
+        Some("acc-m8-backup-listed"),
+        "listed backup account must become active session account"
+    );
+    let invs_listed = fx.invocation_lines();
+    assert!(
+        invs_listed
+            .iter()
+            .any(|l| l.contains("acc-m8-backup-listed"))
+            && !invs_listed
+                .iter()
+                .any(|l| l.contains("acc-m8-backup-unlisted")),
+        "{invs_listed:?}"
     );
 
     fx.shutdown().await;

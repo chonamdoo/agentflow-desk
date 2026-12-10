@@ -155,15 +155,9 @@ pub async fn handle_bot_workflows_subroute(
         let bid_stop = bid.clone();
         let data_dir_stop = ctx.data_dir.to_path_buf();
         let stop_check = run_db(ctx.db, move |db| {
-            let (pref_harness, pref_model, pref_account, bot_paused) =
-                crate::policy_shadow::bot_requested_harness_and_model(db, &bid_stop);
-            let default_provider = crate::policy_shadow::read_default_provider_from_settings(
-                &af_desk_db::read_settings_json(&data_dir_stop),
-            );
-            let req_provider = pref_harness
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&default_provider);
+            let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bid_stop);
+            let (req_provider, pref_model, pref_account) =
+                crate::bot_chat_runner::resolve_bot_provider_target(db, &bid_stop)?;
             Ok(crate::policy_shadow::enforce_provider_policy(
                 crate::policy_shadow::ProviderPolicyParams {
                     db,
@@ -171,7 +165,7 @@ pub async fn handle_bot_workflows_subroute(
                     host_mode,
                     scope_paused: bot_paused,
                     project_paused: false,
-                    requested_provider: req_provider,
+                    requested_provider: &req_provider,
                     requested_model: pref_model.as_deref(),
                     requested_account: pref_account.as_deref(),
                     account_ready: true,
@@ -300,17 +294,21 @@ pub async fn handle_workflow_handoff_complete(
     let data_dir_adv = ctx.data_dir.to_path_buf();
     let stop_check = run_db(ctx.db, move |db| {
         let bot_id = db.get_workflow_run_bot_id(&rid_stop).ok().flatten();
-        let (pref_harness, pref_model, pref_account, bot_paused) = match bot_id.as_deref() {
-            Some(bid) => crate::policy_shadow::bot_requested_harness_and_model(db, bid),
-            None => (None, None, None, false),
+        let (req_provider, pref_model, pref_account, bot_paused) = match bot_id.as_deref() {
+            Some(bid) => {
+                let paused = crate::policy_shadow::is_bot_scope_paused(db, bid);
+                let (p, m, a) = crate::bot_chat_runner::resolve_bot_provider_target(db, bid)?;
+                (p, m, a, paused)
+            }
+            None => (
+                crate::policy_shadow::read_default_provider_from_settings(
+                    &af_desk_db::read_settings_json(&data_dir_adv),
+                ),
+                None,
+                None,
+                false,
+            ),
         };
-        let default_provider = crate::policy_shadow::read_default_provider_from_settings(
-            &af_desk_db::read_settings_json(&data_dir_adv),
-        );
-        let req_provider = pref_harness
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&default_provider);
         Ok(crate::policy_shadow::enforce_provider_policy(
             crate::policy_shadow::ProviderPolicyParams {
                 db,
@@ -318,7 +316,7 @@ pub async fn handle_workflow_handoff_complete(
                 host_mode: host_mode_adv,
                 scope_paused: bot_paused,
                 project_paused: false,
-                requested_provider: req_provider,
+                requested_provider: &req_provider,
                 requested_model: pref_model.as_deref(),
                 requested_account: pref_account.as_deref(),
                 account_ready: true,

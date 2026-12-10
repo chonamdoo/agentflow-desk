@@ -280,6 +280,24 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":5,"output_toke
     let (status, _) = http_req(
         port,
         Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "providers": {
+                "allowlist": [
+                    { "provider": "codex", "model": "gpt-6.2-astra", "account": "default" },
+                    { "provider": "codex", "model": "unsupported-live-model", "account": "default" },
+                    { "provider": "codex", "model": "gpt-6-luna", "account": "default" },
+                    { "provider": "codex", "model": "gpt-5.4", "account": "default" }
+                ]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = http_req(
+        port,
+        Method::PATCH,
         &format!("/api/sessions/{sid}"),
         Some(json!({ "provider": "codex", "model": "unsupported-live-model" })),
     )
@@ -423,6 +441,23 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"claude-resume
     .expect("spawn server");
     srv.set_test_provider_bin(Some(fake_cli));
     let port = srv.port();
+
+    let (status, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "providers": {
+                "allowlist": [
+                    { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" },
+                    { "provider": "claude", "model": "opus", "account": "default" },
+                    { "provider": "codex", "model": "force-fail", "account": "default" }
+                ]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 
     let (status, _) = http_req(
         port,
@@ -1474,6 +1509,19 @@ esac
     srv.set_test_provider_bin(Some(fake_cli));
     let port = srv.port();
 
+    let (status, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "providers": {
+                "defaultModels": { "codex": "gpt-6.2-sol" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
     let (status, created) = http_req(
         port,
         Method::POST,
@@ -1497,7 +1545,8 @@ esac
         1,
         "unsupported model must not retry with fallback model: {recorded}"
     );
-    assert!(!lines[0].contains("-m "));
+    assert!(lines[0].contains("-m gpt-6.2-sol"));
+    assert!(!lines[0].contains("-m gpt-5.4"));
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);

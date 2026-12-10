@@ -1189,6 +1189,7 @@ async fn submit_persisted_delegation(
     let deleg_explicit_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
     let recorded_epoch = attempt.estop_epoch;
     let deleg_stop_check = run_db(db, move |d| {
+        let _ = d.ensure_initial_provider_policy_seeded(&deleg_data_dir);
         let (estop_on, _, epoch_now) = d.get_estop_state()?;
         let epoch_changed = recorded_epoch.is_some_and(|epoch| epoch != epoch_now);
         Ok(crate::policy_shadow::enforce_af_start_policy_with_stop(
@@ -1230,6 +1231,7 @@ async fn submit_persisted_delegation(
     let deleg_explicit_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
     let recorded_epoch = attempt.estop_epoch;
     let deleg_stop_check = run_db(db, move |d| {
+        let _ = d.ensure_initial_provider_policy_seeded(&deleg_data_dir);
         let (estop_on, _, epoch_now) = d.get_estop_state()?;
         let epoch_changed = recorded_epoch.is_some_and(|epoch| epoch != epoch_now);
         Ok(crate::policy_shadow::enforce_af_start_policy_with_stop(

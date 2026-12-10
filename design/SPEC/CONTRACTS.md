@@ -1613,7 +1613,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ### 30.4 프로바이더 끄기와 모델 해석 (`P3`, `P4`, `P5`)
 
 - **끄기의 키.** 경유 프로바이더(실제로 띄우는 런타임 id)다. 꺼진 경유 프로바이더로 가는 요청은 `provider_disabled`로 거부한다. 같은 계열 모델을 다른 런타임으로 경유하는 조합은 별개의 쌍이며 따로 끈다.
-- **허용 목록.** 키는 (경유 프로바이더, 모델, 계정)이고 소유자만 바꾼다. 목록 안에서는 실행 주체가 자유롭게 고른다. 목록 밖의 요청은 `model_not_allowed`로 거부한다. 요청에 모델이 없으면 소유자가 그 경유 프로바이더에 정해 둔 기본 모델로 채운 뒤 판정하고, 기본 모델도 없으면 `model_not_allowed`다. 목록의 초깃값은 이 절을 적용하는 시점에 켜져 있는 경유 프로바이더와 설정된 모델·계정의 조합이다.
+- **허용 목록.** 키는 (경유 프로바이더, 모델, 계정)이고 소유자만 바꾼다. 목록 안에서는 실행 주체가 자유롭게 고른다. 목록 밖의 요청은 `model_not_allowed`로 거부한다. 요청에 모델이 없으면 소유자가 그 경유 프로바이더에 정해 둔 기본 모델로 채운 뒤 판정하고, 기본 모델도 없으면 `model_not_allowed`다. 목록의 초깃값은 `providers.allowlist` 키가 없을 때 한 번만 산출·저장하며, 켜져 있는 경유 프로바이더 × (설정된 고정 모델(세션·봇·자동화·계정 `defaultModel`·`providers.defaultModels`) ∪ 그 프로바이더의 내장 기본/카탈로그 모델) × (`default` ∪ 등록 계정) 조합으로 구성한다. 초깃값 산출 시 `providers.defaultModels`가 없는 프로바이더는 내장 기본 모델로 채운다. 소유자가 새 계정을 추가하면 그 계정의 기본 조합(계정 `defaultModel` ∪ 해당 프로바이더 내장 기본/카탈로그 모델·`providers.defaultModels`)을 허용 목록에 함께 추가한다. 소유자 전용 쓰기 범위는 `providers.allowlist`, `providers.defaultModels`, 비객체 `providers`(삭제 우회)에 한하며 `disabled`·`accountFailover`·`PATCH /api/providers/:id`는 기존 접근 권한을 유지한다.
 - **대체 금지.** 요청한 (경유 프로바이더, 모델)을 다른 것으로 바꿔 실행하지 않는다. 프로바이더가 꺼져 있을 때, 한도·인증 오류 뒤, 프로바이더가 요청 모델을 거부한 뒤에도 같다. 실패로 닫고 사유를 남긴다.
 - **예비 계정.** 같은 경유 프로바이더·같은 모델 안에서 §26.7의 계정 전환 opt-in이 켜져 있고 그 (경유 프로바이더, 모델, 예비 계정)이 허용 목록에 있을 때만 전환한다. 아니면 `account_unavailable`이다. §26.7의 불변식은 그대로다.
 - **모델 강등.** §26.7의 같은 계정 안 모델 강등(`autoDowngradeModelOnLimit`)은 "대체 금지"와 어긋나므로 `false`로 고정하고 켜는 화면을 숨긴다. 다시 열려면 `policy_model`에 사전 선언 강등을 넣어 반례 0을 보인 뒤 이 절을 개정한다. 요청 모델과 관측 모델을 따로 기록하는 규칙(§26.7)은 그대로다.
@@ -1643,6 +1643,13 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-10, 설계 변경 (허용 목록 초깃값·내장 카탈로그·계정 추가 편입 및 소유자 전용 범위 확정, ADR-0035 PR6, 소유자 결정, #649 / #664)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§30.4` "허용 목록"의 초깃값 산출 규칙을 보충했다: `providers.allowlist` 키가 없을 때 한 번만 `켜진 경유 프로바이더 × (세션·봇·자동화·계정 defaultModel·providers.defaultModels 고정 모델 ∪ 해당 프로바이더 내장 기본/카탈로그 모델) × (default ∪ 등록 계정)`을 산출·저장하고 `providers.defaultModels`가 없는 프로바이더는 내장 기본 모델로 채운다. 소유자가 새 계정을 추가하면 그 계정의 기본 조합을 허용 목록에 함께 추가한다 | 빈 DB로 시작하는 신규 설치본·기준선 여정(`s01`, `j08` 동적 계정 등록, `model` 생략 요청)을 깨지 않으면서 "키 없음 = 전부 허용" 와일드카드 없이 임의·미등록 모델명을 즉시 `409 model_not_allowed`(호출 0)로 거부하기 위함. 소유자가 안 A를 승인했다(#649 / #664). `policy_model` 무변경 반례 0(입력 75,497,522, 변이 22/22), `failover_model`은 교차 프로바이더 전환 금지(`F8`)를 모델에 반영(384 상태, 706 전이, 반례 0, 변이 15/15) | `af-desk-db`(`settings.rs`, `write.rs`), `af-desk-server`(`policy_shadow.rs`, `routes_batch2/providers_secrets.rs`, `account_failover.rs`), `design/model/src/bin/failover_model.rs` |
+| 2 | `§30.4` 소유자 전용 쓰기 범위를 계약 문구대로 확정했다: `providers.allowlist`, `providers.defaultModels`, 비객체 `providers`(`null` 등 통째 삭제 우회)만 비소유자에게 `403 owner_required`로 차단하고, `disabled`·`accountFailover`·`PATCH /api/providers/:id`는 기존 권한을 유지한다 | `PATCH /api/settings {"providers": null}`으로 허용 목록을 삭제하는 우회를 닫되, 계약 문구가 소유자 전용으로 한정하지 않은 프로바이더 끄기/켜기·예비 계정 설정은 소유자 결정에 따라 현행을 유지하기 위함(#649 / #664) | `af-desk-server`(`routes_batch2/projects_settings.rs`), `af-desk-db`(`settings.rs`) |
 
 ### 2026-12-10, 설계 변경 (위임 정지 코드 §30.2 통일 · 개별 일정 설정 분리, ADR-0035 PR5, 소유자 결정 D1·D2, #649 / #661)
 

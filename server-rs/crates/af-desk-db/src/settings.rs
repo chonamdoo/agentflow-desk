@@ -21,7 +21,106 @@ pub const ACCOUNT_FAILOVER_PROVIDERS: &[&str] = &["claude", "codex", "agy"];
 pub const ACCOUNT_FAILOVER_MAX_BACKUPS: usize = 16;
 pub const ACCOUNT_FAILOVER_MAX_FALLBACK_MODELS: usize = 8;
 pub const ACCOUNT_FAILOVER_MAX_MODEL_ID_LEN: usize = 128;
-pub const PROVIDER_ALLOWLIST_MAX_ENTRIES: usize = 256;
+pub const PROVIDER_ALLOWLIST_MAX_ENTRIES: usize = 2048;
+pub const TRANSIT_PROVIDER_IDS: &[&str] = &["claude", "codex", "agy", "cursor"];
+
+pub fn builtin_default_model_for_provider(provider: &str) -> Option<&'static str> {
+    let lower = provider.trim().to_ascii_lowercase();
+    match normalize_provider_id(&lower) {
+        "claude" => Some("claude-sonnet-4-6"),
+        "codex" => Some("gpt-5.4"),
+        "agy" => Some("gemini-2.5-pro"),
+        "cursor" => Some("cursor-fast"),
+        _ => None,
+    }
+}
+
+pub fn builtin_catalog_models_for_provider(provider: &str) -> &'static [&'static str] {
+    let lower = provider.trim().to_ascii_lowercase();
+    match normalize_provider_id(&lower) {
+        "claude" => &[
+            "claude-sonnet-4-6",
+            "claude-opus-4-6",
+            "claude-haiku-4-5",
+            "claude-sonnet-4-5",
+            "claude-opus-4-5",
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "claude-opus-4-1",
+            "claude-opus-4",
+            "claude-sonnet-5",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-5-high",
+            "claude-haiku-5-5",
+            "claude-opus-5",
+            "claude-opus-5-5",
+            "claude-fable-5",
+            "claude-fable-5-1",
+            "sonnet",
+            "opus",
+            "haiku",
+            "fable",
+        ],
+        "codex" => &[
+            "gpt-5.4",
+            "gpt-5.4-mini",
+            "gpt-5.5",
+            "gpt-5.3-codex",
+            "gpt-5.2-codex",
+            "gpt-5.2",
+            "gpt-5.1-codex-max",
+            "gpt-5.1-codex-mini",
+            "gpt-5.1-codex",
+            "gpt-5.1",
+            "gpt-5-codex",
+            "gpt-5-mini",
+            "gpt-5",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+            "gpt-6.0",
+            "gpt-6-sol",
+            "gpt-6-astra",
+            "gpt-6-luna",
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-6.2",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "o3",
+            "o4-mini",
+            "gpt-image-1",
+        ],
+        "agy" => &[
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+            "gemini-3.8-flash",
+            "gemini-4",
+            "gemini-4-draft",
+            "gemini-4-flash",
+            "gemini-4-neon",
+            "gemini-4-neon-high",
+            "gemini-4-hydrogen",
+            "gemini-5-pro",
+            "claude-opus-5-5-high",
+            "claude-sonnet-5-5-high",
+        ],
+        "cursor" => &["cursor-fast"],
+        _ => &[],
+    }
+}
+
+pub fn read_default_provider_from_settings(settings: &Value) -> String {
+    settings
+        .get("providers")
+        .and_then(|p| p.get("default"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(|s| normalize_provider_id(&s.to_ascii_lowercase()).to_string())
+        .filter(|s| is_known_provider_id(s))
+        .unwrap_or_else(|| "claude".to_string())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,7 +169,7 @@ impl AccountFailoverSettingsData {
     }
 }
 
-fn is_valid_fallback_model_id(raw: &str) -> bool {
+pub(crate) fn is_valid_fallback_model_id(raw: &str) -> bool {
     !raw.is_empty()
         && raw.len() <= ACCOUNT_FAILOVER_MAX_MODEL_ID_LEN
         && !raw.chars().any(|c| c.is_control() || c.is_whitespace())
@@ -1442,7 +1541,10 @@ pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
         return Ok(());
     };
     let Some(obj) = providers.as_object() else {
-        return Ok(());
+        return Err(DbError::InvalidInput {
+            code: "invalid_settings_patch",
+            message: "providers must be a JSON object".to_string(),
+        });
     };
     if let Some(hosts) = obj.get("httpEndpointHosts") {
         let Some(arr) = hosts.as_array() else {
@@ -1558,9 +1660,13 @@ pub fn resolve_enabled_provider(
         if !is_known_provider_id(norm) {
             continue;
         }
-        if !is_provider_disabled(norm, disabled) {
-            return Ok(norm.to_string());
+        if is_provider_disabled(norm, disabled) {
+            return Err(DbError::Conflict {
+                code: "provider_disabled",
+                message: format!("Provider '{norm}' is disabled in Settings -> Providers"),
+            });
         }
+        return Ok(norm.to_string());
     }
     Err(DbError::Conflict {
         code: "provider_disabled",
@@ -1719,16 +1825,7 @@ pub fn resolve_session_body_with_enabled_provider(
     {
         push_unique(role_prov);
     }
-    if let Some(default_prov) = settings
-        .get("providers")
-        .and_then(|p| p.get("default"))
-        .and_then(Value::as_str)
-    {
-        push_unique(default_prov);
-    }
-    for id in KNOWN_PROVIDER_IDS {
-        push_unique(id);
-    }
+    push_unique(&read_default_provider_from_settings(&settings));
     let fallback_refs: Vec<&str> = fallback.iter().map(String::as_str).collect();
     let chosen = resolve_enabled_provider(requested, &disabled, &fallback_refs)?;
 
@@ -2265,14 +2362,24 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(
-            resolve_enabled_provider(None, &disabled, &order).expect("fallback skips disabled"),
-            "codex"
-        );
-        assert_eq!(
-            resolve_enabled_provider(Some("auto"), &disabled, &order).expect("auto skips disabled"),
-            "codex"
-        );
+        let first_disabled = resolve_enabled_provider(None, &disabled, &order)
+            .expect_err("disabled primary fallback must be denied without skipping");
+        assert!(matches!(
+            first_disabled,
+            DbError::Conflict {
+                code: "provider_disabled",
+                ..
+            }
+        ));
+        let auto_disabled = resolve_enabled_provider(Some("auto"), &disabled, &order)
+            .expect_err("auto must not skip disabled default provider");
+        assert!(matches!(
+            auto_disabled,
+            DbError::Conflict {
+                code: "provider_disabled",
+                ..
+            }
+        ));
         assert_eq!(
             resolve_enabled_provider(Some("codex"), &disabled, &order).expect("explicit enabled"),
             "codex"
@@ -2444,7 +2551,7 @@ mod tests {
         )
         .expect("disable claude");
 
-        let resolved_next = resolve_session_body_with_enabled_provider(
+        let disabled_default_err = resolve_session_body_with_enabled_provider(
             &db,
             &dir,
             "agent",
@@ -2452,8 +2559,14 @@ mod tests {
             None,
             &json!({}),
         )
-        .expect("fallback to next enabled provider");
-        assert_eq!(resolved_next["provider"], "codex");
+        .expect_err("disabled default provider must fail without skipping to next provider");
+        assert!(matches!(
+            disabled_default_err,
+            DbError::Conflict {
+                code: "provider_disabled",
+                ..
+            }
+        ));
 
         let explicit_err = resolve_session_body_with_enabled_provider(
             &db,

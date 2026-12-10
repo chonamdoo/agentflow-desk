@@ -43,6 +43,7 @@ use crate::routes_wave0::{HostRuntimeState, json_error_opts, json_response_opts}
 pub struct ActiveTurnHandle {
     pub turn_id: String,
     pub cancel_tx: tokio::sync::oneshot::Sender<()>,
+    pub done_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     pub af_bound: bool,
 }
 

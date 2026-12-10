@@ -7428,7 +7428,7 @@ mod tests {
         let paused_json: Value =
             serde_json::from_slice(&paused.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
-        assert_eq!(paused_json["error"]["code"], "bot_not_active");
+        assert_eq!(paused_json["error"]["code"], "scope_paused");
 
         db.send_p4_room_message(
             "room-del-gate",
@@ -7678,7 +7678,7 @@ mod tests {
             &ctx,
         )
         .await;
-        assert_eq!(estop_denied.status(), StatusCode::CONFLICT);
+        assert_eq!(estop_denied.status(), StatusCode::FORBIDDEN);
         let estop_denied_json: Value =
             serde_json::from_slice(&estop_denied.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();

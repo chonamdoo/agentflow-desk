@@ -155,6 +155,31 @@ pub async fn handle(
                         } else {
                             read_secrets_map(ctx.data_dir)
                         };
+                        if crate::oncall_repro::is_owner_approval_actor(ctx.actor)
+                            && let (Some(acc_id), Some(prov_kind)) = (
+                                acc.get("id")
+                                    .and_then(Value::as_str)
+                                    .map(ToString::to_string),
+                                acc.get("providerKind")
+                                    .and_then(Value::as_str)
+                                    .map(ToString::to_string),
+                            )
+                        {
+                            let acc_default_model = acc
+                                .get("defaultModel")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string);
+                            let allowlist_data_dir = ctx.data_dir.to_path_buf();
+                            let _ = run_db(ctx.db, move |db| {
+                                db.append_account_to_provider_allowlist(
+                                    &allowlist_data_dir,
+                                    &prov_kind,
+                                    &acc_id,
+                                    acc_default_model.as_deref(),
+                                )
+                            })
+                            .await;
+                        }
                         let status_ctx =
                             AccountStatusContext::with_secrets_and_probes(ctx.data_dir, secrets);
                         let wrapped = wrap_provider_account_with_status(acc, &status_ctx);

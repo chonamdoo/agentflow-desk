@@ -2805,10 +2805,13 @@ pub fn cancel_active_turn(state: &Batch3State, session_id: &str) {
     }
 }
 
-pub fn cancel_non_af_active_turns_on_estop(state: &Batch3State) -> Vec<String> {
+pub fn cancel_non_af_active_turns_on_estop(
+    state: &Batch3State,
+) -> (Vec<String>, Vec<oneshot::Receiver<()>>) {
     let mut cancelled_ids = Vec::new();
     let mut af_bound_ids = std::collections::HashSet::new();
     let mut senders = Vec::new();
+    let mut done_waiters = Vec::new();
     {
         let mut guard = state
             .active_turns
@@ -2823,6 +2826,9 @@ pub fn cancel_non_af_active_turns_on_estop(state: &Batch3State) -> Vec<String> {
                 af_protocol::policy::StopSweepDecision::Interrupt => {
                     if let Some(handle) = guard.remove(&sid) {
                         senders.push(handle.cancel_tx);
+                        if let Some(done_rx) = handle.done_rx {
+                            done_waiters.push(done_rx);
+                        }
                         cancelled_ids.push(sid);
                     }
                 }
@@ -2840,7 +2846,7 @@ pub fn cancel_non_af_active_turns_on_estop(state: &Batch3State) -> Vec<String> {
     for tx in senders {
         let _ = tx.send(());
     }
-    cancelled_ids
+    (cancelled_ids, done_waiters)
 }
 
 pub(crate) fn turn_timeout_duration() -> Duration {
@@ -5672,8 +5678,6 @@ async fn run_session_bot_handoff(
         .and_then(|meta| meta.get("modelSelectionExplicit"))
         .and_then(Value::as_bool)
         == Some(true);
-    let model_cache = runtime.state.model_discovery();
-    let runtime_data_dir = runtime.data_dir.clone();
     let handoff_attachments = turn.attachments.to_vec();
     let handoff_attachment_context =
         crate::chat_attachments::format_attachments_prompt_block(&handoff_attachments);
@@ -5712,28 +5716,16 @@ async fn run_session_bot_handoff(
                 turn.subscription_only = sel.subscription_only;
                 turn.model_selection = Some(sel);
             } else {
-                let bot_pref = db.get_bot_provider_preference(&bot_id)?.unwrap_or_default();
                 let disabled = db
                     .data_dir()
                     .map(af_desk_db::settings::read_disabled_providers)
                     .unwrap_or_default();
-                let bot_pref_unavailable = bot_pref
-                    .harness
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_ascii_lowercase)
-                    .is_some_and(|raw| match SupportedProvider::from_id(&raw) {
-                        Ok(p) => af_desk_db::settings::is_provider_disabled(p.id(), &disabled),
-                        Err(_) => true,
-                    });
                 let session_provider_valid = SupportedProvider::from_id(&session_provider)
                     .ok()
                     .is_some_and(|p| {
                         !af_desk_db::settings::is_provider_disabled(p.id(), &disabled)
                     });
-                if session_provider_valid && session_model_explicit && !bot_pref_unavailable {
-                    let _ = (&model_cache, &runtime_data_dir);
+                if session_provider_valid && session_model_explicit {
                     let effective_session_model = session_model
                         .clone()
                         .unwrap_or_else(|| "default".to_string());
@@ -6575,6 +6567,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
     }
 
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
     {
         let mut guard = params
             .state
@@ -6589,12 +6582,14 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             ActiveTurnHandle {
                 turn_id: params.turn_id.clone(),
                 cancel_tx,
+                done_rx: Some(done_rx),
                 af_bound: params.session.is_af_bound(),
             },
         );
     }
 
     tokio::spawn(async move {
+        let _done_tx = done_tx;
         let SpawnTurnParams {
             db,
             state,
@@ -7028,7 +7023,12 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 None,
             )
             .await;
-        let settings_for_model = read_settings_json(&data_dir);
+        let seed_dir = data_dir.clone();
+        let settings_for_model = run_db(&db, move |d| {
+            d.ensure_initial_provider_policy_seeded(&seed_dir)
+        })
+        .await
+        .unwrap_or_else(|_| read_settings_json(&data_dir));
         let disabled_for_model = af_desk_db::read_disabled_providers(&data_dir);
         let model_res_input = crate::policy_shadow::build_model_resolution_input(
             &settings_for_model,
@@ -9091,6 +9091,7 @@ async fn run_session_account_failover(
         .or_else(|| session.account_id.clone());
     let (mut term_label, mut all_backups_limited, mut message_override, mut recommended) =
         (None, false, None, None);
+    let mut denied_backup_policy: Option<af_protocol::policy::PolicyDenyReason> = None;
 
     for _ in 0..=af_desk_db::ACCOUNT_FAILOVER_MAX_BACKUPS {
         let failed_acct = resolved_account_id
@@ -9152,6 +9153,59 @@ async fn run_session_account_failover(
                 break;
             }
         };
+
+        let precheck_data_dir = ctx.data_dir.to_path_buf();
+        let precheck_host_mode = ctx.state.current_host_mode();
+        let precheck_provider = ctx.provider.id().to_string();
+        let precheck_model = ctx.effective_model.map(str::to_string);
+        let precheck_from_acct = failed_acct.clone();
+        let precheck_next_id = next_backup.id.clone();
+        let precheck = run_db(ctx.db, move |d| {
+            Ok(crate::policy_shadow::enforce_provider_policy(
+                crate::policy_shadow::ProviderPolicyParams {
+                    db: d,
+                    data_dir: &precheck_data_dir,
+                    host_mode: precheck_host_mode,
+                    scope_paused: false,
+                    project_paused: false,
+                    requested_provider: &precheck_provider,
+                    requested_model: precheck_model.as_deref(),
+                    requested_account: precheck_from_acct.as_deref(),
+                    account_ready: false,
+                    backup_accounts: vec![af_protocol::policy::AccountCandidate {
+                        account: precheck_next_id,
+                        ready: true,
+                    }],
+                },
+            ))
+        })
+        .await;
+        match precheck {
+            Ok(Ok(_)) => {
+                denied_backup_policy = None;
+            }
+            Ok(Err(af_protocol::policy::PolicyDenyReason::AccountUnavailable)) => {
+                if !attempted.iter().any(|a| a == &next_backup.id) {
+                    attempted.push(next_backup.id.clone());
+                }
+                denied_backup_policy =
+                    Some(af_protocol::policy::PolicyDenyReason::AccountUnavailable);
+                continue;
+            }
+            Ok(Err(reason)) => {
+                return SessionFailoverResult::TerminalOtherError {
+                    err: CliTurnError::new(
+                        reason.as_str(),
+                        crate::policy_shadow::stop_deny_message(reason),
+                    ),
+                    files: None,
+                };
+            }
+            Err(_) => {
+                (term_acct, term_label) = (failed_acct, current_label);
+                break;
+            }
+        }
 
         if origin.is_none() {
             origin = Some((
@@ -9234,6 +9288,16 @@ async fn run_session_account_failover(
                 return SessionFailoverResult::TerminalOtherError { err, files };
             }
         }
+    }
+
+    if let Some(reason) = denied_backup_policy {
+        return SessionFailoverResult::TerminalOtherError {
+            err: CliTurnError::new(
+                reason.as_str(),
+                crate::policy_shadow::stop_deny_message(reason),
+            ),
+            files: None,
+        };
     }
 
     SessionFailoverResult::TerminalLimit {
@@ -12669,7 +12733,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                    case \"$line\" in\n\
                      *'\"method\":\"initialize\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"protocolVersion\":1,\"agentCapabilities\":{{\"sessionCapabilities\":{{\"close\":{{}}}}}}}}}}\\n' \"$id\" ;;\n\
                      *'\"method\":\"session/new\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"sessionId\":\"acp-unattended-1\",\"modes\":{{\"currentModeId\":\"default\",\"availableModes\":[{{\"id\":\"default\"}},{{\"id\":\"plan\"}}]}}}}}}\\n' \"$id\" ;;\n\
-                     *'\"method\":\"session/set_mode\"'*|*'\"method\":\"session/set_config_option\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"currentModeId\":\"plan\"}}}}\\n' \"$id\" ;;\n\
+                     *'\"method\":\"session/set_mode\"'*|*'\"method\":\"session/set_config_option\"'*|*'\"method\":\"session/set_model\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"currentModeId\":\"plan\"}}}}\\n' \"$id\" ;;\n\
                      *'\"method\":\"session/prompt\"'*)\n\
                        printf '{{\"jsonrpc\":\"2.0\",\"id\":901,\"method\":\"session/request_permission\",\"params\":{{\"sessionId\":\"acp-unattended-1\",\"toolCall\":{{\"toolCallId\":\"edit_1\",\"kind\":\"edit\"}},\"options\":[{{\"optionId\":\"yes\",\"kind\":\"allow_once\"}},{{\"optionId\":\"no\",\"kind\":\"reject_once\"}}]}}}}\\n'\n\
                        printf '{{\"jsonrpc\":\"2.0\",\"id\":902,\"method\":\"session/request_permission\",\"params\":{{\"sessionId\":\"acp-unattended-1\",\"toolCall\":{{\"toolCallId\":\"interaction_ask\",\"kind\":\"other\"}},\"options\":[{{\"optionId\":\"yes\",\"kind\":\"allow_once\"}}]}}}}\\n'\n\
@@ -12779,6 +12843,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                    case \"$line\" in\n\
                      *'\"method\":\"initialize\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"protocolVersion\":1}}}}\\n' \"$id\" ;;\n\
                      *'\"method\":\"session/new\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"sessionId\":\"hang-1\"}}}}\\n' \"$id\" ;;\n\
+                     *'\"method\":\"session/set_config_option\"'*|*'\"method\":\"session/set_model\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{}}}}\\n' \"$id\" ;;\n\
                      *'\"method\":\"session/prompt\"'*)\n\
                        touch \"{}\"\n\
                        /bin/sleep 30\n\

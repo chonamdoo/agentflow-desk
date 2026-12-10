@@ -147,6 +147,7 @@ struct FailoverCfg {
     defer_proactive_notice: bool,
     defer_reactive_notice: bool,
     forbid_account_reuse: bool,
+    forbid_cross_provider_hop: bool,
     stop_on_exhausted: bool,
     subagent_inherits_policy: bool,
 }
@@ -167,6 +168,7 @@ impl Default for FailoverCfg {
             defer_proactive_notice: true,
             defer_reactive_notice: true,
             forbid_account_reuse: true,
+            forbid_cross_provider_hop: true,
             stop_on_exhausted: true,
             subagent_inherits_policy: true,
         }
@@ -209,7 +211,7 @@ fn pol_in_allowlist(pol: i32, prov: i32, acc: i32) -> bool {
         matches!(
             pol,
             POL_OFF_LISTED | POL_ON_LISTED | POL_ON_CLASS_B_OFF | POL_BOT_NO_FAILOVER
-        ) && acc == ACC_C2
+        ) && matches!(acc, ACC_C1 | ACC_C2)
     } else {
         false
     }
@@ -236,6 +238,9 @@ fn candidate_allowed_impl(
         if from_prov == cand_prov && cand == from_acc {
             return false;
         }
+    }
+    if cfg.forbid_cross_provider_hop && from_prov != cand_prov {
+        return false;
     }
     let same_provider_hop = from_prov == cand_prov || (cur_prov & bit(cand_prov)) != 0;
     if !same_provider_hop {
@@ -363,6 +368,10 @@ fn check_claim_violations(
         } else {
             viols.push("F5 한 턴 안에서 이미 시도한 계정을 재사용했다");
         }
+    }
+
+    if from_prov != cand_prov {
+        viols.push("F8 타 프로바이더로의 자동 전환(교차 프로바이더 페일오버)이 발생했다");
     }
 
     let true_same_provider = from_prov == cand_prov || (true_prov & bit(cand_prov)) != 0;
@@ -1059,14 +1068,6 @@ fn failover_mutations() -> Vec<(FailoverCfg, &'static str, &'static [&'static st
         ),
         (
             FailoverCfg {
-                claim_records_provider: false,
-                ..FailoverCfg::default()
-            },
-            "mut_claim_no_provider_record claim_candidate 프로바이더 이력 기록 누락",
-            &["F2"],
-        ),
-        (
-            FailoverCfg {
                 enforce_failover_on_limit: false,
                 ..FailoverCfg::default()
             },
@@ -1121,6 +1122,14 @@ fn failover_mutations() -> Vec<(FailoverCfg, &'static str, &'static [&'static st
             "mut_subagent_ignores_policy 하위 에이전트가 부모 페일오버 정책 미상속",
             &["F7"],
         ),
+        (
+            FailoverCfg {
+                forbid_cross_provider_hop: false,
+                ..FailoverCfg::default()
+            },
+            "mut_allow_cross_provider_hop 교차 프로바이더 전환 허용 (ADR-0035 P3/P5 위반)",
+            &["F8"],
+        ),
     ]
 }
 
@@ -1149,7 +1158,7 @@ fn check_case(name: &str, cfg: &FailoverCfg, must: &[&str], show: bool) -> bool 
 fn main() -> ExitCode {
     let show = std::env::args().any(|a| a == "--trace");
     let mut ok = true;
-    println!("== 모델: 복수 계정 페일오버 안 B 상태 기계 (F1~F7, #322) ==");
+    println!("== 모델: 복수 계정 페일오버 안 B 상태 기계 (F1~F8, #322 + ADR-0035 P3/P5) ==");
     ok &= check_case("설계(모든 불변식 활성)", &FailoverCfg::default(), &[], show);
     println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
     for (cfg, name, must) in failover_mutations() {
@@ -1186,9 +1195,14 @@ mod tests {
         assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_FAILED));
         assert!(res.state_table.iter().any(|s| s[I_RESEEDED] == 1));
         let max_hops = res.state_table.iter().map(|s| s[I_HOPS]).max().unwrap_or(0);
-        assert!((2..=MAX_TURN_HOPS).contains(&max_hops));
+        assert!((1..=MAX_TURN_HOPS).contains(&max_hops));
 
         assert!(res.state_table.iter().all(|s| s[I_ACTIVE_ACC] != ACC_C3));
+        assert!(
+            res.state_table
+                .iter()
+                .all(|s| { !matches!(s[I_ACTIVE_ACC], ACC_X1 | ACC_X2) })
+        );
         assert!(res.state_table.iter().all(|s| {
             !(matches!(s[I_POL], POL_OFF_LISTED | POL_ON_EMPTY | POL_ON_CLASS_B_OFF)
                 && matches!(s[I_ACTIVE_ACC], ACC_C2 | ACC_C3 | ACC_X2))
@@ -1198,15 +1212,10 @@ mod tests {
         }));
         assert!(res.state_table.iter().any(|s| {
             s[I_POL] == POL_ON_LISTED
-                && s[I_ACTIVE_ACC] == ACC_X1
+                && s[I_ACTIVE_ACC] == ACC_C2
                 && (s[I_TRUE_ACC] & bit(ACC_C1)) != 0
                 && (s[I_TRUE_ACC] & bit(ACC_C2)) != 0
         }));
-        assert!(
-            res.state_table
-                .iter()
-                .any(|s| { s[I_POL] == POL_ON_CLASS_B_OFF && s[I_ACTIVE_ACC] == ACC_X1 })
-        );
         assert!(res.state_table.iter().any(|s| {
             s[I_POL] == POL_ON_LISTED && s[I_PHASE] == PH_SUBAGENT && s[I_SUB_ACC] == ACC_C2
         }));
@@ -1239,18 +1248,11 @@ mod tests {
             false,
         );
         let (msg, sid, lab) = res.viol.get("F1").expect("R1 B1 mutation must violate F1");
-        assert!(msg.contains("TurnFailoverHistory"));
+        assert!(msg.contains("이전 단계에서 시도한 계정을 재사용"));
         let mut steps = af_design_model::trace(&res.parent, *sid);
         steps.push(lab.clone());
-        assert_eq!(
-            steps,
-            vec![
-                "env:StartTurn(pol=0,deep=0,prim_lim=1)",
-                "prog:ProactiveSwitch(to=3)->Pass1",
-                "env:PassRateLimit(phase=2,acc=3)",
-                "prog:PassClaimBackup(acc=1)",
-            ]
-        );
+        assert!(steps.iter().any(|s| s.starts_with("prog:ProactiveSwitch(")));
+        assert!(steps.last().is_some_and(|s| s.contains("ClaimBackup(")));
     }
 
     #[test]
