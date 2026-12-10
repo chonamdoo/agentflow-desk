@@ -12,7 +12,9 @@ use af_desk_db::DeskDb;
 use af_desk_server::agent_instructions::RESPONSE_STYLE_SECTION_HEADER;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::spawn_server;
-use af_desk_server::session_runner::prepare_session_turn_context;
+use af_desk_server::session_runner::{
+    invalidate_session_turn_context, prepare_session_turn_context,
+};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
@@ -23,6 +25,7 @@ const TEST_TOKEN: &str = "response-style-redelivery-token-0123456789";
 const DEFAULT_STYLE_HEADER: &str = "## 기본 응답 말투 (쉬운 설명 · 간결체)";
 const FRIENDLY_STYLE_HEADER: &str = "## 응답 말투 (친근 · 협업형)";
 const SUPERSEDES_LINE: &str = "이 말투 지시가 이전 말투 지시를 대체한다.";
+const CLEARED_LINE: &str = "이전 말투 지시는 더 이상 적용하지 않는다.";
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -272,7 +275,22 @@ async fn changed_response_style_reaches_the_next_resumed_turn_for_all_three_prov
         );
         if !turn2.contains(FRIENDLY_STYLE_HEADER) {
             missing.push(provider);
+            continue;
         }
+        assert_eq!(
+            turn2.matches(FRIENDLY_STYLE_HEADER).count(),
+            1,
+            "{provider}: turn 2 carries the new style exactly once: {turn2}"
+        );
+        assert!(
+            !turn2.contains(DEFAULT_STYLE_HEADER),
+            "{provider}: turn 2 must not repeat the replaced style: {turn2}"
+        );
+        assert_eq!(
+            turn2.contains(SUPERSEDES_LINE),
+            provider != "claude",
+            "{provider}: only resumed prompt delivery marks the replacement: {turn2}"
+        );
     }
     assert!(
         missing.is_empty(),
@@ -352,4 +370,130 @@ async fn resumed_turn_without_a_recorded_style_hash_treats_the_style_as_changed(
         );
     }
     let _ = fs::remove_dir_all(&root);
+}
+
+struct PrepareEnv {
+    root: PathBuf,
+    data_dir: PathBuf,
+    db: Arc<DeskDb>,
+    cwd: String,
+}
+
+impl PrepareEnv {
+    fn new(label: &str) -> Self {
+        let root = unique_temp_dir(label);
+        let data_dir = root.join("data");
+        let repo_dir = root.join("repo");
+        fs::create_dir_all(&data_dir).expect("data");
+        fs::create_dir_all(&repo_dir).expect("repo");
+        let db = Arc::new(
+            DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db"),
+        );
+        let cwd = repo_dir.display().to_string();
+        Self {
+            root,
+            data_dir,
+            db,
+            cwd,
+        }
+    }
+
+    fn resumed_session(&self, provider: &str) -> af_desk_db::SessionRecord {
+        let (mut session, _) = self
+            .db
+            .create_session(&json!({
+                "provider": provider,
+                "role": "worker",
+                "cwd": self.cwd,
+            }))
+            .expect("session");
+        session.resume_token = Some(format!("{provider}-tok-live"));
+        session
+    }
+
+    async fn style_block(
+        &self,
+        session: &af_desk_db::SessionRecord,
+        commit: bool,
+    ) -> Option<String> {
+        let prepared =
+            prepare_session_turn_context(&self.db, &self.data_dir, session, &session.cwd, "질문")
+                .await;
+        let block = style_prefix(&prepared.effective_prompt).map(str::to_string);
+        if commit {
+            prepared.commit_turn_context_delivered(session.resume_token.as_deref());
+        }
+        block
+    }
+}
+
+impl Drop for PrepareEnv {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[tokio::test]
+async fn compaction_invalidation_drops_the_style_record_and_resends_with_the_supersede_line() {
+    let env = PrepareEnv::new("compaction");
+    for provider in ["codex", "agy"] {
+        let session = env.resumed_session(provider);
+        env.style_block(&session, true)
+            .await
+            .expect("first resumed block");
+        let repeated = env
+            .style_block(&session, false)
+            .await
+            .expect("repeat block");
+        assert!(
+            !repeated.contains(SUPERSEDES_LINE),
+            "{provider}: {repeated}"
+        );
+
+        invalidate_session_turn_context(&session.id);
+        let after_compaction = env.style_block(&session, false).await.unwrap_or_default();
+        assert!(
+            after_compaction.contains(SUPERSEDES_LINE)
+                && after_compaction.contains(DEFAULT_STYLE_HEADER),
+            "{provider}: a compaction report must drop the delivered style record: {after_compaction}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn disabling_the_style_sends_one_clear_line_then_nothing() {
+    let env = PrepareEnv::new("disable");
+    let sessions: Vec<_> = ["codex", "agy"]
+        .into_iter()
+        .map(|provider| env.resumed_session(provider))
+        .collect();
+    for session in &sessions {
+        env.style_block(session, true).await.expect("default block");
+    }
+    fs::write(
+        env.data_dir.join("settings.json"),
+        json!({ "responseStyle": { "preset": "none" } }).to_string(),
+    )
+    .expect("write settings");
+    for session in &sessions {
+        let cleared = env.style_block(session, true).await;
+        assert_eq!(
+            cleared.as_deref(),
+            Some(format!("{RESPONSE_STYLE_SECTION_HEADER}\n{CLEARED_LINE}").as_str()),
+            "{}: switching the style off must send one clear line",
+            session.provider
+        );
+        assert_eq!(
+            env.style_block(session, false).await,
+            None,
+            "{}: once the clear line is delivered nothing more is sent",
+            session.provider
+        );
+    }
+    let unknown = env.resumed_session("codex");
+    assert_eq!(
+        env.style_block(&unknown, false).await.as_deref(),
+        Some(format!("{RESPONSE_STYLE_SECTION_HEADER}\n{CLEARED_LINE}").as_str()),
+        "a resumed turn with no record and no style counts as a change"
+    );
 }
