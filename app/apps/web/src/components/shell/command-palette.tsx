@@ -39,10 +39,10 @@ import {
   CommandList,
   CommandSeparator,
 } from "@/components/ui/command";
+import { isCapabilityAvailable } from "@/lib/capabilities";
 import { ago } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useSnapshot } from "@/lib/queries";
-import { isCapabilityAvailable } from "@/lib/capabilities";
 import { canMakeAutomation, useSessionActions } from "@/lib/session-actions";
 import { formatCombo, type ShortcutId, shortcut } from "@/lib/shortcuts";
 import { useLayoutStore } from "@/stores/layout";

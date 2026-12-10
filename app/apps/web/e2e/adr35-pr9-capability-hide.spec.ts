@@ -1,5 +1,5 @@
-import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, type Page, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
 
@@ -202,16 +202,16 @@ test("ADR-0035 PR9: real af-desk-server disables 11 capability flags and web hid
     await test.step("Bots inspector hides workflow handoff steps, trigger/skills sections, and routine run_once_on_wake with skip default", async () => {
       await page.goto(`${server.url}/bots`);
       await expect(page.getByTestId("bot-workspace")).toBeVisible();
-      const botBtn = page
-        .getByTestId("sidebar-group-bots")
-        .getByRole("button", { name: /PR9 Verify Bot/ })
+      const botLink = page
+        .getByTestId("sidebar-bots-section")
+        .getByRole("link", { name: /PR9 Verify Bot/ })
         .first();
-      if (await botBtn.isVisible().catch(() => false)) {
-        await botBtn.click();
-      }
-      if ((await page.getByTestId("bot-inspector").count()) === 0) {
-        await page.getByTestId("toggle-inspector-btn").click();
-      }
+      await expect(botLink).toBeVisible();
+      await botLink.click();
+      const toggleInspectorBtn = page.getByTestId("toggle-inspector-btn");
+      await expect(toggleInspectorBtn).toBeVisible();
+      await expect(toggleInspectorBtn).toHaveAttribute("aria-expanded", "false");
+      await toggleInspectorBtn.click();
       const inspector = page.getByTestId("bot-inspector");
       await expect(inspector).toBeVisible();
       await inspector.getByRole("tab", { name: "설정" }).click();
@@ -289,14 +289,13 @@ test("ADR-0035 PR9: real af-desk-server disables 11 capability flags and web hid
       expect(modelValues).not.toContain("gpt-6.1-sol");
       expect(modelValues).not.toContain("gpt-6.1-sol-mini");
       expect(modelValues).not.toContain("gpt-6-astra");
-      if (modelValues.includes("opus")) {
-        await modelSelect.selectOption("opus");
-        const effortValues = await page
-          .getByTestId("af-task-effort-select")
-          .locator("option")
-          .evaluateAll((opts) => opts.map((o) => (o as HTMLOptionElement).value));
-        expect(effortValues).not.toContain("max");
-      }
+      expect(modelValues).toContain("opus");
+      await modelSelect.selectOption("opus");
+      const effortValues = await page
+        .getByTestId("af-task-effort-select")
+        .locator("option")
+        .evaluateAll((opts) => opts.map((o) => (o as HTMLOptionElement).value));
+      expect(effortValues).not.toContain("max");
       await expect(page.getByTestId("af-start-model-source-badge")).toHaveCount(0);
       await expect(page.getByTestId("af-review-preflight-banner")).toHaveCount(0);
       if (screenshotDir) {
@@ -307,13 +306,12 @@ test("ADR-0035 PR9: real af-desk-server disables 11 capability flags and web hid
       }
       await page.keyboard.press("Escape");
 
-      const selectRunBtn = page.getByTestId("af-card-select-run-pr9-1");
-      if (await selectRunBtn.isVisible().catch(() => false)) {
-        await selectRunBtn.click();
-        const runPanel = page.getByTestId("af-run-panel");
-        await expect(runPanel).toBeVisible();
-        await expect(runPanel.getByTestId("af-run-reviewers")).toHaveCount(0);
-      }
+      const selectRunBtn = page.getByTestId("af-card-select-run-run-pr9-1");
+      await expect(selectRunBtn).toBeVisible();
+      await selectRunBtn.click();
+      const runPanel = page.getByTestId("af-run-panel");
+      await expect(runPanel).toBeVisible();
+      await expect(runPanel.getByTestId("af-run-reviewers")).toHaveCount(0);
     });
   } finally {
     await server.stop();

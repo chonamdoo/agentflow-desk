@@ -23,7 +23,7 @@ import { useTranscriptsStore } from "@/stores/transcripts";
 import { type CodeDenClient, useClient, useOptionalClient } from "./api";
 import { onLiveEvent } from "./realtime";
 import { sessionLoader } from "./session-batch";
-import { snapshotKey, snapshotQueryOptions } from "./snapshot-inbox";
+import { snapshotQueryOptions } from "./snapshot-inbox";
 import {
   hasEarlierTurns,
   type TranscriptState,
