@@ -5666,6 +5666,9 @@ async fn fail_turn_and_notify_extra(
     {
         eprintln!("Failed to record session turn failure: {err}");
     }
+    if code == "auth_required" {
+        realtime.invalidate_provider_login_status(&turn.session.provider);
+    }
     sync_db_events_and_notify(db, realtime).await;
 }
 
