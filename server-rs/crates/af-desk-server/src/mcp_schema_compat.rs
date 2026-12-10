@@ -4,6 +4,8 @@ use serde_json::Value;
 /// Environment variable disabling Class B schema compatibility guards when set to `"1"`.
 pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
 
+pub const LEGACY_CLASS_B_OFF_ENV: &str = "AF_B_OFF";
+
 /// Explicit Unship Trigger under ADR-0002 §2.3 and ADR-0023 for removing this Class B compat module.
 pub const UNSHIP_TRIGGER: &str =
     "remove when provider CLIs natively sanitize/attribute external MCP schema errors";
@@ -34,6 +36,16 @@ pub fn is_class_b_off_value(raw: Option<&str>) -> bool {
 /// Returns `true` when `AFDESK_B_OFF=1` disables Class B MCP schema compatibility workarounds.
 pub fn is_class_b_off() -> bool {
     is_class_b_off_value(std::env::var(CLASS_B_OFF_ENV).ok().as_deref())
+}
+
+pub fn is_class_b_disabled_values(afdesk_b_off: Option<&str>, af_b_off: Option<&str>) -> bool {
+    is_class_b_off_value(afdesk_b_off) || is_class_b_off_value(af_b_off)
+}
+
+pub fn is_class_b_disabled() -> bool {
+    let afdesk = std::env::var(CLASS_B_OFF_ENV).ok();
+    let legacy = std::env::var(LEGACY_CLASS_B_OFF_ENV).ok();
+    is_class_b_disabled_values(afdesk.as_deref(), legacy.as_deref())
 }
 
 /// Validates raw MCP `tools/list` schemas against empty `enum: []` and empty-string schema defects.
@@ -322,4 +334,20 @@ fn contains_token_ci(haystack_lower: &str, needle: &str) -> bool {
 
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn class_b_disabled_values_accept_primary_and_legacy_env() {
+        assert!(is_class_b_disabled_values(Some("1"), None));
+        assert!(is_class_b_disabled_values(Some(" 1 "), None));
+        assert!(is_class_b_disabled_values(None, Some("1")));
+        assert!(is_class_b_disabled_values(None, Some(" 1 ")));
+        assert!(!is_class_b_disabled_values(Some("0"), Some("0")));
+        assert!(!is_class_b_disabled_values(Some("true"), None));
+        assert!(!is_class_b_disabled_values(None, None));
+    }
 }

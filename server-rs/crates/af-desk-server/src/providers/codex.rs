@@ -574,8 +574,6 @@ impl TurnLauncher for CodexAdapter {
                 .into_args(clean_resume.is_some()),
         );
         let mut env = request.account_env.env.clone();
-        let mut has_internal_mcp = false;
-        let mut explicit_code_mode = None;
         match request.isolation {
             IsolationScope::AfWorker => {}
             IsolationScope::Session => {
@@ -591,7 +589,6 @@ impl TurnLauncher for CodexAdapter {
                         &wi.token,
                         &wi.allowed_tool_names,
                     );
-                    has_internal_mcp = true;
                 }
                 if let Some(ro) = &request.readonly_mcp {
                     append_codex_mcp_server_args(
@@ -608,8 +605,6 @@ impl TurnLauncher for CodexAdapter {
                         &mut env,
                         ro.pm_swarm.as_ref(),
                     );
-                    has_internal_mcp = true;
-                    explicit_code_mode = explicit_code_mode.or(ro.codex_code_mode);
                 }
                 if request.permission.allows_skill_mcp(IsolationScope::Session)
                     && let Some(sm) = &request.skill_mcp
@@ -665,8 +660,6 @@ impl TurnLauncher for CodexAdapter {
                         &ro.token,
                         &ro.allowed_tool_names,
                     );
-                    has_internal_mcp = true;
-                    explicit_code_mode = ro.codex_code_mode;
                 }
                 if request.permission.allows_skill_mcp(IsolationScope::Bot)
                     && let Some(sm) = &request.skill_mcp
@@ -706,11 +699,6 @@ impl TurnLauncher for CodexAdapter {
                 }
             }
         }
-        crate::codex_code_mode::apply_codex_code_mode_args(
-            &mut args,
-            has_internal_mcp,
-            explicit_code_mode,
-        );
         let effective_prompt =
             append_attachments_prompt_block(request.prompt, handoff_context, request.attachments);
         args.push(frame_prompt(

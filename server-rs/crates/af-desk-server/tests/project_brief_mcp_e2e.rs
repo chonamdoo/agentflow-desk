@@ -18,9 +18,9 @@ use af_desk_server::bot_chat_runner::{
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::event_hub::Batch4State;
 use af_desk_server::providers::{
-    AccountRuntimeEnv, CodexCodeModeExperiment, IsolationScope, ReadOnlyMcpAttachment,
-    ResolvedPermission, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
-    TurnInstructions, TurnRequest, TurnTransport,
+    AccountRuntimeEnv, IsolationScope, ReadOnlyMcpAttachment, ResolvedPermission,
+    SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink, TurnInstructions,
+    TurnRequest, TurnTransport,
 };
 use af_desk_server::readonly_brief_mcp::{
     AF_RUNS_SCHEMA_VERSION, AfBoardReadOutcome, BoxBackendFuture, DeskProjectBriefBackend,
@@ -1327,7 +1327,6 @@ fn provider_argv_isolation_raii_cleanup_and_codex_codemode_flag() {
             .map(|t| (*t).to_string())
             .collect(),
         mcp_config_path: Some(cfg_path.clone()),
-        codex_code_mode: None,
         pm_swarm: None,
     };
 
@@ -1536,37 +1535,8 @@ fn provider_argv_isolation_raii_cleanup_and_codex_codemode_flag() {
         !codex_spec
             .args
             .iter()
-            .any(|a| a == "code_mode" || a == "code_mode_only")
+            .any(|a| a == "code_mode" || a == "code_mode_only" || a == "--no-daemon")
     );
-
-    let mut codemode_attachment = attachment.clone();
-    codemode_attachment.codex_code_mode = Some(CodexCodeModeExperiment::CodeMode);
-    let codex_cm = SupportedProvider::Codex.launch(&TurnRequest {
-        prompt: "summarize project",
-        resume_token: None,
-        model: None,
-        effort: None,
-        instructions: &instructions,
-        handoff_context: None,
-        permission: ResolvedPermission::for_bot(ToolProfile::NoTools),
-        isolation: IsolationScope::Bot,
-        account_env: &account_env,
-        routing: None,
-        readonly_mcp: Some(codemode_attachment),
-        session_work_items_mcp: None,
-        skill_mcp: None,
-        external_mcp: None,
-        attachments: &[],
-        extra_readable_dirs: &[],
-        cwd: None,
-    });
-    let cm_args = &codex_cm.spawn_spec().args;
-    let cm_sep = cm_args.iter().position(|a| a == "--").expect("sep");
-    let cm_pos = cm_args
-        .windows(2)
-        .position(|w| w == ["--enable", "code_mode"])
-        .expect("--enable code_mode");
-    assert!(cm_pos + 1 < cm_sep);
 
     let agy_bot = SupportedProvider::Agy.launch(&TurnRequest {
         prompt: "summarize project",
