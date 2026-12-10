@@ -1,6 +1,8 @@
 import type { RoutineSafeDryRunResult } from "@codeden/contracts";
 import { useMemo, useRef, useState } from "react";
+import { isCapabilityAvailable } from "@/lib/capabilities";
 import { localTimezone, nextRuns } from "@/lib/cron";
+import { useOptionalSnapshotData } from "@/lib/queries";
 import {
   AF_BTN_ACTION,
   AF_BTN_DANGER,
@@ -193,9 +195,21 @@ export function RoutineEditor({
   const [intervalUnit, setIntervalUnit] = useState<"minutes" | "hours">("minutes");
   const [intervalValue, setIntervalValue] = useState(15);
   const [customCron, setCustomCron] = useState("0 9 * * 1-5");
-  const [missedPolicy, setMissedPolicy] = useState<"skip" | "run_once_on_wake" | "catch_up">(
-    "run_once_on_wake",
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const runOnceOnWakeAvailable = isCapabilityAvailable(
+    capabilities,
+    "bots.routine_run_once_on_wake",
   );
+  const defaultMissedPolicy: "skip" | "run_once_on_wake" = runOnceOnWakeAvailable
+    ? "run_once_on_wake"
+    : "skip";
+  const [missedPolicy, setMissedPolicy] = useState<"skip" | "run_once_on_wake" | "catch_up">(
+    defaultMissedPolicy,
+  );
+  const effectiveMissedPolicy: "skip" | "run_once_on_wake" | "catch_up" =
+    !runOnceOnWakeAvailable && editingId === null && missedPolicy === "run_once_on_wake"
+      ? "skip"
+      : missedPolicy;
   const [overlapPolicy, setOverlapPolicy] = useState<"skip" | "queue" | "run_anyway">("skip");
   const [quietEnabled, setQuietEnabled] = useState(false);
   const [quietStart, setQuietStart] = useState("22:00");
@@ -261,7 +275,7 @@ export function RoutineEditor({
     setIntervalUnit("minutes");
     setIntervalValue(15);
     setCustomCron("0 9 * * 1-5");
-    setMissedPolicy("run_once_on_wake");
+    setMissedPolicy(defaultMissedPolicy);
     setOverlapPolicy("skip");
     setQuietEnabled(false);
     setQuietStart("22:00");
@@ -293,7 +307,7 @@ export function RoutineEditor({
       setIntervalValue(routine.intervalMinutes ?? 15);
     }
     setCustomCron(routine.cron ?? "0 9 * * 1-5");
-    setMissedPolicy(routine.missedPolicy ?? "run_once_on_wake");
+    setMissedPolicy(routine.missedPolicy || defaultMissedPolicy);
     setOverlapPolicy(routine.overlapPolicy ?? "skip");
     setQuietEnabled(Boolean(routine.quietHours));
     setQuietStart(routine.quietHours?.start ?? "22:00");
@@ -324,7 +338,7 @@ export function RoutineEditor({
         : { intervalHours: intervalValue }
       : {}),
     ...(scheduleMode === "custom" ? { cron: customCron.trim() } : {}),
-    missedPolicy,
+    missedPolicy: effectiveMissedPolicy,
     overlapPolicy,
     quietHours: quietEnabled ? { start: quietStart, end: quietEnd, timezone: timezoneDraft } : null,
     workflowId: workflowId.trim() || null,
@@ -590,14 +604,21 @@ export function RoutineEditor({
         <label className="flex flex-col gap-1">
           <span className="font-semibold text-muted-foreground">누락 실행 정책</span>
           <select
-            value={missedPolicy}
+            data-testid="routine-missed-policy-select"
+            value={effectiveMissedPolicy}
             onChange={(e) =>
               setMissedPolicy(e.target.value as "skip" | "run_once_on_wake" | "catch_up")
             }
             className={AF_INPUT_CLASS}
           >
             <option value="skip">건너뛰기</option>
-            <option value="run_once_on_wake">깨어날 때 1회</option>
+            {runOnceOnWakeAvailable ||
+            (editingId !== null &&
+              (missedPolicy === "run_once_on_wake" ||
+                routines.find((r) => r.routineId === editingId)?.missedPolicy ===
+                  "run_once_on_wake")) ? (
+              <option value="run_once_on_wake">깨어날 때 1회</option>
+            ) : null}
             <option value="catch_up">누락 실행</option>
           </select>
         </label>

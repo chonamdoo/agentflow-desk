@@ -31,7 +31,8 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
-import { useSnapshotData } from "@/lib/queries";
+import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useOptionalSnapshotData, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import type { ExecuteAf } from "./af-card-actions";
 import { buildBuiltinCompositionItems, useAfKitUpgrade } from "./af-composition-helpers";
@@ -92,6 +93,34 @@ export const EFFORT_LABELS: Readonly<Record<string, string>> = {
 };
 
 const EMPTY_WORKFLOW_DEFAULTS: Readonly<Record<string, AfWorkflowModelDefault>> = {};
+
+const AF_START_ACCEPTED_MODELS: ReadonlySet<string> = new Set([
+  "claude-fable-5-1",
+  "claude-opus-5-5",
+  "claude-sonnet-5-5",
+  "fable",
+  "opus",
+  "sonnet",
+]);
+
+function isAfStartAcceptedModel(modelId: string): boolean {
+  const normalized = normalizeAfModelId(modelId);
+  if (!normalized) return false;
+  if (AF_START_ACCEPTED_MODELS.has(normalized)) return true;
+  const colonIdx = normalized.indexOf(":");
+  if (colonIdx > 0) {
+    const provider = normalized.slice(0, colonIdx);
+    const full = normalized.slice(colonIdx + 1);
+    return (
+      (provider === "claude" || provider === "codex") &&
+      full.length >= 3 &&
+      full.length <= 128 &&
+      full.includes("-") &&
+      /\d/.test(full)
+    );
+  }
+  return false;
+}
 
 export function normalizeAfModelId(model: string | null | undefined): string {
   const trimmed = model?.trim() ?? "";
@@ -201,6 +230,14 @@ export function AfStartDialog({
   executeAf: ExecuteAf;
 }) {
   const client = useClient();
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const stageModelsAvailable = isCapabilityAvailable(capabilities, "af.stage_models");
+  const parallelReviewAvailable = isCapabilityAvailable(capabilities, "af.parallel_review");
+  const effortMaxAvailable = isCapabilityAvailable(capabilities, "af.effort_max");
+  const unverifiedStartModelsAvailable = isCapabilityAvailable(
+    capabilities,
+    "af.unverified_start_models",
+  );
   const runnerProviders = useSnapshotData((s) => s.runner.providers, []);
   const workflowDefaults = useSnapshotData(
     (s) => s.settings?.af?.workflowDefaults ?? EMPTY_WORKFLOW_DEFAULTS,
@@ -223,10 +260,12 @@ export function AfStartDialog({
   const reviewPreflightQuery = useQuery({
     queryKey: ["af-review-status-preflight", projectId],
     queryFn: () => client.getAfReviewStatus(projectId, { refresh: true }),
-    enabled: projectId.length > 0 && supportsReviewConfig,
+    enabled: parallelReviewAvailable && projectId.length > 0 && supportsReviewConfig,
     retry: false,
   });
-  const reviewPreflightBanner = formatAfReviewPreflightText(reviewPreflightQuery.data);
+  const reviewPreflightBanner = parallelReviewAvailable
+    ? formatAfReviewPreflightText(reviewPreflightQuery.data)
+    : null;
 
   const builtins = compositionsQuery.data?.builtins ?? FALLBACK_COMPOSITIONS;
   const customs = compositionsQuery.data?.customs ?? [];
@@ -248,6 +287,14 @@ export function AfStartDialog({
 
   const [selectedComposition, setSelectedComposition] = useState<string>("core-stage1");
   const initialDefault = useMemo(() => {
+    if (!stageModelsAvailable) {
+      return {
+        provider: initialProvider,
+        model: "",
+        effort: "",
+        source: "none" as const,
+      };
+    }
     const saved = lookupWorkflowDefault(workflowDefaults, "core-stage1");
     const model = normalizeAfModelId(saved?.model);
     if (!saved || (!saved.provider && !model)) {
@@ -268,7 +315,7 @@ export function AfStartDialog({
       effort,
       source: "workflow" as const,
     };
-  }, [workflowDefaults, runnerProviders, initialProvider]);
+  }, [stageModelsAvailable, workflowDefaults, runnerProviders, initialProvider]);
 
   const [startProvider, setStartProvider] = useState<string>(initialDefault.provider);
   const [selectedModel, setSelectedModel] = useState<string>(initialDefault.model);
@@ -278,6 +325,13 @@ export function AfStartDialog({
   );
 
   const applyWorkflowDefaultForSelector = (selector: string) => {
+    if (!stageModelsAvailable) {
+      setStartProvider(initialProvider);
+      setSelectedModel("");
+      setSelectedEffort("");
+      setModelSource("none");
+      return;
+    }
     const saved = lookupWorkflowDefault(workflowDefaults, selector);
     const model = normalizeAfModelId(saved?.model);
     if (!saved || (!saved.provider && !model)) {
@@ -299,6 +353,13 @@ export function AfStartDialog({
 
   useEffect(() => {
     if (modelSource === "manual") return;
+    if (!stageModelsAvailable) {
+      setStartProvider(initialProvider);
+      setSelectedModel("");
+      setSelectedEffort("");
+      setModelSource("none");
+      return;
+    }
     const saved = lookupWorkflowDefault(workflowDefaults, selectedComposition);
     const model = normalizeAfModelId(saved?.model);
     if (!saved || (!saved.provider && !model)) {
@@ -316,7 +377,14 @@ export function AfStartDialog({
     setSelectedModel(model);
     setSelectedEffort(effort);
     setModelSource("workflow");
-  }, [modelSource, workflowDefaults, selectedComposition, runnerProviders, initialProvider]);
+  }, [
+    stageModelsAvailable,
+    modelSource,
+    workflowDefaults,
+    selectedComposition,
+    runnerProviders,
+    initialProvider,
+  ]);
 
   const activeCompositionItem = useMemo(
     () =>
@@ -333,10 +401,12 @@ export function AfStartDialog({
     return matchedPreset?.provider === "codex" ? "codex" : "claude";
   }, [startProvider, presets]);
 
-  const modelOptions = useMemo(
-    () => resolveAfProviderModels(runnerProviders, resolvedProviderId),
-    [runnerProviders, resolvedProviderId],
-  );
+  const modelOptions = useMemo(() => {
+    const resolved = resolveAfProviderModels(runnerProviders, resolvedProviderId);
+    return unverifiedStartModelsAvailable
+      ? resolved
+      : resolved.filter((m) => isAfStartAcceptedModel(m.id));
+  }, [runnerProviders, resolvedProviderId, unverifiedStartModelsAvailable]);
 
   const hasCustomSelectedModel = useMemo(
     () =>
@@ -352,9 +422,12 @@ export function AfStartDialog({
     const matched = modelOptions.find(
       (m) => m.id === selectedModel || m.resolvedId === selectedModel,
     );
-    if (matched) return matched.efforts;
-    return ["low", "medium", "high", "xhigh", "max"] as const;
-  }, [modelOptions, selectedModel]);
+    const raw = matched ? matched.efforts : (["low", "medium", "high", "xhigh", "max"] as const);
+    return effortMaxAvailable ? raw : raw.filter((level) => level !== "max");
+  }, [modelOptions, selectedModel, effortMaxAvailable]);
+
+  const effectiveSelectedEffort =
+    !effortMaxAvailable && selectedEffort === "max" ? "" : selectedEffort;
 
   const upgradeKitMutation = useAfKitUpgrade(projectId);
 
@@ -401,8 +474,8 @@ export function AfStartDialog({
     if (normalizedModel) {
       payload.model = `worker=${normalizedModel}`;
       payload.managed = true;
-      if (selectedEffort) {
-        payload.effort = `worker=${selectedEffort}`;
+      if (effectiveSelectedEffort) {
+        payload.effort = `worker=${effectiveSelectedEffort}`;
       }
     }
 
@@ -646,7 +719,7 @@ export function AfStartDialog({
                     )}
                   >
                     <span>{item.label}</span>
-                    {badge && (
+                    {stageModelsAvailable && badge && (
                       <Badge tone="idle" data-testid={`af-start-flow-badge-${item.id}`}>
                         {badge}
                       </Badge>
@@ -683,12 +756,12 @@ export function AfStartDialog({
               <label htmlFor="af-task-provider" className="text-xs font-medium text-[var(--fg2)]">
                 프로바이더 / 프리셋
               </label>
-              {modelSource === "workflow" && (
+              {stageModelsAvailable && modelSource === "workflow" && (
                 <Badge tone="done" data-testid="af-start-model-source-badge">
                   흐름 기본값 적용됨
                 </Badge>
               )}
-              {modelSource === "manual" && (
+              {stageModelsAvailable && modelSource === "manual" && (
                 <Badge tone="needs" data-testid="af-start-model-source-badge">
                   이 실행에서 직접 변경됨
                 </Badge>
@@ -757,7 +830,7 @@ export function AfStartDialog({
                 id="af-task-effort"
                 data-testid="af-task-effort-select"
                 disabled={!selectedModel || effortOptions.length === 0}
-                value={selectedEffort}
+                value={effectiveSelectedEffort}
                 onChange={(e) => {
                   setSelectedEffort(e.target.value);
                   setModelSource("manual");

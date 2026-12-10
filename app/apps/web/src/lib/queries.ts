@@ -11,6 +11,7 @@ import {
 import {
   QueryClient,
   QueryClientContext,
+  skipToken,
   useMutation,
   useQueries,
   useQuery,
@@ -19,10 +20,10 @@ import {
 import { useContext, useEffect, useMemo } from "react";
 import { toast } from "sonner";
 import { useTranscriptsStore } from "@/stores/transcripts";
-import { type CodeDenClient, useClient } from "./api";
+import { type CodeDenClient, useClient, useOptionalClient } from "./api";
 import { onLiveEvent } from "./realtime";
 import { sessionLoader } from "./session-batch";
-import { snapshotQueryOptions } from "./snapshot-inbox";
+import { snapshotKey, snapshotQueryOptions } from "./snapshot-inbox";
 import {
   hasEarlierTurns,
   type TranscriptState,
@@ -58,14 +59,25 @@ export function useSnapshotData<T>(select: (s: Snapshot) => T, fallback: T): T {
   return data ? select(data) : fallback;
 }
 
+const DISABLED_OPTIONAL_SNAPSHOT_KEY = ["__optional_snapshot_disabled__"] as const;
+
 export function useOptionalSnapshotData<T>(select: (s: Snapshot) => T, fallback: T): T {
   const queryClient = useContext(QueryClientContext);
-  const client = useClient();
+  const client = useOptionalClient();
   const activeClient = queryClient ?? fallbackSnapshotQueryClient;
-  const { data } = useQuery(
+  const liveOptions = client ? snapshotQueryOptions(client, activeClient) : null;
+  const { data } = useQuery<Snapshot>(
     {
-      ...snapshotQueryOptions(client, activeClient),
-      enabled: Boolean(queryClient),
+      queryKey: liveOptions ? liveOptions.queryKey : DISABLED_OPTIONAL_SNAPSHOT_KEY,
+      queryFn: liveOptions
+        ? (ctx) => {
+            if (typeof liveOptions.queryFn !== "function") {
+              throw new Error("snapshot queryFn unavailable");
+            }
+            return liveOptions.queryFn(ctx as never);
+          }
+        : skipToken,
+      enabled: Boolean(queryClient && liveOptions),
       staleTime: Infinity,
     },
     activeClient,

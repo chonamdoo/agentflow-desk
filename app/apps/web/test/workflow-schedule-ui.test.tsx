@@ -167,12 +167,16 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
       return new Response(JSON.stringify({}), { status: 200 });
     });
 
-    render(<WorkflowBuilder botId="bot-1" bootHold={false} estopActive={false} />);
+    renderWithClient(<WorkflowBuilder botId="bot-1" bootHold={false} estopActive={false} />);
     fireEvent.click(screen.getByTestId("workflow-create-btn"));
     fireEvent.change(screen.getByTestId("workflow-name-input"), {
       target: { value: "배포 승인 흐름" },
     });
     expect(screen.getByTestId("workflow-step-1").textContent).toContain("승인/거절");
+    await waitFor(() => {
+      const select = screen.getByTestId("workflow-add-step-kind") as HTMLSelectElement;
+      expect(Array.from(select.options).some((opt) => opt.value === "delegate_af")).toBe(true);
+    });
     fireEvent.change(screen.getByTestId("workflow-add-step-kind"), {
       target: { value: "delegate_af" },
     });

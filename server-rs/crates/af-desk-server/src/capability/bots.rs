@@ -1,4 +1,6 @@
-use super::{Capability, Row, Verb, available, computer_control, live_browser_available, route};
+use super::{
+    Capability, Row, Verb, available, computer_control, disabled, live_browser_available, route,
+};
 
 pub(super) const ROWS: &[Row] = &[
     Row {
@@ -63,5 +65,20 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Post, "/api/bots/*/mcp-connectors"),
         ],
         state: available,
+    },
+    Row {
+        capability: Capability::BotsWorkflowHandoffSteps,
+        routes: &[],
+        state: disabled,
+    },
+    Row {
+        capability: Capability::BotsWorkflowTriggersSkills,
+        routes: &[],
+        state: disabled,
+    },
+    Row {
+        capability: Capability::BotsRoutineRunOnceOnWake,
+        routes: &[],
+        state: disabled,
     },
 ];

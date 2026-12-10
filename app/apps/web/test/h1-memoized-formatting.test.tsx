@@ -68,6 +68,7 @@ vi.mock("@/lib/queries", () => ({
     timezone: "UTC",
   }),
   useSnapshotData: (_selector: unknown, fallback: unknown) => fallback,
+  useOptionalSnapshotData: (_selector: unknown, fallback: unknown) => fallback,
 }));
 
 vi.mock("@/components/automations/use-automation-actions", () => ({

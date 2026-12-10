@@ -11,6 +11,8 @@ import { useCallback, useMemo, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
+import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useOptionalSnapshotData } from "@/lib/queries";
 
 const REASON_LABELS: Record<string, string> = {
   not_pinned: "kit에 고정되지 않음",
@@ -74,6 +76,9 @@ export function AfReviewPanel({
   onNavigateSubscriptions?: () => void;
 }) {
   const client = useClient();
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const parallelReviewAvailable = isCapabilityAvailable(capabilities, "af.parallel_review");
+  const effortMaxAvailable = isCapabilityAvailable(capabilities, "af.effort_max");
   const [internalStatus, setInternalStatus] = useState<AfReviewStatusResponse | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -88,7 +93,7 @@ export function AfReviewPanel({
   const statusQuery = useQuery({
     queryKey: ["af", "review", "status", projectId],
     queryFn: () => client.getAfReviewStatus(projectId ?? "", { refresh: false }),
-    enabled: Boolean(projectId) && externalStatus === undefined,
+    enabled: parallelReviewAvailable && Boolean(projectId) && externalStatus === undefined,
   });
 
   const status =
@@ -194,7 +199,7 @@ export function AfReviewPanel({
     }
   };
 
-  if (!projectId) return null;
+  if (!parallelReviewAvailable || !projectId) return null;
 
   return (
     <div
@@ -266,9 +271,12 @@ export function AfReviewPanel({
               const cur = draftSlots[unit.provider] ?? { model: "", effort: "" };
               const showEffort =
                 unit.supportsEffort && (status.supportsEffort[unit.provider] ?? true);
-              const effortList = models.find((m) => m.id === cur.model)?.efforts.length
+              const rawEffortList = models.find((m) => m.id === cur.model)?.efforts.length
                 ? (models.find((m) => m.id === cur.model)?.efforts ?? EFFORT_OPTIONS)
                 : EFFORT_OPTIONS;
+              const effortList = effortMaxAvailable
+                ? rawEffortList
+                : rawEffortList.filter((level) => level !== "max");
               return (
                 <div
                   key={unit.provider}
@@ -410,7 +418,8 @@ export function AfReviewPanel({
 }
 
 export function AfRunReviewersView({ review }: { review: AfBoardRunReview | null | undefined }) {
-  if (!review) return null;
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  if (!isCapabilityAvailable(capabilities, "af.parallel_review") || !review) return null;
   return (
     <div
       data-testid="af-run-reviewers"

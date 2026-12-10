@@ -50,6 +50,17 @@ export const CapabilityId = z.enum([
   "oncall.repro",
   "af.gc_run",
   "providers.agy_read_only",
+  "bots.workflow_handoff_steps",
+  "bots.workflow_triggers_skills",
+  "bots.routine_run_once_on_wake",
+  "automations.extended_guards",
+  "af.stage_models",
+  "af.parallel_review",
+  "af.effort_max",
+  "sessions.pr_feedback",
+  "settings.utility_model",
+  "channels.webhook_bot_wake",
+  "af.unverified_start_models",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 

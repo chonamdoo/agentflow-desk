@@ -42,6 +42,7 @@ import {
 import { ago } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useSnapshot } from "@/lib/queries";
+import { isCapabilityAvailable } from "@/lib/capabilities";
 import { canMakeAutomation, useSessionActions } from "@/lib/session-actions";
 import { formatCombo, type ShortcutId, shortcut } from "@/lib/shortcuts";
 import { useLayoutStore } from "@/stores/layout";
@@ -187,6 +188,10 @@ export function CommandPalette() {
     if (!open) setSearch("");
   }, [open]);
   const { data } = useSnapshot();
+  const utilityModelAvailable = isCapabilityAvailable(data?.capabilities, "settings.utility_model");
+  const visibleSettings = utilityModelAvailable
+    ? SETTINGS
+    : SETTINGS.filter((section) => section !== "utility");
   const navigate = useNavigate();
   const layout = useLayoutStore();
   const toggleTheme = useThemeStore((s) => s.toggle);
@@ -417,7 +422,7 @@ export function CommandPalette() {
             />
           </CommandGroup>
           <CommandGroup heading={t("palette.groupSettings")}>
-            {SETTINGS.map((section) => (
+            {visibleSettings.map((section) => (
               <Row
                 key={section}
                 icon={<Settings />}

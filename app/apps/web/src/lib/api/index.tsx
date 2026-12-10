@@ -46,6 +46,10 @@ export function ClientProvider({
   return <ClientContext.Provider value={client}>{children}</ClientContext.Provider>;
 }
 
+export function useOptionalClient(): CodeDenClient | null {
+  return useContext(ClientContext);
+}
+
 /** The active API client. */
 export function useClient(): CodeDenClient {
   const client = useContext(ClientContext);

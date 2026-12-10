@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
+import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useOptionalSnapshotData } from "@/lib/queries";
 import {
   AF_BTN_ACTION,
   AF_BTN_DANGER,
@@ -48,6 +50,12 @@ const STEP_KIND_OPTIONS: ReadonlyArray<{
   { kind: "ask_owner", label: "사람에게 묻기 (ask_owner)" },
   { kind: "delegate_af", label: "코드 작업 맡기기 (delegate_af)" },
 ];
+
+const HANDOFF_STEP_KINDS: ReadonlySet<WorkflowStepWeb["kind"]> = new Set([
+  "ai",
+  "review",
+  "delegate_af",
+]);
 
 function createDefaultStep(kind: WorkflowStepWeb["kind"], index: number): WorkflowStepWeb {
   const stepName = `${kind}_${index + 1}`;
@@ -148,6 +156,15 @@ export function WorkflowBuilder({
   availableSkills = [],
   onDefinitionsChanged,
 }: WorkflowBuilderProps) {
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const handoffStepsAvailable = isCapabilityAvailable(capabilities, "bots.workflow_handoff_steps");
+  const triggersSkillsAvailable = isCapabilityAvailable(
+    capabilities,
+    "bots.workflow_triggers_skills",
+  );
+  const visibleStepKindOptions = handoffStepsAvailable
+    ? STEP_KIND_OPTIONS
+    : STEP_KIND_OPTIONS.filter((opt) => !HANDOFF_STEP_KINDS.has(opt.kind));
   const [definitions, setDefinitions] = useState<WorkflowDefinitionRecordWeb[]>([]);
   const [runs, setRuns] = useState<WorkflowRunRecordWeb[]>([]);
   const [creating, setCreating] = useState(false);
@@ -161,7 +178,12 @@ export function WorkflowBuilder({
     createDefaultStep("check", 0),
     createDefaultStep("ask_owner", 1),
   ]);
-  const [newStepKind, setNewStepKind] = useState<WorkflowStepWeb["kind"]>("ai");
+  const [newStepKind, setNewStepKind] = useState<WorkflowStepWeb["kind"]>(
+    handoffStepsAvailable ? "ai" : "check",
+  );
+  const activeStepKind = visibleStepKindOptions.some((opt) => opt.kind === newStepKind)
+    ? newStepKind
+    : (visibleStepKindOptions[0]?.kind ?? "check");
   const [dryRunSummary, setDryRunSummary] = useState<string | null>(null);
   const [inspectedRunId, setInspectedRunId] = useState<string | null>(null);
   const [inspectedSteps, setInspectedSteps] = useState<readonly WorkflowStepExecutionWeb[]>([]);
@@ -446,37 +468,39 @@ export function WorkflowBuilder({
               className={AF_INPUT_CLASS}
             />
           </label>
-          <div className="grid grid-cols-2 gap-2">
-            <label className="flex flex-col gap-1">
-              <span className="font-semibold text-muted-foreground">시작 트리거</span>
-              <select
-                value={triggerType}
-                onChange={(e) => setTriggerType(e.target.value as WorkflowTriggerWeb["type"])}
-                className={AF_INPUT_CLASS}
-              >
-                <option value="manual">직접 실행</option>
-                <option value="schedule">예약 (Cron)</option>
-                <option value="watch">감시 변경 시</option>
-                <option value="event">이벤트 발생 시</option>
-              </select>
-            </label>
-            {triggerType === "schedule" ? (
+          {triggersSkillsAvailable ? (
+            <div data-testid="workflow-trigger-section" className="grid grid-cols-2 gap-2">
               <label className="flex flex-col gap-1">
-                <span className="font-semibold text-muted-foreground">Cron</span>
-                <input
-                  type="text"
-                  value={triggerCron}
-                  onChange={(e) => setTriggerCron(e.target.value)}
-                  className={`${AF_INPUT_CLASS} font-mono`}
-                />
+                <span className="font-semibold text-muted-foreground">시작 트리거</span>
+                <select
+                  value={triggerType}
+                  onChange={(e) => setTriggerType(e.target.value as WorkflowTriggerWeb["type"])}
+                  className={AF_INPUT_CLASS}
+                >
+                  <option value="manual">직접 실행</option>
+                  <option value="schedule">예약 (Cron)</option>
+                  <option value="watch">감시 변경 시</option>
+                  <option value="event">이벤트 발생 시</option>
+                </select>
               </label>
-            ) : (
-              <div />
-            )}
-          </div>
+              {triggerType === "schedule" ? (
+                <label className="flex flex-col gap-1">
+                  <span className="font-semibold text-muted-foreground">Cron</span>
+                  <input
+                    type="text"
+                    value={triggerCron}
+                    onChange={(e) => setTriggerCron(e.target.value)}
+                    className={`${AF_INPUT_CLASS} font-mono`}
+                  />
+                </label>
+              ) : (
+                <div />
+              )}
+            </div>
+          ) : null}
 
-          {availableSkills.length > 0 ? (
-            <div className="flex flex-col gap-1">
+          {triggersSkillsAvailable && availableSkills.length > 0 ? (
+            <div data-testid="workflow-skills-section" className="flex flex-col gap-1">
               <span className="font-semibold text-muted-foreground">연결 스킬</span>
               <div className="flex flex-wrap gap-1">
                 {availableSkills.map((sk) => {
@@ -594,11 +618,11 @@ export function WorkflowBuilder({
             <div className="flex items-center gap-1.5">
               <select
                 data-testid="workflow-add-step-kind"
-                value={newStepKind}
+                value={activeStepKind}
                 onChange={(e) => setNewStepKind(e.target.value as WorkflowStepWeb["kind"])}
                 className={`${AF_INPUT_CLASS} flex-1`}
               >
-                {STEP_KIND_OPTIONS.map((opt) => (
+                {visibleStepKindOptions.map((opt) => (
                   <option key={opt.kind} value={opt.kind}>
                     {opt.label}
                   </option>
@@ -608,7 +632,7 @@ export function WorkflowBuilder({
                 type="button"
                 data-testid="workflow-add-step-btn"
                 onClick={() =>
-                  setStepsDraft((prev) => [...prev, createDefaultStep(newStepKind, prev.length)])
+                  setStepsDraft((prev) => [...prev, createDefaultStep(activeStepKind, prev.length)])
                 }
                 className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
               >
@@ -661,7 +685,8 @@ export function WorkflowBuilder({
                   </ToneBadge>
                 </div>
                 <p className="mt-0.5 text-[11px] text-muted-foreground">
-                  {def.definition.steps.length}단계 · v{def.version} · {def.trigger.type}
+                  {def.definition.steps.length}단계 · v{def.version}
+                  {triggersSkillsAvailable ? ` · ${def.trigger.type}` : ""}
                 </p>
               </div>
               <div className="flex flex-wrap gap-1">

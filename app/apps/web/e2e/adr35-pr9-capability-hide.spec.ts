@@ -1,0 +1,321 @@
+import { DatabaseSync } from "node:sqlite";
+import { join } from "node:path";
+import { expect, type Page, test } from "@playwright/test";
+import { type E2eServer, startE2eServer } from "./support/server";
+
+const PR9_CAPABILITY_IDS = [
+  "bots.workflow_handoff_steps",
+  "bots.workflow_triggers_skills",
+  "bots.routine_run_once_on_wake",
+  "automations.extended_guards",
+  "af.stage_models",
+  "af.parallel_review",
+  "af.effort_max",
+  "af.unverified_start_models",
+  "sessions.pr_feedback",
+  "settings.utility_model",
+  "channels.webhook_bot_wake",
+] as const;
+
+async function api<T>(server: E2eServer, page: Page, method: string, path: string, body?: unknown) {
+  const res = await page.request.fetch(`${server.url}/api${path}`, {
+    method,
+    headers: { authorization: `Bearer ${server.token}` },
+    data: body,
+  });
+  const json = (await res.json().catch(() => null)) as T;
+  expect(res.status(), `${method} ${path}: ${JSON.stringify(json)}`).toBeLessThan(300);
+  return json;
+}
+
+test("ADR-0035 PR9: real af-desk-server disables 11 capability flags and web hides those surfaces", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const server: E2eServer = await startE2eServer({ useAfStub: true });
+  const screenshotDir = process.env.AF_PR9_SCREENSHOT_DIR ?? "";
+  try {
+    await page.goto(server.launchUrl);
+    await api(server, page, "POST", "/setup/complete", {});
+
+    const snap = await api<{
+      capabilities?: { items?: Record<string, { state: string; reason?: string }> };
+    }>(server, page, "GET", "/snapshot");
+    for (const id of PR9_CAPABILITY_IDS) {
+      expect(snap.capabilities?.items?.[id]).toEqual({
+        state: "unavailable",
+        reason: "disabled",
+      });
+    }
+
+    const createdProject = await api<{ project?: { id: string }; id?: string }>(
+      server,
+      page,
+      "POST",
+      "/projects",
+      { path: server.repo },
+    );
+    const projectId = createdProject.project?.id ?? createdProject.id ?? "";
+    expect(projectId).toBeTruthy();
+
+    const projDb = new DatabaseSync(join(server.home, "projection.db"));
+    try {
+      projDb.exec(`
+        CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, path TEXT NOT NULL, kit_json TEXT);
+        CREATE TABLE IF NOT EXISTS runs (origin TEXT, project TEXT NOT NULL, run TEXT NOT NULL, card_state TEXT, desired TEXT, row_json TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS cards (project TEXT NOT NULL, key TEXT NOT NULL, origin TEXT, title TEXT, provider TEXT, host TEXT, request_id TEXT, run TEXT, card_state TEXT, exec_args_json TEXT);
+        CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+      `);
+      projDb.prepare("INSERT OR REPLACE INTO projects (id, path, kit_json) VALUES (?, ?, ?)").run(
+        projectId,
+        server.repo,
+        JSON.stringify({
+          version: "2.0.0-alpha.2",
+          digest: "sha256-test",
+          capabilities: ["afdesk/1", "afdesk/5", "afdesk/6"],
+          differs_from_machine: false,
+        }),
+      );
+      projDb
+        .prepare(
+          "INSERT INTO cards (project, key, origin, title, provider, host, request_id, run, card_state, exec_args_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          projectId,
+          "card:pr9-1",
+          "card:pr9-1",
+          "PR9 verify card",
+          "claude",
+          "local",
+          null,
+          "run-pr9-1",
+          "RUNNING",
+          null,
+        );
+      projDb
+        .prepare(
+          "INSERT INTO runs (origin, project, run, card_state, desired, row_json) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          "card:pr9-1",
+          projectId,
+          "run-pr9-1",
+          "RUNNING",
+          "run",
+          JSON.stringify({
+            run: "run-pr9-1",
+            origin: "card:pr9-1",
+            provider: "claude",
+            card_state: "RUNNING",
+            prs: [
+              {
+                run: "run-pr9-1",
+                sha: "abcdef1234567890abcdef1234567890abcdef12",
+                url: "https://example.com/pr/1",
+                merged: false,
+              },
+            ],
+            review: {
+              floor: "single",
+              required: 1,
+              max_parallel: 2,
+              independence: "single",
+              slots: [
+                {
+                  reviewer: "claude",
+                  model_requested: "claude-sonnet-5-5",
+                  model_observed: "claude-sonnet-5-5",
+                  effort: "high",
+                  verdict: "approve",
+                  seq: 1,
+                },
+              ],
+            },
+          }),
+        );
+      projDb
+        .prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)")
+        .run("state_root", server.afStateDir);
+    } finally {
+      projDb.close();
+    }
+
+    await api(server, page, "POST", "/bots", {
+      displayName: "PR9 Verify Bot",
+      role: "Capability hide verifier",
+      kind: "assistant",
+      autonomyLevel: 1,
+    });
+
+    await test.step("Settings hides prFeedback row, UtilitySettings, rail/picker utility entry, and command palette utility entry", async () => {
+      await page.goto(`${server.url}/settings/general`);
+      const rail = page.getByTestId("settings-rail");
+      await expect(rail).toBeVisible();
+      await expect(rail).not.toContainText("유틸리티 모델");
+      await expect(rail).not.toContainText("Utility");
+      const pickerValues = await page
+        .getByTestId("settings-section-picker")
+        .locator("option")
+        .evaluateAll((opts) => opts.map((o) => (o as HTMLOptionElement).value));
+      expect(pickerValues).not.toContain("utility");
+      await expect(page.getByTestId("settings-pr-feedback-row")).toHaveCount(0);
+      await expect(page.getByTestId("settings-utility-model-section")).toHaveCount(0);
+      if (screenshotDir) {
+        await page.screenshot({
+          path: join(screenshotDir, "af-adr35-pr9-settings.png"),
+          fullPage: true,
+        });
+      }
+
+      await page.keyboard.press("Control+k");
+      await expect(page.getByRole("dialog")).toBeVisible();
+      await expect(page.getByRole("dialog")).not.toContainText("유틸리티 모델");
+      await expect(page.getByRole("dialog")).not.toContainText("Settings: Utility");
+      await page.keyboard.press("Escape");
+
+      await page.getByTestId("settings-edit-workflows-btn").click();
+      await expect(page.getByTestId("af-workflow-dialog")).toBeVisible();
+      await expect(page.getByTestId("af-workflow-model-summary")).toHaveCount(0);
+      await expect(page.getByTestId("af-review-panel")).toHaveCount(0);
+      if (screenshotDir) {
+        await page.screenshot({
+          path: join(screenshotDir, "af-adr35-pr9-af-workflow.png"),
+          fullPage: true,
+        });
+      }
+      await page.keyboard.press("Escape");
+    });
+
+    await test.step("Channels catalog hides webhook ingress card while keeping inbound email card visible", async () => {
+      await page.goto(`${server.url}/channels`);
+      await page.getByTestId("channels-tab-catalog").click();
+      await expect(page.getByTestId("catalog-inbound-email-card")).toBeVisible();
+      await expect(page.getByTestId("catalog-webhook-ingress-card")).toHaveCount(0);
+      if (screenshotDir) {
+        await page.screenshot({
+          path: join(screenshotDir, "af-adr35-pr9-channels.png"),
+          fullPage: true,
+        });
+      }
+    });
+
+    await test.step("Bots inspector hides workflow handoff steps, trigger/skills sections, and routine run_once_on_wake with skip default", async () => {
+      await page.goto(`${server.url}/bots`);
+      await expect(page.getByTestId("bot-workspace")).toBeVisible();
+      const botBtn = page
+        .getByTestId("sidebar-group-bots")
+        .getByRole("button", { name: /PR9 Verify Bot/ })
+        .first();
+      if (await botBtn.isVisible().catch(() => false)) {
+        await botBtn.click();
+      }
+      if ((await page.getByTestId("bot-inspector").count()) === 0) {
+        await page.getByTestId("toggle-inspector-btn").click();
+      }
+      const inspector = page.getByTestId("bot-inspector");
+      await expect(inspector).toBeVisible();
+      await inspector.getByRole("tab", { name: "설정" }).click();
+
+      const wfDisclosure = inspector.getByTestId("inspector-disclosure-workflows");
+      if (!(await wfDisclosure.evaluate((el) => (el as HTMLDetailsElement).open))) {
+        await wfDisclosure.locator("summary").click();
+      }
+      await inspector.getByTestId("workflow-create-btn").click();
+      const stepKinds = await inspector
+        .getByTestId("workflow-add-step-kind")
+        .locator("option")
+        .evaluateAll((opts) => opts.map((o) => (o as HTMLOptionElement).value));
+      expect(stepKinds).not.toContain("ai");
+      expect(stepKinds).not.toContain("review");
+      expect(stepKinds).not.toContain("delegate_af");
+      await expect(inspector.getByTestId("workflow-trigger-section")).toHaveCount(0);
+      await expect(inspector.getByTestId("workflow-skills-section")).toHaveCount(0);
+      if (screenshotDir) {
+        await page.screenshot({
+          path: join(screenshotDir, "af-adr35-pr9-bots-workflow.png"),
+          fullPage: true,
+        });
+      }
+
+      const rtDisclosure = inspector.getByTestId("inspector-disclosure-routines");
+      if (!(await rtDisclosure.evaluate((el) => (el as HTMLDetailsElement).open))) {
+        await rtDisclosure.locator("summary").click();
+      }
+      await inspector.getByTestId("routine-create-btn").click();
+      const missedSelect = inspector.getByTestId("routine-missed-policy-select");
+      await expect(missedSelect).toHaveValue("skip");
+      const missedValues = await missedSelect
+        .locator("option")
+        .evaluateAll((opts) => opts.map((o) => (o as HTMLOptionElement).value));
+      expect(missedValues).not.toContain("run_once_on_wake");
+      if (screenshotDir) {
+        await page.screenshot({
+          path: join(screenshotDir, "af-adr35-pr9-bots-routine.png"),
+          fullPage: true,
+        });
+      }
+    });
+
+    await test.step("Automations editor hides extended guards while preserving overlapPolicy", async () => {
+      await page.goto(`${server.url}/projects/${encodeURIComponent(projectId)}/automations`);
+      await page
+        .getByRole("link", { name: /New automation|새 자동화/ })
+        .first()
+        .click();
+      await expect(page.getByTestId("automation-editor")).toBeVisible();
+      await expect(page.getByTestId("automation-extended-guards")).toHaveCount(0);
+      if (screenshotDir) {
+        await page.screenshot({
+          path: join(screenshotDir, "af-adr35-pr9-automations.png"),
+          fullPage: true,
+        });
+      }
+    });
+
+    await test.step("AF Start dialog hides stage model badges, unverified models, review panels, and max effort", async () => {
+      await page.goto(`${server.url}/projects/${encodeURIComponent(projectId)}?tab=work`);
+      await expect(page.getByTestId("project-work-view")).toBeVisible();
+      await expect(page.getByTestId("af-run-reviewers")).toHaveCount(0);
+
+      const newTaskBtn = page.getByTestId("af-action-new-task");
+      await expect(newTaskBtn).toBeVisible();
+      await newTaskBtn.click();
+      await expect(page.getByTestId("af-start-dialog")).toBeVisible();
+      const modelSelect = page.getByTestId("af-task-model-select");
+      const modelValues = await modelSelect
+        .locator("option")
+        .evaluateAll((opts) => opts.map((o) => (o as HTMLOptionElement).value));
+      expect(modelValues).not.toContain("haiku");
+      expect(modelValues).not.toContain("gpt-6.1-sol");
+      expect(modelValues).not.toContain("gpt-6.1-sol-mini");
+      expect(modelValues).not.toContain("gpt-6-astra");
+      if (modelValues.includes("opus")) {
+        await modelSelect.selectOption("opus");
+        const effortValues = await page
+          .getByTestId("af-task-effort-select")
+          .locator("option")
+          .evaluateAll((opts) => opts.map((o) => (o as HTMLOptionElement).value));
+        expect(effortValues).not.toContain("max");
+      }
+      await expect(page.getByTestId("af-start-model-source-badge")).toHaveCount(0);
+      await expect(page.getByTestId("af-review-preflight-banner")).toHaveCount(0);
+      if (screenshotDir) {
+        await page.screenshot({
+          path: join(screenshotDir, "af-adr35-pr9-af-start.png"),
+          fullPage: true,
+        });
+      }
+      await page.keyboard.press("Escape");
+
+      const selectRunBtn = page.getByTestId("af-card-select-run-pr9-1");
+      if (await selectRunBtn.isVisible().catch(() => false)) {
+        await selectRunBtn.click();
+        const runPanel = page.getByTestId("af-run-panel");
+        await expect(runPanel).toBeVisible();
+        await expect(runPanel.getByTestId("af-run-reviewers")).toHaveCount(0);
+      }
+    });
+  } finally {
+    await server.stop();
+  }
+});
