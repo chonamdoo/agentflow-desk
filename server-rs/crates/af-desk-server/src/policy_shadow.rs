@@ -583,11 +583,11 @@ pub fn clear_room_turn_grants_db(db: &DeskDb, room_id: &str) {
 
 pub fn is_unattended_session_on_db(db: &DeskDb, session: &SessionRecord) -> bool {
     crate::session_runner::is_unattended_session(session)
-        || db
-            .find_automation_id_for_session(&session.id)
-            .ok()
-            .flatten()
-            .is_some()
+        || match db.find_automation_id_for_session(&session.id) {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(_) => true,
+        }
 }
 
 fn automation_id_for_session_on_db(db: &DeskDb, session: &SessionRecord) -> Option<String> {
@@ -2739,5 +2739,37 @@ mod tests {
             })
             .collect();
         assert_eq!(STANDARD_PROVIDER_HOME_ENV_VARS, expected.as_slice());
+    }
+
+    #[test]
+    fn is_unattended_session_on_db_fails_closed_on_db_read_error() {
+        let (_dir, db) = temp_db();
+        let (session, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "cwd": "/tmp",
+            }))
+            .expect("create attended session");
+
+        assert!(
+            !is_unattended_session_on_db(&db, &session),
+            "normal attended session without automation_runs row must not be unattended"
+        );
+
+        db.with_conn(|conn| {
+            conn.execute_batch("DROP TABLE automation_runs;")?;
+            Ok(())
+        })
+        .expect("drop automation_runs table to force DB read error");
+
+        let lookup_res = db.find_automation_id_for_session(&session.id);
+        assert!(
+            lookup_res.is_err(),
+            "expected DB read error from find_automation_id_for_session: {lookup_res:?}"
+        );
+        assert!(
+            is_unattended_session_on_db(&db, &session),
+            "DB read error during automation_runs lookup must fail closed as unattended"
+        );
     }
 }
