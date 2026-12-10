@@ -1,4 +1,4 @@
-import type { ItemOf } from "@codeden/contracts";
+import type { ItemOf, SetupCheck } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -8,13 +8,17 @@ import {
   Info,
   ListTodo,
   Loader2,
+  LogIn,
   OctagonX,
   RotateCcw,
 } from "lucide-react";
 import { useState } from "react";
+import { SetupFixDialog } from "@/components/setup/fix-dialog";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { copyWithFeedback } from "@/lib/copy";
+import { useI18n } from "@/lib/i18n";
+import { useRecheckSetup, useSession, useSetupStatus } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { Markdown } from "../markdown";
 
@@ -124,6 +128,31 @@ export function NoticeCard({ item }: { item: ItemOf<"notice"> }) {
   );
 }
 
+function SignInButton({ sessionId }: { sessionId: string }) {
+  const { t } = useI18n();
+  const provider = useSession(sessionId)?.provider;
+  const { data } = useSetupStatus();
+  const recheck = useRecheckSetup();
+  const [fixing, setFixing] = useState<SetupCheck | null>(null);
+  const check = data?.checks.find((c) => c.id === provider && c.fix?.kind === "login");
+  return (
+    <>
+      {check && (
+        <Button size="xs" variant="outline" onClick={() => setFixing(check)}>
+          <LogIn /> {t("setup.fix.login")}
+        </Button>
+      )}
+      <SetupFixDialog
+        check={fixing}
+        onClose={() => {
+          setFixing(null);
+          recheck.mutate();
+        }}
+      />
+    </>
+  );
+}
+
 /** Inline error with a retry when the provider says it may succeed. */
 export function ErrorCard({ item, sessionId }: { item: ItemOf<"error">; sessionId: string }) {
   const client = useClient();
@@ -143,6 +172,7 @@ export function ErrorCard({ item, sessionId }: { item: ItemOf<"error">; sessionI
             </pre>
           )}
         </div>
+        {item.error.code === "auth_required" && <SignInButton sessionId={sessionId} />}
         {item.error.retryable && (
           <Button
             size="xs"

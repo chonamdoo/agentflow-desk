@@ -14,24 +14,16 @@ import {
 } from "lucide-react";
 import { Fragment, useState } from "react";
 import { toast } from "sonner";
-import { TerminalView } from "@/components/on-demand";
 import { Badge, Button, Card, Chip, CommandPill, DsIcon } from "@/components/ui/design-system";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import { PROVIDER_NAMES } from "@/components/usage/format";
 import { useClient } from "@/lib/api";
 import { copyWithFeedback } from "@/lib/copy";
-import { type MessageKey, useI18n } from "@/lib/i18n";
-import { platform } from "@/lib/platform";
+import { useI18n } from "@/lib/i18n";
 import { setupKey, useSetupStatus, useSnapshotData } from "@/lib/queries";
 import { isNeutralSetupCheck, SUBSCRIPTION_CLI_IDS } from "@/lib/setup-compat";
 import { cn } from "@/lib/utils";
 import { ClaudeSupportRow } from "./claude-support";
+import { fixLabelKey, SetupFixDialog } from "./fix-dialog";
 
 type RowState = SetupCheck["state"] | "checking";
 type MarkResult = "ok" | "no" | "warn" | "idle" | "skip";
@@ -54,13 +46,6 @@ const SUBSCRIPTION_CLI_ORDER: Readonly<Record<string, number>> = {
 
 const PRIMARY_CHECK_IDS = new Set(["claude", "codex", "agy", "gh", "git", "browser", "node"]);
 const OPTIONAL_PROVIDER_IDS = new Set(["opencode", "cursor"]);
-
-const fixLabelKey: Record<NonNullable<SetupCheck["fix"]>["kind"], MessageKey> = {
-  install: "setup.fix.install",
-  login: "setup.fix.login",
-  upgrade: "setup.fix.upgrade",
-  configure: "setup.fix.configure",
-};
 
 function markResult(state: RowState): MarkResult {
   if (state === "checking" || state === "unknown") return "idle";
@@ -354,35 +339,7 @@ export function SetupChecklist() {
           <RefreshCw className={cn(rechecking && "animate-spin")} /> {t("setup.recheck")}
         </Button>
       </div>
-      <Dialog open={fixing !== null} onOpenChange={(o) => !o && closeFix()}>
-        <DialogContent className="sm:max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>
-              {fixing?.fix ? t(fixLabelKey[fixing.fix.kind]) : ""} · {fixing?.label}
-            </DialogTitle>
-            <DialogDescription>
-              {fixing?.fix?.kind === "login" ? t("setup.fixLoginDesc") : t("setup.fixCommandDesc")}
-            </DialogDescription>
-          </DialogHeader>
-          <div className="h-64 overflow-hidden rounded-lg border border-border">
-            {fixing && <TerminalView sessionId={null} command={fixing.fix?.command} ephemeral />}
-          </div>
-          <div className="flex items-center justify-between">
-            {fixing?.fix?.url ? (
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => fixing.fix?.url && platform.openExternal(fixing.fix.url)}
-              >
-                {t("setup.installGuide")}
-              </Button>
-            ) : (
-              <span />
-            )}
-            <Button onClick={closeFix}>{t("setup.doneRecheck")}</Button>
-          </div>
-        </DialogContent>
-      </Dialog>
+      <SetupFixDialog check={fixing} onClose={closeFix} />
     </>
   );
 }
