@@ -6157,6 +6157,11 @@ mod tests {
             "usage_limit_reached",
             "aborted",
             "endpoint_host_not_allowed",
+            "unsupported_model",
+            "unsupported_provider",
+            "provider_disabled",
+            "model_not_allowed",
+            "protected_path",
             " auth_required ",
         ] {
             assert!(!super::is_retryable_failure_code(code), "{code}");
