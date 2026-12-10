@@ -390,6 +390,126 @@ fn is_empty_opt_str(v: &Option<String>) -> bool {
     v.as_deref().is_some_and(str::is_empty)
 }
 
+fn is_mutating_http_method(method: &str) -> bool {
+    matches!(
+        method.to_ascii_uppercase().as_str(),
+        "POST" | "PUT" | "PATCH" | "DELETE"
+    )
+}
+
+fn is_room_async_execution_path(base: &str) -> bool {
+    let Some(sub) = base
+        .strip_prefix("/api/bots")
+        .or_else(|| base.strip_prefix("/api"))
+    else {
+        return false;
+    };
+    if sub == "/rooms" {
+        return true;
+    }
+    let Some(rest) = sub.strip_prefix("/rooms/") else {
+        return false;
+    };
+    let Some((rid, action)) = rest.split_once('/') else {
+        return false;
+    };
+    !rid.is_empty() && matches!(action, "messages" | "advance" | "chains" | "summary-chain")
+}
+
+fn is_session_async_execution_path(base: &str) -> bool {
+    if base == "/api/sessions"
+        || base == "/api/orchestration/orchestrator/messages"
+        || base == "/api/orchestration/home/project-request"
+    {
+        return true;
+    }
+    if let Some(rest) = base.strip_prefix("/api/orchestration/home/project-request/")
+        && let Some(binding_id) = rest.strip_suffix("/confirm")
+        && !binding_id.is_empty()
+        && !binding_id.contains('/')
+    {
+        return true;
+    }
+    if let Some(rest) = base.strip_prefix("/api/orchestration/projects/")
+        && let Some(pid) = rest.strip_suffix("/pm/messages")
+        && !pid.is_empty()
+        && !pid.contains('/')
+    {
+        return true;
+    }
+    let Some(rest) = base.strip_prefix("/api/sessions/") else {
+        return false;
+    };
+    let Some((sid, action)) = rest.split_once('/') else {
+        return false;
+    };
+    if sid.is_empty() {
+        return false;
+    }
+    if matches!(
+        action,
+        "messages"
+            | "steer"
+            | "respond"
+            | "resume-recovery"
+            | "switch-account"
+            | "side-chat"
+            | "handoff"
+            | "review"
+    ) {
+        return true;
+    }
+    action
+        .strip_prefix("queue/")
+        .and_then(|q| q.strip_suffix("/send-now"))
+        .is_some_and(|mid| !mid.is_empty() && !mid.contains('/'))
+}
+
+pub fn is_async_execution_path(path: &str) -> bool {
+    let base = path.split('?').next().unwrap_or(path).trim_end_matches('/');
+    is_session_async_execution_path(base)
+        || is_room_async_execution_path(base)
+        || (base.starts_with("/api/bots/")
+            && (base.ends_with("/messages")
+                || (base.contains("/routines/") && base.ends_with("/run"))))
+        || (base.starts_with("/api/automations/") && base.ends_with("/run"))
+        || (base.starts_with("/api/projects/")
+            && (base.ends_with("/factory/tick") || base.ends_with("/factory/scout")))
+}
+
+pub fn step_leaves_unsettled_async(step: &StepSpec) -> bool {
+    step.api.as_ref().is_some_and(|api| {
+        api.method.eq_ignore_ascii_case("POST")
+            && (200..300).contains(&api.expect_status)
+            && api.wait_terminal.is_none()
+            && is_async_execution_path(&api.path)
+    })
+}
+
+pub fn validate_no_invocations_step_pairing(
+    step: &StepSpec,
+    unsettled_async_step: Option<&str>,
+) -> Result<(), String> {
+    if let Some(prev) = unsettled_async_step {
+        return Err(format!(
+            "step '{}' noInvocations cannot follow unsettled async step '{}' without waitTerminal",
+            step.id, prev
+        ));
+    }
+    if let Some(api) = &step.api
+        && is_mutating_http_method(&api.method)
+        && (200..300).contains(&api.expect_status)
+        && api.wait_terminal.is_none()
+    {
+        return Err(format!(
+            "step '{}' noInvocations on 2xx {} requires waitTerminal to settle before checking invocations",
+            step.id,
+            api.method.to_ascii_uppercase()
+        ));
+    }
+    Ok(())
+}
+
 pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
     let raw_val: Value = serde_json::from_str(raw).map_err(|e| format!("invalid JSON: {e}"))?;
     if let Some((sid, field)) = has_empty_fake_assert_array(&raw_val) {
@@ -450,6 +570,7 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
     }
     let clients: BTreeSet<&str> = s.clients.iter().map(String::as_str).collect();
     let mut ids = BTreeSet::new();
+    let mut unsettled_async_step: Option<&str> = None;
     for st in &s.steps {
         if st.id.trim().is_empty()
             || st.actor.trim().is_empty()
@@ -528,6 +649,7 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
                 return Err(format!("step '{}' invalid fakeAssert.ghRecording", st.id));
             }
             if let Some(ni) = &fa.no_invocations {
+                validate_no_invocations_step_pairing(st, unsettled_async_step)?;
                 if let Some(prov) = &ni.provider {
                     if !SUPPORTED_PROVIDERS.contains(&prov.as_str()) {
                         return Err(format!(
@@ -609,6 +731,9 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
         };
         if st.db_assert.iter().any(bad_db) {
             return Err(format!("step '{}' invalid dbAssert", st.id));
+        }
+        if unsettled_async_step.is_none() && step_leaves_unsettled_async(st) {
+            unsettled_async_step = Some(st.id.as_str());
         }
     }
     Ok(s)
@@ -757,7 +882,8 @@ mod tests {
         no_inv_all_full["fixtures"]["fakeProviders"] = json!({
             "claude": {"mode": "ok"},
             "codex": {"mode": "ok"},
-            "agy": {"mode": "ok"}
+            "agy": {"mode": "ok"},
+            "cursor": {"mode": "ok"}
         });
         no_inv_all_full["steps"][0]["fakeAssert"] = json!({"noInvocations": {}});
         assert!(chk(no_inv_all_full).is_ok());
@@ -926,5 +1052,311 @@ mod tests {
             doc.pointer("/$defs/recordingAssert/properties/bypassFlagsNotContains")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn validates_no_invocations_requires_settled_or_sync_pairing_and_cursor_support() {
+        let chk = |d: Value| parse_and_validate_journey(&d.to_string());
+
+        let mut cursor_prov = base_doc();
+        cursor_prov["fixtures"]["fakeProviders"] = json!({ "cursor": { "mode": "ok" } });
+        cursor_prov["steps"][0]["fakeAssert"] =
+            json!({ "noInvocations": { "provider": "cursor" } });
+        assert!(
+            chk(cursor_prov).is_ok(),
+            "cursor provider must be supported"
+        );
+
+        let mut missing_cursor = base_doc();
+        missing_cursor["fixtures"]["fakeProviders"] = json!({
+            "claude": { "mode": "ok" },
+            "codex": { "mode": "ok" },
+            "agy": { "mode": "ok" }
+        });
+        missing_cursor["steps"][0]["fakeAssert"] = json!({ "noInvocations": {} });
+        assert!(
+            chk(missing_cursor).is_err(),
+            "noInvocations without provider must require cursor stubbed too"
+        );
+
+        let mut racy_same_step = base_doc();
+        racy_same_step["steps"][0]["api"] = json!({
+            "method": "POST",
+            "path": "/api/sessions",
+            "expectStatus": 201
+        });
+        racy_same_step["steps"][0]["fakeAssert"] = json!({ "noInvocations": {} });
+        assert!(
+            chk(racy_same_step).is_err(),
+            "2xx POST without waitTerminal must reject noInvocations"
+        );
+
+        let mut racy_cross_step = base_doc();
+        racy_cross_step["steps"] = json!([
+            {
+                "id": "s1",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "launch session without waiting",
+                "api": { "method": "POST", "path": "/api/sessions", "expectStatus": 201 }
+            },
+            {
+                "id": "s2",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "check noInvocations without settling s1",
+                "fakeAssert": { "noInvocations": {} }
+            }
+        ]);
+        assert!(
+            chk(racy_cross_step).is_err(),
+            "noInvocations after unsettled async step must fail"
+        );
+
+        let mut settled_same_step = base_doc();
+        settled_same_step["steps"][0]["api"] = json!({
+            "method": "POST",
+            "path": "/api/sessions",
+            "expectStatus": 201,
+            "waitTerminal": "session"
+        });
+        settled_same_step["steps"][0]["fakeAssert"] = json!({ "noInvocations": {} });
+        assert!(chk(settled_same_step).is_ok());
+
+        let mut denied_same_step = base_doc();
+        denied_same_step["steps"][0]["api"] = json!({
+            "method": "POST",
+            "path": "/api/sessions",
+            "expectStatus": 403
+        });
+        denied_same_step["steps"][0]["fakeAssert"] = json!({ "noInvocations": {} });
+        assert!(chk(denied_same_step).is_ok());
+
+        let mut get_same_step = base_doc();
+        get_same_step["steps"][0]["api"] = json!({
+            "method": "GET",
+            "path": "/api/setup/status?refresh=1",
+            "expectStatus": 200
+        });
+        get_same_step["steps"][0]["fakeAssert"] = json!({ "noInvocations": {} });
+        assert!(chk(get_same_step).is_ok());
+    }
+
+    #[test]
+    fn rejects_no_invocations_after_unsettled_bots_rooms_post() {
+        let chk = |d: Value| parse_and_validate_journey(&d.to_string());
+
+        let mut unsettled = base_doc();
+        unsettled["steps"] = json!([
+            {
+                "id": "s1",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "create bot room without waiting",
+                "api": { "method": "POST", "path": "/api/bots/rooms", "expectStatus": 201 }
+            },
+            {
+                "id": "s2",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "check noInvocations without settling s1",
+                "fakeAssert": { "noInvocations": {} }
+            }
+        ]);
+        let err = chk(unsettled)
+            .expect_err("noInvocations after unsettled POST /api/bots/rooms must be rejected");
+        assert!(err.contains("unsettled async step 's1'"), "{err}");
+
+        let mut settled = base_doc();
+        settled["steps"] = json!([
+            {
+                "id": "s1",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "create bot room and wait terminal",
+                "api": {
+                    "method": "POST",
+                    "path": "/api/bots/rooms",
+                    "expectStatus": 201,
+                    "waitTerminal": "room"
+                }
+            },
+            {
+                "id": "s2",
+                "tier": "T0",
+                "actor": "clientA",
+                "intent": "check noInvocations after settled room",
+                "fakeAssert": { "noInvocations": {} }
+            }
+        ]);
+        assert!(chk(settled).is_ok());
+    }
+
+    #[test]
+    fn rejects_no_invocations_after_unsettled_room_advance_post() {
+        let chk = |d: Value| parse_and_validate_journey(&d.to_string());
+
+        for path in ["/api/bots/rooms/r1/advance", "/api/rooms/r1/advance"] {
+            let mut unsettled = base_doc();
+            unsettled["steps"] = json!([
+                {
+                    "id": "s1",
+                    "tier": "T0",
+                    "actor": "clientA",
+                    "intent": "advance room without waiting",
+                    "api": { "method": "POST", "path": path, "expectStatus": 200 }
+                },
+                {
+                    "id": "s2",
+                    "tier": "T0",
+                    "actor": "clientA",
+                    "intent": "check noInvocations without settling s1",
+                    "fakeAssert": { "noInvocations": {} }
+                }
+            ]);
+            let err = chk(unsettled).expect_err(&format!(
+                "noInvocations after unsettled POST {path} must be rejected"
+            ));
+            assert!(err.contains("unsettled async step 's1'"), "{path}: {err}");
+
+            let mut settled = base_doc();
+            settled["steps"] = json!([
+                {
+                    "id": "s1",
+                    "tier": "T0",
+                    "actor": "clientA",
+                    "intent": "advance room and wait terminal",
+                    "api": {
+                        "method": "POST",
+                        "path": path,
+                        "expectStatus": 200,
+                        "waitTerminal": "room"
+                    }
+                },
+                {
+                    "id": "s2",
+                    "tier": "T0",
+                    "actor": "clientA",
+                    "intent": "check noInvocations after settled room advance",
+                    "fakeAssert": { "noInvocations": {} }
+                }
+            ]);
+            assert!(chk(settled).is_ok(), "{path}");
+        }
+    }
+
+    #[test]
+    fn rejects_no_invocations_after_unsettled_room_chains_and_summary_chain_post() {
+        let chk = |d: Value| parse_and_validate_journey(&d.to_string());
+
+        for path in [
+            "/api/bots/rooms/r1/chains",
+            "/api/rooms/r1/chains",
+            "/api/bots/rooms/r1/summary-chain",
+            "/api/rooms/r1/summary-chain",
+        ] {
+            let mut unsettled = base_doc();
+            unsettled["steps"] = json!([
+                {
+                    "id": "s1",
+                    "tier": "T0",
+                    "actor": "clientA",
+                    "intent": "start new room chain without waiting",
+                    "api": { "method": "POST", "path": path, "expectStatus": 200 }
+                },
+                {
+                    "id": "s2",
+                    "tier": "T0",
+                    "actor": "clientA",
+                    "intent": "check noInvocations without settling s1",
+                    "fakeAssert": { "noInvocations": {} }
+                }
+            ]);
+            let err = chk(unsettled).expect_err(&format!(
+                "noInvocations after unsettled POST {path} must be rejected"
+            ));
+            assert!(err.contains("unsettled async step 's1'"), "{path}: {err}");
+
+            let mut settled = base_doc();
+            settled["steps"] = json!([
+                {
+                    "id": "s1",
+                    "tier": "T0",
+                    "actor": "clientA",
+                    "intent": "start new room chain and wait terminal",
+                    "api": {
+                        "method": "POST",
+                        "path": path,
+                        "expectStatus": 200,
+                        "waitTerminal": "room"
+                    }
+                },
+                {
+                    "id": "s2",
+                    "tier": "T0",
+                    "actor": "clientA",
+                    "intent": "check noInvocations after settled room chain",
+                    "fakeAssert": { "noInvocations": {} }
+                }
+            ]);
+            assert!(chk(settled).is_ok(), "{path}");
+        }
+    }
+
+    #[test]
+    fn rejects_no_invocations_after_unsettled_session_and_orchestration_async_post() {
+        let chk = |d: Value| parse_and_validate_journey(&d.to_string());
+
+        for path in [
+            "/api/sessions/s1/steer",
+            "/api/sessions/s1/respond",
+            "/api/sessions/s1/resume-recovery",
+            "/api/sessions/s1/switch-account",
+            "/api/sessions/s1/side-chat",
+            "/api/sessions/s1/handoff",
+            "/api/sessions/s1/review",
+            "/api/sessions/s1/queue/m1/send-now",
+            "/api/orchestration/orchestrator/messages",
+            "/api/orchestration/projects/p1/pm/messages",
+            "/api/orchestration/home/project-request",
+            "/api/orchestration/home/project-request/b1/confirm",
+        ] {
+            let mut unsettled = base_doc();
+            unsettled["steps"] = json!([
+                {
+                    "id": "s1",
+                    "tier": "T0",
+                    "actor": "clientA",
+                    "intent": "trigger async session turn without waiting",
+                    "api": { "method": "POST", "path": path, "expectStatus": 200 }
+                },
+                {
+                    "id": "s2",
+                    "tier": "T0",
+                    "actor": "clientA",
+                    "intent": "check noInvocations without settling s1",
+                    "fakeAssert": { "noInvocations": {} }
+                }
+            ]);
+            let err = chk(unsettled).expect_err(&format!(
+                "noInvocations after unsettled POST {path} must be rejected"
+            ));
+            assert!(err.contains("unsettled async step 's1'"), "{path}: {err}");
+        }
+
+        for non_async in [
+            "/api/sessions/s1/interrupt",
+            "/api/sessions/s1/stop",
+            "/api/sessions/s1/compact",
+            "/api/sessions/s1/queue",
+            "/api/rooms/r1/queue",
+            "/api/bots/rooms/r1/queue",
+            "/api/rooms/r1/archive",
+        ] {
+            assert!(
+                !is_async_execution_path(non_async),
+                "non-async control/queue route must not match: {non_async}"
+            );
+        }
     }
 }

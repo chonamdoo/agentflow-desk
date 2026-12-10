@@ -29,14 +29,20 @@ use crate::ws_db::CheckError;
 
 pub const SANDBOX_TOKEN: &str = "journey-l1-sandbox-token-0123456789abcdef";
 pub const CLOSED_LOOPBACK_PROXY_URL: &str = "http://127.0.0.1:1";
-pub const FORBIDDEN_ENV_PREFIXES: &str = "ANTHROPIC_ OPENAI_ GEMINI_ GOOGLE_ CLAUDE_ CODEX_ AGY_";
+pub const FORBIDDEN_ENV_PREFIXES: &str =
+    "ANTHROPIC_ OPENAI_ GEMINI_ GOOGLE_ CLAUDE_ CODEX_ AGY_ CURSOR_";
 pub const FORBIDDEN_EXACT_ENV_KEYS: [&str; 1] = ["AFDESK_VAULT_KEY"];
 pub const ALLOWED_PASSTHROUGH_ENV_KEYS: [&str; 3] = ["TMPDIR", "LANG", "LC_ALL"];
 pub const POSIX_UTILITY_ALLOWLIST: &str =
     "sh cat sed sleep env mkdir rmdir rm dirname basename kill df";
-pub const PROFILE_ENV_KEYS: [&str; 3] = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "AGY_HOME"];
+pub const PROFILE_ENV_KEYS: [&str; 4] = [
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "AGY_HOME",
+    "CURSOR_CONFIG_DIR",
+];
 const ALLOWED_CHILD_ENV: &str = "PATH HOME AFDESK_DATA_DIR AFDESK_INVOCATION_ID AFDESK_PARENT_INVOCATION_ID AFDESK_WORK_ITEMS_TOKEN AFDESK_READONLY_BRIEF_TOKEN AFDESK_RO_TOKEN AGY_CLI_DISABLE_AUTO_UPDATE AGY_CLI_FORCE_FILE_TOKEN_STORAGE XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME NO_PROXY no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy PWD SHLVL _";
-const FORBIDDEN_ENV_PREFIX_BYTES: [&[u8]; 7] = [
+const FORBIDDEN_ENV_PREFIX_BYTES: [&[u8]; 8] = [
     b"ANTHROPIC_",
     b"OPENAI_",
     b"GEMINI_",
@@ -44,6 +50,7 @@ const FORBIDDEN_ENV_PREFIX_BYTES: [&[u8]; 7] = [
     b"CLAUDE_",
     b"CODEX_",
     b"AGY_",
+    b"CURSOR_",
 ];
 static SANDBOX_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1859,6 +1866,7 @@ mod tests {
         assert!(has_forbidden_env_prefix("claude_home"));
         assert!(has_forbidden_env_prefix("codex_token"));
         assert!(has_forbidden_env_prefix("agy_secret"));
+        assert!(has_forbidden_env_prefix("cursor_api_key"));
         assert!(!has_forbidden_env_prefix("ANTHROPIC"));
         assert!(!has_forbidden_env_prefix("TMPDIR"));
         assert!(!has_forbidden_env_prefix("AWS_SECRET_ACCESS_KEY"));

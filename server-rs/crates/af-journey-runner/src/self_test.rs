@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
 
-use crate::fake_cli::{FakeAction, FakeProviderSpec, SUPPORTED_PROVIDERS};
+use crate::fake_cli::{FakeAction, FakeProviderSpec, SESSION_PROVIDERS, SUPPORTED_PROVIDERS};
 use crate::sandbox::{
     CLOSED_LOOPBACK_PROXY_URL, FORBIDDEN_ENV_PREFIXES, OutOfProcessSandbox, PROFILE_ENV_KEYS,
     RunnerPaths, SANDBOX_TOKEN, SandboxError, SandboxLaunchConfig, build_sanitized_server_env,
@@ -37,9 +37,9 @@ async fn run_turn(sb: &OutOfProcessSandbox, provider: &str, text: &str) -> Resul
 }
 
 pub async fn harness_rejects_unstubbed_binary(paths: &RunnerPaths) -> Result<(), String> {
-    for omitted in SUPPORTED_PROVIDERS {
+    for omitted in SESSION_PROVIDERS {
         let mut stubbed = BTreeMap::new();
-        for p in SUPPORTED_PROVIDERS {
+        for p in SESSION_PROVIDERS {
             if p != omitted {
                 stubbed.insert(p.to_string(), FakeProviderSpec::default());
             }
@@ -96,7 +96,7 @@ pub async fn harness_rejects_unstubbed_binary(paths: &RunnerPaths) -> Result<(),
 }
 
 pub async fn harness_child_env_is_sanitized(paths: &RunnerPaths) -> Result<(), String> {
-    let raw_c = "ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY GOOGLE_API_KEY CLAUDE_CODE_OAUTH_TOKEN CODEX_API_KEY AGY_API_KEY CARGO_MANIFEST_DIR CARGO_PKG_NAME";
+    let raw_c = "ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY GOOGLE_API_KEY CLAUDE_CODE_OAUTH_TOKEN CODEX_API_KEY AGY_API_KEY CURSOR_API_KEY CARGO_MANIFEST_DIR CARGO_PKG_NAME";
     let canaries: Vec<&str> = raw_c.split_ascii_whitespace().collect();
     let n_pref = canaries
         .iter()
@@ -124,7 +124,7 @@ pub async fn harness_child_env_is_sanitized(paths: &RunnerPaths) -> Result<(), S
         bp.to_string_lossy(),
         dp.to_string_lossy(),
     );
-    for p in SUPPORTED_PROVIDERS {
+    for p in SESSION_PROVIDERS {
         let snap = run_turn(&sb, p, "audit child env").await?;
         check!(snap["turns"][0]["status"] == "completed", "audit {p}");
         let np = sb.path(&format!("fake/env-names-{p}.log"));
