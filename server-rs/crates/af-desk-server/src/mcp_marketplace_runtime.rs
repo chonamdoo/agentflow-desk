@@ -2927,7 +2927,7 @@ pub fn build_external_mcp_servers_from_installs_with_class_b_off(
             .get("riskTier")
             .and_then(Value::as_str)
             .unwrap_or("mutating_requires_approval");
-        if !permission.allows_external_mcp_server_for_provider(provider, isolation, risk_tier) {
+        if !permission.allows_external_mcp_server(provider, isolation, risk_tier) {
             continue;
         }
         if let Some(srv) =

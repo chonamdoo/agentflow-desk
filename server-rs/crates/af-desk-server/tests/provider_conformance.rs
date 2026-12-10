@@ -567,7 +567,8 @@ fn assert_provider_permission_flags(
                     );
                 }
                 ToolProfile::WriteWorker => {
-                    let expect_read_only = policy == TurnPermissionPolicy::Supervised;
+                    let expect_read_only = policy == TurnPermissionPolicy::Supervised
+                        && isolation != IsolationScope::AfWorker;
                     assert_eq!(
                         spec.args
                             .windows(2)
@@ -810,6 +811,48 @@ fn permission_matrix_matches_adr_0012_option1() {
                 expected_policy,
                 &transport,
             );
+            if provider == SupportedProvider::Codex
+                && expected_policy == TurnPermissionPolicy::Supervised
+            {
+                let resume_transport = provider.launch(&TurnRequest {
+                    prompt: "check resume",
+                    resume_token: Some("codex-resume-thread-1"),
+                    model: None,
+                    effort: None,
+                    instructions: &empty_instructions,
+                    handoff_context: None,
+                    permission: perm,
+                    isolation: IsolationScope::Session,
+                    account_env: &env,
+                    routing: None,
+                    readonly_mcp: None,
+                    session_work_items_mcp: None,
+                    skill_mcp: None,
+                    external_mcp: None,
+                    attachments: &[],
+                    extra_readable_dirs: &[],
+                    cwd: None,
+                });
+                let resume_args = &resume_transport.spawn_spec().args;
+                assert!(
+                    resume_args
+                        .windows(2)
+                        .any(|w| w == ["-c", "sandbox_mode=\"read-only\""]),
+                    "codex supervised resume must pass -c sandbox_mode=\"read-only\": {resume_args:?}"
+                );
+                assert!(
+                    resume_args
+                        .windows(2)
+                        .any(|w| w == ["-c", "approval_policy=\"never\""]),
+                    "codex supervised resume must pass -c approval_policy=\"never\": {resume_args:?}"
+                );
+                assert!(
+                    !resume_args.iter().any(|a| a == "--sandbox"
+                        || a == "--dangerously-bypass-approvals-and-sandbox"
+                        || a.contains("sandbox_mode=\"workspace-write\"")),
+                    "codex supervised resume must not widen sandbox or pass fresh --sandbox: {resume_args:?}"
+                );
+            }
         }
 
         let ro_bot = ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer);

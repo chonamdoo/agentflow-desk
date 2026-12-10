@@ -1353,17 +1353,6 @@ impl ResolvedPermission {
         }
     }
 
-    /// Returns `true` when an external MCP server with `risk_tier` may attach under this policy-enforced permission.
-    pub fn allows_external_mcp_server(self, isolation: IsolationScope, risk_tier: &str) -> bool {
-        if !self.allows_external_mcp_installs(isolation) {
-            return false;
-        }
-        if risk_tier.trim().eq_ignore_ascii_case("read_only") {
-            return true;
-        }
-        self.allows_mutating_external_mcp
-    }
-
     pub const fn allows_mutating_external_mcp_for_provider(
         self,
         provider: SupportedProvider,
@@ -1375,7 +1364,7 @@ impl ResolvedPermission {
             && matches!(self.policy, TurnPermissionPolicy::Supervised))
     }
 
-    pub fn allows_external_mcp_server_for_provider(
+    pub fn allows_external_mcp_server(
         self,
         provider: SupportedProvider,
         isolation: IsolationScope,
@@ -2596,6 +2585,49 @@ mod tests {
                 "targetProviders": ["claude", "codex", "agy"],
                 "targetBotIds": []
             }),
+            json!({
+                "installId": "ext-http-mut",
+                "name": "ext-http-mut",
+                "enabled": true,
+                "lastTestOk": true,
+                "riskTier": "mutating_requires_approval",
+                "transport": "streamable-http",
+                "specWithoutSecrets": {
+                    "type": "streamable-http",
+                    "url": "https://mcp.example.test/http"
+                },
+                "targetProviders": ["claude", "codex", "agy"],
+                "targetBotIds": []
+            }),
+            json!({
+                "installId": "ext-missing-risk",
+                "name": "ext-missing-risk",
+                "enabled": true,
+                "lastTestOk": true,
+                "transport": "stdio",
+                "specWithoutSecrets": {
+                    "type": "stdio",
+                    "command": "/usr/bin/true",
+                    "args": []
+                },
+                "targetProviders": ["claude", "codex", "agy"],
+                "targetBotIds": []
+            }),
+            json!({
+                "installId": "ext-unknown-risk",
+                "name": "ext-unknown-risk",
+                "enabled": true,
+                "lastTestOk": true,
+                "riskTier": "custom_unknown",
+                "transport": "stdio",
+                "specWithoutSecrets": {
+                    "type": "stdio",
+                    "command": "/usr/bin/true",
+                    "args": []
+                },
+                "targetProviders": ["claude", "codex", "agy"],
+                "targetBotIds": []
+            }),
         ];
         let interactive_sup = ResolvedPermission::from_parts(
             ToolProfile::WriteWorker,
@@ -2631,22 +2663,29 @@ mod tests {
         assert_eq!(
             ids(SupportedProvider::Codex, interactive_sup),
             vec!["ext-ro".to_string()],
-            "codex interactive supervised must keep read_only external MCP and exclude mutating"
+            "codex interactive supervised must keep read_only external MCP and exclude mutating, streamable-http, missing, and unknown risk tiers"
         );
+        let expected_all = vec![
+            "ext-ro".to_string(),
+            "ext-mut".to_string(),
+            "ext-http-mut".to_string(),
+            "ext-missing-risk".to_string(),
+            "ext-unknown-risk".to_string(),
+        ];
         assert_eq!(
             ids(SupportedProvider::Claude, interactive_sup),
-            vec!["ext-ro".to_string(), "ext-mut".to_string()],
-            "claude interactive supervised must keep both read_only and mutating external MCP"
+            expected_all,
+            "claude interactive supervised must keep read_only and mutating external MCP"
         );
         assert_eq!(
             ids(SupportedProvider::Agy, interactive_sup),
-            vec!["ext-ro".to_string(), "ext-mut".to_string()],
-            "agy interactive supervised must keep both read_only and mutating external MCP"
+            expected_all,
+            "agy interactive supervised must keep read_only and mutating external MCP"
         );
         assert_eq!(
             ids(SupportedProvider::Codex, auto_perm),
-            vec!["ext-ro".to_string(), "ext-mut".to_string()],
-            "codex auto must keep both read_only and mutating external MCP"
+            expected_all,
+            "codex auto must keep read_only and mutating external MCP"
         );
         assert!(
             ids(SupportedProvider::Codex, unattended_sup).is_empty(),

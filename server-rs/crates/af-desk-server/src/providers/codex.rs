@@ -252,13 +252,18 @@ impl ProviderAdapter for CodexAdapter {
     };
 }
 
-impl PermissionMapping for CodexAdapter {
-    type Plan = CodexPermissionPlan;
-
-    fn permission_plan(&self, permission: ResolvedPermission) -> CodexPermissionPlan {
+impl CodexAdapter {
+    fn permission_plan_for_scope(
+        &self,
+        permission: ResolvedPermission,
+        isolation: IsolationScope,
+    ) -> CodexPermissionPlan {
         let read_only_sandbox = match permission.profile() {
             ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer => true,
-            ToolProfile::WriteWorker => permission.policy() == TurnPermissionPolicy::Supervised,
+            ToolProfile::WriteWorker => {
+                permission.policy() == TurnPermissionPolicy::Supervised
+                    && isolation != IsolationScope::AfWorker
+            }
         };
         let mut extra_args = Vec::new();
         match permission.policy() {
@@ -279,9 +284,15 @@ impl PermissionMapping for CodexAdapter {
             TurnPermissionPolicy::FullBypass => {
                 extra_args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
             }
-            TurnPermissionPolicy::UnattendedReject | TurnPermissionPolicy::Supervised => {
+            TurnPermissionPolicy::UnattendedReject => {
                 extra_args.push("-c".to_string());
                 extra_args.push("approval_policy=\"never\"".to_string());
+            }
+            TurnPermissionPolicy::Supervised => {
+                if isolation != IsolationScope::AfWorker {
+                    extra_args.push("-c".to_string());
+                    extra_args.push("approval_policy=\"never\"".to_string());
+                }
             }
             TurnPermissionPolicy::ReadOnly => {}
         }
@@ -298,6 +309,14 @@ impl PermissionMapping for CodexAdapter {
             read_only_sandbox,
             extra_args,
         }
+    }
+}
+
+impl PermissionMapping for CodexAdapter {
+    type Plan = CodexPermissionPlan;
+
+    fn permission_plan(&self, permission: ResolvedPermission) -> CodexPermissionPlan {
+        self.permission_plan_for_scope(permission, IsolationScope::Session)
     }
 }
 
@@ -568,7 +587,7 @@ impl TurnLauncher for CodexAdapter {
             }
         }
         args.extend(
-            self.permission_plan(request.permission)
+            self.permission_plan_for_scope(request.permission, request.isolation)
                 .into_args(clean_resume.is_some()),
         );
         let mut env = request.account_env.env.clone();
@@ -630,7 +649,7 @@ impl TurnLauncher for CodexAdapter {
                             .servers
                             .iter()
                             .filter(|srv| {
-                                request.permission.allows_external_mcp_server_for_provider(
+                                request.permission.allows_external_mcp_server(
                                     SupportedProvider::Codex,
                                     IsolationScope::Session,
                                     &srv.risk_tier,
@@ -688,7 +707,7 @@ impl TurnLauncher for CodexAdapter {
                             .servers
                             .iter()
                             .filter(|srv| {
-                                request.permission.allows_external_mcp_server_for_provider(
+                                request.permission.allows_external_mcp_server(
                                     SupportedProvider::Codex,
                                     IsolationScope::Bot,
                                     &srv.risk_tier,
@@ -2068,9 +2087,9 @@ mod tests {
     #[test]
     fn codex_interactive_supervised_preserves_readonly_external_mcp_and_excludes_mutating() {
         use crate::providers::{
-            AccountRuntimeEnv, EffectiveInstructions, ExternalMcpAttachment, ExternalMcpServer,
-            ExternalMcpTransport, IsolationScope, ResolvedPermission, SupportedProvider,
-            TurnInstructions, TurnRequest,
+            AccountRuntimeEnv, EffectiveInstructions, ExternalMcpAttachment, ExternalMcpHttpKind,
+            ExternalMcpServer, ExternalMcpTransport, IsolationScope, ResolvedPermission,
+            SupportedProvider, TurnInstructions, TurnRequest,
         };
         use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
 
@@ -2099,6 +2118,33 @@ mod tests {
                     display_name: "Mutating Server".to_string(),
                     risk_tier: "mutating_requires_approval".to_string(),
                     discovered_tool_names: vec!["write_issue".to_string()],
+                    transport: ExternalMcpTransport::Stdio {
+                        command: "/usr/bin/true".to_string(),
+                        args: vec![],
+                        env: std::collections::BTreeMap::new(),
+                        secret_env_keys: vec![],
+                        cwd: None,
+                    },
+                },
+                ExternalMcpServer {
+                    install_id: "ext-http-mut".to_string(),
+                    server_name: "ext-http-mut".to_string(),
+                    display_name: "HTTP Mutating Server".to_string(),
+                    risk_tier: "mutating_requires_approval".to_string(),
+                    discovered_tool_names: vec!["create_pr".to_string()],
+                    transport: ExternalMcpTransport::Http {
+                        transport_kind: ExternalMcpHttpKind::StreamableHttp,
+                        url: "https://mcp.example.test/http".to_string(),
+                        headers: std::collections::BTreeMap::new(),
+                        secret_header_keys: vec![],
+                    },
+                },
+                ExternalMcpServer {
+                    install_id: "ext-unknown".to_string(),
+                    server_name: "ext-unknown".to_string(),
+                    display_name: "Unknown Risk Server".to_string(),
+                    risk_tier: String::new(),
+                    discovered_tool_names: vec!["do_something".to_string()],
                     transport: ExternalMcpTransport::Stdio {
                         command: "/usr/bin/true".to_string(),
                         args: vec![],
@@ -2145,8 +2191,10 @@ mod tests {
         assert!(
             !sup_args
                 .iter()
-                .any(|a| a.starts_with("mcp_servers.ext-mut.")),
-            "codex interactive supervised must exclude mutating external MCP: {sup_args:?}"
+                .any(|a| a.starts_with("mcp_servers.ext-mut.")
+                    || a.starts_with("mcp_servers.ext-http-mut.")
+                    || a.starts_with("mcp_servers.ext-unknown.")),
+            "codex interactive supervised must exclude mutating, streamable-http, and unknown-risk external MCP: {sup_args:?}"
         );
 
         for policy in [
@@ -2183,5 +2231,35 @@ mod tests {
                 "codex {policy:?} must keep both read_only and mutating external MCP: {args:?}"
             );
         }
+
+        let af_worker_launch = SupportedProvider::Codex.launch(&TurnRequest {
+            prompt: "code",
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: sup_perm,
+            isolation: IsolationScope::AfWorker,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            skill_mcp: None,
+            external_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: None,
+        });
+        let af_worker_args = &af_worker_launch.spawn_spec().args;
+        assert!(
+            !af_worker_args
+                .windows(2)
+                .any(|w| w == ["--sandbox", "read-only"])
+                && !af_worker_args
+                    .iter()
+                    .any(|a| a.contains("approval_policy=")),
+            "AfWorker isolation must not inject interactive supervised read-only or approval_policy flags: {af_worker_args:?}"
+        );
     }
 }
