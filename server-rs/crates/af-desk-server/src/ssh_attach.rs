@@ -515,6 +515,7 @@ impl SshAttachManager {
             if bool::from(record.token_digest.ct_eq(&candidate_digest)) {
                 matched = Some(VerifiedAttachSession {
                     session_id: id.clone(),
+                    label: record.label.clone(),
                     bound_origin: record.bound_origin.clone(),
                     bound_host: record.bound_host.clone(),
                     expires_at: record.expires_at,

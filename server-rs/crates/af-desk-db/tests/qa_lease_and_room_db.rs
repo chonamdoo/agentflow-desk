@@ -232,6 +232,13 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
 #[test]
 fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes() {
     let db = open_mem();
+    db.register_qa_node(&json!({
+        "nodeId": "node-bind-1",
+        "sessionId": "sess-bind-1",
+        "platforms": ["android", "ios"],
+        "projectIds": ["proj-bind"]
+    }))
+    .expect("register node");
     db.create_qa_request(&json!({
         "requestId": "req-bind",
         "projectId": "proj-bind",
@@ -243,19 +250,45 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
     db.approve_qa_request("req-bind", "owner", None)
         .expect("approve");
 
+    let claim_and_start = |platform: &str| -> (i64, String) {
+        let claimed = db
+            .claim_qa_job(&json!({
+                "nodeId": "node-bind-1",
+                "platforms": [platform],
+                "leaseTtlMs": 30_000
+            }))
+            .expect("claim");
+        let job = &claimed["job"];
+        let att = job["attempt"].as_i64().expect("attempt");
+        let lid = job["leaseId"].as_str().expect("leaseId").to_string();
+        db.start_qa_job_lease(
+            Some("req-bind"),
+            Some(platform),
+            Some(att),
+            &json!({ "leaseId": lid, "nodeId": "node-bind-1" }),
+        )
+        .expect("start");
+        (att, lid)
+    };
+
     let sha_a = "1".repeat(64);
     let sha_b = "2".repeat(64);
 
+    let (att1, lid1) = claim_and_start("android");
+    assert_eq!(att1, 1);
     let commit_mismatch = db
         .report_qa_attempt_with_evidence(
             Some("req-bind"),
             Some("android"),
             Some(1),
             &json!({
+                "leaseId": lid1,
+                "nodeId": "node-bind-1",
                 "verdict": "PASS",
                 "builtCommitSha": "deadbeef",
                 "artifactSha256": sha_a,
                 "installedSha256": sha_a,
+                "appQaRunId": "dq-req-bind-android-1",
                 "requiredTestIds": ["t1"],
                 "tests": [{ "id": "t1", "status": "PASS" }]
             }),
@@ -267,16 +300,21 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
 
     let r2 = db.rerun_qa_job("req-bind", "android").expect("rerun 2");
     assert_eq!(r2["attempt"], 2);
+    let (att2, lid2) = claim_and_start("android");
+    assert_eq!(att2, 2);
     let hash_mismatch = db
         .report_qa_attempt_with_evidence(
             Some("req-bind"),
             Some("android"),
             Some(2),
             &json!({
+                "leaseId": lid2,
+                "nodeId": "node-bind-1",
                 "verdict": "PASS",
                 "builtCommitSha": "1234abcd",
                 "artifactSha256": sha_a,
                 "installedSha256": sha_b,
+                "appQaRunId": "dq-req-bind-android-2",
                 "requiredTestIds": ["t1"],
                 "tests": [{ "id": "t1", "status": "PASS" }]
             }),
@@ -288,12 +326,16 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
 
     let r3 = db.rerun_qa_job("req-bind", "android").expect("rerun 3");
     assert_eq!(r3["attempt"], 3);
+    let (att3, lid3) = claim_and_start("android");
+    assert_eq!(att3, 3);
     let run_id_mismatch = db
         .report_qa_attempt_with_evidence(
             Some("req-bind"),
             Some("android"),
             Some(3),
             &json!({
+                "leaseId": lid3,
+                "nodeId": "node-bind-1",
                 "verdict": "PASS",
                 "builtCommitSha": "1234abcd",
                 "checkoutSha": "1234abcd",
@@ -311,16 +353,21 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
 
     let r4 = db.rerun_qa_job("req-bind", "android").expect("rerun 4");
     assert_eq!(r4["attempt"], 4);
+    let (att4, lid4) = claim_and_start("android");
+    assert_eq!(att4, 4);
     let empty_req_tests = db
         .report_qa_attempt_with_evidence(
             Some("req-bind"),
             Some("android"),
             Some(4),
             &json!({
+                "leaseId": lid4,
+                "nodeId": "node-bind-1",
                 "verdict": "PASS",
                 "builtCommitSha": "1234abcd",
                 "artifactSha256": sha_a,
                 "installedSha256": sha_a,
+                "appQaRunId": "dq-req-bind-android-4",
                 "requiredTestIds": [],
                 "tests": []
             }),
@@ -329,6 +376,31 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
     assert_eq!(empty_req_tests["verdict"], "BLOCKED");
     assert_eq!(empty_req_tests["reasonCode"], "required_missing");
     assert_eq!(empty_req_tests["bindingChain"]["matched"], false);
+
+    let r5 = db.rerun_qa_job("req-bind", "android").expect("rerun 5");
+    assert_eq!(r5["attempt"], 5);
+    let (att5, lid5) = claim_and_start("android");
+    assert_eq!(att5, 5);
+    let missing_run_id = db
+        .report_qa_attempt_with_evidence(
+            Some("req-bind"),
+            Some("android"),
+            Some(5),
+            &json!({
+                "leaseId": lid5,
+                "nodeId": "node-bind-1",
+                "verdict": "PASS",
+                "builtCommitSha": "1234abcd",
+                "artifactSha256": sha_a,
+                "installedSha256": sha_a,
+                "requiredTestIds": ["t1"],
+                "tests": [{ "id": "t1", "status": "PASS" }]
+            }),
+        )
+        .expect("missing appQaRunId");
+    assert_eq!(missing_run_id["verdict"], "BLOCKED");
+    assert_eq!(missing_run_id["reasonCode"], "binding_mismatch");
+    assert_eq!(missing_run_id["bindingChain"]["matched"], false);
 
     let bad_digest = db.report_qa_attempt_with_evidence(
         Some("req-bind"),
@@ -347,15 +419,28 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
         })
     ));
 
+    let (ios_att1, ios_lid1) = claim_and_start("ios");
+    assert_eq!(ios_att1, 1);
+    let mut first_reason = true;
     for reason in CANONICAL_QA_REASON_CODES {
-        let rerun = db.rerun_qa_job("req-bind", "ios").expect("rerun ios");
-        let att = rerun["attempt"].as_i64().expect("att");
+        let (att, lid) = if first_reason {
+            first_reason = false;
+            (ios_att1, ios_lid1.clone())
+        } else {
+            let rerun = db.rerun_qa_job("req-bind", "ios").expect("rerun ios");
+            let expected_att = rerun["attempt"].as_i64().expect("att");
+            let (claimed_att, claimed_lid) = claim_and_start("ios");
+            assert_eq!(claimed_att, expected_att);
+            (claimed_att, claimed_lid)
+        };
         let rep = db
             .report_qa_attempt_with_evidence(
                 Some("req-bind"),
                 Some("ios"),
                 Some(att),
                 &json!({
+                    "leaseId": lid,
+                    "nodeId": "node-bind-1",
                     "verdict": "BLOCKED",
                     "reasonCode": reason,
                 }),
@@ -697,13 +782,17 @@ fn omitted_lease_id_is_rejected_for_actively_leased_attempts_across_all_endpoint
         })
     ));
 
-    let unleased_ios_report = db
-        .report_qa_attempt_with_evidence(
-            Some("req-fence"),
-            Some("ios"),
-            Some(1),
-            &json!({ "verdict": "PASS" }),
-        )
-        .expect("unleased legacy report continues to work");
-    assert_eq!(unleased_ios_report["verdict"], "PASS");
+    let unleased_ios_report = db.report_qa_attempt_with_evidence(
+        Some("req-fence"),
+        Some("ios"),
+        Some(1),
+        &json!({ "verdict": "PASS" }),
+    );
+    assert!(matches!(
+        unleased_ios_report,
+        Err(DbError::Conflict {
+            code: "lease_required",
+            ..
+        })
+    ));
 }

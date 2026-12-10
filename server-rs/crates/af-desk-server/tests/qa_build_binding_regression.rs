@@ -913,7 +913,7 @@ async fn qa_build_binding_regression_scenario_d_android_pass_ios_cancelled() {
 }
 
 #[tokio::test]
-async fn qa_build_binding_regression_leased_no_expected_and_unleased_compat() {
+async fn qa_build_binding_regression_leased_no_expected_and_unleased_rejected() {
     let (root, port, state, task) = spawn_test_server("compat").await;
     let pid = create_project_and_node(port, &root.join("repo"), "node-compat").await;
 
@@ -957,9 +957,8 @@ async fn qa_build_binding_regression_leased_no_expected_and_unleased_compat() {
         Some(&json!({ "verdict": "PASS" })),
     )
     .await;
-    assert_eq!(st_unleased_legacy, StatusCode::OK);
-    assert_eq!(rep_unleased_legacy["state"], "reported");
-    assert_eq!(rep_unleased_legacy["verdict"], "PASS");
+    assert_eq!(st_unleased_legacy, StatusCode::CONFLICT);
+    assert_eq!(rep_unleased_legacy["error"]["code"], "lease_required");
 
     let pinned_sha = "7".repeat(64);
     let pinned_req = create_and_approve_request(
@@ -986,13 +985,28 @@ async fn qa_build_binding_regression_leased_no_expected_and_unleased_compat() {
         Some(&json!({ "verdict": "PASS" })),
     )
     .await;
-    assert_eq!(st_unleased_pinned, StatusCode::OK);
-    assert_eq!(rep_unleased_pinned["state"], "reported");
-    assert_eq!(rep_unleased_pinned["verdict"], "BLOCKED");
-    assert_eq!(rep_unleased_pinned["reasonCode"], "binding_mismatch");
-    assert_eq!(rep_unleased_pinned["bindingChain"]["matched"], false);
+    assert_eq!(st_unleased_pinned, StatusCode::CONFLICT);
+    assert_eq!(rep_unleased_pinned["error"]["code"], "lease_required");
+
+    let (_, _, lid_pinned, att_pinned) = claim_and_start_job(port, "node-compat", "android").await;
+    let (st_leased_pinned, rep_leased_pinned) = send_json(
+        port,
+        "POST",
+        &format!("/api/qa-node/jobs/req-pinned-unleased/android/{att_pinned}/report"),
+        Some(&json!({
+            "leaseId": lid_pinned,
+            "nodeId": "node-compat",
+            "verdict": "PASS"
+        })),
+    )
+    .await;
+    assert_eq!(st_leased_pinned, StatusCode::OK);
+    assert_eq!(rep_leased_pinned["state"], "reported");
+    assert_eq!(rep_leased_pinned["verdict"], "BLOCKED");
+    assert_eq!(rep_leased_pinned["reasonCode"], "binding_mismatch");
+    assert_eq!(rep_leased_pinned["bindingChain"]["matched"], false);
     assert_eq!(
-        rep_unleased_pinned["bindingChain"]["expectedArtifactSha256"],
+        rep_leased_pinned["bindingChain"]["expectedArtifactSha256"],
         pinned_sha
     );
 

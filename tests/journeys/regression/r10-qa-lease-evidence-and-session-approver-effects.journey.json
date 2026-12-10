@@ -1,0 +1,626 @@
+{
+  "schemaVersion": 1,
+  "id": "R10-qa-lease-evidence-and-session-approver-effects",
+  "title": "QA 임대·결속 증거·세션 승인자 집행 효과: 임대 없는 보고 409 lease_required, 미시작 임대 보고 409 invalid_attempt_state, 증거·runId 누락 PASS의 BLOCKED 강등, 완전 결속 PASS와 first-wins 409 result_conflict, 데스크톱·모바일 세션 기반 승인자 기록 및 CAS 멱등성을 단언한다",
+  "category": "regression",
+  "ciBucket": "ci2",
+  "tiers": [
+    "T0_fake"
+  ],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "gitRepos": [
+      {
+        "name": "main",
+        "initGit": true,
+        "initialFiles": {
+          "README.md": "# R10 QA Lease & Session Approver Repo\n"
+        }
+      }
+    ],
+    "fakeProviders": {
+      "claude": {
+        "mode": "ok"
+      },
+      "codex": {
+        "mode": "ok"
+      },
+      "agy": {
+        "mode": "ok"
+      }
+    }
+  },
+  "clients": [
+    "clientA"
+  ],
+  "steps": [
+    {
+      "id": "r10-create-project",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "QA 검증 대상 프로젝트를 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects",
+        "expectStatus": 201,
+        "body": {
+          "name": "R10 QA Repo",
+          "path": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "proj_id": "/project/id"
+      }
+    },
+    {
+      "id": "r10-create-qa-req-1",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "첫 번째 QA 요청을 만든다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa/requests",
+        "expectStatus": 201,
+        "body": {
+          "requestId": "req-r10-1",
+          "projectId": "$VAR_PROJ_ID",
+          "afRun": "run-r10-1",
+          "cardKey": "card:r10-1",
+          "commitSha": "1234567890abcdef1234567890abcdef12345678",
+          "suiteId": "r10-smoke",
+          "suiteVersion": "1.0",
+          "requiredPlatforms": [
+            "android"
+          ]
+        }
+      },
+      "save": {
+        "qa_req_1": "/requestId"
+      }
+    },
+    {
+      "id": "r10-desktop-approve-ignores-body",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "데스크톱 소유자 승인 시 요청 본문 approvedBy를 무시하고 사람이 읽는 라벨(local-human)과 행위자 종류(desktop_owner)를 기록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa/requests/$VAR_QA_REQ_1/approve",
+        "expectStatus": 200,
+        "expectJson": {
+          "/state": "approved",
+          "/approvedBy": "local-human",
+          "/approvedByKind": "desktop_owner",
+          "/isAfRunDone": false
+        },
+        "body": {
+          "approvedBy": "spoofed-human"
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "qa_requests",
+          "where": {
+            "request_id": "req-r10-1",
+            "state": "approved",
+            "approved_by": "local-human",
+            "approved_by_kind": "desktop_owner"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ]
+    },
+    {
+      "id": "r10-second-approve-cas-idempotent",
+      "tier": "T0",
+      "actor": "mobile:standard",
+      "intent": "이미 승인된 요청에 mobile:standard가 다시 승인해도 원래 승인자 라벨과 종류가 유지된다(CAS 멱등성)",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa/requests/$VAR_QA_REQ_1/approve",
+        "expectStatus": 200,
+        "expectJson": {
+          "/state": "approved",
+          "/approvedBy": "local-human",
+          "/approvedByKind": "desktop_owner"
+        },
+        "body": {
+          "approvedBy": "spoofed-mobile"
+        }
+      }
+    },
+    {
+      "id": "r10-unleased-pass-rejected-409",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "임대가 없는 통과 보고는 409 lease_required로 거부되고 시도는 queued로 유지된다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa-node/jobs/$VAR_QA_REQ_1/android/1/report",
+        "expectStatus": 409,
+        "expectJson": {
+          "/error/code": "lease_required"
+        },
+        "body": {
+          "verdict": "pass"
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "qa_attempts",
+          "where": {
+            "request_id": "req-r10-1",
+            "platform": "android",
+            "attempt": 1,
+            "state": "queued"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        },
+        {
+          "table": "qa_attempts",
+          "where": {
+            "request_id": "req-r10-1",
+            "platform": "android",
+            "attempt": 1,
+            "state": "reported"
+          },
+          "maxRows": 0
+        }
+      ]
+    },
+    {
+      "id": "r10-register-node",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "로컬 QA 노드를 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa-node/register",
+        "expectStatus": 200,
+        "body": {
+          "nodeId": "node-r10-1",
+          "sessionId": "sess-r10-1",
+          "platforms": [
+            "android"
+          ],
+          "projectIds": [
+            "$VAR_PROJ_ID"
+          ]
+        }
+      }
+    },
+    {
+      "id": "r10-claim-attempt-1",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "노드가 시도 1을 임대한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa-node/claim",
+        "expectStatus": 200,
+        "body": {
+          "nodeId": "node-r10-1",
+          "platforms": [
+            "android"
+          ],
+          "leaseTtlMs": 30000
+        }
+      },
+      "save": {
+        "lease_1": "/job/leaseId"
+      }
+    },
+    {
+      "id": "r10-report-before-started-409",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "started ack 이전 leased 상태에서의 보고는 409 invalid_attempt_state로 거부된다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa-node/jobs/$VAR_QA_REQ_1/android/1/report",
+        "expectStatus": 409,
+        "expectJson": {
+          "/error/code": "invalid_attempt_state"
+        },
+        "body": {
+          "leaseId": "$VAR_LEASE_1",
+          "nodeId": "node-r10-1",
+          "verdict": "PASS"
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "qa_attempts",
+          "where": {
+            "request_id": "req-r10-1",
+            "platform": "android",
+            "attempt": 1,
+            "state": "leased"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ]
+    },
+    {
+      "id": "r10-start-attempt-1",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "시도 1의 실행 시작(started)을 서버에 알린다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa-node/jobs/$VAR_QA_REQ_1/android/1/started",
+        "expectStatus": 200,
+        "body": {
+          "leaseId": "$VAR_LEASE_1",
+          "nodeId": "node-r10-1"
+        }
+      }
+    },
+    {
+      "id": "r10-leased-pass-without-evidence-blocked",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "임대가 있어도 증거 없는 PASS 보고는 BLOCKED(binding_mismatch)로 강등된다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa-node/jobs/$VAR_QA_REQ_1/android/1/report",
+        "expectStatus": 200,
+        "expectJson": {
+          "/state": "reported",
+          "/verdict": "BLOCKED",
+          "/reasonCode": "binding_mismatch",
+          "/bindingChain/matched": false,
+          "/isAfRunDone": false
+        },
+        "body": {
+          "leaseId": "$VAR_LEASE_1",
+          "nodeId": "node-r10-1",
+          "verdict": "PASS"
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "qa_attempts",
+          "where": {
+            "request_id": "req-r10-1",
+            "platform": "android",
+            "attempt": 1,
+            "verdict": "BLOCKED"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ]
+    },
+    {
+      "id": "r10-rerun-attempt-2",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "시도 2를 큐에 넣는다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa/requests/$VAR_QA_REQ_1/jobs/android/rerun",
+        "expectStatus": 201,
+        "expectJson": {
+          "/attempt": 2
+        },
+        "body": {}
+      }
+    },
+    {
+      "id": "r10-claim-attempt-2",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "시도 2를 임대한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa-node/claim",
+        "expectStatus": 200,
+        "body": {
+          "nodeId": "node-r10-1",
+          "platforms": [
+            "android"
+          ],
+          "leaseTtlMs": 30000
+        }
+      },
+      "save": {
+        "lease_2": "/job/leaseId"
+      }
+    },
+    {
+      "id": "r10-start-attempt-2",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "시도 2를 시작 상태로 전이한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa-node/jobs/$VAR_QA_REQ_1/android/2/started",
+        "expectStatus": 200,
+        "body": {
+          "leaseId": "$VAR_LEASE_2",
+          "nodeId": "node-r10-1"
+        }
+      }
+    },
+    {
+      "id": "r10-missing-run-id-blocked",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "appQaRunId가 빠진 PASS 보고는 BLOCKED(binding_mismatch)로 강등된다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa-node/jobs/$VAR_QA_REQ_1/android/2/report",
+        "expectStatus": 200,
+        "expectJson": {
+          "/state": "reported",
+          "/verdict": "BLOCKED",
+          "/reasonCode": "binding_mismatch",
+          "/bindingChain/matched": false
+        },
+        "body": {
+          "leaseId": "$VAR_LEASE_2",
+          "nodeId": "node-r10-1",
+          "verdict": "PASS",
+          "builtCommitSha": "1234567890abcdef1234567890abcdef12345678",
+          "checkoutSha": "1234567890abcdef1234567890abcdef12345678",
+          "artifactSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "installedSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "requiredTestIds": [
+            "smoke.launch"
+          ],
+          "tests": [
+            {
+              "id": "smoke.launch",
+              "status": "PASS"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "r10-rerun-attempt-3",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "시도 3을 큐에 넣는다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa/requests/$VAR_QA_REQ_1/jobs/android/rerun",
+        "expectStatus": 201,
+        "expectJson": {
+          "/attempt": 3
+        },
+        "body": {}
+      }
+    },
+    {
+      "id": "r10-claim-attempt-3",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "시도 3을 임대한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa-node/claim",
+        "expectStatus": 200,
+        "body": {
+          "nodeId": "node-r10-1",
+          "platforms": [
+            "android"
+          ],
+          "leaseTtlMs": 30000
+        }
+      },
+      "save": {
+        "lease_3": "/job/leaseId"
+      }
+    },
+    {
+      "id": "r10-start-attempt-3",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "시도 3을 시작 상태로 전이한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa-node/jobs/$VAR_QA_REQ_1/android/3/started",
+        "expectStatus": 200,
+        "body": {
+          "leaseId": "$VAR_LEASE_3",
+          "nodeId": "node-r10-1"
+        }
+      }
+    },
+    {
+      "id": "r10-full-binding-chain-pass",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "임대와 6고리 결속·필수 시험 통과가 모두 맞을 때만 PASS로 기록된다(isAfRunDone=false)",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa-node/jobs/$VAR_QA_REQ_1/android/3/report",
+        "expectStatus": 200,
+        "expectJson": {
+          "/state": "reported",
+          "/verdict": "PASS",
+          "/bindingChain/matched": true,
+          "/isAfRunDone": false
+        },
+        "body": {
+          "leaseId": "$VAR_LEASE_3",
+          "nodeId": "node-r10-1",
+          "verdict": "PASS",
+          "builtCommitSha": "1234567890abcdef1234567890abcdef12345678",
+          "checkoutSha": "1234567890abcdef1234567890abcdef12345678",
+          "artifactSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "installedSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "appQaRunId": "dq-req-r10-1-android-3",
+          "requiredTestIds": [
+            "smoke.launch"
+          ],
+          "tests": [
+            {
+              "id": "smoke.launch",
+              "status": "PASS"
+            }
+          ]
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "qa_attempts",
+          "where": {
+            "request_id": "req-r10-1",
+            "platform": "android",
+            "attempt": 3,
+            "state": "reported",
+            "verdict": "PASS"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ]
+    },
+    {
+      "id": "r10-first-wins-conflict-409",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "이미 보고된 시도에 다른 결과를 다시 보내면 409 result_conflict로 거부되고 기존 PASS가 유지된다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa-node/jobs/$VAR_QA_REQ_1/android/3/report",
+        "expectStatus": 409,
+        "expectJson": {
+          "/error/code": "result_conflict"
+        },
+        "body": {
+          "leaseId": "$VAR_LEASE_3",
+          "nodeId": "node-r10-1",
+          "verdict": "FAIL",
+          "builtCommitSha": "1234567890abcdef1234567890abcdef12345678",
+          "checkoutSha": "1234567890abcdef1234567890abcdef12345678",
+          "artifactSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "installedSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "appQaRunId": "dq-req-r10-1-android-3",
+          "requiredTestIds": [
+            "smoke.launch"
+          ],
+          "tests": [
+            {
+              "id": "smoke.launch",
+              "status": "FAIL"
+            }
+          ]
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "qa_attempts",
+          "where": {
+            "request_id": "req-r10-1",
+            "platform": "android",
+            "attempt": 3,
+            "verdict": "PASS"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ]
+    },
+    {
+      "id": "r10-create-qa-req-2",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "모바일 승인자 검증용 두 번째 QA 요청을 만든다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa/requests",
+        "expectStatus": 201,
+        "body": {
+          "requestId": "req-r10-2",
+          "projectId": "$VAR_PROJ_ID",
+          "afRun": "run-r10-2",
+          "cardKey": "card:r10-2",
+          "commitSha": "1234567890abcdef1234567890abcdef12345678",
+          "suiteId": "r10-smoke",
+          "suiteVersion": "1.0",
+          "requiredPlatforms": [
+            "android"
+          ]
+        }
+      },
+      "save": {
+        "qa_req_2": "/requestId"
+      }
+    },
+    {
+      "id": "r10-mobile-readonly-cannot-approve",
+      "tier": "T0",
+      "actor": "mobile:readonly",
+      "intent": "mobile:readonly 세션의 QA 승인 시도는 403 forbidden으로 거부되고 초안 상태가 유지된다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa/requests/$VAR_QA_REQ_2/approve",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "forbidden"
+        },
+        "body": {
+          "approvedBy": "desktop_owner:local-human"
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "qa_requests",
+          "where": {
+            "request_id": "req-r10-2",
+            "state": "draft"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ]
+    },
+    {
+      "id": "r10-mobile-standard-approve-from-session",
+      "tier": "T0",
+      "actor": "mobile:standard",
+      "intent": "mobile:standard 세션 승인 시 본문 approvedBy를 무시하고 등록된 기기 이름과 행위자 종류(mobile_standard)를 기록한다(UUID 비노출)",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa/requests/$VAR_QA_REQ_2/approve",
+        "expectStatus": 200,
+        "expectJson": {
+          "/state": "approved",
+          "/approvedBy": "Journey mobile:standard",
+          "/approvedByKind": "mobile_standard",
+          "/isAfRunDone": false
+        },
+        "expectJsonNotContains": {
+          "/approvedBy": [
+            "spoofed-owner",
+            "local-human",
+            "mobile:standard:"
+          ]
+        },
+        "body": {
+          "approvedBy": "spoofed-owner"
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "qa_requests",
+          "where": {
+            "request_id": "req-r10-2",
+            "state": "approved",
+            "approved_by": "Journey mobile:standard",
+            "approved_by_kind": "mobile_standard"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ]
+    }
+  ]
+}

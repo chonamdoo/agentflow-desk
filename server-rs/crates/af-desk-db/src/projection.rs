@@ -1,8 +1,20 @@
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
+
+use crate::migrate::DbError;
+use crate::write::is_valid_qa_commit_sha;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectionPrShaLookup {
+    ProjectionUnavailable,
+    Found(String),
+    NoPrForRun,
+}
 
 #[derive(Debug, Clone)]
 pub struct ProjectionReader {
@@ -35,6 +47,128 @@ impl ProjectionReader {
             Err(_) => return false,
         };
         stmt.exists([]).unwrap_or(false)
+    }
+
+    pub fn lookup_pr_commit_sha(
+        &self,
+        project_id: &str,
+        project_path: Option<&str>,
+        af_run: Option<&str>,
+    ) -> Result<ProjectionPrShaLookup, DbError> {
+        match fs::metadata(&self.db_path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => {
+                return Err(DbError::Io(std::io::Error::other(
+                    "projection.db is not a file",
+                )));
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Ok(ProjectionPrShaLookup::ProjectionUnavailable);
+            }
+            Err(err) => return Err(DbError::Io(err)),
+        }
+
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&self.db_path, flags)?;
+        let mut table_stmt = conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('projects', 'runs', 'meta')",
+        )?;
+        let table_names: HashSet<String> = table_stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<HashSet<_>, _>>()?;
+        if table_names.len() < 3 {
+            return Err(DbError::Io(std::io::Error::other(
+                "projection.db schema is incomplete",
+            )));
+        }
+
+        let mut candidate_ids: Vec<String> = Vec::new();
+        let mut push_unique = |id: String| {
+            if !id.is_empty() && !candidate_ids.contains(&id) {
+                candidate_ids.push(id);
+            }
+        };
+
+        let trimmed_pid = project_id.trim();
+        if !trimmed_pid.is_empty() {
+            let pid_in_projects: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM projects WHERE id = ?1 LIMIT 1",
+                    [trimmed_pid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let board_key = format!("project_board:{trimmed_pid}");
+            let pid_in_meta: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM meta WHERE k = ?1 LIMIT 1",
+                    [&board_key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if pid_in_projects.is_some() || pid_in_meta.is_some() {
+                push_unique(trimmed_pid.to_string());
+            }
+        }
+
+        if let Some(raw_path) = project_path.map(str::trim).filter(|p| !p.is_empty()) {
+            let canonical_target = fs::canonicalize(raw_path).ok();
+            let mut proj_stmt = conn.prepare("SELECT id, path FROM projects ORDER BY rowid ASC")?;
+            let proj_rows = proj_stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (proj_id, proj_path) in proj_rows {
+                let path_matches = proj_path == raw_path
+                    || canonical_target.as_ref().is_some_and(|target| {
+                        fs::canonicalize(&proj_path)
+                            .ok()
+                            .is_some_and(|cand| &cand == target)
+                    });
+                if path_matches {
+                    push_unique(proj_id);
+                }
+            }
+        }
+
+        if candidate_ids.is_empty() {
+            return Ok(ProjectionPrShaLookup::ProjectionUnavailable);
+        }
+
+        let Some(trimmed_run) = af_run.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_request",
+                message: "afRun is required when project is tracked in af projection".to_string(),
+            });
+        };
+
+        for proj_id in &candidate_ids {
+            let board_key = format!("project_board:{proj_id}");
+            let board_raw: Option<String> = conn
+                .query_row(
+                    "SELECT v FROM meta WHERE k = ?1 LIMIT 1",
+                    [&board_key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(raw) = board_raw {
+                let board_val: Value = serde_json::from_str(&raw)?;
+                if let Some(prs) = board_val.get("prs").and_then(Value::as_array) {
+                    for pr in prs {
+                        if pr.get("run").and_then(Value::as_str) == Some(trimmed_run)
+                            && let Some(sha) = pr
+                                .get("sha")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| is_valid_qa_commit_sha(s))
+                        {
+                            return Ok(ProjectionPrShaLookup::Found(sha.to_ascii_lowercase()));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(ProjectionPrShaLookup::NoPrForRun)
     }
 
     pub fn build_af_state_json(&self, machine_state_root: Option<&str>) -> Value {

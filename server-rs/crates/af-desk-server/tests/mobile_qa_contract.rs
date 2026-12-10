@@ -214,6 +214,8 @@ async fn mobile_qa_dto_and_route_contracts_match_ios_and_android_clients() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(approved["state"], "approved");
+    assert_eq!(approved["approvedBy"], "local-human");
+    assert_eq!(approved["approvedByKind"], "desktop_owner");
     assert_qa_request_contract(&approved);
     let approved_attempts = approved["attempts"].as_array().expect("attempts");
     assert_eq!(approved_attempts.len(), 1);
@@ -270,17 +272,79 @@ async fn mobile_qa_dto_and_route_contracts_match_ios_and_android_clients() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(bogus_verdict["error"]["code"], "invalid_verdict");
 
-    let (st, reported) = send_json(
+    let (st, unleased_rejected) = send_json(
         port,
         "POST",
         &format!("/api/qa-node/jobs/{qid}/android/1/report"),
         Some(&json!({ "verdict": "pass" })),
     )
     .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(unleased_rejected["error"]["code"], "lease_required");
+
+    let (st, _) = send_json(
+        port,
+        "POST",
+        "/api/qa-node/register",
+        Some(&json!({
+            "nodeId": "node-contract-1",
+            "sessionId": "sess-contract-1",
+            "platforms": ["android"],
+            "projectIds": [pid]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, claimed) = send_json(
+        port,
+        "POST",
+        "/api/qa-node/claim",
+        Some(&json!({
+            "nodeId": "node-contract-1",
+            "platforms": ["android"],
+            "leaseTtlMs": 30_000
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let lease_1 = claimed["job"]["leaseId"]
+        .as_str()
+        .expect("leaseId")
+        .to_string();
+    let (st, _) = send_json(
+        port,
+        "POST",
+        &format!("/api/qa-node/jobs/{qid}/android/1/started"),
+        Some(&json!({ "leaseId": lease_1, "nodeId": "node-contract-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let artifact_sha = "a".repeat(64);
+    let (st, reported) = send_json(
+        port,
+        "POST",
+        &format!("/api/qa-node/jobs/{qid}/android/1/report"),
+        Some(&json!({
+            "leaseId": lease_1,
+            "nodeId": "node-contract-1",
+            "verdict": "pass",
+            "builtCommitSha": "deadbeef1234",
+            "checkoutSha": "deadbeef1234",
+            "artifactSha256": artifact_sha,
+            "installedSha256": artifact_sha,
+            "appQaRunId": format!("dq-{qid}-android-1"),
+            "requiredTestIds": ["smoke.launch"],
+            "tests": [{ "id": "smoke.launch", "status": "PASS" }]
+        })),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert_qa_attempt_contract(&reported, "android", 1);
     assert_eq!(reported["state"], "reported");
     assert_eq!(reported["verdict"], "PASS");
+    assert_eq!(reported["bindingChain"]["matched"], true);
     assert_eq!(reported["result"]["status"], "PASS");
     assert_eq!(reported["result"]["isAfRunDone"], json!(false));
 
@@ -359,16 +423,62 @@ async fn mobile_qa_dto_and_route_contracts_match_ios_and_android_clients() {
     assert_eq!(st, StatusCode::CREATED);
     assert_eq!(rerun_fail["attempt"], 3);
 
-    for (raw, expected) in [
+    for (idx, (raw, expected)) in [
         ("fail", "FAIL"),
         ("blocked", "BLOCKED"),
         ("Unknown", "unknown"),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let attempt_num = if idx == 0 {
+            3
+        } else {
+            let (st, rerun_next) = send_json(
+                port,
+                "POST",
+                &format!("/api/qa/requests/{qid}/jobs/android/rerun"),
+                Some(&json!({})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED);
+            rerun_next["attempt"].as_i64().expect("attempt")
+        };
+        let (st, claimed_next) = send_json(
+            port,
+            "POST",
+            "/api/qa-node/claim",
+            Some(&json!({
+                "nodeId": "node-contract-1",
+                "platforms": ["android"],
+                "leaseTtlMs": 30_000
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let lid = claimed_next["job"]["leaseId"]
+            .as_str()
+            .expect("leaseId")
+            .to_string();
+        assert_eq!(claimed_next["job"]["attempt"], attempt_num);
+        let (st, _) = send_json(
+            port,
+            "POST",
+            &format!("/api/qa-node/jobs/{qid}/android/{attempt_num}/started"),
+            Some(&json!({ "leaseId": lid, "nodeId": "node-contract-1" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
         let (st, rep) = send_json(
             port,
             "POST",
-            &format!("/api/qa-node/jobs/{qid}/android/3/report"),
-            Some(&json!({ "verdict": raw })),
+            &format!("/api/qa-node/jobs/{qid}/android/{attempt_num}/report"),
+            Some(&json!({
+                "leaseId": lid,
+                "nodeId": "node-contract-1",
+                "verdict": raw
+            })),
         )
         .await;
         assert_eq!(st, StatusCode::OK);

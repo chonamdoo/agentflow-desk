@@ -26,7 +26,8 @@ use crate::disk_guard::DiskGuard;
 use crate::qa_browser::{QaBrowserManager, routes as qa_routes};
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch2::{
-    Batch2Context, SCOPE_QA_NODE, parse_json_body, parse_json_body_or_empty_obj,
+    Batch2Context, SCOPE_MOBILE_STANDARD, SCOPE_QA_NODE, parse_json_body,
+    parse_json_body_or_empty_obj,
 };
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
@@ -2378,6 +2379,84 @@ async fn handle_github(
     None
 }
 
+fn sanitize_qa_approver_label(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(128)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn resolve_qa_approver(
+    ctx: &Batch2Context<'_>,
+) -> Result<(String, &'static str), Box<Response<Full<Bytes>>>> {
+    if ctx.actor.starts_with("desktop_owner:") {
+        return Ok(("local-human".to_string(), "desktop_owner"));
+    }
+    if ctx.actor.starts_with("ssh_attach:") {
+        let Some(attach) = ctx.attach_session else {
+            return Err(Box::new(json_error_opts(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Missing verified desktop attach session for QA approval",
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
+        };
+        return Ok((
+            sanitize_qa_approver_label(&attach.label, "AgentFlow Desktop"),
+            "ssh_attach",
+        ));
+    }
+    if crate::tool_approvals::is_mobile_standard_actor(ctx.actor) {
+        let Some(bearer) = ctx.bearer_token.filter(|tok| tok.starts_with("cds_")) else {
+            return Err(Box::new(json_error_opts(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Missing mobile session bearer token for QA approval",
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
+        };
+        let Some(verified) = ctx.state.verify_cds_token(bearer) else {
+            return Err(Box::new(json_error_opts(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Mobile session token is invalid or expired",
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
+        };
+        if verified.scope != SCOPE_MOBILE_STANDARD {
+            return Err(Box::new(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Only mobile:standard sessions can approve QA requests",
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
+        }
+        return Ok((
+            sanitize_qa_approver_label(&verified.label, "Mobile Device"),
+            "mobile_standard",
+        ));
+    }
+    Err(Box::new(json_error_opts(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "Only desktop owner or mobile:standard sessions can approve QA requests",
+        ctx.csp_host,
+        ctx.skip_csp,
+    )))
+}
+
 fn parse_qa_attempt_segment(
     raw: &str,
     ctx: &Batch2Context<'_>,
@@ -2440,7 +2519,11 @@ async fn handle_qa(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
-                let res = run_db(ctx.db, move |db| db.create_or_group_qa_request(&body)).await;
+                let data_dir = ctx.data_dir.to_path_buf();
+                let res = run_db(ctx.db, move |db| {
+                    db.create_or_group_qa_request_with_projection(&body, &data_dir)
+                })
+                .await;
                 Some(match res {
                     Ok(CreateQaRequestOutcome::Created(req)) => {
                         json_response_opts(StatusCode::CREATED, &req, ctx.csp_host, ctx.skip_csp)
@@ -2482,11 +2565,10 @@ async fn handle_qa(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let approver = body
-                .get("approvedBy")
-                .and_then(Value::as_str)
-                .unwrap_or("local-human")
-                .to_string();
+            let (approver_label, approver_kind) = match resolve_qa_approver(ctx) {
+                Ok(pair) => pair,
+                Err(r) => return Some(*r),
+            };
             let expected_sha = match body.get("expectedPayloadSha256") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(s)) => Some(s.clone()),
@@ -2502,7 +2584,12 @@ async fn handle_qa(
             };
             let req_id = rid.to_string();
             let res = run_db(ctx.db, move |db| {
-                db.approve_qa_request(&req_id, &approver, expected_sha.as_deref())
+                db.approve_qa_request_with_kind(
+                    &req_id,
+                    &approver_label,
+                    approver_kind,
+                    expected_sha.as_deref(),
+                )
             })
             .await;
             return Some(match res {

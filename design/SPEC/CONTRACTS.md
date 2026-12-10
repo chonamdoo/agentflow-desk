@@ -1499,7 +1499,7 @@ gates:
 ### 27.2 요청, 승인, 인증
 
 - **요청 멱등성.** 같은 `request_id`와 같은 내용이면 기존 요청을 돌려주고, 내용이 다르면 `409`로 거절한다. PR이 없는 run에는 요청을 만들 수 없다. 봇·PM은 초안(`draft`)까지만 만든다.
-- **승인은 사람만.** 데스크톱 소유자와 `mobile:standard` 세션만 승인할 수 있다. `mobile:readonly` 세션은 `403`으로 거절한다. Slack·GitHub 메시지나 MCP 도구는 승인이 아니다. 승인 두 번은 상태 CAS로 한 번과 같다.
+- **승인은 사람만.** 데스크톱 소유자(`desktop_owner`), `mobile:standard`, SSH attach(`ssh_attach`) 세션만 승인할 수 있다. `mobile:readonly` 세션은 `403`으로 거절한다. Slack·GitHub 메시지나 MCP 도구는 승인이 아니다. 승인 두 번은 상태 CAS로 한 번과 같다. 승인자 기록은 요청 본문이 아니라 인증 세션에서 유도하며 `approvedBy`에는 사람이 읽는 라벨(로컬 데스크톱 소유자 `"local-human"`, 모바일 등록 기기 이름 `GET /api/mobile/devices`, SSH attach 라벨; 내부 세션 UUID 노출 금지)을, 판정용 행위자 종류는 추가 열 `approvedByKind`(`desktop_owner` | `mobile_standard` | `ssh_attach`)에 저장하고, 토큰·세션 재검증 실패 시 일반 문자열로 대체하지 않고 `401`/`403`으로 거절한다.
 - **노드 인증(P1).** 페어링으로 `qa:node` 범위의 bearer 세션을 발급하고, 서버가 `qa_nodes` 행과 `session_id`·허용 프로젝트를 묶는다. 노드 id는 요청 본문이 아니라 **세션에서만** 유도한다. 주체 판정은 허용 목록(`mobile:standard`만 소유자, `mobile:readonly`는 읽기, 그 밖은 거절)을 쓰고, `qa:node` 세션은 `/api/qa-node/*`와 `GET /api/health`만 허용한다(WebSocket ticket 차단; 모바일 세션은 `/api/qa-node/*` `403`).
 - **전용 실행 계정.** Mac QA 노드는 claim 전에 개인 SSH 키·`ssh-add` 키·키체인 코드 서명 신원·`gh` 로그인 0건을 확인하고 하나라도 있으면 claim하지 않고 종료한다(K4).
 
@@ -1646,6 +1646,13 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-10, 설계 변경 및 알려진 공백 기록 (모바일 QA 승인자 라벨·종류 분리 및 투영 커밋 SHA 운영 공백, ADR-0035 PR8-QA, 소유자 결정 K1·K2·K3, #681)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§27.2` QA 승인자 기록 형식을 확정했다(K1): `approvedBy`는 요청 본문을 무시하고 인증 세션에서 유도한 사람이 읽는 라벨(로컬 데스크톱 소유자 `"local-human"`, 모바일 등록 기기 이름 `GET /api/mobile/devices`, SSH attach 라벨; 내부 세션 UUID 기록·응답·이벤트 노출 금지)을 저장하고, 판정용 행위자 종류(`desktop_owner` \| `mobile_standard` \| `ssh_attach`)는 추가 전용 마이그레이션 열 `qa_requests.approved_by_kind`(`approvedByKind`)에 분리 저장한다. 세션·토큰 재검증 실패 시 일반 문자열 대체 없이 `401`/`403`으로 닫는다 | iOS 등 기존 클라이언트 화면을 고치지 않고도 사람이 읽는 승인자 라벨을 표시하고, 내부 세션 UUID 노출과 클라이언트 본문 `approvedBy` 위조·재검증 누락 우회를 차단하기 위함(#681, 소유자 결정 K1). `qa_lease_model`·`policy_model` 무변경 반례 0 | `af-desk-db`(`migrations/20261210150000_qa_request_approved_by_kind`, `write.rs`), `af-desk-server`(`auth.rs`, `ssh_attach.rs`, `routes_batch2/mod.rs`, `routes_batch2/automations_github_qa.rs`, `host_adopt.rs`), `r10` 여정 |
+| 2 | **[알려진 공백, K3]** `§27.1`·`§27.2` 투영 커밋 SHA 조회 구현은 서버 `projection.db`에 추적 프로젝트가 있으면 `afRun` 생략 `400 invalid_request`, 투영 `prs[]`에 없는 run(알 수 없는 run 포함) `409 pr_required`, 투영 SHA와 다른 본문 `commitSha` `409 commit_sha_mismatch`, 불완전(`table < 3`)·손상 투영 DB/JSON `500`으로 닫는다. 그러나 Rust 호스트에는 `projection.db` 작성기가 없어(TS 서버 은퇴 `1c2b7368e`에서 삭제) 운영에서는 파일이 없고, `projection.db`가 있어도 추적되지 않는 `projectId`는 같은 호환 경로를 타므로 모든 운영 QA 요청이 본문 `commitSha`를 받는 호환 경로로 통과한다. 따라서 `§27.1`·`§27.2`의 커밋 SHA 집행은 운영에서 아직 이루어지지 않으며 웹 QA 요청 400(ADR-0035 §9.1 넷째 줄)도 미해결이다(`chonamdoo/agentflow-desk#685`) | `§27.1`·`§27.2` 본문 규정을 완화하지 않고 현재 Rust 호스트의 `projection.db` 작성기 부재 및 미추적 프로젝트 호환 경로 공백을 정직하게 기록하고 후속 이슈(`chonamdoo/agentflow-desk#685`)로 추적하기 위함(#681, 소유자 결정 K2·K3) | `af-desk-db`(`projection.rs`, `write.rs`), `af-desk-server`(`routes_batch2/automations_github_qa.rs`, `qa_lease_evidence_session_approver_e2e.rs`), `docs/qa/desk-feature-map.md`(X06·X06b 분리, K2·K3) |
 
 ### 2026-12-10, 설계 변경 (보호 경로 쓰기 API `PUT /api/files` 확장·지정 설정 파일 허용 예외 단일화·읽기 경로 유지, ADR-0035 PR8, 소유자 결정 G1·G2·G3, #649 / #675)
 
