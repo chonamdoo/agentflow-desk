@@ -274,6 +274,39 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     });
   });
 
+  it("keeps skip and never fills run_once_on_wake when editing an existing routine with missing missedPolicy while disabled", async () => {
+    const legacyRoutineWithoutMissedPolicy = {
+      routineId: "rt-missing-policy",
+      name: "누락 정책 없는 기존 루틴",
+      triggerKind: "schedule",
+      precheckStatus: "ok" as const,
+      lastTickResult: "ok",
+      promptMd: "점검",
+      scheduleMode: "interval" as const,
+      timezone: "Asia/Seoul",
+      intervalMinutes: 30,
+    };
+
+    const disabledClient = makeClientWithPr9Capabilities(false);
+    renderWithClient(
+      <RoutineEditor
+        botId="bot-1"
+        routines={[legacyRoutineWithoutMissedPolicy]}
+        bootHold={false}
+        estopActive={false}
+      />,
+      disabledClient,
+    );
+    fireEvent.click(screen.getByTestId("routine-edit-btn-rt-missing-policy"));
+    await waitFor(() => {
+      const select = screen.getByTestId<HTMLSelectElement>("routine-missed-policy-select");
+      expect(select.value).toBe("skip");
+      const values = Array.from(select.options).map((o) => o.value);
+      expect(values).not.toContain("run_once_on_wake");
+      expect(values).toContain("skip");
+    });
+  });
+
   it("hides extended automation guards while preserving overlapPolicy and restores them when enabled", async () => {
     const guards: AutomationGuards = {
       overlapPolicy: "skip-if-running",

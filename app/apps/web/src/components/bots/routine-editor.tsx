@@ -303,7 +303,7 @@ export function RoutineEditor({
       setIntervalValue(routine.intervalMinutes ?? 15);
     }
     setCustomCron(routine.cron ?? "0 9 * * 1-5");
-    setMissedPolicy(routine.missedPolicy ?? defaultMissedPolicy);
+    setMissedPolicy(routine.missedPolicy || defaultMissedPolicy);
     setOverlapPolicy(routine.overlapPolicy ?? "skip");
     setQuietEnabled(Boolean(routine.quietHours));
     setQuietStart(routine.quietHours?.start ?? "22:00");
