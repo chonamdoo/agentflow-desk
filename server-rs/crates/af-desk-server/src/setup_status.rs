@@ -157,7 +157,8 @@ struct SetupCacheInner {
     cached: Option<(Instant, SetupStatus)>,
     ttl: Duration,
     test_env: Option<SetupProbeEnv>,
-    stale_providers: Vec<SupportedProvider>,
+    stale_providers: Vec<(SupportedProvider, u64)>,
+    invalidation_seq: u64,
 }
 
 impl Default for SetupCacheInner {
@@ -167,6 +168,7 @@ impl Default for SetupCacheInner {
             ttl: DEFAULT_CACHE_TTL,
             test_env: None,
             stale_providers: Vec::new(),
+            invalidation_seq: 0,
         }
     }
 }
@@ -200,8 +202,15 @@ impl SetupStatusCache {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !guard.stale_providers.contains(&provider) {
-            guard.stale_providers.push(provider);
+        guard.invalidation_seq += 1;
+        let seq = guard.invalidation_seq;
+        match guard
+            .stale_providers
+            .iter_mut()
+            .find(|(stale, _)| *stale == provider)
+        {
+            Some(entry) => entry.1 = seq,
+            None => guard.stale_providers.push((provider, seq)),
         }
     }
 
@@ -240,15 +249,15 @@ impl SetupStatusCache {
             && !stale.is_empty()
             && let (Some(cached_at), Some(prev)) = (fresh_since, previous.as_ref())
         {
-            let status = refresh_provider_checks(&env, setup_completed, prev, &stale).await;
+            let providers: Vec<SupportedProvider> =
+                stale.iter().map(|(provider, _)| *provider).collect();
+            let status = refresh_provider_checks(&env, setup_completed, prev, &providers).await;
             let mut guard = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.cached = Some((cached_at, status.clone()));
-            guard
-                .stale_providers
-                .retain(|provider| !stale.contains(provider));
+            guard.stale_providers.retain(|entry| !stale.contains(entry));
             return status;
         }
 
@@ -258,9 +267,7 @@ impl SetupStatusCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.cached = Some((Instant::now(), status.clone()));
-        guard
-            .stale_providers
-            .retain(|provider| !stale.contains(provider));
+        guard.stale_providers.retain(|entry| !stale.contains(entry));
         status
     }
 
@@ -326,6 +333,7 @@ async fn refresh_provider_checks(
     let fresh =
         futures_util::future::join_all(providers.iter().map(|provider| provider.probe_setup(env)))
             .await;
+    let refreshed: Vec<String> = fresh.iter().map(|check| check.id.clone()).collect();
     let mut checks = previous.checks.clone();
     for check in fresh {
         if let Some(slot) = checks.iter_mut().find(|slot| slot.id == check.id) {
@@ -333,7 +341,22 @@ async fn refresh_provider_checks(
         }
     }
     let ready = is_setup_ready(&checks);
-    let warnings = build_warnings(&checks, Some(previous));
+    let fresh_warnings = build_warnings(&checks, Some(previous));
+    let warnings = checks
+        .iter()
+        .flat_map(|check| {
+            let source = if refreshed.contains(&check.id) {
+                &fresh_warnings
+            } else {
+                &previous.warnings
+            };
+            source
+                .iter()
+                .filter(|warning| warning.id == check.id)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .collect();
     SetupStatus {
         checked_at: now_iso(),
         setup_completed,

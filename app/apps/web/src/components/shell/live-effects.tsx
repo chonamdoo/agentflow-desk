@@ -65,7 +65,7 @@ export function LiveEffects() {
         env.payload.type === "turn.failed" &&
         env.payload.error.code === "auth_required"
       ) {
-        void queryClient.invalidateQueries({ queryKey: setupKey });
+        void queryClient.invalidateQueries({ queryKey: setupKey, exact: true });
         return;
       }
       if (env.type === "provider.failover") {
