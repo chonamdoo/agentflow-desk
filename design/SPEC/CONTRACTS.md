@@ -1647,12 +1647,12 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ## 변경 기록
 
-### 2026-12-10, 설계 변경 (모바일 QA 승인자 라벨·종류 분리·투영 커밋 SHA fail-closed 강제, ADR-0035 PR8-QA, 소유자 결정 K1·K2, #681)
+### 2026-12-10, 설계 변경 및 알려진 공백 기록 (모바일 QA 승인자 라벨·종류 분리 및 투영 커밋 SHA 운영 공백, ADR-0035 PR8-QA, 소유자 결정 K1·K2·K3, #681)
 
 | # | 무엇을 | 왜 | 닿는 패키지 |
 |---|---|---|---|
 | 1 | `§27.2` QA 승인자 기록 형식을 확정했다(K1): `approvedBy`는 요청 본문을 무시하고 인증 세션에서 유도한 사람이 읽는 라벨(로컬 데스크톱 소유자 `"local-human"`, 모바일 등록 기기 이름 `GET /api/mobile/devices`, SSH attach 라벨; 내부 세션 UUID 기록·응답·이벤트 노출 금지)을 저장하고, 판정용 행위자 종류(`desktop_owner` \| `mobile_standard` \| `ssh_attach`)는 추가 전용 마이그레이션 열 `qa_requests.approved_by_kind`(`approvedByKind`)에 분리 저장한다. 세션·토큰 재검증 실패 시 일반 문자열 대체 없이 `401`/`403`으로 닫는다 | iOS 등 기존 클라이언트 화면을 고치지 않고도 사람이 읽는 승인자 라벨을 표시하고, 내부 세션 UUID 노출과 클라이언트 본문 `approvedBy` 위조·재검증 누락 우회를 차단하기 위함(#681, 소유자 결정 K1). `qa_lease_model`·`policy_model` 무변경 반례 0 | `af-desk-db`(`migrations/20261210150000_qa_request_approved_by_kind`, `write.rs`), `af-desk-server`(`auth.rs`, `ssh_attach.rs`, `routes_batch2/mod.rs`, `routes_batch2/automations_github_qa.rs`, `host_adopt.rs`), `r10` 여정 |
-| 2 | `§27.1`·`§27.2` 투영 커밋 SHA 강제 경계를 닫힌 쪽으로 확정했다: 서버 `projection.db`에 추적 프로젝트가 있으면 `afRun` 생략은 `400 invalid_request`, 투영 `prs[]`에 없는 run(알 수 없는 run 포함)은 `409 pr_required`, 투영 SHA와 다른 본문 `commitSha`는 `409 commit_sha_mismatch`, 불완전(`table < 3`)·손상 투영 DB/JSON은 `500`으로 거절한다. `projection.db` 파일 자체가 부재(`NotFound`)인 격리·스탠드얼 테스트 경로만 기존 본문 SHA 호환을 유지한다 | 투영에 프로젝트가 있는데 모르는 `afRun`이나 누락 `afRun`·손상 투영 DB로 클라이언트 임의 `commitSha`가 통과하던 위조 우회를 닫기 위함(#681, R1 M1) | `af-desk-db`(`projection.rs`, `write.rs`), `af-desk-server`(`routes_batch2/automations_github_qa.rs`, `qa_lease_evidence_session_approver_e2e.rs`), `docs/qa/desk-feature-map.md`(X06·X06b 분리, K2) |
+| 2 | **[알려진 공백, K3]** `§27.1`·`§27.2` 투영 커밋 SHA 조회 구현은 서버 `projection.db`에 추적 프로젝트가 있으면 `afRun` 생략 `400 invalid_request`, 투영 `prs[]`에 없는 run(알 수 없는 run 포함) `409 pr_required`, 투영 SHA와 다른 본문 `commitSha` `409 commit_sha_mismatch`, 불완전(`table < 3`)·손상 투영 DB/JSON `500`으로 닫는다. 그러나 Rust 호스트에는 `projection.db` 작성기가 없어(TS 서버 은퇴 `1c2b7368e`에서 삭제) 운영에서는 파일이 없고, `projection.db`가 있어도 추적되지 않는 `projectId`는 같은 호환 경로를 타므로 모든 운영 QA 요청이 본문 `commitSha`를 받는 호환 경로로 통과한다. 따라서 `§27.1`·`§27.2`의 커밋 SHA 집행은 운영에서 아직 이루어지지 않으며 웹 QA 요청 400(ADR-0035 §9.1 넷째 줄)도 미해결이다(`chonamdoo/agentflow-desk#685`) | `§27.1`·`§27.2` 본문 규정을 완화하지 않고 현재 Rust 호스트의 `projection.db` 작성기 부재 및 미추적 프로젝트 호환 경로 공백을 정직하게 기록하고 후속 이슈(`chonamdoo/agentflow-desk#685`)로 추적하기 위함(#681, 소유자 결정 K2·K3) | `af-desk-db`(`projection.rs`, `write.rs`), `af-desk-server`(`routes_batch2/automations_github_qa.rs`, `qa_lease_evidence_session_approver_e2e.rs`), `docs/qa/desk-feature-map.md`(X06·X06b 분리, K2·K3) |
 
 ### 2026-12-10, 설계 변경 (보호 경로 쓰기 API `PUT /api/files` 확장·지정 설정 파일 허용 예외 단일화·읽기 경로 유지, ADR-0035 PR8, 소유자 결정 G1·G2·G3, #649 / #675)
 
