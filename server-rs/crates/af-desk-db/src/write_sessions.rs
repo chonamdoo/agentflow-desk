@@ -6170,6 +6170,7 @@ mod tests {
             "provider_disabled",
             "model_not_allowed",
             "protected_path",
+            "account_unavailable",
             " auth_required ",
         ] {
             assert!(!super::is_retryable_failure_code(code), "{code}");
