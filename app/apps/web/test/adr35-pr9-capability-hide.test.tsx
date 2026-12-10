@@ -54,12 +54,14 @@ function makeClientWithPr9Capabilities(
   extra?: {
     overrides?: Partial<Record<CapabilityId, CapabilityState>>;
     withMaxEffortProvider?: boolean;
+    providers?: (baseCapabilities: ProviderInfo["capabilities"]) => ProviderInfo[];
     workflowDefaults?: Record<string, AfWorkflowModelDefault>;
   },
 ) {
   const client = createMockClient();
   const origSnapshot = client.getSnapshot.bind(client);
-  let snapshotResolved = false;
+  let resolvedCount = 0;
+  let awaitedCount = 0;
   const getSnapshotSpy = vi.spyOn(client, "getSnapshot").mockImplementation(async () => {
     const snap = await origSnapshot();
     const items: Record<string, CapabilityState> = {
@@ -75,41 +77,43 @@ function makeClientWithPr9Capabilities(
     }
     const firstProvider = snap.runner.providers[0];
     const providers: ProviderInfo[] =
-      extra?.withMaxEffortProvider && firstProvider
-        ? [
-            {
-              ...firstProvider,
-              id: "claude",
-              displayName: "Claude",
-              models: [
-                {
-                  id: "opus",
-                  label: "Opus",
-                  defaultEffort: "max",
-                  efforts: ["low", "medium", "high", "max"],
-                },
-                {
-                  id: "haiku",
-                  label: "Haiku",
-                  efforts: ["low", "medium", "high"],
-                },
-              ],
-            },
-            {
-              ...firstProvider,
-              id: "codex",
-              displayName: "Codex",
-              models: [
-                {
-                  id: "gpt-6.1-sol",
-                  label: "gpt-6.1-sol",
-                  efforts: ["low", "medium", "high", "max"],
-                },
-              ],
-            },
-          ]
-        : snap.runner.providers;
-    snapshotResolved = true;
+      extra?.providers && firstProvider
+        ? extra.providers(firstProvider.capabilities)
+        : extra?.withMaxEffortProvider && firstProvider
+          ? [
+              {
+                ...firstProvider,
+                id: "claude",
+                displayName: "Claude",
+                models: [
+                  {
+                    id: "opus",
+                    label: "Opus",
+                    defaultEffort: "max",
+                    efforts: ["low", "medium", "high", "max"],
+                  },
+                  {
+                    id: "haiku",
+                    label: "Haiku",
+                    efforts: ["low", "medium", "high"],
+                  },
+                ],
+              },
+              {
+                ...firstProvider,
+                id: "codex",
+                displayName: "Codex",
+                models: [
+                  {
+                    id: "gpt-6.1-sol",
+                    label: "gpt-6.1-sol",
+                    efforts: ["low", "medium", "high", "max"],
+                  },
+                ],
+              },
+            ]
+          : snap.runner.providers;
+    resolvedCount += 1;
     return {
       ...snap,
       capabilities: { schema: 1, items },
@@ -129,9 +133,11 @@ function makeClientWithPr9Capabilities(
     client,
     getSnapshotSpy,
     waitLoaded: async () => {
+      const target = awaitedCount + 1;
       await waitFor(() => {
-        expect(snapshotResolved).toBe(true);
+        expect(resolvedCount).toBeGreaterThanOrEqual(target);
       });
+      awaitedCount = resolvedCount;
     },
   };
 }
@@ -199,6 +205,16 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+function GuardedSnapshotHarness() {
+  const { data } = useSnapshot();
+  const caps = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  return (
+    <div data-testid="guarded-seq">
+      {data?.seq}:{caps ? "caps" : "none"}
+    </div>
+  );
+}
+
 describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
   it("preserves mergeGuardedSnapshot seq protection when useOptionalSnapshotData shares snapshotKey", async () => {
     const client = createMockClient();
@@ -212,20 +228,10 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     });
     queryClient.setQueryData(snapshotKey, freshSnap);
 
-    function Harness() {
-      const { data } = useSnapshot();
-      const caps = useOptionalSnapshotData((s) => s.capabilities, undefined);
-      return (
-        <div data-testid="guarded-seq">
-          {data?.seq}:{caps ? "caps" : "none"}
-        </div>
-      );
-    }
-
     render(
       <QueryClientProvider client={queryClient}>
         <ClientProvider client={client}>
-          <Harness />
+          <GuardedSnapshotHarness />
         </ClientProvider>
       </QueryClientProvider>,
     );
@@ -591,6 +597,167 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     });
   });
 
+  it("rejects loose provider: model ids matching core start.rs rules when af.unverified_start_models is disabled", async () => {
+    const secretShapedModel = `claude:${["sk", "ant", "1234567890abcdef"].join("-")}`;
+    const jwtShapedModel = `codex:${["eyJ123456789", "abcdefghij12", "klmnopqrst34-1"].join(".")}`;
+    const validProviderModels = [
+      "claude:claude-opus-5-5",
+      "codex:gpt-5.4-mini",
+      "codex:gpt-5_1-mini",
+    ];
+    const invalidProviderModels = [
+      "claude:-leading-1",
+      "claude:.leading-1",
+      "claude:_leading-1",
+      "claude:bad id-1",
+      "claude:foo:bar-1",
+      "claude:bad/model-1",
+      "claude:bad-1!",
+      "claude:모델-1",
+      "claude:a-",
+      `claude:m-${"1".repeat(127)}`,
+      "claude:opus",
+      "other:model-1",
+      secretShapedModel,
+      jwtShapedModel,
+    ];
+
+    const disabled = makeClientWithPr9Capabilities(false, {
+      providers: (baseCaps) => [
+        {
+          id: "claude",
+          displayName: "Claude",
+          capabilities: baseCaps,
+          models: [
+            ...validProviderModels
+              .filter((id) => id.startsWith("claude:"))
+              .map((id) => ({ id, label: id, efforts: ["high" as const] })),
+            ...invalidProviderModels
+              .filter((id) => !id.startsWith("codex:"))
+              .map((id) => ({ id, label: id, efforts: ["high" as const] })),
+          ],
+        },
+        {
+          id: "codex",
+          displayName: "Codex",
+          capabilities: baseCaps,
+          models: [
+            ...validProviderModels
+              .filter((id) => id.startsWith("codex:"))
+              .map((id) => ({ id, label: id, efforts: ["high" as const] })),
+            ...invalidProviderModels
+              .filter((id) => id.startsWith("codex:"))
+              .map((id) => ({ id, label: id, efforts: ["high" as const] })),
+          ],
+        },
+      ],
+    });
+    vi.spyOn(disabled.client, "listAfCompositions").mockResolvedValue(
+      makeCompositionListResponse(),
+    );
+
+    renderWithClient(
+      <AfStartDialog
+        projectId="proj-1"
+        card={null}
+        busy={false}
+        onOpenChange={() => {}}
+        executeAf={async () => true}
+      />,
+      disabled.client,
+    );
+    await disabled.waitLoaded();
+
+    const modelSelect = await screen.findByTestId<HTMLSelectElement>("af-task-model-select");
+    const claudeValues = Array.from(modelSelect.options).map((o) => o.value);
+    expect(claudeValues).toContain("claude:claude-opus-5-5");
+    for (const invalid of invalidProviderModels.filter((id) => !id.startsWith("codex:"))) {
+      expect(claudeValues).not.toContain(invalid);
+    }
+
+    fireEvent.change(screen.getByTestId("af-task-provider-select"), {
+      target: { value: "codex" },
+    });
+    await waitFor(() => {
+      const codexValues = Array.from(modelSelect.options).map((o) => o.value);
+      expect(codexValues).toContain("codex:gpt-5.4-mini");
+      expect(codexValues).toContain("codex:gpt-5_1-mini");
+      expect(codexValues).not.toContain(jwtShapedModel);
+    });
+  });
+
+  it("does not pre-select or re-expose stored rejected workflow defaults when af.stage_models is enabled and af.unverified_start_models is disabled", async () => {
+    const mixed = makeClientWithPr9Capabilities(false, {
+      withMaxEffortProvider: true,
+      overrides: {
+        "af.stage_models": { state: "available" },
+        "af.unverified_start_models": { state: "unavailable", reason: "disabled" },
+      },
+      workflowDefaults: {
+        "core-stage1": { provider: "claude", model: "haiku", effort: "high" },
+        bugfix: { provider: "codex", model: "gpt-6.1-sol", effort: "medium" },
+        refactor: { provider: "claude", model: "claude:bad id-1", effort: "high" },
+      },
+    });
+    vi.spyOn(mixed.client, "listAfCompositions").mockResolvedValue(makeCompositionListResponse());
+    const updateSettingsSpy = vi.spyOn(mixed.client, "updateSettings");
+    const executeAf = vi.fn(async () => true);
+
+    renderWithClient(
+      <AfStartDialog
+        projectId="proj-1"
+        card={null}
+        busy={false}
+        onOpenChange={() => {}}
+        executeAf={executeAf}
+      />,
+      mixed.client,
+    );
+    await mixed.waitLoaded();
+
+    const modelSelect = await screen.findByTestId<HTMLSelectElement>("af-task-model-select");
+    await waitFor(() => {
+      expect(modelSelect.value).toBe("");
+      const options = Array.from(modelSelect.options).map((o) => o.value);
+      expect(options).not.toContain("haiku");
+      expect(options).toContain("opus");
+    });
+    expect(screen.getByTestId<HTMLSelectElement>("af-task-effort-select").disabled).toBe(true);
+    expect(screen.getByTestId("af-start-flow-badge-core-stage1").textContent).toBe("Claude");
+    expect(screen.getByTestId("af-start-flow-badge-bugfix").textContent).toBe("Codex");
+    expect(screen.getByTestId("af-start-flow-badge-refactor").textContent).toBe("Claude");
+
+    fireEvent.change(screen.getByTestId("af-task-title-input"), { target: { value: "Safe run" } });
+    fireEvent.change(screen.getByTestId("af-task-desc-input"), {
+      target: { value: "Do not submit rejected default" },
+    });
+    fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
+    await waitFor(() => {
+      expect(executeAf).toHaveBeenCalledWith(
+        "start",
+        expect.not.objectContaining({ model: expect.anything() }),
+        "작업을 시작했습니다.",
+      );
+    });
+
+    fireEvent.click(screen.getByTestId("af-start-flow-chip-bugfix"));
+    await waitFor(() => {
+      expect(screen.getByTestId<HTMLSelectElement>("af-task-provider-select").value).toBe("codex");
+      expect(modelSelect.value).toBe("");
+      const options = Array.from(modelSelect.options).map((o) => o.value);
+      expect(options).not.toContain("gpt-6.1-sol");
+    });
+
+    fireEvent.click(screen.getByTestId("af-start-flow-chip-refactor"));
+    await waitFor(() => {
+      expect(modelSelect.value).toBe("");
+      const options = Array.from(modelSelect.options).map((o) => o.value);
+      expect(options).not.toContain("claude:bad id-1");
+    });
+
+    expect(updateSettingsSpy).not.toHaveBeenCalled();
+  });
+
   it("hides stage model summary when af.stage_models is disabled and clamps max effort in AfWorkflowDialog when af.effort_max is independently disabled", async () => {
     const disabled = makeClientWithPr9Capabilities(false, {
       withMaxEffortProvider: true,
@@ -620,9 +787,10 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     vi.spyOn(stageOnly.client, "listAfCompositions").mockResolvedValue(
       makeCompositionListResponse(),
     );
+    const baseSnap = await createMockClient().getSnapshot();
     const updateSpy = vi
       .spyOn(stageOnly.client, "updateSettings")
-      .mockResolvedValue((await stageOnly.client.getSnapshot()).settings);
+      .mockResolvedValue(baseSnap.settings);
     const stageOnlyView = renderWithClient(
       <AfWorkflowDialog projectId="proj-1" open onOpenChange={() => {}} />,
       stageOnly.client,
@@ -717,6 +885,19 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     expect(await screen.findByTestId("settings-utility-model-section")).toBeTruthy();
     const enabledRail = await screen.findByTestId("settings-rail");
     expect(enabledRail.textContent).toContain("유틸리티 모델");
+    const enabledPicker = screen.getByTestId<HTMLSelectElement>("settings-section-picker");
+    expect(Array.from(enabledPicker.options).map((o) => o.value)).toContain("utility");
     enabledPage.unmount();
+
+    useUiStore.getState().setPaletteOpen(true);
+    const enabledPalette = renderWithClient(<CommandPalette />, enabled.client, {
+      withRouter: true,
+    });
+    await enabled.waitLoaded();
+    expect(await screen.findByText(/설정: 일반/)).toBeTruthy();
+    expect(await screen.findByText(/유틸리티 모델/)).toBeTruthy();
+    enabledPalette.unmount();
+    expect(disabled.getSnapshotSpy).toHaveBeenCalledTimes(3);
+    expect(enabled.getSnapshotSpy).toHaveBeenCalledTimes(2);
   });
 });

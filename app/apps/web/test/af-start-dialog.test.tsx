@@ -7,7 +7,11 @@ import {
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfCardList } from "@/components/af/af-card-list";
-import { AfStartDialog, resolveAfProviderModels } from "@/components/af/af-start-dialog";
+import {
+  AfStartDialog,
+  isAfStartAcceptedModel,
+  resolveAfProviderModels,
+} from "@/components/af/af-start-dialog";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { renderWithClient } from "./utils";
@@ -483,5 +487,47 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
         "작업을 시작했습니다.",
       );
     });
+  });
+
+  it("validates provider: model ids with exact core af-cli start.rs constraints", () => {
+    expect(isAfStartAcceptedModel("opus")).toBe(true);
+    expect(isAfStartAcceptedModel("claude-sonnet-5-5")).toBe(true);
+    expect(isAfStartAcceptedModel("claude:a-1")).toBe(true);
+    expect(isAfStartAcceptedModel("claude:claude-opus-5-5")).toBe(true);
+    expect(isAfStartAcceptedModel("codex:gpt-5.4-mini")).toBe(true);
+    expect(isAfStartAcceptedModel("codex:gpt-5_1-mini")).toBe(true);
+    expect(isAfStartAcceptedModel(`claude:m-${"1".repeat(126)}`)).toBe(true);
+
+    expect(isAfStartAcceptedModel("")).toBe(false);
+    expect(isAfStartAcceptedModel("default")).toBe(false);
+    expect(isAfStartAcceptedModel("haiku")).toBe(false);
+    expect(isAfStartAcceptedModel("gpt-6.1-sol")).toBe(false);
+    expect(isAfStartAcceptedModel("other:gpt-5-1")).toBe(false);
+    expect(isAfStartAcceptedModel("claude:a-")).toBe(false);
+    expect(isAfStartAcceptedModel("claude:a1")).toBe(false);
+    expect(isAfStartAcceptedModel("claude:no-digits")).toBe(false);
+    expect(isAfStartAcceptedModel("claude:12345")).toBe(false);
+    expect(isAfStartAcceptedModel("claude:-bad-1")).toBe(false);
+    expect(isAfStartAcceptedModel("claude:.bad-1")).toBe(false);
+    expect(isAfStartAcceptedModel("claude:_bad-1")).toBe(false);
+    expect(isAfStartAcceptedModel("claude:bad id-1")).toBe(false);
+    expect(isAfStartAcceptedModel("claude:foo:bar-1")).toBe(false);
+    expect(isAfStartAcceptedModel("claude:bad/model-1")).toBe(false);
+    expect(isAfStartAcceptedModel("claude:bad-1!")).toBe(false);
+    expect(isAfStartAcceptedModel("codex:모델-1")).toBe(false);
+    expect(isAfStartAcceptedModel(`claude:m-${"1".repeat(127)}`)).toBe(false);
+    expect(isAfStartAcceptedModel("claude:opus")).toBe(false);
+    expect(isAfStartAcceptedModel(`claude:${["sk", "ant", "1234567890abcdef"].join("-")}`)).toBe(
+      false,
+    );
+    expect(
+      isAfStartAcceptedModel(`codex:${["ghp", "1234567890abcdefghij1234567890"].join("_")}-1`),
+    ).toBe(false);
+    expect(isAfStartAcceptedModel(`claude:${["AKIA", "1234567890ABCDEF"].join("")}-1`)).toBe(false);
+    expect(
+      isAfStartAcceptedModel(
+        `codex:${["eyJ123456789", "abcdefghij12", "klmnopqrst34-1"].join(".")}`,
+      ),
+    ).toBe(false);
   });
 });
