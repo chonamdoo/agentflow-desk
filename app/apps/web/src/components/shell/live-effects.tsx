@@ -1,4 +1,9 @@
-import type { InboxItem, Snapshot, UiLanguage } from "@codeden/contracts";
+import {
+  type InboxItem,
+  isAgentEnvelope,
+  type Snapshot,
+  type UiLanguage,
+} from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef } from "react";
@@ -12,7 +17,7 @@ import {
   UPDATE_TOAST_MS,
 } from "@/lib/attention/updates";
 import { platform } from "@/lib/platform";
-import { snapshotKey, useSnapshot } from "@/lib/queries";
+import { setupKey, snapshotKey, useSnapshot } from "@/lib/queries";
 import { onLiveEvent } from "@/lib/realtime";
 import { startReadAloud } from "@/lib/voice/read-aloud";
 import { useLocaleStore } from "@/stores/locale";
@@ -55,6 +60,14 @@ export function LiveEffects() {
 
   useEffect(() => {
     return onLiveEvent((env) => {
+      if (
+        isAgentEnvelope(env) &&
+        env.payload.type === "turn.failed" &&
+        env.payload.error.code === "auth_required"
+      ) {
+        void queryClient.invalidateQueries({ queryKey: setupKey });
+        return;
+      }
       if (env.type === "provider.failover") {
         const view = describeProviderFailover(env.payload);
         const show = view.tone === "warning" ? toast.warning : toast.info;
