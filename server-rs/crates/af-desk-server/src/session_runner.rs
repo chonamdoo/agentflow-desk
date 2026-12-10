@@ -10140,6 +10140,10 @@ mod tests {
                     "gpt-6.0",
                     "-c",
                     "model_reasoning_effort=extreme_v2-tier",
+                    "--sandbox",
+                    "read-only",
+                    "-c",
+                    "approval_policy=\"never\"",
                     "ship",
                 ],
             )
@@ -10158,7 +10162,15 @@ mod tests {
             with_slice(
                 &["exec", "--json", "--skip-git-repo-check"],
                 CODEX_SESSION_ISOLATION_ARGS,
-                &["-m", "gpt-6.0", "ship"],
+                &[
+                    "-m",
+                    "gpt-6.0",
+                    "--sandbox",
+                    "read-only",
+                    "-c",
+                    "approval_policy=\"never\"",
+                    "ship",
+                ],
             )
         );
     }
@@ -10209,7 +10221,15 @@ mod tests {
             with_slice(
                 &["exec", "--json", "--skip-git-repo-check"],
                 CODEX_SESSION_ISOLATION_ARGS,
-                &["-c", "model_reasoning_effort=high", "fix"],
+                &[
+                    "-c",
+                    "model_reasoning_effort=high",
+                    "--sandbox",
+                    "read-only",
+                    "-c",
+                    "approval_policy=\"never\"",
+                    "fix",
+                ],
             )
         );
 
@@ -10231,6 +10251,10 @@ mod tests {
                     "gpt-5.4",
                     "-c",
                     "model_reasoning_effort=xhigh",
+                    "-c",
+                    "sandbox_mode=\"read-only\"",
+                    "-c",
+                    "approval_policy=\"never\"",
                     "ship it",
                 ],
             )
@@ -10254,6 +10278,10 @@ mod tests {
                     "gpt-5.4",
                     "-c",
                     "model_reasoning_effort=ultra",
+                    "--sandbox",
+                    "read-only",
+                    "-c",
+                    "approval_policy=\"never\"",
                     "deep task",
                 ],
             )
@@ -10490,7 +10518,15 @@ mod tests {
             with_slice(
                 &["exec", "--json", "--skip-git-repo-check"],
                 CODEX_SESSION_ISOLATION_ARGS,
-                &["-m", "gpt-5.4", expected_prefixed.as_str()],
+                &[
+                    "-m",
+                    "gpt-5.4",
+                    "--sandbox",
+                    "read-only",
+                    "-c",
+                    "approval_policy=\"never\"",
+                    expected_prefixed.as_str(),
+                ],
             )
         );
 
@@ -10511,7 +10547,15 @@ mod tests {
             with_slice(
                 &["exec", "resume", "th-42", "--json", "--skip-git-repo-check"],
                 CODEX_SESSION_ISOLATION_ARGS,
-                &["-m", "gpt-5.4", "후속 질문"],
+                &[
+                    "-m",
+                    "gpt-5.4",
+                    "-c",
+                    "sandbox_mode=\"read-only\"",
+                    "-c",
+                    "approval_policy=\"never\"",
+                    "후속 질문",
+                ],
             )
         );
 
@@ -10613,15 +10657,14 @@ mod tests {
                 "plugins={}",
                 "-c",
                 r#"skills.config=[{name="ego-browser",enabled=false},{name="orchestration",enabled=false},{name="herdr",enabled=false}]"#,
+                "--sandbox",
+                "read-only",
+                "-c",
+                "approval_policy=\"never\"",
                 "inspect repo",
             ]
         );
-        assert!(
-            !codex
-                .args
-                .iter()
-                .any(|arg| arg == "--sandbox" || arg == "--ephemeral")
-        );
+        assert!(!codex.args.iter().any(|arg| arg == "--ephemeral"));
 
         let expected_ask_settings = serde_json::json!({
             "permissions": {
@@ -10713,6 +10756,10 @@ mod tests {
                     "gpt-5.4",
                     "-c",
                     "model_reasoning_effort=max",
+                    "--sandbox",
+                    "read-only",
+                    "-c",
+                    "approval_policy=\"never\"",
                     "run work",
                 ],
             )

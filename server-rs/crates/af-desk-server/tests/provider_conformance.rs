@@ -567,16 +567,37 @@ fn assert_provider_permission_flags(
                     );
                 }
                 ToolProfile::WriteWorker => {
-                    assert!(
-                        !spec
-                            .args
+                    let expect_read_only = policy == TurnPermissionPolicy::Supervised;
+                    assert_eq!(
+                        spec.args
                             .windows(2)
-                            .any(|w| w == ["--sandbox", "read-only"])
+                            .any(|w| w == ["--sandbox", "read-only"]),
+                        expect_read_only
                     );
                 }
             }
             match policy {
-                TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::Supervised => {
+                TurnPermissionPolicy::ReadOnly => {
+                    assert!(
+                        !spec
+                            .args
+                            .iter()
+                            .any(|a| a == "--dangerously-bypass-approvals-and-sandbox")
+                    );
+                    assert!(
+                        !spec
+                            .args
+                            .iter()
+                            .any(|a| a.contains("sandbox_mode=\"workspace-write\""))
+                    );
+                }
+                TurnPermissionPolicy::Supervised => {
+                    assert!(
+                        spec.args
+                            .windows(2)
+                            .any(|w| w == ["--sandbox", "read-only"])
+                    );
+                    assert!(spec.args.iter().any(|a| a == "approval_policy=\"never\""));
                     assert!(
                         !spec
                             .args
