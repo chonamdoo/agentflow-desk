@@ -1640,12 +1640,20 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ### 30.6 거절, 보호 경로, 자동화 (`P6`, `P7`, `P8`)
 
 - **봇 워크플로의 사람 승인 단계.** 본문 `{"approved": false}`는 그 단계를 `rejected`로 기록하고 다음 단계를 실행하지 않는다(다음 단계의 실행 기록 0행). `approved`가 없는 본문은 400이다.
-- **보호 경로.** 이름이 `.git`, `.agent-flow`인 경로 구성요소의 아래와 자격 증명 디렉터리(`.ssh`, `.aws`, 프로바이더 로그인 디렉터리)다. 판정은 `..`과 심볼릭 링크를 해소한 경로로 한다. 쓰기 대상이 보호 경로인 실행 시작 요청은 `protected_path`로 거부한다. 설정 파일 쓰기 API(`PUT /api/agent-config/file`)는 보호 경로를 기존 코드 `forbidden_file`(403)로 거부하고 파일을 만들거나 바꾸지 않는다.
+- **보호 경로.** 이름이 `.git`, `.agent-flow`인 경로 구성요소의 아래와 자격 증명 디렉터리(`.ssh`, `.aws`, 프로바이더 로그인 디렉터리)다. 판정은 `..`과 심볼릭 링크를 해소한 경로로 한다. 쓰기 대상이 보호 경로인 실행 시작 요청은 `protected_path`로 거부한다. 설정 파일 쓰기 API(`PUT /api/agent-config/file`, `PUT /api/files`)는 보호 경로를 기존 코드 `forbidden_file`(403)로 거부하고 파일·백업을 만들거나 바꾸지 않는다. 단, `agent-config`가 지정 루트의 지정 설정 파일(`agentflow` 루트의 `.agent-flow/INSTRUCTIONS.md` 등, `home`·`claude`·`codex`·`auto_memory` 루트의 기존 편집 대상)을 쓰는 것은 허용하며, 이 허용 예외 판정은 정책 모듈 한 곳(`af-protocol`)에만 둔다(호출 쪽에 별도 예외 매개변수를 두지 않는다). `.git`·`.ssh`·`.aws`·프로바이더 로그인 토큰과 자격 증명 파일은 어느 루트에서도 계속 금지한다. 읽기 경로(`GET /api/files`, `GET /api/agent-config/file`, `GET /api/artifacts`)는 쓰기 보호 경로 정책의 범위 밖이며 기존 읽기 규칙을 유지한다.
 - **자동화.** 자동화 실행은 실행 지점이다. 수동 실행(`run`)과 일정·이벤트 실행 모두 §30.2의 판정을 거치고, 요청 모델을 §30.4대로 해석해 프로바이더에 넘긴다. 무인 실행이므로 §30.5의 무인 층을 적용한다.
 
 ---
 
 ## 변경 기록
+
+### 2026-12-10, 설계 변경 (보호 경로 쓰기 API `PUT /api/files` 확장·지정 설정 파일 허용 예외 단일화·읽기 경로 유지, ADR-0035 PR8, 소유자 결정 G1·G2·G3, #649 / #675)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§30.6` "보호 경로"의 설정 파일 쓰기 API 범위에 `PUT /api/files`를 추가해 `PUT /api/agent-config/file`과 같은 정책 모듈 단일 함수로 보호 경로를 `forbidden_file`(403) 거부하고 파일·백업을 만들거나 바꾸지 않게 했다(G1) | `PUT /api/files`가 정책 모듈 판정을 거치지 않아 프로젝트 루트에서 `.git/config`, `.git/hooks/*`, `.agent-flow/*`, 심볼릭 링크로 `.git`을 가리키는 경로 덮어쓰기를 허용하던 우회를 닫기 위함(#649 / #675, 소유자 결정 G1). `policy_model` 무변경 반례 0(입력 75,497,522, 변이 22/22) | `af-protocol`, `af-desk-server`(`routes_batch2/projects_settings.rs`, `policy_shadow.rs`), `r09` 여정 |
+| 2 | `§30.6`에 `agent-config` 지정 루트의 지정 설정 파일(`agentflow` 루트의 `.agent-flow/INSTRUCTIONS.md` 등, `home`·`claude`·`codex`·`auto_memory` 루트의 기존 편집 대상) 쓰기 허용을 명시하고, 이 허용 예외 목록과 판정을 정책 모듈(`af-protocol`) 한 곳으로 단일화했다(호출 쪽 `exempt_login_dir` 예외 매개변수 제거; `.git`·`.ssh`·`.aws`·자격 증명 파일은 계속 금지)(G2) | 기존 설정 파일 편집 기능과 `tests/agent_config_unified_api.rs`를 유지하면서 호출 쪽마다 예외를 흩어 놓아 정책 우회가 생기는 구조를 없애기 위함(#649 / #675, 소유자 결정 G2) | `af-protocol`, `af-desk-server`(`policy_shadow.rs`, `routes_batch2/network_mobile_config.rs`, `routes_batch2/projects_settings.rs`) |
+| 3 | `§30.6`에 읽기 경로(`GET /api/files`, `GET /api/agent-config/file`, `GET /api/artifacts`)가 쓰기 보호 경로 정책의 범위 밖이며 기존 `main` 읽기 규칙(`.git/**` 읽기 200, 산출물 `..` 400, 로그인 디렉터리 안 프로젝트 읽기, 기존 `[".agent-flow",".ssh",".aws"]` 읽기 금지)을 유지함을 명시했다(G3) | 계약에 없는 읽기 API 사용자 가시 응답 코드 변경(`200→403`, `400→403`)을 되돌려 기존 읽기 호환을 보존하기 위함(#649 / #675, 소유자 결정 G3) | `af-desk-server`(`features/read_api/system_fs.rs`, `routes_batch2/network_mobile_config.rs`) |
 
 ### 2026-12-10, 설계 변경 (무인 실행 소유자 설정 존중·외부 MCP 정책 연동·소유자 전용 권한/블랙박스 설정 키 확정, ADR-0035 PR7, 소유자 결정 D1·D2·D3, #649 / #671)
 
