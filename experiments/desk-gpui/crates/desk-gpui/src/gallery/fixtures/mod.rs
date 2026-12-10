@@ -53,6 +53,9 @@ pub mod workbench_git_pane;
 pub mod workflow_modal;
 pub mod workflow_progress;
 
+use desk_protocol::{
+    CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState, CapabilityUnavailableReason,
+};
 use gpui::{
     AnyElement, Div, FontWeight, IntoElement, ParentElement, ScrollHandle, Styled, div, px, rgb,
     rgba,
@@ -60,6 +63,41 @@ use gpui::{
 
 use crate::theme::{ThemeMode, ThemePalette, radius, space, type_scale};
 use crate::ui_components::render_centered_block_scroll_viewport;
+
+pub(super) fn all_available_caps() -> Capabilities {
+    Capabilities {
+        schema: CAPABILITIES_SCHEMA,
+        items: CapabilityId::ALL
+            .iter()
+            .map(|id| (id.id().to_string(), CapabilityState::Available))
+            .collect(),
+    }
+}
+
+pub(super) fn adr35_section5_disabled_caps() -> Capabilities {
+    let mut caps = all_available_caps();
+    for id in [
+        CapabilityId::BotsWorkflowHandoffSteps,
+        CapabilityId::BotsWorkflowTriggersSkills,
+        CapabilityId::BotsRoutineRunOnceOnWake,
+        CapabilityId::AutomationsExtendedGuards,
+        CapabilityId::AfStageModels,
+        CapabilityId::AfParallelReview,
+        CapabilityId::AfEffortMax,
+        CapabilityId::AfUnverifiedStartModels,
+        CapabilityId::SessionsPrFeedback,
+        CapabilityId::SettingsUtilityModel,
+        CapabilityId::ChannelsWebhookBotWake,
+    ] {
+        caps.items.insert(
+            id.id().to_string(),
+            CapabilityState::Unavailable {
+                reason: CapabilityUnavailableReason::Disabled,
+            },
+        );
+    }
+    caps
+}
 
 pub(super) fn sv(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()

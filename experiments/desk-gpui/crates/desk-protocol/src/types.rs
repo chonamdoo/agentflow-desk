@@ -48,6 +48,33 @@ where
     }))
 }
 
+pub fn resolve_capability_state(
+    caps: Option<&Capabilities>,
+    id: CapabilityId,
+) -> Option<CapabilityState> {
+    let caps = caps?;
+    if caps.schema != CAPABILITIES_SCHEMA {
+        return Some(CapabilityState::Unavailable {
+            reason: CapabilityUnavailableReason::NotBuilt,
+        });
+    }
+    Some(
+        caps.items
+            .get(id.id())
+            .copied()
+            .unwrap_or(CapabilityState::Unavailable {
+                reason: CapabilityUnavailableReason::NotBuilt,
+            }),
+    )
+}
+
+pub fn is_capability_available(caps: Option<&Capabilities>, id: CapabilityId) -> bool {
+    matches!(
+        resolve_capability_state(caps, id),
+        Some(CapabilityState::Available)
+    )
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotFeatures {
@@ -1348,5 +1375,58 @@ mod tests {
         assert_eq!(caps.items.get("future.state"), Some(&unknown));
         assert_eq!(caps.items.get("future.reason"), Some(&unknown));
         assert_eq!(caps.items.get("bad.entry"), Some(&unknown));
+    }
+
+    #[test]
+    fn capability_availability_fails_closed_when_missing_disabled_or_unknown_schema() {
+        use std::collections::BTreeMap;
+
+        assert!(!is_capability_available(None, CapabilityId::AfStageModels));
+        assert_eq!(
+            resolve_capability_state(None, CapabilityId::AfStageModels),
+            None
+        );
+
+        let disabled = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([(
+                CapabilityId::AfStageModels.id().to_string(),
+                CapabilityState::Unavailable {
+                    reason: CapabilityUnavailableReason::Disabled,
+                },
+            )]),
+        };
+        assert!(!is_capability_available(
+            Some(&disabled),
+            CapabilityId::AfStageModels
+        ));
+        assert!(!is_capability_available(
+            Some(&disabled),
+            CapabilityId::AfParallelReview
+        ));
+
+        let wrong_schema = Capabilities {
+            schema: CAPABILITIES_SCHEMA + 1,
+            items: BTreeMap::from([(
+                CapabilityId::AfStageModels.id().to_string(),
+                CapabilityState::Available,
+            )]),
+        };
+        assert!(!is_capability_available(
+            Some(&wrong_schema),
+            CapabilityId::AfStageModels
+        ));
+
+        let enabled = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([(
+                CapabilityId::AfStageModels.id().to_string(),
+                CapabilityState::Available,
+            )]),
+        };
+        assert!(is_capability_available(
+            Some(&enabled),
+            CapabilityId::AfStageModels
+        ));
     }
 }

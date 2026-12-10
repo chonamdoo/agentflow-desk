@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
     AfCompositionItem, AfCompositionListResponse, AfCompositionSource, AfStartRunOutcome,
-    AfStartRunRequest, ProviderRegistry,
+    AfStartRunRequest, Capabilities, CapabilityId, ProviderRegistry, is_capability_available,
 };
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
@@ -24,8 +24,9 @@ use crate::theme::{
 use super::af_workflow_codec::{
     AfStageKind, AfWorkflowModelDefault, StartRefusalActionKind, StartRefusalBannerKo,
     af_provider_display_name, available_af_efforts_for_model, builtin_flow_label_ko,
-    clamp_af_effort_for_model, format_start_refusal_ko, lookup_workflow_default,
-    normalize_af_provider_id, parse_v2_composition_yaml, resolve_af_models_for_provider,
+    clamp_af_effort_for_model, filter_af_efforts, filter_af_start_models, format_start_refusal_ko,
+    lookup_workflow_default, normalize_af_provider_id, parse_v2_composition_yaml,
+    resolve_af_models_for_provider,
 };
 use super::review_slots_panel::render_preflight_banner;
 
@@ -147,11 +148,41 @@ pub struct AfStartModalState {
     pub diagnostics_open: bool,
     pub review_status: Option<desk_protocol::AfReviewStatusResponse>,
     pub review_preflight: Option<desk_protocol::AfReviewPreflightSummary>,
+    pub capabilities: Option<Capabilities>,
 }
 
 impl AfStartModalState {
     pub fn set_registry(&mut self, registry: ProviderRegistry) {
         self.registry = registry;
+    }
+
+    pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>) {
+        self.capabilities = capabilities;
+        if self.model_source != AfStartModelSource::ManualOverride {
+            self.apply_workflow_default_for_selected();
+        }
+        if !self.effort_max_available() && self.selected_effort.as_deref() == Some("max") {
+            self.selected_effort = None;
+        }
+    }
+
+    pub fn stage_models_available(&self) -> bool {
+        is_capability_available(self.capabilities.as_ref(), CapabilityId::AfStageModels)
+    }
+
+    pub fn parallel_review_available(&self) -> bool {
+        is_capability_available(self.capabilities.as_ref(), CapabilityId::AfParallelReview)
+    }
+
+    pub fn effort_max_available(&self) -> bool {
+        is_capability_available(self.capabilities.as_ref(), CapabilityId::AfEffortMax)
+    }
+
+    pub fn unverified_start_models_available(&self) -> bool {
+        is_capability_available(
+            self.capabilities.as_ref(),
+            CapabilityId::AfUnverifiedStartModels,
+        )
     }
 
     pub fn reset_for_project(
@@ -191,13 +222,19 @@ impl AfStartModalState {
             &self.picker_providers,
         );
         if let Some(current_effort) = self.selected_effort.as_deref() {
-            self.selected_effort = clamp_af_effort_for_model(
+            let clamped = clamp_af_effort_for_model(
                 &self.registry,
                 &self.picker_providers,
                 &wire,
                 self.selected_model.as_deref(),
                 Some(current_effort),
             );
+            self.selected_effort =
+                if !self.effort_max_available() && clamped.as_deref() == Some("max") {
+                    None
+                } else {
+                    clamped
+                };
         }
     }
 
@@ -214,6 +251,13 @@ impl AfStartModalState {
     }
 
     pub fn apply_workflow_default_for_selected(&mut self) {
+        if !self.stage_models_available() {
+            self.provider_choice = AfStartProviderChoice::FollowDefault;
+            self.selected_model = None;
+            self.selected_effort = None;
+            self.model_source = AfStartModelSource::None;
+            return;
+        }
         let saved =
             lookup_workflow_default(&self.workflow_defaults, &self.selected_selector).cloned();
         if let Some(def) = saved.filter(|d| !d.is_empty()) {
@@ -230,13 +274,19 @@ impl AfStartModalState {
                 &self.default_provider,
                 &self.picker_providers,
             );
-            self.selected_effort = clamp_af_effort_for_model(
+            let clamped = clamp_af_effort_for_model(
                 &self.registry,
                 &self.picker_providers,
                 &wire,
                 self.selected_model.as_deref(),
                 def.effort.as_deref(),
             );
+            self.selected_effort =
+                if !self.effort_max_available() && clamped.as_deref() == Some("max") {
+                    None
+                } else {
+                    clamped
+                };
             self.model_source = AfStartModelSource::WorkflowDefault;
         } else {
             self.provider_choice = AfStartProviderChoice::FollowDefault;
@@ -292,7 +342,10 @@ impl AfStartModalState {
             &self.default_provider,
             &self.picker_providers,
         );
-        resolve_af_models_for_provider(&self.registry, &self.picker_providers, &wire)
+        filter_af_start_models(
+            resolve_af_models_for_provider(&self.registry, &self.picker_providers, &wire),
+            self.unverified_start_models_available(),
+        )
     }
 
     pub fn available_efforts(&self) -> Vec<String> {
@@ -301,11 +354,14 @@ impl AfStartModalState {
             &self.default_provider,
             &self.picker_providers,
         );
-        available_af_efforts_for_model(
-            &self.registry,
-            &self.picker_providers,
-            &wire,
-            self.selected_model.as_deref(),
+        filter_af_efforts(
+            available_af_efforts_for_model(
+                &self.registry,
+                &self.picker_providers,
+                &wire,
+                self.selected_model.as_deref(),
+            ),
+            self.effort_max_available(),
         )
     }
 
@@ -335,13 +391,19 @@ impl AfStartModalState {
             &self.picker_providers,
         );
         if let Some(current_effort) = self.selected_effort.as_deref() {
-            self.selected_effort = clamp_af_effort_for_model(
+            let clamped = clamp_af_effort_for_model(
                 &self.registry,
                 &self.picker_providers,
                 &wire,
                 self.selected_model.as_deref(),
                 Some(current_effort),
             );
+            self.selected_effort =
+                if !self.effort_max_available() && clamped.as_deref() == Some("max") {
+                    None
+                } else {
+                    clamped
+                };
         }
     }
 
@@ -356,13 +418,20 @@ impl AfStartModalState {
             &self.default_provider,
             &self.picker_providers,
         );
-        self.selected_effort = clamp_af_effort_for_model(
+        let requested = effort.filter(|e| self.effort_max_available() || e.trim() != "max");
+        let clamped = clamp_af_effort_for_model(
             &self.registry,
             &self.picker_providers,
             &wire,
             self.selected_model.as_deref(),
-            effort.as_deref(),
+            requested.as_deref(),
         );
+        self.selected_effort = if !self.effort_max_available() && clamped.as_deref() == Some("max")
+        {
+            None
+        } else {
+            clamped
+        };
     }
 
     pub fn apply_compositions(&mut self, resp: AfCompositionListResponse) {
@@ -460,7 +529,7 @@ impl AfStartModalState {
                 self.selected_effort
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty()),
+                    .filter(|s| !s.is_empty() && (self.effort_max_available() || *s != "max")),
             )
             .map(|e| format!("worker={e}"));
         let wire_provider = self.provider_choice.resolve_wire_provider(
@@ -558,6 +627,13 @@ impl AfStartTaskModal {
             callbacks,
             layout_probe: None,
             click_probe: None,
+        }
+    }
+
+    pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>, cx: &mut Context<Self>) {
+        if self.state.capabilities != capabilities {
+            self.state.set_capabilities(capabilities);
+            cx.notify();
         }
     }
 
@@ -1312,18 +1388,22 @@ impl Render for AfStartTaskModal {
                     }),
             );
 
+        let stage_models_available = self.state.stage_models_available();
         let mut flow_chips = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
         if self.state.builtins.is_empty() && self.state.customs.is_empty() {
             for (idx, id) in ["core-stage1", "bugfix", "refactor"].iter().enumerate() {
                 let active = self.state.selected_selector == *id;
                 let sel_val = (*id).to_string();
-                let model_badge = lookup_workflow_default(&self.state.workflow_defaults, id)
-                    .and_then(|d| {
-                        d.badge_label_with_providers_ko(
-                            &self.state.registry,
-                            &self.state.picker_providers,
-                        )
-                    });
+                let model_badge = stage_models_available
+                    .then(|| {
+                        lookup_workflow_default(&self.state.workflow_defaults, id).and_then(|d| {
+                            d.badge_label_with_providers_ko(
+                                &self.state.registry,
+                                &self.state.picker_providers,
+                            )
+                        })
+                    })
+                    .flatten();
                 let label = match model_badge {
                     Some(badge) => format!("{} · {badge}", builtin_flow_label_ko(id)),
                     None => builtin_flow_label_ko(id),
@@ -1366,13 +1446,18 @@ impl Render for AfStartTaskModal {
                 } else {
                     item.label.clone()
                 };
-                let model_badge = lookup_workflow_default(&self.state.workflow_defaults, &selector)
-                    .and_then(|d| {
-                        d.badge_label_with_providers_ko(
-                            &self.state.registry,
-                            &self.state.picker_providers,
+                let model_badge = stage_models_available
+                    .then(|| {
+                        lookup_workflow_default(&self.state.workflow_defaults, &selector).and_then(
+                            |d| {
+                                d.badge_label_with_providers_ko(
+                                    &self.state.registry,
+                                    &self.state.picker_providers,
+                                )
+                            },
                         )
-                    });
+                    })
+                    .flatten();
                 let label = match model_badge {
                     Some(badge) => format!("{base_label} · {badge}"),
                     None => base_label,
@@ -1476,38 +1561,39 @@ impl Render for AfStartTaskModal {
             );
         }
 
-        let step_override_count = self.state.selected_workflow_step_override_count();
+        let stage_models_available = self.state.stage_models_available();
+        let step_override_count = if stage_models_available {
+            self.state.selected_workflow_step_override_count()
+        } else {
+            0
+        };
         let mut badges_row = div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap(px(space::S1_5U));
-        if step_override_count > 0 {
-            badges_row = badges_row.child(status_pill(
-                palette,
-                "•",
-                format!("{step_override_count}개 단계 개별 모델"),
-                StatusTone::Running,
-            ));
-        }
-        match self.state.model_source {
-            AfStartModelSource::WorkflowDefault => {
+        if stage_models_available {
+            if step_override_count > 0 {
                 badges_row = badges_row.child(status_pill(
                     palette,
                     "•",
-                    "흐름 기본값 적용됨",
-                    StatusTone::Done,
+                    format!("{step_override_count}개 단계 개별 모델"),
+                    StatusTone::Running,
                 ));
             }
-            AfStartModelSource::ManualOverride => {
-                badges_row = badges_row.child(status_pill(
-                    palette,
-                    "•",
-                    "이 실행에서 직접 변경됨",
-                    StatusTone::Needs,
-                ));
+            match self.state.model_source {
+                AfStartModelSource::WorkflowDefault => {
+                    badges_row = badges_row.child(div().id("af-start-model-source-badge").child(
+                        status_pill(palette, "•", "흐름 기본값 적용됨", StatusTone::Done),
+                    ));
+                }
+                AfStartModelSource::ManualOverride => {
+                    badges_row = badges_row.child(div().id("af-start-model-source-badge").child(
+                        status_pill(palette, "•", "이 실행에서 직접 변경됨", StatusTone::Needs),
+                    ));
+                }
+                AfStartModelSource::None => {}
             }
-            AfStartModelSource::None => {}
         }
 
         let provider_header = div()
@@ -1564,6 +1650,7 @@ impl Render for AfStartTaskModal {
                 .any(|m| m.id == mid || m.resolved_id.as_deref() == Some(mid))
         });
         let mut model_row = div()
+            .id("af-start-model-row")
             .w_full()
             .flex()
             .flex_wrap()
@@ -1709,6 +1796,7 @@ impl Render for AfStartTaskModal {
         let available_efforts = self.state.available_efforts();
         if !available_efforts.is_empty() {
             let mut effort_row = div()
+                .id("af-start-effort-row")
                 .w_full()
                 .flex()
                 .flex_wrap()
@@ -1795,11 +1883,13 @@ impl Render for AfStartTaskModal {
             );
         }
 
-        if let Some(banner) = render_preflight_banner(
-            self.state.review_status.as_ref(),
-            self.state.review_preflight.as_ref(),
-            palette,
-        ) {
+        if self.state.parallel_review_available()
+            && let Some(banner) = render_preflight_banner(
+                self.state.review_status.as_ref(),
+                self.state.review_preflight.as_ref(),
+                palette,
+            )
+        {
             body_col = body_col.child(banner);
         }
 
@@ -1990,6 +2080,13 @@ mod tests {
     #[test]
     fn start_modal_builds_af_start_request_with_selected_composition_and_provider() {
         let mut state = AfStartModalState::default();
+        state.set_capabilities(Some(Capabilities {
+            schema: desk_protocol::CAPABILITIES_SCHEMA,
+            items: std::collections::BTreeMap::from([(
+                CapabilityId::AfStageModels.id().to_string(),
+                desk_protocol::CapabilityState::Available,
+            )]),
+        }));
         state.set_registry(sample_af_start_registry(false));
         state.reset_for_project(
             "proj-1".to_string(),
@@ -2017,6 +2114,13 @@ mod tests {
     #[test]
     fn start_modal_surfaces_422_and_409_refusal_banners_with_collapsed_diagnostics() {
         let mut state = AfStartModalState::default();
+        state.set_capabilities(Some(Capabilities {
+            schema: desk_protocol::CAPABILITIES_SCHEMA,
+            items: std::collections::BTreeMap::from([(
+                CapabilityId::AfStageModels.id().to_string(),
+                desk_protocol::CapabilityState::Available,
+            )]),
+        }));
         state.set_registry(sample_af_start_registry(false));
         state.reset_for_project(
             "proj-1".to_string(),
@@ -2155,6 +2259,13 @@ mod tests {
         ]);
 
         let mut state = AfStartModalState::default();
+        state.set_capabilities(Some(Capabilities {
+            schema: desk_protocol::CAPABILITIES_SCHEMA,
+            items: std::collections::BTreeMap::from([(
+                CapabilityId::AfStageModels.id().to_string(),
+                desk_protocol::CapabilityState::Available,
+            )]),
+        }));
         state.set_registry(sample_af_start_registry(false));
         state.reset_for_project(
             "proj-1".to_string(),
@@ -2229,6 +2340,13 @@ mod tests {
         );
 
         let mut state = AfStartModalState::default();
+        state.set_capabilities(Some(Capabilities {
+            schema: desk_protocol::CAPABILITIES_SCHEMA,
+            items: std::collections::BTreeMap::from([(
+                CapabilityId::AfStageModels.id().to_string(),
+                desk_protocol::CapabilityState::Available,
+            )]),
+        }));
         state.set_registry(sample_af_start_registry(false));
         state.reset_for_project(
             "proj-1".to_string(),
@@ -2361,6 +2479,19 @@ mod tests {
         );
 
         let mut state = AfStartModalState::default();
+        state.set_capabilities(Some(Capabilities {
+            schema: desk_protocol::CAPABILITIES_SCHEMA,
+            items: std::collections::BTreeMap::from([
+                (
+                    CapabilityId::AfStageModels.id().to_string(),
+                    desk_protocol::CapabilityState::Available,
+                ),
+                (
+                    CapabilityId::AfUnverifiedStartModels.id().to_string(),
+                    desk_protocol::CapabilityState::Available,
+                ),
+            ]),
+        }));
         state.set_registry(sample_af_start_registry(true));
         state.reset_for_project(
             "proj-1".to_string(),
@@ -2434,5 +2565,167 @@ mod tests {
             .title_composer
             .replace_text_in_range(None, "빈 프로바이더 차단");
         assert!(empty_state.build_request().is_err());
+    }
+
+    #[test]
+    fn adr35_pr10_start_modal_hides_stage_defaults_effort_max_unverified_models_and_review() {
+        use desk_protocol::{CAPABILITIES_SCHEMA, CapabilityState, CapabilityUnavailableReason};
+        use std::collections::BTreeMap;
+
+        let providers = crate::model_picker::parse_picker_providers(&[
+            desk_protocol::ProviderInfo {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                capabilities: serde_json::json!({ "reasoningEffort": true }),
+                models: vec![
+                    serde_json::json!({
+                        "id": "sonnet",
+                        "label": "Sonnet",
+                        "efforts": ["low", "medium", "high", "max"],
+                        "defaultEffort": "medium"
+                    }),
+                    serde_json::json!({
+                        "id": "haiku",
+                        "label": "Haiku",
+                        "efforts": ["low", "medium"],
+                        "defaultEffort": "medium"
+                    }),
+                ],
+            },
+            desk_protocol::ProviderInfo {
+                id: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                capabilities: serde_json::json!({ "reasoningEffort": true }),
+                models: vec![
+                    serde_json::json!({
+                        "id": "gpt-6.1-sol",
+                        "label": "gpt-6.1-sol",
+                        "efforts": ["medium", "high", "max"],
+                        "defaultEffort": "medium"
+                    }),
+                    serde_json::json!({
+                        "id": "codex:gpt-5.4-codex",
+                        "label": "GPT 5.4 Codex",
+                        "efforts": ["medium", "high"],
+                        "defaultEffort": "medium"
+                    }),
+                ],
+            },
+        ]);
+
+        let mut defaults = HashMap::new();
+        defaults.insert(
+            "core-stage1".to_string(),
+            AfWorkflowModelDefault {
+                provider: Some("claude".to_string()),
+                model: Some("sonnet".to_string()),
+                effort: Some("max".to_string()),
+                steps: HashMap::new(),
+            },
+        );
+
+        let mut state = AfStartModalState::default();
+        state.set_registry(sample_af_start_registry(false));
+        state.reset_for_project("proj-1".into(), "Desk".into(), "claude".into());
+        state.set_picker_providers(providers);
+        state.sync_workflow_defaults(defaults);
+        state
+            .title_composer
+            .replace_text_in_range(None, "PR10 검증");
+
+        assert!(!state.stage_models_available());
+        assert!(!state.parallel_review_available());
+        assert!(!state.effort_max_available());
+        assert!(!state.unverified_start_models_available());
+        assert_eq!(state.provider_choice, AfStartProviderChoice::FollowDefault);
+        assert_eq!(state.selected_model, None);
+        assert_eq!(state.selected_effort, None);
+        assert_eq!(state.model_source, AfStartModelSource::None);
+        assert_eq!(state.workflow_defaults.len(), 1);
+
+        let disabled_caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([
+                (
+                    CapabilityId::AfStageModels.id().to_string(),
+                    CapabilityState::Unavailable {
+                        reason: CapabilityUnavailableReason::Disabled,
+                    },
+                ),
+                (
+                    CapabilityId::AfParallelReview.id().to_string(),
+                    CapabilityState::Unavailable {
+                        reason: CapabilityUnavailableReason::Disabled,
+                    },
+                ),
+                (
+                    CapabilityId::AfEffortMax.id().to_string(),
+                    CapabilityState::Unavailable {
+                        reason: CapabilityUnavailableReason::Disabled,
+                    },
+                ),
+                (
+                    CapabilityId::AfUnverifiedStartModels.id().to_string(),
+                    CapabilityState::Unavailable {
+                        reason: CapabilityUnavailableReason::Disabled,
+                    },
+                ),
+            ]),
+        };
+        state.set_capabilities(Some(disabled_caps));
+
+        let claude_models: Vec<String> =
+            state.available_models().into_iter().map(|m| m.id).collect();
+        assert_eq!(claude_models, vec!["sonnet".to_string()]);
+
+        state.select_model(Some("sonnet".into()));
+        let efforts_disabled = state.available_efforts();
+        assert!(!efforts_disabled.iter().any(|e| e == "max"));
+        state.select_effort(Some("max".into()));
+        assert_ne!(state.selected_effort.as_deref(), Some("max"));
+        let req_disabled = state.build_request().expect("request without max");
+        assert_ne!(req_disabled.effort.as_deref(), Some("worker=max"));
+
+        state.select_provider(AfStartProviderChoice::Provider("codex".into()));
+        let codex_models: Vec<String> =
+            state.available_models().into_iter().map(|m| m.id).collect();
+        assert_eq!(codex_models, vec!["codex:gpt-5.4-codex".to_string()]);
+
+        let enabled_caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([
+                (
+                    CapabilityId::AfStageModels.id().to_string(),
+                    CapabilityState::Available,
+                ),
+                (
+                    CapabilityId::AfParallelReview.id().to_string(),
+                    CapabilityState::Available,
+                ),
+                (
+                    CapabilityId::AfEffortMax.id().to_string(),
+                    CapabilityState::Available,
+                ),
+                (
+                    CapabilityId::AfUnverifiedStartModels.id().to_string(),
+                    CapabilityState::Available,
+                ),
+            ]),
+        };
+        state.set_capabilities(Some(enabled_caps));
+        assert!(state.stage_models_available());
+        assert!(state.parallel_review_available());
+        assert!(state.effort_max_available());
+        assert!(state.unverified_start_models_available());
+
+        let codex_models_all: Vec<String> =
+            state.available_models().into_iter().map(|m| m.id).collect();
+        assert!(codex_models_all.iter().any(|m| m == "gpt-6.1-sol"));
+
+        state.select_composition("core-stage1".into());
+        assert_eq!(state.selected_model.as_deref(), Some("sonnet"));
+        assert_eq!(state.selected_effort.as_deref(), Some("max"));
+        assert_eq!(state.model_source, AfStartModelSource::WorkflowDefault);
+        assert!(state.available_efforts().iter().any(|e| e == "max"));
     }
 }

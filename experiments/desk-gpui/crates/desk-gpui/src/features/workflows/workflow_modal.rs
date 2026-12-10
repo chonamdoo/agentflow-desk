@@ -2,8 +2,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use desk_protocol::{
-    CreateBotWorkflowRequest, HostMode, PatchBotWorkflowRequest, WorkflowDefinitionRecord,
-    WorkflowStepKind, WorkflowTriggerSpec,
+    Capabilities, CapabilityId, CreateBotWorkflowRequest, HostMode, PatchBotWorkflowRequest,
+    WorkflowDefinitionRecord, WorkflowStepKind, WorkflowTriggerSpec, is_capability_available,
 };
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
@@ -87,6 +87,7 @@ pub struct WorkflowModalState {
     pub selected_step_idx: usize,
     pub host_mode: HostMode,
     pub estop_active: bool,
+    pub capabilities: Option<Capabilities>,
     pub submitting: bool,
     pub error_message: Option<String>,
 }
@@ -114,6 +115,7 @@ impl Default for WorkflowModalState {
             selected_step_idx: 0,
             host_mode: HostMode::Normal,
             estop_active: false,
+            capabilities: None,
             submitting: false,
             error_message: None,
         }
@@ -121,6 +123,43 @@ impl Default for WorkflowModalState {
 }
 
 impl WorkflowModalState {
+    pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>) {
+        self.capabilities = capabilities;
+        if !self.triggers_skills_available() && self.active_field == WorkflowField::Cron {
+            self.active_field = WorkflowField::Name;
+        }
+    }
+
+    pub fn handoff_steps_available(&self) -> bool {
+        is_capability_available(
+            self.capabilities.as_ref(),
+            CapabilityId::BotsWorkflowHandoffSteps,
+        )
+    }
+
+    pub fn triggers_skills_available(&self) -> bool {
+        is_capability_available(
+            self.capabilities.as_ref(),
+            CapabilityId::BotsWorkflowTriggersSkills,
+        )
+    }
+
+    pub fn visible_add_step_kinds(&self) -> Vec<WorkflowStepKind> {
+        let allow_handoff = self.handoff_steps_available();
+        WorkflowStepKind::ALL
+            .iter()
+            .copied()
+            .filter(|kind| {
+                allow_handoff
+                    || !matches!(
+                        kind,
+                        WorkflowStepKind::Ai
+                            | WorkflowStepKind::Review
+                            | WorkflowStepKind::DelegateAf
+                    )
+            })
+            .collect()
+    }
     pub fn reset_for_bot(
         &mut self,
         bot_id: String,
@@ -415,6 +454,13 @@ impl WorkflowModal {
         }
     }
 
+    pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>, cx: &mut Context<Self>) {
+        if self.state.capabilities != capabilities {
+            self.state.set_capabilities(capabilities);
+            cx.notify();
+        }
+    }
+
     fn switch_field(&mut self, target: WorkflowField, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.active_field == WorkflowField::StepNote {
             self.state.apply_step_note_to_selected();
@@ -462,7 +508,8 @@ impl WorkflowModal {
                 if self.state.active_field == WorkflowField::StepNote {
                     self.state.apply_step_note_to_selected();
                 }
-                let has_cron = self.state.trigger_choice == WorkflowTriggerChoice::Schedule;
+                let has_cron = self.state.triggers_skills_available()
+                    && self.state.trigger_choice == WorkflowTriggerChoice::Schedule;
                 self.state.active_field = if ks.modifiers.shift {
                     match self.state.active_field {
                         WorkflowField::Name => WorkflowField::StepNote,
@@ -893,7 +940,9 @@ impl Render for WorkflowModal {
         let on_close_header = self.on_close.clone();
         let on_close_footer = self.on_close.clone();
 
+        let triggers_skills_available = self.state.triggers_skills_available();
         let mut triggers_row = div()
+            .id("wf-trigger-section")
             .w_full()
             .flex_shrink_0()
             .flex()
@@ -934,6 +983,7 @@ impl Render for WorkflowModal {
         }
 
         let mut skills_row = div()
+            .id("wf-skills-section")
             .w_full()
             .flex_shrink_0()
             .flex()
@@ -1145,12 +1195,13 @@ impl Render for WorkflowModal {
         }
 
         let mut add_step_palette = div()
+            .id("wf-add-step-palette")
             .w_full()
             .flex_shrink_0()
             .flex()
             .flex_wrap()
             .gap(px(space::S1U));
-        for (idx, kind) in WorkflowStepKind::ALL.iter().copied().enumerate() {
+        for (idx, kind) in self.state.visible_add_step_kinds().into_iter().enumerate() {
             add_step_palette = add_step_palette.child(
                 div()
                     .id(("wf-add-kind", idx))
@@ -1346,46 +1397,48 @@ impl Render for WorkflowModal {
                             }),
                     ),
             )
-            .child(triggers_row)
-            .when(
-                self.state.trigger_choice == WorkflowTriggerChoice::Schedule,
-                |d| {
-                    d.child(
-                        div()
-                            .id("wf-cron-field")
-                            .w_full()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .rounded(px(radius::LG))
-                            .bg(rgb(palette.sunk))
-                            .border_1()
-                            .border_color(if cron_active && is_focused {
-                                palette.active_border()
-                            } else {
-                                rgba(palette.line2)
-                            })
-                            .cursor_text()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.switch_field(WorkflowField::Cron, window, cx);
-                                }),
+            .when(triggers_skills_available, |d| {
+                d.child(triggers_row)
+                    .when(
+                        self.state.trigger_choice == WorkflowTriggerChoice::Schedule,
+                        |d| {
+                            d.child(
+                                div()
+                                    .id("wf-cron-field")
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .rounded(px(radius::LG))
+                                    .bg(rgb(palette.sunk))
+                                    .border_1()
+                                    .border_color(if cron_active && is_focused {
+                                        palette.active_border()
+                                    } else {
+                                        rgba(palette.line2)
+                                    })
+                                    .cursor_text()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.switch_field(WorkflowField::Cron, window, cx);
+                                        }),
+                                    )
+                                    .child(WorkflowFieldInputHook {
+                                        modal: cx.entity().clone(),
+                                        field: WorkflowField::Cron,
+                                        palette,
+                                        placeholder: "Cron 식 (예: 0 9 * * 1-5)",
+                                        text: self.state.cron_composer.text().to_string(),
+                                        selected: self.state.cron_composer.selected_range(),
+                                        marked: self.state.cron_composer.marked_range(),
+                                        is_active: cron_active,
+                                        modal_focused: caret_visible,
+                                    }),
                             )
-                            .child(WorkflowFieldInputHook {
-                                modal: cx.entity().clone(),
-                                field: WorkflowField::Cron,
-                                palette,
-                                placeholder: "Cron 식 (예: 0 9 * * 1-5)",
-                                text: self.state.cron_composer.text().to_string(),
-                                selected: self.state.cron_composer.selected_range(),
-                                marked: self.state.cron_composer.marked_range(),
-                                is_active: cron_active,
-                                modal_focused: caret_visible,
-                            }),
+                        },
                     )
-                },
-            )
-            .child(skills_row)
+                    .child(skills_row)
+            })
             .child(steps_list)
             .child(
                 div()
@@ -1578,5 +1631,108 @@ mod tests {
             }
             WorkflowSavePayload::Patch { .. } => panic!("expected create"),
         }
+    }
+
+    #[test]
+    fn adr35_pr10_workflow_modal_gates_handoff_steps_and_triggers_skills() {
+        use desk_protocol::{
+            CAPABILITIES_SCHEMA, CapabilityState, CapabilityUnavailableReason,
+            WorkflowDefinitionBody,
+        };
+        use std::collections::BTreeMap;
+
+        let mut state = WorkflowModalState::default();
+        assert!(!state.handoff_steps_available());
+        assert!(!state.triggers_skills_available());
+        let hidden_kinds = state.visible_add_step_kinds();
+        assert!(!hidden_kinds.contains(&WorkflowStepKind::Ai));
+        assert!(!hidden_kinds.contains(&WorkflowStepKind::Review));
+        assert!(!hidden_kinds.contains(&WorkflowStepKind::DelegateAf));
+        assert!(hidden_kinds.contains(&WorkflowStepKind::Check));
+        assert!(hidden_kinds.contains(&WorkflowStepKind::AskOwner));
+
+        let disabled_caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([
+                (
+                    CapabilityId::BotsWorkflowHandoffSteps.id().to_string(),
+                    CapabilityState::Unavailable {
+                        reason: CapabilityUnavailableReason::Disabled,
+                    },
+                ),
+                (
+                    CapabilityId::BotsWorkflowTriggersSkills.id().to_string(),
+                    CapabilityState::Unavailable {
+                        reason: CapabilityUnavailableReason::Disabled,
+                    },
+                ),
+            ]),
+        };
+        state.set_capabilities(Some(disabled_caps));
+        assert!(!state.handoff_steps_available());
+        assert!(!state.triggers_skills_available());
+
+        let existing = WorkflowDefinitionRecord {
+            workflow_id: "wf-saved".into(),
+            bot_id: "bot-1".into(),
+            version: 1,
+            name: "저장된 흐름".into(),
+            description: "보존 확인".into(),
+            enabled: true,
+            trigger: WorkflowTriggerSpec::Schedule {
+                cron: "0 10 * * 1-5".into(),
+                timezone: Some("Asia/Seoul".into()),
+            },
+            skill_ids: vec!["skill-audit".into()],
+            definition: WorkflowDefinitionBody {
+                workflow_id: "wf-saved".into(),
+                version: 1,
+                bot_id: "bot-1".into(),
+                name: Some("저장된 흐름".into()),
+                steps: vec![
+                    WorkflowStepKind::Check.default_step_json(0),
+                    WorkflowStepKind::Ai.default_step_json(1),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        state.reset_for_bot("bot-1".into(), Some(&existing), HostMode::Normal, false);
+        let patch_payload = state.build_payload().expect("edit preserves stored values");
+        match patch_payload {
+            WorkflowSavePayload::Patch { patch, .. } => {
+                assert_eq!(patch.skill_ids, Some(vec!["skill-audit".to_string()]));
+                assert_eq!(
+                    patch.trigger,
+                    Some(WorkflowTriggerSpec::Schedule {
+                        cron: "0 10 * * 1-5".into(),
+                        timezone: Some("Asia/Seoul".into()),
+                    })
+                );
+                assert_eq!(patch.steps.as_ref().map(Vec::len), Some(2));
+            }
+            WorkflowSavePayload::Create { .. } => panic!("expected patch"),
+        }
+
+        let enabled_caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([
+                (
+                    CapabilityId::BotsWorkflowHandoffSteps.id().to_string(),
+                    CapabilityState::Available,
+                ),
+                (
+                    CapabilityId::BotsWorkflowTriggersSkills.id().to_string(),
+                    CapabilityState::Available,
+                ),
+            ]),
+        };
+        state.set_capabilities(Some(enabled_caps));
+        assert!(state.handoff_steps_available());
+        assert!(state.triggers_skills_available());
+        let visible_kinds = state.visible_add_step_kinds();
+        assert!(visible_kinds.contains(&WorkflowStepKind::Ai));
+        assert!(visible_kinds.contains(&WorkflowStepKind::Review));
+        assert!(visible_kinds.contains(&WorkflowStepKind::DelegateAf));
     }
 }

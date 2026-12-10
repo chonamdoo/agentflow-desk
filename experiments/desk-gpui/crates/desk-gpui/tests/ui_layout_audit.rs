@@ -1073,6 +1073,18 @@ fn audit_other_modals(
             },
         );
         m.theme_mode = theme_mode;
+        m.state.set_capabilities(Some(desk_protocol::Capabilities {
+            schema: desk_protocol::CAPABILITIES_SCHEMA,
+            items: desk_protocol::CapabilityId::ALL
+                .iter()
+                .map(|id| {
+                    (
+                        id.id().to_string(),
+                        desk_protocol::CapabilityState::Available,
+                    )
+                })
+                .collect(),
+        }));
         m.layout_probe = Some(Arc::clone(&af_wf_probe));
         m.review_approvals_probe = Some(Arc::clone(&af_wf_review_probe));
         m.state.project_name = "매우긴프로젝트이름테스트저장소".to_string();
@@ -1088,6 +1100,18 @@ fn audit_other_modals(
     let wf = cx.new(|cx| {
         let mut m = WorkflowModal::new(cx, Arc::new(|_| {}), Arc::new(|| {}));
         m.theme_mode = theme_mode;
+        m.state.set_capabilities(Some(desk_protocol::Capabilities {
+            schema: desk_protocol::CAPABILITIES_SCHEMA,
+            items: desk_protocol::CapabilityId::ALL
+                .iter()
+                .map(|id| {
+                    (
+                        id.id().to_string(),
+                        desk_protocol::CapabilityState::Available,
+                    )
+                })
+                .collect(),
+        }));
         m.state.trigger_choice = WorkflowTriggerChoice::Schedule;
         m.state.steps = vec![
             WorkflowStepKind::Check.default_step_json(0),
@@ -1735,6 +1759,18 @@ fn audit_provider_registry_variants(
                 },
             );
             m.theme_mode = theme_mode;
+            m.state.set_capabilities(Some(desk_protocol::Capabilities {
+                schema: desk_protocol::CAPABILITIES_SCHEMA,
+                items: desk_protocol::CapabilityId::ALL
+                    .iter()
+                    .map(|id| {
+                    (
+                        id.id().to_string(),
+                        desk_protocol::CapabilityState::Available,
+                    )
+                })
+                    .collect(),
+            }));
             m.layout_probe = Some(Arc::clone(&af_wf_probe));
             m.state.set_registry(registry.clone());
             m.state.project_name = "레지스트리 감사 프로젝트".to_string();

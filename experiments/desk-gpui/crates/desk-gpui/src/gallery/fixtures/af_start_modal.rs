@@ -20,6 +20,7 @@ const LONG_REFUSAL_ERR: &str = "https://ci.internal.example.com/projects/platfor
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(AfStartModal, SOURCES;
     "typical", Typical, typical, || sv(&["새 작업 시작", "기본 1단계", "Claude Sonnet 4.5", "시작하기"]), None;
+    "capability-hidden", Typical, capability_hidden, || sv(&["새 작업 시작", "기본 1단계", "Sonnet", "시작하기"]), None;
     "loading", Empty, loading, || sv(&["새 작업 시작", "기본 개발 흐름", "버그 수정"]), None;
     "dense", Dense, dense, || sv(&["새 작업 시작", "Claude", "Claude Sonnet 4.5", "높음", "이 실행에서 직접 변경됨"]), None;
     "blocked", Blocked, blocked, || sv(&["새 작업 시작", "실행 구성을 불러오지 못해 새 작업을 시작할 수 없습니다."]), None;
@@ -123,6 +124,50 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
     })
 }
 
+fn capability_hidden(fx: &mut FixtureCx) -> GalleryView {
+    modal_view(fx, "데모 저장소", |m| {
+        m.state
+            .set_capabilities(Some(super::adr35_section5_disabled_caps()));
+        m.state.set_picker_providers(vec![PickerProvider {
+            id: "claude".into(),
+            display_name: "Claude".into(),
+            supports_effort: true,
+            models: vec![
+                PickerModelOption {
+                    id: "sonnet".into(),
+                    label: "Sonnet".into(),
+                    resolved_id: Some("claude-sonnet-5-5".into()),
+                    is_default: true,
+                    efforts: vec!["medium".into(), "high".into(), "max".into()],
+                    default_effort: Some("medium".into()),
+                    description: None,
+                },
+                PickerModelOption {
+                    id: "haiku".into(),
+                    label: "Haiku".into(),
+                    resolved_id: Some("claude-haiku".into()),
+                    is_default: false,
+                    efforts: vec!["low".into()],
+                    default_effort: Some("low".into()),
+                    description: None,
+                },
+            ],
+            discovery_status: Some("live".into()),
+            discovery_error: None,
+        }]);
+        m.state.apply_compositions(sample_list(Vec::new()));
+        let def = AfWorkflowModelDefault {
+            provider: Some("claude".into()),
+            model: Some("sonnet".into()),
+            effort: Some("max".into()),
+            steps: Default::default(),
+        };
+        m.state
+            .sync_workflow_defaults([("core-stage1".into(), def)].into());
+        m.state.select_model(Some("sonnet".into()));
+    })
+}
+
 fn loading(fx: &mut FixtureCx) -> GalleryView {
     modal_view(fx, "데모 저장소", |m| {
         m.state.loading_compositions = true;
@@ -197,6 +242,9 @@ fn modal_view(
     let modal = fx.app.new(|cx| {
         let mut modal = AfStartTaskModal::new(cx, callbacks());
         modal.theme_mode = theme;
+        modal
+            .state
+            .set_capabilities(Some(super::all_available_caps()));
         modal.state.set_registry(sample_registry());
         modal
             .state

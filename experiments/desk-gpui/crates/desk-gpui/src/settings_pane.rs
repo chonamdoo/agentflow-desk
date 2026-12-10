@@ -5,9 +5,8 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
-    AfState, CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState,
-    CapabilityUnavailableReason, ComputerStatusDto, CustomModelEntry, DeskClient,
-    GitHubConnectionResponse, ImageEnginesResponse, ImageTestResponse,
+    AfState, Capabilities, CapabilityId, CapabilityState, ComputerStatusDto, CustomModelEntry,
+    DeskClient, GitHubConnectionResponse, ImageEnginesResponse, ImageTestResponse,
     MAX_RESPONSE_STYLE_CUSTOM_CHARS, NetworkPutRequest, NetworkSettingsResponse, Project,
     ProjectPatchResult, ProjectSettingsPatch, ProviderInfo, RESPONSE_STYLE_PRESETS, RemoteDevice,
     ResponseStyleSettings, SecretsListResponse, SettingsDocument, TokenSaverLevel, UpdateMode,
@@ -590,20 +589,7 @@ pub(crate) fn resolve_pane_capability_state(
     caps: Option<&Capabilities>,
     id: CapabilityId,
 ) -> Option<CapabilityState> {
-    let caps = caps?;
-    if caps.schema != CAPABILITIES_SCHEMA {
-        return Some(CapabilityState::Unavailable {
-            reason: CapabilityUnavailableReason::NotBuilt,
-        });
-    }
-    Some(
-        caps.items
-            .get(id.id())
-            .copied()
-            .unwrap_or(CapabilityState::Unavailable {
-                reason: CapabilityUnavailableReason::NotBuilt,
-            }),
-    )
+    desk_protocol::resolve_capability_state(caps, id)
 }
 
 fn pane_capability_unavailable_text(caps: Option<&Capabilities>, id: CapabilityId) -> &'static str {
@@ -1822,6 +1808,9 @@ impl SettingsPane {
     }
 
     fn cycle_utility_provider(&mut self, cx: &mut Context<Self>) {
+        if !self.is_capability_available(CapabilityId::SettingsUtilityModel) {
+            return;
+        }
         let enabled: Vec<String> = self
             .enabled_raw_providers()
             .into_iter()
@@ -2702,12 +2691,17 @@ impl SettingsPane {
 
         let followups_enabled = self.settings.followups.enabled;
         let followups_send = self.settings.followups.send_on_click;
+        let pr_feedback_available = self.is_capability_available(CapabilityId::SessionsPrFeedback);
         let pr_feedback = self.settings.sessions.pr_feedback;
         let auto_retry = self.settings.sessions.auto_retry;
         let mut behavior = Self::render_section_card(
             palette,
             "후속 제안 · 세션 동작",
-            Some("대화 후속 제안 칩과 PR 피드백·자동 재시도 동작을 제어합니다."),
+            Some(if pr_feedback_available {
+                "대화 후속 제안 칩과 PR 피드백·자동 재시도 동작을 제어합니다."
+            } else {
+                "대화 후속 제안 칩과 자동 재시도 동작을 제어합니다."
+            }),
         );
         behavior = behavior
             .child(Self::render_setting_row(
@@ -2750,25 +2744,33 @@ impl SettingsPane {
                     cx,
                 ),
             ))
-            .child(Self::render_setting_row(
-                palette,
-                "PR 검사 실패 · 리뷰 자동 전달",
-                Some("세션이 연 PR의 CI 실패나 리뷰 요청을 자동으로 전달합니다.".to_string()),
-                Self::render_toggle_button(
-                    "settings-sessions-pr-feedback",
-                    pr_feedback,
-                    "켜짐",
-                    "꺼짐",
-                    palette,
-                    |this, _, cx| {
-                        let next = !this.settings.sessions.pr_feedback;
-                        this.settings.sessions.pr_feedback = next;
-                        this.dispatch_settings_patch(json!({ "sessions": { "prFeedback": next } }));
-                        cx.notify();
-                    },
-                    cx,
-                ),
-            ))
+            .when(pr_feedback_available, |d| {
+                d.child(div().id("settings-pr-feedback-row").w_full().child(
+                    Self::render_setting_row(
+                        palette,
+                        "PR 검사 실패 · 리뷰 자동 전달",
+                        Some(
+                            "세션이 연 PR의 CI 실패나 리뷰 요청을 자동으로 전달합니다.".to_string(),
+                        ),
+                        Self::render_toggle_button(
+                            "settings-sessions-pr-feedback",
+                            pr_feedback,
+                            "켜짐",
+                            "꺼짐",
+                            palette,
+                            |this, _, cx| {
+                                let next = !this.settings.sessions.pr_feedback;
+                                this.settings.sessions.pr_feedback = next;
+                                this.dispatch_settings_patch(
+                                    json!({ "sessions": { "prFeedback": next } }),
+                                );
+                                cx.notify();
+                            },
+                            cx,
+                        ),
+                    ),
+                ))
+            })
             .child(Self::render_setting_row(
                 palette,
                 "일시적 오류 시 자동 재시도",
@@ -3188,74 +3190,81 @@ impl SettingsPane {
         ));
         col = col.child(roles_card);
 
-        let util_prov = self.settings.utility_model.provider.clone();
-        let util_model = self
-            .settings
-            .utility_model
-            .model
-            .clone()
-            .unwrap_or_else(|| "가장 작은 모델 자동 선택".to_string());
-        let mut util_card = Self::render_section_card(
-            palette,
-            "보조(Utility) 모델",
-            Some("제목 생성, 요약 등 보조 작업에 사용하는 가벼운 모델입니다."),
-        );
-        util_card = util_card.child(Self::render_setting_row(
-            palette,
-            "보조 모델 선택",
-            Some(format!("현재: {util_prov} · {util_model}")),
-            Self::render_action_button(
-                "settings-utility-provider-cycle",
-                format!("전환: {util_prov}"),
-                false,
+        if self.is_capability_available(CapabilityId::SettingsUtilityModel) {
+            let util_prov = self.settings.utility_model.provider.clone();
+            let util_model = self
+                .settings
+                .utility_model
+                .model
+                .clone()
+                .unwrap_or_else(|| "가장 작은 모델 자동 선택".to_string());
+            let mut util_card = Self::render_section_card(
                 palette,
-                |this, _, cx| this.cycle_utility_provider(cx),
-                cx,
-            ),
-        ));
-        let jobs = self.settings.utility_model.jobs.clone();
-        for (job_key, job_label, checked) in [
-            ("followups", "후속 제안 생성", jobs.followups),
-            ("sessionTitles", "세션 제목 자동 생성", jobs.session_titles),
-            (
-                "noticeSummaries",
-                "PM 알림 한 줄 요약",
-                jobs.notice_summaries,
-            ),
-            ("handoffSummaries", "핸드오프 요약", jobs.handoff_summaries),
-        ] {
+                "보조(Utility) 모델",
+                Some("제목 생성, 요약 등 보조 작업에 사용하는 가벼운 모델입니다."),
+            );
             util_card = util_card.child(Self::render_setting_row(
                 palette,
-                job_label,
-                None,
-                Self::render_toggle_button(
-                    format!("settings-util-job-{job_key}"),
-                    checked,
-                    "켜짐",
-                    "꺼짐",
+                "보조 모델 선택",
+                Some(format!("현재: {util_prov} · {util_model}")),
+                Self::render_action_button(
+                    "settings-utility-provider-cycle",
+                    format!("전환: {util_prov}"),
+                    false,
                     palette,
-                    move |this, _, cx| {
-                        let next = !checked;
-                        match job_key {
-                            "followups" => this.settings.utility_model.jobs.followups = next,
-                            "sessionTitles" => {
-                                this.settings.utility_model.jobs.session_titles = next
-                            }
-                            "noticeSummaries" => {
-                                this.settings.utility_model.jobs.notice_summaries = next
-                            }
-                            _ => this.settings.utility_model.jobs.handoff_summaries = next,
-                        }
-                        this.dispatch_settings_patch(json!({
-                            "utilityModel": { "jobs": { job_key: next } }
-                        }));
-                        cx.notify();
-                    },
+                    |this, _, cx| this.cycle_utility_provider(cx),
                     cx,
                 ),
             ));
+            let jobs = self.settings.utility_model.jobs.clone();
+            for (job_key, job_label, checked) in [
+                ("followups", "후속 제안 생성", jobs.followups),
+                ("sessionTitles", "세션 제목 자동 생성", jobs.session_titles),
+                (
+                    "noticeSummaries",
+                    "PM 알림 한 줄 요약",
+                    jobs.notice_summaries,
+                ),
+                ("handoffSummaries", "핸드오프 요약", jobs.handoff_summaries),
+            ] {
+                util_card = util_card.child(Self::render_setting_row(
+                    palette,
+                    job_label,
+                    None,
+                    Self::render_toggle_button(
+                        format!("settings-util-job-{job_key}"),
+                        checked,
+                        "켜짐",
+                        "꺼짐",
+                        palette,
+                        move |this, _, cx| {
+                            let next = !checked;
+                            match job_key {
+                                "followups" => this.settings.utility_model.jobs.followups = next,
+                                "sessionTitles" => {
+                                    this.settings.utility_model.jobs.session_titles = next
+                                }
+                                "noticeSummaries" => {
+                                    this.settings.utility_model.jobs.notice_summaries = next
+                                }
+                                _ => this.settings.utility_model.jobs.handoff_summaries = next,
+                            }
+                            this.dispatch_settings_patch(json!({
+                                "utilityModel": { "jobs": { job_key: next } }
+                            }));
+                            cx.notify();
+                        },
+                        cx,
+                    ),
+                ));
+            }
+            col = col.child(
+                div()
+                    .id("settings-utility-model-section")
+                    .w_full()
+                    .child(util_card),
+            );
         }
-        col = col.child(util_card);
 
         let mut visibility_card = Self::render_section_card(
             palette,
@@ -6398,6 +6407,8 @@ pub fn measure_settings_pane_layout_in_window(
 
 #[cfg(test)]
 mod tests {
+    use desk_protocol::{CAPABILITIES_SCHEMA, CapabilityUnavailableReason};
+
     use super::*;
 
     #[test]
@@ -6919,5 +6930,67 @@ mod tests {
                 reason: CapabilityUnavailableReason::NotBuilt,
             })
         );
+    }
+
+    #[test]
+    fn adr35_pr10_settings_pane_gates_pr_feedback_and_utility_model() {
+        use std::collections::BTreeMap;
+
+        assert!(!desk_protocol::is_capability_available(
+            None,
+            CapabilityId::SessionsPrFeedback
+        ));
+        assert!(!desk_protocol::is_capability_available(
+            None,
+            CapabilityId::SettingsUtilityModel
+        ));
+
+        let disabled_caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([
+                (
+                    CapabilityId::SessionsPrFeedback.id().to_string(),
+                    CapabilityState::Unavailable {
+                        reason: CapabilityUnavailableReason::Disabled,
+                    },
+                ),
+                (
+                    CapabilityId::SettingsUtilityModel.id().to_string(),
+                    CapabilityState::Unavailable {
+                        reason: CapabilityUnavailableReason::Disabled,
+                    },
+                ),
+            ]),
+        };
+        assert!(!desk_protocol::is_capability_available(
+            Some(&disabled_caps),
+            CapabilityId::SessionsPrFeedback
+        ));
+        assert!(!desk_protocol::is_capability_available(
+            Some(&disabled_caps),
+            CapabilityId::SettingsUtilityModel
+        ));
+
+        let enabled_caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([
+                (
+                    CapabilityId::SessionsPrFeedback.id().to_string(),
+                    CapabilityState::Available,
+                ),
+                (
+                    CapabilityId::SettingsUtilityModel.id().to_string(),
+                    CapabilityState::Available,
+                ),
+            ]),
+        };
+        assert!(desk_protocol::is_capability_available(
+            Some(&enabled_caps),
+            CapabilityId::SessionsPrFeedback
+        ));
+        assert!(desk_protocol::is_capability_available(
+            Some(&enabled_caps),
+            CapabilityId::SettingsUtilityModel
+        ));
     }
 }
