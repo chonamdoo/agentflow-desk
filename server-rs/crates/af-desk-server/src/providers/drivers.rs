@@ -15,7 +15,8 @@ use tokio::process::Command;
 use tokio::sync::oneshot;
 
 use crate::agent_instructions::{
-    AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER, TOKEN_SAVER_SECTION_HEADER,
+    AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER, RESPONSE_STYLE_SECTION_HEADER,
+    TOKEN_SAVER_SECTION_HEADER,
 };
 use crate::agy_account::resolve_user_home_dir;
 use crate::agy_acp::{AcpTurnRequest, run_agy_acp_turn};
@@ -1281,8 +1282,9 @@ pub fn frame_prompt(
     formatted
 }
 
-const HOST_TURN_SECTION_HEADERS: [&str; 4] = [
+const HOST_TURN_SECTION_HEADERS: [&str; 5] = [
     "[Turn Context]",
+    RESPONSE_STYLE_SECTION_HEADER,
     TOKEN_SAVER_SECTION_HEADER,
     AUTO_SKILLS_SECTION_HEADER,
     AUTO_SKILLS_REMINDER_HEADER,
