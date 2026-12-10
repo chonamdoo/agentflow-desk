@@ -1,0 +1,125 @@
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { expect, type Page, test } from "@playwright/test";
+import { type E2eServer, startE2eServer } from "./support/server";
+
+let server: E2eServer;
+let fakeBin = "";
+let loginLog = "";
+
+function writeLoggedOutClaude(bin: string, log: string): string {
+  mkdirSync(bin, { recursive: true });
+  const path = join(bin, "claude");
+  writeFileSync(
+    path,
+    [
+      "#!/bin/sh",
+      'if [ "$1" = "--version" ]; then',
+      "  echo '2.1.300 (Claude Code)'",
+      "  exit 0",
+      "fi",
+      'if [ "$1" = "auth" ] && [ "$2" = "status" ]; then',
+      `  echo '{"loggedIn":false}'`,
+      "  exit 0",
+      "fi",
+      'if [ "$1" = "login" ] || [ "$1" = "auth" ]; then',
+      `  echo "$*" >> '${log}'`,
+      "  echo 'fake sign-in finished'",
+      "  exit 0",
+      "fi",
+      `echo '{"type":"result","subtype":"success","is_error":true,"result":"Invalid API key · Please run /login","session_id":"cl-auth-1","api_error_status":401}'`,
+      "exit 1",
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  return path;
+}
+
+async function api<T>(page: Page, method: string, path: string, body?: unknown): Promise<T> {
+  const res = await page.request.fetch(`${server.url}/api${path}`, {
+    method,
+    headers: { authorization: `Bearer ${server.token}` },
+    data: body,
+  });
+  expect(res.status(), `${method} ${path}`).toBeLessThan(300);
+  return (await res.json()) as T;
+}
+
+interface SnapshotRow {
+  item: { kind: string; error?: { code: string; message: string } };
+}
+
+test.describe("a turn that fails because the provider is signed out", () => {
+  test.beforeAll(async () => {
+    test.setTimeout(120_000);
+    server = await startE2eServer({
+      pinPath: true,
+      env: (base, env) => {
+        fakeBin = join(base, "fake-bin");
+        loginLog = join(base, "login.log");
+        const claude = writeLoggedOutClaude(fakeBin, loginLog);
+        const out: NodeJS.ProcessEnv = {};
+        for (const [key, value] of Object.entries(env)) {
+          if (key.toLowerCase() !== "path") out[key] = value;
+        }
+        return {
+          ...out,
+          PATH: [fakeBin, "/usr/bin", "/bin"].join(":"),
+          AFDESK_TEST_PROVIDER_BIN: claude,
+        };
+      },
+    });
+  });
+
+  test.afterAll(async () => {
+    await server?.stop();
+  });
+
+  test("offers the provider sign-in on the error card", async ({ page }) => {
+    await page.goto(server.launchUrl);
+    await api(page, "POST", "/setup/complete", {});
+    const project = await api<{ project: { id: string } }>(page, "POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    const created = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
+      projectId: project.project.id,
+      provider: "claude",
+      purpose: "Signed-out provider",
+      input: { text: "hello" },
+    });
+    expect(created.status).toBe("started");
+    const sid = created.sessionId;
+
+    let error: { code: string; message: string } | undefined;
+    await expect
+      .poll(
+        async () => {
+          const snap = await api<{ items: SnapshotRow[] }>(
+            page,
+            "GET",
+            `/sessions/${sid}/snapshot`,
+          );
+          error = snap.items.find((row) => row.item.kind === "error")?.item.error;
+          return error?.code;
+        },
+        { timeout: 60_000 },
+      )
+      .toBe("auth_required");
+
+    await page.goto(`${server.url}/sessions/${sid}`);
+    const headline = (error?.message ?? "").split("\n")[0] ?? "";
+    await expect(page.getByText(headline).first()).toBeVisible();
+    const signIn = page.getByRole("button", { name: /^(Sign in|로그인)$/ });
+    await expect(signIn).toBeVisible();
+
+    await signIn.click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toContainText(/(Sign in|로그인) · Claude Code/);
+    await expect
+      .poll(() => readFileSync(loginLog, { encoding: "utf8", flag: "a+" }))
+      .toContain("login");
+    await dialog.getByRole("button", { name: /^(Done, re-check|완료, 다시 확인)$/ }).click();
+    await expect(dialog).toBeHidden();
+  });
+});
