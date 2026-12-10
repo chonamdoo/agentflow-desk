@@ -388,7 +388,6 @@ async fn p3_p4_p5_enforces_disabled_allowlist_default_model_no_fallback_and_owne
             Some(json!({
                 "providers": {
                     "disabled": [],
-                    "defaultModels": { "claude": null },
                     "allowlist": [
                         { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" },
                         { "provider": "codex", "model": "unsupported-codex-model", "account": "default" },
@@ -789,6 +788,271 @@ async fn m8_session_backup_account_failover_enforces_allowlist_without_polluting
                 .any(|l| l.contains("acc-m8-backup-unlisted")),
         "{invs_listed:?}"
     );
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn r2_unspecified_provider_and_default_model_match_main_and_refuse_disabled_default() {
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+
+    let (st, initial_settings) = fx.req(Method::GET, "/api/settings", None).await;
+    assert_eq!(st, StatusCode::OK, "{initial_settings}");
+    let default_models_empty = initial_settings
+        .pointer("/providers/defaultModels")
+        .and_then(Value::as_object)
+        .map(serde_json::Map::is_empty)
+        .unwrap_or(true);
+    assert!(
+        default_models_empty,
+        "boot seeding must not populate handwritten providers.defaultModels: {initial_settings}"
+    );
+
+    let (st, bot_created) = fx
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "r2-default-bot",
+                "slug": "r2-default-bot",
+                "displayName": "R2 Default Bot",
+                "instructionsMd": "R2 unspecified provider/model bot"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot_created}");
+
+    let (st, bot_send) = fx
+        .req(
+            Method::POST,
+            "/api/bots/r2-default-bot/messages",
+            Some(json!({ "content": "R2_BOT_DEFAULT_MSG" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot_send}");
+    let bot_msg = fx.wait_bot_terminal("r2-default-bot").await;
+    assert_eq!(bot_msg["phase"], "done", "{bot_msg}");
+    let invs_after_bot = fx.invocation_lines();
+    assert_eq!(invs_after_bot.len(), 1, "{invs_after_bot:?}");
+    assert!(
+        invs_after_bot[0].contains("exec "),
+        "unspecified bot must use codex like main: {}",
+        invs_after_bot[0]
+    );
+    assert!(
+        !invs_after_bot[0].contains("-m ") && !invs_after_bot[0].contains("--model "),
+        "unspecified bot model must omit -m/--model like main: {}",
+        invs_after_bot[0]
+    );
+
+    let (st, auto_created) = fx
+        .req(
+            Method::POST,
+            "/api/automations",
+            Some(json!({
+                "name": "R2 Default Auto",
+                "enabled": true,
+                "action": { "prompt": "R2_AUTO_DEFAULT_PROMPT" }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{auto_created}");
+    let auto_id = auto_created["id"].as_str().expect("auto id").to_string();
+
+    let (st, auto_run) = fx
+        .req(
+            Method::POST,
+            &format!("/api/automations/{auto_id}/run"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{auto_run}");
+    let auto_sid = auto_run["sessionId"]
+        .as_str()
+        .expect("automation sessionId")
+        .to_string();
+    let auto_settled = fx.wait_session_terminal(&auto_sid).await;
+    assert_eq!(
+        auto_settled["turns"][0]["status"], "completed",
+        "{auto_settled}"
+    );
+    assert_eq!(
+        auto_settled["session"]["provider"], "claude",
+        "{auto_settled}"
+    );
+    let invs_after_auto = fx.invocation_lines();
+    assert_eq!(invs_after_auto.len(), 2, "{invs_after_auto:?}");
+    assert!(
+        !invs_after_auto[1].contains("exec "),
+        "unspecified automation must use claude like main: {}",
+        invs_after_auto[1]
+    );
+    assert!(
+        !invs_after_auto[1].contains("-m ") && !invs_after_auto[1].contains("--model "),
+        "unspecified automation model must omit -m/--model like main: {}",
+        invs_after_auto[1]
+    );
+
+    let (st, sess_default_claude) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "text": "R2_SESSION_DEFAULT_CLAUDE",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess_default_claude}");
+    let sid_claude = sess_default_claude["sessionId"]
+        .as_str()
+        .expect("sid")
+        .to_string();
+    let settled_claude = fx.wait_session_terminal(&sid_claude).await;
+    assert_eq!(
+        settled_claude["turns"][0]["status"], "completed",
+        "{settled_claude}"
+    );
+    assert_eq!(
+        settled_claude["session"]["provider"], "claude",
+        "{settled_claude}"
+    );
+    let invs_after_sess_claude = fx.invocation_lines();
+    assert_eq!(
+        invs_after_sess_claude.len(),
+        3,
+        "{invs_after_sess_claude:?}"
+    );
+    assert!(
+        !invs_after_sess_claude[2].contains("exec "),
+        "unspecified session must use providers.default (claude): {}",
+        invs_after_sess_claude[2]
+    );
+    assert!(
+        !invs_after_sess_claude[2].contains("-m ")
+            && !invs_after_sess_claude[2].contains("--model "),
+        "unspecified session model must omit -m/--model like main: {}",
+        invs_after_sess_claude[2]
+    );
+
+    let (st, _) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "default": "codex" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, sess_default_codex) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "text": "R2_SESSION_DEFAULT_CODEX",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess_default_codex}");
+    let sid_codex = sess_default_codex["sessionId"]
+        .as_str()
+        .expect("sid")
+        .to_string();
+    let settled_codex = fx.wait_session_terminal(&sid_codex).await;
+    assert_eq!(
+        settled_codex["turns"][0]["status"], "completed",
+        "{settled_codex}"
+    );
+    assert_eq!(
+        settled_codex["session"]["provider"], "codex",
+        "{settled_codex}"
+    );
+    let invs_after_sess_codex = fx.invocation_lines();
+    assert_eq!(invs_after_sess_codex.len(), 4, "{invs_after_sess_codex:?}");
+    assert!(
+        invs_after_sess_codex[3].contains("exec "),
+        "unspecified session must follow providers.default (codex): {}",
+        invs_after_sess_codex[3]
+    );
+    assert!(
+        !invs_after_sess_codex[3].contains("-m ") && !invs_after_sess_codex[3].contains("--model "),
+        "unspecified codex session model must omit -m/--model like main: {}",
+        invs_after_sess_codex[3]
+    );
+
+    let (st, _) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "disabled": ["codex"] } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, bot_disabled_send) = fx
+        .req(
+            Method::POST,
+            "/api/bots/r2-default-bot/messages",
+            Some(json!({ "content": "R2_BOT_DISABLED_DEFAULT" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot_disabled_send}");
+    let bot_disabled_msg = fx.wait_bot_terminal("r2-default-bot").await;
+    assert_eq!(bot_disabled_msg["phase"], "failed", "{bot_disabled_msg}");
+    assert_eq!(
+        bot_disabled_msg["reasonCode"], "provider_disabled",
+        "{bot_disabled_msg}"
+    );
+    assert_eq!(fx.invocation_lines().len(), 4);
+
+    let (st, sess_codex_disabled) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "text": "R2_SESSION_DISABLED_CODEX",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{sess_codex_disabled}");
+    assert_eq!(sess_codex_disabled["error"]["code"], "provider_disabled");
+    assert_eq!(fx.invocation_lines().len(), 4);
+
+    let (st, _) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "default": "claude", "disabled": ["claude"] } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, auto_claude_disabled) = fx
+        .req(
+            Method::POST,
+            &format!("/api/automations/{auto_id}/run"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{auto_claude_disabled}");
+    assert_eq!(auto_claude_disabled["error"]["code"], "provider_disabled");
+    assert_eq!(fx.invocation_lines().len(), 4);
+
+    let (st, sess_claude_disabled) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "text": "R2_SESSION_DISABLED_CLAUDE",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{sess_claude_disabled}");
+    assert_eq!(sess_claude_disabled["error"]["code"], "provider_disabled");
+    assert_eq!(fx.invocation_lines().len(), 4);
 
     fx.shutdown().await;
 }

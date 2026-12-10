@@ -56,6 +56,11 @@ impl ChildServerFixture {
         fs::create_dir_all(&home_dir).expect("home dir");
         fs::create_dir_all(&lock_home).expect("lock dir");
         fs::create_dir_all(&data_dir).expect("data dir");
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{"models":{"custom":{"codex":["gpt-6.2"],"cursor":["cursor-fast"]}}}"#,
+        )
+        .expect("write custom models fixture");
 
         let token_path = root.join("token.txt");
         fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("write token");

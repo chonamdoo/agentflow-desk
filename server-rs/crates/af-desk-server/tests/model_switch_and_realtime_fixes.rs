@@ -449,7 +449,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"claude-resume
         Some(json!({
             "providers": {
                 "allowlist": [
-                    { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" },
+                    { "provider": "claude", "model": "default", "account": "default" },
                     { "provider": "claude", "model": "opus", "account": "default" },
                     { "provider": "codex", "model": "force-fail", "account": "default" }
                 ]
@@ -1509,19 +1509,6 @@ esac
     srv.set_test_provider_bin(Some(fake_cli));
     let port = srv.port();
 
-    let (status, _) = http_req(
-        port,
-        Method::PATCH,
-        "/api/settings",
-        Some(json!({
-            "providers": {
-                "defaultModels": { "codex": "gpt-6.2-sol" }
-            }
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-
     let (status, created) = http_req(
         port,
         Method::POST,
@@ -1545,8 +1532,7 @@ esac
         1,
         "unsupported model must not retry with fallback model: {recorded}"
     );
-    assert!(lines[0].contains("-m gpt-6.2-sol"));
-    assert!(!lines[0].contains("-m gpt-5.4"));
+    assert!(!lines[0].contains("-m "));
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);

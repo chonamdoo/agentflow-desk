@@ -4022,6 +4022,33 @@ fn match_price_in_list(
     })
 }
 
+pub(crate) fn bundled_price_models_for_provider(provider: &str) -> Vec<String> {
+    let norm = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
+    let mut out = Vec::new();
+    for (entry_provider, model, _, _, _, _, _) in BUNDLED_MODEL_PRICES {
+        let matches = match norm.as_str() {
+            "agy" => matches!(*entry_provider, "gemini" | "claude"),
+            other => *entry_provider == other,
+        };
+        if !matches {
+            continue;
+        }
+        let m = (*model).to_string();
+        if !out.contains(&m) {
+            out.push(m.clone());
+        }
+        if norm == "agy" {
+            for suffix in ["low", "medium", "high", "xhigh"] {
+                let combined = format!("{m}-{suffix}");
+                if !out.contains(&combined) {
+                    out.push(combined);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn bundled_price_rates() -> Vec<ModelPriceRate> {
     BUNDLED_MODEL_PRICES
         .iter()

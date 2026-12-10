@@ -1041,7 +1041,12 @@ fn build_automation_prompt(auto: &AutomationRecord, trigger_context: Option<&Val
 fn resolve_automation_provider(auto: &AutomationRecord, settings: &Value) -> String {
     jstr(&auto.action, "provider")
         .map(ToString::to_string)
-        .unwrap_or_else(|| crate::policy_shadow::read_default_provider_from_settings(settings))
+        .unwrap_or_else(|| {
+            crate::policy_shadow::resolve_default_provider_for_kind(
+                crate::policy_shadow::DefaultProviderKind::Automation,
+                settings,
+            )
+        })
 }
 
 pub async fn execute_manual_automation_run(

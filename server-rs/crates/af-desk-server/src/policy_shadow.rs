@@ -23,6 +23,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 pub const POLICY_SHADOW_MISMATCH_EVENT_TYPE: &str = "policy.shadow_mismatch";
+pub use af_desk_db::{DefaultProviderKind, resolve_default_provider_for_kind};
+
 pub const IMPLICIT_DEFAULT_MODEL: &str = "__provider_default__";
 pub const IMPLICIT_DEFAULT_ACCOUNT: &str = "__default_account__";
 const MAX_SYMLINK_HOPS: usize = 16;
@@ -96,9 +98,20 @@ pub fn compare_policy_vs_actual(
                 {
                     mismatches.push("provider_mismatch");
                 }
-                let actual_model =
-                    non_empty_trimmed(actual.model.as_deref()).unwrap_or(IMPLICIT_DEFAULT_MODEL);
-                if actual_model != rm.model {
+                fn norm_shadow_model(raw: Option<&str>) -> &str {
+                    match non_empty_trimmed(raw) {
+                        None => af_desk_db::CLI_DEFAULT_MODEL_TOKEN,
+                        Some(s)
+                            if s == IMPLICIT_DEFAULT_MODEL || s.eq_ignore_ascii_case("default") =>
+                        {
+                            af_desk_db::CLI_DEFAULT_MODEL_TOKEN
+                        }
+                        Some(s) => s,
+                    }
+                }
+                if norm_shadow_model(actual.model.as_deref())
+                    != norm_shadow_model(Some(rm.model.as_str()))
+                {
                     mismatches.push("model_mismatch");
                 }
                 if let Some(actual_account) = actual.account.as_deref() {
@@ -344,10 +357,14 @@ pub fn normalize_policy_account_key(raw: Option<&str>) -> String {
 }
 
 pub fn resolved_model_for_cli(resolved: &ResolvedModel) -> Option<String> {
-    if resolved.model == IMPLICIT_DEFAULT_MODEL || resolved.model.trim().is_empty() {
+    let trimmed = resolved.model.trim();
+    if trimmed.is_empty()
+        || trimmed == IMPLICIT_DEFAULT_MODEL
+        || trimmed.eq_ignore_ascii_case(af_desk_db::CLI_DEFAULT_MODEL_TOKEN)
+    {
         None
     } else {
-        Some(resolved.model.clone())
+        Some(trimmed.to_string())
     }
 }
 
@@ -365,7 +382,6 @@ pub fn read_default_provider_from_settings(settings: &Value) -> String {
 
 pub fn build_model_resolution_input(
     settings: &Value,
-    _disabled: &[String],
     provider: &str,
     requested_model: Option<&str>,
     requested_account: Option<&str>,
@@ -377,7 +393,8 @@ pub fn build_model_resolution_input(
     let backup_switch_enabled = failover.is_auto_switch_enabled(&norm_provider);
     let req_account = normalize_policy_account_key(requested_account);
     let req_model_clean = normalize_requested_model(requested_model);
-    let default_model = read_provider_default_model(settings, &norm_provider);
+    let default_model = read_provider_default_model(settings, &norm_provider)
+        .or_else(|| Some(af_desk_db::CLI_DEFAULT_MODEL_TOKEN.to_string()));
     let normalized_backups: Vec<AccountCandidate> = backup_accounts
         .into_iter()
         .map(|candidate| AccountCandidate {
@@ -448,7 +465,6 @@ pub fn evaluate_provider_site_shadow(params: ProviderShadowParams<'_>) -> Option
         let estop = read_estop_fail_closed(params.db);
         let model_input = build_model_resolution_input(
             &settings,
-            &disabled,
             &norm_provider,
             params.requested_model,
             params.requested_account,
@@ -536,7 +552,6 @@ pub fn evaluate_af_start_site_shadow(params: AfStartShadowParams<'_>) -> Option<
             (Some(prov), Some(model_str)) if !prov.is_empty() => {
                 Some(build_model_resolution_input(
                     &settings,
-                    &disabled,
                     prov,
                     Some(model_str),
                     None,
@@ -806,7 +821,6 @@ pub fn enforce_provider_policy_with_stop(
     let disabled = read_disabled_providers(data_dir);
     let model_input = build_model_resolution_input(
         &settings,
-        &disabled,
         requested_provider,
         requested_model,
         requested_account,
@@ -889,7 +903,6 @@ pub fn enforce_af_start_policy_with_stop(
     let model = match (norm_provider.as_deref(), clean_model.as_deref()) {
         (Some(prov), Some(model_str)) => Some(build_model_resolution_input(
             &settings,
-            &disabled,
             prov,
             Some(model_str),
             None,

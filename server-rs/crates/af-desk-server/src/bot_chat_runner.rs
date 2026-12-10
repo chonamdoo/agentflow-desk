@@ -902,13 +902,14 @@ fn resolve_bot_provider_target_with(
             })?;
         return Ok((provider.id().to_owned(), pref.model, Some(aid.clone())));
     }
-    let default_provider = db
+    let settings = db
         .data_dir()
-        .map(|dir| {
-            let settings = af_desk_db::read_settings_json(dir);
-            crate::policy_shadow::read_default_provider_from_settings(&settings)
-        })
-        .unwrap_or_else(|| SupportedProvider::Claude.id().to_string());
+        .map(af_desk_db::read_settings_json)
+        .unwrap_or_else(|| json!({}));
+    let default_provider = crate::policy_shadow::resolve_default_provider_for_kind(
+        crate::policy_shadow::DefaultProviderKind::Bot,
+        &settings,
+    );
     let provider =
         SupportedProvider::from_id(&default_provider).map_err(|_| DbError::InvalidInput {
             code: "unknown_provider",
@@ -7400,16 +7401,10 @@ mod tests {
         db.create_bot(&json!({"botId": "drill"})).expect("bot");
         assert_eq!(
             resolve_bot_provider(&db, "drill").ok(),
-            Some(("claude".to_string(), None, None))
-        );
-        db.patch_settings_json(&dir, &json!({"providers": {"default": "codex"}}))
-            .expect("set default provider to codex");
-        assert_eq!(
-            resolve_bot_provider(&db, "drill").ok(),
             Some(("codex".to_string(), None, None))
         );
         db.patch_settings_json(&dir, &json!({"providers": {"disabled": ["codex"]}}))
-            .expect("disable default provider codex");
+            .expect("disable default bot provider codex");
         assert!(matches!(
             resolve_bot_provider(&db, "drill"),
             Err(DbError::Conflict {
@@ -7417,11 +7412,8 @@ mod tests {
                 ..
             })
         ));
-        db.patch_settings_json(
-            &dir,
-            &json!({"providers": {"default": "claude", "disabled": []}}),
-        )
-        .expect("restore default provider");
+        db.patch_settings_json(&dir, &json!({"providers": {"disabled": []}}))
+            .expect("restore providers");
 
         assert_eq!(
             db.get_bot_execution_mode("drill").expect("mode"),

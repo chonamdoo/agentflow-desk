@@ -7029,10 +7029,8 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         })
         .await
         .unwrap_or_else(|_| read_settings_json(&data_dir));
-        let disabled_for_model = af_desk_db::read_disabled_providers(&data_dir);
         let model_res_input = crate::policy_shadow::build_model_resolution_input(
             &settings_for_model,
-            &disabled_for_model,
             provider.id(),
             session.model.as_deref(),
             resolved_account_id.as_deref(),
@@ -12733,7 +12731,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                    case \"$line\" in\n\
                      *'\"method\":\"initialize\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"protocolVersion\":1,\"agentCapabilities\":{{\"sessionCapabilities\":{{\"close\":{{}}}}}}}}}}\\n' \"$id\" ;;\n\
                      *'\"method\":\"session/new\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"sessionId\":\"acp-unattended-1\",\"modes\":{{\"currentModeId\":\"default\",\"availableModes\":[{{\"id\":\"default\"}},{{\"id\":\"plan\"}}]}}}}}}\\n' \"$id\" ;;\n\
-                     *'\"method\":\"session/set_mode\"'*|*'\"method\":\"session/set_config_option\"'*|*'\"method\":\"session/set_model\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"currentModeId\":\"plan\"}}}}\\n' \"$id\" ;;\n\
+                     *'\"method\":\"session/set_mode\"'*|*'\"method\":\"session/set_config_option\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"currentModeId\":\"plan\"}}}}\\n' \"$id\" ;;\n\
                      *'\"method\":\"session/prompt\"'*)\n\
                        printf '{{\"jsonrpc\":\"2.0\",\"id\":901,\"method\":\"session/request_permission\",\"params\":{{\"sessionId\":\"acp-unattended-1\",\"toolCall\":{{\"toolCallId\":\"edit_1\",\"kind\":\"edit\"}},\"options\":[{{\"optionId\":\"yes\",\"kind\":\"allow_once\"}},{{\"optionId\":\"no\",\"kind\":\"reject_once\"}}]}}}}\\n'\n\
                        printf '{{\"jsonrpc\":\"2.0\",\"id\":902,\"method\":\"session/request_permission\",\"params\":{{\"sessionId\":\"acp-unattended-1\",\"toolCall\":{{\"toolCallId\":\"interaction_ask\",\"kind\":\"other\"}},\"options\":[{{\"optionId\":\"yes\",\"kind\":\"allow_once\"}}]}}}}\\n'\n\
@@ -12843,7 +12841,6 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                    case \"$line\" in\n\
                      *'\"method\":\"initialize\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"protocolVersion\":1}}}}\\n' \"$id\" ;;\n\
                      *'\"method\":\"session/new\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"sessionId\":\"hang-1\"}}}}\\n' \"$id\" ;;\n\
-                     *'\"method\":\"session/set_config_option\"'*|*'\"method\":\"session/set_model\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{}}}}\\n' \"$id\" ;;\n\
                      *'\"method\":\"session/prompt\"'*)\n\
                        touch \"{}\"\n\
                        /bin/sleep 30\n\

@@ -2418,10 +2418,8 @@ async fn execute_single_room_bot_cli(
     };
 
     let room_settings = af_desk_db::read_settings_json(&runtime.data_dir);
-    let room_disabled = af_desk_db::read_disabled_providers(&runtime.data_dir);
     let room_model_input = crate::policy_shadow::build_model_resolution_input(
         &room_settings,
-        &room_disabled,
         provider.id(),
         raw_model.as_deref(),
         account_id.as_deref(),

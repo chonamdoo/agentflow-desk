@@ -705,10 +705,9 @@ impl DeskDb {
                 let mut base = ensure_initial_provider_policy_seeded_on_conn(tx, data_dir)?;
                 let mut entries =
                     crate::settings::read_provider_allowlist(&base).unwrap_or_default();
-                let mut models = BTreeSet::new();
-                for m in crate::settings::builtin_catalog_models_for_provider(norm_prov) {
-                    models.insert((*m).to_string());
-                }
+                let mut models =
+                    collect_existing_source_models_for_provider(data_dir, &base, norm_prov);
+                models.insert(crate::settings::CLI_DEFAULT_MODEL_TOKEN.to_string());
                 if let Some(dm) = crate::settings::read_provider_default_model(&base, norm_prov) {
                     models.insert(dm);
                 }
@@ -3735,8 +3734,61 @@ fn validate_account_failover_accounts_on_conn(
     Ok(())
 }
 
+fn collect_existing_source_models_for_provider(
+    data_dir: &Path,
+    settings: &Value,
+    provider: &str,
+) -> BTreeSet<String> {
+    let mut models = BTreeSet::new();
+    for m in crate::read::bundled_price_models_for_provider(provider) {
+        if crate::settings::is_valid_fallback_model_id(&m) {
+            models.insert(m);
+        }
+    }
+    if let Some(entries) = settings
+        .pointer("/models/custom")
+        .and_then(|v| v.get(provider))
+        .and_then(Value::as_array)
+    {
+        for entry in entries {
+            let raw = entry
+                .as_str()
+                .or_else(|| entry.get("id").and_then(Value::as_str));
+            if let Some(trimmed) = raw
+                .map(str::trim)
+                .filter(|m| crate::settings::is_valid_fallback_model_id(m))
+            {
+                models.insert(trimmed.to_string());
+            }
+        }
+    }
+    if let Ok(raw_cache) = std::fs::read_to_string(data_dir.join("provider-models-cache.json"))
+        && let Ok(parsed) = serde_json::from_str::<Value>(&raw_cache)
+        && let Some(prov_models) = parsed
+            .get("providers")
+            .and_then(|p| p.get(provider))
+            .and_then(|entry| entry.get("models"))
+            .and_then(Value::as_array)
+    {
+        for entry in prov_models {
+            for key in ["id", "resolvedId"] {
+                if let Some(trimmed) = entry
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|m| crate::settings::is_valid_fallback_model_id(m))
+                {
+                    models.insert(trimmed.to_string());
+                }
+            }
+        }
+    }
+    models
+}
+
 fn collect_seed_models_and_accounts_on_conn(
     tx: &Connection,
+    data_dir: &Path,
     settings: &Value,
 ) -> (
     BTreeMap<String, BTreeSet<String>>,
@@ -3745,10 +3797,9 @@ fn collect_seed_models_and_accounts_on_conn(
     let mut models_by_provider: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut accounts_by_provider: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for p in crate::settings::TRANSIT_PROVIDER_IDS {
-        let mset = models_by_provider.entry((*p).to_string()).or_default();
-        for m in crate::settings::builtin_catalog_models_for_provider(p) {
-            mset.insert((*m).to_string());
-        }
+        let mut mset = collect_existing_source_models_for_provider(data_dir, settings, p);
+        mset.insert(crate::settings::CLI_DEFAULT_MODEL_TOKEN.to_string());
+        models_by_provider.insert((*p).to_string(), mset);
         accounts_by_provider
             .entry((*p).to_string())
             .or_default()
@@ -3799,7 +3850,10 @@ fn collect_seed_models_and_accounts_on_conn(
     if let Ok(mut stmt) = tx.prepare("SELECT action FROM automations")
         && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
     {
-        let default_prov = crate::settings::read_default_provider_from_settings(settings);
+        let default_prov = crate::settings::resolve_default_provider_for_kind(
+            crate::settings::DefaultProviderKind::Automation,
+            settings,
+        );
         for raw in rows.flatten() {
             if let Ok(val) = serde_json::from_str::<Value>(&raw)
                 && let Some(model) = val.get("model").and_then(Value::as_str)
@@ -3851,7 +3905,7 @@ fn ensure_initial_provider_policy_seeded_on_conn(
     }
     let disabled = disabled_providers_from_settings(&base);
     let (models_by_provider, accounts_by_provider) =
-        collect_seed_models_and_accounts_on_conn(tx, &base);
+        collect_seed_models_and_accounts_on_conn(tx, data_dir, &base);
     let mut allowlist = Vec::new();
     for p in crate::settings::TRANSIT_PROVIDER_IDS {
         if crate::settings::is_provider_disabled(p, &disabled) {
@@ -3874,24 +3928,13 @@ fn ensure_initial_provider_policy_seeded_on_conn(
             }
         }
     }
-    let mut default_models = crate::settings::read_provider_default_models(&base);
-    for p in crate::settings::TRANSIT_PROVIDER_IDS {
-        if !default_models.contains_key(*p)
-            && let Some(builtin) = crate::settings::builtin_default_model_for_provider(p)
-        {
-            default_models.insert((*p).to_string(), builtin.to_string());
-        }
-    }
     if !base.get("providers").is_some_and(Value::is_object) {
         base["providers"] = json!({});
     }
-    if let Some(providers) = base.get_mut("providers").and_then(Value::as_object_mut) {
-        if let Ok(val) = serde_json::to_value(&allowlist) {
-            providers.insert("allowlist".to_string(), val);
-        }
-        if let Ok(val) = serde_json::to_value(&default_models) {
-            providers.insert("defaultModels".to_string(), val);
-        }
+    if let Some(providers) = base.get_mut("providers").and_then(Value::as_object_mut)
+        && let Ok(val) = serde_json::to_value(&allowlist)
+    {
+        providers.insert("allowlist".to_string(), val);
     }
     crate::settings::normalize_provider_policy_in_place(&mut base);
     write_atomic_json_file(&data_dir.join("settings.json"), &base, true)?;

@@ -23,90 +23,44 @@ pub const ACCOUNT_FAILOVER_MAX_FALLBACK_MODELS: usize = 8;
 pub const ACCOUNT_FAILOVER_MAX_MODEL_ID_LEN: usize = 128;
 pub const PROVIDER_ALLOWLIST_MAX_ENTRIES: usize = 2048;
 pub const TRANSIT_PROVIDER_IDS: &[&str] = &["claude", "codex", "agy", "cursor"];
+pub const CLI_DEFAULT_MODEL_TOKEN: &str = "default";
 
-pub fn builtin_default_model_for_provider(provider: &str) -> Option<&'static str> {
-    let lower = provider.trim().to_ascii_lowercase();
-    match normalize_provider_id(&lower) {
-        "claude" => Some("claude-sonnet-4-6"),
-        "codex" => Some("gpt-5.4"),
-        "agy" => Some("gemini-2.5-pro"),
-        "cursor" => Some("cursor-fast"),
-        _ => None,
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaultProviderKind {
+    Session,
+    Bot,
+    Automation,
 }
 
-pub fn builtin_catalog_models_for_provider(provider: &str) -> &'static [&'static str] {
-    let lower = provider.trim().to_ascii_lowercase();
-    match normalize_provider_id(&lower) {
-        "claude" => &[
-            "claude-sonnet-4-6",
-            "claude-opus-4-6",
-            "claude-haiku-4-5",
-            "claude-sonnet-4-5",
-            "claude-opus-4-5",
-            "claude-opus-4-7",
-            "claude-opus-4-8",
-            "claude-opus-4-1",
-            "claude-opus-4",
-            "claude-sonnet-5",
-            "claude-sonnet-5-5",
-            "claude-sonnet-5-5-high",
-            "claude-haiku-5-5",
-            "claude-opus-5",
-            "claude-opus-5-5",
-            "claude-fable-5",
-            "claude-fable-5-1",
-            "sonnet",
-            "opus",
-            "haiku",
-            "fable",
-        ],
-        "codex" => &[
-            "gpt-5.4",
-            "gpt-5.4-mini",
-            "gpt-5.5",
-            "gpt-5.3-codex",
-            "gpt-5.2-codex",
-            "gpt-5.2",
-            "gpt-5.1-codex-max",
-            "gpt-5.1-codex-mini",
-            "gpt-5.1-codex",
-            "gpt-5.1",
-            "gpt-5-codex",
-            "gpt-5-mini",
-            "gpt-5",
-            "gpt-5.6-sol",
-            "gpt-5.6-terra",
-            "gpt-5.6-luna",
-            "gpt-6.0",
-            "gpt-6-sol",
-            "gpt-6-astra",
-            "gpt-6-luna",
-            "gpt-6.1-sol",
-            "gpt-6.1-terra",
-            "gpt-6.2",
-            "gpt-6.2-sol",
-            "gpt-6.2-astra",
-            "o3",
-            "o4-mini",
-            "gpt-image-1",
-        ],
-        "agy" => &[
-            "gemini-2.5-pro",
-            "gemini-2.5-flash",
-            "gemini-3.8-flash",
-            "gemini-4",
-            "gemini-4-draft",
-            "gemini-4-flash",
-            "gemini-4-neon",
-            "gemini-4-neon-high",
-            "gemini-4-hydrogen",
-            "gemini-5-pro",
-            "claude-opus-5-5-high",
-            "claude-sonnet-5-5-high",
-        ],
-        "cursor" => &["cursor-fast"],
-        _ => &[],
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DefaultProviderSource {
+    SettingsDefault,
+    Fixed(&'static str),
+}
+
+const DEFAULT_PROVIDER_TABLE: &[(DefaultProviderKind, DefaultProviderSource)] = &[
+    (
+        DefaultProviderKind::Session,
+        DefaultProviderSource::SettingsDefault,
+    ),
+    (
+        DefaultProviderKind::Bot,
+        DefaultProviderSource::Fixed("codex"),
+    ),
+    (
+        DefaultProviderKind::Automation,
+        DefaultProviderSource::Fixed("claude"),
+    ),
+];
+
+pub fn resolve_default_provider_for_kind(kind: DefaultProviderKind, settings: &Value) -> String {
+    let source = DEFAULT_PROVIDER_TABLE
+        .iter()
+        .find_map(|(k, src)| (*k == kind).then_some(*src))
+        .unwrap_or(DefaultProviderSource::SettingsDefault);
+    match source {
+        DefaultProviderSource::SettingsDefault => read_default_provider_from_settings(settings),
+        DefaultProviderSource::Fixed(id) => id.to_string(),
     }
 }
 
@@ -1825,7 +1779,10 @@ pub fn resolve_session_body_with_enabled_provider(
     {
         push_unique(role_prov);
     }
-    push_unique(&read_default_provider_from_settings(&settings));
+    push_unique(&resolve_default_provider_for_kind(
+        DefaultProviderKind::Session,
+        &settings,
+    ));
     let fallback_refs: Vec<&str> = fallback.iter().map(String::as_str).collect();
     let chosen = resolve_enabled_provider(requested, &disabled, &fallback_refs)?;
 
@@ -3564,5 +3521,36 @@ mod tests {
             ]
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_provider_table_matches_kind_contract() {
+        let empty = json!({});
+        assert_eq!(
+            resolve_default_provider_for_kind(DefaultProviderKind::Bot, &empty),
+            "codex"
+        );
+        assert_eq!(
+            resolve_default_provider_for_kind(DefaultProviderKind::Automation, &empty),
+            "claude"
+        );
+        assert_eq!(
+            resolve_default_provider_for_kind(DefaultProviderKind::Session, &empty),
+            "claude"
+        );
+
+        let custom_default = json!({ "providers": { "default": "agy" } });
+        assert_eq!(
+            resolve_default_provider_for_kind(DefaultProviderKind::Bot, &custom_default),
+            "codex"
+        );
+        assert_eq!(
+            resolve_default_provider_for_kind(DefaultProviderKind::Automation, &custom_default),
+            "claude"
+        );
+        assert_eq!(
+            resolve_default_provider_for_kind(DefaultProviderKind::Session, &custom_default),
+            "agy"
+        );
     }
 }
