@@ -134,12 +134,8 @@ fn valid_id(raw: &str, l: &str, max: usize, run: bool) -> Result<String, DbError
 fn valid_rel_path(raw: &str, l: &str) -> Result<String, DbError> {
     let (t, b) = (raw.trim(), raw.trim().as_bytes());
     let drv = b.get(1) == Some(&b':') && b.first().is_some_and(u8::is_ascii_alphabetic);
-    let dot = t.split('/').any(|p| {
-        matches!(
-            p.to_ascii_lowercase().as_str(),
-            ".git" | ".agent-flow" | "agent-flow" | ".."
-        )
-    });
+    let dot = af_protocol::policy::is_protected_write_target(t, &[])
+        || t.split('/').any(|p| p.eq_ignore_ascii_case("agent-flow"));
     if t.is_empty() || t.starts_with('/') || t.contains(['\\', '\0']) || t.len() > 256 || drv || dot
     {
         return Err(bd(&format!("{l} unsafe")));
@@ -565,6 +561,32 @@ fn exec_file_step(
             Component::Normal(s) => target.push(s),
             _ => return Err(sf("E_WF_UNSAFE_PATH")),
         }
+    }
+    let parent_protected = target
+        .parent()
+        .and_then(|p| fs::canonicalize(p).ok())
+        .is_some_and(|canon| {
+            af_protocol::policy::is_protected_write_target(&canon.to_string_lossy(), &[])
+        });
+    let link_protected = fs::read_link(&target).is_ok_and(|link_dest| {
+        let joined = if link_dest.is_absolute() {
+            link_dest
+        } else {
+            target
+                .parent()
+                .map(|p| p.join(&link_dest))
+                .unwrap_or(link_dest)
+        };
+        af_protocol::policy::is_protected_write_target(&joined.to_string_lossy(), &[])
+    });
+    if af_protocol::policy::is_protected_write_target(&target.to_string_lossy(), &[])
+        || fs::canonicalize(&target).is_ok_and(|canon| {
+            af_protocol::policy::is_protected_write_target(&canon.to_string_lossy(), &[])
+        })
+        || parent_protected
+        || link_protected
+    {
+        return Err(sf("E_WF_UNSAFE_PATH"));
     }
     let ok = jstr(step, "outputKey").to_string();
     if mode == "read" {
@@ -1109,6 +1131,13 @@ impl DeskDb {
         handoff_id: &str,
         output: &Value,
     ) -> Result<Value, DbError> {
+        let Some(approved) = output.get("approved").and_then(Value::as_bool) else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_workflow_handoff",
+                message: "Field `approved` (boolean) is required".into(),
+            });
+        };
+        let decision = af_protocol::policy::step_approval_decision(approved);
         let (now, dir) = (now_millis(), self.data_dir().map(Path::to_path_buf));
         let (capped, _, _) = cap_value(output.clone(), MAX_HANDED_INPUT_BYTES);
         let os = serde_json::to_string(&capped)?;
@@ -1123,22 +1152,51 @@ impl DeskDb {
             let uq = "UPDATE workflow_handoffs SET state='consumed',result_json=?3,updated_at=?4 WHERE handoff_id=?1 AND workflow_run_id=?2 AND state IN ('queued','dispatched')";
             tx.execute(uq, params![handoff_id, run_id, os, now])?;
             rs.state.insert("lastHandoffOutput".into(), capped.clone());
-            if let Some(steps) = get_definition_steps_on_conn(tx, &rs.wf_id)? {
+            let steps_opt = get_definition_steps_on_conn(tx, &rs.wf_id)?;
+            let step_idx = usize::try_from(s_idx).unwrap_or(rs.cur);
+            if !decision.advances() {
+                let sname = steps_opt
+                    .as_deref()
+                    .and_then(|steps| steps.get(step_idx))
+                    .map(|s| jstr(s, "stepName"))
+                    .unwrap_or("");
+                let okey = steps_opt
+                    .as_deref()
+                    .and_then(|steps| steps.get(step_idx))
+                    .and_then(|s| s["outputKey"].as_str())
+                    .map(str::to_string);
+                if let Some(ok) = &okey {
+                    rs.state.insert(ok.clone(), capped.clone());
+                }
+                let out = json!({ "stepName": sname, "outputKey": okey, "approved": false, "result": capped });
+                rs.rec(tx, step_idx, &kind, decision.step_status(), &out, (0, h_cr, now))?;
+                rs.save(tx, "CANCELLED", rs.comp, rs.cur, now)?;
+            } else if let Some(steps) = steps_opt {
                 let sname = steps.get(rs.cur).map(|s| jstr(s, "stepName")).unwrap_or("");
                 let okey = steps.get(rs.cur).and_then(|s| s["outputKey"].as_str()).map(str::to_string);
                 if let Some(ok) = &okey { rs.state.insert(ok.clone(), capped.clone()); }
                 let out = json!({ "stepName": sname, "outputKey": okey, "result": capped });
-                rs.rec(tx, rs.cur, &kind, "succeeded", &out, (i64::from(matches!(kind.as_str(), "ai" | "review")), h_cr, now))?;
+                rs.rec(tx, rs.cur, &kind, decision.step_status(), &out, (i64::from(matches!(kind.as_str(), "ai" | "review")), h_cr, now))?;
                 let (ni, nc) = (rs.cur + 1, (rs.comp + 1).min(steps.len()));
                 let done = ni >= steps.len() && nc == steps.len();
                 rs.save(tx, if done { "SUCCEEDED" } else { "RUNNING" }, nc, ni, now)?;
-                if !done { let _ = execute_steps(tx, dir.as_deref(), run_id, &steps, now)?; }
+                if !done {
+                    execute_steps(tx, dir.as_deref(), run_id, &steps, now)?;
+                }
             } else {
                 let ms = rs.count.max(1) as usize;
                 let nc = (rs.comp + 1).min(ms);
                 rs.save(tx, if nc >= ms { "SUCCEEDED" } else { "RUNNING" }, nc, (rs.cur + 1).min(ms), now)?;
             }
-            let ev = json!({ "workflowRunId": run_id, "handoffId": handoff_id, "stepIndex": s_idx, "generation": gen_n, "kind": kind });
+            let ev = json!({
+                "workflowRunId": run_id,
+                "handoffId": handoff_id,
+                "stepIndex": s_idx,
+                "generation": gen_n,
+                "kind": kind,
+                "approved": approved,
+                "stepStatus": decision.step_status(),
+            });
             append_event_on_conn(tx, None, "workflow.handoff.completed", &ev)?;
             Ok(())
         }))?;

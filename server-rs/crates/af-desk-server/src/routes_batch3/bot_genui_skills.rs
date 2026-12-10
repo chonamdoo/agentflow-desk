@@ -492,6 +492,7 @@ impl TextOnlyModelExecutor for HostTextOnlyModelExecutor {
                 requested_account: self.account_id.as_deref(),
                 account_ready: true,
                 backup_accounts: Vec::new(),
+                write_targets: Vec::new(),
                 autonomy: one_shot_autonomy,
             },
         )

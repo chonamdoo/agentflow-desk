@@ -672,6 +672,13 @@ impl OutOfProcessSandbox {
                 {
                     init_git_repo(gb, &root, &repo_dir)?;
                 }
+                for (rel_link, target) in &repo.symlinks {
+                    let link_path = repo_dir.join(rel_link);
+                    if let Some(parent) = link_path.parent() {
+                        fs::create_dir_all(parent).map_err(s)?;
+                    }
+                    symlink(Path::new(target), &link_path).map_err(s)?;
+                }
                 repos.insert(repo.name.clone(), repo_dir);
             }
         }

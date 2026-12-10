@@ -436,5 +436,23 @@ mod canonical_model {
                 }
             }
         }
+
+        #[test]
+        fn step_approval_decision_matches_policy_model() {
+            let cfg = Cfg::default();
+            for approved in [false, true] {
+                let model_advances = super::step_advances(&cfg, approved);
+                let prod_decision = af_protocol::policy::step_approval_decision(approved);
+                assert_eq!(
+                    prod_decision.advances(),
+                    model_advances,
+                    "P7 mismatch for approved={approved}"
+                );
+                assert_eq!(
+                    prod_decision.step_status(),
+                    if approved { "succeeded" } else { "rejected" }
+                );
+            }
+        }
     }
 }

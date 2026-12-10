@@ -2603,6 +2603,7 @@ impl BotCliTurn {
                         requested_account: account_id.as_deref(),
                         account_ready: true,
                         backup_accounts: Vec::new(),
+                        write_targets: Vec::new(),
                         autonomy: bot_autonomy,
                     },
                 )
@@ -3300,6 +3301,11 @@ impl BotCliTurn {
             let stop_provider = self.provider.clone();
             let stop_model = effective_model.map(ToString::to_string);
             let stop_account = self.account_id.clone();
+            let stop_write_targets: Vec<PathBuf> = effective_permission
+                .is_workspace_writable()
+                .then(|| self.cli.cwd.clone())
+                .into_iter()
+                .collect();
             let stop_res = run_db(&stop_db, move |db| {
                 let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &stop_bot_id);
                 Ok(crate::policy_shadow::enforce_provider_policy(
@@ -3314,6 +3320,7 @@ impl BotCliTurn {
                         requested_account: stop_account.as_deref(),
                         account_ready: true,
                         backup_accounts: Vec::new(),
+                        write_targets: stop_write_targets,
                         autonomy: bot_autonomy_input,
                     },
                 )
@@ -5551,6 +5558,7 @@ async fn run_pass_with_failover_and_evidence(
                         account: policy_backup_acc,
                         ready: true,
                     }],
+                    write_targets: Vec::new(),
                     autonomy,
                 },
             ))
@@ -5926,6 +5934,7 @@ async fn run_single_subagent_task(
                                     account: policy_backup_acc,
                                     ready: true,
                                 }],
+                                write_targets: Vec::new(),
                                 autonomy,
                             },
                         ))
@@ -6496,6 +6505,7 @@ async fn run_bot_passes(
                             account: backup_acc_id,
                             ready: true,
                         }],
+                        write_targets: Vec::new(),
                         autonomy,
                     },
                 ))

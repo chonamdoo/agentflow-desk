@@ -1225,15 +1225,19 @@ where
     }
 }
 
-pub fn resolve_path_for_policy(path: &Path) -> String {
-    resolve_path_with_hops(path, 0)
-        .to_string_lossy()
-        .to_string()
+pub fn resolve_path_for_policy_strict(path: &Path) -> Option<PathBuf> {
+    resolve_path_with_hops_strict(path, 0)
 }
 
-fn resolve_path_with_hops(path: &Path, depth: usize) -> PathBuf {
+pub fn resolve_path_for_policy(path: &Path) -> String {
+    resolve_path_for_policy_strict(path)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| "..".to_string())
+}
+
+fn resolve_path_with_hops_strict(path: &Path, depth: usize) -> Option<PathBuf> {
     if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
+        return Some(canon);
     }
     let mut current = PathBuf::new();
     for comp in path.components() {
@@ -1245,17 +1249,27 @@ fn resolve_path_with_hops(path: &Path, depth: usize) -> PathBuf {
                 if let Ok(canon) = fs::canonicalize(&current) {
                     current = canon;
                 }
-                current.pop();
+                match current.components().next_back() {
+                    Some(Component::Normal(_)) => {
+                        current.pop();
+                    }
+                    Some(Component::RootDir | Component::Prefix(_)) => {}
+                    None | Some(Component::ParentDir | Component::CurDir) => {
+                        current.push(Component::ParentDir);
+                    }
+                }
             }
             Component::Normal(seg) => {
                 current.push(seg);
                 if let Ok(canon) = fs::canonicalize(&current) {
                     current = canon;
-                } else if depth < MAX_SYMLINK_HOPS
-                    && let Ok(meta) = fs::symlink_metadata(&current)
+                } else if let Ok(meta) = fs::symlink_metadata(&current)
                     && meta.file_type().is_symlink()
-                    && let Ok(link_target) = fs::read_link(&current)
                 {
+                    if depth >= MAX_SYMLINK_HOPS {
+                        return None;
+                    }
+                    let link_target = fs::read_link(&current).ok()?;
                     let next = if link_target.is_absolute() {
                         link_target
                     } else {
@@ -1264,27 +1278,147 @@ fn resolve_path_with_hops(path: &Path, depth: usize) -> PathBuf {
                             .unwrap_or_else(|| Path::new("/"))
                             .join(link_target)
                     };
-                    current = resolve_path_with_hops(&next, depth + 1);
+                    current = resolve_path_with_hops_strict(&next, depth + 1)?;
                 }
             }
         }
     }
-    current
+    Some(current)
 }
 
-pub fn collect_protected_login_dirs(data_dir: &Path) -> Vec<String> {
+pub fn collect_protected_login_dirs_with_home(data_dir: &Path, home: Option<&str>) -> Vec<String> {
     let mut dirs = Vec::new();
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        let home_path = PathBuf::from(home);
+    if let Some(home_raw) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        let home_path = PathBuf::from(home_raw);
         for rel in [".claude", ".codex", ".gemini/antigravity-cli"] {
             dirs.push(resolve_path_for_policy(&home_path.join(rel)));
+        }
+    }
+    for env_key in ["CLAUDE_CONFIG_DIR", "CODEX_HOME"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                dirs.push(resolve_path_for_policy(Path::new(trimmed)));
+            }
         }
     }
     let vault_dir = data_dir.join("vault");
     dirs.push(resolve_path_for_policy(&vault_dir));
     dirs
+}
+
+pub fn collect_protected_login_dirs(data_dir: &Path) -> Vec<String> {
+    let home = std::env::var("HOME").ok();
+    collect_protected_login_dirs_with_home(data_dir, home.as_deref())
+}
+
+pub fn build_protected_path_input(
+    data_dir: &Path,
+    write_targets: &[PathBuf],
+) -> ProtectedPathInput {
+    if write_targets.is_empty() {
+        return ProtectedPathInput::default();
+    }
+    let resolved_write_targets = write_targets
+        .iter()
+        .map(|target| resolve_path_for_policy(target))
+        .collect();
+    ProtectedPathInput {
+        resolved_write_targets,
+        protected_login_dirs: collect_protected_login_dirs(data_dir),
+    }
+}
+
+pub fn is_protected_path_for_policy(
+    target: &Path,
+    data_dir: &Path,
+    home: Option<&str>,
+    exempt_login_dir: Option<&Path>,
+) -> bool {
+    let Some(resolved) = resolve_path_for_policy_strict(target) else {
+        return true;
+    };
+    let mut login_dirs = collect_protected_login_dirs_with_home(data_dir, home);
+    if let Some(exempt) = exempt_login_dir
+        && let Some(canon_exempt) = resolve_path_for_policy_strict(exempt)
+        && resolved.starts_with(&canon_exempt)
+    {
+        let exempt_str = canon_exempt.to_string_lossy().to_ascii_lowercase();
+        login_dirs.retain(|d| d.to_ascii_lowercase() != exempt_str);
+    }
+    af_protocol::policy::is_protected_write_target(&resolved.to_string_lossy(), &login_dirs)
+}
+
+pub fn resolve_write_targets_on_db(
+    db: &DeskDb,
+    project_id: Option<&str>,
+    worktree_path: Option<&str>,
+    cwd: Option<&str>,
+    autonomy: &AutonomyInput,
+) -> Vec<PathBuf> {
+    let (eff, _) = effective_autonomy(autonomy);
+    if eff == AutonomyLevel::ReadOnly {
+        return Vec::new();
+    }
+    let mut targets = Vec::new();
+    if let Some(wt) = worktree_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !af_desk_db::is_placeholder_session_cwd(s))
+    {
+        targets.push(PathBuf::from(wt));
+    }
+    if let Some(c) = cwd
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !af_desk_db::is_placeholder_session_cwd(s))
+    {
+        let p = PathBuf::from(c);
+        if !targets.contains(&p) {
+            targets.push(p);
+        }
+    }
+    if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(proj) = db.get_project(pid)
+    {
+        let trimmed = proj.path.trim();
+        if !trimmed.is_empty() && !af_desk_db::is_placeholder_session_cwd(trimmed) {
+            let p = PathBuf::from(trimmed);
+            if !targets.contains(&p) {
+                targets.push(p);
+            }
+        }
+    }
+    targets
+}
+
+pub fn resolve_session_write_targets_on_db(
+    db: &DeskDb,
+    session: &SessionRecord,
+    autonomy: &AutonomyInput,
+) -> Vec<PathBuf> {
+    resolve_write_targets_on_db(
+        db,
+        session.project_id.as_deref(),
+        session.worktree_path.as_deref(),
+        Some(session.cwd.as_str()),
+        autonomy,
+    )
+}
+
+pub fn resolve_session_body_write_targets_on_db(
+    db: &DeskDb,
+    body: &Value,
+    autonomy: &AutonomyInput,
+) -> Vec<PathBuf> {
+    let project_id = body
+        .get("projectId")
+        .or_else(|| body.get("project_id"))
+        .and_then(Value::as_str);
+    let worktree_path = body
+        .get("worktreePath")
+        .or_else(|| body.get("worktree_path"))
+        .and_then(Value::as_str);
+    let cwd = body.get("cwd").and_then(Value::as_str);
+    resolve_write_targets_on_db(db, project_id, worktree_path, cwd, autonomy)
 }
 
 pub fn read_estop_fail_closed(db: &DeskDb) -> bool {
@@ -1780,6 +1914,7 @@ pub struct ProviderPolicyParams<'a> {
     pub requested_account: Option<&'a str>,
     pub account_ready: bool,
     pub backup_accounts: Vec<AccountCandidate>,
+    pub write_targets: Vec<PathBuf>,
     pub autonomy: AutonomyInput,
 }
 
@@ -1791,6 +1926,7 @@ pub struct ProviderPolicyStopParams<'a> {
     pub requested_account: Option<&'a str>,
     pub account_ready: bool,
     pub backup_accounts: Vec<AccountCandidate>,
+    pub write_targets: Vec<PathBuf>,
     pub autonomy: AutonomyInput,
 }
 
@@ -1827,11 +1963,12 @@ pub fn enforce_provider_policy_with_stop(
             ),
         ..params.autonomy
     };
+    let protected_paths = build_protected_path_input(params.data_dir, &params.write_targets);
     let input = PolicyInput {
         stop: params.stop,
         disabled_providers: disabled,
         target: PolicyModelTarget::Provider(model_input),
-        protected_paths: ProtectedPathInput::default(),
+        protected_paths,
         autonomy: enforced_autonomy,
     };
     match effective_policy(&input) {
@@ -1871,6 +2008,7 @@ pub fn enforce_provider_policy(
         requested_account: params.requested_account,
         account_ready: params.account_ready,
         backup_accounts: params.backup_accounts,
+        write_targets: params.write_targets,
         autonomy: params.autonomy,
     })
 }
@@ -1883,6 +2021,7 @@ pub struct AfStartPolicyParams<'a> {
     pub project_paused: bool,
     pub explicit_provider: Option<&'a str>,
     pub explicit_model: Option<&'a str>,
+    pub write_target: Option<&'a Path>,
 }
 
 pub fn enforce_af_start_policy_with_stop(
@@ -1890,6 +2029,7 @@ pub fn enforce_af_start_policy_with_stop(
     data_dir: &Path,
     explicit_provider: Option<&str>,
     explicit_model: Option<&str>,
+    write_target: Option<&Path>,
 ) -> Result<Option<ResolvedModel>, PolicyDenyReason> {
     let settings = read_settings_json(data_dir);
     let disabled = read_disabled_providers(data_dir);
@@ -1908,6 +2048,8 @@ pub fn enforce_af_start_policy_with_stop(
         )),
         _ => None,
     };
+    let write_targets: Vec<PathBuf> = write_target.map(Path::to_path_buf).into_iter().collect();
+    let protected_paths = build_protected_path_input(data_dir, &write_targets);
     let input = PolicyInput {
         stop,
         disabled_providers: disabled,
@@ -1915,7 +2057,7 @@ pub fn enforce_af_start_policy_with_stop(
             provider: norm_provider,
             model,
         },
-        protected_paths: ProtectedPathInput::default(),
+        protected_paths,
         autonomy: AutonomyInput {
             requested: AutonomyLevel::WorkspaceAuto,
             owner_cap: AutonomyLevel::Full,
@@ -1949,6 +2091,7 @@ pub fn enforce_af_start_policy(
         params.data_dir,
         params.explicit_provider,
         params.explicit_model,
+        params.write_target,
     )
 }
 
@@ -2364,5 +2507,166 @@ mod tests {
         assert_ne!(err.code("internal_error"), "estop_active");
         let resp = err.http_response(None, true);
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn protected_path_policy_blocks_dotdot_case_variants_and_credential_dirs() {
+        let (dir, db) = temp_db();
+        let repo = dir.path.join("repo");
+        let fake_home = dir.path.join("home");
+        fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
+        fs::create_dir_all(repo.join("a")).expect("mkdir a");
+        fs::create_dir_all(fake_home.join(".claude")).expect("mkdir fake .claude");
+
+        let home_str = fake_home.to_string_lossy().to_string();
+        assert!(is_protected_path_for_policy(
+            &repo.join("a/../.git/config"),
+            &dir.path,
+            Some(&home_str),
+            None,
+        ));
+        assert!(is_protected_path_for_policy(
+            &repo.join("nonexistent/../.git/config"),
+            &dir.path,
+            Some(&home_str),
+            None,
+        ));
+        assert!(is_protected_path_for_policy(
+            &repo.join(".GIT/config"),
+            &dir.path,
+            Some(&home_str),
+            None,
+        ));
+        assert!(is_protected_path_for_policy(
+            &repo.join(".Git/HEAD"),
+            &dir.path,
+            Some(&home_str),
+            None,
+        ));
+        assert!(is_protected_path_for_policy(
+            &repo.join(".Agent-Flow/ledger.jsonl"),
+            &dir.path,
+            Some(&home_str),
+            None,
+        ));
+        assert!(is_protected_path_for_policy(
+            &fake_home.join(".SSH/id_ed25519"),
+            &dir.path,
+            Some(&home_str),
+            None,
+        ));
+        assert!(is_protected_path_for_policy(
+            &fake_home.join(".AWS/credentials"),
+            &dir.path,
+            Some(&home_str),
+            None,
+        ));
+        assert!(is_protected_path_for_policy(
+            &fake_home.join(".CLAUDE/settings.json"),
+            &dir.path,
+            Some(&home_str),
+            None,
+        ));
+        assert!(!is_protected_path_for_policy(
+            &repo.join("src/main.rs"),
+            &dir.path,
+            Some(&home_str),
+            None,
+        ));
+        assert!(!is_protected_path_for_policy(
+            &repo.join(".gitignore"),
+            &dir.path,
+            Some(&home_str),
+            None,
+        ));
+
+        let af_err = enforce_af_start_policy(AfStartPolicyParams {
+            db: &db,
+            data_dir: &dir.path,
+            host_mode: HostMode::Normal,
+            scope_paused: false,
+            project_paused: false,
+            explicit_provider: None,
+            explicit_model: None,
+            write_target: Some(&repo.join("a/../.git")),
+        })
+        .expect_err("af start into a/../.git must be denied");
+        assert_eq!(af_err, PolicyDenyReason::ProtectedPath);
+        assert_eq!(af_err.http_status(), Some(403));
+
+        let prov_err = enforce_provider_policy(ProviderPolicyParams {
+            db: &db,
+            data_dir: &dir.path,
+            host_mode: HostMode::Normal,
+            scope_paused: false,
+            project_paused: false,
+            requested_provider: "claude",
+            requested_model: None,
+            requested_account: None,
+            account_ready: true,
+            backup_accounts: Vec::new(),
+            write_targets: vec![repo.join(".GIT")],
+            autonomy: AutonomyInput {
+                requested: AutonomyLevel::WorkspaceAuto,
+                owner_cap: AutonomyLevel::Full,
+                unattended_cap: AutonomyLevel::Full,
+                shape_cap: AutonomyLevel::Full,
+                parent_cap: AutonomyLevel::Full,
+                grant: ElevationGrant::Owner,
+                attended: true,
+                is_blackbox: false,
+            },
+        })
+        .expect_err("provider execution targeting .GIT must be denied");
+        assert_eq!(prov_err, PolicyDenyReason::ProtectedPath);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_path_policy_blocks_symlinks_into_git_and_symlink_loops() {
+        use std::os::unix::fs::symlink;
+
+        let (dir, db) = temp_db();
+        let repo = dir.path.join("repo");
+        fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
+        fs::write(repo.join(".git/config"), "[core]\n").expect("write .git/config");
+
+        let dir_link = repo.join("git_dir_link");
+        symlink(repo.join(".git"), &dir_link).expect("symlink dir to .git");
+        let file_link = repo.join("git_file_link");
+        symlink(repo.join(".git/config"), &file_link).expect("symlink file to .git/config");
+        let loop_a = repo.join("loop_a");
+        let loop_b = repo.join("loop_b");
+        symlink(&loop_b, &loop_a).expect("symlink loop_a");
+        symlink(&loop_a, &loop_b).expect("symlink loop_b");
+
+        assert!(is_protected_path_for_policy(
+            &dir_link.join("config"),
+            &dir.path,
+            None,
+            None,
+        ));
+        assert!(is_protected_path_for_policy(
+            &file_link, &dir.path, None, None,
+        ));
+        assert!(is_protected_path_for_policy(
+            &loop_a.join("file"),
+            &dir.path,
+            None,
+            None,
+        ));
+
+        let err = enforce_af_start_policy(AfStartPolicyParams {
+            db: &db,
+            data_dir: &dir.path,
+            host_mode: HostMode::Normal,
+            scope_paused: false,
+            project_paused: false,
+            explicit_provider: None,
+            explicit_model: None,
+            write_target: Some(&dir_link),
+        })
+        .expect_err("af start into symlinked .git must be denied");
+        assert_eq!(err, PolicyDenyReason::ProtectedPath);
     }
 }

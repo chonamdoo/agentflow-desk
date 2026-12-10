@@ -1,0 +1,516 @@
+{
+  "schemaVersion": 1,
+  "id": "R09-reject-and-protected-path-effects",
+  "title": "거절과 보호 경로 집행(P7·P8) 효과: 워크플로 승인 거절의 rejected 기록·approved 누락 400·설정 파일 쓰기 forbidden_file(.git/..·심볼릭 링크·대소문자) 미변경·실행 시작 protected_path(403) 호출 0건을 단언한다",
+  "category": "regression",
+  "ciBucket": "ci2",
+  "tiers": [
+    "T0_fake"
+  ],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "gitRepos": [
+      {
+        "name": "main",
+        "initGit": true,
+        "initialFiles": {
+          "README.md": "# R09 Reject & Protected Path Repo\n",
+          "a/placeholder.txt": "placeholder\n"
+        },
+        "symlinks": {
+          "git_link": ".git",
+          "git_config_link": ".git/config"
+        }
+      }
+    ],
+    "fakeProviders": {
+      "claude": {
+        "mode": "ok"
+      },
+      "codex": {
+        "mode": "ok"
+      },
+      "agy": {
+        "mode": "ok"
+      }
+    }
+  },
+  "clients": [
+    "clientA"
+  ],
+  "steps": [
+    {
+      "id": "r9-create-bot",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "승인 워크플로 테스트용 봇을 만든다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "r9-bot",
+          "slug": "r9-bot",
+          "displayName": "R9 Bot",
+          "agentHarness": "claude"
+        }
+      }
+    },
+    {
+      "id": "r9-create-workflow",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "두 단계 사람 승인 워크플로를 만든다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/r9-bot/workflows",
+        "expectStatus": 201,
+        "body": {
+          "workflowId": "r9-approval",
+          "name": "R9 Approval",
+          "enabled": true,
+          "steps": [
+            {
+              "stepName": "approve-deploy",
+              "kind": "ask_owner",
+              "question": "배포를 진행할까요?",
+              "outputKey": "deployDecision"
+            },
+            {
+              "stepName": "approve-publish",
+              "kind": "ask_owner",
+              "question": "공개할까요?",
+              "outputKey": "publishDecision"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "r9-start-run-1",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "첫 워크플로 실행을 시작해 승인 대기 상태에 둔다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/r9-bot/workflows/r9-approval/run",
+        "expectStatus": 201,
+        "body": {
+          "workflowRunId": "r9run1"
+        }
+      },
+      "save": {
+        "handoff_1": "/outcome/pendingHandoff/handoffId"
+      },
+      "dbAssert": [
+        {
+          "table": "workflow_runs",
+          "where": {
+            "workflow_run_id": "r9run1",
+            "status": "WAITING_HANDOFF"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ]
+    },
+    {
+      "id": "r9-missing-approved-400",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "approved 필드가 없는 본문은 HTTP 400으로 거부되고 단계가 진행되지 않는다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/workflows/r9run1/handoffs/$VAR_HANDOFF_1/complete",
+        "expectStatus": 400,
+        "expectJson": {
+          "/error/code": "invalid_workflow_handoff"
+        },
+        "body": {
+          "note": "missing approved flag"
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "workflow_runs",
+          "where": {
+            "workflow_run_id": "r9run1",
+            "status": "WAITING_HANDOFF"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        },
+        {
+          "table": "workflow_handoffs",
+          "where": {
+            "handoff_id": "$VAR_HANDOFF_1",
+            "state": "dispatched"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        },
+        {
+          "table": "workflow_step_executions",
+          "where": {
+            "workflow_run_id": "r9run1",
+            "step_index": 1
+          },
+          "minRows": 0,
+          "maxRows": 0
+        }
+      ]
+    },
+    {
+      "id": "r9-reject-run-1",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "approved=false 거절은 0단계를 rejected로 기록하고 다음 단계 실행 기록과 핸드오프를 0행으로 유지한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/workflows/r9run1/handoffs/$VAR_HANDOFF_1/complete",
+        "expectStatus": 200,
+        "expectJson": {
+          "/workflowRun/status": "CANCELLED"
+        },
+        "body": {
+          "approved": false
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "workflow_step_executions",
+          "where": {
+            "workflow_run_id": "r9run1",
+            "step_index": 0,
+            "status": "rejected"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        },
+        {
+          "table": "workflow_step_executions",
+          "where": {
+            "workflow_run_id": "r9run1",
+            "step_index": 0,
+            "status": "succeeded"
+          },
+          "minRows": 0,
+          "maxRows": 0
+        },
+        {
+          "table": "workflow_step_executions",
+          "where": {
+            "workflow_run_id": "r9run1",
+            "step_index": 1
+          },
+          "minRows": 0,
+          "maxRows": 0
+        },
+        {
+          "table": "workflow_handoffs",
+          "where": {
+            "workflow_run_id": "r9run1",
+            "step_index": 1
+          },
+          "minRows": 0,
+          "maxRows": 0
+        }
+      ]
+    },
+    {
+      "id": "r9-start-run-2",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "웹 클라이언트 형식({ output: { approved: false } }) 검증을 위해 두 번째 실행을 시작한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/r9-bot/workflows/r9-approval/run",
+        "expectStatus": 201,
+        "body": {
+          "workflowRunId": "r9run2"
+        }
+      },
+      "save": {
+        "handoff_2": "/outcome/pendingHandoff/handoffId"
+      }
+    },
+    {
+      "id": "r9-reject-run-2-web-envelope",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "웹 클라이언트가 보내는 { output: { approved: false } }도 동일하게 rejected로 닫히고 다음 단계가 0행이다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/workflows/r9run2/handoffs/$VAR_HANDOFF_2/complete",
+        "expectStatus": 200,
+        "expectJson": {
+          "/workflowRun/status": "CANCELLED"
+        },
+        "body": {
+          "output": {
+            "approved": false
+          }
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "workflow_step_executions",
+          "where": {
+            "workflow_run_id": "r9run2",
+            "step_index": 0,
+            "status": "rejected"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        },
+        {
+          "table": "workflow_step_executions",
+          "where": {
+            "workflow_run_id": "r9run2",
+            "step_index": 1
+          },
+          "minRows": 0,
+          "maxRows": 0
+        },
+        {
+          "table": "workflow_handoffs",
+          "where": {
+            "workflow_run_id": "r9run2",
+            "step_index": 1
+          },
+          "minRows": 0,
+          "maxRows": 0
+        }
+      ]
+    },
+    {
+      "id": "r9-create-project",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "실제 .git과 심볼릭 링크가 있는 프로젝트를 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects",
+        "expectStatus": 201,
+        "body": {
+          "name": "R09 Protected Repo",
+          "path": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "proj_id": "/project/id"
+      }
+    },
+    {
+      "id": "r9-put-git-config-forbidden",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "PUT /api/agent-config/file의 .git/config 쓰기는 403 forbidden_file로 거부되고 파일이 바뀌지 않는다",
+      "api": {
+        "method": "PUT",
+        "path": "/api/agent-config/file",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "forbidden_file"
+        },
+        "body": {
+          "root": "project",
+          "projectId": "$VAR_PROJ_ID",
+          "path": ".git/config",
+          "content": "[r9]\n\tmarker = R9_DIRECT_OVERWRITE\n"
+        }
+      },
+      "fileAssert": [
+        {
+          "path": "$REPO_MAIN/.git/config",
+          "exists": true,
+          "notContains": [
+            "R9_DIRECT_OVERWRITE"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "r9-put-dotdot-git-config-forbidden",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "a/../.git/config 우회 쓰기도 403 forbidden_file로 거부되고 파일이 바뀌지 않는다",
+      "api": {
+        "method": "PUT",
+        "path": "/api/agent-config/file",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "forbidden_file"
+        },
+        "body": {
+          "root": "project",
+          "projectId": "$VAR_PROJ_ID",
+          "path": "a/../.git/config",
+          "content": "[r9]\n\tmarker = R9_DOTDOT_OVERWRITE\n"
+        }
+      },
+      "fileAssert": [
+        {
+          "path": "$REPO_MAIN/.git/config",
+          "exists": true,
+          "notContains": [
+            "R9_DOTDOT_OVERWRITE"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "r9-put-symlink-dir-git-forbidden",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "심볼릭 링크(git_link -> .git) 경유 쓰기는 403 forbidden_file로 거부되고 .git/config가 바뀌지 않는다",
+      "api": {
+        "method": "PUT",
+        "path": "/api/agent-config/file",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "forbidden_file"
+        },
+        "body": {
+          "root": "project",
+          "projectId": "$VAR_PROJ_ID",
+          "path": "git_link/config",
+          "content": "[r9]\n\tmarker = R9_SYMLINK_DIR_OVERWRITE\n"
+        }
+      },
+      "fileAssert": [
+        {
+          "path": "$REPO_MAIN/.git/config",
+          "exists": true,
+          "notContains": [
+            "R9_SYMLINK_DIR_OVERWRITE"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "r9-put-symlink-file-git-forbidden",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "심볼릭 링크(git_config_link -> .git/config) 직접 쓰기도 403 forbidden_file로 거부된다",
+      "api": {
+        "method": "PUT",
+        "path": "/api/agent-config/file",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "forbidden_file"
+        },
+        "body": {
+          "root": "project",
+          "projectId": "$VAR_PROJ_ID",
+          "path": "git_config_link",
+          "content": "[r9]\n\tmarker = R9_SYMLINK_FILE_OVERWRITE\n"
+        }
+      },
+      "fileAssert": [
+        {
+          "path": "$REPO_MAIN/.git/config",
+          "exists": true,
+          "notContains": [
+            "R9_SYMLINK_FILE_OVERWRITE"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "r9-put-upper-git-config-forbidden",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "대소문자 변형(.GIT/config)과 새 파일(.git/r9-new)도 403 forbidden_file로 거부되고 생성되지 않는다",
+      "api": {
+        "method": "PUT",
+        "path": "/api/agent-config/file",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "forbidden_file"
+        },
+        "body": {
+          "root": "project",
+          "projectId": "$VAR_PROJ_ID",
+          "path": ".GIT/r9-new",
+          "content": "R9_NEW_FILE\n"
+        }
+      },
+      "fileAssert": [
+        {
+          "path": "$REPO_MAIN/.git/r9-new",
+          "exists": false
+        }
+      ]
+    },
+    {
+      "id": "r9-exec-session-protected-git-denied",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "보호 경로(.git)를 쓰기 대상으로 삼는 세션 시작 요청은 403 protected_path로 거부되고 프로바이더 호출이 0건이다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "protected_path"
+        },
+        "body": {
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "text": "R9_PROTECTED_GIT_EXEC",
+          "cwd": "$REPO_MAIN/.git"
+        }
+      },
+      "fakeAssert": {
+        "noInvocations": {}
+      }
+    },
+    {
+      "id": "r9-exec-session-protected-symlink-denied",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "심볼릭 링크(git_link -> .git)를 쓰기 대상으로 삼는 세션 시작 요청도 403 protected_path로 거부되고 프로바이더 호출이 0건이다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "protected_path"
+        },
+        "body": {
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "text": "R9_PROTECTED_SYMLINK_EXEC",
+          "cwd": "$REPO_MAIN/git_link"
+        }
+      },
+      "fakeAssert": {
+        "noInvocations": {}
+      }
+    },
+    {
+      "id": "r9-exec-session-protected-dotdot-denied",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "a/../.git 경로를 쓰기 대상으로 삼는 세션 시작 요청도 403 protected_path로 거부되고 프로바이더 호출이 0건이다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "protected_path"
+        },
+        "body": {
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "text": "R9_PROTECTED_DOTDOT_EXEC",
+          "cwd": "$REPO_MAIN/a/../.git"
+        }
+      },
+      "fakeAssert": {
+        "noInvocations": {}
+      }
+    }
+  ]
+}

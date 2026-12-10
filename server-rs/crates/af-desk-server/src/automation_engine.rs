@@ -1140,6 +1140,13 @@ pub async fn execute_manual_automation_run(
                         &resolved_provider,
                         requested_model.as_deref(),
                     );
+                let auto_write_targets = crate::policy_shadow::resolve_write_targets_on_db(
+                    db,
+                    eff.as_deref(),
+                    None,
+                    None,
+                    &auto_autonomy_input,
+                );
                 let policy_enforced = match crate::policy_shadow::enforce_provider_policy(
                     crate::policy_shadow::ProviderPolicyParams {
                         db,
@@ -1152,6 +1159,7 @@ pub async fn execute_manual_automation_run(
                         requested_account: requested_account.as_deref(),
                         account_ready: true,
                         backup_accounts: Vec::new(),
+                        write_targets: auto_write_targets,
                         autonomy: auto_autonomy_input,
                     },
                 ) {
@@ -1366,6 +1374,13 @@ async fn execute_automation_run_inner(
                 &resolved_provider,
                 requested_model.as_deref(),
             );
+        let auto_write_targets = crate::policy_shadow::resolve_write_targets_on_db(
+            &db,
+            eff_pid.as_deref(),
+            None,
+            None,
+            &auto_autonomy_input,
+        );
         let policy_enforced = match crate::policy_shadow::enforce_provider_policy(
             crate::policy_shadow::ProviderPolicyParams {
                 db: &db,
@@ -1378,6 +1393,7 @@ async fn execute_automation_run_inner(
                 requested_account: requested_account.as_deref(),
                 account_ready: true,
                 backup_accounts: Vec::new(),
+                write_targets: auto_write_targets,
                 autonomy: auto_autonomy_input,
             },
         ) {

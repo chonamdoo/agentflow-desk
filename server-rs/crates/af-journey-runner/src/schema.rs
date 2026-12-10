@@ -44,6 +44,7 @@ pub struct GitRepoFixture {
     pub name: String,
     pub init_git: bool,
     pub initial_files: BTreeMap<String, String>,
+    pub symlinks: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -414,7 +415,11 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
         return Err(format!("maxLiveTurns {}", s.max_live_turns));
     }
     let bad_repo = |r: &GitRepoFixture| {
-        !is_valid_label(&r.name) || r.initial_files.keys().any(|k| !is_normal_rel_path(k))
+        !is_valid_label(&r.name)
+            || r.initial_files.keys().any(|k| !is_normal_rel_path(k))
+            || r.symlinks
+                .iter()
+                .any(|(k, v)| !is_normal_rel_path(k) || v.trim().is_empty() || v.contains('\0'))
     };
     let mut skill_ids = BTreeSet::new();
     let bad_skill = |sk: &StageSkillFixture| {

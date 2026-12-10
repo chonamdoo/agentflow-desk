@@ -25,7 +25,8 @@ use crate::agy_account::resolve_user_home_dir;
 use crate::auth::IngressMode;
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::system_fs::{
-    is_forbidden_config_relative_path, is_forbidden_config_target, resolve_path_for_guard,
+    is_forbidden_config_relative_path, is_forbidden_config_target_with_exempt,
+    resolve_path_for_guard,
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch2::{
@@ -1393,17 +1394,16 @@ async fn resolve_agent_config_file_target(
             ctx.skip_csp,
         ));
     }
-    if is_forbidden_config_relative_path(Path::new(&normalized_rel)) {
-        return Err(json_error_opts(
-            StatusCode::FORBIDDEN,
-            "forbidden_file",
-            forbidden_msg,
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
-
     if root_name == "agentflow" {
+        if is_forbidden_config_relative_path(Path::new(&normalized_rel)) {
+            return Err(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden_file",
+                forbidden_msg,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         return resolve_agentflow_config_target(
             rel,
             normalized_rel,
@@ -1414,7 +1414,7 @@ async fn resolve_agent_config_file_target(
         .await;
     }
 
-    let base = if root_name == "project" {
+    let (base, exempt_login_dir): (PathBuf, Option<PathBuf>) = if root_name == "project" {
         let Some((_, proj_dir)) = resolve_optional_project_dir(project_id, ctx).await? else {
             return Err(json_error_opts(
                 StatusCode::BAD_REQUEST,
@@ -1424,13 +1424,18 @@ async fn resolve_agent_config_file_target(
                 ctx.skip_csp,
             ));
         };
-        proj_dir
+        (proj_dir, None)
     } else if root_name == "home" {
-        let allowed_home_prefix = normalized_rel.starts_with(".claude/")
-            || normalized_rel.starts_with(".codex/")
-            || normalized_rel.starts_with(".gemini/antigravity-cli/")
-            || normalized_rel.starts_with(".agents/");
-        if !allowed_home_prefix {
+        let matched_prefix = [
+            ".claude/",
+            ".codex/",
+            ".gemini/antigravity-cli/",
+            ".agents/",
+        ]
+        .iter()
+        .find(|prefix| normalized_rel.starts_with(*prefix))
+        .copied();
+        let Some(prefix) = matched_prefix else {
             return Err(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "invalid_path",
@@ -1438,8 +1443,10 @@ async fn resolve_agent_config_file_target(
                 ctx.csp_host,
                 ctx.skip_csp,
             ));
-        }
-        PathBuf::from(home)
+        };
+        let home_path = PathBuf::from(home);
+        let exempt = home_path.join(prefix.trim_end_matches('/'));
+        (home_path, Some(exempt))
     } else if root_name == "auto_memory" {
         let Some((_, proj_dir)) = resolve_optional_project_dir(project_id, ctx).await? else {
             return Err(json_error_opts(
@@ -1462,9 +1469,10 @@ async fn resolve_agent_config_file_target(
                 ctx.skip_csp,
             ));
         };
-        PathBuf::from(mem_dir)
+        (PathBuf::from(mem_dir), Some(home_path.join(".claude")))
     } else if let Some((_, cr)) = SupportedProvider::by_config_root(root_name) {
-        PathBuf::from(home).join(cr.dir)
+        let dir = PathBuf::from(home).join(cr.dir);
+        (dir.clone(), Some(dir))
     } else {
         return Err(json_error_opts(
             StatusCode::BAD_REQUEST,
@@ -1475,7 +1483,13 @@ async fn resolve_agent_config_file_target(
         ));
     };
 
-    if is_forbidden_config_target(&base, &normalized_rel, ctx.data_dir, home) {
+    if is_forbidden_config_target_with_exempt(
+        &base,
+        &normalized_rel,
+        ctx.data_dir,
+        home,
+        exempt_login_dir.as_deref(),
+    ) {
         return Err(json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
@@ -1593,6 +1607,11 @@ fn is_forbidden_resolved_target(resolved: &Path, data_dir: &Path) -> bool {
     let canon_data = resolve_path_for_guard(data_dir);
     if resolved.starts_with(&canon_data)
         && resolved != canon_data.join(AGENTFLOW_INSTRUCTIONS_FILENAME)
+    {
+        return true;
+    }
+    let home = std::env::var("HOME").ok();
+    if crate::policy_shadow::is_protected_path_for_policy(resolved, data_dir, home.as_deref(), None)
     {
         return true;
     }

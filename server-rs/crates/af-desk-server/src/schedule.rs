@@ -2681,6 +2681,7 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                     requested_account: pref_account.as_deref(),
                     account_ready: true,
                     backup_accounts: Vec::new(),
+                    write_targets: Vec::new(),
                     autonomy: routine_autonomy,
                 },
             ) {

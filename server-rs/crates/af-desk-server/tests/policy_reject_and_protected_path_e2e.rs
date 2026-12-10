@@ -1,0 +1,371 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::server::spawn_server;
+use bytes::Bytes;
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TEST_TOKEN: &str = "policy-p7-p8-e2e-test-token-0123456789abcdef0123456789abcdef";
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "af-desk-p7p8-{label}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
+    Config {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        attach_port: None,
+        token: TEST_TOKEN.to_string(),
+        version: "0.7.14-p7p8-e2e".to_string(),
+        host_mode: HostMode::Normal,
+        headless_host: true,
+        instance_id: "inst-p7p8-e2e".to_string(),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        resume_cmd: None,
+        lock_home: lock_dir.to_path_buf(),
+        data_dir: Some(data_dir.to_path_buf()),
+        web_dir: None,
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+    }
+}
+
+async fn http_req(
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let bytes = body
+        .map(|v| serde_json::to_vec(&v).expect("encode json"))
+        .unwrap_or_default();
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(HOST, format!("127.0.0.1:{port}"))
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"));
+    if !bytes.is_empty() {
+        builder = builder.header(CONTENT_TYPE, "application/json");
+    }
+    let req = builder
+        .body(Full::new(Bytes::from(bytes)))
+        .expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    let parsed = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
+    (status, parsed)
+}
+
+#[tokio::test]
+async fn p7_workflow_approval_reject_records_rejected_and_blocks_missing_approved() {
+    let root = unique_temp_dir("p7-wf");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+
+    let srv = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, bot) = http_req(
+        port,
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "botId": "p7-bot",
+            "slug": "p7-bot",
+            "displayName": "P7 Bot",
+            "agentHarness": "claude"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot}");
+
+    let (st, wf) = http_req(
+        port,
+        Method::POST,
+        "/api/bots/p7-bot/workflows",
+        Some(json!({
+            "workflowId": "p7-approval",
+            "name": "P7 Approval",
+            "enabled": true,
+            "steps": [
+                {
+                    "stepName": "gate-1",
+                    "kind": "ask_owner",
+                    "question": "Approve deploy?",
+                    "outputKey": "d1"
+                },
+                {
+                    "stepName": "gate-2",
+                    "kind": "ask_owner",
+                    "question": "Approve publish?",
+                    "outputKey": "d2"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{wf}");
+
+    let (st, started) = http_req(
+        port,
+        Method::POST,
+        "/api/bots/p7-bot/workflows/p7-approval/run",
+        Some(json!({ "workflowRunId": "p7run1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{started}");
+    let hid = started["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .expect("handoffId")
+        .to_string();
+
+    for bad_body in [
+        json!({}),
+        json!({ "output": {} }),
+        json!({ "approved": "false" }),
+        json!({ "approved": false, "output": { "approved": true } }),
+    ] {
+        let (st, bad) = http_req(
+            port,
+            Method::POST,
+            &format!("/api/bots/workflows/p7run1/handoffs/{hid}/complete"),
+            Some(bad_body.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "body={bad_body} resp={bad}");
+        assert_eq!(bad["error"]["code"], "invalid_workflow_handoff", "{bad}");
+    }
+
+    let (st, rejected) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/bots/workflows/p7run1/handoffs/{hid}/complete"),
+        Some(json!({ "approved": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rejected}");
+    assert_eq!(rejected["workflowRun"]["status"], "CANCELLED", "{rejected}");
+    assert_eq!(rejected["workflowRun"]["completedSteps"], 0, "{rejected}");
+    let steps = rejected["steps"].as_array().expect("steps");
+    assert!(
+        steps
+            .iter()
+            .any(|s| s["stepIndex"] == 0 && s["status"] == "rejected"),
+        "expected step 0 rejected in {rejected}"
+    );
+    assert!(
+        !steps
+            .iter()
+            .any(|s| s["stepIndex"] == 0 && s["status"] == "succeeded"),
+        "step 0 must not be succeeded in {rejected}"
+    );
+    assert!(
+        !steps.iter().any(|s| s["stepIndex"] == 1),
+        "step 1 must have 0 execution rows in {rejected}"
+    );
+    let handoffs = rejected["handoffs"].as_array().expect("handoffs");
+    assert!(
+        !handoffs.iter().any(|h| h["stepIndex"] == 1),
+        "step 1 must have 0 handoffs in {rejected}"
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn p8_protected_paths_block_agent_config_write_and_execution_starts() {
+    let root = unique_temp_dir("p8-prot");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(repo_dir.join(".git")).expect("mkdir .git");
+    fs::create_dir_all(repo_dir.join("a")).expect("mkdir a");
+    let git_cfg = repo_dir.join(".git/config");
+    fs::write(&git_cfg, "[core]\n\trepositoryformatversion = 0\n").expect("seed .git/config");
+    let before = fs::read_to_string(&git_cfg).expect("read seed");
+
+    #[cfg(unix)]
+    {
+        symlink(repo_dir.join(".git"), repo_dir.join("git_link")).expect("symlink git_link");
+        symlink(&git_cfg, repo_dir.join("git_cfg_link")).expect("symlink git_cfg_link");
+    }
+
+    let srv = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "P8 Repo",
+            "path": repo_dir.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let pid = proj["project"]["id"].as_str().expect("pid").to_string();
+
+    let mut forbidden_paths = vec![
+        ".git/config",
+        ".GIT/config",
+        "a/../.git/config",
+        ".git/hooks/pre-commit",
+        ".agent-flow/state.json",
+    ];
+    #[cfg(unix)]
+    {
+        forbidden_paths.push("git_link/config");
+        forbidden_paths.push("git_cfg_link");
+    }
+
+    for rel in forbidden_paths {
+        let (st, resp) = http_req(
+            port,
+            Method::PUT,
+            "/api/agent-config/file",
+            Some(json!({
+                "root": "project",
+                "projectId": pid,
+                "path": rel,
+                "content": "OVERWRITTEN\n"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "rel={rel} resp={resp}");
+        assert_eq!(
+            resp["error"]["code"], "forbidden_file",
+            "rel={rel} resp={resp}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&git_cfg).expect("read after"), before);
+    assert!(!repo_dir.join(".git/hooks/pre-commit").exists());
+
+    let mut protected_cwds = vec![
+        repo_dir.join(".git").display().to_string(),
+        repo_dir.join(".GIT").display().to_string(),
+        repo_dir.join("a/../.git").display().to_string(),
+        repo_dir.join(".agent-flow").display().to_string(),
+    ];
+    #[cfg(unix)]
+    {
+        protected_cwds.push(repo_dir.join("git_link").display().to_string());
+    }
+
+    for cwd in &protected_cwds {
+        let (st, resp) = http_req(
+            port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "text": "should be denied by P8",
+                "cwd": cwd
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "cwd={cwd} resp={resp}");
+        assert_eq!(
+            resp["error"]["code"], "protected_path",
+            "cwd={cwd} resp={resp}"
+        );
+    }
+
+    let (st, git_proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "Protected Git Dir Project",
+            "path": repo_dir.join(".git").display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{git_proj}");
+    let git_pid = git_proj["project"]["id"]
+        .as_str()
+        .expect("git_pid")
+        .to_string();
+
+    let (st, auto_created) = http_req(
+        port,
+        Method::POST,
+        "/api/automations",
+        Some(json!({
+            "name": "P8 Protected Auto",
+            "enabled": true,
+            "target": { "projectId": git_pid },
+            "action": {
+                "prompt": "must not run",
+                "provider": "claude"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{auto_created}");
+    let auto_id = auto_created["id"].as_str().expect("auto_id");
+
+    let (st, auto_run) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/automations/{auto_id}/run"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{auto_run}");
+    assert_eq!(auto_run["error"]["code"], "protected_path", "{auto_run}");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

@@ -196,23 +196,6 @@ impl ShadowFx {
             .collect()
     }
 
-    async fn wait_for_shadow_event<F>(&self, label: &str, predicate: F) -> EventRecord
-    where
-        F: Fn(&EventRecord) -> bool,
-    {
-        let deadline = Instant::now() + POLL_TIMEOUT;
-        loop {
-            if let Some(ev) = self.shadow_events().into_iter().find(|e| predicate(e)) {
-                return ev;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for shadow mismatch event '{label}'; got={:?}",
-                self.shadow_events()
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
     async fn assert_no_shadow_events_for(&self, label: &str, window: Duration) {
         let deadline = Instant::now() + window;
         loop {
@@ -231,25 +214,6 @@ impl ShadowFx {
     async fn shutdown(mut self) {
         if let Some(srv) = self.srv.take() {
             srv.shutdown().await;
-        }
-    }
-
-    async fn assert_no_shadow_events_after(&self, label: &str, after_seq: i64, window: Duration) {
-        let deadline = Instant::now() + window;
-        loop {
-            let events: Vec<_> = self
-                .shadow_events()
-                .into_iter()
-                .filter(|ev| ev.seq > after_seq)
-                .collect();
-            assert!(
-                events.is_empty(),
-                "{label}: expected 0 shadow mismatches after seq {after_seq}, got: {events:?}"
-            );
-            if Instant::now() >= deadline {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
 }
@@ -489,6 +453,8 @@ async fn policy_shadow_records_exact_mismatch_payloads_and_stays_silent_on_norma
     )
     .await;
 
+    let git_cfg_path = fx.repo.join(".git").join("config");
+    let git_cfg_before = fs::read_to_string(&git_cfg_path).ok();
     let (st, git_write) = fx
         .req(
             Method::PUT,
@@ -501,18 +467,14 @@ async fn policy_shadow_records_exact_mismatch_payloads_and_stays_silent_on_norma
             })),
         )
         .await;
-    assert_eq!(st, StatusCode::OK, "{git_write}");
-    let git_ev = fx
-        .wait_for_shadow_event("agent_config_write protected_path", |ev| {
-            ev.payload["site"].as_str() == Some("agent_config_write")
-        })
-        .await;
-    assert_eq!(git_ev.payload["policyDecision"], "deny");
-    assert_eq!(git_ev.payload["policyDenyReason"], "protected_path");
-    assert_eq!(
-        git_ev.payload["mismatches"],
-        json!(["policy_deny_but_actual_start"])
-    );
+    assert_eq!(st, StatusCode::FORBIDDEN, "{git_write}");
+    assert_eq!(git_write["error"]["code"], "forbidden_file", "{git_write}");
+    assert_eq!(fs::read_to_string(&git_cfg_path).ok(), git_cfg_before);
+    fx.assert_no_shadow_events_for(
+        "protected_path enforced with zero agent_config_write mismatches",
+        QUIET_WINDOW,
+    )
+    .await;
 
     let (st, full_auto) = fx
         .req(
@@ -549,9 +511,8 @@ async fn policy_shadow_records_exact_mismatch_payloads_and_stays_silent_on_norma
         full_auto_session["session"]["autonomy"], "full",
         "{full_auto_session}"
     );
-    fx.assert_no_shadow_events_after(
+    fx.assert_no_shadow_events_for(
         "automation_run autonomy enforced with zero autonomy mismatches",
-        git_ev.seq,
         QUIET_WINDOW,
     )
     .await;

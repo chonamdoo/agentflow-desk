@@ -66,6 +66,34 @@ pub const fn stop_sweep(estop: bool, af_bound: bool) -> StopSweepDecision {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepApprovalDecision {
+    Advance,
+    Reject,
+}
+
+impl StepApprovalDecision {
+    pub const fn advances(self) -> bool {
+        matches!(self, Self::Advance)
+    }
+
+    pub const fn step_status(self) -> &'static str {
+        match self {
+            Self::Advance => "succeeded",
+            Self::Reject => "rejected",
+        }
+    }
+}
+
+pub const fn step_approval_decision(approved: bool) -> StepApprovalDecision {
+    if approved {
+        StepApprovalDecision::Advance
+    } else {
+        StepApprovalDecision::Reject
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AutonomyLevel {
@@ -661,8 +689,18 @@ mod tests {
         ];
         assert!(is_protected_write_target("/repo/.git/config", &login_dirs));
         assert!(is_protected_write_target("/repo/.GIT/HEAD", &login_dirs));
+        assert!(is_protected_write_target("/repo/.Git/Config", &login_dirs));
+        assert!(is_protected_write_target(
+            "/repo/a/../.git/config",
+            &login_dirs
+        ));
+        assert!(is_protected_write_target("a/../.git/config", &login_dirs));
         assert!(is_protected_write_target(
             "/repo/.agent-flow/ledger.jsonl",
+            &login_dirs
+        ));
+        assert!(is_protected_write_target(
+            "/repo/.Agent-Flow/state.json",
             &login_dirs
         ));
         assert!(is_protected_write_target(
@@ -670,19 +708,49 @@ mod tests {
             &login_dirs
         ));
         assert!(is_protected_write_target(
+            "/Users/alice/.SSH/authorized_keys",
+            &login_dirs
+        ));
+        assert!(is_protected_write_target(
             "/Users/alice/.aws/credentials",
+            &login_dirs
+        ));
+        assert!(is_protected_write_target(
+            "/Users/alice/.AWS/config",
             &login_dirs
         ));
         assert!(is_protected_write_target(
             "/Users/alice/.claude/.credentials.json",
             &login_dirs
         ));
+        assert!(is_protected_write_target(
+            "/Users/alice/.CLAUDE/settings.json",
+            &login_dirs
+        ));
         assert!(is_protected_write_target("/repo/../escape", &login_dirs));
         assert!(!is_protected_write_target("/repo/src/main.rs", &login_dirs));
+        assert!(!is_protected_write_target("/repo/.gitignore", &login_dirs));
+        assert!(!is_protected_write_target(
+            "/repo/.github/workflows/ci.yml",
+            &login_dirs
+        ));
         assert!(!is_protected_write_target(
             "/Users/alice/.claude-notes/a.md",
             &login_dirs
         ));
+    }
+
+    #[test]
+    fn step_approval_decision_blocks_rejection_and_advances_approval() {
+        let rej = step_approval_decision(false);
+        assert_eq!(rej, StepApprovalDecision::Reject);
+        assert!(!rej.advances());
+        assert_eq!(rej.step_status(), "rejected");
+
+        let ok = step_approval_decision(true);
+        assert_eq!(ok, StepApprovalDecision::Advance);
+        assert!(ok.advances());
+        assert_eq!(ok.step_status(), "succeeded");
     }
 
     #[test]

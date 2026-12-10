@@ -524,6 +524,7 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
                     requested_account: None,
                     account_ready: true,
                     backup_accounts: Vec::new(),
+                    write_targets: Vec::new(),
                     autonomy: img_autonomy,
                 },
             )

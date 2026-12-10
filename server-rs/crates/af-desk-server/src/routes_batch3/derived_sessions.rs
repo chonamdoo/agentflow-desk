@@ -1158,6 +1158,11 @@ async fn run_handoff_or_review(
                 derived_provenance.grant,
                 Some(&source_id_for_cap),
             );
+        let write_targets = crate::policy_shadow::resolve_session_body_write_targets_on_db(
+            db,
+            &create_input,
+            &derived_autonomy,
+        );
         let policy_enforced = crate::policy_shadow::enforce_provider_policy(
             crate::policy_shadow::ProviderPolicyParams {
                 db,
@@ -1170,6 +1175,7 @@ async fn run_handoff_or_review(
                 requested_account: req_account.as_deref(),
                 account_ready: true,
                 backup_accounts: Vec::new(),
+                write_targets,
                 autonomy: derived_autonomy,
             },
         )

@@ -167,6 +167,7 @@ async fn factory_tick_throttles_cost_unknown_and_allows_start_when_cost_known() 
                 "# Goals\n- Safe factory\n\n# Protected Paths\n- secrets/**\n".into(),
             ),
         ]),
+        symlinks: BTreeMap::new(),
     }];
     cfg.fake_gh_issues = vec![json!({
         "number": 101,
@@ -314,6 +315,7 @@ async fn factory_tick_enforces_daily_budget_pause_and_clears_on_budget_increase(
                 "# Goals\n- Safe factory\n\n# Protected Paths\n- secrets/**\n".into(),
             ),
         ]),
+        symlinks: BTreeMap::new(),
     }];
 
     let sb = OutOfProcessSandbox::start(cfg)

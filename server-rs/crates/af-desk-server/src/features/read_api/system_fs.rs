@@ -30,7 +30,6 @@ use crate::setup_status::{SetupProbeEnv, find_executable};
 
 const MAX_DIR_ENTRIES: usize = 2_000;
 const MAX_CONFIG_READ_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_SYMLINK_HOPS: usize = 16;
 
 const FORBIDDEN_CONFIG_FILENAMES: &[&str] = &[
     ".credentials.json",
@@ -50,16 +49,7 @@ const FORBIDDEN_CONFIG_FILENAMES: &[&str] = &[
 
 const FORBIDDEN_CONFIG_EXTENSIONS: &[&str] = &[".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"];
 
-const FORBIDDEN_CONFIG_DIR_SEGMENTS: &[&str] = &[".agent-flow", ".ssh", ".aws"];
-
 pub(crate) fn resolve_path_for_guard(path: &Path) -> PathBuf {
-    resolve_path_with_hops(path, 0)
-}
-
-fn resolve_path_with_hops(path: &Path, depth: usize) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
-    }
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -67,41 +57,8 @@ fn resolve_path_with_hops(path: &Path, depth: usize) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("/"))
             .join(path)
     };
-    let mut current = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            Component::Prefix(p) => current.push(p.as_os_str()),
-            Component::RootDir => current.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if let Ok(canon) = fs::canonicalize(&current) {
-                    current = canon;
-                }
-                current.pop();
-            }
-            Component::Normal(seg) => {
-                current.push(seg);
-                if let Ok(canon) = fs::canonicalize(&current) {
-                    current = canon;
-                } else if depth < MAX_SYMLINK_HOPS
-                    && let Ok(meta) = fs::symlink_metadata(&current)
-                    && meta.file_type().is_symlink()
-                    && let Ok(link_target) = fs::read_link(&current)
-                {
-                    let next = if link_target.is_absolute() {
-                        link_target
-                    } else {
-                        current
-                            .parent()
-                            .unwrap_or_else(|| Path::new("/"))
-                            .join(link_target)
-                    };
-                    current = resolve_path_with_hops(&next, depth + 1);
-                }
-            }
-        }
-    }
-    current
+    crate::policy_shadow::resolve_path_for_policy_strict(&abs)
+        .unwrap_or_else(|| PathBuf::from(".."))
 }
 
 pub(crate) fn is_daemon_state_path(resolved: &Path, data_dir: &Path, home: &str) -> bool {
@@ -121,16 +78,8 @@ pub(crate) fn is_daemon_state_path(resolved: &Path, data_dir: &Path, home: &str)
     })
 }
 
-pub(crate) fn is_forbidden_config_relative_path(rel: &Path) -> bool {
-    for comp in rel.components() {
-        if let Component::Normal(seg) = comp {
-            let lower = seg.to_string_lossy().to_ascii_lowercase();
-            if FORBIDDEN_CONFIG_DIR_SEGMENTS.contains(&lower.as_str()) {
-                return true;
-            }
-        }
-    }
-    let Some(file_name) = rel.file_name().and_then(|s| s.to_str()) else {
+fn is_forbidden_config_filename(path: &Path) -> bool {
+    let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
     let lower = file_name.to_ascii_lowercase();
@@ -142,26 +91,40 @@ pub(crate) fn is_forbidden_config_relative_path(rel: &Path) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
-pub(crate) fn is_forbidden_config_target(
+pub(crate) fn is_forbidden_config_relative_path(rel: &Path) -> bool {
+    if af_protocol::policy::is_protected_write_target(&rel.to_string_lossy(), &[]) {
+        return true;
+    }
+    is_forbidden_config_filename(rel)
+}
+
+pub(crate) fn is_forbidden_config_target_with_exempt(
     base_dir: &Path,
     normalized_rel: &str,
     data_dir: &Path,
     home: &str,
+    exempt_login_dir: Option<&Path>,
 ) -> bool {
-    if is_forbidden_config_relative_path(Path::new(normalized_rel)) {
+    if is_forbidden_config_filename(Path::new(normalized_rel)) {
         return true;
     }
-    let resolved_target = resolve_path_for_guard(&base_dir.join(normalized_rel));
+    let joined = base_dir.join(normalized_rel);
+    if crate::policy_shadow::is_protected_path_for_policy(
+        &joined,
+        data_dir,
+        Some(home),
+        exempt_login_dir,
+    ) {
+        return true;
+    }
+    let Some(resolved_target) = crate::policy_shadow::resolve_path_for_policy_strict(&joined)
+    else {
+        return true;
+    };
     if is_daemon_state_path(&resolved_target, data_dir, home) {
         return true;
     }
-    let canon_base = resolve_path_for_guard(base_dir);
-    if let Ok(canon_rel) = resolved_target.strip_prefix(&canon_base) {
-        return is_forbidden_config_relative_path(canon_rel);
-    }
-    resolved_target
-        .file_name()
-        .is_some_and(|name| is_forbidden_config_relative_path(Path::new(name)))
+    is_forbidden_config_filename(&resolved_target)
 }
 
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
@@ -792,7 +755,7 @@ async fn read_config_file(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "/".to_string());
 
-    let base_dir: PathBuf = if root_kind == "project" {
+    let (base_dir, exempt_login_dir): (PathBuf, Option<PathBuf>) = if root_kind == "project" {
         let Some(pid) = q.get("projectId").filter(|s| !s.is_empty()).cloned() else {
             return json_error_opts(
                 StatusCode::BAD_REQUEST,
@@ -806,9 +769,10 @@ async fn read_config_file(
             Ok(p) => p,
             Err(err) => return db_error_response(err, ctx),
         };
-        PathBuf::from(proj.path)
+        (PathBuf::from(proj.path), None)
     } else if let Some((_, cr)) = SupportedProvider::by_config_root(root_kind) {
-        PathBuf::from(&home).join(cr.dir)
+        let p = PathBuf::from(&home).join(cr.dir);
+        (p.clone(), Some(p))
     } else {
         return json_error_opts(
             StatusCode::BAD_REQUEST,
@@ -820,7 +784,13 @@ async fn read_config_file(
     };
 
     let normalized_rel = rel_path.trim_start_matches(['/', '\\']).replace('\\', "/");
-    if is_forbidden_config_target(&base_dir, &normalized_rel, ctx.data_dir, &home) {
+    if is_forbidden_config_target_with_exempt(
+        &base_dir,
+        &normalized_rel,
+        ctx.data_dir,
+        &home,
+        exempt_login_dir.as_deref(),
+    ) {
         return json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
