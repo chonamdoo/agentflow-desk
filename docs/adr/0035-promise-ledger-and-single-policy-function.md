@@ -207,17 +207,16 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 | 세션의 도구 승인 질문 | 서버 경로는 `routes_batch3/mod.rs:1006-1007`에 있고 웹·Mac 앱·모바일에 호출 코드 0건 | 연결 — "물어보고 실행"이 성립하려면 답할 화면이 있어야 한다 |
 | 루틴의 "깨어나면 한 번 실행" | `schedule.rs:2377`의 검증 목록에만 존재 | 숨김 (선택지) |
 | 스킬 잠금 파일의 서명 주장 | `skills/skills.lock.json`에 서명 필드 0건 | 문구 수정 — 서명한다는 문장을 사실에 맞게 고친다 |
+| 블랙박스 노드를 일반 모델과 같은 전체 우회로 취급 | 기존 `origin/main` `server-rs/crates/af-desk-server/src/session_runner.rs:6363` 등에서 `is_blackbox: false`로 고정(기본 설정에서는 `providers.blackboxModels`가 비어 있어 블랙박스 대상이 없으나 `startMeta.blackbox`·`role == "blackbox"`·`providers.blackboxModels` 지정 시에도 전체 우회 인자가 전달될 수 있었음; R08) | 연결 (P9) — 정규화·기본 모델 해석 후 `effective_autonomy`에서 작업 폴더 자동 편집 이하로 제한 |
 
 ### 5.2 감사 보고에만 있고 다시 확인하지 못한 항목 `[미확인]`
 
-판정은 잠정이다. 각 줄을 처리하는 PR에서 먼저 `파일:라인`으로 확인하고, 사실이 아니면 줄을 지운다. 이번에 다시 확인하다가 감사 보고 한 줄이 틀린 것을 찾았다("이벤트 트리거를 쏘는 내부 코드가 없다" — 실제로는 `automation_engine.rs:1625`에 있다).
+판정은 잠정이다. 각 줄을 처리하는 PR에서 먼저 `파일:라인`으로 확인하고, 사실이 아니면 줄을 지운다. 이번에 다시 확인하다가 감사 보고 두 줄이 틀린 것을 찾았다: "이벤트 트리거를 쏘는 내부 코드가 없다"(`automation_engine.rs:1625`에 존재)와 "한도 자동 재시도가 정지를 다시 확인하지 않음"(`origin/main` 기준 `server-rs/crates/af-desk-server/src/session_runner.rs:6416` `run_gated_session_turn_attempt`, `:6491` `spawn_session_turn` `enforce_stop_policy`, `:7350` `session_not_found` 재시드 `enforce_stop_policy`, `:8465` `maybe_schedule_usage_limit_auto_retry` 내 `enforce_provider_policy`, `:8842`/`:9162` 페일오버 사전 점검에서 모두 정지를 재확인함).
 
 | 항목 | 잠정 판정 |
 |---|---|
 | "이 프로젝트" 자동화가 첫 프로젝트에서 실행됨 | 연결 |
-| 한도 자동 재시도가 정지를 다시 확인하지 않음 | 연결 (P1) |
 | 명령 팔레트의 "전체 봇 멈춤"이 화면 이동만 함 | 연결 — `stop_decision`의 입력을 바꾸는 한 경로로 |
-| 오케스트레이터 모델을 일반 모델로 취급 | 연결 (P9) |
 | 모델 선택이 관리 모드를 말없이 켬 | 연결 — 화면에 표시 |
 | 홈 화면 문구, 방 배너의 시간·횟수 문구, "읽기 전용 기본값", 예산 알림 문구, "자동 설치" 문구 | 문구 수정 — 근거 없는 문구를 뺀다. 한도 숫자는 서버 상수에서 읽는다 |
 | 방 참여자 상한이 조용히 6으로 잘림 | 연결 — 초과는 거부하고 이유를 보여 준다 |

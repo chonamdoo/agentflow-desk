@@ -1069,7 +1069,11 @@ async fn handle_automations(
                         ));
                     }
                 };
-                let res = run_db(ctx.db, move |db| db.create_automation(&resolved)).await;
+                let create_actor = ctx.actor.to_string();
+                let res = run_db(ctx.db, move |db| {
+                    db.create_automation_with_actor(&resolved, &create_actor)
+                })
+                .await;
                 Some(match res {
                     Ok(auto) => {
                         json_response_opts(StatusCode::CREATED, &auto, ctx.csp_host, ctx.skip_csp)
@@ -1112,12 +1116,14 @@ async fn handle_automations(
                 }
                 None => None,
             };
+            let import_actor = ctx.actor.to_string();
             let res = run_db(ctx.db, move |db| {
                 crate::automation_engine::import_sharing_source(
                     db,
                     &source,
                     pid.as_deref(),
                     select.as_deref(),
+                    &import_actor,
                 )
             })
             .await;
@@ -1159,7 +1165,11 @@ async fn handle_automations(
                 ));
             }
         };
-        let res = run_db(ctx.db, move |db| db.import_automations(&items)).await;
+        let import_actor = ctx.actor.to_string();
+        let res = run_db(ctx.db, move |db| {
+            db.import_automations_with_actor(&items, &import_actor)
+        })
+        .await;
         return Some(match res {
             Ok(imported) => {
                 if let Some(ref server_state) = ctx.server_state {
@@ -1557,12 +1567,14 @@ async fn handle_automations(
                 };
                 let enable = body.get("enable").and_then(Value::as_bool).unwrap_or(false);
                 let data_dir = ctx.data_dir.to_path_buf();
+                let starter_actor = ctx.actor.to_string();
                 let res = run_db(ctx.db, move |db| {
                     crate::automations_catalog::create_starter_set(
                         db,
                         &data_dir,
                         &project_id,
                         enable,
+                        &starter_actor,
                     )
                 })
                 .await;
@@ -1603,7 +1615,12 @@ async fn handle_automations(
                         ctx.skip_csp,
                     ));
                 }
-                let res = run_db(ctx.db, move |db| db.update_automation(&id, &body)).await;
+                let patch_actor = ctx.actor.to_string();
+                let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
+                let res = run_db(ctx.db, move |db| {
+                    db.update_automation_with_actor(&id, &body, &patch_actor, is_owner)
+                })
+                .await;
                 return Some(match res {
                     Ok(a) => json_response_opts(StatusCode::OK, &a, ctx.csp_host, ctx.skip_csp),
                     Err(err) => db_error_response(err, &b1),
@@ -1660,6 +1677,7 @@ async fn handle_automations(
                             conflict.as_ref(),
                             force,
                             context.as_ref(),
+                            ctx.actor,
                         )
                         .await
                         {
@@ -1790,17 +1808,21 @@ async fn handle_automations(
                 });
             }
             (&Method::POST, Some("duplicate")) => {
+                let dup_actor = ctx.actor.to_string();
                 let res = run_db(ctx.db, move |db| {
                     let orig = db.get_automation(&id)?;
-                    db.create_automation(&json!({
-                        "name": format!("{} (copy)", orig.name),
-                        "description": orig.description,
-                        "enabled": false,
-                        "trigger": orig.trigger,
-                        "action": orig.action,
-                        "target": orig.target,
-                        "guards": orig.guards,
-                    }))
+                    db.create_automation_with_actor(
+                        &json!({
+                            "name": format!("{} (copy)", orig.name),
+                            "description": orig.description,
+                            "enabled": false,
+                            "trigger": orig.trigger,
+                            "action": orig.action,
+                            "target": orig.target,
+                            "guards": orig.guards,
+                        }),
+                        &dup_actor,
+                    )
                 })
                 .await;
                 return Some(match res {

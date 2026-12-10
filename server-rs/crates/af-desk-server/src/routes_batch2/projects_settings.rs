@@ -29,6 +29,30 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        if let Some(val) = body.get("autonomy") {
+            if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+                return Some(json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "owner_required",
+                    "Only the Desk owner can modify project autonomy settings.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            let valid = val.is_null()
+                || val
+                    .as_str()
+                    .is_some_and(|raw| af_desk_db::normalize_autonomy_level(Some(raw)).is_some());
+            if !valid {
+                return Some(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_autonomy",
+                    "Field 'autonomy' must be 'read_only', 'supervised', 'auto', 'full', or null",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+        }
         if let Some(resp) = validate_project_bool_fields(&body, ctx) {
             return Some(resp);
         }
@@ -255,6 +279,15 @@ pub async fn handle(
                         ));
                     }
                     if let Some(val) = body.get("autonomy") {
+                        if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+                            return Some(json_error_opts(
+                                StatusCode::FORBIDDEN,
+                                "owner_required",
+                                "Only the Desk owner can modify project autonomy settings.",
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ));
+                        }
                         let valid = val.is_null()
                             || val.as_str().is_some_and(|raw| {
                                 af_desk_db::normalize_autonomy_level(Some(raw)).is_some()
@@ -345,17 +378,27 @@ pub async fn handle(
         let modifies_owner_provider_policy = match body.get("providers") {
             None => false,
             Some(Value::Object(p)) => {
-                p.contains_key("allowlist") || p.contains_key("defaultModels")
+                p.contains_key("allowlist")
+                    || p.contains_key("defaultModels")
+                    || p.contains_key("blackboxModels")
             }
             Some(_) => true,
         };
-        if modifies_owner_provider_policy
+        let modifies_owner_autonomy_policy = body.get("autonomy").is_some()
+            || match body.get("projects") {
+                None => false,
+                Some(Value::Object(map)) => map.values().any(|entry| {
+                    entry.is_null() || !entry.is_object() || entry.get("autonomy").is_some()
+                }),
+                Some(_) => true,
+            };
+        if (modifies_owner_provider_policy || modifies_owner_autonomy_policy)
             && !crate::oncall_repro::is_owner_approval_actor(ctx.actor)
         {
             return Some(json_error_opts(
                 StatusCode::FORBIDDEN,
                 "owner_required",
-                "Only the Desk owner can modify provider allowlist or default models.",
+                "Only the Desk owner can modify provider or autonomy policy settings.",
                 ctx.csp_host,
                 ctx.skip_csp,
             ));

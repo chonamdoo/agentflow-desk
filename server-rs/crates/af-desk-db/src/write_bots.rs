@@ -1886,6 +1886,10 @@ impl DeskDb {
     }
 
     pub fn create_bot(&self, input: &Value) -> Result<Value, DbError> {
+        self.create_bot_with_actor(input, "desktop_owner:local")
+    }
+
+    pub fn create_bot_with_actor(&self, input: &Value, actor: &str) -> Result<Value, DbError> {
         let mut settings = BotChatSettingsPatch::parse(input)?;
         let lock_read_only = should_force_bot_read_only_on_create(input);
         if lock_read_only {
@@ -2005,6 +2009,12 @@ impl DeskDb {
                     ],
                 )?;
                 settings.persist(tx, &bid, now)?;
+                crate::write::set_policy_flag_on_tx(
+                    tx,
+                    &format!("bot_write_mode_actor:{bid}"),
+                    actor.trim(),
+                    now,
+                )?;
                 if lock_read_only {
                     tx.execute(
                         "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, '1', ?2) \
@@ -2025,6 +2035,16 @@ impl DeskDb {
     }
 
     pub fn update_bot(&self, bot_id: &str, patch: &Value) -> Result<Value, DbError> {
+        self.update_bot_with_actor(bot_id, patch, "desktop_owner:local", true)
+    }
+
+    pub fn update_bot_with_actor(
+        &self,
+        bot_id: &str,
+        patch: &Value,
+        actor: &str,
+        is_owner: bool,
+    ) -> Result<Value, DbError> {
         let settings = BotChatSettingsPatch::parse(patch)?;
         let parsed_approval_level = parse_bot_approval_mode(patch)?;
         let avatar_seed_patch = parse_optional_clean_patch_text(
@@ -2059,6 +2079,9 @@ impl DeskDb {
                     message: "Switching binding requires expectedBindingGeneration".to_string(),
                 })?;
             let _ = self.switch_bot_binding(&bid, new_binding, expected_gen)?;
+            if !is_owner {
+                self.set_policy_flag(&format!("bot_write_mode_actor:{bid}"), actor.trim())?;
+            }
             if patch.as_object().is_some_and(|m| {
                 m.keys().all(|k| {
                     matches!(
@@ -2179,6 +2202,26 @@ impl DeskDb {
                     [&bid],
                 )?;
                 settings.persist(tx, &bid, now)?;
+                let touches_write_mode =
+                    patch.get("writeMode").is_some() || patch.get("write_mode").is_some();
+                let touches_exec_scope = touches_write_mode
+                    || patch.get("projectId").is_some()
+                    || patch.get("project_id").is_some()
+                    || patch.get("instructions").is_some()
+                    || patch.get("instructionsMd").is_some()
+                    || patch.get("instructions_md").is_some()
+                    || patch.get("toolProfile").is_some()
+                    || patch.get("tool_profile").is_some()
+                    || patch.get("bindingId").is_some()
+                    || patch.get("binding_id").is_some();
+                if (is_owner && touches_write_mode) || (!is_owner && touches_exec_scope) {
+                    crate::write::set_policy_flag_on_tx(
+                        tx,
+                        &format!("bot_write_mode_actor:{bid}"),
+                        actor.trim(),
+                        now,
+                    )?;
+                }
                 let reactivating = refreshed.get("state").and_then(Value::as_str) == Some("archived");
                 if state != "archived"
                     && (reactivating

@@ -1448,6 +1448,14 @@ impl DeskDb {
     }
 
     pub fn create_automation(&self, input: &Value) -> Result<AutomationRecord, DbError> {
+        self.create_automation_with_actor(input, "desktop_owner:local")
+    }
+
+    pub fn create_automation_with_actor(
+        &self,
+        input: &Value,
+        actor: &str,
+    ) -> Result<AutomationRecord, DbError> {
         let id = input
             .get("id")
             .and_then(Value::as_str)
@@ -1510,6 +1518,13 @@ impl DeskDb {
                         now,
                     ],
                 )?;
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                set_policy_flag_on_tx(
+                    tx,
+                    &format!("automation_autonomy_actor:{aid}"),
+                    actor.trim(),
+                    now_ms,
+                )?;
                 let _ = append_event_on_conn(
                     tx,
                     None,
@@ -1523,14 +1538,31 @@ impl DeskDb {
     }
 
     pub fn update_automation(&self, id: &str, patch: &Value) -> Result<AutomationRecord, DbError> {
+        self.update_automation_with_actor(id, patch, "desktop_owner:local", true)
+    }
+
+    pub fn update_automation_with_actor(
+        &self,
+        id: &str,
+        patch: &Value,
+        actor: &str,
+        is_owner: bool,
+    ) -> Result<AutomationRecord, DbError> {
         let _ = self.get_automation(id)?;
         if let Some(trig) = patch.get("trigger") {
             crate::validation::validate_schedule_payload_dates(trig)?;
         }
         crate::validation::validate_schedule_payload_dates(patch)?;
         let now = now_iso();
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let aid = id.to_string();
         let patch_clone = patch.clone();
+        let actor_owned = actor.trim().to_string();
+        let touches_exec_scope = patch_clone.get("approvedAutonomy").is_some()
+            || patch_clone.get("action").is_some()
+            || patch_clone.get("target").is_some()
+            || patch_clone.get("trigger").is_some()
+            || patch_clone.get("guards").is_some();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 if let Some(name) = patch_clone.get("name").and_then(Value::as_str) {
@@ -1565,6 +1597,14 @@ impl DeskDb {
                         tx.execute(&sql, params![s, now, aid])?;
                     }
                 }
+                if !is_owner && touches_exec_scope {
+                    set_policy_flag_on_tx(
+                        tx,
+                        &format!("automation_autonomy_actor:{aid}"),
+                        &actor_owned,
+                        now_ms,
+                    )?;
+                }
                 let _ = append_event_on_conn(
                     tx,
                     None,
@@ -1586,6 +1626,10 @@ impl DeskDb {
                     "DELETE FROM automation_schedules WHERE automation_id = ?1",
                     [&aid],
                 )?;
+                tx.execute(
+                    "DELETE FROM desk_flags WHERE key = ?1",
+                    [format!("automation_autonomy_actor:{aid}")],
+                )?;
                 tx.execute("DELETE FROM automations WHERE id = ?1", [&aid])?;
                 let _ = append_event_on_conn(
                     tx,
@@ -1596,6 +1640,100 @@ impl DeskDb {
                 Ok(())
             })
         })
+    }
+
+    pub fn set_policy_flag(&self, key: &str, value: &str) -> Result<(), DbError> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| set_policy_flag_on_tx(tx, key, value, now_ms))
+        })
+    }
+
+    pub fn get_policy_flag(&self, key: &str) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| {
+            let val: Option<String> = conn
+                .query_row("SELECT value FROM desk_flags WHERE key = ?1", [key], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            Ok(val)
+        })
+    }
+
+    pub fn delete_policy_flag(&self, key: &str) -> Result<(), DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute("DELETE FROM desk_flags WHERE key = ?1", [key])?;
+                Ok(())
+            })
+        })
+    }
+
+    pub fn delete_policy_flags_by_prefix(&self, prefix: &str) -> Result<(), DbError> {
+        if prefix.is_empty() {
+            return Ok(());
+        }
+        let upper = prefix_exclusive_upper_bound(prefix);
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                if let Some(ref hi) = upper {
+                    tx.execute(
+                        "DELETE FROM desk_flags WHERE key >= ?1 AND key < ?2",
+                        params![prefix, hi],
+                    )?;
+                } else {
+                    tx.execute("DELETE FROM desk_flags WHERE key >= ?1", params![prefix])?;
+                }
+                Ok(())
+            })
+        })
+    }
+
+    pub fn get_automation_created_at(
+        &self,
+        automation_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT created_at FROM automations WHERE id = ?1",
+                [automation_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(DbError::from)
+        })
+    }
+
+    pub fn get_bot_created_at_ms(&self, bot_id: &str) -> Result<Option<i64>, DbError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT created_at FROM bots WHERE bot_id = ?1",
+                [bot_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(DbError::from)
+        })
+    }
+
+    pub fn find_automation_id_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| {
+            let val: Option<String> = conn
+                .query_row(
+                    "SELECT automation_id FROM automation_runs WHERE session_id = ?1 ORDER BY started_at DESC LIMIT 1",
+                    [session_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(val)
+        })
+    }
+
+    pub fn prune_orphaned_queued_turn_provenance(&self) -> Result<usize, DbError> {
+        self.with_conn(prune_orphaned_queued_turn_provenance_on_conn)
     }
 
     pub fn set_automation_schedule_flag(
@@ -1875,6 +2013,22 @@ impl DeskDb {
     }
 
     pub fn import_automations(&self, items: &[Value]) -> Result<Vec<AutomationRecord>, DbError> {
+        self.import_automations_inner(items, Some("desktop_owner:local"))
+    }
+
+    pub fn import_automations_with_actor(
+        &self,
+        items: &[Value],
+        actor: &str,
+    ) -> Result<Vec<AutomationRecord>, DbError> {
+        self.import_automations_inner(items, Some(actor))
+    }
+
+    fn import_automations_inner(
+        &self,
+        items: &[Value],
+        actor: Option<&str>,
+    ) -> Result<Vec<AutomationRecord>, DbError> {
         if items.is_empty() || items.len() > 200 {
             return Err(DbError::InvalidInput {
                 code: "invalid_request",
@@ -1899,6 +2053,14 @@ impl DeskDb {
                         "INSERT INTO automations (id, name, description, enabled, source, trigger, action, target, guards, work_key, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 'imported', ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                         params![id, name, desc, i64::from(enabled), serde_json::to_string(&trigger)?, serde_json::to_string(item.get("action").unwrap_or(&empty))?, serde_json::to_string(item.get("target").unwrap_or(&empty))?, serde_json::to_string(item.get("guards").unwrap_or(&empty))?, work_key, now, now],
                     )?;
+                    if let Some(actor_name) = actor {
+                        set_policy_flag_on_tx(
+                            tx,
+                            &format!("automation_autonomy_actor:{id}"),
+                            actor_name,
+                            now_millis(),
+                        )?;
+                    }
                     created_ids.push(id);
                 }
                 let _ = append_event_on_conn(tx, None, "automation.imported", &json!({ "count": created_ids.len(), "ids": created_ids }))?;
@@ -4010,5 +4172,98 @@ fn merge_settings_value(base: &mut Value, patch: &Value) {
             }
         }
         (dst, src) => *dst = src.clone(),
+    }
+}
+
+pub const POLICY_ACTOR_TRACKING_SINCE_KEY: &str = "policy_actor_tracking_since_v1";
+
+pub(crate) fn set_policy_flag_on_tx(
+    tx: &Connection,
+    key: &str,
+    value: &str,
+    now_ms: i64,
+) -> Result<(), DbError> {
+    tx.execute(
+        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![key, value, now_ms],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn ensure_policy_actor_tracking_since_on_conn(conn: &Connection) -> Result<(), DbError> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    with_write_tx(conn, |tx| {
+        tx.execute(
+            "INSERT OR IGNORE INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)",
+            params![POLICY_ACTOR_TRACKING_SINCE_KEY, now_ms.to_string(), now_ms],
+        )?;
+        Ok(())
+    })
+}
+
+fn prefix_exclusive_upper_bound(prefix: &str) -> Option<String> {
+    let mut bytes = prefix.as_bytes().to_vec();
+    while let Some(last) = bytes.pop() {
+        if last < 0x7f {
+            bytes.push(last + 1);
+            return String::from_utf8(bytes).ok();
+        }
+    }
+    None
+}
+
+pub(crate) fn prune_orphaned_queued_turn_provenance_on_conn(
+    conn: &Connection,
+) -> Result<usize, DbError> {
+    const PREFIX: &str = "queued_turn_prov:";
+    let upper = prefix_exclusive_upper_bound(PREFIX).unwrap_or_else(|| "queued_turn_prov;".into());
+    with_write_tx(conn, |tx| {
+        let keys: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT key FROM desk_flags WHERE key >= ?1 AND key < ?2")?;
+            let rows = stmt.query_map(params![PREFIX, upper], |r| r.get::<_, String>(0))?;
+            rows.flatten().collect()
+        };
+        let mut removed = 0usize;
+        for key in keys {
+            let rest = key.strip_prefix(PREFIX).unwrap_or("");
+            let is_live = if let Some((sid, tid)) = rest.split_once(':') {
+                let live_count: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(1) FROM turns t
+                         INNER JOIN sessions s ON s.id = t.session_id
+                         WHERE t.session_id = ?1 AND t.id = ?2
+                           AND t.status = 'queued' AND s.archived_at IS NULL",
+                        params![sid, tid],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                live_count > 0
+            } else {
+                false
+            };
+            if !is_live {
+                removed += tx.execute("DELETE FROM desk_flags WHERE key = ?1", [&key])?;
+            }
+        }
+        Ok(removed)
+    })
+}
+
+impl DeskDb {
+    pub fn get_session_raw_forked_from(&self, session_id: &str) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| {
+            let raw: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT forked_from FROM sessions WHERE id = ?1",
+                    [session_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(raw
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()))
+        })
     }
 }

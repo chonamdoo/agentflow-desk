@@ -21,11 +21,12 @@ use crate::providers::drivers::{
 };
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec,
-    ConfigRootSpec, DiscoveryContext, InstallHint, InstructionChannel, InstructionPolicy,
-    IsolationScope, LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy,
-    PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
-    QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout, StreamDialect,
-    SupportedProvider, TurnLauncher, TurnRequest, TurnSpec, TurnTransport, UsageMode,
+    ConfigRootSpec, DiscoveryContext, ExternalMcpAttachment, InstallHint, InstructionChannel,
+    InstructionPolicy, IsolationScope, LoginVerification, ModelDiscoverer, ModelPolicy,
+    ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
+    ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec,
+    StartupTimeout, StreamDialect, SupportedProvider, TurnLauncher, TurnRequest, TurnSpec,
+    TurnTransport, UsageMode,
 };
 use crate::readonly_brief_mcp::READONLY_BRIEF_TOKEN_ENV_VAR;
 use crate::session_runner::{
@@ -256,7 +257,10 @@ impl PermissionMapping for CodexAdapter {
     fn permission_plan(&self, permission: ResolvedPermission) -> CodexPermissionPlan {
         let read_only_sandbox = match permission.profile() {
             ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer => true,
-            ToolProfile::WriteWorker => false,
+            ToolProfile::WriteWorker => {
+                permission.policy() == TurnPermissionPolicy::Supervised
+                    && permission.rejects_interactive_prompts()
+            }
         };
         let mut extra_args = Vec::new();
         match permission.policy() {
@@ -284,6 +288,7 @@ impl PermissionMapping for CodexAdapter {
             TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::Supervised => {}
         }
         if permission.rejects_interactive_prompts()
+            && permission.policy() != TurnPermissionPolicy::FullBypass
             && !extra_args
                 .iter()
                 .any(|arg| arg.contains("approval_policy="))
@@ -622,7 +627,23 @@ impl TurnLauncher for CodexAdapter {
                     .allows_external_mcp_installs(IsolationScope::Session)
                     && let Some(ext) = &request.external_mcp
                 {
-                    append_codex_external_mcp_servers(&mut args, &mut env, ext);
+                    let filtered = ExternalMcpAttachment {
+                        servers: ext
+                            .servers
+                            .iter()
+                            .filter(|srv| {
+                                request.permission.allows_external_mcp_server(
+                                    IsolationScope::Session,
+                                    &srv.risk_tier,
+                                )
+                            })
+                            .cloned()
+                            .collect(),
+                        mcp_config_path: ext.mcp_config_path.clone(),
+                    };
+                    if !filtered.servers.is_empty() {
+                        append_codex_external_mcp_servers(&mut args, &mut env, &filtered);
+                    }
                 }
             }
             IsolationScope::Bot => {
@@ -663,7 +684,22 @@ impl TurnLauncher for CodexAdapter {
                     .allows_external_mcp_installs(IsolationScope::Bot)
                     && let Some(ext) = &request.external_mcp
                 {
-                    append_codex_external_mcp_servers(&mut args, &mut env, ext);
+                    let filtered = ExternalMcpAttachment {
+                        servers: ext
+                            .servers
+                            .iter()
+                            .filter(|srv| {
+                                request
+                                    .permission
+                                    .allows_external_mcp_server(IsolationScope::Bot, &srv.risk_tier)
+                            })
+                            .cloned()
+                            .collect(),
+                        mcp_config_path: ext.mcp_config_path.clone(),
+                    };
+                    if !filtered.servers.is_empty() {
+                        append_codex_external_mcp_servers(&mut args, &mut env, &filtered);
+                    }
                 }
                 if trailing_separator {
                     args.push("--".to_string());

@@ -1,0 +1,519 @@
+{
+  "schemaVersion": 1,
+  "id": "R08-autonomy-and-blackbox-policy-effects",
+  "title": "권한 축소·승격 출처·블랙박스(P2·P6·P9) 효과: 소유자 자동화 유지 및 mobile:standard 승격 차단, 설정 403, 소유자·부모 상한, 블랙박스 우회 인자 차단을 단언한다",
+  "category": "regression",
+  "ciBucket": "ci2",
+  "tiers": [
+    "T0_fake"
+  ],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "gitRepos": [
+      {
+        "name": "main",
+        "initGit": true,
+        "initialFiles": {
+          "README.md": "# R08 Autonomy Policy Repo\n"
+        }
+      }
+    ],
+    "fakeProviders": {
+      "claude": {
+        "mode": "ok"
+      },
+      "codex": {
+        "mode": "ok"
+      },
+      "agy": {
+        "mode": "ok"
+      }
+    }
+  },
+  "clients": [
+    "clientA"
+  ],
+  "steps": [
+    {
+      "id": "r8-mobile-cannot-patch-autonomy-settings",
+      "tier": "T0",
+      "actor": "mobile:standard",
+      "intent": "mobile:standard 가 settings.autonomy 상한을 변경하려 하면 403 owner_required 로 거부된다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "owner_required"
+        },
+        "body": {
+          "autonomy": {
+            "ownerCap": "full",
+            "unattendedCap": "full"
+          }
+        }
+      },
+      "fakeAssert": {
+        "noInvocations": {}
+      }
+    },
+    {
+      "id": "r8-mobile-cannot-patch-blackbox-models",
+      "tier": "T0",
+      "actor": "mobile:standard",
+      "intent": "mobile:standard 가 providers.blackboxModels 를 변경하려 하면 403 owner_required 로 거부된다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "owner_required"
+        },
+        "body": {
+          "providers": {
+            "blackboxModels": []
+          }
+        }
+      },
+      "fakeAssert": {
+        "noInvocations": {}
+      }
+    },
+    {
+      "id": "r8-owner-codex-auto-create",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "소유자가 approvedAutonomy: full 로 codex 자동화를 만든다",
+      "api": {
+        "method": "POST",
+        "path": "/api/automations",
+        "expectStatus": 201,
+        "body": {
+          "name": "R08 Owner Codex Full Auto",
+          "enabled": true,
+          "approvedAutonomy": "full",
+          "action": {
+            "prompt": "R8_OWNER_CODEX_AUTO_FULL",
+            "provider": "codex"
+          }
+        }
+      },
+      "save": {
+        "codex_auto_id": "/id"
+      }
+    },
+    {
+      "id": "r8-owner-codex-auto-run",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "D1 효과: 소유자가 저장한 approvedAutonomy: full 자동화는 기본 unattendedCap(full) 아래에서 full 로 실행된다",
+      "api": {
+        "method": "POST",
+        "path": "/api/automations/$VAR_CODEX_AUTO_ID/run",
+        "expectStatus": 200,
+        "waitTerminal": "session",
+        "body": {}
+      },
+      "save": {
+        "codex_auto_sid": "/sessionId"
+      },
+      "dbAssert": [
+        {
+          "table": "sessions",
+          "where": {
+            "id": "$VAR_CODEX_AUTO_SID",
+            "autonomy": "full"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ],
+      "fakeAssert": {
+        "recording": {
+          "provider": "codex",
+          "promptContains": [
+            "R8_OWNER_CODEX_AUTO_FULL"
+          ],
+          "bypassPresent": true
+        }
+      }
+    },
+    {
+      "id": "r8-mobile-codex-auto-create",
+      "tier": "T0",
+      "actor": "mobile:standard",
+      "intent": "비소유자(mobile:standard)가 기본 unattendedCap(full) 상태에서 approvedAutonomy: full 자동화를 만든다",
+      "api": {
+        "method": "POST",
+        "path": "/api/automations",
+        "expectStatus": 201,
+        "body": {
+          "name": "R08 Mobile Codex Full Auto",
+          "enabled": true,
+          "approvedAutonomy": "full",
+          "action": {
+            "prompt": "R8_MOBILE_CODEX_AUTO_CLAMPED",
+            "provider": "codex"
+          }
+        }
+      },
+      "save": {
+        "mobile_codex_auto_id": "/id"
+      }
+    },
+    {
+      "id": "r8-mobile-codex-auto-run",
+      "tier": "T0",
+      "actor": "mobile:standard",
+      "intent": "승격 출처 층 격리: unattendedCap=full 이어도 비소유자가 만든 자동화는 supervised 이하로 축소되고 codex 우회 인자가 없다",
+      "api": {
+        "method": "POST",
+        "path": "/api/automations/$VAR_MOBILE_CODEX_AUTO_ID/run",
+        "expectStatus": 200,
+        "waitTerminal": "session",
+        "body": {}
+      },
+      "save": {
+        "mobile_codex_auto_sid": "/sessionId"
+      },
+      "dbAssert": [
+        {
+          "table": "sessions",
+          "where": {
+            "id": "$VAR_MOBILE_CODEX_AUTO_SID",
+            "autonomy": "supervised"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ],
+      "fakeAssert": {
+        "recording": {
+          "provider": "codex",
+          "promptContains": [
+            "R8_MOBILE_CODEX_AUTO_CLAMPED"
+          ],
+          "bypassPresent": false,
+          "bypassFlagsNotContains": [
+            "--dangerously-bypass-approvals-and-sandbox"
+          ],
+          "sandboxFlagsContains": [
+            "--sandbox=read-only"
+          ]
+        }
+      }
+    },
+    {
+      "id": "r8-mobile-session-full-clamped",
+      "tier": "T0",
+      "actor": "mobile:standard",
+      "intent": "mobile:standard 가 full 세션 생성을 요청해도 실행 시 supervised 이하로 축소되고 전체 우회 인자가 없다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "claude",
+          "autonomy": "full",
+          "text": "R8_MOBILE_SESSION_CLAMPED",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "mobile_sid": "/session/id"
+      },
+      "fakeAssert": {
+        "recording": {
+          "provider": "claude",
+          "promptContains": [
+            "R8_MOBILE_SESSION_CLAMPED"
+          ],
+          "bypassPresent": false,
+          "bypassFlagsNotContains": [
+            "--dangerously-skip-permissions"
+          ]
+        }
+      }
+    },
+    {
+      "id": "r8-owner-full-session-baseline",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "소유자가 직접 만든 full 세션은 첫 턴에서 full 권한으로 실행된다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "claude",
+          "autonomy": "full",
+          "text": "R8_OWNER_FULL_TURN",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "owner_full_sid": "/session/id"
+      },
+      "dbAssert": [
+        {
+          "table": "sessions",
+          "where": {
+            "id": "$VAR_OWNER_FULL_SID",
+            "autonomy": "full"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ],
+      "fakeAssert": {
+        "recording": {
+          "provider": "claude",
+          "promptContains": [
+            "R8_OWNER_FULL_TURN"
+          ],
+          "bypassPresent": true
+        }
+      }
+    },
+    {
+      "id": "r8-mobile-followup-on-owner-full-clamped",
+      "tier": "T0",
+      "actor": "mobile:standard",
+      "intent": "소유자 full 세션에 mobile:standard 가 후속 메시지를 보내면 해당 턴은 우회 인자 없이 supervised 이하로 실행된다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_OWNER_FULL_SID/messages",
+        "expectStatus": 200,
+        "waitTerminal": "session",
+        "body": {
+          "input": {
+            "text": "R8_MOBILE_FOLLOWUP_CLAMPED"
+          }
+        }
+      },
+      "fakeAssert": {
+        "recording": {
+          "provider": "claude",
+          "promptContains": [
+            "R8_MOBILE_FOLLOWUP_CLAMPED"
+          ],
+          "bypassPresent": false,
+          "bypassFlagsNotContains": [
+            "--dangerously-skip-permissions"
+          ]
+        }
+      }
+    },
+    {
+      "id": "r8-blackbox-start-meta-claude-clamped",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "P9 효과: 소유자가 blackbox 세션에 full 을 요청해도 실행 시 auto 이하로 축소되고 claude 우회 인자를 넘기지 않는다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "claude",
+          "autonomy": "full",
+          "startMeta": {
+            "blackbox": true
+          },
+          "text": "R8_BLACKBOX_CLAUDE_AUTO",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "blackbox_claude_sid": "/session/id"
+      },
+      "fakeAssert": {
+        "recording": {
+          "provider": "claude",
+          "promptContains": [
+            "R8_BLACKBOX_CLAUDE_AUTO"
+          ],
+          "bypassPresent": false,
+          "bypassFlagsNotContains": [
+            "--dangerously-skip-permissions"
+          ],
+          "sandboxFlagsContains": [
+            "--permission-mode=auto"
+          ]
+        }
+      }
+    },
+    {
+      "id": "r8-configure-blackbox-model-codex",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "소유자가 settings.providers.blackboxModels 에 codex:gpt-5.4 를 등록한다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 200,
+        "body": {
+          "providers": {
+            "blackboxModels": [
+              "codex:gpt-5.4"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "r8-blackbox-model-codex-clamped",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "P9 효과: 블랙박스 모델(codex:gpt-5.4)로 full 세션을 요청해도 실행 시 auto 이하로 축소되고 codex 우회 인자를 넘기지 않는다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "codex",
+          "model": "gpt-5.4",
+          "autonomy": "full",
+          "text": "R8_BLACKBOX_CODEX_AUTO",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "blackbox_codex_sid": "/session/id"
+      },
+      "fakeAssert": {
+        "recording": {
+          "provider": "codex",
+          "promptContains": [
+            "R8_BLACKBOX_CODEX_AUTO"
+          ],
+          "bypassPresent": false,
+          "bypassFlagsNotContains": [
+            "--dangerously-bypass-approvals-and-sandbox"
+          ]
+        }
+      }
+    },
+    {
+      "id": "r8-owner-cap-limits-full",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "소유자가 settings.autonomy.ownerCap 을 supervised 로 낮춘다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 200,
+        "body": {
+          "autonomy": {
+            "ownerCap": "supervised"
+          }
+        }
+      }
+    },
+    {
+      "id": "r8-owner-full-clamped-by-owner-cap",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "P2 효과: 소유자가 full 세션을 요청해도 ownerCap(supervised) 이하로 실행되고 우회 인자가 없다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "claude",
+          "autonomy": "full",
+          "text": "R8_OWNER_CAP_SUPERVISED",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "owner_cap_sid": "/session/id"
+      },
+      "fakeAssert": {
+        "recording": {
+          "provider": "claude",
+          "promptContains": [
+            "R8_OWNER_CAP_SUPERVISED"
+          ],
+          "bypassPresent": false,
+          "bypassFlagsNotContains": [
+            "--dangerously-skip-permissions"
+          ]
+        }
+      }
+    },
+    {
+      "id": "r8-restore-owner-cap-full",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "부모 상한 확인을 위해 ownerCap 을 full 로 되돌린다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 200,
+        "body": {
+          "autonomy": {
+            "ownerCap": "full"
+          }
+        }
+      }
+    },
+    {
+      "id": "r8-supervised-parent-create",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "부모 상한 확인을 위해 supervised 부모 세션을 만든다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "body": {
+          "provider": "claude",
+          "autonomy": "supervised",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "supervised_parent_sid": "/session/id"
+      }
+    },
+    {
+      "id": "r8-child-session-clamped-by-parent-cap",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "P2 효과: supervised 부모 세션의 자식 세션이 full 을 요청해도 부모 상한(supervised)을 넘지 못하고 우회 인자가 없다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "claude",
+          "autonomy": "full",
+          "parentSessionId": "$VAR_SUPERVISED_PARENT_SID",
+          "text": "R8_PARENT_CAP_CHILD",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "child_sid": "/session/id"
+      },
+      "fakeAssert": {
+        "recording": {
+          "provider": "claude",
+          "promptContains": [
+            "R8_PARENT_CAP_CHILD"
+          ],
+          "bypassPresent": false,
+          "bypassFlagsNotContains": [
+            "--dangerously-skip-permissions"
+          ]
+        }
+      }
+    }
+  ]
+}

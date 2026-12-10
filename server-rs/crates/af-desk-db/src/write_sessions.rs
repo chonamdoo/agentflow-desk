@@ -1467,6 +1467,12 @@ fn append_session_archived_on_conn(
     )
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SessionPolicyMetaPatch {
+    pub elevation_grant: Option<String>,
+    pub blackbox: Option<bool>,
+}
+
 impl DeskDb {
     pub fn create_session(&self, input: &Value) -> Result<(SessionRecord, i64), DbError> {
         let data_dir = self.data_dir().map(Path::to_path_buf);
@@ -1478,8 +1484,18 @@ impl DeskDb {
     }
 
     pub fn update_session(&self, id: &str, patch: &Value) -> Result<(SessionRecord, i64), DbError> {
+        self.update_session_with_policy_meta(id, patch, None)
+    }
+
+    pub fn update_session_with_policy_meta(
+        &self,
+        id: &str,
+        patch: &Value,
+        policy_meta: Option<&SessionPolicyMetaPatch>,
+    ) -> Result<(SessionRecord, i64), DbError> {
         let sid = id.to_string();
         let patch_clone = patch.clone();
+        let policy_meta_owned = policy_meta.cloned();
         let now = now_iso();
         let seq = self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -1535,7 +1551,18 @@ impl DeskDb {
                     .unwrap_or(current.autonomy);
                 let patched_model_selection =
                     patch_clone.get("provider").is_some() || patch_clone.get("model").is_some();
-                let start_meta = if patched_autonomy.is_some() || patched_model_selection {
+                let patch_start_meta_grant = policy_meta_owned
+                    .as_ref()
+                    .and_then(|pm| pm.elevation_grant.as_deref());
+                let patch_start_meta_blackbox = policy_meta_owned
+                    .as_ref()
+                    .and_then(|pm| pm.blackbox)
+                    .filter(|bb| *bb);
+                let start_meta = if patched_autonomy.is_some()
+                    || patched_model_selection
+                    || patch_start_meta_grant.is_some()
+                    || patch_start_meta_blackbox.is_some()
+                {
                     let mut meta = current
                         .start_meta
                         .as_deref()
@@ -1551,6 +1578,21 @@ impl DeskDb {
                             meta.as_ref(),
                             true,
                         ));
+                    }
+                    if patch_start_meta_grant.is_some() || patch_start_meta_blackbox.is_some() {
+                        let mut map = meta
+                            .and_then(|v| v.as_object().cloned())
+                            .unwrap_or_default();
+                        if let Some(grant) = patch_start_meta_grant {
+                            map.insert(
+                                "elevationGrant".to_string(),
+                                Value::String(grant.to_string()),
+                            );
+                        }
+                        if patch_start_meta_blackbox == Some(true) {
+                            map.insert("blackbox".to_string(), Value::Bool(true));
+                        }
+                        meta = Some(Value::Object(map));
                     }
                     meta.map(|val| serde_json::to_string(&val)).transpose()?
                 } else {

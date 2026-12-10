@@ -173,6 +173,17 @@ impl SecondVoteRunner for HostSecondVoteRunner {
             let tri_model = checker.default_model.clone();
             let tri_account = checker.account_id.clone();
             let tri_policy = crate::routes_batch1::run_db(&self.db, move |db| {
+                let tri_settings = af_desk_db::read_settings_json(&tri_data_dir);
+                let tri_autonomy = crate::policy_shadow::autonomy_input_for_kind(
+                    crate::policy_shadow::ExecutionAutonomyKind::Triangulation,
+                    &tri_settings,
+                    af_protocol::policy::ElevationGrant::Absent,
+                    crate::policy_shadow::is_blackbox_model(
+                        &tri_settings,
+                        &tri_pid,
+                        tri_model.as_deref(),
+                    ),
+                );
                 Ok(crate::policy_shadow::enforce_provider_policy(
                     crate::policy_shadow::ProviderPolicyParams {
                         db,
@@ -185,12 +196,15 @@ impl SecondVoteRunner for HostSecondVoteRunner {
                         requested_account: Some(&tri_account),
                         account_ready: true,
                         backup_accounts: Vec::new(),
+                        autonomy: tri_autonomy,
                     },
                 ))
             })
             .await;
             let resolved_model = match tri_policy {
-                Ok(Ok(resolved)) => crate::policy_shadow::resolved_model_for_cli(&resolved),
+                Ok(Ok(resolved)) => {
+                    crate::policy_shadow::resolved_model_for_cli(&resolved.resolved_model)
+                }
                 Ok(Err(reason)) => {
                     return Err(format!(
                         "{}: {}",
