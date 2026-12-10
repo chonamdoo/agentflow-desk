@@ -10,8 +10,9 @@ use af_desk_db::write_usage::CodexCumulativeContext;
 use af_desk_db::{
     DbError, DeskDb, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionLatestUsage,
     SessionRecord, is_placeholder_session_cwd, is_resume_poisoning_failure_code,
-    normalize_autonomy_level, normalize_provider_id, read_sessions_settings, read_settings_json,
-    resolve_session_cwd_from_project, worktree_path_covers_cwd,
+    is_retryable_failure_code, normalize_autonomy_level, normalize_provider_id,
+    read_sessions_settings, read_settings_json, resolve_session_cwd_from_project,
+    worktree_path_covers_cwd,
 };
 use af_redact::redact_sensitive_text_untruncated;
 use af_skill_bundle::auto_resolve::{
@@ -8912,11 +8913,7 @@ fn is_transient_retryable_turn_error(err: &CliTurnError) -> bool {
     ) {
         return true;
     }
-    if err.code == "usage_limit_reached"
-        || err.code == "auth_required"
-        || err.code == "aborted"
-        || err.code == "endpoint_host_not_allowed"
-    {
+    if !is_retryable_failure_code(err.code) {
         return false;
     }
     let lower = err.message.to_ascii_lowercase();

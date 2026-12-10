@@ -137,6 +137,7 @@ SERVER_TEST_TARGETS=(
   "policy_reject_and_protected_path_e2e"
   "qa_lease_evidence_session_approver_e2e"
   "response_style_redelivery_e2e"
+  "turn_error_retryable_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(
