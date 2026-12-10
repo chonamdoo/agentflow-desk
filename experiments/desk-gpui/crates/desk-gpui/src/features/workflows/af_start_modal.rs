@@ -25,8 +25,8 @@ use super::af_workflow_codec::{
     AfStageKind, AfWorkflowModelDefault, StartRefusalActionKind, StartRefusalBannerKo,
     af_provider_display_name, available_af_efforts_for_model, builtin_flow_label_ko,
     clamp_af_effort_for_model, filter_af_efforts, filter_af_start_models, format_start_refusal_ko,
-    lookup_workflow_default, normalize_af_provider_id, parse_v2_composition_yaml,
-    resolve_af_models_for_provider,
+    is_af_start_accepted_model, lookup_workflow_default, normalize_af_provider_id,
+    parse_v2_composition_yaml, resolve_af_models_for_provider,
 };
 use super::review_slots_panel::render_preflight_banner;
 
@@ -161,6 +161,15 @@ impl AfStartModalState {
         if self.model_source != AfStartModelSource::ManualOverride {
             self.apply_workflow_default_for_selected();
         }
+        if !self.unverified_start_models_available()
+            && self
+                .selected_model
+                .as_deref()
+                .is_some_and(|m| !is_af_start_accepted_model(m))
+        {
+            self.selected_model = None;
+            self.selected_effort = None;
+        }
         if !self.effort_max_available() && self.selected_effort.as_deref() == Some("max") {
             self.selected_effort = None;
         }
@@ -268,19 +277,25 @@ impl AfStartModalState {
                 .filter(|id| supports_af_coding_delegation(&self.registry, id))
                 .map(AfStartProviderChoice::Provider)
                 .unwrap_or(AfStartProviderChoice::FollowDefault);
-            self.selected_model = def.model;
+            self.selected_model = def.model.filter(|m| {
+                self.unverified_start_models_available() || is_af_start_accepted_model(m)
+            });
             let wire = self.provider_choice.resolve_wire_provider(
                 &self.registry,
                 &self.default_provider,
                 &self.picker_providers,
             );
-            let clamped = clamp_af_effort_for_model(
-                &self.registry,
-                &self.picker_providers,
-                &wire,
-                self.selected_model.as_deref(),
-                def.effort.as_deref(),
-            );
+            let clamped = if self.selected_model.is_some() {
+                clamp_af_effort_for_model(
+                    &self.registry,
+                    &self.picker_providers,
+                    &wire,
+                    self.selected_model.as_deref(),
+                    def.effort.as_deref(),
+                )
+            } else {
+                None
+            };
             self.selected_effort =
                 if !self.effort_max_available() && clamped.as_deref() == Some("max") {
                     None
@@ -375,11 +390,19 @@ impl AfStartModalState {
     }
 
     pub fn select_model(&mut self, model_id: Option<String>) {
-        self.selected_model = model_id
+        let normalized = model_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
             .map(str::to_string);
+        if !self.unverified_start_models_available()
+            && normalized
+                .as_deref()
+                .is_some_and(|m| !is_af_start_accepted_model(m))
+        {
+            return;
+        }
+        self.selected_model = normalized;
         self.model_source = AfStartModelSource::ManualOverride;
         if self.selected_model.is_none() {
             self.selected_effort = None;
@@ -521,7 +544,11 @@ impl AfStartModalState {
             .selected_model
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+            .filter(|s| {
+                !s.is_empty()
+                    && !s.eq_ignore_ascii_case("default")
+                    && (self.unverified_start_models_available() || is_af_start_accepted_model(s))
+            })
             .map(|m| format!("worker={m}"));
         let effort = model
             .as_ref()
@@ -1561,7 +1588,6 @@ impl Render for AfStartTaskModal {
             );
         }
 
-        let stage_models_available = self.state.stage_models_available();
         let step_override_count = if stage_models_available {
             self.state.selected_workflow_step_override_count()
         } else {
@@ -2727,5 +2753,129 @@ mod tests {
         assert_eq!(state.selected_effort.as_deref(), Some("max"));
         assert_eq!(state.model_source, AfStartModelSource::WorkflowDefault);
         assert!(state.available_efforts().iter().any(|e| e == "max"));
+    }
+
+    #[test]
+    fn adr35_pr10_r1_unverified_model_blocked_without_clobbering_stored_workflow_default() {
+        use desk_protocol::{
+            CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState,
+            CapabilityUnavailableReason,
+        };
+        use std::collections::BTreeMap;
+
+        let mut state = AfStartModalState::default();
+        state.set_registry(desk_protocol::ProviderRegistry::new(vec![
+            desk_protocol::ProviderDescriptorDto {
+                id: "claude".into(),
+                display_name: "Claude".into(),
+                aliases: vec![],
+                enabled: true,
+                setup_label: "Claude".into(),
+                setup_subtitle: String::new(),
+                login_command: None,
+                login_deferred_to_session: false,
+                manual_refresh_only: false,
+                model_refresh: desk_protocol::ModelRefreshDto::Background,
+                capabilities: desk_protocol::ProviderCapabilitiesDto {
+                    reasoning_effort: true,
+                    af_coding_delegation: true,
+                    ..Default::default()
+                },
+                cli_sync_supported: false,
+                cli_sync_path: None,
+                config_root: None,
+            },
+        ]));
+        state.reset_for_project("p1".into(), "Demo".into(), "claude".into());
+        state
+            .title_composer
+            .replace_text_in_range(None, "검증 작업");
+        state.set_picker_providers(vec![PickerProvider {
+            id: "claude".into(),
+            display_name: "Claude".into(),
+            supports_effort: true,
+            models: vec![
+                PickerModelOption {
+                    id: "sonnet".into(),
+                    label: "Sonnet".into(),
+                    resolved_id: Some("claude-sonnet-5-5".into()),
+                    is_default: true,
+                    efforts: vec!["medium".into(), "high".into()],
+                    default_effort: Some("medium".into()),
+                    description: None,
+                },
+                PickerModelOption {
+                    id: "haiku".into(),
+                    label: "Haiku".into(),
+                    resolved_id: Some("claude-haiku".into()),
+                    is_default: false,
+                    efforts: vec!["low".into()],
+                    default_effort: Some("low".into()),
+                    description: None,
+                },
+            ],
+            discovery_status: Some("live".into()),
+            discovery_error: None,
+        }]);
+
+        let saved_default = AfWorkflowModelDefault {
+            provider: Some("claude".into()),
+            model: Some("haiku".into()),
+            effort: Some("low".into()),
+            steps: Default::default(),
+        };
+        let mut defaults = HashMap::new();
+        defaults.insert("core-stage1".to_string(), saved_default.clone());
+        state.sync_workflow_defaults(defaults);
+
+        let stage_only_caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([
+                (
+                    CapabilityId::AfStageModels.id().to_string(),
+                    CapabilityState::Available,
+                ),
+                (
+                    CapabilityId::AfUnverifiedStartModels.id().to_string(),
+                    CapabilityState::Unavailable {
+                        reason: CapabilityUnavailableReason::Disabled,
+                    },
+                ),
+            ]),
+        };
+        state.set_capabilities(Some(stage_only_caps.clone()));
+
+        assert_eq!(
+            state
+                .workflow_defaults
+                .get("core-stage1")
+                .and_then(|d| d.model.as_deref()),
+            Some("haiku")
+        );
+        assert_eq!(state.selected_model, None);
+        assert_eq!(state.selected_effort, None);
+
+        state.select_model(Some("haiku".into()));
+        assert_eq!(state.selected_model, None);
+        let req = state
+            .build_request()
+            .expect("request without rejected model");
+        assert_eq!(req.model, None);
+
+        state.selected_model = Some("haiku".into());
+        let req_direct = state
+            .build_request()
+            .expect("build_request filters rejected model");
+        assert_eq!(req_direct.model, None);
+
+        state.set_capabilities(Some(stage_only_caps));
+        assert_eq!(state.selected_model, None);
+        assert_eq!(
+            state
+                .workflow_defaults
+                .get("core-stage1")
+                .and_then(|d| d.model.as_deref()),
+            Some("haiku")
+        );
     }
 }

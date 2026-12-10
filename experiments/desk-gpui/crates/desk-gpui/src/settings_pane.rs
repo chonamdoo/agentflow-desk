@@ -1807,31 +1807,43 @@ impl SettingsPane {
         cx.notify();
     }
 
-    fn cycle_utility_provider(&mut self, cx: &mut Context<Self>) {
-        if !self.is_capability_available(CapabilityId::SettingsUtilityModel) {
-            return;
+    fn resolve_next_utility_model_choice(
+        capabilities: Option<&Capabilities>,
+        current_provider: &str,
+        enabled_providers: &[&PickerProvider],
+    ) -> Option<(String, Option<String>)> {
+        if !desk_protocol::is_capability_available(capabilities, CapabilityId::SettingsUtilityModel)
+        {
+            return None;
         }
-        let enabled: Vec<String> = self
-            .enabled_raw_providers()
-            .into_iter()
-            .map(|p| p.id.clone())
-            .collect();
         let mut choices = vec!["auto".to_string()];
-        choices.extend(enabled);
+        choices.extend(enabled_providers.iter().map(|p| p.id.clone()));
         let next_idx = choices
             .iter()
-            .position(|c| c == &self.settings.utility_model.provider)
+            .position(|c| c == current_provider)
             .map(|ix| (ix + 1) % choices.len())
             .unwrap_or(0);
         let next_provider = choices[next_idx].clone();
         let next_model = if next_provider == "auto" {
             None
         } else {
-            self.raw_providers
+            enabled_providers
                 .iter()
                 .find(|p| p.id == next_provider)
                 .and_then(|p| p.models.last())
                 .map(|m| m.id.clone())
+        };
+        Some((next_provider, next_model))
+    }
+
+    fn cycle_utility_provider(&mut self, cx: &mut Context<Self>) {
+        let enabled = self.enabled_raw_providers();
+        let Some((next_provider, next_model)) = Self::resolve_next_utility_model_choice(
+            self.capabilities.as_ref(),
+            &self.settings.utility_model.provider,
+            &enabled,
+        ) else {
+            return;
         };
         self.settings.utility_model.provider = next_provider.clone();
         self.settings.utility_model.model = next_model.clone();
@@ -6402,6 +6414,104 @@ pub fn measure_settings_pane_layout_in_window(
         }
     }
 
+    let recorded_patches: Arc<std::sync::Mutex<Vec<Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded_clone = Arc::clone(&recorded_patches);
+    let gated_pane = cx.new(|cx| {
+        let mut p = SettingsPane::new(
+            cx,
+            factory_stop.clone(),
+            SettingsPaneCallbacks {
+                on_patch_settings: Arc::new(move |patch| {
+                    if let Ok(mut guard) = recorded_clone.lock() {
+                        guard.push(patch);
+                    }
+                    true
+                }),
+                ..SettingsPaneCallbacks::default()
+            },
+        );
+        p.sync_from_snapshot(
+            &json!({}),
+            &sample_providers,
+            &sample_projects,
+            None,
+            "0.9.1",
+            cx,
+        );
+        p
+    });
+    let disabled_caps = Capabilities {
+        schema: desk_protocol::CAPABILITIES_SCHEMA,
+        items: BTreeMap::from([
+            (
+                CapabilityId::SessionsPrFeedback.id().to_string(),
+                CapabilityState::Unavailable {
+                    reason: desk_protocol::CapabilityUnavailableReason::Disabled,
+                },
+            ),
+            (
+                CapabilityId::SettingsUtilityModel.id().to_string(),
+                CapabilityState::Unavailable {
+                    reason: desk_protocol::CapabilityUnavailableReason::Disabled,
+                },
+            ),
+        ]),
+    };
+    let enabled_caps = Capabilities {
+        schema: desk_protocol::CAPABILITIES_SCHEMA,
+        items: BTreeMap::from([
+            (
+                CapabilityId::SessionsPrFeedback.id().to_string(),
+                CapabilityState::Available,
+            ),
+            (
+                CapabilityId::SettingsUtilityModel.id().to_string(),
+                CapabilityState::Available,
+            ),
+        ]),
+    };
+    gated_pane.update(cx, |p, cx| {
+        p.set_capabilities(None, cx);
+        p.cycle_utility_provider(cx);
+    });
+    let none_ok = gated_pane.read(cx);
+    if none_ok.is_capability_available(CapabilityId::SessionsPrFeedback)
+        || none_ok.is_capability_available(CapabilityId::SettingsUtilityModel)
+        || none_ok.settings.utility_model.provider != "auto"
+        || !recorded_patches.lock().expect("patches").is_empty()
+    {
+        return Err("SettingsPane must fail closed when capabilities are None".to_string());
+    }
+    gated_pane.update(cx, |p, cx| {
+        p.set_capabilities(Some(disabled_caps), cx);
+        p.cycle_utility_provider(cx);
+    });
+    let disabled_ok = gated_pane.read(cx);
+    if disabled_ok.is_capability_available(CapabilityId::SessionsPrFeedback)
+        || disabled_ok.is_capability_available(CapabilityId::SettingsUtilityModel)
+        || disabled_ok.settings.utility_model.provider != "auto"
+        || !recorded_patches.lock().expect("patches").is_empty()
+    {
+        return Err("SettingsPane must block utility_model cycling when Disabled".to_string());
+    }
+    gated_pane.update(cx, |p, cx| {
+        p.set_capabilities(Some(enabled_caps), cx);
+        p.cycle_utility_provider(cx);
+    });
+    let enabled_ok = gated_pane.read(cx);
+    let patch_count = recorded_patches.lock().expect("patches").len();
+    if !enabled_ok.is_capability_available(CapabilityId::SessionsPrFeedback)
+        || !enabled_ok.is_capability_available(CapabilityId::SettingsUtilityModel)
+        || enabled_ok.settings.utility_model.provider != "claude"
+        || patch_count != 1
+    {
+        return Err(format!(
+            "SettingsPane failed to cycle utility_model when Available (provider={}, patches={patch_count})",
+            enabled_ok.settings.utility_model.provider
+        ));
+    }
+
     Ok(measurements)
 }
 
@@ -6936,14 +7046,21 @@ mod tests {
     fn adr35_pr10_settings_pane_gates_pr_feedback_and_utility_model() {
         use std::collections::BTreeMap;
 
-        assert!(!desk_protocol::is_capability_available(
-            None,
-            CapabilityId::SessionsPrFeedback
-        ));
-        assert!(!desk_protocol::is_capability_available(
-            None,
-            CapabilityId::SettingsUtilityModel
-        ));
+        let providers = crate::model_picker::parse_picker_providers(&[ProviderInfo {
+            id: "claude".to_string(),
+            display_name: "Claude".to_string(),
+            capabilities: json!({ "reasoningEffort": true }),
+            models: vec![
+                json!({ "id": "opus", "label": "Opus" }),
+                json!({ "id": "sonnet", "label": "Sonnet" }),
+            ],
+        }]);
+        let refs: Vec<&PickerProvider> = providers.iter().collect();
+
+        assert_eq!(
+            SettingsPane::resolve_next_utility_model_choice(None, "auto", &refs),
+            None
+        );
 
         let disabled_caps = Capabilities {
             schema: CAPABILITIES_SCHEMA,
@@ -6962,14 +7079,10 @@ mod tests {
                 ),
             ]),
         };
-        assert!(!desk_protocol::is_capability_available(
-            Some(&disabled_caps),
-            CapabilityId::SessionsPrFeedback
-        ));
-        assert!(!desk_protocol::is_capability_available(
-            Some(&disabled_caps),
-            CapabilityId::SettingsUtilityModel
-        ));
+        assert_eq!(
+            SettingsPane::resolve_next_utility_model_choice(Some(&disabled_caps), "auto", &refs),
+            None
+        );
 
         let enabled_caps = Capabilities {
             schema: CAPABILITIES_SCHEMA,
@@ -6984,13 +7097,9 @@ mod tests {
                 ),
             ]),
         };
-        assert!(desk_protocol::is_capability_available(
-            Some(&enabled_caps),
-            CapabilityId::SessionsPrFeedback
-        ));
-        assert!(desk_protocol::is_capability_available(
-            Some(&enabled_caps),
-            CapabilityId::SettingsUtilityModel
-        ));
+        assert_eq!(
+            SettingsPane::resolve_next_utility_model_choice(Some(&enabled_caps), "auto", &refs),
+            Some(("claude".to_string(), Some("sonnet".to_string())))
+        );
     }
 }

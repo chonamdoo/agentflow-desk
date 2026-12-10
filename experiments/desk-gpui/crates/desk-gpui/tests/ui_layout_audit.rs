@@ -1764,11 +1764,11 @@ fn audit_provider_registry_variants(
                 items: desk_protocol::CapabilityId::ALL
                     .iter()
                     .map(|id| {
-                    (
-                        id.id().to_string(),
-                        desk_protocol::CapabilityState::Available,
-                    )
-                })
+                        (
+                            id.id().to_string(),
+                            desk_protocol::CapabilityState::Available,
+                        )
+                    })
                     .collect(),
             }));
             m.layout_probe = Some(Arc::clone(&af_wf_probe));

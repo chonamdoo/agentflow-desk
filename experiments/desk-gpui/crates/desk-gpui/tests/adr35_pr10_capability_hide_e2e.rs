@@ -68,6 +68,8 @@ fn spawn_real_server() -> TempServer {
     let token = format!("pr10-e2e-token-{nanos}");
 
     let mut child = Command::new(&bin)
+        .env("HOME", &home)
+        .env("AFDESK_HOME", &home)
         .arg("--host")
         .arg("127.0.0.1")
         .arg("--port")

@@ -27,6 +27,7 @@ pub struct ReviewSlotsState {
     pub pending_floor_confirm: Option<String>,
     pub slots: Vec<AfReviewDeclaredSlot>,
     pub max_parallel: u64,
+    pub allow_effort_max: bool,
 }
 
 impl ReviewSlotsState {
@@ -149,11 +150,15 @@ impl ReviewSlotsState {
             .map(|m| m.efforts.clone())
             .unwrap_or_default();
         let fallback = vec!["low".into(), "medium".into(), "high".into()];
-        let choices = if model_efforts.is_empty() {
+        let raw_choices = if model_efforts.is_empty() {
             fallback
         } else {
             model_efforts
         };
+        let choices: Vec<String> = raw_choices
+            .into_iter()
+            .filter(|e| self.allow_effort_max || e.trim() != "max")
+            .collect();
         slot.effort = cycle_next(slot.effort.as_deref(), &choices);
         Some(self.build_save_req(&st))
     }
@@ -770,4 +775,89 @@ pub fn render_review_panel<T: 'static>(
     );
 
     card.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use desk_protocol::{AfReviewDeclaredConfig, AfReviewModelOption};
+
+    use super::*;
+
+    #[test]
+    fn adr35_pr10_r1_review_slot_effort_cycle_excludes_max_when_disabled_and_preserves_stored_max()
+    {
+        let mut available_models = HashMap::new();
+        available_models.insert(
+            "claude".to_string(),
+            vec![AfReviewModelOption {
+                id: "claude-opus-5-5".to_string(),
+                label: Some("Opus".to_string()),
+                efforts: vec!["medium".to_string(), "high".to_string(), "max".to_string()],
+                default_effort: Some("high".to_string()),
+            }],
+        );
+        let mut supports_effort = HashMap::new();
+        supports_effort.insert("claude".to_string(), true);
+
+        let status = AfReviewStatusResponse {
+            project_id: "p1".to_string(),
+            supports_review_config: true,
+            degraded_reason: None,
+            kit_capabilities: vec!["afdesk/6".to_string()],
+            profile: Some("2".to_string()),
+            backend: Some("local".to_string()),
+            floor: "single".to_string(),
+            required: 1,
+            usable_count: 1,
+            max_parallel_cap: 1,
+            recommended_max_parallel: 1,
+            drift: "none".to_string(),
+            declared: AfReviewDeclaredConfig {
+                slots: vec![AfReviewDeclaredSlot {
+                    provider: "claude".to_string(),
+                    model: Some("claude-opus-5-5".to_string()),
+                    effort: Some("max".to_string()),
+                }],
+                max_parallel: 1,
+            },
+            units: Vec::new(),
+            available_models,
+            supports_effort,
+            checked_at: "2026-12-10T00:00:00Z".to_string(),
+        };
+
+        let mut state = ReviewSlotsState::default();
+        assert!(!state.allow_effort_max);
+        state.apply_status_result(Ok(status));
+        assert_eq!(state.slots[0].effort.as_deref(), Some("max"));
+
+        let mut seen_disabled = Vec::new();
+        for _ in 0..5 {
+            let req = state
+                .cycle_slot_effort("claude")
+                .expect("cycle when disabled");
+            seen_disabled.push(req.slots[0].effort.clone());
+        }
+        assert!(
+            !seen_disabled
+                .iter()
+                .any(|effort| effort.as_deref() == Some("max"))
+        );
+
+        state.allow_effort_max = true;
+        let mut seen_enabled = Vec::new();
+        for _ in 0..5 {
+            let req = state
+                .cycle_slot_effort("claude")
+                .expect("cycle when enabled");
+            seen_enabled.push(req.slots[0].effort.clone());
+        }
+        assert!(
+            seen_enabled
+                .iter()
+                .any(|effort| effort.as_deref() == Some("max"))
+        );
+    }
 }

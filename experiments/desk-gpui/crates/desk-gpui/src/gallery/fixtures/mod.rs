@@ -53,8 +53,12 @@ pub mod workbench_git_pane;
 pub mod workflow_modal;
 pub mod workflow_progress;
 
+use std::collections::HashMap;
+
 use desk_protocol::{
-    CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState, CapabilityUnavailableReason,
+    AfReviewDeclaredConfig, AfReviewDeclaredSlot, AfReviewModelOption, AfReviewPreflightSummary,
+    AfReviewStatusResponse, AfReviewUnit, CAPABILITIES_SCHEMA, Capabilities, CapabilityId,
+    CapabilityState, CapabilityUnavailableReason,
 };
 use gpui::{
     AnyElement, Div, FontWeight, IntoElement, ParentElement, ScrollHandle, Styled, div, px, rgb,
@@ -97,6 +101,76 @@ pub(super) fn adr35_section5_disabled_caps() -> Capabilities {
         );
     }
     caps
+}
+
+pub(super) fn sample_review_status() -> AfReviewStatusResponse {
+    let mut available_models = HashMap::new();
+    available_models.insert(
+        "claude".to_string(),
+        vec![AfReviewModelOption {
+            id: "claude-opus-5-5".to_string(),
+            label: Some("Opus".to_string()),
+            efforts: vec!["medium".to_string(), "high".to_string()],
+            default_effort: Some("high".to_string()),
+        }],
+    );
+    let mut supports_effort = HashMap::new();
+    supports_effort.insert("claude".to_string(), true);
+    AfReviewStatusResponse {
+        project_id: "proj-demo".to_string(),
+        supports_review_config: true,
+        degraded_reason: None,
+        kit_capabilities: vec!["afdesk/6".to_string()],
+        profile: Some("2".to_string()),
+        backend: Some("local".to_string()),
+        floor: "single".to_string(),
+        required: 1,
+        usable_count: 1,
+        max_parallel_cap: 1,
+        recommended_max_parallel: 1,
+        drift: "none".to_string(),
+        declared: AfReviewDeclaredConfig {
+            slots: vec![AfReviewDeclaredSlot {
+                provider: "claude".to_string(),
+                model: Some("claude-opus-5-5".to_string()),
+                effort: Some("high".to_string()),
+            }],
+            max_parallel: 1,
+        },
+        units: vec![AfReviewUnit {
+            provider: "claude".to_string(),
+            pinned: true,
+            version: Some("1.0".to_string()),
+            launcher: Some("cli".to_string()),
+            credential: "subscription".to_string(),
+            logged_in: Some(true),
+            login_expires_at: None,
+            disabled: false,
+            usable: true,
+            reason: None,
+            supports_effort: true,
+            account_count: 1,
+            account_labels: vec!["Personal".to_string()],
+        }],
+        available_models,
+        supports_effort,
+        checked_at: "2026-12-10T00:00:00Z".to_string(),
+    }
+}
+
+pub(super) fn sample_review_preflight() -> AfReviewPreflightSummary {
+    let status = sample_review_status();
+    AfReviewPreflightSummary {
+        supports_review_config: status.supports_review_config,
+        floor: status.floor,
+        required: status.required,
+        usable_count: status.usable_count,
+        recommended_max_parallel: status.recommended_max_parallel,
+        drift: status.drift,
+        declared: status.declared,
+        units: status.units,
+        checked_at: status.checked_at,
+    }
 }
 
 pub(super) fn sv(items: &[&str]) -> Vec<String> {

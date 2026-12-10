@@ -5699,6 +5699,11 @@ impl DeskApp {
             self.thread_gen.fetch_add(1, Ordering::Relaxed);
             self.settings_document_connection
                 .store(u64::MAX, Ordering::Release);
+            self.capabilities = None;
+            self.task_pane
+                .update(cx, |pane, cx| pane.set_capabilities(None, cx));
+            self.workflow_modal
+                .update(cx, |m, _| m.state.set_capabilities(None));
             self.af_compositions_by_project.clear();
             self.af_workflow_defaults.clear();
             self.show_af_workflow_modal = false;

@@ -20,6 +20,7 @@ const DENSE_YAML: &str = "id: custom-dense\nversion: 2\nentry: plan\nnodes:\n  p
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(AfWorkflowModal, SOURCES;
     "typical", Typical, typical, || sv(&["작업 흐름 편집", "기본 템플릿에서 복제:", "단계 구성", "Claude Sonnet 4.5"]), None;
     "capability-hidden", Typical, capability_hidden, || sv(&["작업 흐름 편집", "기본 템플릿에서 복제:", "단계 구성"]), None;
+    "review-enabled", Typical, review_enabled, || sv(&["작업 흐름 편집", "기본 템플릿에서 복제:", "단계 구성"]), None;
     "loading", Empty, loading, || sv(&["작업 흐름 편집", "불러오는 중…", "아직 저장된 사용자 정의 흐름이 없습니다. 위에서 기본 템플릿을 복제해 시작하세요."]), None;
     "edit-dense", Dense, edit_dense, || sv(&["작업 흐름 편집", "1. plan", "2. build", "3. review", "4. done"]), None;
     "yaml-raw", Typical, yaml_raw, || sv(&["작업 흐름 편집", "YAML 원문", "편집 가능"]), None;
@@ -106,6 +107,24 @@ fn capability_hidden(fx: &mut FixtureCx) -> GalleryView {
         m.state.apply_list_response(resp);
         m.state.select_flow_by_key("custom-dense");
         m.state.selected_stage_idx = 2;
+        m.state.review.status = Some(super::sample_review_status());
+    })
+}
+
+fn review_enabled(fx: &mut FixtureCx) -> GalleryView {
+    modal_view(fx, |m| {
+        m.state.set_capabilities(Some(super::all_available_caps()));
+        let mut resp = list_response(true, false);
+        resp.customs.push(flow_item(
+            "custom-dense",
+            "다단계 검증 흐름",
+            AfCompositionSource::Custom,
+            DENSE_YAML,
+        ));
+        m.state.apply_list_response(resp);
+        m.state.select_flow_by_key("custom-dense");
+        m.state.selected_stage_idx = 2;
+        m.state.review.status = Some(super::sample_review_status());
     })
 }
 

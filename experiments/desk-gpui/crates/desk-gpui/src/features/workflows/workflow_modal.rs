@@ -268,6 +268,14 @@ impl WorkflowModalState {
     }
 
     pub fn add_step(&mut self, kind: WorkflowStepKind) {
+        if !self.handoff_steps_available()
+            && matches!(
+                kind,
+                WorkflowStepKind::Ai | WorkflowStepKind::Review | WorkflowStepKind::DelegateAf
+            )
+        {
+            return;
+        }
         let next = kind.default_step_json(self.steps.len());
         self.steps.push(next);
         self.selected_step_idx = self.steps.len() - 1;
@@ -295,6 +303,9 @@ impl WorkflowModalState {
     }
 
     pub fn toggle_skill(&mut self, skill_id: &str) {
+        if !self.triggers_skills_available() {
+            return;
+        }
         if let Some(pos) = self.skill_ids.iter().position(|s| s == skill_id) {
             self.skill_ids.remove(pos);
         } else {
@@ -337,24 +348,29 @@ impl WorkflowModalState {
         if self.steps.is_empty() {
             return Err("최소 1개 이상의 단계가 필요합니다.".to_string());
         }
-        let trigger = match self.trigger_choice {
-            WorkflowTriggerChoice::Manual => WorkflowTriggerSpec::Manual,
-            WorkflowTriggerChoice::Schedule => {
-                let cron = self.cron_composer.text().trim().to_string();
-                if cron.split_whitespace().count() != 5 {
-                    return Err("주기 Cron 식은 5개 필드로 입력해 주세요.".to_string());
+        let triggers_skills_enabled = self.triggers_skills_available();
+        let trigger = if triggers_skills_enabled {
+            match self.trigger_choice {
+                WorkflowTriggerChoice::Manual => WorkflowTriggerSpec::Manual,
+                WorkflowTriggerChoice::Schedule => {
+                    let cron = self.cron_composer.text().trim().to_string();
+                    if cron.split_whitespace().count() != 5 {
+                        return Err("주기 Cron 식은 5개 필드로 입력해 주세요.".to_string());
+                    }
+                    WorkflowTriggerSpec::Schedule {
+                        cron,
+                        timezone: Some("Asia/Seoul".to_string()),
+                    }
                 }
-                WorkflowTriggerSpec::Schedule {
-                    cron,
-                    timezone: Some("Asia/Seoul".to_string()),
-                }
+                WorkflowTriggerChoice::Watch => WorkflowTriggerSpec::Watch {
+                    watch_id: "watch_default".to_string(),
+                },
+                WorkflowTriggerChoice::Event => WorkflowTriggerSpec::Event {
+                    event: "manual.event".to_string(),
+                },
             }
-            WorkflowTriggerChoice::Watch => WorkflowTriggerSpec::Watch {
-                watch_id: "watch_default".to_string(),
-            },
-            WorkflowTriggerChoice::Event => WorkflowTriggerSpec::Event {
-                event: "manual.event".to_string(),
-            },
+        } else {
+            WorkflowTriggerSpec::Manual
         };
         let description = self.desc_composer.text().trim().to_string();
         let effective_enabled =
@@ -368,8 +384,8 @@ impl WorkflowModalState {
                     name: Some(name),
                     description: Some(description),
                     enabled: Some(effective_enabled),
-                    trigger: Some(trigger),
-                    skill_ids: Some(self.skill_ids.clone()),
+                    trigger: triggers_skills_enabled.then_some(trigger),
+                    skill_ids: triggers_skills_enabled.then(|| self.skill_ids.clone()),
                     steps: Some(self.steps.clone()),
                 },
             })
@@ -382,7 +398,11 @@ impl WorkflowModalState {
                     description: (!description.is_empty()).then_some(description),
                     enabled: Some(effective_enabled),
                     trigger,
-                    skill_ids: self.skill_ids.clone(),
+                    skill_ids: if triggers_skills_enabled {
+                        self.skill_ids.clone()
+                    } else {
+                        Vec::new()
+                    },
                     steps: self.steps.clone(),
                 },
             })
@@ -1590,7 +1610,17 @@ mod tests {
 
     #[test]
     fn workflow_modal_adds_reorders_removes_steps_and_preserves_approval_boundaries() {
+        use desk_protocol::{CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState};
+        use std::collections::BTreeMap;
+
         let mut state = WorkflowModalState::default();
+        state.set_capabilities(Some(Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([(
+                CapabilityId::BotsWorkflowHandoffSteps.id().to_string(),
+                CapabilityState::Available,
+            )]),
+        }));
         state.reset_for_bot("bot-1".to_string(), None, HostMode::Normal, false);
         state
             .name_composer
@@ -1672,6 +1702,12 @@ mod tests {
         assert!(!state.handoff_steps_available());
         assert!(!state.triggers_skills_available());
 
+        let original_steps = vec![
+            WorkflowStepKind::Check.default_step_json(0),
+            WorkflowStepKind::Ai.default_step_json(1),
+            WorkflowStepKind::Review.default_step_json(2),
+            WorkflowStepKind::DelegateAf.default_step_json(3),
+        ];
         let existing = WorkflowDefinitionRecord {
             workflow_id: "wf-saved".into(),
             bot_id: "bot-1".into(),
@@ -1679,9 +1715,8 @@ mod tests {
             name: "저장된 흐름".into(),
             description: "보존 확인".into(),
             enabled: true,
-            trigger: WorkflowTriggerSpec::Schedule {
-                cron: "0 10 * * 1-5".into(),
-                timezone: Some("Asia/Seoul".into()),
+            trigger: WorkflowTriggerSpec::Watch {
+                watch_id: "watch_custom_42".into(),
             },
             skill_ids: vec!["skill-audit".into()],
             definition: WorkflowDefinitionBody {
@@ -1689,27 +1724,53 @@ mod tests {
                 version: 1,
                 bot_id: "bot-1".into(),
                 name: Some("저장된 흐름".into()),
-                steps: vec![
-                    WorkflowStepKind::Check.default_step_json(0),
-                    WorkflowStepKind::Ai.default_step_json(1),
-                ],
+                steps: original_steps.clone(),
                 ..Default::default()
             },
             ..Default::default()
         };
         state.reset_for_bot("bot-1".into(), Some(&existing), HostMode::Normal, false);
+        state.add_step(WorkflowStepKind::Ai);
+        state.add_step(WorkflowStepKind::Review);
+        state.add_step(WorkflowStepKind::DelegateAf);
+        assert_eq!(state.steps.len(), original_steps.len());
+        state.toggle_skill("skill-audit");
+        state.toggle_skill("skill-new");
+        assert_eq!(state.skill_ids, vec!["skill-audit".to_string()]);
+        state
+            .name_composer
+            .replace_text_in_range(None, "저장된 흐름 수정");
         let patch_payload = state.build_payload().expect("edit preserves stored values");
         match patch_payload {
             WorkflowSavePayload::Patch { patch, .. } => {
-                assert_eq!(patch.skill_ids, Some(vec!["skill-audit".to_string()]));
-                assert_eq!(
-                    patch.trigger,
-                    Some(WorkflowTriggerSpec::Schedule {
-                        cron: "0 10 * * 1-5".into(),
-                        timezone: Some("Asia/Seoul".into()),
-                    })
-                );
-                assert_eq!(patch.steps.as_ref().map(Vec::len), Some(2));
+                assert_eq!(patch.trigger, None);
+                assert_eq!(patch.skill_ids, None);
+                assert_eq!(patch.steps, Some(original_steps.clone()));
+            }
+            WorkflowSavePayload::Create { .. } => panic!("expected patch"),
+        }
+
+        let existing_bad_cron = WorkflowDefinitionRecord {
+            trigger: WorkflowTriggerSpec::Schedule {
+                cron: "invalid-cron".into(),
+                timezone: Some("UTC".into()),
+            },
+            ..existing
+        };
+        state.reset_for_bot(
+            "bot-1".into(),
+            Some(&existing_bad_cron),
+            HostMode::Normal,
+            false,
+        );
+        let patch_bad_cron = state
+            .build_payload()
+            .expect("hidden cron does not block edit save");
+        match patch_bad_cron {
+            WorkflowSavePayload::Patch { patch, .. } => {
+                assert_eq!(patch.trigger, None);
+                assert_eq!(patch.skill_ids, None);
+                assert_eq!(patch.steps, Some(original_steps));
             }
             WorkflowSavePayload::Create { .. } => panic!("expected patch"),
         }
@@ -1734,5 +1795,10 @@ mod tests {
         assert!(visible_kinds.contains(&WorkflowStepKind::Ai));
         assert!(visible_kinds.contains(&WorkflowStepKind::Review));
         assert!(visible_kinds.contains(&WorkflowStepKind::DelegateAf));
+        let before_add = state.steps.len();
+        state.add_step(WorkflowStepKind::Ai);
+        assert_eq!(state.steps.len(), before_add + 1);
+        state.toggle_skill("skill-new");
+        assert!(state.skill_ids.contains(&"skill-new".to_string()));
     }
 }

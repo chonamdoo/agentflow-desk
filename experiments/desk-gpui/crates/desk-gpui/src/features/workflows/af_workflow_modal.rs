@@ -269,6 +269,7 @@ impl AfWorkflowModalState {
 
     pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>) {
         self.capabilities = capabilities;
+        self.review.allow_effort_max = self.effort_max_available();
     }
 
     pub fn stage_models_available(&self) -> bool {
@@ -549,6 +550,9 @@ impl AfWorkflowModalState {
     }
 
     pub fn select_step_effort(&mut self, step_id: &str, effort: Option<String>) {
+        if !self.effort_max_available() && effort.as_deref().map(str::trim) == Some("max") {
+            return;
+        }
         let clean_step = step_id.trim().to_string();
         if clean_step.is_empty() {
             return;
@@ -560,19 +564,13 @@ impl AfWorkflowModalState {
         let eff_provider = eff
             .provider
             .unwrap_or_else(|| self.effective_default_provider_id());
-        let requested = effort.filter(|e| self.effort_max_available() || e.trim() != "max");
         let clamped = clamp_af_effort_for_model(
             &self.registry,
             &self.picker_providers,
             &eff_provider,
             Some(&model_id),
-            requested.as_deref(),
+            effort.as_deref(),
         );
-        let clamped = if !self.effort_max_available() && clamped.as_deref() == Some("max") {
-            None
-        } else {
-            clamped
-        };
         let entry = self.model_default_steps.entry(clean_step).or_default();
         if entry.provider.is_none() {
             entry.provider = Some(eff_provider);
@@ -687,24 +685,20 @@ impl AfWorkflowModalState {
     }
 
     pub fn select_default_effort(&mut self, effort: Option<String>) {
+        if !self.effort_max_available() && effort.as_deref().map(str::trim) == Some("max") {
+            return;
+        }
         if self.model_default_model.is_none() {
             self.model_default_effort = None;
         } else {
             let eff_provider = self.effective_default_provider_id();
-            let requested = effort.filter(|e| self.effort_max_available() || e.trim() != "max");
-            let clamped = clamp_af_effort_for_model(
+            self.model_default_effort = clamp_af_effort_for_model(
                 &self.registry,
                 &self.picker_providers,
                 &eff_provider,
                 self.model_default_model.as_deref(),
-                requested.as_deref(),
+                effort.as_deref(),
             );
-            self.model_default_effort =
-                if !self.effort_max_available() && clamped.as_deref() == Some("max") {
-                    None
-                } else {
-                    clamped
-                };
         }
         self.mark_model_default_edited();
     }
@@ -6824,5 +6818,145 @@ routes:
         assert_eq!(state.model_default_effort.as_deref(), Some("max"));
         let (save_enabled, _) = state.begin_save().expect("save with stage models");
         assert!(save_enabled.model_default.is_some());
+    }
+
+    #[test]
+    fn adr35_pr10_r1_effort_max_hidden_cannot_be_newly_chosen_but_preserves_stored_max() {
+        use desk_protocol::{
+            CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState,
+            CapabilityUnavailableReason,
+        };
+        use std::collections::BTreeMap;
+
+        let mut state = AfWorkflowModalState::default();
+        state.set_registry(desk_protocol::ProviderRegistry::new(vec![
+            desk_protocol::ProviderDescriptorDto {
+                id: "claude".into(),
+                display_name: "Claude".into(),
+                aliases: vec![],
+                enabled: true,
+                setup_label: "Claude".into(),
+                setup_subtitle: String::new(),
+                login_command: None,
+                login_deferred_to_session: false,
+                manual_refresh_only: false,
+                model_refresh: desk_protocol::ModelRefreshDto::Background,
+                capabilities: desk_protocol::ProviderCapabilitiesDto {
+                    reasoning_effort: true,
+                    af_coding_delegation: true,
+                    ..Default::default()
+                },
+                cli_sync_supported: false,
+                cli_sync_path: None,
+                config_root: None,
+            },
+        ]));
+        state.reset_for_project(1, "p1".into(), "Demo".into());
+        state.set_picker_providers(crate::model_picker::parse_picker_providers(&[
+            desk_protocol::ProviderInfo {
+                id: "claude".into(),
+                display_name: "Claude".into(),
+                capabilities: serde_json::json!({ "reasoningEffort": true }),
+                models: vec![serde_json::json!({
+                    "id": "sonnet",
+                    "label": "Sonnet",
+                    "efforts": ["medium", "high", "max"],
+                    "defaultEffort": "medium"
+                })],
+            },
+        ]));
+        state.clone_builtin_template("core-stage1");
+        let selected_key = state.selected_flow_default_key().expect("selected key");
+
+        let mut steps = HashMap::new();
+        steps.insert(
+            "work".to_string(),
+            AfStepModelOverride {
+                provider: Some("claude".into()),
+                model: Some("sonnet".into()),
+                effort: Some("max".into()),
+            },
+        );
+        let mut defaults = HashMap::new();
+        defaults.insert(
+            selected_key,
+            AfWorkflowModelDefault {
+                provider: Some("claude".into()),
+                model: Some("sonnet".into()),
+                effort: Some("max".into()),
+                steps,
+            },
+        );
+        state.sync_workflow_defaults(defaults);
+
+        let stage_on_effort_off = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([
+                (
+                    CapabilityId::AfStageModels.id().to_string(),
+                    CapabilityState::Available,
+                ),
+                (
+                    CapabilityId::AfEffortMax.id().to_string(),
+                    CapabilityState::Unavailable {
+                        reason: CapabilityUnavailableReason::Disabled,
+                    },
+                ),
+            ]),
+        };
+        state.set_capabilities(Some(stage_on_effort_off));
+
+        assert!(!state.available_default_efforts().iter().any(|e| e == "max"));
+        assert!(
+            !state
+                .available_step_efforts("work")
+                .iter()
+                .any(|e| e == "max")
+        );
+        assert_eq!(state.model_default_effort.as_deref(), Some("max"));
+        assert_eq!(
+            state
+                .model_default_steps
+                .get("work")
+                .and_then(|s| s.effort.as_deref()),
+            Some("max")
+        );
+
+        let (_, saved_payload) = state
+            .build_model_default_save_payload()
+            .expect("save preserves untouched stored max");
+        let saved_default = saved_payload.expect("default preserved");
+        assert_eq!(saved_default.effort.as_deref(), Some("max"));
+        assert_eq!(
+            saved_default
+                .steps
+                .get("work")
+                .and_then(|s| s.effort.as_deref()),
+            Some("max")
+        );
+        let (_, apply_all) = state.build_apply_all_model_defaults_payload();
+        assert_eq!(apply_all.and_then(|d| d.effort).as_deref(), Some("max"));
+
+        state.select_default_effort(Some("high".into()));
+        assert_eq!(state.model_default_effort.as_deref(), Some("high"));
+        state.select_default_effort(Some("max".into()));
+        assert_eq!(state.model_default_effort.as_deref(), Some("high"));
+
+        state.select_step_effort("work", Some("high".into()));
+        assert_eq!(
+            state
+                .model_default_steps
+                .get("work")
+                .and_then(|s| s.effort.as_deref()),
+            Some("high")
+        );
+        state.select_step_effort("work", Some("max".into()));
+        assert_eq!(
+            state
+                .model_default_steps
+                .get("work")
+                .and_then(|s| s.effort.as_deref()),
+            Some("high")
+        );
     }
 }
