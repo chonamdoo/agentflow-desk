@@ -497,3 +497,130 @@ async fn disabling_the_style_sends_one_clear_line_then_nothing() {
         "a resumed turn with no record and no style counts as a change"
     );
 }
+
+#[tokio::test]
+async fn agy_resume_fallback_starting_with_the_style_section_sends_one_user_message_marker() {
+    let root = unique_temp_dir("agy-fallback-style");
+    let lock_dir = root.join("lock");
+    let data_dir = root.join("data");
+    let repo_dir = root.join("repo");
+    for dir in [&lock_dir, &data_dir, &repo_dir] {
+        fs::create_dir_all(dir).expect("dir");
+    }
+    let prompts_file = root.join("agy_prompts.jsonl");
+    let fake_cli = root.join("fake-agy");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}
+' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-conv-1"}}}}
+' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '%s
+' "$line" >> "{prompts}"
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-conv-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"done"}}}}}}}}
+'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}
+' "$id" ;;
+    *'"method":"session/close"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}
+' "$id"
+      exit 0 ;;
+  esac
+done
+"#,
+        prompts = prompts_file.display()
+    );
+    write_executable(&fake_cli, &script);
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "style-agy-fallback".to_string(),
+        attach_port: None,
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    let port = srv.port();
+
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "agy",
+            "role": "worker",
+            "text": "첫 질문",
+            "cwd": repo_dir.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+    wait_for_session_idle(port, &sid, 1).await;
+
+    let (st, sent) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "후속 질문" })),
+    )
+    .await;
+    assert!(st.is_success(), "{st} {sent}");
+    wait_for_session_idle(port, &sid, 2).await;
+    srv.shutdown().await;
+
+    let prompts: Vec<String> = fs::read_to_string(&prompts_file)
+        .expect("agy prompts")
+        .lines()
+        .map(|line| {
+            let msg: Value = serde_json::from_str(line).expect("prompt json");
+            msg["params"]["prompt"][0]["text"]
+                .as_str()
+                .expect("prompt text")
+                .to_string()
+        })
+        .collect();
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    let fallback = &prompts[1];
+    assert!(
+        fallback.contains("[Previous Conversation Handoff]"),
+        "the second turn must take the resume fallback path: {fallback}"
+    );
+    let (_, after_handoff) = fallback
+        .split_once("[Previous Conversation Handoff]")
+        .expect("handoff section");
+    assert!(
+        after_handoff.contains(&format!("{RESPONSE_STYLE_SECTION_HEADER}\n"))
+            && after_handoff.contains(DEFAULT_STYLE_HEADER),
+        "the resumed turn prompt after the handoff must carry the style section: {fallback}"
+    );
+    assert_eq!(
+        fallback.matches("[User Message]\n").count(),
+        1,
+        "a fallback prompt whose turn prompt starts with the style section gets exactly one marker: {fallback}"
+    );
+    assert!(
+        fallback.ends_with("[User Message]\n후속 질문"),
+        "{fallback}"
+    );
+}
