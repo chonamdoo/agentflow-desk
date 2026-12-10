@@ -134,6 +134,7 @@ impl AuthConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedAttachSession {
     pub session_id: String,
+    pub label: String,
     pub bound_origin: String,
     pub bound_host: String,
     pub expires_at: Instant,

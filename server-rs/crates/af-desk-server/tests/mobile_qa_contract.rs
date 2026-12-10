@@ -214,7 +214,8 @@ async fn mobile_qa_dto_and_route_contracts_match_ios_and_android_clients() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(approved["state"], "approved");
-    assert_eq!(approved["approvedBy"], "desktop_owner:local-human");
+    assert_eq!(approved["approvedBy"], "local-human");
+    assert_eq!(approved["approvedByKind"], "desktop_owner");
     assert_qa_request_contract(&approved);
     let approved_attempts = approved["attempts"].as_array().expect("attempts");
     assert_eq!(approved_attempts.len(), 1);

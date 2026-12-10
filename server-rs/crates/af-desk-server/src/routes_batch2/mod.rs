@@ -59,6 +59,7 @@ struct PairCodeGrant {
 
 struct MobileSessionRecord {
     token_digest: [u8; 32],
+    label: String,
     scope: String,
     bound_host: String,
     node_id: Option<String>,
@@ -130,6 +131,7 @@ pub enum PairExchangeTxError<E> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedMobileSession {
     pub session_id: String,
+    pub label: String,
     pub scope: String,
     pub bound_host: String,
     pub node_id: Option<String>,
@@ -598,6 +600,7 @@ impl Batch2State {
                 session_id.clone(),
                 MobileSessionRecord {
                     token_digest,
+                    label: input.device_name,
                     scope: effective_scope.clone(),
                     bound_host: bound_host.clone(),
                     node_id: bound_node_id.clone(),
@@ -636,6 +639,7 @@ impl Batch2State {
             if bool::from(record.token_digest.ct_eq(&candidate_digest)) {
                 Some(VerifiedMobileSession {
                     session_id: id.clone(),
+                    label: record.label.clone(),
                     scope: record.scope.clone(),
                     bound_host: record.bound_host.clone(),
                     node_id: record.node_id.clone(),
@@ -837,10 +841,18 @@ impl Batch2State {
             if bound_host.is_empty() {
                 continue;
             }
+            let label = item
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Mobile Device")
+                .to_string();
             sessions.insert(
                 id.to_string(),
                 MobileSessionRecord {
                     token_digest,
+                    label,
                     scope,
                     bound_host,
                     node_id,

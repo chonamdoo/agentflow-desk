@@ -913,7 +913,7 @@ async fn qa_build_binding_regression_scenario_d_android_pass_ios_cancelled() {
 }
 
 #[tokio::test]
-async fn qa_build_binding_regression_leased_no_expected_and_unleased_compat() {
+async fn qa_build_binding_regression_leased_no_expected_and_unleased_rejected() {
     let (root, port, state, task) = spawn_test_server("compat").await;
     let pid = create_project_and_node(port, &root.join("repo"), "node-compat").await;
 

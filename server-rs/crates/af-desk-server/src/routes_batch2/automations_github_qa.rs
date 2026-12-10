@@ -6,10 +6,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use af_desk_db::write::{
-    QaArtifactInput, is_valid_qa_commit_sha, new_uuid, sha256_lower_hex, write_json_atomic,
-};
-use af_desk_db::{CreateQaRequestOutcome, DbError, ProjectionPrShaLookup, ProjectionReader};
+use af_desk_db::CreateQaRequestOutcome;
+use af_desk_db::write::{QaArtifactInput, new_uuid, sha256_lower_hex, write_json_atomic};
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{Method, StatusCode};
@@ -2381,19 +2379,74 @@ async fn handle_github(
     None
 }
 
-fn resolve_qa_approver(ctx: &Batch2Context<'_>) -> Result<String, Box<Response<Full<Bytes>>>> {
-    if crate::tool_approvals::is_desktop_owner_actor(ctx.actor) {
-        return Ok(ctx.actor.to_string());
+fn sanitize_qa_approver_label(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(128)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn resolve_qa_approver(
+    ctx: &Batch2Context<'_>,
+) -> Result<(String, &'static str), Box<Response<Full<Bytes>>>> {
+    if ctx.actor.starts_with("desktop_owner:") {
+        return Ok(("local-human".to_string(), "desktop_owner"));
+    }
+    if ctx.actor.starts_with("ssh_attach:") {
+        let Some(attach) = ctx.attach_session else {
+            return Err(Box::new(json_error_opts(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Missing verified desktop attach session for QA approval",
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
+        };
+        return Ok((
+            sanitize_qa_approver_label(&attach.label, "AgentFlow Desktop"),
+            "ssh_attach",
+        ));
     }
     if crate::tool_approvals::is_mobile_standard_actor(ctx.actor) {
-        if let Some(bearer) = ctx.bearer_token
-            && bearer.starts_with("cds_")
-            && let Some(verified) = ctx.state.verify_cds_token(bearer)
-            && verified.scope == SCOPE_MOBILE_STANDARD
-        {
-            return Ok(format!("mobile:standard:{}", verified.session_id));
+        let Some(bearer) = ctx.bearer_token.filter(|tok| tok.starts_with("cds_")) else {
+            return Err(Box::new(json_error_opts(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Missing mobile session bearer token for QA approval",
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
+        };
+        let Some(verified) = ctx.state.verify_cds_token(bearer) else {
+            return Err(Box::new(json_error_opts(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Mobile session token is invalid or expired",
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
+        };
+        if verified.scope != SCOPE_MOBILE_STANDARD {
+            return Err(Box::new(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Only mobile:standard sessions can approve QA requests",
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
         }
-        return Ok(SCOPE_MOBILE_STANDARD.to_string());
+        return Ok((
+            sanitize_qa_approver_label(&verified.label, "Mobile Device"),
+            "mobile_standard",
+        ));
     }
     Err(Box::new(json_error_opts(
         StatusCode::FORBIDDEN,
@@ -2462,88 +2515,13 @@ async fn handle_qa(
                 })
             }
             Method::POST => {
-                let mut body = match parse_json_body(ctx.body, ctx) {
+                let body = match parse_json_body(ctx.body, ctx) {
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
-                if !body.is_object() {
-                    return Some(json_error_opts(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request",
-                        "Expected JSON object body",
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                }
                 let data_dir = ctx.data_dir.to_path_buf();
                 let res = run_db(ctx.db, move |db| {
-                    let project_id = body
-                        .get("projectId")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string);
-                    let af_run = body
-                        .get("afRun")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("run-1")
-                        .to_string();
-                    if let Some(pid) = project_id.as_deref() {
-                        let project_path = match db.get_project(pid) {
-                            Ok(proj) => Some(proj.path),
-                            Err(DbError::NotFound { .. }) => None,
-                            Err(err) => return Err(err),
-                        };
-                        match ProjectionReader::for_data_dir(&data_dir).lookup_pr_commit_sha(
-                            pid,
-                            project_path.as_deref(),
-                            &af_run,
-                        )? {
-                            ProjectionPrShaLookup::Found(proj_sha) => {
-                                if let Some(raw_commit) = body.get("commitSha")
-                                    && !raw_commit.is_null()
-                                {
-                                    let Some(supplied) = raw_commit
-                                        .as_str()
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                    else {
-                                        return Err(DbError::InvalidInput {
-                                            code: "invalid_request",
-                                            message: "commitSha must be a 7-64 char non-zero hex git commit SHA".to_string(),
-                                        });
-                                    };
-                                    if !is_valid_qa_commit_sha(supplied) {
-                                        return Err(DbError::InvalidInput {
-                                            code: "invalid_request",
-                                            message: "commitSha must be a 7-64 char non-zero hex git commit SHA".to_string(),
-                                        });
-                                    }
-                                    if !supplied.eq_ignore_ascii_case(&proj_sha) {
-                                        return Err(DbError::Conflict {
-                                            code: "commit_sha_mismatch",
-                                            message: "Supplied commitSha does not match server af projection PR head".to_string(),
-                                        });
-                                    }
-                                }
-                                if let Some(obj) = body.as_object_mut() {
-                                    obj.insert("commitSha".to_string(), Value::String(proj_sha));
-                                }
-                            }
-                            ProjectionPrShaLookup::NoPrForRun => {
-                                return Err(DbError::Conflict {
-                                    code: "pr_required",
-                                    message: format!(
-                                        "No pull request commit SHA found in af projection for run '{af_run}'"
-                                    ),
-                                });
-                            }
-                            ProjectionPrShaLookup::ProjectionUnavailable => {}
-                        }
-                    }
-                    db.create_or_group_qa_request(&body)
+                    db.create_or_group_qa_request_with_projection(&body, &data_dir)
                 })
                 .await;
                 Some(match res {
@@ -2587,8 +2565,8 @@ async fn handle_qa(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let approver = match resolve_qa_approver(ctx) {
-                Ok(actor) => actor,
+            let (approver_label, approver_kind) = match resolve_qa_approver(ctx) {
+                Ok(pair) => pair,
                 Err(r) => return Some(*r),
             };
             let expected_sha = match body.get("expectedPayloadSha256") {
@@ -2606,7 +2584,12 @@ async fn handle_qa(
             };
             let req_id = rid.to_string();
             let res = run_db(ctx.db, move |db| {
-                db.approve_qa_request(&req_id, &approver, expected_sha.as_deref())
+                db.approve_qa_request_with_kind(
+                    &req_id,
+                    &approver_label,
+                    approver_kind,
+                    expected_sha.as_deref(),
+                )
             })
             .await;
             return Some(match res {

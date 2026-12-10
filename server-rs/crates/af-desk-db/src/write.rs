@@ -2629,6 +2629,76 @@ impl DeskDb {
         })
     }
 
+    pub fn create_or_group_qa_request_with_projection(
+        &self,
+        input: &Value,
+        data_dir: &Path,
+    ) -> Result<CreateQaRequestOutcome, DbError> {
+        let mut resolved = input.clone();
+        if !resolved.is_object() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_request",
+                message: "Expected JSON object body".to_string(),
+            });
+        }
+        let (project_id, explicit_af_run) = parse_qa_request_scope(&resolved)?;
+        let project_path = match self.get_project(&project_id) {
+            Ok(proj) => Some(proj.path),
+            Err(DbError::NotFound { .. }) => None,
+            Err(err) => return Err(err),
+        };
+        match crate::projection::ProjectionReader::for_data_dir(data_dir).lookup_pr_commit_sha(
+            &project_id,
+            project_path.as_deref(),
+            explicit_af_run.as_deref(),
+        )? {
+            crate::projection::ProjectionPrShaLookup::Found(proj_sha) => {
+                if let Some(raw_commit) = resolved.get("commitSha")
+                    && !raw_commit.is_null()
+                {
+                    let Some(supplied) =
+                        raw_commit.as_str().map(str::trim).filter(|s| !s.is_empty())
+                    else {
+                        return Err(DbError::InvalidInput {
+                            code: "invalid_request",
+                            message: "commitSha must be a 7-64 char non-zero hex git commit SHA"
+                                .to_string(),
+                        });
+                    };
+                    if !is_valid_qa_commit_sha(supplied) {
+                        return Err(DbError::InvalidInput {
+                            code: "invalid_request",
+                            message: "commitSha must be a 7-64 char non-zero hex git commit SHA"
+                                .to_string(),
+                        });
+                    }
+                    if !supplied.eq_ignore_ascii_case(&proj_sha) {
+                        return Err(DbError::Conflict {
+                            code: "commit_sha_mismatch",
+                            message:
+                                "Supplied commitSha does not match server af projection PR head"
+                                    .to_string(),
+                        });
+                    }
+                }
+                if let Some(obj) = resolved.as_object_mut() {
+                    obj.insert("commitSha".to_string(), Value::String(proj_sha));
+                }
+            }
+            crate::projection::ProjectionPrShaLookup::NoPrForRun => {
+                let run_label = explicit_af_run.as_deref().unwrap_or("");
+                return Err(DbError::Conflict {
+                    code: "pr_required",
+                    message: format!(
+                        "No pull request commit SHA found in af projection for run '{run_label}'"
+                    ),
+                });
+            }
+            crate::projection::ProjectionPrShaLookup::ProjectionUnavailable => {}
+        }
+        self.create_or_group_qa_request(&resolved)
+    }
+
     /// Creates a QA request or groups into an active request for the same `(projectId, afRun)`.
     pub fn create_or_group_qa_request(
         &self,
@@ -2812,9 +2882,45 @@ impl DeskDb {
         approved_by: &str,
         expected_payload_sha256: Option<&str>,
     ) -> Result<Value, DbError> {
+        self.approve_qa_request_inner(request_id, approved_by, None, expected_payload_sha256)
+    }
+
+    pub fn approve_qa_request_with_kind(
+        &self,
+        request_id: &str,
+        approved_by: &str,
+        approved_by_kind: &str,
+        expected_payload_sha256: Option<&str>,
+    ) -> Result<Value, DbError> {
+        if !matches!(
+            approved_by_kind,
+            "desktop_owner" | "mobile_standard" | "ssh_attach"
+        ) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_request",
+                message: "approved_by_kind must be desktop_owner, mobile_standard, or ssh_attach"
+                    .to_string(),
+            });
+        }
+        self.approve_qa_request_inner(
+            request_id,
+            approved_by,
+            Some(approved_by_kind),
+            expected_payload_sha256,
+        )
+    }
+
+    fn approve_qa_request_inner(
+        &self,
+        request_id: &str,
+        approved_by: &str,
+        approved_by_kind: Option<&str>,
+        expected_payload_sha256: Option<&str>,
+    ) -> Result<Value, DbError> {
         let now = now_iso();
         let rid = request_id.to_string();
         let approver = approved_by.to_string();
+        let approver_kind = approved_by_kind.map(ToString::to_string);
         let expected_sha = expected_payload_sha256.map(ToString::to_string);
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -2850,9 +2956,14 @@ impl DeskDb {
 
                 if state == "draft" {
                     tx.execute(
-                        "UPDATE qa_requests SET state = 'approved', approved_by = ?1, approved_at = ?2, updated_at = ?2
-                         WHERE request_id = ?3 AND state = 'draft'",
-                        params![approver, now, rid],
+                        "UPDATE qa_requests
+                         SET state = 'approved',
+                             approved_by = ?1,
+                             approved_by_kind = ?2,
+                             approved_at = ?3,
+                             updated_at = ?3
+                         WHERE request_id = ?4 AND state = 'draft'",
+                        params![approver, approver_kind, now, rid],
                     )?;
                 }
                 let platforms: Vec<String> = serde_json::from_str(&platforms_json)
@@ -2987,21 +3098,6 @@ impl DeskDb {
             })?;
             get_qa_attempt_on_conn(conn, &rid, &plat, attempt)
         })
-    }
-
-    pub fn report_qa_attempt(
-        &self,
-        request_id: &str,
-        platform: &str,
-        attempt: i64,
-        verdict: Option<&str>,
-    ) -> Result<Value, DbError> {
-        self.report_qa_attempt_with_evidence(
-            Some(request_id),
-            Some(platform),
-            Some(attempt),
-            &json!({ "verdict": verdict }),
-        )
     }
 
     pub fn update_qa_attempt_state(
@@ -3270,14 +3366,7 @@ pub fn is_valid_qa_commit_sha(raw: &str) -> bool {
         && !trimmed.bytes().all(|b| b == b'0')
 }
 
-fn parse_qa_request_params(input: &Value) -> Result<QaRequestCreateParams, DbError> {
-    let request_id = input
-        .get("requestId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(new_uuid);
+fn parse_qa_request_scope(input: &Value) -> Result<(String, Option<String>), DbError> {
     let project_id = input
         .get("projectId")
         .and_then(Value::as_str)
@@ -3288,13 +3377,36 @@ fn parse_qa_request_params(input: &Value) -> Result<QaRequestCreateParams, DbErr
             message: "projectId is required".to_string(),
         })?
         .to_string();
-    let af_run = input
-        .get("afRun")
+    let af_run = match input.get("afRun") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => {
+            return Err(DbError::InvalidInput {
+                code: "invalid_request",
+                message: "afRun must be a string".to_string(),
+            });
+        }
+    };
+    Ok((project_id, af_run))
+}
+
+fn parse_qa_request_params(input: &Value) -> Result<QaRequestCreateParams, DbError> {
+    let request_id = input
+        .get("requestId")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("run-1")
-        .to_string();
+        .map(ToString::to_string)
+        .unwrap_or_else(new_uuid);
+    let (project_id, explicit_af_run) = parse_qa_request_scope(input)?;
+    let af_run = explicit_af_run.unwrap_or_else(|| "run-1".to_string());
     let card_key = input
         .get("cardKey")
         .and_then(Value::as_str)
@@ -3479,7 +3591,7 @@ const QA_REQUEST_COLS: &str = "request_id, project_id, af_run, card_key, af_requ
     suite_id, suite_version, required_platforms_json, payload_sha256,
     state, requested_by, approved_by, approved_at, created_at, updated_at,
     participants_json, requested_by_bot_id, bot_note, discarded_at, room_id,
-    expected_artifacts_json";
+    expected_artifacts_json, approved_by_kind";
 
 pub(crate) fn is_valid_sha256_hex(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
@@ -3782,6 +3894,7 @@ fn row_to_qa_request_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "state": r.get::<_, String>(10)?,
         "requestedBy": r.get::<_, Option<String>>(11)?,
         "approvedBy": r.get::<_, Option<String>>(12)?,
+        "approvedByKind": r.get::<_, Option<String>>(22)?,
         "approvedAt": r.get::<_, Option<String>>(13)?,
         "participants": participants,
         "requestedByBotId": r.get::<_, Option<String>>(17)?,

@@ -9,8 +9,8 @@ use af_desk_db::rusqlite::Connection;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::spawn_server;
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
-use http::{Method, Request, StatusCode};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
+use http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
@@ -34,10 +34,14 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 }
 
 fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
+    test_config_with_attach(data_dir, lock_dir, None)
+}
+
+fn test_config_with_attach(data_dir: &Path, lock_dir: &Path, attach_port: Option<u16>) -> Config {
     Config {
         host: "127.0.0.1".to_string(),
         port: 0,
-        attach_port: None,
+        attach_port,
         token: TEST_TOKEN.to_string(),
         version: "0.7.15-pr8q-e2e".to_string(),
         host_mode: HostMode::Normal,
@@ -52,6 +56,55 @@ fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
         web_dir: None,
         migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
     }
+}
+
+async fn http_req_with_headers(
+    port: u16,
+    method: Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, HeaderMap, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let bytes = body
+        .map(|v| serde_json::to_vec(&v).expect("encode json"))
+        .unwrap_or_default();
+    let mut builder = Request::builder().method(method).uri(path);
+    let has_host = headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("host"));
+    if !has_host {
+        builder = builder.header(HOST, format!("127.0.0.1:{port}"));
+    }
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    if !bytes.is_empty() {
+        builder = builder.header(CONTENT_TYPE, "application/json");
+    }
+    let req = builder
+        .body(Full::new(Bytes::from(bytes)))
+        .expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes();
+    let parsed = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    (status, resp_headers, parsed)
 }
 
 async fn http_req_with_token(
@@ -236,7 +289,8 @@ async fn qa_report_requires_lease_and_binding_evidence_and_first_wins() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{approved}");
-    assert_eq!(approved["approvedBy"], "desktop_owner:local-human");
+    assert_eq!(approved["approvedBy"], "local-human");
+    assert_eq!(approved["approvedByKind"], "desktop_owner");
 
     for verdict in ["pass", "fail", "blocked", "unknown"] {
         let (st, rej) = http_req_with_token(
@@ -483,10 +537,11 @@ async fn qa_approver_is_derived_from_authenticated_session_and_idempotent_cas() 
     fs::create_dir_all(&lock_dir).expect("mkdir lock");
     fs::create_dir_all(repo_dir.join(".git")).expect("mkdir git");
 
-    let handle = spawn_server(test_config(&data_dir, &lock_dir), None)
+    let handle = spawn_server(test_config_with_attach(&data_dir, &lock_dir, Some(0)), None)
         .await
         .expect("spawn server");
     let port = handle.port();
+    let attach_port = handle.ssh_attach_port().expect("ssh_attach_port active");
 
     let (st, proj) = http_req_with_token(
         port,
@@ -502,6 +557,25 @@ async fn qa_approver_is_derived_from_authenticated_session_and_idempotent_cas() 
     let (mobile_std_sid, mobile_std_token) =
         pair_mobile_session(port, "mobile:standard", "MobileOwner").await;
     let (_, mobile_ro_token) = pair_mobile_session(port, "mobile:readonly", "MobileViewer").await;
+
+    let (st, devices_res) = http_req_with_token(
+        port,
+        Method::GET,
+        "/api/mobile/devices",
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{devices_res}");
+    let registered_mobile_name = devices_res["devices"]
+        .as_array()
+        .expect("devices array")
+        .iter()
+        .find(|d| d["id"].as_str() == Some(mobile_std_sid.as_str()))
+        .and_then(|d| d["label"].as_str())
+        .expect("registered mobile device label")
+        .to_string();
+    assert_eq!(registered_mobile_name, "MobileOwner");
 
     let (st, req1) = http_req_with_token(
         port,
@@ -528,7 +602,8 @@ async fn qa_approver_is_derived_from_authenticated_session_and_idempotent_cas() 
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{approved_desktop}");
-    assert_eq!(approved_desktop["approvedBy"], "desktop_owner:local-human");
+    assert_eq!(approved_desktop["approvedBy"], "local-human");
+    assert_eq!(approved_desktop["approvedByKind"], "desktop_owner");
     let first_approved_at = approved_desktop["approvedAt"]
         .as_str()
         .expect("approvedAt")
@@ -543,10 +618,8 @@ async fn qa_approver_is_derived_from_authenticated_session_and_idempotent_cas() 
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{approved_again_by_mobile}");
-    assert_eq!(
-        approved_again_by_mobile["approvedBy"],
-        "desktop_owner:local-human"
-    );
+    assert_eq!(approved_again_by_mobile["approvedBy"], "local-human");
+    assert_eq!(approved_again_by_mobile["approvedByKind"], "desktop_owner");
     assert_eq!(approved_again_by_mobile["approvedAt"], first_approved_at);
 
     let (st, req2) = http_req_with_token(
@@ -570,7 +643,7 @@ async fn qa_approver_is_derived_from_authenticated_session_and_idempotent_cas() 
         Method::POST,
         "/api/qa/requests/req-appr-2/approve",
         Some(&mobile_ro_token),
-        Some(json!({ "approvedBy": "desktop_owner:local-human" })),
+        Some(json!({ "approvedBy": "local-human" })),
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{ro_denied}");
@@ -586,6 +659,7 @@ async fn qa_approver_is_derived_from_authenticated_session_and_idempotent_cas() 
     assert_eq!(st, StatusCode::OK);
     assert_eq!(still_draft["state"], "draft");
     assert!(still_draft["approvedBy"].is_null());
+    assert!(still_draft["approvedByKind"].is_null());
 
     let (st, approved_mobile) = http_req_with_token(
         port,
@@ -597,9 +671,92 @@ async fn qa_approver_is_derived_from_authenticated_session_and_idempotent_cas() 
     .await;
     assert_eq!(st, StatusCode::OK, "{approved_mobile}");
     assert_eq!(approved_mobile["state"], "approved");
+    assert_eq!(approved_mobile["approvedBy"], registered_mobile_name);
+    assert_eq!(approved_mobile["approvedByKind"], "mobile_standard");
+    assert!(
+        !approved_mobile.to_string().contains(&mobile_std_sid),
+        "internal mobile session UUID must never appear in QA approval response: {approved_mobile}"
+    );
+
+    let (st, req3) = http_req_with_token(
+        port,
+        Method::POST,
+        "/api/qa/requests",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "requestId": "req-appr-3",
+            "projectId": pid,
+            "afRun": "run-appr-3",
+            "commitSha": "abcdef1234567890",
+            "requiredPlatforms": ["android"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{req3}");
+
+    let (st, issued_attach) = http_req_with_token(
+        port,
+        Method::POST,
+        "/api/auth/device/issue",
+        Some(TEST_TOKEN),
+        Some(json!({ "label": "MacBook Pro SSH" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "issue ssh attach: {issued_attach}");
+    let attach_code = issued_attach["code"].as_str().expect("attach code");
+    let attach_host = format!("127.0.0.1:{attach_port}");
+    let attach_origin = format!("http://{attach_host}");
+    let (st, ex_headers, exchanged_attach) = http_req_with_headers(
+        attach_port,
+        Method::POST,
+        "/api/auth/device/exchange",
+        &[("host", &attach_host), ("origin", &attach_origin)],
+        Some(json!({
+            "code": attach_code,
+            "deviceLabel": "MacBook Pro SSH",
+            "instanceId": handle.instance_id(),
+        })),
+    )
+    .await;
     assert_eq!(
-        approved_mobile["approvedBy"],
-        format!("mobile:standard:{mobile_std_sid}")
+        st,
+        StatusCode::OK,
+        "exchange ssh attach: {exchanged_attach}"
+    );
+    let attach_session_id = exchanged_attach["sessionId"]
+        .as_str()
+        .expect("attach sessionId")
+        .to_string();
+    let cookie_prefix = format!("codeden_attach_{attach_port}=");
+    let cookie_pair = ex_headers
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|raw| {
+            let first = raw.split(';').next()?.trim();
+            first.starts_with(&cookie_prefix).then(|| first.to_string())
+        })
+        .expect("attach set-cookie");
+
+    let (st, _, approved_ssh) = http_req_with_headers(
+        attach_port,
+        Method::POST,
+        "/api/qa/requests/req-appr-3/approve",
+        &[
+            ("host", &attach_host),
+            (ORIGIN.as_str(), &attach_origin),
+            (COOKIE.as_str(), &cookie_pair),
+        ],
+        Some(json!({ "approvedBy": "spoofed-ssh-owner" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{approved_ssh}");
+    assert_eq!(approved_ssh["state"], "approved");
+    assert_eq!(approved_ssh["approvedBy"], "MacBook Pro SSH");
+    assert_eq!(approved_ssh["approvedByKind"], "ssh_attach");
+    assert!(
+        !approved_ssh.to_string().contains(&attach_session_id),
+        "internal ssh attach session UUID must never appear in QA approval response: {approved_ssh}"
     );
 
     handle.shutdown().await;
@@ -687,6 +844,69 @@ async fn qa_request_commit_sha_resolves_from_af_projection_and_fails_closed() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{no_pr_run}");
     assert_eq!(no_pr_run["error"]["code"], "pr_required");
+
+    let (st, unknown_run) = http_req_with_token(
+        port,
+        Method::POST,
+        "/api/qa/requests",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "requestId": "req-web-unknown-run-1",
+            "projectId": pid,
+            "afRun": "run-unknown-999",
+            "commitSha": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+            "suiteId": "p0-smoke",
+            "requiredPlatforms": ["android"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{unknown_run}");
+    assert_eq!(unknown_run["error"]["code"], "pr_required");
+
+    let (st, omitted_af_run) = http_req_with_token(
+        port,
+        Method::POST,
+        "/api/qa/requests",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "requestId": "req-web-omitted-run-1",
+            "projectId": pid,
+            "commitSha": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+            "suiteId": "p0-smoke",
+            "requiredPlatforms": ["android"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{omitted_af_run}");
+    assert_eq!(omitted_af_run["error"]["code"], "invalid_request");
+
+    let incomplete_db_path = data_dir.join("projection.db");
+    let _ = fs::remove_file(&incomplete_db_path);
+    {
+        let conn = Connection::open(&incomplete_db_path).expect("open incomplete projection.db");
+        conn.execute_batch("CREATE TABLE projects (id TEXT PRIMARY KEY, path TEXT NOT NULL);")
+            .expect("create partial table");
+    }
+    let (st, incomplete_res) = http_req_with_token(
+        port,
+        Method::POST,
+        "/api/qa/requests",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "requestId": "req-incomplete-proj-1",
+            "projectId": pid,
+            "afRun": "run-with-pr",
+            "commitSha": pr_sha,
+            "suiteId": "p0-smoke",
+            "requiredPlatforms": ["android"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "incomplete projection.db (<3 tables) must fail closed: {incomplete_res}"
+    );
 
     fs::write(
         data_dir.join("projection.db"),

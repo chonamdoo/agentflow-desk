@@ -2133,13 +2133,18 @@ fn sanitize_and_verify_qa_tables(
             .map_err(sqlite_stage_err)?;
         let tx_res = (|| -> Result<(), HostAdoptError> {
             if tables.contains("qa_requests") {
+                let qa_req_cols = list_sqlite_columns(&conn, "qa_requests")?;
+                let void_sql = if qa_req_cols.contains("approved_by_kind") {
+                    "UPDATE qa_requests
+                     SET state = 'closed', approved_by = NULL, approved_by_kind = NULL, approved_at = NULL, updated_at = ?1
+                     WHERE state = 'draft'"
+                } else {
+                    "UPDATE qa_requests
+                     SET state = 'closed', approved_by = NULL, approved_at = NULL, updated_at = ?1
+                     WHERE state = 'draft'"
+                };
                 let draft_voided = conn
-                    .execute(
-                        "UPDATE qa_requests
-                         SET state = 'closed', approved_by = NULL, approved_at = NULL, updated_at = ?1
-                         WHERE state = 'draft'",
-                        params![now_iso],
-                    )
+                    .execute(void_sql, params![now_iso])
                     .map_err(sqlite_stage_err)?;
                 report.voided_requests += draft_voided as u64;
 

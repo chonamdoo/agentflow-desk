@@ -3,7 +3,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
 
 use crate::migrate::DbError;
@@ -53,12 +53,8 @@ impl ProjectionReader {
         &self,
         project_id: &str,
         project_path: Option<&str>,
-        af_run: &str,
+        af_run: Option<&str>,
     ) -> Result<ProjectionPrShaLookup, DbError> {
-        let trimmed_run = af_run.trim();
-        if trimmed_run.is_empty() {
-            return Ok(ProjectionPrShaLookup::ProjectionUnavailable);
-        }
         match fs::metadata(&self.db_path) {
             Ok(meta) if meta.is_file() => {}
             Ok(_) => {
@@ -81,7 +77,9 @@ impl ProjectionReader {
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<Result<HashSet<_>, _>>()?;
         if table_names.len() < 3 {
-            return Ok(ProjectionPrShaLookup::ProjectionUnavailable);
+            return Err(DbError::Io(std::io::Error::other(
+                "projection.db schema is incomplete",
+            )));
         }
 
         let mut candidate_ids: Vec<String> = Vec::new();
@@ -132,6 +130,17 @@ impl ProjectionReader {
             }
         }
 
+        if candidate_ids.is_empty() {
+            return Ok(ProjectionPrShaLookup::ProjectionUnavailable);
+        }
+
+        let Some(trimmed_run) = af_run.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_request",
+                message: "afRun is required when project is tracked in af projection".to_string(),
+            });
+        };
+
         for proj_id in &candidate_ids {
             let board_key = format!("project_board:{proj_id}");
             let board_raw: Option<String> = conn
@@ -159,20 +168,7 @@ impl ProjectionReader {
             }
         }
 
-        for proj_id in &candidate_ids {
-            let run_exists: Option<i64> = conn
-                .query_row(
-                    "SELECT 1 FROM runs WHERE project = ?1 AND run = ?2 LIMIT 1",
-                    params![proj_id, trimmed_run],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if run_exists.is_some() {
-                return Ok(ProjectionPrShaLookup::NoPrForRun);
-            }
-        }
-
-        Ok(ProjectionPrShaLookup::ProjectionUnavailable)
+        Ok(ProjectionPrShaLookup::NoPrForRun)
     }
 
     pub fn build_af_state_json(&self, machine_state_root: Option<&str>) -> Value {
