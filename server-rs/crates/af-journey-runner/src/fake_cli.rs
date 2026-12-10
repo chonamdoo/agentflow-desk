@@ -1263,6 +1263,179 @@ pub fn build_fake_cost_payload(cli: &[String], board: &FakeAfBoardState) -> Resu
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ParsedAfStartArgs {
+    composition: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    request_id: Option<String>,
+    origin: Option<String>,
+}
+
+fn split_flag_token(token: &str) -> (&str, Option<&str>) {
+    match token.split_once('=') {
+        Some((flag, value)) if flag.starts_with('-') => (flag, Some(value)),
+        _ => (token, None),
+    }
+}
+
+fn take_flag_value(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+    inline: Option<&str>,
+) -> Result<String, String> {
+    if let Some(value) = inline {
+        return Ok(value.to_string());
+    }
+    *idx += 1;
+    args.get(*idx)
+        .cloned()
+        .ok_or_else(|| format!("{flag} needs a value"))
+}
+
+fn validate_exec_pin_value(flag: &str, value: &str) -> Result<String, String> {
+    if value.is_empty() || value.starts_with('-') {
+        return Err(format!("{flag} has invalid value: {value}"));
+    }
+    Ok(value.to_string())
+}
+
+fn extract_worker_pin_from_exec_args(
+    provider: Option<&str>,
+    exec_args: &[String],
+) -> Result<(Option<String>, Option<String>), String> {
+    if exec_args.is_empty() {
+        return Ok((None, None));
+    }
+    let normalized_provider = provider
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty());
+    let mut model = None;
+    let mut effort = None;
+    let mut idx = 0;
+    match normalized_provider.as_deref() {
+        Some("claude") | None => {
+            while idx < exec_args.len() {
+                let raw = exec_args[idx].as_str();
+                let (flag, inline) = split_flag_token(raw);
+                match flag {
+                    "--model" => {
+                        let val = take_flag_value(exec_args, &mut idx, flag, inline)?;
+                        model = Some(format!("worker={}", validate_exec_pin_value(flag, &val)?));
+                    }
+                    "--effort" => {
+                        let val = take_flag_value(exec_args, &mut idx, flag, inline)?;
+                        effort = Some(format!("worker={}", validate_exec_pin_value(flag, &val)?));
+                    }
+                    f if CLAUDE_VALUE_FLAGS.contains(&f) => {
+                        let _ = take_flag_value(exec_args, &mut idx, f, inline)?;
+                    }
+                    "--dangerously-skip-permissions" => {}
+                    _ => return Err(format!("unexpected claude --exec-arg: {raw}")),
+                }
+                idx += 1;
+            }
+        }
+        Some("codex") => {
+            while idx < exec_args.len() {
+                let raw = exec_args[idx].as_str();
+                let (flag, inline) = split_flag_token(raw);
+                match flag {
+                    "-m" | "--model" => {
+                        let val = take_flag_value(exec_args, &mut idx, flag, inline)?;
+                        model = Some(format!("worker={}", validate_exec_pin_value(flag, &val)?));
+                    }
+                    "-c" | "--config" => {
+                        let val = take_flag_value(exec_args, &mut idx, flag, inline)?;
+                        if let Some(raw_eff) = val.strip_prefix("model_reasoning_effort=") {
+                            let cleaned = raw_eff.trim().trim_matches('"').trim_matches('\'');
+                            effort = Some(format!(
+                                "worker={}",
+                                validate_exec_pin_value("model_reasoning_effort", cleaned)?
+                            ));
+                        }
+                    }
+                    f if CODEX_VALUE_FLAGS.contains(&f) => {
+                        let _ = take_flag_value(exec_args, &mut idx, f, inline)?;
+                    }
+                    "--dangerously-bypass-approvals-and-sandbox"
+                    | "--search"
+                    | "--json"
+                    | "--skip-git-repo-check" => {}
+                    _ => return Err(format!("unexpected codex --exec-arg: {raw}")),
+                }
+                idx += 1;
+            }
+        }
+        Some(other) => {
+            return Err(format!(
+                "unsupported provider '{other}' for --exec-arg worker pin"
+            ));
+        }
+    }
+    Ok((model, effort))
+}
+
+fn parse_af_start_args(cli: &[String]) -> Result<ParsedAfStartArgs, String> {
+    let args = cli.get(1..).unwrap_or(&[]);
+    let mut parsed = ParsedAfStartArgs::default();
+    let mut flow = None;
+    let mut exec_args = Vec::new();
+    let mut idx = 0;
+    while idx < args.len() {
+        let raw = args[idx].as_str();
+        let (flag, inline) = split_flag_token(raw);
+        match flag {
+            "--composition" => {
+                parsed.composition = Some(take_flag_value(args, &mut idx, flag, inline)?);
+            }
+            "--flow" => {
+                flow = Some(take_flag_value(args, &mut idx, flag, inline)?);
+            }
+            "--provider" => {
+                parsed.provider = Some(take_flag_value(args, &mut idx, flag, inline)?);
+            }
+            "--model" => {
+                parsed.model = Some(take_flag_value(args, &mut idx, flag, inline)?);
+            }
+            "--effort" => {
+                parsed.effort = Some(take_flag_value(args, &mut idx, flag, inline)?);
+            }
+            "--request-id" => {
+                parsed.request_id = Some(take_flag_value(args, &mut idx, flag, inline)?);
+            }
+            "--origin" => {
+                parsed.origin = Some(take_flag_value(args, &mut idx, flag, inline)?);
+            }
+            "--exec-arg" => {
+                exec_args.push(take_flag_value(args, &mut idx, flag, inline)?);
+            }
+            "--route" | "--reason" | "--spec" | "--profile" | "--budget" | "--title" | "--host" => {
+                let _ = take_flag_value(args, &mut idx, flag, inline)?;
+            }
+            "--managed"
+            | "--allow-dirty"
+            | "--reuse-existing-worktree"
+            | "--no-approval"
+            | "--harness"
+            | "--json" => {}
+            _ if idx + 1 == args.len() && !raw.trim_start().starts_with('-') => {}
+            _ => return Err(format!("unexpected af start argument: {raw}")),
+        }
+        idx += 1;
+    }
+    if parsed.composition.is_none() {
+        parsed.composition = flow;
+    }
+    let (exec_model, exec_effort) =
+        extract_worker_pin_from_exec_args(parsed.provider.as_deref(), &exec_args)?;
+    parsed.model = parsed.model.or(exec_model);
+    parsed.effort = parsed.effort.or(exec_effort);
+    Ok(parsed)
+}
+
 pub fn run_fake_af_main(args: &[String]) -> i32 {
     let run = || -> Result<i32, String> {
         let sep = args.iter().position(|a| a == "--").unwrap_or(args.len());
@@ -1313,13 +1486,15 @@ pub fn run_fake_af_main(args: &[String]) -> i32 {
                 Ok(0)
             }
             "start" => {
-                let comp = fval(cli, "--composition");
-                let prov = fval(cli, "--provider");
-                let model = fval(cli, "--model");
-                let effort = fval(cli, "--effort");
-                let req = fval(cli, "--request-id")
+                let parsed = parse_af_start_args(cli)?;
+                let comp = parsed.composition;
+                let prov = parsed.provider;
+                let model = parsed.model;
+                let effort = parsed.effort;
+                let req = parsed
+                    .request_id
                     .unwrap_or_else(|| "0190a1b2-c3d4-4e5f-8a9b-000000000001".into());
-                let origin = fval(cli, "--origin").unwrap_or_else(|| "desk:1".into());
+                let origin = parsed.origin.unwrap_or_else(|| "desk:1".into());
                 let board = update_af_board_state(&dir, |board| {
                     board.run_seq = board.run_seq.saturating_add(1);
                     let run_id = if origin.starts_with("desk:") && board.run_seq == 1 {
@@ -1761,6 +1936,176 @@ mod tests {
         assert_eq!(recs[0].composition.as_deref(), Some("j3-flow"));
         assert_eq!(recs[1].command, "start");
         assert_eq!(recs[1].provider.as_deref(), Some("claude"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_fake_af_start_records_identical_model_and_effort_for_linux_and_macos_exec_args() {
+        let root = temp_root("fake-af-macos-exec-arg");
+        let state_dir = root.join("fake");
+        fs::create_dir_all(&state_dir).expect("state_dir");
+        let cfg = FakeCliStateConfig {
+            sandbox_root: root.display().to_string(),
+            providers: BTreeMap::new(),
+            audit_env: false,
+        };
+        fs::write(
+            state_dir.join("state.json"),
+            serde_json::to_vec(&cfg).expect("state json"),
+        )
+        .expect("write state");
+        let sd = state_dir.display().to_string();
+        let make_args = |tail: &[&str]| -> Vec<String> {
+            ["--state-dir", sd.as_str(), "--"]
+                .into_iter()
+                .chain(tail.iter().copied())
+                .map(String::from)
+                .collect()
+        };
+
+        assert_eq!(
+            run_fake_af_main(&make_args(&[
+                "start",
+                "--composition",
+                "j3-custom-flow",
+                "--provider",
+                "claude",
+                "--model",
+                "worker=claude-sonnet-4-6",
+                "--effort",
+                "worker=low",
+                "Execute j3-custom-flow",
+            ])),
+            0
+        );
+        assert_eq!(
+            run_fake_af_main(&make_args(&[
+                "start",
+                "--composition",
+                "j3-custom-flow",
+                "--provider",
+                "claude",
+                "--exec-arg",
+                "--permission-mode",
+                "--exec-arg",
+                "auto",
+                "--exec-arg",
+                "--model",
+                "--exec-arg",
+                "claude-sonnet-4-6",
+                "--exec-arg",
+                "--effort",
+                "--exec-arg",
+                "low",
+                "Execute j3-custom-flow",
+            ])),
+            0
+        );
+        assert_eq!(
+            run_fake_af_main(&make_args(&[
+                "start",
+                "--composition",
+                "j3-custom-flow",
+                "--provider",
+                "codex",
+                "--model",
+                "worker=gpt-5.4",
+                "--effort",
+                "worker=high",
+                "Execute codex",
+            ])),
+            0
+        );
+        assert_eq!(
+            run_fake_af_main(&make_args(&[
+                "start",
+                "--composition",
+                "j3-custom-flow",
+                "--provider",
+                "codex",
+                "--exec-arg",
+                "-c",
+                "--exec-arg",
+                "sandbox_mode=\"workspace-write\"",
+                "--exec-arg",
+                "-c",
+                "--exec-arg",
+                "approval_policy=\"never\"",
+                "--exec-arg",
+                "-m",
+                "--exec-arg",
+                "gpt-5.4",
+                "--exec-arg",
+                "-c",
+                "--exec-arg",
+                "model_reasoning_effort=\"high\"",
+                "Execute codex",
+            ])),
+            0
+        );
+        assert_eq!(
+            run_fake_af_main(&make_args(&[
+                "start",
+                "--composition",
+                "j3-custom-flow",
+                "--provider",
+                "claude",
+                "--exec-arg",
+                "--permission-mode",
+                "--exec-arg",
+                "auto",
+                "No model pin",
+            ])),
+            0
+        );
+
+        assert_ne!(
+            run_fake_af_main(&make_args(&[
+                "start",
+                "--provider",
+                "claude",
+                "--unknown-flag",
+                "x",
+                "bad top flag",
+            ])),
+            0
+        );
+        assert_ne!(
+            run_fake_af_main(&make_args(&[
+                "start",
+                "--provider",
+                "claude",
+                "--exec-arg",
+                "--unknown-cli-flag",
+                "bad exec flag",
+            ])),
+            0
+        );
+        assert_ne!(
+            run_fake_af_main(&make_args(&[
+                "start",
+                "--provider",
+                "claude",
+                "--exec-arg",
+                "--model",
+                "dangling model flag",
+            ])),
+            0
+        );
+
+        let recs =
+            read_af_invocations_jsonl(&state_dir.join("af-invocations.jsonl")).expect("read");
+        assert_eq!(recs.len(), 5);
+        assert_eq!(recs[0].model.as_deref(), Some("worker=claude-sonnet-4-6"));
+        assert_eq!(recs[0].effort.as_deref(), Some("worker=low"));
+        assert_eq!(recs[1].model, recs[0].model);
+        assert_eq!(recs[1].effort, recs[0].effort);
+        assert_eq!(recs[2].model.as_deref(), Some("worker=gpt-5.4"));
+        assert_eq!(recs[2].effort.as_deref(), Some("worker=high"));
+        assert_eq!(recs[3].model, recs[2].model);
+        assert_eq!(recs[3].effort, recs[2].effort);
+        assert_eq!(recs[4].model, None);
+        assert_eq!(recs[4].effort, None);
         let _ = fs::remove_dir_all(&root);
     }
 
