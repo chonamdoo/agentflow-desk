@@ -1,0 +1,369 @@
+{
+  "schemaVersion": 1,
+  "id": "R07-provider-model-policy-effects",
+  "title": "프로바이더 끄기·모델 해석(P3·P4·P5) 효과: 꺼진 프로바이더의 provider_disabled·호출 0건, 허용 목록 밖 model_not_allowed, 소유자 전용 허용 목록, 자동화 기본 모델 전달을 단언한다",
+  "category": "regression",
+  "ciBucket": "ci2",
+  "tiers": [
+    "T0_fake"
+  ],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "gitRepos": [
+      {
+        "name": "main",
+        "initGit": true,
+        "initialFiles": {
+          "README.md": "# R07 Provider Model Policy Repo\n"
+        }
+      }
+    ],
+    "fakeProviders": {
+      "claude": {
+        "mode": "ok"
+      },
+      "codex": {
+        "mode": "ok"
+      },
+      "agy": {
+        "mode": "ok"
+      }
+    }
+  },
+  "clients": [
+    "clientA"
+  ],
+  "steps": [
+    {
+      "id": "r7-initial-unregistered-model-blocked",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B1 초깃값 효과: 허용 목록 PATCH 전에도 미등록 모델은 409 model_not_allowed로 거부되고 프로바이더 호출이 0건이다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 409,
+        "expectJson": {
+          "/error/code": "model_not_allowed"
+        },
+        "body": {
+          "provider": "claude",
+          "model": "unregistered-r7-model-xyz",
+          "text": "R7_UNREGISTERED_BLOCKED",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "fakeAssert": {
+        "noInvocations": {}
+      }
+    },
+    {
+      "id": "r7-create-codex-automation",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "codex로 실행하는 자동화를 만든다",
+      "api": {
+        "method": "POST",
+        "path": "/api/automations",
+        "expectStatus": 201,
+        "body": {
+          "name": "R07 Codex Auto",
+          "enabled": true,
+          "action": {
+            "prompt": "R7_CODEX_AUTO_BLOCKED",
+            "provider": "codex"
+          }
+        }
+      },
+      "save": {
+        "codex_auto_id": "/id"
+      }
+    },
+    {
+      "id": "r7-create-codex-bot",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "codex와 모델을 지정한 봇을 만든다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "r7-codex-bot",
+          "slug": "r7-codex-bot",
+          "displayName": "R07 Codex Bot",
+          "agentHarness": "codex",
+          "model": "gpt-5.4",
+          "instructionsMd": "R07 codex bot"
+        }
+      }
+    },
+    {
+      "id": "r7-disable-codex",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "설정에서 codex를 끈다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 200,
+        "body": {
+          "providers": {
+            "disabled": [
+              "codex"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "r7-x03-automation-provider-disabled",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "X03 효과: 꺼진 codex 자동화는 409 provider_disabled로 거부되고 프로바이더 호출이 0건이다",
+      "api": {
+        "method": "POST",
+        "path": "/api/automations/$VAR_CODEX_AUTO_ID/run",
+        "expectStatus": 409,
+        "expectJson": {
+          "/error/code": "provider_disabled"
+        },
+        "body": {}
+      },
+      "fakeAssert": {
+        "noInvocations": {}
+      }
+    },
+    {
+      "id": "r7-x04-bot-provider-disabled-no-fallback",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "X04 효과: 꺼진 codex 봇은 claude 등으로 대체하지 않고 failed + provider_disabled로 끝나며 프로바이더 호출이 0건이다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/r7-codex-bot/messages",
+        "expectStatus": 201,
+        "waitTerminal": "bot",
+        "expectTerminalStatus": "failed",
+        "body": {
+          "content": "R7_BOT_BLOCKED_PROMPT"
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "bot_chat_messages",
+          "where": {
+            "bot_id": "r7-codex-bot",
+            "role": "assistant",
+            "phase": "failed",
+            "reason_code": "provider_disabled"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ],
+      "fakeAssert": {
+        "noInvocations": {}
+      }
+    },
+    {
+      "id": "r7-mobile-cannot-change-allowlist",
+      "tier": "T0",
+      "actor": "mobile:standard",
+      "intent": "비소유자(mobile:standard)는 허용 목록을 바꿀 수 없고 403 owner_required로 거부된다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "owner_required"
+        },
+        "body": {
+          "providers": {
+            "allowlist": [
+              {
+                "provider": "claude",
+                "model": "claude-opus-4-6",
+                "account": "default"
+              }
+            ]
+          }
+        }
+      },
+      "fakeAssert": {
+        "noInvocations": {}
+      }
+    },
+    {
+      "id": "r7-mobile-cannot-wipe-providers-null",
+      "tier": "T0",
+      "actor": "mobile:standard",
+      "intent": "B2 효과: 비소유자(mobile:standard)가 providers: null로 정책을 삭제하려 하면 403 owner_required로 거부된다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "owner_required"
+        },
+        "body": {
+          "providers": null
+        }
+      },
+      "fakeAssert": {
+        "noInvocations": {}
+      }
+    },
+    {
+      "id": "r7-owner-sets-allowlist-and-default-model",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "소유자가 허용 목록과 claude 기본 모델을 설정한다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 200,
+        "body": {
+          "providers": {
+            "defaultModels": {
+              "claude": "claude-sonnet-4-6"
+            },
+            "allowlist": [
+              {
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "account": "default"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "r7-disallowed-model-session-blocked",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "허용 목록 밖 모델(claude-opus-4-6) 세션 시작은 409 model_not_allowed로 거부되고 프로바이더 호출이 0건이다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 409,
+        "expectJson": {
+          "/error/code": "model_not_allowed"
+        },
+        "body": {
+          "provider": "claude",
+          "model": "claude-opus-4-6",
+          "text": "R7_MODEL_BLOCKED",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "fakeAssert": {
+        "noInvocations": {}
+      }
+    },
+    {
+      "id": "r7-create-claude-default-model-automation",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "모델을 생략한 claude 자동화를 만든다",
+      "api": {
+        "method": "POST",
+        "path": "/api/automations",
+        "expectStatus": 201,
+        "body": {
+          "name": "R07 Claude Default Model Auto",
+          "enabled": true,
+          "action": {
+            "prompt": "R7_CLAUDE_DEFAULT_MODEL_PROMPT",
+            "provider": "claude"
+          }
+        }
+      },
+      "save": {
+        "claude_auto_id": "/id"
+      }
+    },
+    {
+      "id": "r7-run-claude-default-model-automation",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "모델이 없는 자동화는 소유자 기본 모델(claude-sonnet-4-6)로 채워 판정·전달되어 실행된다",
+      "api": {
+        "method": "POST",
+        "path": "/api/automations/$VAR_CLAUDE_AUTO_ID/run",
+        "expectStatus": 200,
+        "body": {}
+      },
+      "save": {
+        "claude_auto_sid": "/sessionId"
+      },
+      "wsAssert": [
+        {
+          "client": "clientA",
+          "eventType": "agent.turn.completed",
+          "withinMs": 5000,
+          "payloadEq": {
+            "sessionId": "$VAR_CLAUDE_AUTO_SID"
+          }
+        }
+      ],
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 1,
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "promptContains": [
+            "R7_CLAUDE_DEFAULT_MODEL_PROMPT"
+          ]
+        }
+      }
+    },
+    {
+      "id": "r7-owner-creates-claude-account",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B1 계정 추가 효과: 소유자가 새 계정을 등록하면 기본 조합이 허용 목록에 자동 추가된다",
+      "api": {
+        "method": "POST",
+        "path": "/api/provider-accounts",
+        "expectStatus": 201,
+        "body": {
+          "id": "r7-claude-acc-1",
+          "providerKind": "claude",
+          "label": "R07 Claude Account",
+          "authMode": "subscription_cli"
+        }
+      }
+    },
+    {
+      "id": "r7-run-new-account-session",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B1 계정 추가 효과: 새 계정과 내장 기본 모델(claude-sonnet-4-6)로 세션이 정상 실행된다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "body": {
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "accountId": "r7-claude-acc-1",
+          "text": "R7_NEW_ACCOUNT_SESSION_PROMPT",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 2,
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "promptContains": [
+            "R7_NEW_ACCOUNT_SESSION_PROMPT"
+          ]
+        }
+      }
+    }
+  ]
+}

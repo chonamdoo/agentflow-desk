@@ -539,10 +539,23 @@ impl DeskPmBackend {
             .map_err(|(code, message)| PmToolError::new(code, message))?;
         let estop_epoch = run.estop_epoch;
         let pm_host_mode = self.state.current_host_mode();
+        let pm_data_dir = self.data_dir.clone();
+        let pm_explicit_provider =
+            crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
+                .map(ToString::to_string);
+        let pm_explicit_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
         run_db(&self.db, move |db| {
-            if let Err(reason) =
-                crate::policy_shadow::enforce_stop_policy(db, pm_host_mode, false, false)
-            {
+            if let Err(reason) = crate::policy_shadow::enforce_af_start_policy(
+                crate::policy_shadow::AfStartPolicyParams {
+                    db,
+                    data_dir: &pm_data_dir,
+                    host_mode: pm_host_mode,
+                    scope_paused: false,
+                    project_paused: false,
+                    explicit_provider: pm_explicit_provider.as_deref(),
+                    explicit_model: pm_explicit_model.as_deref(),
+                },
+            ) {
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));
             }
             db.recheck_estop_epoch(estop_epoch)

@@ -405,7 +405,7 @@ async fn b5_b6_bot_gate_default_off_opt_in_exhaustion_auth_and_zero_config_tampe
     assert!(last_content(&no_hop).starts_with("실행 실패"));
     assert_eq!(
         fx.hits(&["codex-acc-x1.log", "codex-acc-x2.log", "claude-acc-c2.log"]),
-        vec![1, 0, 0]
+        vec![0, 0, 0]
     );
 
     for (prov, disabled, p, b) in [
@@ -641,7 +641,7 @@ async fn cross_phase_proactive_to_reactive_failover_blocks_opt_in_off_provider_r
             "codex-acc-x1.log",
             "codex-acc-x2.log"
         ]),
-        vec![1, 0, 1, 0]
+        vec![2, 0, 0, 0]
     );
     assert!(!fx.events().iter().any(|ev| {
         ev.event_type == "provider.failover"
@@ -706,17 +706,12 @@ async fn deep_drill_cross_phase_failover_blocks_opt_in_off_reentry_and_formats_c
     assert!(last_content(&res).contains("실행 실패"), "{res}");
     assert_eq!(
         fx.hits(&["claude-acc-c1.log", "claude-acc-c2.log", "codex-acc-x1.log"]),
-        vec![1, 0, 2]
+        vec![1, 0, 0]
     );
-    assert!(fx.events().iter().any(|ev| {
+    assert!(!fx.events().iter().any(|ev| {
         ev.event_type == "provider.failover"
             && ev.payload["targetId"] == "bot-deep-guard"
-            && ev.payload["reason"] == "usage_limit_reached"
-            && ev.payload["from"]["provider"] == "claude"
             && ev.payload["to"]["provider"] == "codex"
-            && ev.payload["body"]
-                .as_str()
-                .is_some_and(|b| b.contains("codex의 codex-1 계정으로"))
     }));
 }
 
@@ -894,14 +889,11 @@ async fn proactive_cross_provider_then_same_provider_api_key_exhaustion_emits_al
         .send_bot("bot-pro-ep", "proactive codex then claude api", 2)
         .await;
     assert!(last_content(&second).contains("실행 실패"), "{second}");
-    assert_eq!(fx.hits(&["claude.log", "codex.log"]), vec![1, 1]);
-    assert!(fx.events().iter().any(|ev| {
+    assert_eq!(fx.hits(&["claude.log", "codex.log"]), vec![1, 0]);
+    assert!(!fx.events().iter().any(|ev| {
         ev.event_type == "provider.failover"
             && ev.payload["targetId"] == "bot-pro-ep"
-            && ev.payload["reason"] == "all_exhausted"
-            && ev.payload["from"]["provider"] == "claude"
-            && ev.payload["from"]["accountId"] == "acc-c1"
-            && ev.payload["to"].is_null()
+            && ev.payload["to"]["provider"] == "codex"
     }));
 }
 
@@ -944,18 +936,12 @@ async fn deep_drill_workspace_write_failover_skips_agy_and_succeeds_on_backup() 
     assert_eq!(st, StatusCode::CREATED, "{bot}");
 
     let chat = fx.send_bot("bot-dd-ww", "run deep drill task", 2).await;
-    assert!(
-        last_content(&chat).contains("### 2단계 · 자동 실행 결과\ncodex-acc-x2-ok"),
-        "{chat}"
-    );
+    assert!(last_content(&chat).contains("실행 실패"), "{chat}");
     assert_eq!(fx.log_hits("agy-acc-a1.log"), 0);
-    assert!(fx.log_hits("codex-acc-x2.log") >= 1);
-    assert!(fx.events().iter().any(|ev| {
+    assert_eq!(fx.log_hits("codex-acc-x2.log"), 0);
+    assert!(!fx.events().iter().any(|ev| {
         ev.event_type == "provider.failover"
             && ev.payload["targetId"] == "bot-dd-ww"
-            && ev.payload["reason"] == "usage_limit_reached"
-            && ev.payload["from"]["provider"] == "claude"
             && ev.payload["to"]["provider"] == "codex"
-            && ev.payload["to"]["accountId"] == "acc-x2"
     }));
 }

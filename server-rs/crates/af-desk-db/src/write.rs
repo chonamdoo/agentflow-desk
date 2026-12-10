@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -672,6 +672,81 @@ impl DeskDb {
         crate::settings::validate_settings_patch(patch)?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| apply_settings_patch_on_conn(tx, data_dir, patch))
+        })
+    }
+
+    pub fn ensure_initial_provider_policy_seeded(&self, data_dir: &Path) -> Result<Value, DbError> {
+        let current = try_read_settings_json(data_dir)?;
+        if crate::settings::read_provider_allowlist(&current).is_some() {
+            return Ok(current);
+        }
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                ensure_initial_provider_policy_seeded_on_conn(tx, data_dir)
+            })
+        })
+    }
+
+    pub fn append_account_to_provider_allowlist(
+        &self,
+        data_dir: &Path,
+        provider: &str,
+        account_id: &str,
+        default_model: Option<&str>,
+    ) -> Result<(), DbError> {
+        let lower_prov = provider.trim().to_ascii_lowercase();
+        let norm_prov = crate::settings::normalize_provider_id(&lower_prov);
+        let acct = account_id.trim();
+        if !crate::settings::TRANSIT_PROVIDER_IDS.contains(&norm_prov) || acct.is_empty() {
+            return Ok(());
+        }
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut base = ensure_initial_provider_policy_seeded_on_conn(tx, data_dir)?;
+                let mut entries =
+                    crate::settings::read_provider_allowlist(&base).unwrap_or_default();
+                let mut models =
+                    collect_existing_source_models_for_provider(data_dir, &base, norm_prov);
+                models.insert(crate::settings::CLI_DEFAULT_MODEL_TOKEN.to_string());
+                if let Some(dm) = crate::settings::read_provider_default_model(&base, norm_prov) {
+                    models.insert(dm);
+                }
+                if let Some(acc_dm) = default_model
+                    .map(str::trim)
+                    .filter(|m| crate::settings::is_valid_fallback_model_id(m))
+                {
+                    models.insert(acc_dm.to_string());
+                }
+                let mut changed = false;
+                for model in models {
+                    if entries.len() >= crate::settings::PROVIDER_ALLOWLIST_MAX_ENTRIES {
+                        break;
+                    }
+                    let entry = crate::settings::ProviderAllowlistEntry {
+                        provider: norm_prov.to_string(),
+                        model,
+                        account: acct.to_string(),
+                    };
+                    if !entries.contains(&entry) {
+                        entries.push(entry);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    if !base.get("providers").is_some_and(Value::is_object) {
+                        base["providers"] = json!({});
+                    }
+                    if let Some(providers) =
+                        base.get_mut("providers").and_then(Value::as_object_mut)
+                        && let Ok(val) = serde_json::to_value(&entries)
+                    {
+                        providers.insert("allowlist".to_string(), val);
+                    }
+                    crate::settings::normalize_provider_policy_in_place(&mut base);
+                    write_atomic_json_file(&data_dir.join("settings.json"), &base, true)?;
+                }
+                Ok(())
+            })
         })
     }
 
@@ -3659,6 +3734,213 @@ fn validate_account_failover_accounts_on_conn(
     Ok(())
 }
 
+fn collect_existing_source_models_for_provider(
+    data_dir: &Path,
+    settings: &Value,
+    provider: &str,
+) -> BTreeSet<String> {
+    let mut models = BTreeSet::new();
+    for m in crate::read::bundled_price_models_for_provider(provider) {
+        if crate::settings::is_valid_fallback_model_id(&m) {
+            models.insert(m);
+        }
+    }
+    if let Some(entries) = settings
+        .pointer("/models/custom")
+        .and_then(|v| v.get(provider))
+        .and_then(Value::as_array)
+    {
+        for entry in entries {
+            let raw = entry
+                .as_str()
+                .or_else(|| entry.get("id").and_then(Value::as_str));
+            if let Some(trimmed) = raw
+                .map(str::trim)
+                .filter(|m| crate::settings::is_valid_fallback_model_id(m))
+            {
+                models.insert(trimmed.to_string());
+            }
+        }
+    }
+    if let Ok(raw_cache) = std::fs::read_to_string(data_dir.join("provider-models-cache.json"))
+        && let Ok(parsed) = serde_json::from_str::<Value>(&raw_cache)
+        && let Some(prov_models) = parsed
+            .get("providers")
+            .and_then(|p| p.get(provider))
+            .and_then(|entry| entry.get("models"))
+            .and_then(Value::as_array)
+    {
+        for entry in prov_models {
+            for key in ["id", "resolvedId"] {
+                if let Some(trimmed) = entry
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|m| crate::settings::is_valid_fallback_model_id(m))
+                {
+                    models.insert(trimmed.to_string());
+                }
+            }
+        }
+    }
+    models
+}
+
+fn collect_seed_models_and_accounts_on_conn(
+    tx: &Connection,
+    data_dir: &Path,
+    settings: &Value,
+) -> (
+    BTreeMap<String, BTreeSet<String>>,
+    BTreeMap<String, BTreeSet<String>>,
+) {
+    let mut models_by_provider: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut accounts_by_provider: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for p in crate::settings::TRANSIT_PROVIDER_IDS {
+        let mut mset = collect_existing_source_models_for_provider(data_dir, settings, p);
+        mset.insert(crate::settings::CLI_DEFAULT_MODEL_TOKEN.to_string());
+        models_by_provider.insert((*p).to_string(), mset);
+        accounts_by_provider
+            .entry((*p).to_string())
+            .or_default()
+            .insert("default".to_string());
+    }
+    let mut add_model = |raw_provider: &str, raw_model: &str| {
+        let lp = raw_provider.trim().to_ascii_lowercase();
+        let np = crate::settings::normalize_provider_id(&lp);
+        let m = raw_model.trim();
+        if crate::settings::TRANSIT_PROVIDER_IDS.contains(&np)
+            && crate::settings::is_valid_fallback_model_id(m)
+            && !m.eq_ignore_ascii_case("default")
+            && !m.eq_ignore_ascii_case("auto")
+        {
+            models_by_provider
+                .entry(np.to_string())
+                .or_default()
+                .insert(m.to_string());
+        }
+    };
+    for (p, m) in crate::settings::read_provider_default_models(settings) {
+        add_model(&p, &m);
+    }
+    if let Ok(mut stmt) = tx.prepare(
+        "SELECT DISTINCT provider, model FROM sessions WHERE model IS NOT NULL AND trim(model) != ''",
+    ) && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    {
+        for row in rows.flatten() {
+            add_model(&row.0, &row.1);
+        }
+    }
+    if let Ok(mut stmt) = tx.prepare(
+        "SELECT value FROM desk_flags WHERE key LIKE 'bot_provider_pref:%' OR key LIKE 'bot_pref:%'",
+    ) && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+    {
+        for raw in rows.flatten() {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw)
+                && let Some(prov) = val
+                    .get("harness")
+                    .or_else(|| val.get("agentHarness"))
+                    .and_then(Value::as_str)
+                && let Some(model) = val.get("model").and_then(Value::as_str)
+            {
+                add_model(prov, model);
+            }
+        }
+    }
+    if let Ok(mut stmt) = tx.prepare("SELECT action FROM automations")
+        && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+    {
+        let default_prov = crate::settings::resolve_default_provider_for_kind(
+            crate::settings::DefaultProviderKind::Automation,
+            settings,
+        );
+        for raw in rows.flatten() {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw)
+                && let Some(model) = val.get("model").and_then(Value::as_str)
+            {
+                let prov = val
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&default_prov);
+                add_model(prov, model);
+            }
+        }
+    }
+    if let Ok(mut stmt) = tx.prepare(
+        "SELECT id, provider_kind, default_model FROM provider_accounts WHERE archived_at IS NULL",
+    ) && let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        ))
+    }) {
+        for (id, kind, default_model) in rows.flatten() {
+            let lp = kind.trim().to_ascii_lowercase();
+            let np = crate::settings::normalize_provider_id(&lp);
+            if crate::settings::TRANSIT_PROVIDER_IDS.contains(&np) {
+                let acct = id.trim();
+                if !acct.is_empty() {
+                    accounts_by_provider
+                        .entry(np.to_string())
+                        .or_default()
+                        .insert(acct.to_string());
+                }
+                if let Some(dm) = default_model.as_deref() {
+                    add_model(np, dm);
+                }
+            }
+        }
+    }
+    (models_by_provider, accounts_by_provider)
+}
+
+fn ensure_initial_provider_policy_seeded_on_conn(
+    tx: &Connection,
+    data_dir: &Path,
+) -> Result<Value, DbError> {
+    let mut base = try_read_settings_json(data_dir)?;
+    if crate::settings::read_provider_allowlist(&base).is_some() {
+        return Ok(base);
+    }
+    let disabled = disabled_providers_from_settings(&base);
+    let (models_by_provider, accounts_by_provider) =
+        collect_seed_models_and_accounts_on_conn(tx, data_dir, &base);
+    let mut allowlist = Vec::new();
+    for p in crate::settings::TRANSIT_PROVIDER_IDS {
+        if crate::settings::is_provider_disabled(p, &disabled) {
+            continue;
+        }
+        let models = models_by_provider.get(*p);
+        let accounts = accounts_by_provider.get(*p);
+        if let (Some(ms), Some(accs)) = (models, accounts) {
+            for m in ms {
+                for a in accs {
+                    if allowlist.len() >= crate::settings::PROVIDER_ALLOWLIST_MAX_ENTRIES {
+                        break;
+                    }
+                    allowlist.push(crate::settings::ProviderAllowlistEntry {
+                        provider: (*p).to_string(),
+                        model: m.clone(),
+                        account: a.clone(),
+                    });
+                }
+            }
+        }
+    }
+    if !base.get("providers").is_some_and(Value::is_object) {
+        base["providers"] = json!({});
+    }
+    if let Some(providers) = base.get_mut("providers").and_then(Value::as_object_mut)
+        && let Ok(val) = serde_json::to_value(&allowlist)
+    {
+        providers.insert("allowlist".to_string(), val);
+    }
+    crate::settings::normalize_provider_policy_in_place(&mut base);
+    write_atomic_json_file(&data_dir.join("settings.json"), &base, true)?;
+    Ok(base)
+}
+
 fn apply_settings_patch_on_conn(
     tx: &rusqlite::Connection,
     data_dir: &Path,
@@ -3674,6 +3956,7 @@ fn apply_settings_patch_on_conn(
     crate::settings::sync_appearance_fields(&mut base, Some(patch));
     crate::settings::dedup_disabled_providers(&mut base);
     crate::settings::normalize_account_failover_in_place(&mut base);
+    crate::settings::normalize_provider_policy_in_place(&mut base);
     let next_disabled = disabled_providers_from_settings(&base);
     let newly_disabled: Vec<String> = next_disabled
         .iter()

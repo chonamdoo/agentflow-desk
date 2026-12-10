@@ -1131,10 +1131,28 @@ async fn run_handoff_or_review(
 
     let brief_clone = brief.clone();
     let host_mode_derived = ctx.host_state.current_mode();
+    let data_dir_derived = ctx.data_dir.to_path_buf();
     let (created, turn_info) = run_db(ctx.db, move |db| {
-        if let Err(reason) =
-            crate::policy_shadow::enforce_stop_policy(db, host_mode_derived, false, false)
-        {
+        let req_provider = create_input
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let req_model = create_input.get("model").and_then(Value::as_str);
+        let req_account = create_input.get("accountId").and_then(Value::as_str);
+        if let Err(reason) = crate::policy_shadow::enforce_provider_policy(
+            crate::policy_shadow::ProviderPolicyParams {
+                db,
+                data_dir: &data_dir_derived,
+                host_mode: host_mode_derived,
+                scope_paused: false,
+                project_paused: false,
+                requested_provider: req_provider,
+                requested_model: req_model,
+                requested_account: req_account,
+                account_ready: true,
+                backup_accounts: Vec::new(),
+            },
+        ) {
             return Err(crate::policy_shadow::stop_deny_db_error(reason));
         }
         let (created, _) = db.create_session(&create_input)?;

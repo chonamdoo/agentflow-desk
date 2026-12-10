@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use af_desk_db::DeskDb;
 use af_desk_db::write::new_uuid;
-use af_desk_db::{DeskDb, is_provider_disabled, read_disabled_providers};
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -466,10 +466,24 @@ impl TextOnlyModelExecutor for HostTextOnlyModelExecutor {
         if !provider.descriptor().capabilities.text_only_one_shot {
             return Err("capability_unavailable");
         }
-        let disabled = read_disabled_providers(&self.data_dir);
-        if is_provider_disabled(provider.id(), &disabled) {
-            return Err("capability_unavailable");
-        }
+        let shadow_host_mode = self.state.current_host_mode();
+        let bot_paused = crate::policy_shadow::is_bot_scope_paused(&self.db, &self.bot_id);
+        let policy_resolved = crate::policy_shadow::enforce_provider_policy(
+            crate::policy_shadow::ProviderPolicyParams {
+                db: &self.db,
+                data_dir: &self.data_dir,
+                host_mode: shadow_host_mode,
+                scope_paused: bot_paused,
+                project_paused: false,
+                requested_provider: provider.id(),
+                requested_model: None,
+                requested_account: self.account_id.as_deref(),
+                account_ready: true,
+                backup_accounts: Vec::new(),
+            },
+        )
+        .map_err(|reason| reason.as_str())?;
+        let resolved_model = crate::policy_shadow::resolved_model_for_cli(&policy_resolved);
 
         let cwd = ensure_bot_workspace_dir(&self.data_dir, &self.bot_id)
             .map_err(|_| "model_unreachable")?;
@@ -511,19 +525,13 @@ impl TextOnlyModelExecutor for HostTextOnlyModelExecutor {
                 TurnPermissionPolicy::UnattendedReject,
                 true,
             );
-            let shadow_host_mode = self.state.current_host_mode();
             let mut estop_rx = self.state.subscribe_estop_sweep();
-            let bot_paused = crate::policy_shadow::is_bot_scope_paused(&db, &self.bot_id);
-            if let Err(reason) =
-                crate::policy_shadow::enforce_stop_policy(&db, shadow_host_mode, bot_paused, false)
-            {
-                return Err(reason.as_str());
-            }
             let shadow_bot_id = self.bot_id.clone();
             let shadow_db = Arc::clone(&db);
             let shadow_data_dir = data_dir.clone();
             let shadow_pid = pid.clone();
             let shadow_acc = account_id.clone();
+            let shadow_model = resolved_model.clone();
             crate::policy_shadow::spawn_shadow_task("bot_text_only_one_shot", move || {
                 let _ = crate::policy_shadow::evaluate_provider_site_shadow(
                     crate::policy_shadow::ProviderShadowParams {
@@ -555,7 +563,7 @@ impl TextOnlyModelExecutor for HostTextOnlyModelExecutor {
                             will_start: true,
                             deny_reason: None,
                             provider: Some(shadow_pid.clone()),
-                            model: None,
+                            model: shadow_model.clone(),
                             account: shadow_acc.clone(),
                             autonomy: Some(af_protocol::policy::AutonomyLevel::ReadOnly),
                             ask: Some(af_protocol::policy::ApprovalAskPolicy::Reject),
@@ -567,7 +575,7 @@ impl TextOnlyModelExecutor for HostTextOnlyModelExecutor {
                 .try_launch(&TurnRequest {
                     prompt: &request.user_prompt,
                     resume_token: None,
-                    model: None,
+                    model: resolved_model.as_deref(),
                     effort: None,
                     instructions: &instructions,
                     handoff_context: None,

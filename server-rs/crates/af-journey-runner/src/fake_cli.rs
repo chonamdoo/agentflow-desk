@@ -715,14 +715,49 @@ fn emit(codex: bool, seq: u64, act: FakeAction, reply: &str) -> Result<i32, Stri
     }
 }
 
+fn is_claude_probe_invocation(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| matches!(a.as_str(), "--version" | "-v" | "-V" | "--help" | "-h"))
+        || args.first().map(String::as_str) == Some("auth")
+}
+
+fn is_codex_probe_invocation(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| matches!(a.as_str(), "--version" | "-v" | "-V" | "--help" | "-h"))
+        || args.first().map(String::as_str) == Some("login")
+}
+
+fn is_agy_probe_invocation(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| matches!(a.as_str(), "--version" | "-v" | "-V" | "--help" | "-h"))
+        || matches!(
+            args.first().map(String::as_str),
+            Some("auth" | "login" | "status" | "whoami" | "models" | "usage")
+        )
+}
+
 fn run_claude(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
     if !is_claude_turn_invocation(args) {
-        if args.iter().any(|a| a == "--version" || a == "-v") {
-            println!("1.0.0-fake (Claude Code)");
-        } else if args.first().map(String::as_str) == Some("auth") {
-            println!("{}", json!({"loggedIn": true}));
+        if is_claude_probe_invocation(args) {
+            if args
+                .iter()
+                .any(|a| a == "--version" || a == "-v" || a == "-V")
+            {
+                println!("1.0.0-fake (Claude Code)");
+            } else if args.first().map(String::as_str) == Some("auth") {
+                println!("{}", json!({"loggedIn": true}));
+            }
+            return Ok(0);
         }
-        return Ok(0);
+        let rec = InvocationRecord {
+            provider: "claude".into(),
+            account_env_key: rel_acct("claude", &ctx.cfg.sandbox_root),
+            prompt_text: args.join(" "),
+            cwd: record_cwd(&ctx.cfg.sandbox_root),
+            ..InvocationRecord::default()
+        };
+        let _ = ctx.record(rec, &BTreeMap::new());
+        return Err(format!("unexpected non-turn claude invocation: {args:?}"));
     }
     let mut flags = Vec::new();
     for f in ["--tools", "--permission-mode", "--allowedTools"] {
@@ -753,13 +788,25 @@ fn run_claude(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
     emit(false, seq, act, &reply)
 }
 
-fn run_codex_app_server() -> Result<i32, String> {
-    let (stdin, mut out) = (std::io::stdin(), std::io::stdout());
-    for line in stdin.lock().lines() {
+fn rpc_to<W: Write>(out: &mut W, id: &Value, key: &str, val: Value) -> Result<(), String> {
+    writeln!(out, r#"{{"jsonrpc":"2.0","id":{id},"{key}":{val}}}"#).map_err(s)?;
+    out.flush().map_err(s)
+}
+
+fn run_codex_app_server_io<R: BufRead, W: Write>(
+    ctx: &CliCtx<'_>,
+    stdin: R,
+    out: &mut W,
+) -> Result<i32, String> {
+    for line in stdin.lines() {
         let Ok(msg) = serde_json::from_str::<Value>(line.map_err(s)?.trim()) else {
             continue;
         };
-        let (id, m) = (&msg["id"], msg["method"].as_str().unwrap_or(""));
+        let (id, p, m) = (
+            &msg["id"],
+            &msg["params"],
+            msg["method"].as_str().unwrap_or(""),
+        );
         if id.is_null() {
             continue;
         }
@@ -772,11 +819,43 @@ fn run_codex_app_server() -> Result<i32, String> {
                 }
             }),
             "model/list" => json!({ "data": [] }),
+            "turn/start" => {
+                let prompt = p["input"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| item["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| p.to_string());
+                let rec = InvocationRecord {
+                    provider: "codex".into(),
+                    model: p["model"].as_str().map(ToString::to_string),
+                    account_env_key: rel_acct("codex", &ctx.cfg.sandbox_root),
+                    instructions_text: Some(prompt.clone()),
+                    prompt_text: prompt,
+                    cwd: record_cwd(&ctx.cfg.sandbox_root),
+                    ..InvocationRecord::default()
+                };
+                let (seq, _act, _reply, delay_ms) = ctx.record(rec, &BTreeMap::new())?;
+                if delay_ms > 0 {
+                    thread::sleep(Duration::from_millis(delay_ms));
+                }
+                json!({ "turn": { "id": format!("codex-app-turn-{seq}") } })
+            }
             _ => json!({}),
         };
-        rpc(&mut out, id, "result", res)?;
+        rpc_to(out, id, "result", res)?;
     }
     Ok(0)
+}
+
+fn run_codex_app_server(ctx: &CliCtx<'_>) -> Result<i32, String> {
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout();
+    run_codex_app_server_io(ctx, stdin.lock(), &mut out)
 }
 
 struct CodexMcpEndpoints {
@@ -819,15 +898,29 @@ fn extract_codex_mcp_endpoints(
 
 fn run_codex(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
     if args.first().map(String::as_str) == Some("app-server") {
-        return run_codex_app_server();
+        return run_codex_app_server(ctx);
     }
     if !is_codex_turn_invocation(args) {
-        if args.iter().any(|a| a == "--version" || a == "-V") {
-            println!("codex-cli 1.0.0-fake");
-        } else if args.first().map(String::as_str) == Some("login") {
-            println!("Logged in");
+        if is_codex_probe_invocation(args) {
+            if args
+                .iter()
+                .any(|a| a == "--version" || a == "-V" || a == "-v")
+            {
+                println!("codex-cli 1.0.0-fake");
+            } else if args.first().map(String::as_str) == Some("login") {
+                println!("Logged in");
+            }
+            return Ok(0);
         }
-        return Ok(0);
+        let rec = InvocationRecord {
+            provider: "codex".into(),
+            account_env_key: rel_acct("codex", &ctx.cfg.sandbox_root),
+            prompt_text: args.join(" "),
+            cwd: record_cwd(&ctx.cfg.sandbox_root),
+            ..InvocationRecord::default()
+        };
+        let _ = ctx.record(rec, &BTreeMap::new());
+        return Err(format!("unexpected non-turn codex invocation: {args:?}"));
     }
     let cv = fvals(args, "-c");
     let effort = cv
@@ -874,10 +967,24 @@ fn rpc(out: &mut Stdout, id: &Value, key: &str, val: Value) -> Result<(), String
 
 fn run_agy(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
     if args.first().map(String::as_str) != Some("acp") {
-        if args.iter().any(|a| a == "--version" || a == "-V") {
-            println!("agy 1.0.0-fake");
+        if is_agy_probe_invocation(args) {
+            if args
+                .iter()
+                .any(|a| a == "--version" || a == "-V" || a == "-v")
+            {
+                println!("agy 1.0.0-fake");
+            }
+            return Ok(0);
         }
-        return Ok(0);
+        let rec = InvocationRecord {
+            provider: "agy".into(),
+            account_env_key: rel_acct("agy", &ctx.cfg.sandbox_root),
+            prompt_text: args.join(" "),
+            cwd: record_cwd(&ctx.cfg.sandbox_root),
+            ..InvocationRecord::default()
+        };
+        let _ = ctx.record(rec, &BTreeMap::new());
+        return Err(format!("unexpected non-turn agy invocation: {args:?}"));
     }
     let flags: Vec<String> = args.iter().filter(|a| *a == "--sandbox").cloned().collect();
     let bypass_flags = collect_dangerous_flags(args, &["--add-dir"]);
@@ -2146,6 +2253,100 @@ mod tests {
         let sym_path = state_dir.join("sym.jsonl");
         symlink(state_dir.join("invocations.jsonl"), &sym_path).expect("sym");
         assert!(read_invocations_strict(&sym_path).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fake_cli_records_codex_app_server_turn_start_and_fails_closed_on_unknown_non_turn() {
+        let root = std::env::temp_dir().join(format!(
+            "af-fake-cli-pr6-guard-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let state_dir = root.join("state");
+        fs::create_dir_all(&state_dir).expect("mkdir");
+        let cfg = FakeCliStateConfig {
+            sandbox_root: root.display().to_string(),
+            audit_env: false,
+            providers: BTreeMap::from([(
+                "codex".to_string(),
+                FakeProviderSpec {
+                    mode: FakeAction::Ok,
+                    response_text: None,
+                },
+            )]),
+        };
+        fs::write(
+            state_dir.join("state.json"),
+            serde_json::to_string(&cfg).expect("cfg"),
+        )
+        .expect("write state");
+        fs::write(state_dir.join("script.json"), "[]").expect("write script");
+        fs::write(state_dir.join("invocations.jsonl"), "").expect("init inv");
+
+        let to_vec = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let sd = state_dir.display().to_string();
+
+        assert_eq!(
+            run_fake_cli_main(&to_vec(&[
+                "--provider",
+                "codex",
+                "--state-dir",
+                &sd,
+                "--",
+                "--version",
+            ])),
+            0
+        );
+        assert!(
+            read_invocations_strict(&state_dir.join("invocations.jsonl"))
+                .expect("strict read")
+                .is_empty()
+        );
+
+        let ctx = CliCtx {
+            dir: &state_dir,
+            cfg: &cfg,
+            rules: &[],
+        };
+        let rpc_input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"turn/start","params":{"model":"gpt-5.4","input":[{"type":"text","text":"DRAW_IMAGE_TEST"}]}}"#,
+            "\n"
+        );
+        let mut rpc_out = Vec::new();
+        assert_eq!(
+            run_codex_app_server_io(&ctx, std::io::Cursor::new(rpc_input), &mut rpc_out)
+                .expect("app-server io"),
+            0
+        );
+        let recs_after_rpc =
+            read_invocations_strict(&state_dir.join("invocations.jsonl")).expect("read rpc inv");
+        assert_eq!(recs_after_rpc.len(), 1);
+        assert_eq!(recs_after_rpc[0].provider, "codex");
+        assert_eq!(recs_after_rpc[0].model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(recs_after_rpc[0].prompt_text, "DRAW_IMAGE_TEST");
+
+        assert_ne!(
+            run_fake_cli_main(&to_vec(&[
+                "--provider",
+                "codex",
+                "--state-dir",
+                &sd,
+                "--",
+                "unknown-subcommand",
+                "payload",
+            ])),
+            0
+        );
+        let recs_after_bad =
+            read_invocations_strict(&state_dir.join("invocations.jsonl")).expect("read bad inv");
+        assert_eq!(recs_after_bad.len(), 2);
+        assert!(recs_after_bad[1].prompt_text.contains("unknown-subcommand"));
 
         let _ = fs::remove_dir_all(&root);
     }

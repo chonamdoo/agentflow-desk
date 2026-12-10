@@ -166,7 +166,7 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 - 거부 코드는 서버에 이미 있는 이름에 맞췄다: `estop_active`(403, `routes_batch3/bot_workflows.rs:159`), `host_boot_hold`(409, `CONTRACTS.md:743`), `provider_disabled`(409, `bot_chat_runner.rs:7247`), 설정 파일 쓰기의 `forbidden_file`(`features/read_api/system_fs.rs:567`). 새 이름은 `scope_paused`, `project_paused`, `model_not_allowed`, `protected_path`다.
 - §26.7과의 충돌 하나를 정리했다. 같은 계정 안 모델 강등(`autoDowngradeModelOnLimit`, 기본 꺼짐)은 "자동 폴백 없음"과 어긋나므로 `false`로 고정하고 켜는 화면을 숨긴다(§30.4). 되돌릴 수 있는 결정이라 내가 정했다. 다시 열려면 모델에 사전 선언 강등을 넣고 반례 0을 보인 뒤 §30.4를 고친다.
 - 변경 기록은 `CONTRACTS.md`의 "변경 기록" 맨 위와 `design/DESIGN.md`의 "7판 뒤의 변경" 표에 있다.
-- 확인하지 않은 것 `[미확인]`: 프로바이더가 요청 모델을 거부했을 때 지금 서버가 다른 모델로 다시 부르는 경로가 어디에 있는지(§26.7이 언급하는 Codex `unsupported_model` 폴백). §30.4의 "대체 금지"가 그 경로에도 적용된다. 6번 PR에서 위치를 먼저 확인한다.
+- 확인 완료(6번 PR, 기준 `origin/main` `f95c0a9ab`): 프로바이더가 요청 모델을 거부했을 때 다른 모델로 다시 부르던 경로와 고정 모델을 임의로 지우던 경로를 모두 확인하고 실행 경로에서 제거했다(`session_runner.rs:5737,7010` `sanitize_stale_pinned_model` 및 `:7358` `resolve_codex_unsupported_model_fallback`·`unsupported_model` 기본 모델 재시도, `bot_chat_runner.rs:896` `auto_fallback_ids`·`:2564` `sanitize_stale_pinned_model`·`:5421` `resolve_codex_unsupported_model_fallback` 및 `unsupported_model` 기본 모델 재시도, `room_runner.rs:2216` `resolve_codex_unsupported_model_fallback`·`:2579,3266` `sanitize_stale_pinned_model`, `routes_batch3/mod.rs:739` `sanitize_stale_pinned_model`, `model_discovery.rs:995,1019` 정의 삭제). §30.4의 "대체 금지"에 따라 거부를 그대로 실패로 닫는다.
 
 ## 5. 연결되지 않은 항목의 판정
 

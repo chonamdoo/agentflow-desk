@@ -500,18 +500,47 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         .as_ref()
         .map(|s| s.batch3_state.subscribe_estop_sweep());
     let img_host_mode = ctx.host_state.current_mode();
-    let img_stop_check = run_db(ctx.db, move |db| {
-        Ok(crate::policy_shadow::enforce_stop_policy(
-            db,
-            img_host_mode,
-            false,
-            false,
-        ))
+    let img_data_dir = ctx.data_dir.to_path_buf();
+    let img_is_codex = matches!(engine, ImageEngineKind::Codex);
+    let img_policy_check = run_db(ctx.db, move |db| {
+        if img_is_codex {
+            Ok(crate::policy_shadow::enforce_provider_policy(
+                crate::policy_shadow::ProviderPolicyParams {
+                    db,
+                    data_dir: &img_data_dir,
+                    host_mode: img_host_mode,
+                    scope_paused: false,
+                    project_paused: false,
+                    requested_provider: "codex",
+                    requested_model: None,
+                    requested_account: None,
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                },
+            )
+            .map(|resolved| crate::policy_shadow::resolved_model_for_cli(&resolved)))
+        } else {
+            Ok(
+                crate::policy_shadow::enforce_stop_policy(db, img_host_mode, false, false)
+                    .map(|()| None),
+            )
+        }
     })
     .await;
-    if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(img_stop_check) {
-        return stop_err.http_response(ctx.csp_host, ctx.skip_csp);
-    }
+    let codex_resolved_model = match img_policy_check {
+        Ok(Ok(model)) => model,
+        Ok(Err(reason)) => {
+            return crate::policy_shadow::stop_deny_http_response(
+                reason,
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+        Err(err) => {
+            return crate::policy_shadow::StopEnforceError::StateUnavailable(err)
+                .http_response(ctx.csp_host, ctx.skip_csp);
+        }
+    };
 
     let generated = match engine {
         ImageEngineKind::OpenAi => generate_openai_test_image(ctx, &req.prompt).await,
@@ -521,6 +550,7 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
             let shadow_data_dir = ctx.data_dir.to_path_buf();
             let shadow_host_mode = ctx.host_state.current_mode();
             let shadow_project_id = req.project_id.clone();
+            let shadow_codex_model = codex_resolved_model.clone();
             crate::policy_shadow::spawn_shadow_task("codex_test_image", move || {
                 let _ = crate::policy_shadow::evaluate_provider_site_shadow(
                     crate::policy_shadow::ProviderShadowParams {
@@ -552,7 +582,7 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
                             will_start: true,
                             deny_reason: None,
                             provider: Some("codex".to_string()),
-                            model: None,
+                            model: shadow_codex_model.clone(),
                             account: None,
                             autonomy: Some(af_protocol::policy::AutonomyLevel::ReadOnly),
                             ask: Some(af_protocol::policy::ApprovalAskPolicy::Owner),
@@ -560,7 +590,13 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
                     },
                 );
             });
-            generate_codex_test_image(&probe_env, &req.prompt, estop_rx).await
+            generate_codex_test_image(
+                &probe_env,
+                &req.prompt,
+                codex_resolved_model.as_deref(),
+                estop_rx,
+            )
+            .await
         }
     };
 
@@ -854,6 +890,7 @@ async fn generate_gemini_test_image(
 async fn generate_codex_test_image(
     probe_env: &SetupProbeEnv,
     prompt: &str,
+    resolved_model: Option<&str>,
     mut estop_rx: Option<tokio::sync::watch::Receiver<u64>>,
 ) -> Result<(Vec<u8>, String, String), (String, String)> {
     let bin = find_executable(SupportedProvider::Codex.id(), probe_env).ok_or_else(|| {
@@ -907,15 +944,21 @@ async fn generate_codex_test_image(
         initialize_codex_metadata(&mut stdin, &mut lines, false)
             .await
             .map_err(|e| ("codex_init_failed".to_string(), e))?;
+        let mut thread_params = json!({
+            "ephemeral": true,
+            "approvalPolicy": "never",
+            "sandbox": "read-only"
+        });
+        if let Some(model_id) = resolved_model.map(str::trim).filter(|m| !m.is_empty())
+            && let Some(obj) = thread_params.as_object_mut()
+        {
+            obj.insert("model".to_string(), json!(model_id));
+        }
         let thread_req = json!({
             "jsonrpc": "2.0",
             "id": 2,
             "method": "thread/start",
-            "params": {
-                "ephemeral": true,
-                "approvalPolicy": "never",
-                "sandbox": "read-only"
-            }
+            "params": thread_params
         });
         write_jsonrpc_line(&mut stdin, &thread_req).await?;
         let thread_resp = read_json_line_matching(&mut lines, |v| v["id"] == 2)
@@ -1023,7 +1066,11 @@ async fn generate_codex_test_image(
         Ok((
             bytes,
             mime.to_string(),
-            ImageEngineKind::Codex.default_model().to_string(),
+            resolved_model
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| ImageEngineKind::Codex.default_model().to_string()),
         ))
     });
 

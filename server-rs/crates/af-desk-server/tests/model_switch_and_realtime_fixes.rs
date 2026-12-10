@@ -269,12 +269,31 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":5,"output_toke
     .await;
     assert_eq!(status, StatusCode::OK);
     let snap1 = wait_for_turn_count_idle(port, &sid, 1).await;
-    assert_eq!(snap1["turns"][0]["status"], "completed");
+    assert_eq!(snap1["turns"][0]["status"], "failed");
     let logged1 = fs::read_to_string(&calls_log).expect("read log 1");
     assert!(
-        !logged1.contains("-m gpt-6.2-astra"),
-        "stale model pin should be cleared before launch: {logged1}"
+        logged1.contains("-m gpt-6.2-astra"),
+        "pinned model must not be silently stripped before launch: {logged1}"
     );
+    assert_eq!(logged1.lines().count(), 1, "{logged1}");
+
+    let (status, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "providers": {
+                "allowlist": [
+                    { "provider": "codex", "model": "gpt-6.2-astra", "account": "default" },
+                    { "provider": "codex", "model": "unsupported-live-model", "account": "default" },
+                    { "provider": "codex", "model": "gpt-6-luna", "account": "default" },
+                    { "provider": "codex", "model": "gpt-5.4", "account": "default" }
+                ]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 
     let (status, _) = http_req(
         port,
@@ -294,19 +313,19 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":5,"output_toke
     .await;
     assert_eq!(status, StatusCode::OK);
     let snap2 = wait_for_turn_count_idle(port, &sid, 2).await;
-    assert_eq!(snap2["turns"][1]["status"], "completed");
+    assert_eq!(snap2["turns"][1]["status"], "failed");
     let new_calls: Vec<String> = fs::read_to_string(&calls_log)
         .expect("log 2")
         .lines()
         .skip(calls_before_retry)
         .map(ToOwned::to_owned)
         .collect();
-    assert!(
-        new_calls.len() >= 2,
-        "expected initial pinned attempt + default-model retry: {new_calls:?}"
+    assert_eq!(
+        new_calls.len(),
+        1,
+        "unsupported model must fail without silent fallback retry: {new_calls:?}"
     );
     assert!(new_calls[0].contains("-m unsupported-live-model"));
-    assert!(!new_calls[1].contains("-m unsupported-live-model"));
 
     let (status, _) = http_req(
         port,
@@ -354,21 +373,19 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":5,"output_toke
     .await;
     assert_eq!(status, StatusCode::OK);
     let snap_bot = wait_for_turn_count_idle(port, &sid_bot, 2).await;
-    assert_eq!(snap_bot["turns"][1]["status"], "completed");
+    assert_eq!(snap_bot["turns"][1]["status"], "failed");
     let bot_calls: Vec<String> = fs::read_to_string(&calls_log)
         .expect("log 3")
         .lines()
         .skip(calls_before_bot_retry)
         .map(ToOwned::to_owned)
         .collect();
-    assert!(bot_calls.len() >= 2, "expected bot retry: {bot_calls:?}");
-    assert!(bot_calls[0].contains("-m unsupported-live-model"));
-    assert!(!bot_calls[1].contains("-m unsupported-live-model"));
-    assert!(
-        bot_calls[1].contains("prior context seed message"),
-        "bot retry must preserve prior conversation context: {}",
-        bot_calls[1]
+    assert_eq!(
+        bot_calls.len(),
+        1,
+        "bot unsupported model must fail without silent fallback retry: {bot_calls:?}"
     );
+    assert!(bot_calls[0].contains("-m unsupported-live-model"));
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
@@ -424,6 +441,23 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"claude-resume
     .expect("spawn server");
     srv.set_test_provider_bin(Some(fake_cli));
     let port = srv.port();
+
+    let (status, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "providers": {
+                "allowlist": [
+                    { "provider": "claude", "model": "default", "account": "default" },
+                    { "provider": "claude", "model": "opus", "account": "default" },
+                    { "provider": "codex", "model": "force-fail", "account": "default" }
+                ]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 
     let (status, _) = http_req(
         port,
@@ -1489,17 +1523,16 @@ esac
     assert_eq!(status, StatusCode::CREATED);
     let sid = created["sessionId"].as_str().expect("sid").to_string();
     let snap = wait_for_turn_count_idle(port, &sid, 1).await;
-    assert_eq!(snap["turns"][0]["status"], "completed");
+    assert_eq!(snap["turns"][0]["status"], "failed");
 
     let recorded = fs::read_to_string(&args_log).expect("read args log");
     let lines: Vec<&str> = recorded.lines().collect();
     assert_eq!(
         lines.len(),
-        2,
-        "expected initial attempt + fallback retry: {recorded}"
+        1,
+        "unsupported model must not retry with fallback model: {recorded}"
     );
     assert!(!lines[0].contains("-m "));
-    assert!(lines[1].contains("-m gpt-5.4"));
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);

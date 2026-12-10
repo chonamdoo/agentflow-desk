@@ -388,12 +388,35 @@ async fn dispatch_session_turn_action_locked(
         let (role_guard, turn_grant) = if is_control {
             (None, None)
         } else {
-            if let Err(reason) =
-                crate::policy_shadow::enforce_stop_policy(db, host_mode, false, false)
-            {
+            let current = db.get_session(&sid_c)?;
+            let req_provider = selection
+                .as_ref()
+                .map(|s| s.provider.as_str())
+                .unwrap_or(&current.provider);
+            let req_model = selection
+                .as_ref()
+                .map(|s| s.model.as_str())
+                .or(current.model.as_deref());
+            let req_account = selection
+                .as_ref()
+                .and_then(|s| s.account_id.as_deref())
+                .or(current.account_id.as_deref());
+            if let Err(reason) = crate::policy_shadow::enforce_provider_policy(
+                crate::policy_shadow::ProviderPolicyParams {
+                    db,
+                    data_dir: &data_dir_for_db,
+                    host_mode,
+                    scope_paused: false,
+                    project_paused: false,
+                    requested_provider: req_provider,
+                    requested_model: req_model,
+                    requested_account: req_account,
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                },
+            ) {
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));
             }
-            let current = db.get_session(&sid_c)?;
             if session_violates_agy_read_only(
                 db,
                 &data_dir_for_db,
@@ -1064,7 +1087,7 @@ pub async fn handle(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(default_role);
-            let resolved = resolve_session_body_with_enabled_provider(
+            let mut resolved = resolve_session_body_with_enabled_provider(
                 db,
                 &data_dir,
                 role,
@@ -1072,6 +1095,34 @@ pub async fn handle(
                 None,
                 &body_create,
             )?;
+            if has_initial_turn {
+                let req_provider = resolved
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let req_model = resolved.get("model").and_then(Value::as_str);
+                let req_account = resolved.get("accountId").and_then(Value::as_str);
+                let policy_resolved = crate::policy_shadow::enforce_provider_policy(
+                    crate::policy_shadow::ProviderPolicyParams {
+                        db,
+                        data_dir: &data_dir,
+                        host_mode: host_mode_create,
+                        scope_paused: false,
+                        project_paused: false,
+                        requested_provider: req_provider,
+                        requested_model: req_model,
+                        requested_account: req_account,
+                        account_ready: true,
+                        backup_accounts: Vec::new(),
+                    },
+                )
+                .map_err(crate::policy_shadow::stop_deny_db_error)?;
+                if let Some(model) = crate::policy_shadow::resolved_model_for_cli(&policy_resolved)
+                    && let Some(obj) = resolved.as_object_mut()
+                {
+                    obj.insert("model".to_string(), Value::String(model));
+                }
+            }
             if crate::providers::is_agy_read_only_resolved_session_body_with_default_role(
                 &resolved, role,
             ) {
@@ -1421,12 +1472,23 @@ pub async fn handle(
                 let data_dir_for_rec = ctx.data_dir.to_path_buf();
                 let host_mode_rec = ctx.host_state.current_mode();
                 let res = run_db(ctx.db, move |db| {
-                    if let Err(reason) =
-                        crate::policy_shadow::enforce_stop_policy(db, host_mode_rec, false, false)
-                    {
+                    let current = db.get_session(&sid_c)?;
+                    if let Err(reason) = crate::policy_shadow::enforce_provider_policy(
+                        crate::policy_shadow::ProviderPolicyParams {
+                            db,
+                            data_dir: &data_dir_for_rec,
+                            host_mode: host_mode_rec,
+                            scope_paused: false,
+                            project_paused: false,
+                            requested_provider: &current.provider,
+                            requested_model: current.model.as_deref(),
+                            requested_account: current.account_id.as_deref(),
+                            account_ready: true,
+                            backup_accounts: Vec::new(),
+                        },
+                    ) {
                         return Err(crate::policy_shadow::stop_deny_db_error(reason));
                     }
-                    let current = db.get_session(&sid_c)?;
                     if session_violates_agy_read_only(db, &data_dir_for_rec, &current, None) {
                         return Err(agy_ro_conflict_err());
                     }
@@ -1952,12 +2014,32 @@ async fn handle_session_switch_account(
     let switch_host_mode = ctx.host_state.current_mode();
     let outcome = match run_db(ctx.db, move |db| {
         if gate_retry {
-            if let Err(reason) =
-                crate::policy_shadow::enforce_stop_policy(db, switch_host_mode, false, false)
-            {
+            let current = db.get_session(&sid_db)?;
+            let target_model = input
+                .model
+                .as_ref()
+                .and_then(Value::as_str)
+                .or(current.model.as_deref());
+            let target_account = input
+                .account_id
+                .as_deref()
+                .or(current.account_id.as_deref());
+            if let Err(reason) = crate::policy_shadow::enforce_provider_policy(
+                crate::policy_shadow::ProviderPolicyParams {
+                    db,
+                    data_dir: &data_dir,
+                    host_mode: switch_host_mode,
+                    scope_paused: false,
+                    project_paused: false,
+                    requested_provider: &current.provider,
+                    requested_model: target_model,
+                    requested_account: target_account,
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                },
+            ) {
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));
             }
-            let current = db.get_session(&sid_db)?;
             authorize_session_turn_with_host_mode(
                 db,
                 switch_host_mode,
@@ -2052,27 +2134,35 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
         }
     };
 
-    let disabled = read_disabled_providers(ctx.data_dir);
+    let data_dir_side = ctx.data_dir.to_path_buf();
     let host_mode_side = ctx.host_state.current_mode();
     let sid_create = sid.clone();
     let question_for_create = question.clone();
     let turn_id_for_create = turn_id_ref.clone();
     let create_res = run_db(ctx.db, move |db| {
-        if question_for_create.is_some()
-            && let Err(reason) =
-                crate::policy_shadow::enforce_stop_policy(db, host_mode_side, false, false)
-        {
-            return Err(crate::policy_shadow::stop_deny_db_error(reason));
-        }
         let source = db.get_session(&sid_create)?;
         let norm_provider = normalize_session_provider_id(&source.provider)
             .unwrap_or_else(|| source.provider.clone());
-        if is_provider_disabled(&norm_provider, &disabled) {
-            return Err(DbError::Conflict {
-                code: "provider_disabled",
-                message: format!("Provider '{norm_provider}' is disabled in Settings -> Providers"),
-            });
-        }
+        let norm_provider = if question_for_create.is_some() {
+            let policy_resolved = crate::policy_shadow::enforce_provider_policy(
+                crate::policy_shadow::ProviderPolicyParams {
+                    db,
+                    data_dir: &data_dir_side,
+                    host_mode: host_mode_side,
+                    scope_paused: false,
+                    project_paused: false,
+                    requested_provider: &norm_provider,
+                    requested_model: source.model.as_deref(),
+                    requested_account: source.account_id.as_deref(),
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                },
+            )
+            .map_err(crate::policy_shadow::stop_deny_db_error)?;
+            policy_resolved.provider
+        } else {
+            norm_provider
+        };
         if crate::providers::is_agy_read_only_session_input(
             &norm_provider,
             "agent",
@@ -2253,12 +2343,23 @@ async fn handle_queue(
         let data_dir_peek = ctx.data_dir.to_path_buf();
         let host_mode_peek = ctx.host_state.current_mode();
         let peeked = match run_db(ctx.db, move |db| {
-            if let Err(reason) =
-                crate::policy_shadow::enforce_stop_policy(db, host_mode_peek, false, false)
-            {
+            let current = db.get_session(&sid_peek)?;
+            if let Err(reason) = crate::policy_shadow::enforce_provider_policy(
+                crate::policy_shadow::ProviderPolicyParams {
+                    db,
+                    data_dir: &data_dir_peek,
+                    host_mode: host_mode_peek,
+                    scope_paused: false,
+                    project_paused: false,
+                    requested_provider: &current.provider,
+                    requested_model: current.model.as_deref(),
+                    requested_account: current.account_id.as_deref(),
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                },
+            ) {
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));
             }
-            let current = db.get_session(&sid_peek)?;
             if session_violates_agy_read_only(db, &data_dir_peek, &current, None) {
                 return Err(agy_ro_conflict_err());
             }

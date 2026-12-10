@@ -663,6 +663,7 @@ async fn session_manual_switch_account_validates_enables_dont_ask_again_and_retr
         "no_backup_account_available"
     );
 
+    let settings_before_bad_effort = fs::read_to_string(fx.sub("data").join("settings.json")).ok();
     let (bad_effort_st, bad_effort_body) = fx
         .api(
             Method::POST,
@@ -676,7 +677,10 @@ async fn session_manual_switch_account_validates_enables_dont_ask_again_and_retr
         .await;
     assert_eq!(bad_effort_st, StatusCode::BAD_REQUEST, "{bad_effort_body}");
     assert_eq!(bad_effort_body["error"]["code"], "invalid_effort");
-    assert!(!fx.sub("data").join("settings.json").exists());
+    assert_eq!(
+        fs::read_to_string(fx.sub("data").join("settings.json")).ok(),
+        settings_before_bad_effort
+    );
 
     let (bad_model_st, bad_model_body) = fx
         .api(
@@ -1173,36 +1177,23 @@ async fn session_model_downgrade_opt_in_on_downgrades_reseeds_preserves_session_
         .await;
     assert_eq!(t2["session"]["status"], "idle", "{t2}");
     assert_eq!(t2["session"]["model"], "claude-opus-4-6");
-    assert_eq!(t2["session"]["resumeToken"], "s-claude-sonnet-4-5");
+    assert_eq!(t2["session"]["resumeToken"], "s-claude-opus-4-6");
+    let last_turn = t2["turns"].as_array().unwrap().last().unwrap();
+    assert_eq!(last_turn["status"], "failed", "{t2}");
 
     let call_lines = fs::read_to_string(logs.join("claude-models.log")).unwrap();
     let lines: Vec<&str> = call_lines.lines().collect();
-    assert_eq!(lines.len(), 3, "{call_lines}");
+    assert_eq!(lines.len(), 2, "{call_lines}");
     assert!(lines[1].starts_with("claude-opus-4-6|"), "{call_lines}");
-    assert!(lines[2].starts_with("claude-sonnet-4-5|"), "{call_lines}");
-    assert!(!lines[2].contains("--resume"), "{call_lines}");
-    assert!(lines[2].contains("remember beta-secret"), "{call_lines}");
+    assert!(
+        !lines.iter().any(|l| l.starts_with("claude-sonnet-4-5|")),
+        "{call_lines}"
+    );
 
-    let events = fx
-        .wait_for_event("g4-downgrade-failover", |ev| {
-            ev.event_type == "provider.failover"
-                && ev.session_id.as_deref() == Some(sid.as_str())
-                && ev.payload["reason"] == "model_usage_limit_reached"
-                && ev.payload["from"]["model"] == "claude-opus-4-6"
-                && ev.payload["to"]["model"] == "claude-sonnet-4-5"
-                && ev.payload["modelRequested"] == "claude-opus-4-6"
-                && ev.payload["modelObserved"] == "claude-sonnet-4-5"
-                && ev.payload["downgraded"] == true
-        })
-        .await;
-    assert!(events.iter().any(|ev| {
-        ev.event_type == "provider.model_telemetry"
+    assert!(!fx.events().iter().any(|ev| {
+        ev.event_type == "provider.failover"
             && ev.session_id.as_deref() == Some(sid.as_str())
-            && ev.payload["status"] == "completed"
-            && ev.payload["modelRequested"] == "claude-opus-4-6"
-            && ev.payload["modelExecuted"] == "claude-sonnet-4-5"
-            && ev.payload["modelObserved"] == "claude-sonnet-4-5"
-            && ev.payload["downgraded"] == true
+            && ev.payload["reason"] == "model_usage_limit_reached"
     }));
 
     let db = DeskDb::open(&fx.sub("data").join("agentflow.db"), None).expect("db");
@@ -1220,7 +1211,7 @@ async fn session_model_downgrade_opt_in_on_downgrades_reseeds_preserves_session_
         t3["turns"].as_array().unwrap().last().unwrap()["status"],
         "failed"
     );
-    assert_eq!(fx.log_hits("claude-models.log"), 4);
+    assert_eq!(fx.log_hits("claude-models.log"), 3);
 
     let fx_boff = ChildFixture::start("sess-g4-boff", &[("AFDESK_B_OFF", "1")]).await;
     let bin_b = fx_boff.sub("bin");

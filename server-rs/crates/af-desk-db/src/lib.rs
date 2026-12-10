@@ -117,16 +117,20 @@ pub use session_tool_approvals::{
 };
 pub use settings::{
     ACCOUNT_FAILOVER_MAX_BACKUPS, ACCOUNT_FAILOVER_PROVIDERS, AccountFailoverSettingsData,
-    KNOWN_PROVIDER_IDS, ProviderAccountFailoverPolicy, SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY,
-    SETTINGS_SCHEMA_VERSION, SelfImprovementSettingsData, SessionsSettingsData, SettingsData,
-    TokenSaverLevel, WorktreesSettingsData, check_endpoint_url_against_hosts, is_known_provider_id,
+    CLI_DEFAULT_MODEL_TOKEN, DefaultProviderKind, KNOWN_PROVIDER_IDS,
+    PROVIDER_ALLOWLIST_MAX_ENTRIES, ProviderAccountFailoverPolicy, ProviderAllowlistEntry,
+    SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY, SETTINGS_SCHEMA_VERSION,
+    SelfImprovementSettingsData, SessionsSettingsData, SettingsData, TokenSaverLevel,
+    WorktreesSettingsData, check_endpoint_url_against_hosts, is_known_provider_id,
     is_provider_disabled, is_setup_completed, is_valid_http_endpoint_host,
     normalize_autonomy_level, normalize_provider_id, read_account_failover_settings,
-    read_account_failover_settings_from_dir, read_automations_enabled, read_disabled_providers,
-    read_http_endpoint_hosts, read_project_settings_entry, read_self_improvement_settings,
-    read_sessions_settings, read_settings_json, read_settings_schema_version, read_theme_mode,
-    read_token_saver_level, read_ui_locale, read_worktrees_settings, resolve_enabled_provider,
-    resolve_session_body_with_enabled_provider,
+    read_account_failover_settings_from_dir, read_automations_enabled,
+    read_default_provider_from_settings, read_disabled_providers, read_http_endpoint_hosts,
+    read_project_settings_entry, read_provider_allowlist, read_provider_default_model,
+    read_provider_default_models, read_self_improvement_settings, read_sessions_settings,
+    read_settings_json, read_settings_schema_version, read_theme_mode, read_token_saver_level,
+    read_ui_locale, read_worktrees_settings, resolve_default_provider_for_kind,
+    resolve_enabled_provider, resolve_session_body_with_enabled_provider,
 };
 pub use types::{BotConversationResumeLease, BotMessagePhase, BotResumeRotation};
 pub use validation::{

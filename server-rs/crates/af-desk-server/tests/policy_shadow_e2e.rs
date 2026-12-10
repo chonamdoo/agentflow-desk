@@ -153,7 +153,7 @@ impl ShadowFx {
         }
     }
 
-    async fn wait_bot_message_done(&self, bot_id: &str, message_id: &str) {
+    async fn wait_bot_message_terminal(&self, bot_id: &str, message_id: &str) -> Value {
         let deadline = Instant::now() + POLL_TIMEOUT;
         loop {
             let (st, body) = self
@@ -167,11 +167,7 @@ impl ShadowFx {
             if let Some(msg) = found {
                 let phase = msg["phase"].as_str().unwrap_or("");
                 if matches!(phase, "done" | "failed" | "cancelled") {
-                    assert_eq!(
-                        phase, "done",
-                        "expected bot turn done in shadow mode: {msg}"
-                    );
-                    return;
+                    return msg.clone();
                 }
             }
             assert!(
@@ -180,6 +176,15 @@ impl ShadowFx {
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+    }
+
+    async fn wait_bot_message_done(&self, bot_id: &str, message_id: &str) {
+        let msg = self.wait_bot_message_terminal(bot_id, message_id).await;
+        assert_eq!(
+            msg["phase"].as_str(),
+            Some("done"),
+            "expected bot turn done in shadow mode: {msg}"
+        );
     }
 
     fn shadow_events(&self) -> Vec<EventRecord> {
@@ -419,26 +424,8 @@ async fn policy_shadow_records_exact_mismatch_payloads_and_stays_silent_on_norma
             Some(json!({})),
         )
         .await;
-    assert_eq!(st, StatusCode::OK, "{codex_run}");
-    let codex_auto_sid = codex_run["sessionId"]
-        .as_str()
-        .expect("codex auto sessionId");
-    fx.wait_session_done(codex_auto_sid).await;
-    let auto_prov_ev = fx
-        .wait_for_shadow_event("automation_run provider_disabled", |ev| {
-            ev.payload["site"].as_str() == Some("automation_run")
-                && ev.payload["referenceId"].as_str() == Some(codex_auto_id)
-        })
-        .await;
-    assert_eq!(auto_prov_ev.payload["policyDecision"], "deny");
-    assert_eq!(
-        auto_prov_ev.payload["policyDenyReason"],
-        "provider_disabled"
-    );
-    assert_eq!(
-        auto_prov_ev.payload["mismatches"],
-        json!(["policy_deny_but_actual_start"])
-    );
+    assert_eq!(st, StatusCode::CONFLICT, "{codex_run}");
+    assert_eq!(codex_run["error"]["code"], "provider_disabled");
 
     let (st, codex_bot) = fx
         .req(
@@ -466,21 +453,22 @@ async fn policy_shadow_records_exact_mismatch_payloads_and_stays_silent_on_norma
     let codex_bot_msg_id = codex_bot_msg["assistantMessage"]["messageId"]
         .as_str()
         .expect("codex bot messageId");
-    fx.wait_bot_message_done("shadow-codex-bot", codex_bot_msg_id)
+    let codex_bot_terminal = fx
+        .wait_bot_message_terminal("shadow-codex-bot", codex_bot_msg_id)
         .await;
-    let bot_ev = fx
-        .wait_for_shadow_event("bot_turn provider_disabled", |ev| {
-            ev.payload["site"].as_str() == Some("bot_turn")
-                && ev.payload["botId"].as_str() == Some("shadow-codex-bot")
-        })
-        .await;
-    assert_eq!(bot_ev.payload["policyDecision"], "deny");
-    assert_eq!(bot_ev.payload["policyDenyReason"], "provider_disabled");
-    assert_eq!(bot_ev.payload["actualProvider"], "claude");
     assert_eq!(
-        bot_ev.payload["mismatches"],
-        json!(["policy_deny_but_actual_start"])
+        codex_bot_terminal["phase"], "failed",
+        "{codex_bot_terminal}"
     );
+    assert_eq!(
+        codex_bot_terminal["reasonCode"], "provider_disabled",
+        "{codex_bot_terminal}"
+    );
+    fx.assert_no_shadow_events_for(
+        "provider_disabled enforced with zero provider mismatches",
+        QUIET_WINDOW,
+    )
+    .await;
 
     let (st, git_write) = fx
         .req(

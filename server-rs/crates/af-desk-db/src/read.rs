@@ -4022,6 +4022,33 @@ fn match_price_in_list(
     })
 }
 
+pub(crate) fn bundled_price_models_for_provider(provider: &str) -> Vec<String> {
+    let norm = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
+    let mut out = Vec::new();
+    for (entry_provider, model, _, _, _, _, _) in BUNDLED_MODEL_PRICES {
+        let matches = match norm.as_str() {
+            "agy" => matches!(*entry_provider, "gemini" | "claude"),
+            other => *entry_provider == other,
+        };
+        if !matches {
+            continue;
+        }
+        let m = (*model).to_string();
+        if !out.contains(&m) {
+            out.push(m.clone());
+        }
+        if norm == "agy" {
+            for suffix in ["low", "medium", "high", "xhigh"] {
+                let combined = format!("{m}-{suffix}");
+                if !out.contains(&combined) {
+                    out.push(combined);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn bundled_price_rates() -> Vec<ModelPriceRate> {
     BUNDLED_MODEL_PRICES
         .iter()
@@ -4071,18 +4098,6 @@ fn find_price_rate(
             && target_provider != norm_provider
         {
             return find_price_rate(target_provider, rest, overrides);
-        }
-    }
-
-    if norm_model == "default" {
-        let default_model = match norm_provider.as_str() {
-            "claude" => Some(("claude", "sonnet")),
-            "codex" => Some(("codex", "gpt-5.4")),
-            "gemini" | "agy" => Some(("gemini", "gemini-2.5-pro")),
-            _ => None,
-        };
-        if let Some((fallback_provider, fallback_model)) = default_model {
-            return match_price_in_list(fallback_provider, fallback_model, &bundled);
         }
     }
 
@@ -4668,5 +4683,59 @@ mod tests {
         assert_eq!(without_ctx.latest_turn_context_tokens, None);
         let without_ctx_json = serde_json::to_value(&without_ctx).expect("serialize");
         assert!(without_ctx_json.get("latestTurnContextTokens").is_none());
+    }
+
+    #[test]
+    fn default_model_without_reported_cost_is_unpriced_and_zero_estimated() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        for (idx, provider) in ["claude", "codex", "agy", "gemini"].iter().enumerate() {
+            let details = resolve_turn_cost_details(
+                &TurnCostInput {
+                    provider,
+                    model: "default",
+                    input_tokens: 100_000,
+                    output_tokens: 10_000,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    cache_write_5m_tokens: 0,
+                    cache_write_1h_tokens: 0,
+                    reasoning_tokens: 0,
+                    reported_cost_usd: None,
+                },
+                &[],
+            );
+            assert_eq!(details, (0.0, "unpriced"), "provider={provider}");
+
+            let sid = format!("s-default-unpriced-{idx}");
+            db.record_turn_usage(RecordTurnUsageInput {
+                session_id: sid.clone(),
+                turn_id: format!("t-{idx}"),
+                thread_id: format!("th-{idx}"),
+                project_id: None,
+                provider: (*provider).to_string(),
+                account_id: None,
+                model: "default".to_string(),
+                role: "agent".to_string(),
+                source: "user".to_string(),
+                automation_id: None,
+                input_tokens: 100_000,
+                output_tokens: 10_000,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                reported_cost_usd: None,
+                ts: Some("2026-12-10T10:00:00Z".to_string()),
+                last_context_tokens: None,
+                ..Default::default()
+            })
+            .expect("insert default-model turn");
+
+            let summary = db.usage_session(&sid).expect("usage session");
+            assert_eq!(summary.totals.unpriced_turns, 1, "provider={provider}");
+            assert_eq!(
+                summary.totals.estimated_cost_usd, 0.0,
+                "provider={provider}"
+            );
+        }
     }
 }

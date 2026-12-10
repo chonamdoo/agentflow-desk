@@ -1038,10 +1038,15 @@ fn build_automation_prompt(auto: &AutomationRecord, trigger_context: Option<&Val
     }
 }
 
-fn resolve_automation_provider(auto: &AutomationRecord) -> String {
+fn resolve_automation_provider(auto: &AutomationRecord, settings: &Value) -> String {
     jstr(&auto.action, "provider")
-        .unwrap_or("claude")
-        .to_string()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            crate::policy_shadow::resolve_default_provider_for_kind(
+                crate::policy_shadow::DefaultProviderKind::Automation,
+                settings,
+            )
+        })
 }
 
 pub async fn execute_manual_automation_run(
@@ -1115,22 +1120,37 @@ pub async fn execute_manual_automation_run(
                     Some(pid) => db.is_automation_project_paused(&auto.id, pid)?,
                     None => false,
                 };
-                if let Err(reason) = crate::policy_shadow::enforce_stop_policy(
-                    db,
-                    wait_host_mode,
-                    global_paused,
-                    project_paused,
+                let resolved_provider = resolve_automation_provider(&auto, &settings);
+                let requested_model = jstr(&auto.action, "model").map(ToString::to_string);
+                let requested_account = jstr(&auto.action, "accountId").map(ToString::to_string);
+                let policy_resolved = match crate::policy_shadow::enforce_provider_policy(
+                    crate::policy_shadow::ProviderPolicyParams {
+                        db,
+                        data_dir: &wait_data_dir_for_db,
+                        host_mode: wait_host_mode,
+                        scope_paused: global_paused,
+                        project_paused,
+                        requested_provider: &resolved_provider,
+                        requested_model: requested_model.as_deref(),
+                        requested_account: requested_account.as_deref(),
+                        account_ready: true,
+                        backup_accounts: Vec::new(),
+                    },
                 ) {
-                    return Ok(Err(reason));
-                }
+                    Ok(resolved) => resolved,
+                    Err(reason) => return Ok(Err(reason)),
+                };
+                let effective_model =
+                    crate::policy_shadow::resolved_model_for_cli(&policy_resolved);
                 let wk = normalize_work_key(auto.work_key.as_deref(), &auto.id);
                 let behind: Vec<String> = db.find_active_automation_runs(&auto.id, &wk, eff.as_deref())?.into_iter().map(|r| r.id).collect();
-                let resolved_provider = resolve_automation_provider(&auto);
-                let requested_model = jstr(&auto.action, "model").map(ToString::to_string);
                 let approved_autonomy = auto.approved_autonomy.clone();
                 let auto_id_for_shadow = auto.id.clone();
                 let eff_for_shadow = eff.clone();
-                let mut si = json!({ "title": format!("[자동화] {}", auto.name), "provider": resolved_provider, "autonomy": auto.approved_autonomy.as_deref().unwrap_or("supervised"), "status": "queued" });
+                let mut si = json!({ "title": format!("[자동화] {}", auto.name), "provider": policy_resolved.provider, "autonomy": auto.approved_autonomy.as_deref().unwrap_or("supervised"), "status": "queued" });
+                if let Some(ref model) = effective_model {
+                    si["model"] = json!(model);
+                }
                 if let Some(ref pid) = eff {
                     si["projectId"] = json!(pid);
                 }
@@ -1143,8 +1163,9 @@ pub async fn execute_manual_automation_run(
                     (
                         auto_id_for_shadow,
                         eff_for_shadow,
-                        resolved_provider,
+                        policy_resolved.provider,
                         requested_model,
+                        effective_model,
                         approved_autonomy,
                     ),
                 )))
@@ -1157,6 +1178,7 @@ pub async fn execute_manual_automation_run(
                 shadow_eff_pid,
                 shadow_provider,
                 shadow_req_model,
+                shadow_eff_model,
                 shadow_approved_autonomy,
             ) = wait_shadow;
             crate::policy_shadow::spawn_shadow_task("automation_run_wait", move || {
@@ -1207,7 +1229,7 @@ pub async fn execute_manual_automation_run(
                             will_start: true,
                             deny_reason: None,
                             provider: Some(shadow_provider.clone()),
-                            model: None,
+                            model: shadow_eff_model,
                             account: None,
                             autonomy: Some(actual_autonomy),
                             ask: None,
@@ -1294,14 +1316,29 @@ async fn execute_automation_run_inner(
             Some(pid) => db.is_automation_project_paused(&auto.id, pid)?,
             None => false,
         };
-        if let Err(reason) = crate::policy_shadow::enforce_stop_policy(
-            &db,
-            host_mode,
-            global_paused,
-            project_paused,
+        let resolved_provider = resolve_automation_provider(&auto, &settings);
+        let requested_model = jstr(&auto.action, "model").map(ToString::to_string);
+        let requested_account = jstr(&auto.action, "accountId").map(ToString::to_string);
+        let policy_resolved = match crate::policy_shadow::enforce_provider_policy(
+            crate::policy_shadow::ProviderPolicyParams {
+                db: &db,
+                data_dir: &data_dir,
+                host_mode,
+                scope_paused: global_paused,
+                project_paused,
+                requested_provider: &resolved_provider,
+                requested_model: requested_model.as_deref(),
+                requested_account: requested_account.as_deref(),
+                account_ready: true,
+                backup_accounts: Vec::new(),
+            },
         ) {
-            return Err(AutomationExecuteError::PolicyDenied(reason));
-        }
+            Ok(resolved) => resolved,
+            Err(reason) => return Err(AutomationExecuteError::PolicyDenied(reason)),
+        };
+        let effective_model = crate::policy_shadow::resolved_model_for_cli(&policy_resolved);
+        let resolved_account = crate::policy_shadow::resolved_account_for_cli(&policy_resolved);
+        let resolved_provider = policy_resolved.provider;
         let rendered_wk = wk_clone.clone().or_else(|| {
             ctx_clone.as_ref().zip(auto.work_key.as_deref()).and_then(|(ctx, raw)| {
                 raw.contains("{{").then(|| render_template_placeholders(raw, ctx))
@@ -1320,8 +1357,6 @@ async fn execute_automation_run_inner(
             let skipped = db.create_automation_run_with_details(run_spec(&auto.id, eff_pid.as_deref(), &trig, "skipped", None, Some("overlap"), rendered_wk.as_deref()))?;
             return Ok(Err(skipped));
         }
-        let resolved_provider = resolve_automation_provider(&auto);
-        let requested_model = jstr(&auto.action, "model").map(ToString::to_string);
         let actual_autonomy = af_protocol::policy::AutonomyLevel::from_str_lossy(
             auto.approved_autonomy.as_deref(),
         )
@@ -1332,6 +1367,7 @@ async fn execute_automation_run_inner(
         let shadow_eff_pid = eff_pid.clone();
         let shadow_provider = resolved_provider.clone();
         let shadow_req_model = requested_model.clone();
+        let shadow_eff_model = effective_model.clone();
         let shadow_approved_autonomy = auto.approved_autonomy.clone();
         crate::policy_shadow::spawn_shadow_task("automation_run", move || {
             let settings = af_desk_db::read_settings_json(&shadow_data_dir);
@@ -1376,7 +1412,7 @@ async fn execute_automation_run_inner(
                         will_start: true,
                         deny_reason: None,
                         provider: Some(shadow_provider.clone()),
-                        model: None,
+                        model: shadow_eff_model,
                         account: None,
                         autonomy: Some(actual_autonomy),
                         ask: None,
@@ -1385,13 +1421,30 @@ async fn execute_automation_run_inner(
             );
         });
         let mut session_input = json!({ "title": format!("[자동화] {}", auto.name), "provider": resolved_provider, "autonomy": auto.approved_autonomy.as_deref().unwrap_or("supervised"), "role": "worker" });
+        if let Some(ref model) = effective_model {
+            session_input["model"] = json!(model);
+        }
+        if let Some(ref acc) = resolved_account {
+            session_input["accountId"] = json!(acc);
+        }
         if let Some(ref pid) = eff_pid {
             session_input["projectId"] = json!(pid);
         }
         let (session, _) = db.create_session(&session_input)?;
         let run = db.create_automation_run_with_details(run_spec(&auto.id, eff_pid.as_deref(), &trig, "running", Some(&session.id), None, rendered_wk.as_deref()))?;
         let prompt = build_automation_prompt(&auto, ctx_clone.as_ref());
-        let turn_val = db.append_session_turn_with_model(&session.id, "message", &json!({ "text": prompt, "clientMessageId": format!("auto-run-{}", run.id), "backgroundTrigger": trig != "manual" }), None, &TurnEffortPatch::default(), TurnOrigin::Host)?;
+        let turn_model = effective_model.as_ref().map(|model| {
+            af_desk_db::write_sessions::ChatTurnModel {
+                provider: resolved_provider.clone(),
+                model: model.clone(),
+                account_id: resolved_account.clone(),
+                effort: None,
+                clear_effort: false,
+                subscription_only: true,
+                preserve_account_if_same_provider: true,
+            }
+        });
+        let turn_val = db.append_session_turn_with_model(&session.id, "message", &json!({ "text": prompt, "clientMessageId": format!("auto-run-{}", run.id), "backgroundTrigger": trig != "manual" }), turn_model.as_ref(), &TurnEffortPatch::default(), TurnOrigin::Host)?;
         Ok(Ok(ReadyTurn {
             run,
             session: db.get_session(&session.id)?,

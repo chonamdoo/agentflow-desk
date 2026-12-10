@@ -168,27 +168,50 @@ impl SecondVoteRunner for HostSecondVoteRunner {
             };
             let mut estop_rx = self.state.subscribe_estop_sweep();
             let tri_host_mode = self.state.current_host_mode();
-            let tri_stop = crate::routes_batch1::run_db(&self.db, move |db| {
-                Ok(crate::policy_shadow::enforce_stop_policy(
-                    db,
-                    tri_host_mode,
-                    false,
-                    false,
+            let tri_data_dir = self.data_dir.clone();
+            let tri_pid = pid.to_string();
+            let tri_model = checker.default_model.clone();
+            let tri_account = checker.account_id.clone();
+            let tri_policy = crate::routes_batch1::run_db(&self.db, move |db| {
+                Ok(crate::policy_shadow::enforce_provider_policy(
+                    crate::policy_shadow::ProviderPolicyParams {
+                        db,
+                        data_dir: &tri_data_dir,
+                        host_mode: tri_host_mode,
+                        scope_paused: false,
+                        project_paused: false,
+                        requested_provider: &tri_pid,
+                        requested_model: tri_model.as_deref(),
+                        requested_account: Some(&tri_account),
+                        account_ready: true,
+                        backup_accounts: Vec::new(),
+                    },
                 ))
             })
             .await;
-            if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(tri_stop) {
-                return Err(format!(
-                    "{}: {}",
-                    stop_err.code("internal_error"),
-                    stop_err.message()
-                ));
-            }
+            let resolved_model = match tri_policy {
+                Ok(Ok(resolved)) => crate::policy_shadow::resolved_model_for_cli(&resolved),
+                Ok(Err(reason)) => {
+                    return Err(format!(
+                        "{}: {}",
+                        reason.as_str(),
+                        crate::policy_shadow::stop_deny_message(reason)
+                    ));
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "internal_error: Stop policy state unavailable: {err}"
+                    ));
+                }
+            };
+            let mut effective_checker = checker.clone();
+            effective_checker.default_model = resolved_model.clone();
             let shadow_db = Arc::clone(&self.db);
             let shadow_data_dir = self.data_dir.clone();
             let shadow_host_mode = self.state.current_host_mode();
             let shadow_pid = pid.to_string();
-            let shadow_model = checker.default_model.clone();
+            let shadow_req_model = checker.default_model.clone();
+            let shadow_actual_model = resolved_model.clone();
             let shadow_account = checker.account_id.clone();
             crate::policy_shadow::spawn_shadow_task("triangulation_second_vote", move || {
                 let _ = crate::policy_shadow::evaluate_provider_site_shadow(
@@ -202,7 +225,7 @@ impl SecondVoteRunner for HostSecondVoteRunner {
                         scope_paused: false,
                         project_paused: false,
                         requested_provider: &shadow_pid,
-                        requested_model: shadow_model.as_deref(),
+                        requested_model: shadow_req_model.as_deref(),
                         requested_account: Some(&shadow_account),
                         account_ready: true,
                         backup_accounts: Vec::new(),
@@ -217,7 +240,7 @@ impl SecondVoteRunner for HostSecondVoteRunner {
                             will_start: true,
                             deny_reason: None,
                             provider: Some(shadow_pid.clone()),
-                            model: shadow_model.clone(),
+                            model: shadow_actual_model.clone(),
                             account: Some(shadow_account.clone()),
                             autonomy: Some(af_protocol::policy::AutonomyLevel::ReadOnly),
                             ask: Some(af_protocol::policy::ApprovalAskPolicy::Reject),
@@ -225,8 +248,9 @@ impl SecondVoteRunner for HostSecondVoteRunner {
                     },
                 );
             });
-            let transport = build_second_vote_transport(checker, input, &acc_env, &cli.cwd)
-                .map_err(|err| format!("{}: {}", err.code(), err.message()))?;
+            let transport =
+                build_second_vote_transport(&effective_checker, input, &acc_env, &cli.cwd)
+                    .map_err(|err| format!("{}: {}", err.code(), err.message()))?;
             let (acp_cancel_tx, acp_cancel_rx) = tokio::sync::oneshot::channel::<()>();
             let handles = TurnHandles {
                 provider_label: pid,

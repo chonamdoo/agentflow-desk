@@ -263,8 +263,8 @@ async fn provider_disable_routes_validation_and_session_enforcement() {
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::CREATED);
-    assert_eq!(auto_sess["session"]["provider"], "codex");
+    assert_eq!(st, StatusCode::CONFLICT, "{auto_sess}");
+    assert_eq!(auto_sess["error"]["code"], "provider_disabled");
 
     let (st, pm_auto) = http_req(
         base,
@@ -274,8 +274,8 @@ async fn provider_disable_routes_validation_and_session_enforcement() {
         Some(json!({})),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(pm_auto["session"]["provider"], "codex");
+    assert_eq!(st, StatusCode::CONFLICT, "{pm_auto}");
+    assert_eq!(pm_auto["error"]["code"], "provider_disabled");
 
     let (st, pm_fresh_blocked) = http_req(
         base,
@@ -358,7 +358,8 @@ async fn provider_disable_routes_validation_and_session_enforcement() {
         Some(json!({ "text": "keep working" })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::CONFLICT, "{keep_orch_msg}");
+    assert_eq!(keep_orch_msg["error"]["code"], "provider_disabled");
 
     let (st, keep_msg) = http_req(
         base,
@@ -368,9 +369,8 @@ async fn provider_disable_routes_validation_and_session_enforcement() {
         Some(json!({ "text": "still alive" })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    let _ = keep_orch_msg;
-    let _ = keep_msg;
+    assert_eq!(st, StatusCode::CONFLICT, "{keep_msg}");
+    assert_eq!(keep_msg["error"]["code"], "provider_disabled");
 
     let (st, reenabled) = http_req(
         base,
@@ -457,8 +457,8 @@ async fn provider_disable_routes_validation_and_session_enforcement() {
         Some(json!({})),
     )
     .await;
-    assert_eq!(st, StatusCode::CREATED);
-    assert_ne!(fork_fallback["session"]["provider"], "codex");
+    assert_eq!(st, StatusCode::CONFLICT, "{fork_fallback}");
+    assert_eq!(fork_fallback["error"]["code"], "provider_disabled");
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&temp);

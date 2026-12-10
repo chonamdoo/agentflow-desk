@@ -13,7 +13,7 @@ use af_desk_db::read_bots::{
 use af_desk_db::write_sessions::ChatTurnModel;
 use af_desk_db::{
     BotMessagePhase, BotResumeRotation, DbError, DeskDb, RateLimitWindowRecord,
-    is_provider_disabled, normalize_provider_id, read_disabled_providers, resolve_enabled_provider,
+    is_provider_disabled, normalize_provider_id, read_disabled_providers,
     truncate_preview_ellipsis,
 };
 use af_redact::{
@@ -865,10 +865,17 @@ pub fn resolve_bot_provider(
     resolve_bot_provider_with(db, pref, &disabled)
 }
 
-pub fn resolve_bot_provider_with(
+pub fn resolve_bot_provider_target(
+    db: &DeskDb,
+    bot_id: &str,
+) -> Result<(String, Option<String>, Option<String>), DbError> {
+    let pref = db.get_bot_provider_preference(bot_id)?.unwrap_or_default();
+    resolve_bot_provider_target_with(db, pref)
+}
+
+fn resolve_bot_provider_target_with(
     db: &DeskDb,
     pref: BotProviderPreference,
-    disabled: &[String],
 ) -> Result<(String, Option<String>, Option<String>), DbError> {
     let requested = pref
         .harness
@@ -876,31 +883,50 @@ pub fn resolve_bot_provider_with(
         .map(str::trim)
         .filter(|harness| !harness.is_empty())
         .map(str::to_ascii_lowercase);
-    if let Some(provider) = requested
-        .as_deref()
-        .and_then(|raw| SupportedProvider::from_id(raw).ok())
-        && !is_provider_disabled(provider.id(), disabled)
-    {
+    if let Some(raw) = requested.as_deref() {
+        let provider = SupportedProvider::from_id(raw).map_err(|_| DbError::InvalidInput {
+            code: "unknown_provider",
+            message: format!("Unknown provider '{raw}'"),
+        })?;
         return Ok((provider.id().to_owned(), pref.model, pref.account_id));
     }
-    if requested.is_none()
-        && let Some(ref aid) = pref.account_id
+    if let Some(ref aid) = pref.account_id
         && let Ok(acct) = db.get_provider_account(aid)
         && let Some(kind) = acct.get("providerKind").and_then(Value::as_str)
-        && let Ok(provider) =
-            SupportedProvider::from_id(normalize_provider_id(&kind.trim().to_ascii_lowercase()))
-        && !is_provider_disabled(provider.id(), disabled)
     {
+        let normalized = normalize_provider_id(&kind.trim().to_ascii_lowercase()).to_string();
+        let provider =
+            SupportedProvider::from_id(&normalized).map_err(|_| DbError::InvalidInput {
+                code: "unknown_provider",
+                message: format!("Unknown provider '{normalized}'"),
+            })?;
         return Ok((provider.id().to_owned(), pref.model, Some(aid.clone())));
     }
-    let fallback_order = SupportedProvider::auto_fallback_ids();
-    let fallback = resolve_enabled_provider(None, disabled, &fallback_order)?;
-    let model = if requested.is_none() {
-        pref.model
-    } else {
-        None
-    };
-    Ok((fallback, model, None))
+    let settings = db
+        .data_dir()
+        .map(af_desk_db::read_settings_json)
+        .unwrap_or_else(|| json!({}));
+    let default_provider = crate::policy_shadow::resolve_default_provider_for_kind(
+        crate::policy_shadow::DefaultProviderKind::Bot,
+        &settings,
+    );
+    let provider =
+        SupportedProvider::from_id(&default_provider).map_err(|_| DbError::InvalidInput {
+            code: "unknown_provider",
+            message: format!("Unknown provider '{default_provider}'"),
+        })?;
+    Ok((provider.id().to_owned(), pref.model, pref.account_id))
+}
+
+pub fn resolve_bot_provider_with(
+    db: &DeskDb,
+    pref: BotProviderPreference,
+    disabled: &[String],
+) -> Result<(String, Option<String>, Option<String>), DbError> {
+    let (provider_id, model, account_id) = resolve_bot_provider_target_with(db, pref)?;
+    af_protocol::policy::provider_decision(&provider_id, disabled)
+        .map_err(crate::policy_shadow::stop_deny_db_error)?;
+    Ok((provider_id, model, account_id))
 }
 
 pub fn bot_turn_context_for_direct_body(bot: &Value, body: &Value) -> BotTurnContext {
@@ -979,7 +1005,14 @@ fn bot_provider_rejection_for_bot(
     let bid = bot.get("botId").and_then(Value::as_str).unwrap_or_default();
     let provider_id = match provider_override.map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => p.to_string(),
-        None => resolve_bot_provider(db, bid)?.0,
+        None => match resolve_bot_provider(db, bid) {
+            Ok((id, _, _)) => id,
+            Err(DbError::Conflict {
+                code: "provider_disabled",
+                ..
+            }) => return Ok(None),
+            Err(err) => return Err(err),
+        },
     };
     let cwd_kind = precheck_cwd_kind(db, bid, context, room_id)?;
     Ok(gate_bot_turn(bot, Some(&provider_id), context, cwd_kind).rejection)
@@ -2511,10 +2544,13 @@ impl BotCliTurn {
         let pinned_skill = model_override.pinned_skill;
         let has_explicit_selection = selection.is_some();
         let explicit_subscription = has_explicit_selection && model_override.subscription_only;
-        let (provider, raw_model, account_id, effort, instructions, skill_events) =
+        let policy_data_dir = runtime.data_dir.clone();
+        let policy_host_mode = runtime.state.current_host_mode();
+        let (provider, model, account_id, effort, instructions, skill_events) =
             run_db(&runtime.db, move |db| {
                 db.ensure_bot_exec_host_local_ready(&bot_id_for_db)?;
-                let (provider, model, account_id, effort) = match selection {
+                let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bot_id_for_db);
+                let (provider, raw_model, account_id, effort) = match selection {
                     Some(selected) => (
                         selected.provider,
                         Some(selected.model),
@@ -2527,6 +2563,22 @@ impl BotCliTurn {
                         (provider, model, account_id, effort_override)
                     }
                 };
+                let resolved = crate::policy_shadow::enforce_provider_policy(
+                    crate::policy_shadow::ProviderPolicyParams {
+                        db,
+                        data_dir: &policy_data_dir,
+                        host_mode: policy_host_mode,
+                        scope_paused: bot_paused,
+                        project_paused: false,
+                        requested_provider: &provider,
+                        requested_model: raw_model.as_deref(),
+                        requested_account: account_id.as_deref(),
+                        account_ready: true,
+                        backup_accounts: Vec::new(),
+                    },
+                )
+                .map_err(crate::policy_shadow::stop_deny_db_error)?;
+                let model = crate::policy_shadow::resolved_model_for_cli(&resolved);
                 let mut skill_events = Vec::new();
                 collect_pinned_skill_events_from_db(db, &bot_id_for_db, &mut skill_events);
                 let base_instructions = db.get_bot_effective_instructions_md(&bot_id_for_db)?;
@@ -2547,7 +2599,7 @@ impl BotCliTurn {
                     None => base_instructions,
                 };
                 Ok((
-                    provider,
+                    resolved.provider,
                     model,
                     account_id,
                     effort,
@@ -2557,18 +2609,6 @@ impl BotCliTurn {
             })
             .await
             .map_err(bot_db_error)?;
-        let model = if has_explicit_selection {
-            raw_model
-        } else {
-            let cache = runtime.state.model_discovery();
-            crate::model_discovery::sanitize_stale_pinned_model(
-                cache.as_deref(),
-                &runtime.data_dir,
-                &provider,
-                account_id.as_deref(),
-                raw_model,
-            )
-        };
         let usage_attribution = BotUsageAttribution::from_origin(&bot_id, origin);
         Self::resolve_with_spec(
             runtime,
@@ -3218,16 +3258,29 @@ impl BotCliTurn {
         }
         {
             let stop_db = Arc::clone(&self.db);
+            let stop_data_dir = cancel_ctx.runtime.data_dir.clone();
             let stop_host_mode = cancel_ctx.runtime.state.current_host_mode();
             let stop_bot_id = self.bot_id.clone();
+            let stop_provider = self.provider.clone();
+            let stop_model = effective_model.map(ToString::to_string);
+            let stop_account = self.account_id.clone();
             let stop_res = run_db(&stop_db, move |db| {
                 let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &stop_bot_id);
-                Ok(crate::policy_shadow::enforce_stop_policy(
-                    db,
-                    stop_host_mode,
-                    bot_paused,
-                    false,
-                ))
+                Ok(crate::policy_shadow::enforce_provider_policy(
+                    crate::policy_shadow::ProviderPolicyParams {
+                        db,
+                        data_dir: &stop_data_dir,
+                        host_mode: stop_host_mode,
+                        scope_paused: bot_paused,
+                        project_paused: false,
+                        requested_provider: &stop_provider,
+                        requested_model: stop_model.as_deref(),
+                        requested_account: stop_account.as_deref(),
+                        account_ready: true,
+                        backup_accounts: Vec::new(),
+                    },
+                )
+                .map(|_| ()))
             })
             .await;
             if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_res) {
@@ -5315,7 +5368,7 @@ async fn run_pass_with_failover_and_evidence(
         )
         .await;
 
-    let (mut first_err, mut first_evidence) = match first_attempt {
+    let (first_err, first_evidence) = match first_attempt {
         Ok(output) => {
             let failover_event = match req.proactive_from {
                 Some(origin) => Some(
@@ -5345,153 +5398,6 @@ async fn run_pass_with_failover_and_evidence(
         }
         Err(pair) => pair,
     };
-
-    let has_pinned_model = primary_cli
-        .model
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
-    let zero_side_effects =
-        first_evidence.tool_use_count == 0 && first_evidence.output_text_bytes == 0;
-    if first_err.code == "unsupported_model" && has_pinned_model && zero_side_effects {
-        let retry_context = if primary_cli.context.is_some() {
-            primary_cli.context.clone()
-        } else if req.resume_token.is_some() {
-            load_turn_context(runtime, turn).await.ok().flatten()
-        } else {
-            None
-        };
-        let retry_turn_id = format!("{}:default-model", req.turn_id);
-        let retry_attempt = primary_cli
-            .run_pass_output_with_evidence_and_overrides(
-                BotPassCancel::for_turn(runtime, turn, cancel.as_deref_mut()),
-                BotPassParams {
-                    thread_id: req.thread_id,
-                    turn_id: &retry_turn_id,
-                    prompt: req.prompt,
-                    resume_token: None,
-                    instructions: req.instructions,
-                    heartbeat_interval,
-                    pass_context: req.pass_context,
-                },
-                req.tool_profile,
-                req.include_subagent_roster.then_some(pool.slots.as_slice()),
-                (Some(None), retry_context.as_deref()),
-                |signal| {
-                    emit_bot_progress(runtime, turn, &turn.trace, req.phase, req.label, signal)
-                },
-            )
-            .await;
-        match retry_attempt {
-            Ok(output) => {
-                let failover_event = match req.proactive_from {
-                    Some(origin) => Some(
-                        finalize_proactive_success(runtime, turn, pool, origin, primary_cli, None)
-                            .await,
-                    ),
-                    None => None,
-                };
-                return Ok(PassOutputWithFailover {
-                    text: output.text,
-                    resume_token: output.resume_token,
-                    cli_events: output.tool_events,
-                    routing_call: output.routing_call,
-                    used_provider: primary_cli.provider.clone(),
-                    used_model: None,
-                    used_account_id: primary_cli.account_id.clone(),
-                    failover_event,
-                    failover_cli: None,
-                });
-            }
-            Err((retry_err, retry_evidence)) => {
-                first_err = retry_err;
-                first_evidence = retry_evidence;
-            }
-        }
-    }
-
-    let retry_zero_side_effects =
-        first_evidence.tool_use_count == 0 && first_evidence.output_text_bytes == 0;
-    if first_err.code == "unsupported_model"
-        && retry_zero_side_effects
-        && primary_cli.provider == SupportedProvider::Codex.id()
-    {
-        let cache = runtime.state.model_discovery();
-        if let Some(fallback_model) =
-            crate::model_discovery::resolve_codex_unsupported_model_fallback(
-                cache.as_deref(),
-                &runtime.data_dir,
-                primary_cli.account_id.as_deref(),
-                primary_cli.model.as_deref(),
-                &first_err.message,
-            )
-        {
-            let retry_context = if primary_cli.context.is_some() {
-                primary_cli.context.clone()
-            } else if req.resume_token.is_some() {
-                load_turn_context(runtime, turn).await.ok().flatten()
-            } else {
-                None
-            };
-            let fallback_turn_id = format!("{}:codex-fallback-model", req.turn_id);
-            let fallback_attempt = primary_cli
-                .run_pass_output_with_evidence_and_overrides(
-                    BotPassCancel::for_turn(runtime, turn, cancel.as_deref_mut()),
-                    BotPassParams {
-                        thread_id: req.thread_id,
-                        turn_id: &fallback_turn_id,
-                        prompt: req.prompt,
-                        resume_token: None,
-                        instructions: req.instructions,
-                        heartbeat_interval,
-                        pass_context: req.pass_context,
-                    },
-                    req.tool_profile,
-                    req.include_subagent_roster.then_some(pool.slots.as_slice()),
-                    (
-                        Some(Some(fallback_model.as_str())),
-                        retry_context.as_deref(),
-                    ),
-                    |signal| {
-                        emit_bot_progress(runtime, turn, &turn.trace, req.phase, req.label, signal)
-                    },
-                )
-                .await;
-            match fallback_attempt {
-                Ok(output) => {
-                    let failover_event = match req.proactive_from {
-                        Some(origin) => Some(
-                            finalize_proactive_success(
-                                runtime,
-                                turn,
-                                pool,
-                                origin,
-                                primary_cli,
-                                Some(fallback_model.as_str()),
-                            )
-                            .await,
-                        ),
-                        None => None,
-                    };
-                    return Ok(PassOutputWithFailover {
-                        text: output.text,
-                        resume_token: output.resume_token,
-                        cli_events: output.tool_events,
-                        routing_call: output.routing_call,
-                        used_provider: primary_cli.provider.clone(),
-                        used_model: Some(fallback_model),
-                        used_account_id: primary_cli.account_id.clone(),
-                        failover_event,
-                        failover_cli: None,
-                    });
-                }
-                Err((fb_err, fb_evidence)) => {
-                    first_err = fb_err;
-                    first_evidence = fb_evidence;
-                }
-            }
-        }
-    }
 
     if !pool.failover_on_limit || !is_rate_limit_turn_error(&first_err) {
         return Err((first_err, first_evidence));
@@ -5558,10 +5464,51 @@ async fn run_pass_with_failover_and_evidence(
         if !pool.claim_candidate(&mut cursor, candidate) {
             continue;
         }
+        let mut backup_slot = candidate.clone();
+        if backup_slot.model.is_none() {
+            backup_slot.model = primary_cli.model.clone();
+        }
+        if backup_slot.model != primary_cli.model {
+            continue;
+        }
+        let Some(backup_acc_id) = backup_slot.account_id.clone() else {
+            continue;
+        };
+        let policy_data_dir = runtime.data_dir.clone();
+        let policy_host_mode = runtime.state.current_host_mode();
+        let policy_bot_id = turn.bot_id().to_owned();
+        let policy_provider = primary_cli.provider.clone();
+        let policy_model = primary_cli.model.clone();
+        let policy_primary_acc = effective_failed_account.clone();
+        let policy_backup_acc = backup_acc_id.clone();
+        let backup_policy = run_db(&runtime.db, move |db| {
+            let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &policy_bot_id);
+            Ok(crate::policy_shadow::enforce_provider_policy(
+                crate::policy_shadow::ProviderPolicyParams {
+                    db,
+                    data_dir: &policy_data_dir,
+                    host_mode: policy_host_mode,
+                    scope_paused: bot_paused,
+                    project_paused: false,
+                    requested_provider: &policy_provider,
+                    requested_model: policy_model.as_deref(),
+                    requested_account: policy_primary_acc.as_deref(),
+                    account_ready: false,
+                    backup_accounts: vec![af_protocol::policy::AccountCandidate {
+                        account: policy_backup_acc,
+                        ready: true,
+                    }],
+                },
+            ))
+        })
+        .await;
+        if !matches!(backup_policy, Ok(Ok(_))) {
+            continue;
+        }
         let Ok(backup_cli) = resolve_cli_for_slot(
             runtime,
             turn,
-            candidate,
+            &backup_slot,
             SlotCliContext {
                 context: backup_context.clone(),
                 instructions: primary_cli.instructions.clone(),
@@ -5871,10 +5818,52 @@ async fn run_single_subagent_task(
                     if !pool.claim_candidate(&mut cursor, &candidate) {
                         continue;
                     }
+                    let mut backup_slot = candidate.clone();
+                    if backup_slot.model.is_none() {
+                        backup_slot.model = used_model.clone();
+                    }
+                    if backup_slot.model != used_model {
+                        continue;
+                    }
+                    let Some(backup_acc_id) = backup_slot.account_id.clone() else {
+                        continue;
+                    };
+                    let policy_data_dir = runtime.data_dir.clone();
+                    let policy_host_mode = runtime.state.current_host_mode();
+                    let policy_bot_id = turn.bot_id().to_owned();
+                    let policy_provider = used_provider.clone();
+                    let policy_model = used_model.clone();
+                    let policy_primary_acc = eff.clone();
+                    let policy_backup_acc = backup_acc_id.clone();
+                    let backup_policy = run_db(&runtime.db, move |db| {
+                        let bot_paused =
+                            crate::policy_shadow::is_bot_scope_paused(db, &policy_bot_id);
+                        Ok(crate::policy_shadow::enforce_provider_policy(
+                            crate::policy_shadow::ProviderPolicyParams {
+                                db,
+                                data_dir: &policy_data_dir,
+                                host_mode: policy_host_mode,
+                                scope_paused: bot_paused,
+                                project_paused: false,
+                                requested_provider: &policy_provider,
+                                requested_model: policy_model.as_deref(),
+                                requested_account: policy_primary_acc.as_deref(),
+                                account_ready: false,
+                                backup_accounts: vec![af_protocol::policy::AccountCandidate {
+                                    account: policy_backup_acc,
+                                    ready: true,
+                                }],
+                            },
+                        ))
+                    })
+                    .await;
+                    if !matches!(backup_policy, Ok(Ok(_))) {
+                        continue;
+                    }
                     let Ok(mut backup_cli) = resolve_cli_for_slot(
                         runtime,
                         turn,
-                        &candidate,
+                        &backup_slot,
                         SlotCliContext {
                             context: None,
                             instructions: base_instructions.clone(),
@@ -6386,10 +6375,50 @@ async fn run_bot_passes(
             if !pool.claim_candidate(&mut cursor, &candidate) {
                 continue;
             }
+            let mut backup_slot = candidate.clone();
+            if backup_slot.model.is_none() {
+                backup_slot.model = cli.model.clone();
+            }
+            if backup_slot.model != cli.model {
+                continue;
+            }
+            let Some(backup_acc_id) = backup_slot.account_id.clone() else {
+                continue;
+            };
+            let policy_data_dir = runtime.data_dir.clone();
+            let policy_host_mode = runtime.state.current_host_mode();
+            let policy_bot_id = turn.bot_id().to_owned();
+            let policy_provider = cli.provider.clone();
+            let policy_model = cli.model.clone();
+            let policy_primary_acc = effective_primary.clone();
+            let backup_policy = run_db(&runtime.db, move |db| {
+                let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &policy_bot_id);
+                Ok(crate::policy_shadow::enforce_provider_policy(
+                    crate::policy_shadow::ProviderPolicyParams {
+                        db,
+                        data_dir: &policy_data_dir,
+                        host_mode: policy_host_mode,
+                        scope_paused: bot_paused,
+                        project_paused: false,
+                        requested_provider: &policy_provider,
+                        requested_model: policy_model.as_deref(),
+                        requested_account: policy_primary_acc.as_deref(),
+                        account_ready: false,
+                        backup_accounts: vec![af_protocol::policy::AccountCandidate {
+                            account: backup_acc_id,
+                            ready: true,
+                        }],
+                    },
+                ))
+            })
+            .await;
+            if !matches!(backup_policy, Ok(Ok(_))) {
+                continue;
+            }
             let Ok(backup_cli) = resolve_cli_for_slot(
                 runtime,
                 turn,
-                &candidate,
+                &backup_slot,
                 SlotCliContext {
                     context: None,
                     instructions: cli.instructions.clone(),
@@ -7374,6 +7403,17 @@ mod tests {
             resolve_bot_provider(&db, "drill").ok(),
             Some(("codex".to_string(), None, None))
         );
+        db.patch_settings_json(&dir, &json!({"providers": {"disabled": ["codex"]}}))
+            .expect("disable default bot provider codex");
+        assert!(matches!(
+            resolve_bot_provider(&db, "drill"),
+            Err(DbError::Conflict {
+                code: "provider_disabled",
+                ..
+            })
+        ));
+        db.patch_settings_json(&dir, &json!({"providers": {"disabled": []}}))
+            .expect("restore providers");
 
         assert_eq!(
             db.get_bot_execution_mode("drill").expect("mode"),
@@ -8408,16 +8448,11 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             ..SubagentPoolResolution::empty()
         };
 
-        let mut phase1_cursor = pool.begin_failover("claude", Some("acc-c1"), Some("acc-c1"));
-        let phase1_candidates = pool.eligible_candidates(&phase1_cursor);
-        assert_eq!(
-            phase1_candidates
-                .iter()
-                .map(|c| c.account_id.as_deref())
-                .collect::<Vec<_>>(),
-            vec![Some("acc-x1"), Some("acc-x2")]
+        let phase1_cursor = pool.begin_failover("claude", Some("acc-c1"), Some("acc-c1"));
+        assert!(
+            pool.eligible_candidates(&phase1_cursor).is_empty(),
+            "cross-provider failover and opt-in-off same-provider backups must be blocked"
         );
-        assert!(pool.claim_candidate(&mut phase1_cursor, &phase1_candidates[0]));
 
         let phase2_cursor = pool.begin_failover("codex", Some("acc-x1"), Some("acc-x1"));
         assert!(
@@ -8438,7 +8473,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         let ww_bot = json!({ "writeMode": "workspace_write", "role": "engineer" });
         let ro_bot = json!({ "writeMode": "read_only", "role": "researcher" });
         let cursor = agy_pool.begin_failover("claude", Some("acc-c1"), Some("acc-c1"));
-        assert_eq!(
+        assert!(
             agy_pool
                 .eligible_candidates_for_turn(
                     &cursor,
@@ -8446,28 +8481,21 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                     BotTurnContext::Direct,
                     BotCwdKind::Isolated,
                 )
-                .iter()
-                .map(|c| c.harness.as_str())
-                .collect::<Vec<_>>(),
-            vec!["agy", "codex"]
+                .is_empty()
         );
         for ctx in [
             BotTurnContext::DeepDrillPass1,
             BotTurnContext::DeepDrillPass2,
             BotTurnContext::Subagent,
         ] {
-            let filtered =
-                agy_pool.eligible_candidates_for_turn(&cursor, &ww_bot, ctx, BotCwdKind::Isolated);
-            assert_eq!(
-                filtered
-                    .iter()
-                    .map(|c| c.harness.as_str())
-                    .collect::<Vec<_>>(),
-                vec!["codex"],
+            assert!(
+                agy_pool
+                    .eligible_candidates_for_turn(&cursor, &ww_bot, ctx, BotCwdKind::Isolated)
+                    .is_empty(),
                 "{ctx:?}"
             );
         }
-        assert_eq!(
+        assert!(
             agy_pool
                 .eligible_candidates_for_turn(
                     &cursor,
@@ -8475,37 +8503,56 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                     BotTurnContext::Direct,
                     BotCwdKind::Isolated,
                 )
+                .is_empty()
+        );
+        for kind in [BotCwdKind::RepoTree, BotCwdKind::Unverified] {
+            assert!(
+                agy_pool
+                    .eligible_candidates_for_turn(&cursor, &ww_bot, BotTurnContext::Direct, kind)
+                    .is_empty(),
+                "{kind:?}"
+            );
+        }
+        let mut agy_same_pool = SubagentPoolResolution {
+            failover_candidates: vec![slot(0, "agy", "acc-a2")],
+            account_failover: af_desk_db::AccountFailoverSettingsData {
+                agy: af_desk_db::ProviderAccountFailoverPolicy {
+                    auto_switch_on_limit: true,
+                    backup_account_ids: vec!["acc-a2".to_string()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            account_auth_modes: BTreeMap::from([
+                ("acc-a1".to_string(), "subscription_cli".to_string()),
+                ("acc-a2".to_string(), "subscription_cli".to_string()),
+            ]),
+            failover_on_limit: true,
+            ..SubagentPoolResolution::empty()
+        };
+        let agy_cursor = agy_same_pool.begin_failover("agy", Some("acc-a1"), Some("acc-a1"));
+        assert_eq!(
+            agy_same_pool
+                .eligible_candidates_for_turn(
+                    &agy_cursor,
+                    &ww_bot,
+                    BotTurnContext::Direct,
+                    BotCwdKind::Isolated,
+                )
                 .iter()
                 .map(|c| c.harness.as_str())
                 .collect::<Vec<_>>(),
-            vec!["codex"]
+            vec!["agy"]
         );
-        for kind in [BotCwdKind::RepoTree, BotCwdKind::Unverified] {
-            assert_eq!(
-                agy_pool
-                    .eligible_candidates_for_turn(&cursor, &ww_bot, BotTurnContext::Direct, kind)
-                    .iter()
-                    .map(|c| c.harness.as_str())
-                    .collect::<Vec<_>>(),
-                vec!["codex"],
-                "{kind:?}: a write-enabled bot in a repository must drop the agy failover candidate"
-            );
-        }
-        let mut sub_cursor = agy_pool.begin_failover("claude", Some("acc-c1"), Some("acc-c1"));
-        let eligible_sub = agy_pool.eligible_candidates_for_turn(
-            &sub_cursor,
-            &ww_bot,
-            BotTurnContext::Subagent,
-            BotCwdKind::Isolated,
-        );
-        assert!(agy_pool.claim_candidate(&mut sub_cursor, &eligible_sub[0]));
         assert!(
-            !agy_pool
-                .turn_history
-                .attempted_subscription_providers
-                .iter()
-                .any(|p| p == "agy"),
-            "ineligible agy candidate must never be recorded in turn_history"
+            agy_same_pool
+                .eligible_candidates_for_turn(
+                    &agy_cursor,
+                    &ro_bot,
+                    BotTurnContext::Direct,
+                    BotCwdKind::Isolated,
+                )
+                .is_empty()
         );
     }
 
@@ -8551,6 +8598,24 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             "defaultEffort": "high"
         }))
         .expect("acc claude");
+        let default_off_pool =
+            resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", Some("acc-codex-1"), 0)
+                .expect("default off pool");
+        assert!(default_off_pool.slots.is_empty());
+        assert!(!default_off_pool.failover_on_limit);
+
+        db.update_bot(
+            "pool-bot",
+            &json!({
+                "subagentConfig": {
+                    "mode": "auto",
+                    "failoverOnLimit": true,
+                    "subAgents": []
+                }
+            }),
+        )
+        .expect("explicit auto mode");
+
         let two_acc_pool =
             resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", Some("acc-codex-1"), 0)
                 .expect("two acc pool");
@@ -8709,6 +8774,24 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             "authMode": "subscription_cli"
         }))
         .expect("claude account");
+        let default_mixed =
+            resolve_subagent_pool_on_db(&db, &dir, "agy-pool", "codex", Some("acc-codex-1"), 0)
+                .expect("default off mixed pool");
+        assert!(default_mixed.slots.is_empty());
+        assert!(!default_mixed.failover_on_limit);
+
+        db.update_bot(
+            "agy-pool",
+            &json!({
+                "subagentConfig": {
+                    "mode": "auto",
+                    "failoverOnLimit": false,
+                    "subAgents": []
+                }
+            }),
+        )
+        .expect("explicit auto mode for agy pool");
+
         let mixed_pool =
             resolve_subagent_pool_on_db(&db, &dir, "agy-pool", "codex", Some("acc-codex-1"), 0)
                 .expect("mixed auto pool");

@@ -232,7 +232,7 @@ pub struct BotSubagentConfig {
 }
 
 fn default_subagent_mode() -> String {
-    SUBAGENT_MODE_AUTO.to_string()
+    SUBAGENT_MODE_OFF.to_string()
 }
 
 fn default_subagent_max_concurrency() -> u8 {
@@ -240,7 +240,7 @@ fn default_subagent_max_concurrency() -> u8 {
 }
 
 fn default_subagent_failover() -> bool {
-    true
+    false
 }
 
 impl Default for BotSubagentConfig {

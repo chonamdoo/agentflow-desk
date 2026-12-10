@@ -5215,23 +5215,39 @@ async fn handle_bot_subroute(
                     || body.get("input").and_then(|v| v.get("effort")).is_some())
             {
                 let bid_lookup = bot_id.clone();
-                let (bot_provider, bot_model) = match run_db(ctx.db, move |db| {
-                    let (provider, model, _) =
-                        crate::bot_chat_runner::resolve_bot_provider(db, &bid_lookup)?;
-                    Ok((provider, model))
+                let resolved_pair = match run_db(ctx.db, move |db| {
+                    match crate::bot_chat_runner::resolve_bot_provider(db, &bid_lookup) {
+                        Ok((provider, model, _)) => Ok(Some((provider, model))),
+                        Err(af_desk_db::DbError::Conflict {
+                            code: "provider_disabled",
+                            ..
+                        }) => Ok(None),
+                        Err(err) => Err(err),
+                    }
                 })
                 .await
                 {
                     Ok(pair) => pair,
                     Err(err) => return Some(db_error_response(err, &b1)),
                 };
-                match ctx.validate_default_turn_effort(&body, &bot_provider, bot_model.as_deref()) {
-                    Ok(af_desk_db::write_sessions::TurnEffortPatch::Set(effort)) => Some(effort),
-                    Ok(
-                        af_desk_db::write_sessions::TurnEffortPatch::Unchanged
-                        | af_desk_db::write_sessions::TurnEffortPatch::Clear,
-                    ) => None,
-                    Err(err) => return Some(db_error_response(err, &b1)),
+                match resolved_pair {
+                    Some((bot_provider, bot_model)) => {
+                        match ctx.validate_default_turn_effort(
+                            &body,
+                            &bot_provider,
+                            bot_model.as_deref(),
+                        ) {
+                            Ok(af_desk_db::write_sessions::TurnEffortPatch::Set(effort)) => {
+                                Some(effort)
+                            }
+                            Ok(
+                                af_desk_db::write_sessions::TurnEffortPatch::Unchanged
+                                | af_desk_db::write_sessions::TurnEffortPatch::Clear,
+                            ) => None,
+                            Err(err) => return Some(db_error_response(err, &b1)),
+                        }
+                    }
+                    None => None,
                 }
             } else {
                 None
@@ -7412,7 +7428,7 @@ mod tests {
         let paused_json: Value =
             serde_json::from_slice(&paused.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
-        assert_eq!(paused_json["error"]["code"], "bot_not_active");
+        assert_eq!(paused_json["error"]["code"], "scope_paused");
 
         db.send_p4_room_message(
             "room-del-gate",
@@ -7662,7 +7678,7 @@ mod tests {
             &ctx,
         )
         .await;
-        assert_eq!(estop_denied.status(), StatusCode::CONFLICT);
+        assert_eq!(estop_denied.status(), StatusCode::FORBIDDEN);
         let estop_denied_json: Value =
             serde_json::from_slice(&estop_denied.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();

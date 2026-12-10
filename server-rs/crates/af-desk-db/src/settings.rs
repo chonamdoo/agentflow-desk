@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -20,6 +21,68 @@ pub const ACCOUNT_FAILOVER_PROVIDERS: &[&str] = &["claude", "codex", "agy"];
 pub const ACCOUNT_FAILOVER_MAX_BACKUPS: usize = 16;
 pub const ACCOUNT_FAILOVER_MAX_FALLBACK_MODELS: usize = 8;
 pub const ACCOUNT_FAILOVER_MAX_MODEL_ID_LEN: usize = 128;
+pub const PROVIDER_ALLOWLIST_MAX_ENTRIES: usize = 2048;
+pub const TRANSIT_PROVIDER_IDS: &[&str] = &["claude", "codex", "agy", "cursor"];
+pub const CLI_DEFAULT_MODEL_TOKEN: &str = "default";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaultProviderKind {
+    Session,
+    Bot,
+    Automation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DefaultProviderSource {
+    SettingsDefault,
+    Fixed(&'static str),
+}
+
+const DEFAULT_PROVIDER_TABLE: &[(DefaultProviderKind, DefaultProviderSource)] = &[
+    (
+        DefaultProviderKind::Session,
+        DefaultProviderSource::SettingsDefault,
+    ),
+    (
+        DefaultProviderKind::Bot,
+        DefaultProviderSource::Fixed("codex"),
+    ),
+    (
+        DefaultProviderKind::Automation,
+        DefaultProviderSource::Fixed("claude"),
+    ),
+];
+
+pub fn resolve_default_provider_for_kind(kind: DefaultProviderKind, settings: &Value) -> String {
+    let source = DEFAULT_PROVIDER_TABLE
+        .iter()
+        .find_map(|(k, src)| (*k == kind).then_some(*src))
+        .unwrap_or(DefaultProviderSource::SettingsDefault);
+    match source {
+        DefaultProviderSource::SettingsDefault => read_default_provider_from_settings(settings),
+        DefaultProviderSource::Fixed(id) => id.to_string(),
+    }
+}
+
+pub fn read_default_provider_from_settings(settings: &Value) -> String {
+    settings
+        .get("providers")
+        .and_then(|p| p.get("default"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(|s| normalize_provider_id(&s.to_ascii_lowercase()).to_string())
+        .filter(|s| is_known_provider_id(s))
+        .unwrap_or_else(|| "claude".to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAllowlistEntry {
+    pub provider: String,
+    pub model: String,
+    pub account: String,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,13 +118,12 @@ impl AccountFailoverSettingsData {
             .is_some_and(|policy| policy.auto_switch_on_limit)
     }
 
-    pub fn is_auto_downgrade_model_enabled(&self, provider: &str) -> bool {
-        self.policy_for(provider)
-            .is_some_and(|policy| policy.auto_downgrade_model_on_limit)
+    pub fn is_auto_downgrade_model_enabled(&self, _provider: &str) -> bool {
+        false
     }
 }
 
-fn is_valid_fallback_model_id(raw: &str) -> bool {
+pub(crate) fn is_valid_fallback_model_id(raw: &str) -> bool {
     !raw.is_empty()
         && raw.len() <= ACCOUNT_FAILOVER_MAX_MODEL_ID_LEN
         && !raw.chars().any(|c| c.is_control() || c.is_whitespace())
@@ -101,7 +163,7 @@ fn dedup_trimmed_backup_ids(values: &[Value]) -> Vec<String> {
     out
 }
 
-fn read_single_provider_account_failover(
+fn read_single_provider_account_failover_raw(
     section: Option<&Map<String, Value>>,
     provider: &str,
 ) -> ProviderAccountFailoverPolicy {
@@ -130,6 +192,15 @@ fn read_single_provider_account_failover(
     }
 }
 
+fn read_single_provider_account_failover(
+    section: Option<&Map<String, Value>>,
+    provider: &str,
+) -> ProviderAccountFailoverPolicy {
+    let mut policy = read_single_provider_account_failover_raw(section, provider);
+    policy.auto_downgrade_model_on_limit = false;
+    policy
+}
+
 pub fn read_account_failover_settings(settings: &Value) -> AccountFailoverSettingsData {
     let section = settings
         .get("providers")
@@ -148,7 +219,16 @@ pub fn read_account_failover_settings_from_dir(data_dir: &Path) -> AccountFailov
 }
 
 pub(crate) fn normalize_account_failover_in_place(settings: &mut Value) {
-    let normalized = read_account_failover_settings(settings);
+    let section = settings
+        .get("providers")
+        .and_then(Value::as_object)
+        .and_then(|providers| providers.get("accountFailover"))
+        .and_then(Value::as_object);
+    let normalized = AccountFailoverSettingsData {
+        claude: read_single_provider_account_failover_raw(section, "claude"),
+        codex: read_single_provider_account_failover_raw(section, "codex"),
+        agy: read_single_provider_account_failover_raw(section, "agy"),
+    };
     let Some(root) = settings.as_object_mut() else {
         return;
     };
@@ -159,6 +239,212 @@ pub(crate) fn normalize_account_failover_in_place(settings: &mut Value) {
         && let Ok(val) = serde_json::to_value(&normalized)
     {
         providers.insert("accountFailover".to_string(), val);
+    }
+}
+
+pub fn read_provider_allowlist(settings: &Value) -> Option<Vec<ProviderAllowlistEntry>> {
+    let raw = settings
+        .get("providers")
+        .and_then(Value::as_object)
+        .and_then(|providers| providers.get("allowlist"))?;
+    let arr = raw.as_array()?;
+    let mut out = Vec::with_capacity(arr.len().min(PROVIDER_ALLOWLIST_MAX_ENTRIES));
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(provider_raw) = obj.get("provider").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        let lower_provider = provider_raw.to_ascii_lowercase();
+        let provider = normalize_provider_id(&lower_provider);
+        if !is_known_provider_id(provider) {
+            continue;
+        }
+        let Some(model) = obj
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| is_valid_fallback_model_id(m))
+        else {
+            continue;
+        };
+        let account = obj
+            .get("account")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let entry = ProviderAllowlistEntry {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            account: account.to_string(),
+        };
+        if !out.contains(&entry) {
+            out.push(entry);
+            if out.len() >= PROVIDER_ALLOWLIST_MAX_ENTRIES {
+                break;
+            }
+        }
+    }
+    Some(out)
+}
+
+pub fn read_provider_default_models(settings: &Value) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Some(map) = settings
+        .get("providers")
+        .and_then(Value::as_object)
+        .and_then(|providers| providers.get("defaultModels"))
+        .and_then(Value::as_object)
+    else {
+        return out;
+    };
+    for (raw_provider, val) in map {
+        let lower = raw_provider.trim().to_ascii_lowercase();
+        let provider = normalize_provider_id(&lower);
+        if !is_known_provider_id(provider) {
+            continue;
+        }
+        if let Some(model) = val
+            .as_str()
+            .map(str::trim)
+            .filter(|m| is_valid_fallback_model_id(m))
+        {
+            out.insert(provider.to_string(), model.to_string());
+        }
+    }
+    out
+}
+
+pub fn read_provider_default_model(settings: &Value, provider: &str) -> Option<String> {
+    let lower = provider.trim().to_ascii_lowercase();
+    let canonical = normalize_provider_id(&lower);
+    read_provider_default_models(settings).remove(canonical)
+}
+
+pub(crate) fn validate_provider_policy_patch(patch: &Value) -> Result<(), DbError> {
+    let Some(providers) = patch.get("providers").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    if let Some(allowlist_val) = providers.get("allowlist")
+        && !allowlist_val.is_null()
+    {
+        let arr = allowlist_val.as_array().ok_or_else(|| {
+            invalid_account_failover("providers.allowlist must be an array or null")
+        })?;
+        if arr.len() > PROVIDER_ALLOWLIST_MAX_ENTRIES {
+            return Err(invalid_account_failover(format!(
+                "providers.allowlist must have <= {PROVIDER_ALLOWLIST_MAX_ENTRIES} entries"
+            )));
+        }
+        for item in arr {
+            let obj = item.as_object().ok_or_else(|| {
+                invalid_account_failover("providers.allowlist entries must be objects")
+            })?;
+            if let Some(unknown) = obj
+                .keys()
+                .find(|k| !matches!(k.as_str(), "provider" | "model" | "account"))
+            {
+                return Err(invalid_account_failover(format!(
+                    "Unknown field '{unknown}' in providers.allowlist entry"
+                )));
+            }
+            let raw_provider = obj
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    invalid_account_failover("providers.allowlist entry requires provider string")
+                })?;
+            let lower = raw_provider.to_ascii_lowercase();
+            let norm = normalize_provider_id(&lower);
+            if !is_known_provider_id(norm) {
+                return Err(invalid_account_failover(format!(
+                    "Invalid provider ID in providers.allowlist: '{raw_provider}'"
+                )));
+            }
+            let model = obj
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .ok_or_else(|| {
+                    invalid_account_failover("providers.allowlist entry requires model string")
+                })?;
+            if !is_valid_fallback_model_id(model) {
+                return Err(invalid_account_failover(format!(
+                    "Invalid model ID in providers.allowlist: '{model}'"
+                )));
+            }
+            if let Some(acc_val) = obj.get("account")
+                && !acc_val.is_null()
+                && acc_val.as_str().map(str::trim).is_none_or(str::is_empty)
+            {
+                return Err(invalid_account_failover(
+                    "providers.allowlist entry account must be a non-empty string",
+                ));
+            }
+        }
+    }
+    if let Some(defaults_val) = providers.get("defaultModels")
+        && !defaults_val.is_null()
+    {
+        let map = defaults_val.as_object().ok_or_else(|| {
+            invalid_account_failover("providers.defaultModels must be an object or null")
+        })?;
+        for (raw_provider, val) in map {
+            let lower = raw_provider.trim().to_ascii_lowercase();
+            let norm = normalize_provider_id(&lower);
+            if !is_known_provider_id(norm) {
+                return Err(invalid_account_failover(format!(
+                    "Invalid provider ID in providers.defaultModels: '{raw_provider}'"
+                )));
+            }
+            if !val.is_null()
+                && val
+                    .as_str()
+                    .map(str::trim)
+                    .is_none_or(|m| !is_valid_fallback_model_id(m))
+            {
+                return Err(invalid_account_failover(format!(
+                    "providers.defaultModels.{raw_provider} must be a valid model ID string or null"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn normalize_provider_policy_in_place(settings: &mut Value) {
+    let normalized_allowlist = read_provider_allowlist(settings);
+    let has_allowlist_key = settings
+        .get("providers")
+        .and_then(Value::as_object)
+        .is_some_and(|p| p.contains_key("allowlist"));
+    let normalized_defaults = read_provider_default_models(settings);
+    let has_defaults_key = settings
+        .get("providers")
+        .and_then(Value::as_object)
+        .is_some_and(|p| p.contains_key("defaultModels"));
+    let Some(providers) = settings.get_mut("providers").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if has_allowlist_key {
+        if let Some(entries) = normalized_allowlist
+            && let Ok(val) = serde_json::to_value(entries)
+        {
+            providers.insert("allowlist".to_string(), val);
+        } else {
+            providers.remove("allowlist");
+        }
+    }
+    if has_defaults_key {
+        if normalized_defaults.is_empty() {
+            providers.remove("defaultModels");
+        } else if let Ok(val) = serde_json::to_value(normalized_defaults) {
+            providers.insert("defaultModels".to_string(), val);
+        }
     }
 }
 
@@ -1203,12 +1489,16 @@ pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
     validate_response_style_patch(patch)?;
     validate_af_attach_patch(patch)?;
     validate_account_failover_patch(patch)?;
+    validate_provider_policy_patch(patch)?;
     validate_runtime_settings_sections(patch)?;
     let Some(providers) = patch.get("providers") else {
         return Ok(());
     };
     let Some(obj) = providers.as_object() else {
-        return Ok(());
+        return Err(DbError::InvalidInput {
+            code: "invalid_settings_patch",
+            message: "providers must be a JSON object".to_string(),
+        });
     };
     if let Some(hosts) = obj.get("httpEndpointHosts") {
         let Some(arr) = hosts.as_array() else {
@@ -1324,9 +1614,13 @@ pub fn resolve_enabled_provider(
         if !is_known_provider_id(norm) {
             continue;
         }
-        if !is_provider_disabled(norm, disabled) {
-            return Ok(norm.to_string());
+        if is_provider_disabled(norm, disabled) {
+            return Err(DbError::Conflict {
+                code: "provider_disabled",
+                message: format!("Provider '{norm}' is disabled in Settings -> Providers"),
+            });
         }
+        return Ok(norm.to_string());
     }
     Err(DbError::Conflict {
         code: "provider_disabled",
@@ -1485,16 +1779,10 @@ pub fn resolve_session_body_with_enabled_provider(
     {
         push_unique(role_prov);
     }
-    if let Some(default_prov) = settings
-        .get("providers")
-        .and_then(|p| p.get("default"))
-        .and_then(Value::as_str)
-    {
-        push_unique(default_prov);
-    }
-    for id in KNOWN_PROVIDER_IDS {
-        push_unique(id);
-    }
+    push_unique(&resolve_default_provider_for_kind(
+        DefaultProviderKind::Session,
+        &settings,
+    ));
     let fallback_refs: Vec<&str> = fallback.iter().map(String::as_str).collect();
     let chosen = resolve_enabled_provider(requested, &disabled, &fallback_refs)?;
 
@@ -2031,14 +2319,24 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(
-            resolve_enabled_provider(None, &disabled, &order).expect("fallback skips disabled"),
-            "codex"
-        );
-        assert_eq!(
-            resolve_enabled_provider(Some("auto"), &disabled, &order).expect("auto skips disabled"),
-            "codex"
-        );
+        let first_disabled = resolve_enabled_provider(None, &disabled, &order)
+            .expect_err("disabled primary fallback must be denied without skipping");
+        assert!(matches!(
+            first_disabled,
+            DbError::Conflict {
+                code: "provider_disabled",
+                ..
+            }
+        ));
+        let auto_disabled = resolve_enabled_provider(Some("auto"), &disabled, &order)
+            .expect_err("auto must not skip disabled default provider");
+        assert!(matches!(
+            auto_disabled,
+            DbError::Conflict {
+                code: "provider_disabled",
+                ..
+            }
+        ));
         assert_eq!(
             resolve_enabled_provider(Some("codex"), &disabled, &order).expect("explicit enabled"),
             "codex"
@@ -2210,7 +2508,7 @@ mod tests {
         )
         .expect("disable claude");
 
-        let resolved_next = resolve_session_body_with_enabled_provider(
+        let disabled_default_err = resolve_session_body_with_enabled_provider(
             &db,
             &dir,
             "agent",
@@ -2218,8 +2516,14 @@ mod tests {
             None,
             &json!({}),
         )
-        .expect("fallback to next enabled provider");
-        assert_eq!(resolved_next["provider"], "codex");
+        .expect_err("disabled default provider must fail without skipping to next provider");
+        assert!(matches!(
+            disabled_default_err,
+            DbError::Conflict {
+                code: "provider_disabled",
+                ..
+            }
+        ));
 
         let explicit_err = resolve_session_body_with_enabled_provider(
             &db,
@@ -3200,8 +3504,13 @@ mod tests {
                 }),
             )
             .expect("valid model downgrade patch");
+        assert_eq!(
+            model_patched["providers"]["accountFailover"]["claude"]["autoDowngradeModelOnLimit"],
+            true
+        );
         let model_cfg = read_account_failover_settings(&model_patched);
-        assert!(model_cfg.is_auto_downgrade_model_enabled("claude"));
+        assert!(!model_cfg.claude.auto_downgrade_model_on_limit);
+        assert!(!model_cfg.is_auto_downgrade_model_enabled("claude"));
         assert!(!model_cfg.is_auto_downgrade_model_enabled("codex"));
         assert!(!model_cfg.is_auto_downgrade_model_enabled("agy"));
         assert_eq!(
@@ -3212,5 +3521,36 @@ mod tests {
             ]
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_provider_table_matches_kind_contract() {
+        let empty = json!({});
+        assert_eq!(
+            resolve_default_provider_for_kind(DefaultProviderKind::Bot, &empty),
+            "codex"
+        );
+        assert_eq!(
+            resolve_default_provider_for_kind(DefaultProviderKind::Automation, &empty),
+            "claude"
+        );
+        assert_eq!(
+            resolve_default_provider_for_kind(DefaultProviderKind::Session, &empty),
+            "claude"
+        );
+
+        let custom_default = json!({ "providers": { "default": "agy" } });
+        assert_eq!(
+            resolve_default_provider_for_kind(DefaultProviderKind::Bot, &custom_default),
+            "codex"
+        );
+        assert_eq!(
+            resolve_default_provider_for_kind(DefaultProviderKind::Automation, &custom_default),
+            "claude"
+        );
+        assert_eq!(
+            resolve_default_provider_for_kind(DefaultProviderKind::Session, &custom_default),
+            "agy"
+        );
     }
 }
