@@ -1143,7 +1143,7 @@ fn parse_bot_subagent_config_patch(
         .as_object()
         .ok_or_else(|| invalid_subagent_config("subagentConfig must be an object or null"))?;
     let mode = match obj.get("mode") {
-        None => SUBAGENT_MODE_AUTO.to_string(),
+        None => SUBAGENT_MODE_OFF.to_string(),
         Some(Value::String(s)) => {
             let norm = s.trim().to_ascii_lowercase();
             if !matches!(
@@ -1177,7 +1177,7 @@ fn parse_bot_subagent_config_patch(
         }
     };
     let failover_on_limit = match obj.get("failoverOnLimit") {
-        None | Some(Value::Null) => true,
+        None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
         Some(_) => {
             return Err(invalid_subagent_config(
@@ -8941,7 +8941,7 @@ mod bot_name_dedup_tests {
             .expect("update to auto");
         assert_eq!(updated_auto["subagentConfig"]["mode"], "auto");
         assert_eq!(updated_auto["subagentConfig"]["maxConcurrency"], 2);
-        assert_eq!(updated_auto["subagentConfig"]["failoverOnLimit"], true);
+        assert_eq!(updated_auto["subagentConfig"]["failoverOnLimit"], false);
         let parsed_cfg = db
             .get_bot_subagent_config("sub-bot")
             .expect("get subagent config")
@@ -9133,7 +9133,12 @@ mod bot_name_dedup_tests {
                 "displayName": "b-auto-subagent-default",
                 "bindingId": "bind-api-unit",
                 "agentHarness": "codex",
-                "accountId": "acc-api-unit"
+                "accountId": "acc-api-unit",
+                "subagentConfig": {
+                    "mode": "auto",
+                    "failoverOnLimit": false,
+                    "subAgents": []
+                }
             }),
             json!({
                 "botId": "b-manual-failover-sub",

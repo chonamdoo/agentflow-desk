@@ -168,13 +168,26 @@ impl SecondVoteRunner for HostSecondVoteRunner {
             };
             let mut estop_rx = self.state.subscribe_estop_sweep();
             let tri_host_mode = self.state.current_host_mode();
+            let tri_data_dir = self.data_dir.clone();
+            let tri_pid = pid.to_string();
+            let tri_model = checker.default_model.clone();
+            let tri_account = checker.account_id.clone();
             let tri_stop = crate::routes_batch1::run_db(&self.db, move |db| {
-                Ok(crate::policy_shadow::enforce_stop_policy(
-                    db,
-                    tri_host_mode,
-                    false,
-                    false,
-                ))
+                Ok(crate::policy_shadow::enforce_provider_policy(
+                    crate::policy_shadow::ProviderPolicyParams {
+                        db,
+                        data_dir: &tri_data_dir,
+                        host_mode: tri_host_mode,
+                        scope_paused: false,
+                        project_paused: false,
+                        requested_provider: &tri_pid,
+                        requested_model: tri_model.as_deref(),
+                        requested_account: Some(&tri_account),
+                        account_ready: true,
+                        backup_accounts: Vec::new(),
+                    },
+                )
+                .map(|_| ()))
             })
             .await;
             if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(tri_stop) {

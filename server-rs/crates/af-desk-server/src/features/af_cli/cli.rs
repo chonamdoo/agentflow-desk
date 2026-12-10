@@ -411,6 +411,30 @@ pub async fn handle(
             || body.get("human").and_then(Value::as_bool).unwrap_or(false);
         let force_cleanup = body.get("forceCleanup").and_then(Value::as_bool);
         if op == "start" || op == "pm-start" {
+            let start_host_mode = ctx.host_state.current_mode();
+            let start_data_dir = ctx.data_dir.to_path_buf();
+            let start_explicit_provider =
+                crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
+                    .map(ToString::to_string);
+            let start_explicit_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
+            let policy_check = run_db(ctx.db, move |db| {
+                Ok(crate::policy_shadow::enforce_af_start_policy(
+                    crate::policy_shadow::AfStartPolicyParams {
+                        db,
+                        data_dir: &start_data_dir,
+                        host_mode: start_host_mode,
+                        scope_paused: false,
+                        project_paused: false,
+                        explicit_provider: start_explicit_provider.as_deref(),
+                        explicit_model: start_explicit_model.as_deref(),
+                    },
+                )
+                .map(|_| ()))
+            })
+            .await;
+            if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(policy_check) {
+                return Some(stop_err.http_response(ctx.csp_host, ctx.skip_csp));
+            }
             let shadow_db = Arc::clone(ctx.db);
             let shadow_data_dir = ctx.data_dir.to_path_buf();
             let shadow_host_mode = ctx.host_state.current_mode();

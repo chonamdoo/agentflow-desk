@@ -307,6 +307,30 @@ pub async fn wake_role<P: RoleWakePort + Sync>(
     })
     .await?;
     let session_id = port.ensure_role_session(grant.target()).await?;
+    let gate_sid = session_id.clone();
+    run_db(db, move |db| {
+        if let Some(data_dir) = db.data_dir().map(std::path::Path::to_path_buf)
+            && let Ok(session) = db.get_session(&gate_sid)
+            && let Err(reason) = crate::policy_shadow::enforce_provider_policy(
+                crate::policy_shadow::ProviderPolicyParams {
+                    db,
+                    data_dir: &data_dir,
+                    host_mode: wake_host_mode,
+                    scope_paused: false,
+                    project_paused: false,
+                    requested_provider: &session.provider,
+                    requested_model: session.model.as_deref(),
+                    requested_account: session.account_id.as_deref(),
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                },
+            )
+        {
+            return Err(crate::policy_shadow::stop_deny_db_error(reason));
+        }
+        Ok(())
+    })
+    .await?;
     let shadow_db = Arc::clone(db);
     let shadow_sid = session_id.clone();
     let shadow_host_mode = port.host_mode();

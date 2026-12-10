@@ -3674,6 +3674,7 @@ fn apply_settings_patch_on_conn(
     crate::settings::sync_appearance_fields(&mut base, Some(patch));
     crate::settings::dedup_disabled_providers(&mut base);
     crate::settings::normalize_account_failover_in_place(&mut base);
+    crate::settings::normalize_provider_policy_in_place(&mut base);
     let next_disabled = disabled_providers_from_settings(&base);
     let newly_disabled: Vec<String> = next_disabled
         .iter()

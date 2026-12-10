@@ -192,17 +192,11 @@ pub fn is_bot_failover_candidate_allowed(q: &BotFailoverGateQuery<'_>) -> bool {
     if cand_id.is_some_and(|cid| q.attempted_account_ids.iter().any(|a| a == cid)) {
         return false;
     }
-    if norm_from == norm_cand
-        && same_account_ref(q.from_account_id, cand_id, q.effective_from_account_id)
-    {
+    if norm_from != norm_cand {
         return false;
     }
-    let same_provider_hop = norm_from == norm_cand
-        || q.attempted_subscription_providers
-            .iter()
-            .any(|p| normalize_provider_id(&p.to_ascii_lowercase()) == norm_cand);
-    if !same_provider_hop || q.candidate_auth_mode == Some("api_key") {
-        return true;
+    if same_account_ref(q.from_account_id, cand_id, q.effective_from_account_id) {
+        return false;
     }
     if q.class_b_disabled || !q.settings.is_auto_switch_enabled(&norm_cand) {
         return false;
@@ -419,6 +413,9 @@ fn active_model_limit_resets_at(
 
 pub fn select_next_fallback_model(req: &ModelDowngradeRequest<'_>) -> ModelDowngradeOutcome {
     let norm = norm_provider(req.provider);
+    if !req.settings.is_auto_downgrade_model_enabled(&norm) {
+        return ModelDowngradeOutcome::OptInDisabled;
+    }
     let Some(policy) = req
         .settings
         .policy_for(&norm)
@@ -1290,7 +1287,7 @@ mod tests {
             class_b_disabled: true,
             ..default_off
         };
-        assert!(is_bot_failover_candidate_allowed(&cross_provider));
+        assert!(!is_bot_failover_candidate_allowed(&cross_provider));
 
         let attempted_providers = vec!["claude".to_string()];
         let cross_hop_bounce_off = BotFailoverGateQuery {
@@ -1308,7 +1305,7 @@ mod tests {
             candidate_auth_mode: Some("api_key"),
             ..default_off
         };
-        assert!(is_bot_failover_candidate_allowed(&api_key_same_provider));
+        assert!(!is_bot_failover_candidate_allowed(&api_key_same_provider));
 
         let settings_on = AccountFailoverSettingsData {
             claude: ProviderAccountFailoverPolicy {
@@ -1361,7 +1358,7 @@ mod tests {
             attempted_subscription_providers: &attempted_providers,
             ..default_off
         };
-        assert!(is_bot_failover_candidate_allowed(
+        assert!(!is_bot_failover_candidate_allowed(
             &cross_hop_bounce_opted_in
         ));
     }
@@ -2098,28 +2095,28 @@ mod tests {
         };
         assert_eq!(
             select_next_fallback_model(&base),
-            ModelDowngradeOutcome::Selected("claude-sonnet-4-5".to_string())
+            ModelDowngradeOutcome::OptInDisabled
         );
         assert_eq!(
             select_next_fallback_model(&ModelDowngradeRequest {
                 class_b_disabled: true,
                 ..base
             }),
-            ModelDowngradeOutcome::ClassBDisabled
+            ModelDowngradeOutcome::OptInDisabled
         );
         assert_eq!(
             select_next_fallback_model(&ModelDowngradeRequest {
                 scope: &RateLimitScope::AccountWide,
                 ..base
             }),
-            ModelDowngradeOutcome::UnsupportedScope
+            ModelDowngradeOutcome::OptInDisabled
         );
         assert_eq!(
             select_next_fallback_model(&ModelDowngradeRequest {
                 zero_side_effects: false,
                 ..base
             }),
-            ModelDowngradeOutcome::SideEffectsPresent
+            ModelDowngradeOutcome::OptInDisabled
         );
 
         let windows = vec![
@@ -2147,7 +2144,7 @@ mod tests {
                 windows: &windows,
                 ..base
             }),
-            ModelDowngradeOutcome::Selected("claude-haiku-4-5".to_string())
+            ModelDowngradeOutcome::OptInDisabled
         );
 
         let attempted = vec![
@@ -2160,15 +2157,7 @@ mod tests {
                 attempted_models: &attempted,
                 ..base
             }),
-            ModelDowngradeOutcome::AllFallbackModelsLimited {
-                attempted_models: vec![
-                    "claude-opus-4-6".to_string(),
-                    "claude-haiku-4-5".to_string(),
-                    "claude-opus-4-5".to_string(),
-                    "claude-sonnet-4-5".to_string(),
-                ],
-                earliest_resets_at: Some("2026-12-06T15:00:00Z".to_string()),
-            }
+            ModelDowngradeOutcome::OptInDisabled
         );
     }
 

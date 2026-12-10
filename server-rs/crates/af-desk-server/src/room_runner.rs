@@ -2092,16 +2092,29 @@ async fn run_room_cli_pass(
     };
     {
         let stop_db = Arc::clone(&params.runtime.db);
+        let stop_data_dir = params.runtime.data_dir.clone();
         let stop_host_mode = params.runtime.state.current_host_mode();
         let stop_bot_id = params.bot_id.to_string();
+        let stop_provider = provider_id.to_string();
+        let stop_model = params.model.map(ToString::to_string);
+        let stop_account = params.account_id.map(ToString::to_string);
         let stop_res = run_db(&stop_db, move |db| {
             let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &stop_bot_id);
-            Ok(crate::policy_shadow::enforce_stop_policy(
-                db,
-                stop_host_mode,
-                bot_paused,
-                false,
-            ))
+            Ok(crate::policy_shadow::enforce_provider_policy(
+                crate::policy_shadow::ProviderPolicyParams {
+                    db,
+                    data_dir: &stop_data_dir,
+                    host_mode: stop_host_mode,
+                    scope_paused: bot_paused,
+                    project_paused: false,
+                    requested_provider: &stop_provider,
+                    requested_model: stop_model.as_deref(),
+                    requested_account: stop_account.as_deref(),
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                },
+            )
+            .map(|_| ()))
         })
         .await;
         if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_res) {
@@ -2115,11 +2128,22 @@ async fn run_room_cli_pass(
                     trigger: StopTrigger::Estop,
                     unsettled_tokens: 0,
                 },
-                crate::policy_shadow::StopEnforceError::Denied(other) => {
+                crate::policy_shadow::StopEnforceError::Denied(other) if other.is_stop_reason() => {
                     TurnExecutionResult::Stopped {
                         trigger: StopTrigger::Policy(other),
                         unsettled_tokens: 0,
                     }
+                }
+                crate::policy_shadow::StopEnforceError::Denied(other) => {
+                    TurnExecutionResult::Failed(BotTurnFailure {
+                        error: CliTurnError::new(
+                            other.as_str(),
+                            crate::policy_shadow::stop_deny_message(other),
+                        ),
+                        provider: Some(provider_id.to_string()),
+                        model: params.model.map(ToString::to_string),
+                        tokens_used: 0,
+                    })
                 }
                 crate::policy_shadow::StopEnforceError::StateUnavailable(_) => {
                     TurnExecutionResult::Stopped {
@@ -2201,189 +2225,7 @@ async fn run_room_cli_pass(
             output = &mut cli_fut => RoomPassOutcome::Finished(Box::new(output)),
         }
     };
-    let mut effective_model_used: Option<String> = params.model.map(ToString::to_string);
-    let pass_outcome = match pass_outcome {
-        RoomPassOutcome::Finished(output)
-            if params.provider == SupportedProvider::Codex
-                && matches!(output.as_ref(), Err(err) if err.code == "unsupported_model") =>
-        {
-            let err_msg = match output.as_ref() {
-                Err(err) => err.message.as_str(),
-                Ok(_) => "",
-            };
-            let cache = params.runtime.state.model_discovery();
-            if let Some(fallback_model) =
-                crate::model_discovery::resolve_codex_unsupported_model_fallback(
-                    cache.as_deref(),
-                    &params.runtime.data_dir,
-                    params.account_id,
-                    params.model,
-                    err_msg,
-                )
-                && let Ok(retry_transport) = build_transport(Some(fallback_model.as_str()))
-            {
-                let fb_stop_host_mode = params.runtime.state.current_host_mode();
-                let fb_stop_bot_id = params.bot_id.to_string();
-                let fb_stop_res = run_db(&params.runtime.db, move |db| {
-                    let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &fb_stop_bot_id);
-                    Ok(crate::policy_shadow::enforce_stop_policy(
-                        db,
-                        fb_stop_host_mode,
-                        bot_paused,
-                        false,
-                    ))
-                })
-                .await;
-                if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(fb_stop_res)
-                {
-                    if let Some(mcp_session) = readonly_mcp_session {
-                        mcp_session.server.close();
-                    }
-                    return match stop_err {
-                        crate::policy_shadow::StopEnforceError::Denied(
-                            af_protocol::policy::PolicyDenyReason::EstopActive,
-                        ) => TurnExecutionResult::Stopped {
-                            trigger: StopTrigger::Estop,
-                            unsettled_tokens: 0,
-                        },
-                        crate::policy_shadow::StopEnforceError::Denied(other) => {
-                            TurnExecutionResult::Stopped {
-                                trigger: StopTrigger::Policy(other),
-                                unsettled_tokens: 0,
-                            }
-                        }
-                        crate::policy_shadow::StopEnforceError::StateUnavailable(_) => {
-                            TurnExecutionResult::Stopped {
-                                trigger: StopTrigger::RoomInactive,
-                                unsettled_tokens: 0,
-                            }
-                        }
-                    };
-                }
-                let fb_db = Arc::clone(&params.runtime.db);
-                let fb_data_dir = params.runtime.data_dir.clone();
-                let fb_host_mode = params.runtime.state.current_host_mode();
-                let fb_bot_id = params.bot_id.to_string();
-                let fb_room_id = params.snapshot.room_id.clone();
-                let fb_provider = provider_id.to_string();
-                let fb_req_model = params.model.map(ToString::to_string);
-                let fb_actual_model = fallback_model.clone();
-                crate::policy_shadow::spawn_shadow_task("room_turn_model_fallback", move || {
-                    let (pref_harness, pref_model, pref_account, bot_paused) =
-                        crate::policy_shadow::bot_requested_harness_and_model(&fb_db, &fb_bot_id);
-                    let req_provider = pref_harness
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or(&fb_provider);
-                    let req_model = pref_model.as_deref().or(fb_req_model.as_deref());
-                    let _ = crate::policy_shadow::evaluate_provider_site_shadow(
-                        crate::policy_shadow::ProviderShadowParams {
-                            db: &fb_db,
-                            data_dir: &fb_data_dir,
-                            host_mode: fb_host_mode,
-                            site: "room_turn_model_fallback",
-                            session_id: None,
-                            ctx: crate::policy_shadow::ShadowContext {
-                                bot_id: Some(fb_bot_id),
-                                project_id: None,
-                                reference_id: Some(fb_room_id),
-                            },
-                            scope_paused: bot_paused,
-                            project_paused: false,
-                            requested_provider: req_provider,
-                            requested_model: req_model,
-                            requested_account: pref_account.as_deref(),
-                            account_ready: true,
-                            backup_accounts: Vec::new(),
-                            write_target: None,
-                            requested_autonomy: shadow_autonomy,
-                            shape_cap: shadow_autonomy,
-                            parent_cap: af_protocol::policy::AutonomyLevel::Full,
-                            grant: af_protocol::policy::ElevationGrant::Owner,
-                            attended: true,
-                            is_blackbox: false,
-                            actual: crate::policy_shadow::ActualExecution {
-                                will_start: true,
-                                deny_reason: None,
-                                provider: Some(fb_provider.clone()),
-                                model: Some(fb_actual_model),
-                                account: None,
-                                autonomy: Some(shadow_autonomy),
-                                ask: Some(shadow_ask),
-                            },
-                        },
-                    );
-                });
-                let (retry_acp_cancel_tx, retry_acp_cancel_rx) = oneshot::channel::<()>();
-                let mut retry_acp_cancel_tx = Some(retry_acp_cancel_tx);
-                let activity_for_retry = Arc::clone(&activity_sink);
-                let mut retry_fut = std::pin::pin!(run_turn(
-                    params.cli,
-                    &retry_transport,
-                    TurnHandles {
-                        provider_label: provider_id,
-                        heartbeat_interval,
-                        usage_sink: Some(Arc::clone(&usage_sink)),
-                        file_sink: Some(Arc::clone(&file_sink)),
-                        activity_sink: Some(Arc::clone(&activity_sink)),
-                        cancel_rx: Some(retry_acp_cancel_rx),
-                    },
-                    |signal| {
-                        let active_label = activity_for_retry.lock().ok().and_then(|g| g.clone());
-                        emit_room_progress(
-                            params.runtime,
-                            &params.snapshot.room_id,
-                            params.snapshot.active_chain_id.as_deref(),
-                            params.bot_id,
-                            params.display_name,
-                            provider_id,
-                            Some(fallback_model.as_str()),
-                            params.hop_number,
-                            params.effective_max_hops,
-                            params.phase,
-                            active_label.as_deref().unwrap_or(params.label),
-                            signal,
-                        );
-                    },
-                ));
-                effective_model_used = Some(fallback_model.clone());
-                tokio::select! {
-                    biased;
-                    _ = &mut *cancel_rx => {
-                        if let Some(tx) = retry_acp_cancel_tx.take() {
-                            let _ = tx.send(());
-                        }
-                        let estop_now = run_db(&params.runtime.db, |db| {
-                            Ok(crate::policy_shadow::read_estop_fail_closed(db))
-                        })
-                        .await
-                        .unwrap_or(false);
-                        if estop_now {
-                            RoomPassOutcome::Stopped(StopTrigger::Estop)
-                        } else {
-                            RoomPassOutcome::Cancelled
-                        }
-                    }
-                    trigger = wait_for_room_stop(
-                        params.runtime,
-                        &params.snapshot.room_id,
-                        params.snapshot.active_chain_id.as_deref(),
-                        params.bot_id,
-                        params.estop_epoch,
-                    ) => {
-                        if let Some(tx) = retry_acp_cancel_tx.take() {
-                            let _ = tx.send(());
-                        }
-                        RoomPassOutcome::Stopped(trigger)
-                    }
-                    retry_out = &mut retry_fut => RoomPassOutcome::Finished(Box::new(retry_out)),
-                }
-            } else {
-                RoomPassOutcome::Finished(output)
-            }
-        }
-        other => other,
-    };
+    let effective_model_used: Option<String> = params.model.map(ToString::to_string);
     if let Some(session) = readonly_mcp_session {
         session.server.close();
     }
@@ -2575,14 +2417,31 @@ async fn execute_single_room_bot_cli(
         }
     };
 
-    let model_cache = runtime.state.model_discovery();
-    let model = crate::model_discovery::sanitize_stale_pinned_model(
-        model_cache.as_deref(),
-        &runtime.data_dir,
+    let room_settings = af_desk_db::read_settings_json(&runtime.data_dir);
+    let room_disabled = af_desk_db::read_disabled_providers(&runtime.data_dir);
+    let room_model_input = crate::policy_shadow::build_model_resolution_input(
+        &room_settings,
+        &room_disabled,
         provider.id(),
+        raw_model.as_deref(),
         account_id.as_deref(),
-        raw_model,
+        true,
+        Vec::new(),
     );
+    let model = match af_protocol::policy::resolve_model(&room_model_input) {
+        Ok(resolved) => crate::policy_shadow::resolved_model_for_cli(&resolved),
+        Err(reason) => {
+            return TurnExecutionResult::Failed(BotTurnFailure {
+                error: CliTurnError::new(
+                    reason.as_str(),
+                    crate::policy_shadow::stop_deny_message(reason),
+                ),
+                provider: Some(provider.id().to_string()),
+                model: raw_model,
+                tokens_used: 0,
+            });
+        }
+    };
 
     let room_cwd = match crate::workspace_isolation::ensure_room_workspace_dir(
         &runtime.data_dir,
@@ -3262,14 +3121,26 @@ async fn run_room_deep_drill_entry_pass1(
             tokens_used: 0,
         };
     };
-    let model_cache = runtime.state.model_discovery();
-    let model = crate::model_discovery::sanitize_stale_pinned_model(
-        model_cache.as_deref(),
-        &runtime.data_dir,
+    let dd_settings = af_desk_db::read_settings_json(&runtime.data_dir);
+    let dd_disabled = af_desk_db::read_disabled_providers(&runtime.data_dir);
+    let dd_model_input = crate::policy_shadow::build_model_resolution_input(
+        &dd_settings,
+        &dd_disabled,
         provider.id(),
+        raw_model.as_deref(),
         account_id.as_deref(),
-        raw_model,
+        true,
+        Vec::new(),
     );
+    let model = match af_protocol::policy::resolve_model(&dd_model_input) {
+        Ok(resolved) => crate::policy_shadow::resolved_model_for_cli(&resolved),
+        Err(_) => {
+            return DeepDrillEntryOutcome::Completed {
+                rewritten_prompt: None,
+                tokens_used: 0,
+            };
+        }
+    };
     let Ok(room_cwd) =
         crate::workspace_isolation::ensure_room_workspace_dir(&runtime.data_dir, &snapshot.room_id)
     else {

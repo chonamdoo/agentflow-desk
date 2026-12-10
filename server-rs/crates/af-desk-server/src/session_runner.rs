@@ -5732,15 +5732,10 @@ async fn run_session_bot_handoff(
                     .is_some_and(|p| {
                         !af_desk_db::settings::is_provider_disabled(p.id(), &disabled)
                     });
-                if session_provider_valid && (session_model_explicit || bot_pref_unavailable) {
-                    let effective_session_model =
-                        crate::model_discovery::sanitize_stale_pinned_model(
-                            model_cache.as_deref(),
-                            &runtime_data_dir,
-                            &session_provider,
-                            session_account_id.as_deref(),
-                            session_model.clone(),
-                        )
+                if session_provider_valid && session_model_explicit && !bot_pref_unavailable {
+                    let _ = (&model_cache, &runtime_data_dir);
+                    let effective_session_model = session_model
+                        .clone()
                         .unwrap_or_else(|| "default".to_string());
                     let effective_effort = match turn_effort {
                         af_desk_db::write_sessions::TurnEffortPatch::Set(effort) => Some(effort),
@@ -6392,9 +6387,12 @@ struct GatedSessionAttemptCtx<'a> {
     db: &'a Arc<DeskDb>,
     state: &'a Batch3State,
     realtime: &'a Arc<Batch4State>,
+    data_dir: &'a Path,
     session_id: &'a str,
     turn_id: &'a str,
     provider_label: &'a str,
+    requested_model: Option<&'a str>,
+    requested_account: Option<&'a str>,
     heartbeat_interval: Duration,
     cancel_timeout: Duration,
     usage_sink: &'a UsageSnapshotSink,
@@ -6418,14 +6416,38 @@ async fn run_gated_session_turn_attempt(
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> GatedSessionAttemptOutcome {
     let host_mode = ctx.state.current_host_mode();
-    let stop_check = run_db(ctx.db, move |d| {
-        Ok(crate::policy_shadow::enforce_stop_policy(
-            d, host_mode, false, false,
-        ))
+    let gate_data_dir = ctx.data_dir.to_path_buf();
+    let gate_provider = ctx.provider_label.to_string();
+    let gate_model = ctx.requested_model.map(ToString::to_string);
+    let gate_account = ctx.requested_account.map(ToString::to_string);
+    let policy_check = run_db(ctx.db, move |d| {
+        Ok(crate::policy_shadow::enforce_provider_policy(
+            crate::policy_shadow::ProviderPolicyParams {
+                db: d,
+                data_dir: &gate_data_dir,
+                host_mode,
+                scope_paused: false,
+                project_paused: false,
+                requested_provider: &gate_provider,
+                requested_model: gate_model.as_deref(),
+                requested_account: gate_account.as_deref(),
+                account_ready: true,
+                backup_accounts: Vec::new(),
+            },
+        )
+        .map(|_| ()))
     })
     .await;
-    if let Err(reason) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
-        return GatedSessionAttemptOutcome::PolicyDenied(reason);
+    if let Err(err) = crate::policy_shadow::enforce_stop_run_db_result(policy_check) {
+        return match err {
+            crate::policy_shadow::StopEnforceError::Denied(reason) if !reason.is_stop_reason() => {
+                GatedSessionAttemptOutcome::Finished(Box::new(Err(CliTurnError::new(
+                    reason.as_str(),
+                    crate::policy_shadow::stop_deny_message(reason),
+                ))))
+            }
+            other => GatedSessionAttemptOutcome::PolicyDenied(other),
+        };
     }
     let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
     let mut acp_cancel_tx = Some(acp_cancel_tx);
@@ -7006,14 +7028,21 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 None,
             )
             .await;
-        let model_cache = state.model_discovery();
-        let effective_session_model = crate::model_discovery::sanitize_stale_pinned_model(
-            model_cache.as_deref(),
-            &data_dir,
+        let settings_for_model = read_settings_json(&data_dir);
+        let disabled_for_model = af_desk_db::read_disabled_providers(&data_dir);
+        let model_res_input = crate::policy_shadow::build_model_resolution_input(
+            &settings_for_model,
+            &disabled_for_model,
             provider.id(),
-            session.account_id.as_deref(),
-            session.model.clone(),
+            session.model.as_deref(),
+            resolved_account_id.as_deref(),
+            true,
+            Vec::new(),
         );
+        let effective_session_model = match af_protocol::policy::resolve_model(&model_res_input) {
+            Ok(resolved) => crate::policy_shadow::resolved_model_for_cli(&resolved),
+            Err(_) => session.model.clone(),
+        };
         let model_requested = normalize_optional_model(effective_session_model.as_deref());
         let mut model_executed = model_requested.clone();
         let mut attempted_models: Vec<String> = model_requested.iter().cloned().collect();
@@ -7113,7 +7142,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 return;
             }
         };
-        let (mut active_transport, mut active_claude_auto_fallback) =
+        let (mut active_transport, active_claude_auto_fallback) =
             crate::providers::claude::ClaudeAutoFallbackSession::prepare(
                 crate::providers::claude::ClaudeAutoFallbackRequest {
                     provider,
@@ -7220,9 +7249,12 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             db: &db,
             state: &state,
             realtime: &realtime,
+            data_dir: &data_dir,
             session_id: &session.id,
             turn_id: &turn_id,
             provider_label: provider.id(),
+            requested_model: effective_session_model.as_deref(),
+            requested_account: resolved_account_id.as_deref(),
             heartbeat_interval,
             cancel_timeout,
             usage_sink: &usage_sink,
@@ -7251,192 +7283,6 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 }
             }
         };
-        let zero_side_effects = evidence_sink
-            .lock()
-            .ok()
-            .is_some_and(|ev| ev.tool_use_count == 0 && ev.output_text_bytes == 0);
-        let has_explicit_session_model = effective_session_model
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
-        if let Some(Err(ref err)) = maybe_outcome
-            && err.code == "unsupported_model"
-            && zero_side_effects
-            && has_explicit_session_model
-            && let Ok(retry_base) = provider.try_launch(&TurnRequest {
-                prompt: &effective_prompt,
-                resume_token: session.resume_token.as_deref(),
-                model: None,
-                effort: session.effort.as_deref(),
-                instructions: &instructions,
-                handoff_context: handoff_context.as_deref(),
-                permission,
-                isolation: IsolationScope::Session,
-                account_env: &runtime_account_env,
-                routing: None,
-                readonly_mcp: session_readonly_mcp
-                    .as_ref()
-                    .map(|active| active.attachment.clone()),
-                session_work_items_mcp: session_work_items_mcp
-                    .as_ref()
-                    .map(|active| active.attachment.clone()),
-                skill_mcp: session_skill_mcp
-                    .as_ref()
-                    .map(|active| active.attachment.clone()),
-                external_mcp: session_external_mcp
-                    .as_ref()
-                    .map(|active| active.attachment.clone()),
-                attachments: &attachments,
-                extra_readable_dirs: &extra_readable_dirs,
-                cwd: Some(cli.cwd.as_path()),
-            })
-        {
-            spawn_session_turn_shadow(SessionTurnShadowArgs {
-                db: &db,
-                state: &state,
-                data_dir: &data_dir,
-                site: "session_turn_retry",
-                session: &session,
-                effective_autonomy: &effective_autonomy,
-                permission,
-                requested_provider: provider.id(),
-                requested_model: effective_session_model.as_deref(),
-                requested_account: resolved_account_id.as_deref(),
-                account_ready: true,
-                backup_accounts: Vec::new(),
-                actual_provider: provider.id(),
-                actual_model: None,
-                actual_account: resolved_account_id.as_deref(),
-                cwd: Some(cli.cwd.as_path()),
-                will_start: true,
-                deny_reason: None,
-            });
-            model_executed = None;
-            let retry_launched = retry_base.with_trace(&trace);
-            let (retry_transport, retry_claude_fallback) =
-                crate::providers::claude::ClaudeAutoFallbackSession::prepare(
-                    crate::providers::claude::ClaudeAutoFallbackRequest {
-                        provider,
-                        permission,
-                        resolved_account_id: resolved_account_id.as_deref(),
-                        account_env: &runtime_account_env,
-                        cli_binary: &cli.binary,
-                        model: None,
-                    },
-                    retry_launched,
-                );
-            active_transport = retry_transport;
-            active_claude_auto_fallback = retry_claude_fallback;
-            let (retry_fut_cli, retry_fut_transport) =
-                role_extras.exec_target(&cli, &active_transport);
-            maybe_outcome = match run_gated_session_turn_attempt(
-                &attempt_ctx,
-                &retry_fut_cli,
-                &retry_fut_transport,
-                &evidence_sink,
-                &mut cancel_rx,
-            )
-            .await
-            {
-                GatedSessionAttemptOutcome::Finished(result) => Some(*result),
-                GatedSessionAttemptOutcome::Cancelled => None,
-                GatedSessionAttemptOutcome::PolicyDenied(reason) => {
-                    policy_stop_reason = Some(reason);
-                    None
-                }
-            };
-        }
-        let codex_fallback_zero_side_effects = evidence_sink
-            .lock()
-            .ok()
-            .is_some_and(|ev| ev.tool_use_count == 0 && ev.output_text_bytes == 0);
-        if let Some(Err(ref err)) = maybe_outcome
-            && err.code == "unsupported_model"
-            && codex_fallback_zero_side_effects
-            && provider == SupportedProvider::Codex
-            && let Some(fallback_model) =
-                crate::model_discovery::resolve_codex_unsupported_model_fallback(
-                    model_cache.as_deref(),
-                    &data_dir,
-                    session.account_id.as_deref(),
-                    effective_session_model.as_deref(),
-                    &err.message,
-                )
-            && let Ok(fallback_base) = provider.try_launch(&TurnRequest {
-                prompt: &effective_prompt,
-                resume_token: session.resume_token.as_deref(),
-                model: Some(fallback_model.as_str()),
-                effort: session.effort.as_deref(),
-                instructions: &instructions,
-                handoff_context: handoff_context.as_deref(),
-                permission,
-                isolation: IsolationScope::Session,
-                account_env: &runtime_account_env,
-                routing: None,
-                readonly_mcp: session_readonly_mcp
-                    .as_ref()
-                    .map(|active| active.attachment.clone()),
-                session_work_items_mcp: session_work_items_mcp
-                    .as_ref()
-                    .map(|active| active.attachment.clone()),
-                skill_mcp: session_skill_mcp
-                    .as_ref()
-                    .map(|active| active.attachment.clone()),
-                external_mcp: session_external_mcp
-                    .as_ref()
-                    .map(|active| active.attachment.clone()),
-                attachments: &attachments,
-                extra_readable_dirs: &extra_readable_dirs,
-                cwd: Some(cli.cwd.as_path()),
-            })
-        {
-            spawn_session_turn_shadow(SessionTurnShadowArgs {
-                db: &db,
-                state: &state,
-                data_dir: &data_dir,
-                site: "session_turn_model_fallback",
-                session: &session,
-                effective_autonomy: &effective_autonomy,
-                permission,
-                requested_provider: provider.id(),
-                requested_model: effective_session_model.as_deref(),
-                requested_account: resolved_account_id.as_deref(),
-                account_ready: true,
-                backup_accounts: Vec::new(),
-                actual_provider: provider.id(),
-                actual_model: Some(fallback_model.as_str()),
-                actual_account: resolved_account_id.as_deref(),
-                cwd: Some(cli.cwd.as_path()),
-                will_start: true,
-                deny_reason: None,
-            });
-            model_executed = Some(fallback_model.clone());
-            if !attempted_models
-                .iter()
-                .any(|m| m.eq_ignore_ascii_case(&fallback_model))
-            {
-                attempted_models.push(fallback_model.clone());
-            }
-            let fallback_launched = fallback_base.with_trace(&trace);
-            active_transport = fallback_launched;
-            let (fb_fut_cli, fb_fut_transport) = role_extras.exec_target(&cli, &active_transport);
-            maybe_outcome = match run_gated_session_turn_attempt(
-                &attempt_ctx,
-                &fb_fut_cli,
-                &fb_fut_transport,
-                &evidence_sink,
-                &mut cancel_rx,
-            )
-            .await
-            {
-                GatedSessionAttemptOutcome::Finished(result) => Some(*result),
-                GatedSessionAttemptOutcome::Cancelled => None,
-                GatedSessionAttemptOutcome::PolicyDenied(reason) => {
-                    policy_stop_reason = Some(reason);
-                    None
-                }
-            };
-        }
         if let Some(ref fallback_session) = active_claude_auto_fallback {
             match maybe_outcome {
                 Some(Ok(_)) => {
@@ -8614,13 +8460,25 @@ async fn maybe_schedule_usage_limit_auto_retry(
             return;
         }
         let host_mode_retry = state_c.current_host_mode();
+        let retry_sid_for_gate = sid_c.clone();
+        let retry_data_dir = data_dir_c.clone();
         let stop_check = run_db(&db_c, move |d| {
-            Ok(crate::policy_shadow::enforce_stop_policy(
-                d,
-                host_mode_retry,
-                false,
-                false,
-            ))
+            let current = d.get_session(&retry_sid_for_gate)?;
+            Ok(crate::policy_shadow::enforce_provider_policy(
+                crate::policy_shadow::ProviderPolicyParams {
+                    db: d,
+                    data_dir: &retry_data_dir,
+                    host_mode: host_mode_retry,
+                    scope_paused: false,
+                    project_paused: false,
+                    requested_provider: &current.provider,
+                    requested_model: current.model.as_deref(),
+                    requested_account: current.account_id.as_deref(),
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                },
+            )
+            .map(|_| ()))
         })
         .await;
         if !matches!(stop_check, Ok(Ok(()))) {
@@ -8982,12 +8840,20 @@ async fn execute_session_failover_attempt(
     } else {
         (attempt_session.account_id.as_deref(), true, Vec::new())
     };
-    if let Err(reason) = crate::policy_shadow::enforce_stop_policy(
-        ctx.db,
-        ctx.state.current_host_mode(),
-        false,
-        false,
-    ) {
+    if let Err(reason) =
+        crate::policy_shadow::enforce_provider_policy(crate::policy_shadow::ProviderPolicyParams {
+            db: ctx.db,
+            data_dir: ctx.data_dir,
+            host_mode: ctx.state.current_host_mode(),
+            scope_paused: false,
+            project_paused: false,
+            requested_provider: ctx.provider.id(),
+            requested_model: ctx.effective_model,
+            requested_account: shadow_req_account,
+            account_ready: shadow_account_ready,
+            backup_accounts: shadow_backups.clone(),
+        })
+    {
         if let Some(m) = mcp {
             m.close().await;
         }

@@ -3337,15 +3337,23 @@ impl FactorySupervisor {
         }
         {
             let stop_host_mode = self.host_mode.current_mode();
+            let stop_data_dir = self.data_dir.clone();
             let stop_global_kill = self.global_kill_switch.load(Ordering::Acquire);
             let stop_project_kill = ctx.project.kill_switch;
+            let stop_provider = req.provider.clone();
             let stop_check = run_db(&self.db, move |db| {
-                Ok(crate::policy_shadow::enforce_stop_policy(
-                    db,
-                    stop_host_mode,
-                    stop_global_kill,
-                    stop_project_kill,
-                ))
+                Ok(crate::policy_shadow::enforce_af_start_policy(
+                    crate::policy_shadow::AfStartPolicyParams {
+                        db,
+                        data_dir: &stop_data_dir,
+                        host_mode: stop_host_mode,
+                        scope_paused: stop_global_kill,
+                        project_paused: stop_project_kill,
+                        explicit_provider: stop_provider.as_deref(),
+                        explicit_model: None,
+                    },
+                )
+                .map(|_| ()))
             })
             .await
             .map_err(|e| e.to_string())?;

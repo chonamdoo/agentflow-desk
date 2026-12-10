@@ -342,6 +342,21 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
+        let modifies_owner_provider_policy = body
+            .get("providers")
+            .and_then(Value::as_object)
+            .is_some_and(|p| p.contains_key("allowlist") || p.contains_key("defaultModels"));
+        if modifies_owner_provider_policy
+            && !crate::oncall_repro::is_owner_approval_actor(ctx.actor)
+        {
+            return Some(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "owner_required",
+                "Only the Desk owner can modify provider allowlist or default models.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         if crate::providers::is_agy_read_only_patch_settings(ctx.data_dir, &body) {
             return Some(crate::providers::agy_read_only_unavailable_response(
                 ctx.csp_host,

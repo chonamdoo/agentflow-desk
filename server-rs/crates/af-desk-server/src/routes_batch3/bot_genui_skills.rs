@@ -514,9 +514,20 @@ impl TextOnlyModelExecutor for HostTextOnlyModelExecutor {
             let shadow_host_mode = self.state.current_host_mode();
             let mut estop_rx = self.state.subscribe_estop_sweep();
             let bot_paused = crate::policy_shadow::is_bot_scope_paused(&db, &self.bot_id);
-            if let Err(reason) =
-                crate::policy_shadow::enforce_stop_policy(&db, shadow_host_mode, bot_paused, false)
-            {
+            if let Err(reason) = crate::policy_shadow::enforce_provider_policy(
+                crate::policy_shadow::ProviderPolicyParams {
+                    db: &db,
+                    data_dir: &data_dir,
+                    host_mode: shadow_host_mode,
+                    scope_paused: bot_paused,
+                    project_paused: false,
+                    requested_provider: &pid,
+                    requested_model: None,
+                    requested_account: account_id.as_deref(),
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                },
+            ) {
                 return Err(reason.as_str());
             }
             let shadow_bot_id = self.bot_id.clone();

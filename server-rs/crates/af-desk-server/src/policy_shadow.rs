@@ -5,14 +5,15 @@ use std::sync::Arc;
 
 use af_desk_db::write_sessions::TurnOrigin;
 use af_desk_db::{
-    DbError, DeskDb, read_account_failover_settings, read_disabled_providers, read_settings_json,
+    DbError, DeskDb, read_account_failover_settings, read_disabled_providers,
+    read_provider_allowlist, read_provider_default_model, read_settings_json,
 };
 use af_protocol::host_mode::HostMode;
 use af_protocol::policy::{
     AccountCandidate, AllowlistEntry, ApprovalAskPolicy, AutonomyInput, AutonomyLevel,
     ElevationGrant, ModelResolutionInput, PolicyDecision, PolicyDenyReason, PolicyInput,
-    PolicyModelTarget, ProtectedPathInput, StopInput, effective_policy, has_protected_write_target,
-    normalize_provider_key,
+    PolicyModelTarget, ProtectedPathInput, ResolvedModel, StopInput, effective_policy,
+    has_protected_write_target, normalize_provider_key,
 };
 use bytes::Bytes;
 use http::StatusCode;
@@ -321,6 +322,53 @@ pub fn read_automations_globally_paused(settings: &Value) -> bool {
         == Some(false)
 }
 
+pub fn normalize_requested_model(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| {
+            !s.is_empty() && !s.eq_ignore_ascii_case("default") && !s.eq_ignore_ascii_case("auto")
+        })
+        .map(ToString::to_string)
+}
+
+pub fn normalize_policy_account_key(raw: Option<&str>) -> String {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => IMPLICIT_DEFAULT_ACCOUNT.to_string(),
+        Some(s)
+            if s.eq_ignore_ascii_case("default")
+                || s.eq_ignore_ascii_case(IMPLICIT_DEFAULT_ACCOUNT) =>
+        {
+            IMPLICIT_DEFAULT_ACCOUNT.to_string()
+        }
+        Some(s) => s.to_string(),
+    }
+}
+
+pub fn resolved_model_for_cli(resolved: &ResolvedModel) -> Option<String> {
+    if resolved.model == IMPLICIT_DEFAULT_MODEL || resolved.model.trim().is_empty() {
+        None
+    } else {
+        Some(resolved.model.clone())
+    }
+}
+
+pub fn resolved_account_for_cli(resolved: &ResolvedModel) -> Option<String> {
+    if resolved.account == IMPLICIT_DEFAULT_ACCOUNT || resolved.account.trim().is_empty() {
+        None
+    } else {
+        Some(resolved.account.clone())
+    }
+}
+
+pub fn read_default_provider_from_settings(settings: &Value) -> String {
+    settings
+        .get("providers")
+        .and_then(|p| p.get("default"))
+        .and_then(Value::as_str)
+        .map(normalize_provider_key)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .unwrap_or_else(|| "claude".to_string())
+}
+
 pub fn build_model_resolution_input(
     settings: &Value,
     disabled: &[String],
@@ -333,38 +381,62 @@ pub fn build_model_resolution_input(
     let norm_provider = normalize_provider_key(provider);
     let failover = read_account_failover_settings(settings);
     let backup_switch_enabled = failover.is_auto_switch_enabled(&norm_provider);
-    let req_account = non_empty_trimmed(requested_account)
-        .unwrap_or(IMPLICIT_DEFAULT_ACCOUNT)
-        .to_string();
-    let req_model_clean = non_empty_trimmed(requested_model).map(ToString::to_string);
+    let req_account = normalize_policy_account_key(requested_account);
+    let req_model_clean = normalize_requested_model(requested_model);
+    let owner_default_model = read_provider_default_model(settings, &norm_provider);
+    let configured_allowlist = read_provider_allowlist(settings);
+    let normalized_backups: Vec<AccountCandidate> = backup_accounts
+        .into_iter()
+        .map(|candidate| AccountCandidate {
+            account: normalize_policy_account_key(Some(&candidate.account)),
+            ready: candidate.ready,
+        })
+        .collect();
 
-    let provider_disabled = disabled
-        .iter()
-        .any(|d| normalize_provider_key(d) == norm_provider);
-    let effective_model = req_model_clean
-        .clone()
-        .unwrap_or_else(|| IMPLICIT_DEFAULT_MODEL.to_string());
-    let mut allowlist = Vec::new();
-    if !provider_disabled && !norm_provider.is_empty() {
-        allowlist.push(AllowlistEntry {
-            provider: norm_provider.clone(),
-            model: effective_model.clone(),
-            account: req_account.clone(),
-        });
-        if backup_switch_enabled {
-            for b in &backup_accounts {
-                allowlist.push(AllowlistEntry {
+    let (default_model, allowlist) = match configured_allowlist {
+        Some(entries) => {
+            let mapped = entries
+                .into_iter()
+                .map(|entry| AllowlistEntry {
+                    provider: normalize_provider_key(&entry.provider),
+                    model: entry.model,
+                    account: normalize_policy_account_key(Some(&entry.account)),
+                })
+                .collect();
+            (owner_default_model, mapped)
+        }
+        None => {
+            let default_model = owner_default_model.or_else(|| {
+                req_model_clean
+                    .is_none()
+                    .then(|| IMPLICIT_DEFAULT_MODEL.to_string())
+            });
+            let effective_model = req_model_clean
+                .clone()
+                .or_else(|| default_model.clone())
+                .unwrap_or_else(|| IMPLICIT_DEFAULT_MODEL.to_string());
+            let provider_disabled = disabled
+                .iter()
+                .any(|d| normalize_provider_key(d) == norm_provider);
+            let mut list = Vec::new();
+            if !provider_disabled && !norm_provider.is_empty() {
+                list.push(AllowlistEntry {
                     provider: norm_provider.clone(),
                     model: effective_model.clone(),
-                    account: b.account.clone(),
+                    account: req_account.clone(),
                 });
+                if backup_switch_enabled {
+                    for b in &normalized_backups {
+                        list.push(AllowlistEntry {
+                            provider: norm_provider.clone(),
+                            model: effective_model.clone(),
+                            account: b.account.clone(),
+                        });
+                    }
+                }
             }
+            (default_model, list)
         }
-    }
-    let default_model = if req_model_clean.is_none() {
-        Some(IMPLICIT_DEFAULT_MODEL.to_string())
-    } else {
-        None
     };
 
     ModelResolutionInput {
@@ -376,7 +448,7 @@ pub fn build_model_resolution_input(
             ready: account_ready,
         },
         backup_switch_enabled,
-        backup_accounts,
+        backup_accounts: normalized_backups,
         allowlist,
     }
 }
@@ -687,6 +759,162 @@ pub fn enforce_stop_with_input(stop: StopInput) -> Result<(), PolicyDenyReason> 
         PolicyDecision::Deny(reason) if reason.is_stop_reason() => Err(reason),
         _ => Ok(()),
     }
+}
+
+pub struct ProviderPolicyParams<'a> {
+    pub db: &'a DeskDb,
+    pub data_dir: &'a Path,
+    pub host_mode: HostMode,
+    pub scope_paused: bool,
+    pub project_paused: bool,
+    pub requested_provider: &'a str,
+    pub requested_model: Option<&'a str>,
+    pub requested_account: Option<&'a str>,
+    pub account_ready: bool,
+    pub backup_accounts: Vec<AccountCandidate>,
+}
+
+pub fn enforce_provider_policy_with_stop(
+    stop: StopInput,
+    data_dir: &Path,
+    requested_provider: &str,
+    requested_model: Option<&str>,
+    requested_account: Option<&str>,
+    account_ready: bool,
+    backup_accounts: Vec<AccountCandidate>,
+) -> Result<ResolvedModel, PolicyDenyReason> {
+    let settings = read_settings_json(data_dir);
+    let disabled = read_disabled_providers(data_dir);
+    let model_input = build_model_resolution_input(
+        &settings,
+        &disabled,
+        requested_provider,
+        requested_model,
+        requested_account,
+        account_ready,
+        backup_accounts,
+    );
+    let input = PolicyInput {
+        stop,
+        disabled_providers: disabled,
+        target: PolicyModelTarget::Provider(model_input),
+        protected_paths: ProtectedPathInput::default(),
+        autonomy: AutonomyInput {
+            requested: AutonomyLevel::ReadOnly,
+            owner_cap: AutonomyLevel::Full,
+            unattended_cap: AutonomyLevel::Full,
+            shape_cap: AutonomyLevel::Full,
+            parent_cap: AutonomyLevel::Full,
+            grant: ElevationGrant::Owner,
+            attended: true,
+            is_blackbox: false,
+        },
+    };
+    match effective_policy(&input) {
+        PolicyDecision::Allow {
+            resolved_model: Some(resolved),
+            ..
+        } => Ok(resolved),
+        PolicyDecision::Deny(reason) => Err(reason),
+        PolicyDecision::Allow {
+            resolved_model: None,
+            ..
+        } => Err(PolicyDenyReason::ModelNotAllowed),
+    }
+}
+
+pub fn enforce_provider_policy(
+    params: ProviderPolicyParams<'_>,
+) -> Result<ResolvedModel, PolicyDenyReason> {
+    enforce_provider_policy_with_stop(
+        StopInput {
+            host_mode: params.host_mode,
+            estop: read_estop_fail_closed(params.db),
+            scope_paused: params.scope_paused,
+            project_paused: params.project_paused,
+        },
+        params.data_dir,
+        params.requested_provider,
+        params.requested_model,
+        params.requested_account,
+        params.account_ready,
+        params.backup_accounts,
+    )
+}
+
+pub struct AfStartPolicyParams<'a> {
+    pub db: &'a DeskDb,
+    pub data_dir: &'a Path,
+    pub host_mode: HostMode,
+    pub scope_paused: bool,
+    pub project_paused: bool,
+    pub explicit_provider: Option<&'a str>,
+    pub explicit_model: Option<&'a str>,
+}
+
+pub fn enforce_af_start_policy_with_stop(
+    stop: StopInput,
+    data_dir: &Path,
+    explicit_provider: Option<&str>,
+    explicit_model: Option<&str>,
+) -> Result<Option<ResolvedModel>, PolicyDenyReason> {
+    let settings = read_settings_json(data_dir);
+    let disabled = read_disabled_providers(data_dir);
+    let norm_provider = non_empty_trimmed(explicit_provider)
+        .map(normalize_provider_key)
+        .filter(|p| !p.is_empty());
+    let clean_model = normalize_requested_model(explicit_model);
+    let model = match (norm_provider.as_deref(), clean_model.as_deref()) {
+        (Some(prov), Some(model_str)) => Some(build_model_resolution_input(
+            &settings,
+            &disabled,
+            prov,
+            Some(model_str),
+            None,
+            true,
+            Vec::new(),
+        )),
+        _ => None,
+    };
+    let input = PolicyInput {
+        stop,
+        disabled_providers: disabled,
+        target: PolicyModelTarget::AfPinned {
+            provider: norm_provider,
+            model,
+        },
+        protected_paths: ProtectedPathInput::default(),
+        autonomy: AutonomyInput {
+            requested: AutonomyLevel::WorkspaceAuto,
+            owner_cap: AutonomyLevel::Full,
+            unattended_cap: AutonomyLevel::Full,
+            shape_cap: AutonomyLevel::Full,
+            parent_cap: AutonomyLevel::Full,
+            grant: ElevationGrant::Owner,
+            attended: true,
+            is_blackbox: false,
+        },
+    };
+    match effective_policy(&input) {
+        PolicyDecision::Allow { resolved_model, .. } => Ok(resolved_model),
+        PolicyDecision::Deny(reason) => Err(reason),
+    }
+}
+
+pub fn enforce_af_start_policy(
+    params: AfStartPolicyParams<'_>,
+) -> Result<Option<ResolvedModel>, PolicyDenyReason> {
+    enforce_af_start_policy_with_stop(
+        StopInput {
+            host_mode: params.host_mode,
+            estop: read_estop_fail_closed(params.db),
+            scope_paused: params.scope_paused,
+            project_paused: params.project_paused,
+        },
+        params.data_dir,
+        params.explicit_provider,
+        params.explicit_model,
+    )
 }
 
 pub fn enforce_stop_policy(

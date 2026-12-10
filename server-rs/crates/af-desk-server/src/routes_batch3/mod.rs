@@ -729,21 +729,9 @@ impl<'a> Batch3Context<'a> {
         };
         let provider_id = provider.id();
         let disabled = af_desk_db::settings::read_disabled_providers(self.data_dir);
-        if af_desk_db::settings::is_provider_disabled(provider_id, &disabled) {
-            return Err(DbError::InvalidInput {
-                code: "model_unavailable",
-                message: format!("Provider '{provider_id}' is disabled"),
-            });
-        }
-        let model_str = requested_model.unwrap_or("default");
-        let sanitized_model = crate::model_discovery::sanitize_stale_pinned_model(
-            Some(self.model_discovery),
-            self.data_dir,
-            provider_id,
-            None,
-            Some(model_str.to_string()),
-        )
-        .unwrap_or_else(|| "default".to_string());
+        af_protocol::policy::provider_decision(provider_id, &disabled)
+            .map_err(crate::policy_shadow::stop_deny_db_error)?;
+        let sanitized_model = requested_model.unwrap_or("default").to_string();
         let effort_patch = if raw_effort.is_none() {
             TurnEffortPatch::Unchanged
         } else if matches!(raw_effort, Some(Value::Null)) {

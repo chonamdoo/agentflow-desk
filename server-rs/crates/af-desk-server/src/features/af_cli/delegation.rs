@@ -1182,18 +1182,27 @@ async fn submit_persisted_delegation(
     };
 
     let deleg_host_mode = realtime.current_host_mode();
+    let deleg_data_dir = data_dir.to_path_buf();
+    let deleg_explicit_provider =
+        crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
+            .map(ToString::to_string);
+    let deleg_explicit_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
     let recorded_epoch = attempt.estop_epoch;
     let deleg_stop_check = run_db(db, move |d| {
         let (estop_on, _, epoch_now) = d.get_estop_state()?;
         let epoch_changed = recorded_epoch.is_some_and(|epoch| epoch != epoch_now);
-        Ok(crate::policy_shadow::enforce_stop_with_input(
+        Ok(crate::policy_shadow::enforce_af_start_policy_with_stop(
             af_protocol::policy::StopInput {
                 host_mode: deleg_host_mode,
                 estop: estop_on || epoch_changed,
                 scope_paused: false,
                 project_paused: false,
             },
-        ))
+            &deleg_data_dir,
+            deleg_explicit_provider.as_deref(),
+            deleg_explicit_model.as_deref(),
+        )
+        .map(|_| ()))
     })
     .await;
     if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(deleg_stop_check) {
@@ -1214,18 +1223,27 @@ async fn submit_persisted_delegation(
     let argv = with_exec_args(with_host_arg(argv, &host_id), preset.exec_args(provider));
 
     let deleg_host_mode = realtime.current_host_mode();
+    let deleg_data_dir = data_dir.to_path_buf();
+    let deleg_explicit_provider =
+        crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
+            .map(ToString::to_string);
+    let deleg_explicit_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
     let recorded_epoch = attempt.estop_epoch;
     let deleg_stop_check = run_db(db, move |d| {
         let (estop_on, _, epoch_now) = d.get_estop_state()?;
         let epoch_changed = recorded_epoch.is_some_and(|epoch| epoch != epoch_now);
-        Ok(crate::policy_shadow::enforce_stop_with_input(
+        Ok(crate::policy_shadow::enforce_af_start_policy_with_stop(
             af_protocol::policy::StopInput {
                 host_mode: deleg_host_mode,
                 estop: estop_on || epoch_changed,
                 scope_paused: false,
                 project_paused: false,
             },
-        ))
+            &deleg_data_dir,
+            deleg_explicit_provider.as_deref(),
+            deleg_explicit_model.as_deref(),
+        )
+        .map(|_| ()))
     })
     .await;
     if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(deleg_stop_check) {

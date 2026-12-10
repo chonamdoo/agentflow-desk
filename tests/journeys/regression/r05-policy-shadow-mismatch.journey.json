@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "R05-policy-shadow-mismatch",
-  "title": "그림자 모드 정책 계산은 정상 실행에서 불일치 0건, 봇 폴백·정지 세션·정지 자동화·꺼진 프로바이더 자동화에서 지점별 정확한 불일치 건수를 기록한다",
+  "title": "그림자 모드 정책 계산은 정상 실행과 PR5 정지 집행·PR6 프로바이더 끄기 집행에서 모두 불일치 0건을 기록한다",
   "category": "regression",
   "ciBucket": "ci2",
   "tiers": [
@@ -209,30 +209,17 @@
       "id": "r5-codex-bot-turn",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "꺼진 codex 봇의 대체 실행은 bot_turn 그림자 불일치를 WS로 정착 확인 후 DB 정확히 1건으로 단언한다",
+      "intent": "PR6 프로바이더 끄기 집행 후 꺼진 codex 봇 턴은 대체 없이 failed로 끝나고 그림자 불일치를 남기지 않는다",
       "api": {
         "method": "POST",
         "path": "/api/bots/r5-codex-bot/messages",
         "expectStatus": 201,
         "waitTerminal": "bot",
-        "expectTerminalStatus": "done",
+        "expectTerminalStatus": "failed",
         "body": {
           "content": "R5_CODEX_BOT_PROMPT"
         }
       },
-      "wsAssert": [
-        {
-          "client": "clientA",
-          "eventType": "policy.shadow_mismatch",
-          "withinMs": 5000,
-          "payloadEq": {
-            "site": "bot_turn",
-            "policyDecision": "deny",
-            "policyDenyReason": "provider_disabled",
-            "actualProvider": "claude"
-          }
-        }
-      ],
       "dbAssert": [
         {
           "table": "events",
@@ -240,16 +227,16 @@
             "type": "policy.shadow_mismatch",
             "session_id": null
           },
-          "minRows": 1,
-          "maxRows": 1
+          "minRows": 0,
+          "maxRows": 0
         },
         {
           "table": "events",
           "where": {
             "type": "policy.shadow_mismatch"
           },
-          "minRows": 1,
-          "maxRows": 1
+          "minRows": 0,
+          "maxRows": 0
         }
       ]
     },
@@ -279,38 +266,16 @@
       "id": "r5-codex-auto-run",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "꺼진 codex 자동화 실행은 automation_run과 session_turn 불일치를 WS로 각각 정착 확인 후 DB 정확 건수로 단언한다",
+      "intent": "PR6 프로바이더 끄기 집행 후 꺼진 codex 자동화 실행은 409 provider_disabled로 거부되고 그림자 불일치를 남기지 않는다",
       "api": {
         "method": "POST",
         "path": "/api/automations/$VAR_CODEX_AUTO_ID/run",
-        "expectStatus": 200,
+        "expectStatus": 409,
+        "expectJson": {
+          "/error/code": "provider_disabled"
+        },
         "body": {}
       },
-      "save": {
-        "codex_auto_sid": "/sessionId"
-      },
-      "wsAssert": [
-        {
-          "client": "clientA",
-          "eventType": "policy.shadow_mismatch",
-          "withinMs": 5000,
-          "payloadEq": {
-            "site": "automation_run",
-            "policyDecision": "deny",
-            "policyDenyReason": "provider_disabled"
-          }
-        },
-        {
-          "client": "clientB",
-          "eventType": "policy.shadow_mismatch",
-          "withinMs": 5000,
-          "payloadEq": {
-            "site": "session_turn",
-            "policyDecision": "deny",
-            "policyDenyReason": "provider_disabled"
-          }
-        }
-      ],
       "dbAssert": [
         {
           "table": "events",
@@ -318,17 +283,16 @@
             "type": "policy.shadow_mismatch",
             "session_id": null
           },
-          "minRows": 2,
-          "maxRows": 2
+          "minRows": 0,
+          "maxRows": 0
         },
         {
           "table": "events",
           "where": {
-            "type": "policy.shadow_mismatch",
-            "session_id": "$VAR_CODEX_AUTO_SID"
+            "type": "policy.shadow_mismatch"
           },
-          "minRows": 1,
-          "maxRows": 1
+          "minRows": 0,
+          "maxRows": 0
         }
       ]
     },
@@ -389,16 +353,16 @@
             "type": "policy.shadow_mismatch",
             "session_id": null
           },
-          "minRows": 2,
-          "maxRows": 2
+          "minRows": 0,
+          "maxRows": 0
         },
         {
           "table": "events",
           "where": {
             "type": "policy.shadow_mismatch"
           },
-          "minRows": 3,
-          "maxRows": 3
+          "minRows": 0,
+          "maxRows": 0
         }
       ]
     },
@@ -428,16 +392,16 @@
             "type": "policy.shadow_mismatch",
             "session_id": null
           },
-          "minRows": 2,
-          "maxRows": 2
+          "minRows": 0,
+          "maxRows": 0
         },
         {
           "table": "events",
           "where": {
             "type": "policy.shadow_mismatch"
           },
-          "minRows": 3,
-          "maxRows": 3
+          "minRows": 0,
+          "maxRows": 0
         }
       ]
     },

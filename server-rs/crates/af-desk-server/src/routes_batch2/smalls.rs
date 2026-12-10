@@ -500,13 +500,33 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         .as_ref()
         .map(|s| s.batch3_state.subscribe_estop_sweep());
     let img_host_mode = ctx.host_state.current_mode();
+    let img_data_dir = ctx.data_dir.to_path_buf();
+    let img_is_codex = matches!(engine, ImageEngineKind::Codex);
     let img_stop_check = run_db(ctx.db, move |db| {
-        Ok(crate::policy_shadow::enforce_stop_policy(
-            db,
-            img_host_mode,
-            false,
-            false,
-        ))
+        if img_is_codex {
+            Ok(crate::policy_shadow::enforce_provider_policy(
+                crate::policy_shadow::ProviderPolicyParams {
+                    db,
+                    data_dir: &img_data_dir,
+                    host_mode: img_host_mode,
+                    scope_paused: false,
+                    project_paused: false,
+                    requested_provider: "codex",
+                    requested_model: None,
+                    requested_account: None,
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                },
+            )
+            .map(|_| ()))
+        } else {
+            Ok(crate::policy_shadow::enforce_stop_policy(
+                db,
+                img_host_mode,
+                false,
+                false,
+            ))
+        }
     })
     .await;
     if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(img_stop_check) {

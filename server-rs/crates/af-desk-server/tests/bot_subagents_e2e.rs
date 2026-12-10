@@ -832,38 +832,16 @@ exit 0
         .await;
     assert_eq!(st, StatusCode::CREATED);
 
-    let chat = fx
-        .wait_bot_messages_terminal("failover-bot", Some("백업 구독으로 정상 응답"))
-        .await;
+    let chat = fx.wait_bot_messages_terminal("failover-bot", None).await;
     let assistant = &chat["messages"][1];
-    assert_eq!(assistant["content"], "백업 구독으로 정상 응답");
-    let tool_events = assistant["toolEvents"].as_array().expect("toolEvents");
-    assert!(
-        tool_events.iter().any(|ev| {
-            ev["kind"] == "failover"
-                && ev["fromProvider"] == "claude"
-                && ev["provider"] == "codex"
-                && ev["model"] == "gpt-6.2"
-                && ev["detail"] == "claude → codex · gpt-6.2"
-                && ev["status"] == "done"
-        }),
-        "expected failover annotation in toolEvents: {tool_events:?}"
+    assert_eq!(assistant["phase"], "failed", "{assistant}");
+    assert_eq!(
+        assistant["reasonCode"], "usage_limit_reached",
+        "{assistant}"
     );
     assert!(
-        tool_events.iter().any(|ev| {
-            ev["kind"] == "subagent"
-                && ev["detail"] == "codex · gpt-6.2"
-                && ev["summary"] == "직접 응답"
-                && ev["status"] == "done"
-        }),
-        "expected direct response card in toolEvents: {tool_events:?}"
-    );
-    for ev in tool_events {
-        assert!(!ev["summary"].as_str().unwrap_or("").contains("0단계"));
-    }
-    assert!(
-        backup_log.exists(),
-        "backup codex binary must have been invoked"
+        !backup_log.exists(),
+        "cross-provider backup codex binary must not be invoked"
     );
     assert!(
         !agy_failover_marker.exists(),

@@ -73,6 +73,10 @@ provider_cmd_fn_indicators = (
 gate_tokens = (
     "enforce_stop_policy(",
     "enforce_stop_with_input(",
+    "enforce_provider_policy(",
+    "enforce_provider_policy_with_stop(",
+    "enforce_af_start_policy(",
+    "enforce_af_start_policy_with_stop(",
     "effective_policy(",
 )
 

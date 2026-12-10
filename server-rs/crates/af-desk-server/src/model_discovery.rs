@@ -778,6 +778,7 @@ impl ModelDiscoveryCache {
         Some(efforts)
     }
 
+    #[cfg(test)]
     pub(crate) fn live_model_ids_for_provider(
         &self,
         provider: &str,
@@ -891,6 +892,7 @@ fn load_persisted_cache(data_dir: &Path) -> HashMap<String, CachedProviderModels
     parsed.providers
 }
 
+#[cfg(test)]
 fn extract_live_model_ids(entry: &CachedProviderModels) -> Option<Vec<String>> {
     if entry.status != "live" || entry.models.is_empty() {
         return None;
@@ -914,6 +916,7 @@ fn extract_live_model_ids(entry: &CachedProviderModels) -> Option<Vec<String>> {
     (!ids.is_empty()).then_some(ids)
 }
 
+#[cfg(test)]
 fn merge_unique_model_ids(target: &mut Vec<String>, incoming: Vec<String>) {
     for id in incoming {
         if !target
@@ -925,6 +928,7 @@ fn merge_unique_model_ids(target: &mut Vec<String>, incoming: Vec<String>) {
     }
 }
 
+#[cfg(test)]
 fn configured_custom_model_ids(data_dir: &Path, provider: &str) -> Vec<String> {
     let settings = af_desk_db::read_settings_json(data_dir);
     let Some(entries) = settings
@@ -946,6 +950,7 @@ fn configured_custom_model_ids(data_dir: &Path, provider: &str) -> Vec<String> {
     ids
 }
 
+#[cfg(test)]
 pub(crate) fn load_live_model_ids_from_disk(
     data_dir: &Path,
     provider: &str,
@@ -963,6 +968,7 @@ pub(crate) fn load_live_model_ids_from_disk(
     extract_live_model_ids(entry)
 }
 
+#[cfg(test)]
 pub(crate) fn is_model_supported_by_live_discovery(
     cache: Option<&ModelDiscoveryCache>,
     data_dir: &Path,
@@ -992,6 +998,7 @@ pub(crate) fn is_model_supported_by_live_discovery(
         .any(|candidate| candidate.eq_ignore_ascii_case(trimmed))
 }
 
+#[cfg(test)]
 pub(crate) fn sanitize_stale_pinned_model(
     cache: Option<&ModelDiscoveryCache>,
     data_dir: &Path,
@@ -1007,6 +1014,7 @@ pub(crate) fn sanitize_stale_pinned_model(
     }
 }
 
+#[cfg(test)]
 fn extract_rejected_model_from_error(err_message: &str) -> Option<String> {
     let idx = err_message.find('\'')?;
     let rest = &err_message[idx + 1..];
@@ -1016,6 +1024,7 @@ fn extract_rejected_model_from_error(err_message: &str) -> Option<String> {
         .then(|| candidate.to_string())
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_codex_unsupported_model_fallback(
     cache: Option<&ModelDiscoveryCache>,
     data_dir: &Path,
