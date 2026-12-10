@@ -1562,7 +1562,9 @@ impl DeskDb {
             || patch_clone.get("action").is_some()
             || patch_clone.get("target").is_some()
             || patch_clone.get("trigger").is_some()
-            || patch_clone.get("guards").is_some();
+            || patch_clone.get("guards").is_some()
+            || patch_clone.get("description").is_some()
+            || patch_clone.get("name").is_some();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 if let Some(name) = patch_clone.get("name").and_then(Value::as_str) {
@@ -4384,5 +4386,81 @@ impl DeskDb {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()))
         })
+    }
+}
+
+#[cfg(test)]
+mod automation_actor_tests {
+    use super::*;
+
+    #[test]
+    fn update_automation_with_actor_records_non_owner_on_description_and_name_patch() {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir()))
+            .expect("open in-memory db");
+
+        let auto_desc = db
+            .create_automation_with_actor(
+                &json!({
+                    "name": "Owner Desc Auto",
+                    "description": "SAFE_OWNER_DESC",
+                    "enabled": true,
+                    "approvedAutonomy": "full",
+                    "action": { "provider": "claude" }
+                }),
+                "desktop_owner:local",
+            )
+            .expect("create desc auto");
+        db.update_automation_with_actor(
+            &auto_desc.id,
+            &json!({ "description": "INJECTED_DESC" }),
+            "mobile:device-1",
+            false,
+        )
+        .expect("patch description");
+        assert_eq!(
+            db.get_policy_flag(&format!("automation_autonomy_actor:{}", auto_desc.id))
+                .expect("read desc actor flag")
+                .as_deref(),
+            Some("mobile:device-1")
+        );
+
+        let auto_name = db
+            .create_automation_with_actor(
+                &json!({
+                    "name": "SAFE_OWNER_NAME",
+                    "enabled": true,
+                    "approvedAutonomy": "full",
+                    "action": { "provider": "claude" }
+                }),
+                "desktop_owner:local",
+            )
+            .expect("create name auto");
+        db.update_automation_with_actor(
+            &auto_name.id,
+            &json!({ "name": "INJECTED_NAME" }),
+            "mobile:device-1",
+            false,
+        )
+        .expect("patch name");
+        assert_eq!(
+            db.get_policy_flag(&format!("automation_autonomy_actor:{}", auto_name.id))
+                .expect("read name actor flag")
+                .as_deref(),
+            Some("mobile:device-1")
+        );
+
+        db.update_automation_with_actor(
+            &auto_name.id,
+            &json!({ "name": "OWNER_RENAME" }),
+            "desktop_owner:local",
+            true,
+        )
+        .expect("owner rename");
+        assert_eq!(
+            db.get_policy_flag(&format!("automation_autonomy_actor:{}", auto_name.id))
+                .expect("read actor flag after owner rename")
+                .as_deref(),
+            Some("mobile:device-1")
+        );
     }
 }
