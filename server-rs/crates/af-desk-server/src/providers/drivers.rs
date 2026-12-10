@@ -14,6 +14,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
+use crate::agent_instructions::{
+    AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER, TOKEN_SAVER_SECTION_HEADER,
+};
 use crate::agy_account::resolve_user_home_dir;
 use crate::agy_acp::{AcpTurnRequest, run_agy_acp_turn};
 use crate::providers::claude::{
@@ -1271,11 +1274,26 @@ pub fn frame_prompt(
         formatted.push_str(handoff_context);
         formatted.push_str("\n\n");
     }
-    if !formatted.is_empty() && !prompt.starts_with("[Turn Context]\n") {
+    if !formatted.is_empty() && !starts_with_host_turn_section(prompt) {
         formatted.push_str("[User Message]\n");
     }
     formatted.push_str(prompt);
     formatted
+}
+
+const HOST_TURN_SECTION_HEADERS: [&str; 4] = [
+    "[Turn Context]",
+    TOKEN_SAVER_SECTION_HEADER,
+    AUTO_SKILLS_SECTION_HEADER,
+    AUTO_SKILLS_REMINDER_HEADER,
+];
+
+fn starts_with_host_turn_section(prompt: &str) -> bool {
+    HOST_TURN_SECTION_HEADERS.iter().any(|header| {
+        prompt
+            .strip_prefix(header)
+            .is_some_and(|rest| rest.starts_with('\n'))
+    })
 }
 
 pub(crate) fn is_safe_effort_token(s: &str) -> bool {
