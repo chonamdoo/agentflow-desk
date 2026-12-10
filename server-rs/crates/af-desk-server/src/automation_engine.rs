@@ -1051,45 +1051,6 @@ fn resolve_automation_provider(auto: &AutomationRecord, settings: &Value) -> Str
         })
 }
 
-fn automation_elevation_grant(
-    auto: &AutomationRecord,
-    actor_grant: af_protocol::policy::ElevationGrant,
-) -> af_protocol::policy::ElevationGrant {
-    if actor_grant != af_protocol::policy::ElevationGrant::Owner {
-        actor_grant
-    } else if auto.approved_autonomy.is_some() {
-        af_protocol::policy::ElevationGrant::RequestBody
-    } else {
-        af_protocol::policy::ElevationGrant::Absent
-    }
-}
-
-fn build_automation_autonomy_input(
-    auto: &AutomationRecord,
-    settings: &Value,
-    actor_grant: af_protocol::policy::ElevationGrant,
-    resolved_provider: &str,
-    requested_model: Option<&str>,
-) -> (
-    af_protocol::policy::AutonomyInput,
-    af_protocol::policy::ElevationGrant,
-) {
-    let grant = automation_elevation_grant(auto, actor_grant);
-    let requested =
-        af_protocol::policy::AutonomyLevel::from_str_lossy(auto.approved_autonomy.as_deref())
-            .unwrap_or(af_protocol::policy::AutonomyLevel::Supervised);
-    let is_blackbox =
-        crate::policy_shadow::is_blackbox_model(settings, resolved_provider, requested_model);
-    let mut input = crate::policy_shadow::autonomy_input_for_kind(
-        crate::policy_shadow::ExecutionAutonomyKind::Automation,
-        settings,
-        grant,
-        is_blackbox,
-    );
-    input.requested = requested;
-    (input, grant)
-}
-
 pub async fn execute_manual_automation_run(
     runtime: &AutomationRuntime,
     automation_id: &str,
@@ -1166,13 +1127,15 @@ pub async fn execute_manual_automation_run(
                 let resolved_provider = resolve_automation_provider(&auto, &settings);
                 let requested_model = jstr(&auto.action, "model").map(ToString::to_string);
                 let requested_account = jstr(&auto.action, "accountId").map(ToString::to_string);
-                let (auto_autonomy_input, auto_grant) = build_automation_autonomy_input(
-                    &auto,
-                    &settings,
-                    actor_grant,
-                    &resolved_provider,
-                    requested_model.as_deref(),
-                );
+                let (auto_autonomy_input, auto_grant) =
+                    crate::policy_shadow::build_automation_autonomy_input(
+                        db,
+                        &settings,
+                        &auto,
+                        actor_grant,
+                        &resolved_provider,
+                        requested_model.as_deref(),
+                    );
                 let policy_enforced = match crate::policy_shadow::enforce_provider_policy(
                     crate::policy_shadow::ProviderPolicyParams {
                         db,
@@ -1342,7 +1305,7 @@ pub async fn execute_automation_run(
             trigger_context,
             slot_work_key,
             check_overlap: false,
-            actor_grant: af_protocol::policy::ElevationGrant::Absent,
+            actor_grant: af_protocol::policy::ElevationGrant::Owner,
         },
     )
     .await
@@ -1378,13 +1341,15 @@ async fn execute_automation_run_inner(
         let resolved_provider = resolve_automation_provider(&auto, &settings);
         let requested_model = jstr(&auto.action, "model").map(ToString::to_string);
         let requested_account = jstr(&auto.action, "accountId").map(ToString::to_string);
-        let (auto_autonomy_input, auto_grant) = build_automation_autonomy_input(
-            &auto,
-            &settings,
-            actor_grant,
-            &resolved_provider,
-            requested_model.as_deref(),
-        );
+        let (auto_autonomy_input, auto_grant) =
+            crate::policy_shadow::build_automation_autonomy_input(
+                &db,
+                &settings,
+                &auto,
+                actor_grant,
+                &resolved_provider,
+                requested_model.as_deref(),
+            );
         let policy_enforced = match crate::policy_shadow::enforce_provider_policy(
             crate::policy_shadow::ProviderPolicyParams {
                 db: &db,
@@ -1544,7 +1509,7 @@ async fn execute_automation_run_inner(
         session_id,
     );
 
-    crate::session_runner::spawn_session_turn_with_grant(
+    crate::session_runner::spawn_session_turn_with_provenance(
         SpawnTurnParams {
             db: Arc::clone(&runtime.db),
             state: Arc::clone(&runtime.state),
@@ -1558,7 +1523,7 @@ async fn execute_automation_run_inner(
             is_queued_recovery: false,
             turn_wake: None,
         },
-        ready.elevation_grant,
+        crate::policy_shadow::TurnProvenance::unattended(ready.elevation_grant),
     );
 
     tokio::spawn(async move {

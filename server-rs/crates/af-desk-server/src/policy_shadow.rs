@@ -116,6 +116,13 @@ const EXECUTION_AUTONOMY_DEFAULTS: &[ExecutionAutonomyDefaults] = &[
     },
 ];
 
+const NARROWEST_EXECUTION_AUTONOMY_DEFAULT: ExecutionAutonomyDefaults = ExecutionAutonomyDefaults {
+    kind: ExecutionAutonomyKind::Routine,
+    default_requested: AutonomyLevel::ReadOnly,
+    default_shape_cap: AutonomyLevel::ReadOnly,
+    default_attended: false,
+};
+
 pub fn autonomy_input_for_kind(
     kind: ExecutionAutonomyKind,
     settings: &Value,
@@ -125,7 +132,7 @@ pub fn autonomy_input_for_kind(
     let entry = EXECUTION_AUTONOMY_DEFAULTS
         .iter()
         .find(|row| row.kind == kind)
-        .unwrap_or(&EXECUTION_AUTONOMY_DEFAULTS[0]);
+        .unwrap_or(&NARROWEST_EXECUTION_AUTONOMY_DEFAULT);
     AutonomyInput {
         requested: entry.default_requested,
         owner_cap: read_owner_cap_level(settings),
@@ -135,6 +142,56 @@ pub fn autonomy_input_for_kind(
         grant,
         attended: entry.default_attended,
         is_blackbox,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnProvenance {
+    pub grant: ElevationGrant,
+    pub attended: bool,
+}
+
+impl TurnProvenance {
+    pub fn for_actor(actor: &str) -> Self {
+        let trimmed = actor.trim();
+        let grant = elevation_grant_for_actor(trimmed);
+        let attended = !trimmed.starts_with("bot:")
+            && !trimmed.starts_with("system:")
+            && !trimmed.starts_with("session:");
+        Self { grant, attended }
+    }
+
+    pub const fn unattended(grant: ElevationGrant) -> Self {
+        Self {
+            grant,
+            attended: false,
+        }
+    }
+
+    pub const fn narrowest() -> Self {
+        Self {
+            grant: ElevationGrant::Absent,
+            attended: false,
+        }
+    }
+
+    pub fn encode(self) -> String {
+        format!(
+            "{}:{}",
+            elevation_grant_as_str(self.grant),
+            if self.attended { "1" } else { "0" }
+        )
+    }
+
+    pub fn decode(raw: &str) -> Option<Self> {
+        let (grant_str, attended_str) = raw.split_once(':')?;
+        let grant = elevation_grant_from_str(Some(grant_str))?;
+        let attended = match attended_str {
+            "1" => true,
+            "0" => false,
+            _ => return None,
+        };
+        Some(Self { grant, attended })
     }
 }
 
@@ -185,18 +242,30 @@ pub fn read_owner_cap_level(settings: &Value) -> AutonomyLevel {
 
 pub fn read_unattended_cap_level(settings: &Value) -> AutonomyLevel {
     AutonomyLevel::from_str_lossy(read_unattended_autonomy_cap(settings))
-        .unwrap_or(AutonomyLevel::Supervised)
+        .unwrap_or(AutonomyLevel::Full)
+}
+
+pub fn resolve_model_for_blackbox(
+    settings: &Value,
+    provider: &str,
+    model: Option<&str>,
+) -> Option<String> {
+    let norm_provider = normalize_provider_key(provider);
+    normalize_requested_model(model).or_else(|| {
+        read_provider_default_model(settings, &norm_provider)
+            .and_then(|m| normalize_requested_model(Some(&m)))
+    })
 }
 
 pub fn is_blackbox_model(settings: &Value, provider: &str, model: Option<&str>) -> bool {
-    let Some(clean_model) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(clean_model) = resolve_model_for_blackbox(settings, provider, model) else {
         return false;
     };
     let norm_provider = normalize_provider_key(provider);
     let qualified = format!("{norm_provider}:{clean_model}");
     read_blackbox_models(settings).iter().any(|entry| {
         let trimmed = entry.trim();
-        trimmed.eq_ignore_ascii_case(clean_model) || trimmed.eq_ignore_ascii_case(&qualified)
+        trimmed.eq_ignore_ascii_case(&clean_model) || trimmed.eq_ignore_ascii_case(&qualified)
     })
 }
 
@@ -231,32 +300,193 @@ pub fn is_blackbox_session_fields(
         || is_blackbox_model(settings, provider, model)
 }
 
+const AUTOMATION_AUTONOMY_ACTOR_PREFIX: &str = "automation_autonomy_actor:";
+const BOT_WRITE_MODE_ACTOR_PREFIX: &str = "bot_write_mode_actor:";
+const QUEUED_TURN_PROVENANCE_PREFIX: &str = "queued_turn_prov:";
+
+pub fn record_automation_autonomy_actor(db: &DeskDb, automation_id: &str, actor: &str) {
+    let key = format!("{AUTOMATION_AUTONOMY_ACTOR_PREFIX}{automation_id}");
+    let _ = db.set_policy_flag(&key, actor.trim());
+}
+
+pub fn automation_stored_elevation_grant(db: &DeskDb, automation_id: &str) -> ElevationGrant {
+    let key = format!("{AUTOMATION_AUTONOMY_ACTOR_PREFIX}{automation_id}");
+    match db.get_policy_flag(&key).ok().flatten() {
+        Some(actor) => elevation_grant_for_actor(&actor),
+        None => ElevationGrant::Owner,
+    }
+}
+
+pub fn build_automation_autonomy_input(
+    db: &DeskDb,
+    settings: &Value,
+    auto: &af_desk_db::AutomationRecord,
+    caller_grant: ElevationGrant,
+    resolved_provider: &str,
+    requested_model: Option<&str>,
+) -> (AutonomyInput, ElevationGrant) {
+    let stored_grant = automation_stored_elevation_grant(db, &auto.id);
+    let grant = narrow_elevation_grant(stored_grant, caller_grant);
+    let requested = AutonomyLevel::from_str_lossy(auto.approved_autonomy.as_deref())
+        .unwrap_or(AutonomyLevel::Supervised);
+    let is_blackbox = is_blackbox_model(settings, resolved_provider, requested_model);
+    let mut input = autonomy_input_for_kind(
+        ExecutionAutonomyKind::Automation,
+        settings,
+        grant,
+        is_blackbox,
+    );
+    input.requested = requested;
+    (input, grant)
+}
+
+pub fn record_bot_write_mode_actor(db: &DeskDb, bot_id: &str, actor: &str) {
+    let key = format!("{BOT_WRITE_MODE_ACTOR_PREFIX}{bot_id}");
+    let _ = db.set_policy_flag(&key, actor.trim());
+}
+
+pub fn bot_write_mode_elevation_grant(db: &DeskDb, bot_id: &str) -> ElevationGrant {
+    let key = format!("{BOT_WRITE_MODE_ACTOR_PREFIX}{bot_id}");
+    match db.get_policy_flag(&key).ok().flatten() {
+        Some(actor) => elevation_grant_for_actor(&actor),
+        None => ElevationGrant::Owner,
+    }
+}
+
+pub const fn permission_policy_to_autonomy_level(
+    policy: crate::session_runner::TurnPermissionPolicy,
+) -> AutonomyLevel {
+    use crate::session_runner::TurnPermissionPolicy;
+    match policy {
+        TurnPermissionPolicy::FullBypass => AutonomyLevel::Full,
+        TurnPermissionPolicy::WorkspaceAutoEdit | TurnPermissionPolicy::BotWorkspaceWrite => {
+            AutonomyLevel::WorkspaceAuto
+        }
+        TurnPermissionPolicy::Supervised => AutonomyLevel::Supervised,
+        TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::UnattendedReject => {
+            AutonomyLevel::ReadOnly
+        }
+    }
+}
+
+pub struct BotRoomAutonomyParams<'a> {
+    pub db: &'a DeskDb,
+    pub settings: &'a Value,
+    pub bot_id: &'a str,
+    pub provider: &'a str,
+    pub model: Option<&'a str>,
+    pub permission_policy: crate::session_runner::TurnPermissionPolicy,
+    pub parent_policy: Option<crate::session_runner::TurnPermissionPolicy>,
+    pub attended: bool,
+    pub caller_grant: ElevationGrant,
+}
+
+pub fn build_bot_or_room_autonomy_input(params: BotRoomAutonomyParams<'_>) -> AutonomyInput {
+    let requested = permission_policy_to_autonomy_level(params.permission_policy);
+    let parent_cap = params
+        .parent_policy
+        .map(permission_policy_to_autonomy_level)
+        .unwrap_or(AutonomyLevel::Full);
+    let stored_grant = bot_write_mode_elevation_grant(params.db, params.bot_id);
+    let grant = narrow_elevation_grant(stored_grant, params.caller_grant);
+    AutonomyInput {
+        requested,
+        owner_cap: read_owner_cap_level(params.settings),
+        unattended_cap: read_unattended_cap_level(params.settings),
+        shape_cap: requested,
+        parent_cap,
+        grant,
+        attended: params.attended,
+        is_blackbox: is_blackbox_model(params.settings, params.provider, params.model),
+    }
+}
+
+pub fn park_queued_turn_provenance_db(
+    db: &DeskDb,
+    session_id: &str,
+    turn_id: &str,
+    provenance: TurnProvenance,
+) {
+    let key = format!("{QUEUED_TURN_PROVENANCE_PREFIX}{session_id}:{turn_id}");
+    let _ = db.set_policy_flag(&key, &provenance.encode());
+}
+
+pub fn take_queued_turn_provenance_db(
+    db: &DeskDb,
+    session_id: &str,
+    turn_id: &str,
+) -> Option<TurnProvenance> {
+    let key = format!("{QUEUED_TURN_PROVENANCE_PREFIX}{session_id}:{turn_id}");
+    let raw = db.get_policy_flag(&key).ok().flatten();
+    let _ = db.delete_policy_flag(&key);
+    raw.as_deref().and_then(TurnProvenance::decode)
+}
+
+pub fn clear_queued_turn_provenance_db(db: &DeskDb, session_id: &str) {
+    let prefix = format!("{QUEUED_TURN_PROVENANCE_PREFIX}{session_id}:");
+    let _ = db.delete_policy_flags_by_prefix(&prefix);
+}
+
+pub fn is_unattended_session_on_db(db: &DeskDb, session: &SessionRecord) -> bool {
+    crate::session_runner::is_unattended_session(session)
+        || db
+            .find_automation_id_for_session(&session.id)
+            .ok()
+            .flatten()
+            .is_some()
+}
+
+fn automation_id_for_session_on_db(db: &DeskDb, session: &SessionRecord) -> Option<String> {
+    session
+        .started_by
+        .get("automationId")
+        .or_else(|| session.started_by.get("automation_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            db.find_automation_id_for_session(&session.id)
+                .ok()
+                .flatten()
+        })
+}
+
+pub fn session_stored_elevation_grant_on_db(
+    db: &DeskDb,
+    session: &SessionRecord,
+) -> ElevationGrant {
+    let stored = session
+        .start_meta
+        .as_ref()
+        .and_then(|meta| meta.get("elevationGrant"))
+        .and_then(Value::as_str);
+    if let Some(parsed) = elevation_grant_from_str(stored) {
+        return parsed;
+    }
+    if let Some(auto_id) = automation_id_for_session_on_db(db, session) {
+        return automation_stored_elevation_grant(db, &auto_id);
+    }
+    if crate::session_runner::is_unattended_session(session) {
+        ElevationGrant::Absent
+    } else {
+        ElevationGrant::Owner
+    }
+}
+
 pub fn session_stored_elevation_grant(session: &SessionRecord) -> ElevationGrant {
     let stored = session
         .start_meta
         .as_ref()
         .and_then(|meta| meta.get("elevationGrant"))
         .and_then(Value::as_str);
-    let parsed = elevation_grant_from_str(stored);
+    if let Some(parsed) = elevation_grant_from_str(stored) {
+        return parsed;
+    }
     if crate::session_runner::is_unattended_session(session) {
-        match parsed {
-            Some(ElevationGrant::Owner) | None => {
-                if session
-                    .start_meta
-                    .as_ref()
-                    .and_then(|meta| meta.get("autonomyExplicit"))
-                    .and_then(Value::as_bool)
-                    == Some(true)
-                {
-                    ElevationGrant::RequestBody
-                } else {
-                    ElevationGrant::Absent
-                }
-            }
-            Some(other) => other,
-        }
+        ElevationGrant::Absent
     } else {
-        parsed.unwrap_or(ElevationGrant::Owner)
+        ElevationGrant::Owner
     }
 }
 
@@ -297,7 +527,6 @@ pub fn resolve_parent_cap_by_id(
         };
         let parent_req =
             crate::session_runner::resolve_raw_session_autonomy_on_db(db, settings, &parent);
-        let parent_default_model = read_provider_default_model(settings, &parent.provider);
         let parent_input = AutonomyInput {
             requested: AutonomyLevel::from_str_lossy(Some(&parent_req))
                 .unwrap_or(AutonomyLevel::WorkspaceAuto),
@@ -312,14 +541,14 @@ pub fn resolve_parent_cap_by_id(
                 AutonomyLevel::Full
             },
             parent_cap: AutonomyLevel::Full,
-            grant: session_stored_elevation_grant(&parent),
-            attended: !crate::session_runner::is_unattended_session(&parent),
+            grant: session_stored_elevation_grant_on_db(db, &parent),
+            attended: !is_unattended_session_on_db(db, &parent),
             is_blackbox: is_blackbox_session_fields(
                 &parent.role,
                 parent.start_meta.as_ref(),
                 settings,
                 &parent.provider,
-                parent.model.as_deref().or(parent_default_model.as_deref()),
+                parent.model.as_deref(),
             ),
         };
         let (parent_eff, _) = effective_autonomy(&parent_input);
@@ -329,20 +558,102 @@ pub fn resolve_parent_cap_by_id(
     cap
 }
 
+pub fn build_session_body_autonomy_input(
+    db: &DeskDb,
+    settings: &Value,
+    body: &Value,
+    default_role: &str,
+    actor_grant: ElevationGrant,
+    parent_id: Option<&str>,
+) -> (AutonomyInput, ElevationGrant) {
+    let role = body
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_role);
+    let plan_mode = body
+        .get("planMode")
+        .or_else(|| body.get("plan_mode"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let unattended = crate::providers::is_unattended_session_body(body);
+    let effective_grant = actor_grant;
+    let req_provider = body
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let req_model = body.get("model").and_then(Value::as_str);
+    let start_meta = body.get("startMeta").or_else(|| body.get("start_meta"));
+    let top_blackbox = body.get("blackbox").and_then(Value::as_bool) == Some(true);
+    let is_blackbox = top_blackbox
+        || is_blackbox_session_fields(role, start_meta, settings, req_provider, req_model);
+    let resolved_parent_id = parent_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            body.get("parentSessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            body.get("forkedFrom")
+                .and_then(|v| v.get("sessionId").or_else(|| v.get("session_id")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let parent_cap = resolve_parent_cap_by_id(db, settings, resolved_parent_id);
+    let requested = AutonomyLevel::from_str_lossy(body.get("autonomy").and_then(Value::as_str))
+        .unwrap_or(if unattended {
+            AutonomyLevel::Supervised
+        } else {
+            AutonomyLevel::WorkspaceAuto
+        });
+    let shape_cap = if crate::session_runner::tool_profile_for_session_role(role)
+        != crate::session_runner::ToolProfile::WriteWorker
+        || plan_mode
+    {
+        AutonomyLevel::ReadOnly
+    } else {
+        AutonomyLevel::Full
+    };
+    (
+        AutonomyInput {
+            requested,
+            owner_cap: read_owner_cap_level(settings),
+            unattended_cap: read_unattended_cap_level(settings),
+            shape_cap,
+            parent_cap,
+            grant: effective_grant,
+            attended: !unattended,
+            is_blackbox,
+        },
+        effective_grant,
+    )
+}
+
 pub fn build_session_autonomy_input(
     db: &DeskDb,
     settings: &Value,
     session: &SessionRecord,
     requested_raw: &str,
     effective_model: Option<&str>,
-    turn_grant: Option<ElevationGrant>,
+    turn_provenance: Option<TurnProvenance>,
 ) -> AutonomyInput {
-    let stored_grant = session_stored_elevation_grant(session);
-    let grant = match turn_grant {
-        Some(tg) => narrow_elevation_grant(stored_grant, tg),
+    let stored_grant = session_stored_elevation_grant_on_db(db, session);
+    let grant = match turn_provenance {
+        Some(tp) => narrow_elevation_grant(stored_grant, tp.grant),
         None => stored_grant,
     };
-    let attended = !crate::session_runner::is_unattended_session(session);
+    let session_attended = !is_unattended_session_on_db(db, session);
+    let attended = match turn_provenance {
+        Some(tp) => session_attended && tp.attended,
+        None => session_attended,
+    };
     let shape_cap = if crate::session_runner::tool_profile_for_session_role(&session.role)
         != crate::session_runner::ToolProfile::WriteWorker
         || session.plan_mode
@@ -352,15 +663,15 @@ pub fn build_session_autonomy_input(
         AutonomyLevel::Full
     };
     let parent_cap = resolve_parent_cap_by_id(db, settings, parent_session_id_of(session));
-    let default_model = read_provider_default_model(settings, &session.provider);
+    let model_for_bb = effective_model
+        .and_then(|m| normalize_requested_model(Some(m)))
+        .or_else(|| normalize_requested_model(session.model.as_deref()));
     let is_blackbox = is_blackbox_session_fields(
         &session.role,
         session.start_meta.as_ref(),
         settings,
         &session.provider,
-        effective_model
-            .or(session.model.as_deref())
-            .or(default_model.as_deref()),
+        model_for_bb.as_deref(),
     );
     AutonomyInput {
         requested: AutonomyLevel::from_str_lossy(Some(requested_raw))
@@ -380,11 +691,17 @@ pub fn evaluate_session_autonomy_on_db(
     settings: &Value,
     session: &SessionRecord,
     effective_model: Option<&str>,
-    turn_grant: Option<ElevationGrant>,
+    turn_provenance: Option<TurnProvenance>,
 ) -> (AutonomyLevel, ApprovalAskPolicy) {
     let raw = crate::session_runner::resolve_raw_session_autonomy_on_db(db, settings, session);
-    let input =
-        build_session_autonomy_input(db, settings, session, &raw, effective_model, turn_grant);
+    let input = build_session_autonomy_input(
+        db,
+        settings,
+        session,
+        &raw,
+        effective_model,
+        turn_provenance,
+    );
     effective_autonomy(&input)
 }
 
@@ -1560,6 +1877,9 @@ pub async fn activate_estop_and_sweep(
                     first_err.get_or_insert(err);
                 }
             }
+        }
+        for id in &touched_ids {
+            clear_queued_turn_provenance_db(d, id);
         }
         if let Err(err) = d.cancel_active_automation_runs_for_estop() {
             first_err.get_or_insert(err);

@@ -1112,6 +1112,7 @@ struct BotTurnModelOverride {
     extra_readable_dirs: Vec<PathBuf>,
     file_sink: Option<FileEvidenceSink>,
     pinned_skill: Option<(String, String)>,
+    elevation_grant: af_protocol::policy::ElevationGrant,
 }
 
 impl Default for BotTurnModelOverride {
@@ -1126,6 +1127,7 @@ impl Default for BotTurnModelOverride {
             extra_readable_dirs: Vec::new(),
             file_sink: None,
             pinned_skill: None,
+            elevation_grant: af_protocol::policy::ElevationGrant::Owner,
         }
     }
 }
@@ -1138,6 +1140,7 @@ pub struct BotChatTurn {
     pub(crate) attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
     pub(crate) file_sink: FileEvidenceSink,
     pub(crate) pinned_skill: Option<(String, String)>,
+    pub(crate) elevation_grant: af_protocol::policy::ElevationGrant,
     direct_cwd: Option<PathBuf>,
     bot: Value,
     pub(crate) conversation_id: String,
@@ -1205,6 +1208,7 @@ impl BotChatTurn {
             origin: self.origin.clone(),
             ticket: None,
             readonly_mcp_budget: self.readonly_mcp_budget.clone(),
+            elevation_grant: self.elevation_grant,
         }
     }
 }
@@ -1288,6 +1292,12 @@ pub fn prepare_bot_chat_turn_with_registry(
     } else {
         None
     };
+    let elevation_grant = match origin {
+        BotChatOrigin::Routine => af_protocol::policy::ElevationGrant::Absent,
+        BotChatOrigin::Direct | BotChatOrigin::Session { .. } => {
+            af_protocol::policy::ElevationGrant::Owner
+        }
+    };
     let turn = BotChatTurn {
         model_selection: None,
         subscription_only: true,
@@ -1296,6 +1306,7 @@ pub fn prepare_bot_chat_turn_with_registry(
         attachments: Vec::new(),
         file_sink: FileEvidenceSink::default(),
         pinned_skill: None,
+        elevation_grant,
         direct_cwd,
         bot,
         conversation_id: result["conversationId"]
@@ -2071,6 +2082,7 @@ struct BotCliTurn {
     cwd_kind: BotCwdKind,
     project_read_dir: Option<PathBuf>,
     file_sink: Option<FileEvidenceSink>,
+    elevation_grant: af_protocol::policy::ElevationGrant,
 }
 
 impl Drop for BotCliTurn {
@@ -2419,6 +2431,7 @@ struct BotCliSpec<'a> {
     attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
     extra_readable_dirs: Vec<PathBuf>,
     file_sink: Option<FileEvidenceSink>,
+    elevation_grant: af_protocol::policy::ElevationGrant,
 }
 
 impl BotCliTurn {
@@ -2521,6 +2534,7 @@ impl BotCliTurn {
             project_read_dir,
             file_sink: spec.file_sink,
             cwd_kind,
+            elevation_grant: spec.elevation_grant,
         })
     }
 
@@ -2542,6 +2556,7 @@ impl BotCliTurn {
         let extra_readable_dirs = model_override.extra_readable_dirs;
         let file_sink = model_override.file_sink;
         let pinned_skill = model_override.pinned_skill;
+        let caller_grant = model_override.elevation_grant;
         let has_explicit_selection = selection.is_some();
         let explicit_subscription = has_explicit_selection && model_override.subscription_only;
         let policy_data_dir = runtime.data_dir.clone();
@@ -2564,10 +2579,12 @@ impl BotCliTurn {
                     }
                 };
                 let policy_settings = af_desk_db::read_settings_json(&policy_data_dir);
+                let stored_grant =
+                    crate::policy_shadow::bot_write_mode_elevation_grant(db, &bot_id_for_db);
                 let bot_autonomy = crate::policy_shadow::autonomy_input_for_kind(
                     crate::policy_shadow::ExecutionAutonomyKind::BotTurn,
                     &policy_settings,
-                    af_protocol::policy::ElevationGrant::Owner,
+                    crate::policy_shadow::narrow_elevation_grant(stored_grant, caller_grant),
                     crate::policy_shadow::is_blackbox_model(
                         &policy_settings,
                         &provider,
@@ -2646,6 +2663,7 @@ impl BotCliTurn {
                 attachments,
                 extra_readable_dirs,
                 file_sink,
+                elevation_grant: caller_grant,
             },
         )
         .await
@@ -2692,6 +2710,7 @@ impl BotCliTurn {
                 extra_readable_dirs,
                 file_sink: Some(Arc::clone(&turn.file_sink)),
                 pinned_skill: turn.pinned_skill.clone(),
+                elevation_grant: turn.elevation_grant,
             },
         )
         .await
@@ -2719,6 +2738,7 @@ impl BotCliTurn {
                 extra_readable_dirs,
                 file_sink: Some(Arc::clone(&turn.file_sink)),
                 pinned_skill: turn.pinned_skill.clone(),
+                elevation_grant: turn.elevation_grant,
             },
         )
         .await
@@ -2923,50 +2943,30 @@ impl BotCliTurn {
                 | crate::providers::BotTurnContext::DeepDrillPass2
                 | crate::providers::BotTurnContext::Subagent
         );
-        let bot_requested = match turn.permission.policy() {
-            TurnPermissionPolicy::BotWorkspaceWrite | TurnPermissionPolicy::WorkspaceAutoEdit => {
-                af_protocol::policy::AutonomyLevel::WorkspaceAuto
-            }
-            TurnPermissionPolicy::FullBypass => af_protocol::policy::AutonomyLevel::Full,
-            TurnPermissionPolicy::Supervised => af_protocol::policy::AutonomyLevel::Supervised,
-            TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::UnattendedReject => {
-                af_protocol::policy::AutonomyLevel::ReadOnly
-            }
-        };
-        let bot_parent_cap = match pass.pass_context {
+        let parent_policy = match pass.pass_context {
             crate::providers::BotTurnContext::Session {
                 session_permission, ..
-            } => match session_permission.policy() {
-                TurnPermissionPolicy::FullBypass => af_protocol::policy::AutonomyLevel::Full,
-                TurnPermissionPolicy::WorkspaceAutoEdit
-                | TurnPermissionPolicy::BotWorkspaceWrite => {
-                    af_protocol::policy::AutonomyLevel::WorkspaceAuto
-                }
-                TurnPermissionPolicy::Supervised => af_protocol::policy::AutonomyLevel::Supervised,
-                TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::UnattendedReject => {
-                    af_protocol::policy::AutonomyLevel::ReadOnly
-                }
-            },
-            _ => af_protocol::policy::AutonomyLevel::Full,
+            } => Some(session_permission.policy()),
+            _ => None,
         };
-        let bot_autonomy_input = af_protocol::policy::AutonomyInput {
-            requested: bot_requested,
-            owner_cap: crate::policy_shadow::read_owner_cap_level(&bot_settings),
-            unattended_cap: crate::policy_shadow::read_unattended_cap_level(&bot_settings),
-            shape_cap: bot_requested,
-            parent_cap: bot_parent_cap,
-            grant: if bot_attended {
-                af_protocol::policy::ElevationGrant::Owner
-            } else {
-                af_protocol::policy::ElevationGrant::Absent
-            },
-            attended: bot_attended,
-            is_blackbox: crate::policy_shadow::is_blackbox_model(
-                &bot_settings,
-                &self.provider,
-                effective_model,
-            ),
+        let caller_grant = if bot_attended {
+            self.elevation_grant
+        } else {
+            af_protocol::policy::ElevationGrant::Absent
         };
+        let bot_autonomy_input = crate::policy_shadow::build_bot_or_room_autonomy_input(
+            crate::policy_shadow::BotRoomAutonomyParams {
+                db: &cancel_ctx.runtime.db,
+                settings: &bot_settings,
+                bot_id: &self.bot_id,
+                provider: &self.provider,
+                model: effective_model,
+                permission_policy: turn.permission.policy(),
+                parent_policy,
+                attended: bot_attended,
+                caller_grant,
+            },
+        );
         let (enforced_bot_autonomy, enforced_bot_ask) =
             af_protocol::policy::effective_autonomy(&bot_autonomy_input);
         turn.permission = turn
@@ -3717,6 +3717,7 @@ async fn run_delegated_bot_turn(
             readonly_mcp_budget: host_turn.readonly_mcp_budget.clone(),
             attachments: host_turn.attachments.clone(),
             extra_readable_dirs,
+            elevation_grant: af_protocol::policy::ElevationGrant::Absent,
             ..BotTurnModelOverride::default()
         },
     )
@@ -5293,6 +5294,7 @@ async fn resolve_cli_for_slot(
             attachments: turn.attachments.clone(),
             extra_readable_dirs,
             file_sink: Some(Arc::clone(&turn.file_sink)),
+            elevation_grant: turn.elevation_grant,
         },
     )
     .await
@@ -5523,13 +5525,16 @@ async fn run_pass_with_failover_and_evidence(
         let policy_model = primary_cli.model.clone();
         let policy_primary_acc = effective_failed_account.clone();
         let policy_backup_acc = backup_acc_id.clone();
+        let policy_grant = turn.elevation_grant;
         let backup_policy = run_db(&runtime.db, move |db| {
             let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &policy_bot_id);
             let settings = af_desk_db::read_settings_json(&policy_data_dir);
+            let stored_grant =
+                crate::policy_shadow::bot_write_mode_elevation_grant(db, &policy_bot_id);
             let autonomy = crate::policy_shadow::autonomy_input_for_kind(
                 crate::policy_shadow::ExecutionAutonomyKind::BotTurn,
                 &settings,
-                af_protocol::policy::ElevationGrant::Owner,
+                crate::policy_shadow::narrow_elevation_grant(stored_grant, policy_grant),
                 crate::policy_shadow::is_blackbox_model(
                     &settings,
                     &policy_provider,
@@ -5889,14 +5894,22 @@ async fn run_single_subagent_task(
                     let policy_model = used_model.clone();
                     let policy_primary_acc = eff.clone();
                     let policy_backup_acc = backup_acc_id.clone();
+                    let policy_grant = turn.elevation_grant;
                     let backup_policy = run_db(&runtime.db, move |db| {
                         let bot_paused =
                             crate::policy_shadow::is_bot_scope_paused(db, &policy_bot_id);
                         let settings = af_desk_db::read_settings_json(&policy_data_dir);
+                        let stored_grant = crate::policy_shadow::bot_write_mode_elevation_grant(
+                            db,
+                            &policy_bot_id,
+                        );
                         let autonomy = crate::policy_shadow::autonomy_input_for_kind(
                             crate::policy_shadow::ExecutionAutonomyKind::BotTurn,
                             &settings,
-                            af_protocol::policy::ElevationGrant::Owner,
+                            crate::policy_shadow::narrow_elevation_grant(
+                                stored_grant,
+                                policy_grant,
+                            ),
                             crate::policy_shadow::is_blackbox_model(
                                 &settings,
                                 &policy_provider,
@@ -6457,13 +6470,16 @@ async fn run_bot_passes(
             let policy_provider = cli.provider.clone();
             let policy_model = cli.model.clone();
             let policy_primary_acc = effective_primary.clone();
+            let policy_grant = turn.elevation_grant;
             let backup_policy = run_db(&runtime.db, move |db| {
                 let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &policy_bot_id);
                 let settings = af_desk_db::read_settings_json(&policy_data_dir);
+                let stored_grant =
+                    crate::policy_shadow::bot_write_mode_elevation_grant(db, &policy_bot_id);
                 let autonomy = crate::policy_shadow::autonomy_input_for_kind(
                     crate::policy_shadow::ExecutionAutonomyKind::BotTurn,
                     &settings,
-                    af_protocol::policy::ElevationGrant::Owner,
+                    crate::policy_shadow::narrow_elevation_grant(stored_grant, policy_grant),
                     crate::policy_shadow::is_blackbox_model(
                         &settings,
                         &policy_provider,
@@ -8264,6 +8280,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             ),
             file_sink: FileEvidenceSink::default(),
             pinned_skill: None,
+            elevation_grant: af_protocol::policy::ElevationGrant::Owner,
         };
         let target = find_direct_delegation_target(&turn, &bots).expect("no estop error");
         assert!(target.is_none());

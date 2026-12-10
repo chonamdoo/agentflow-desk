@@ -2444,6 +2444,8 @@ async fn handle_rooms_route(
                                         crate::triangulation::is_triangulation_owner_actor(
                                             ctx.actor,
                                         ),
+                                    elevation_grant:
+                                        crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
                                 },
                             );
                         }
@@ -2732,6 +2734,9 @@ async fn handle_rooms_route(
                                 owner_initiated: crate::triangulation::is_triangulation_owner_actor(
                                     ctx.actor,
                                 ),
+                                elevation_grant: crate::policy_shadow::elevation_grant_for_actor(
+                                    ctx.actor,
+                                ),
                             },
                         );
                     } else if should_spawn && is_stop_and_send && !has_members {
@@ -2849,6 +2854,9 @@ async fn handle_rooms_route(
                             deep_drill: false,
                             attachments: Vec::new(),
                             owner_initiated: crate::triangulation::is_triangulation_owner_actor(
+                                ctx.actor,
+                            ),
+                            elevation_grant: crate::policy_shadow::elevation_grant_for_actor(
                                 ctx.actor,
                             ),
                         },
@@ -3893,9 +3901,11 @@ pub async fn handle(
             let bots_root = desk_storage_root(ctx)
                 .map(|(_, canon)| canon.join("bots"))
                 .unwrap_or_else(|_| ctx.db.data_dir().unwrap_or(ctx.data_dir).join("bots"));
+            let create_actor = ctx.actor.to_string();
             let res = run_db(ctx.db, move |db| {
                 let bot = db.create_bot(&body)?;
                 if let Some(bot_id) = bot.get("botId").and_then(Value::as_str) {
+                    crate::policy_shadow::record_bot_write_mode_actor(db, bot_id, &create_actor);
                     let slug = bot.get("slug").and_then(Value::as_str).unwrap_or("");
                     let origin_template_id = bot.get("originTemplateId").and_then(Value::as_str);
                     if let Err(err) = ensure_default_skills_for_bot(
@@ -4444,11 +4454,20 @@ pub async fn handle(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            let patch_actor = ctx.actor.to_string();
+            let has_write_mode_patch = body.get("writeMode").is_some();
             let res = run_db(ctx.db, move |db| {
-                crate::bot_write_scope::with_effective_write_scope(
-                    db,
-                    db.update_bot(&bot_id, &body)?,
-                )
+                let updated = db.update_bot(&bot_id, &body)?;
+                if has_write_mode_patch
+                    && let Some(canonical_id) = updated.get("botId").and_then(Value::as_str)
+                {
+                    crate::policy_shadow::record_bot_write_mode_actor(
+                        db,
+                        canonical_id,
+                        &patch_actor,
+                    );
+                }
+                crate::bot_write_scope::with_effective_write_scope(db, updated)
             })
             .await;
             return Some(match res {
@@ -5303,6 +5322,7 @@ async fn handle_bot_subroute(
                 }
             }
             let attachments_for_turn = saved_attachments.clone();
+            let actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
                 let (payload, mut turn) =
                     prepare_bot_chat_turn(db, &bot_id, &body, BotChatOrigin::Direct)?;
@@ -5311,6 +5331,7 @@ async fn handle_bot_subroute(
                     turn.effort_override = effort_override;
                     turn.attachment_context = attachment_context;
                     turn.attachments = attachments_for_turn;
+                    turn.elevation_grant = actor_grant;
                 }
                 Ok((payload, turn))
             })

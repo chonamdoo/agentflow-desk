@@ -212,20 +212,16 @@ case "$*" in
     exit 0
     ;;
 esac
-IS_CODEX=0
-for arg in "$@"; do
-  if [ "$arg" = "exec" ]; then
-    IS_CODEX=1
-    break
-  fi
-done
-if [ "$IS_CODEX" = "1" ]; then
-  printf '%s\n' '{"type":"thread.started","thread_id":"codex-th-1"}'
-  printf '%s\n' '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"codex ok"}}'
-  printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
-else
-  printf '%s\n' '{"type":"result","result":"claude ok","session_id":"claude-s-1"}'
-fi
+case "$*" in
+  *"exec"*)
+    printf '%s\n' '{"type":"thread.started","thread_id":"codex-th-1"}'
+    printf '%s\n' '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"codex ok"}}'
+    printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+    ;;
+  *)
+    printf '%s\n' '{"type":"result","result":"claude ok","session_id":"claude-s-1"}'
+    ;;
+esac
 exit 0
 "#;
 

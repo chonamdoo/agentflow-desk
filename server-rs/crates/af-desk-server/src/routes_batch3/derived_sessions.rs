@@ -874,7 +874,6 @@ async fn run_handoff_or_review(
             "agent",
             Some("read_only"),
             false,
-            false,
         )
     {
         return Err(RouteErr::Raw(Box::new(
@@ -1132,7 +1131,7 @@ async fn run_handoff_or_review(
     let brief_clone = brief.clone();
     let host_mode_derived = ctx.host_state.current_mode();
     let data_dir_derived = ctx.data_dir.to_path_buf();
-    let derived_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
+    let derived_provenance = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
     let source_id_for_cap = source.id.clone();
     let (created, turn_info) = run_db(ctx.db, move |db| {
         let mut create_input = create_input;
@@ -1150,18 +1149,15 @@ async fn run_handoff_or_review(
             .and_then(Value::as_str)
             .map(ToString::to_string);
         let settings = af_desk_db::read_settings_json(&data_dir_derived);
-        let mut derived_autonomy = crate::policy_shadow::autonomy_input_for_kind(
-            crate::policy_shadow::ExecutionAutonomyKind::SessionTurn,
-            &settings,
-            derived_actor_grant,
-            crate::policy_shadow::is_blackbox_model(&settings, &req_provider, req_model.as_deref()),
-        );
-        derived_autonomy.requested = af_protocol::policy::AutonomyLevel::from_str_lossy(
-            create_input.get("autonomy").and_then(Value::as_str),
-        )
-        .unwrap_or(af_protocol::policy::AutonomyLevel::WorkspaceAuto);
-        derived_autonomy.parent_cap =
-            crate::policy_shadow::resolve_parent_cap_by_id(db, &settings, Some(&source_id_for_cap));
+        let (derived_autonomy, effective_grant) =
+            crate::policy_shadow::build_session_body_autonomy_input(
+                db,
+                &settings,
+                &create_input,
+                "agent",
+                derived_provenance.grant,
+                Some(&source_id_for_cap),
+            );
         let policy_enforced = crate::policy_shadow::enforce_provider_policy(
             crate::policy_shadow::ProviderPolicyParams {
                 db,
@@ -1179,16 +1175,16 @@ async fn run_handoff_or_review(
         )
         .map_err(crate::policy_shadow::stop_deny_db_error)?;
         if let Some(obj) = create_input.as_object_mut() {
-            obj.insert(
-                "autonomy".to_string(),
-                Value::String(policy_enforced.autonomy.as_str().to_string()),
-            );
+            if let Some(model) =
+                crate::policy_shadow::resolved_model_for_cli(&policy_enforced.resolved_model)
+            {
+                obj.insert("model".to_string(), Value::String(model));
+            }
             if let Some(meta) = obj.get_mut("startMeta").and_then(Value::as_object_mut) {
                 meta.insert(
                     "elevationGrant".to_string(),
                     Value::String(
-                        crate::policy_shadow::elevation_grant_as_str(derived_actor_grant)
-                            .to_string(),
+                        crate::policy_shadow::elevation_grant_as_str(effective_grant).to_string(),
                     ),
                 );
             }
@@ -1221,7 +1217,7 @@ async fn run_handoff_or_review(
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
-        crate::session_runner::spawn_session_turn_with_grant(
+        crate::session_runner::spawn_session_turn_with_provenance(
             SpawnTurnParams {
                 db: Arc::clone(ctx.db),
                 state: Arc::clone(ctx.state),
@@ -1235,7 +1231,7 @@ async fn run_handoff_or_review(
                 is_queued_recovery: false,
                 turn_wake: None,
             },
-            derived_actor_grant,
+            derived_provenance,
         );
     }
 

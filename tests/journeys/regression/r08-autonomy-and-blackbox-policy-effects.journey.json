@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "R08-autonomy-and-blackbox-policy-effects",
-  "title": "권한 축소·승격 출처·블랙박스(P2·P6·P9) 효과: 요청 본문 승격 무시, mobile:standard 권한 축소 및 설정 403, 소유자·부모 상한, 블랙박스 우회 인자 차단을 단언한다",
+  "title": "권한 축소·승격 출처·블랙박스(P2·P6·P9) 효과: 소유자 자동화 유지 및 mobile:standard 승격 차단, 설정 403, 소유자·부모 상한, 블랙박스 우회 인자 차단을 단언한다",
   "category": "regression",
   "ciBucket": "ci2",
   "tiers": [
@@ -83,7 +83,7 @@
       "id": "r8-owner-codex-auto-create",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "소유자가 요청 본문에 approvedAutonomy: full 을 담아 codex 자동화를 만든다",
+      "intent": "소유자가 approvedAutonomy: full 로 codex 자동화를 만든다",
       "api": {
         "method": "POST",
         "path": "/api/automations",
@@ -93,7 +93,7 @@
           "enabled": true,
           "approvedAutonomy": "full",
           "action": {
-            "prompt": "R8_OWNER_CODEX_AUTO_CLAMPED",
+            "prompt": "R8_OWNER_CODEX_AUTO_FULL",
             "provider": "codex"
           }
         }
@@ -106,7 +106,7 @@
       "id": "r8-owner-codex-auto-run",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "소유자가 실행해도 요청 본문 approvedAutonomy: full 은 승격 출처가 아니며 무인 상한 supervised 이하로 실행되고 codex 우회 인자가 없다",
+      "intent": "D1 효과: 소유자가 저장한 approvedAutonomy: full 자동화는 기본 unattendedCap(full) 아래에서 full 로 실행된다",
       "api": {
         "method": "POST",
         "path": "/api/automations/$VAR_CODEX_AUTO_ID/run",
@@ -122,6 +122,65 @@
           "table": "sessions",
           "where": {
             "id": "$VAR_CODEX_AUTO_SID",
+            "autonomy": "full"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ],
+      "fakeAssert": {
+        "recording": {
+          "provider": "codex",
+          "promptContains": [
+            "R8_OWNER_CODEX_AUTO_FULL"
+          ],
+          "bypassPresent": true
+        }
+      }
+    },
+    {
+      "id": "r8-mobile-codex-auto-create",
+      "tier": "T0",
+      "actor": "mobile:standard",
+      "intent": "비소유자(mobile:standard)가 기본 unattendedCap(full) 상태에서 approvedAutonomy: full 자동화를 만든다",
+      "api": {
+        "method": "POST",
+        "path": "/api/automations",
+        "expectStatus": 201,
+        "body": {
+          "name": "R08 Mobile Codex Full Auto",
+          "enabled": true,
+          "approvedAutonomy": "full",
+          "action": {
+            "prompt": "R8_MOBILE_CODEX_AUTO_CLAMPED",
+            "provider": "codex"
+          }
+        }
+      },
+      "save": {
+        "mobile_codex_auto_id": "/id"
+      }
+    },
+    {
+      "id": "r8-mobile-codex-auto-run",
+      "tier": "T0",
+      "actor": "mobile:standard",
+      "intent": "승격 출처 층 격리: unattendedCap=full 이어도 비소유자가 만든 자동화는 supervised 이하로 축소되고 codex 우회 인자가 없다",
+      "api": {
+        "method": "POST",
+        "path": "/api/automations/$VAR_MOBILE_CODEX_AUTO_ID/run",
+        "expectStatus": 200,
+        "waitTerminal": "session",
+        "body": {}
+      },
+      "save": {
+        "mobile_codex_auto_sid": "/sessionId"
+      },
+      "dbAssert": [
+        {
+          "table": "sessions",
+          "where": {
+            "id": "$VAR_MOBILE_CODEX_AUTO_SID",
             "autonomy": "supervised"
           },
           "minRows": 1,
@@ -132,7 +191,7 @@
         "recording": {
           "provider": "codex",
           "promptContains": [
-            "R8_OWNER_CODEX_AUTO_CLAMPED"
+            "R8_MOBILE_CODEX_AUTO_CLAMPED"
           ],
           "bypassPresent": false,
           "bypassFlagsNotContains": [
@@ -145,7 +204,7 @@
       "id": "r8-mobile-session-full-clamped",
       "tier": "T0",
       "actor": "mobile:standard",
-      "intent": "mobile:standard 가 full 세션 생성을 요청해도 supervised 로 축소되고 전체 우회 인자가 없다",
+      "intent": "mobile:standard 가 full 세션 생성을 요청해도 실행 시 supervised 이하로 축소되고 전체 우회 인자가 없다",
       "api": {
         "method": "POST",
         "path": "/api/sessions",
@@ -161,17 +220,6 @@
       "save": {
         "mobile_sid": "/session/id"
       },
-      "dbAssert": [
-        {
-          "table": "sessions",
-          "where": {
-            "id": "$VAR_MOBILE_SID",
-            "autonomy": "supervised"
-          },
-          "minRows": 1,
-          "maxRows": 1
-        }
-      ],
       "fakeAssert": {
         "recording": {
           "provider": "claude",
@@ -259,7 +307,7 @@
       "id": "r8-blackbox-start-meta-claude-clamped",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "P9 효과: 소유자가 blackbox 세션에 full 을 요청해도 auto 이하로 축소되고 claude 우회 인자를 넘기지 않는다",
+      "intent": "P9 효과: 소유자가 blackbox 세션에 full 을 요청해도 실행 시 auto 이하로 축소되고 claude 우회 인자를 넘기지 않는다",
       "api": {
         "method": "POST",
         "path": "/api/sessions",
@@ -278,17 +326,6 @@
       "save": {
         "blackbox_claude_sid": "/session/id"
       },
-      "dbAssert": [
-        {
-          "table": "sessions",
-          "where": {
-            "id": "$VAR_BLACKBOX_CLAUDE_SID",
-            "autonomy": "auto"
-          },
-          "minRows": 1,
-          "maxRows": 1
-        }
-      ],
       "fakeAssert": {
         "recording": {
           "provider": "claude",
@@ -298,6 +335,9 @@
           "bypassPresent": false,
           "bypassFlagsNotContains": [
             "--dangerously-skip-permissions"
+          ],
+          "sandboxFlagsContains": [
+            "--permission-mode=auto"
           ]
         }
       }
@@ -324,7 +364,7 @@
       "id": "r8-blackbox-model-codex-clamped",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "P9 효과: 블랙박스 모델(codex:gpt-5.4)로 full 세션을 요청해도 auto 이하로 축소되고 codex 우회 인자를 넘기지 않는다",
+      "intent": "P9 효과: 블랙박스 모델(codex:gpt-5.4)로 full 세션을 요청해도 실행 시 auto 이하로 축소되고 codex 우회 인자를 넘기지 않는다",
       "api": {
         "method": "POST",
         "path": "/api/sessions",
@@ -341,17 +381,6 @@
       "save": {
         "blackbox_codex_sid": "/session/id"
       },
-      "dbAssert": [
-        {
-          "table": "sessions",
-          "where": {
-            "id": "$VAR_BLACKBOX_CODEX_SID",
-            "autonomy": "auto"
-          },
-          "minRows": 1,
-          "maxRows": 1
-        }
-      ],
       "fakeAssert": {
         "recording": {
           "provider": "codex",
@@ -385,7 +414,7 @@
       "id": "r8-owner-full-clamped-by-owner-cap",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "P2 효과: 소유자가 full 세션을 요청해도 ownerCap(supervised) 이하로 축소되고 우회 인자가 없다",
+      "intent": "P2 효과: 소유자가 full 세션을 요청해도 ownerCap(supervised) 이하로 실행되고 우회 인자가 없다",
       "api": {
         "method": "POST",
         "path": "/api/sessions",
@@ -401,17 +430,6 @@
       "save": {
         "owner_cap_sid": "/session/id"
       },
-      "dbAssert": [
-        {
-          "table": "sessions",
-          "where": {
-            "id": "$VAR_OWNER_CAP_SID",
-            "autonomy": "supervised"
-          },
-          "minRows": 1,
-          "maxRows": 1
-        }
-      ],
       "fakeAssert": {
         "recording": {
           "provider": "claude",
@@ -442,6 +460,25 @@
       }
     },
     {
+      "id": "r8-supervised-parent-create",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "부모 상한 확인을 위해 supervised 부모 세션을 만든다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "body": {
+          "provider": "claude",
+          "autonomy": "supervised",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "supervised_parent_sid": "/session/id"
+      }
+    },
+    {
       "id": "r8-child-session-clamped-by-parent-cap",
       "tier": "T0",
       "actor": "clientA",
@@ -454,7 +491,7 @@
         "body": {
           "provider": "claude",
           "autonomy": "full",
-          "parentSessionId": "$VAR_OWNER_CAP_SID",
+          "parentSessionId": "$VAR_SUPERVISED_PARENT_SID",
           "text": "R8_PARENT_CAP_CHILD",
           "cwd": "$REPO_MAIN"
         }
@@ -462,17 +499,6 @@
       "save": {
         "child_sid": "/session/id"
       },
-      "dbAssert": [
-        {
-          "table": "sessions",
-          "where": {
-            "id": "$VAR_CHILD_SID",
-            "autonomy": "supervised"
-          },
-          "minRows": 1,
-          "maxRows": 1
-        }
-      ],
       "fakeAssert": {
         "recording": {
           "provider": "claude",

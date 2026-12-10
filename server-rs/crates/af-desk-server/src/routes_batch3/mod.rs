@@ -91,8 +91,6 @@ pub struct Batch3State {
     pub session_limit_retry_epochs: Mutex<HashMap<String, u64>>,
     pub queued_turn_wakes:
         Mutex<HashMap<String, HashMap<String, crate::orchestration::role_wake::TurnWake>>>,
-    pub queued_turn_grants:
-        Mutex<HashMap<String, HashMap<String, af_protocol::policy::ElevationGrant>>>,
     pub active_room_runs: Mutex<HashMap<String, ActiveRoomRunHandle>>,
     pub active_bot_turns: Mutex<ActiveBotTurnMap>,
     pub room_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -256,41 +254,6 @@ impl Batch3State {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(session_id);
-        self.queued_turn_grants
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(session_id);
-    }
-
-    pub fn park_queued_turn_grant(
-        &self,
-        session_id: &str,
-        turn_id: String,
-        grant: af_protocol::policy::ElevationGrant,
-    ) {
-        self.queued_turn_grants
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(session_id.to_string())
-            .or_default()
-            .insert(turn_id, grant);
-    }
-
-    pub fn take_queued_turn_grant(
-        &self,
-        session_id: &str,
-        turn_id: &str,
-    ) -> Option<af_protocol::policy::ElevationGrant> {
-        let mut guard = self
-            .queued_turn_grants
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let parked = guard.get_mut(session_id)?;
-        let grant = parked.remove(turn_id);
-        if parked.is_empty() {
-            guard.remove(session_id);
-        }
-        grant
     }
 
     /// Returns how many wakes are parked for `session_id`.

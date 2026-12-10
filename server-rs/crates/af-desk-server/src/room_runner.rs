@@ -83,6 +83,7 @@ pub struct RoomRunRequest {
     pub deep_drill: bool,
     pub attachments: Vec<SavedChatAttachment>,
     pub owner_initiated: bool,
+    pub elevation_grant: af_protocol::policy::ElevationGrant,
 }
 
 struct ActiveRoomRunGuard {
@@ -1652,6 +1653,7 @@ struct RoomCliRunParams<'a> {
     attachments: &'a [SavedChatAttachment],
     extra_readable_dirs: &'a [PathBuf],
     cwd_kind: crate::workspace_isolation::BotCwdKind,
+    elevation_grant: af_protocol::policy::ElevationGrant,
 }
 
 async fn persist_room_pass_usage(
@@ -1793,36 +1795,27 @@ async fn run_room_cli_pass(
             cwd_kind: params.cwd_kind,
         });
     let room_settings = af_desk_db::read_settings_json(&params.runtime.data_dir);
-    let room_requested = match turn.permission.policy() {
-        crate::session_runner::TurnPermissionPolicy::BotWorkspaceWrite
-        | crate::session_runner::TurnPermissionPolicy::WorkspaceAutoEdit => {
-            af_protocol::policy::AutonomyLevel::WorkspaceAuto
-        }
-        crate::session_runner::TurnPermissionPolicy::FullBypass => {
-            af_protocol::policy::AutonomyLevel::Full
-        }
-        crate::session_runner::TurnPermissionPolicy::Supervised => {
-            af_protocol::policy::AutonomyLevel::Supervised
-        }
-        crate::session_runner::TurnPermissionPolicy::ReadOnly
-        | crate::session_runner::TurnPermissionPolicy::UnattendedReject => {
-            af_protocol::policy::AutonomyLevel::ReadOnly
-        }
-    };
-    let room_autonomy_input = af_protocol::policy::AutonomyInput {
-        requested: room_requested,
-        owner_cap: crate::policy_shadow::read_owner_cap_level(&room_settings),
-        unattended_cap: crate::policy_shadow::read_unattended_cap_level(&room_settings),
-        shape_cap: room_requested,
-        parent_cap: af_protocol::policy::AutonomyLevel::Full,
-        grant: af_protocol::policy::ElevationGrant::Owner,
-        attended: true,
-        is_blackbox: crate::policy_shadow::is_blackbox_model(
-            &room_settings,
-            params.provider.id(),
-            params.model,
-        ),
-    };
+    let room_attended = !matches!(
+        params.turn_context,
+        BotTurnContext::DeepDrillPass1 | BotTurnContext::DeepDrillPass2
+    );
+    let room_autonomy_input = crate::policy_shadow::build_bot_or_room_autonomy_input(
+        crate::policy_shadow::BotRoomAutonomyParams {
+            db: &params.runtime.db,
+            settings: &room_settings,
+            bot_id: params.bot_id,
+            provider: params.provider.id(),
+            model: params.model,
+            permission_policy: turn.permission.policy(),
+            parent_policy: None,
+            attended: room_attended,
+            caller_grant: if room_attended {
+                params.elevation_grant
+            } else {
+                af_protocol::policy::ElevationGrant::Absent
+            },
+        },
+    );
     let (enforced_room_autonomy, enforced_room_ask) =
         af_protocol::policy::effective_autonomy(&room_autonomy_input);
     turn.permission = turn
@@ -2348,6 +2341,7 @@ struct RoomBotExecParams<'a> {
     estop_epoch: i64,
     suppress_bot_deep_drill: bool,
     attachments: &'a [SavedChatAttachment],
+    elevation_grant: af_protocol::policy::ElevationGrant,
 }
 
 async fn execute_single_room_bot_cli(
@@ -2370,6 +2364,7 @@ async fn execute_single_room_bot_cli(
         estop_epoch,
         suppress_bot_deep_drill,
         attachments,
+        elevation_grant,
     } = *exec;
     let bot_id = bot["botId"].as_str().unwrap_or_default().to_string();
     if let Err(stop) = check_room_run_allowed(
@@ -2621,6 +2616,7 @@ async fn execute_single_room_bot_cli(
                     attachments,
                     extra_readable_dirs: &extra_readable_dirs,
                     cwd_kind: room_cwd_kind,
+                    elevation_grant,
                 },
                 cancel_rx,
             )
@@ -2685,6 +2681,7 @@ async fn execute_single_room_bot_cli(
                 attachments,
                 extra_readable_dirs: &extra_readable_dirs,
                 cwd_kind: room_cwd_kind,
+                elevation_grant: af_protocol::policy::ElevationGrant::Absent,
             },
             cancel_rx,
         )
@@ -2774,6 +2771,7 @@ async fn execute_single_room_bot_cli(
                 attachments,
                 extra_readable_dirs: &extra_readable_dirs,
                 cwd_kind: room_cwd_kind,
+                elevation_grant: af_protocol::policy::ElevationGrant::Absent,
             },
             cancel_rx,
         )
@@ -3063,6 +3061,7 @@ struct RoomDeepDrillEntryParams<'a> {
     raw_prompt: &'a str,
     effective_max_hops: usize,
     estop_epoch: i64,
+    elevation_grant: af_protocol::policy::ElevationGrant,
 }
 
 enum DeepDrillEntryOutcome {
@@ -3113,14 +3112,16 @@ async fn run_room_deep_drill_entry_pass1(
     let bot_id_for_db = bot_id.clone();
     let dd_data_dir = runtime.data_dir.clone();
     let dd_host_mode = runtime.state.current_host_mode();
+    let dd_caller_grant = params.elevation_grant;
     let dd_resolved = run_db(&runtime.db, move |db| {
         let ctx = resolve_room_bot_execution_context(db, &bot_id_for_db)?;
         let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bot_id_for_db);
         let dd_settings = af_desk_db::read_settings_json(&dd_data_dir);
+        let stored_grant = crate::policy_shadow::bot_write_mode_elevation_grant(db, &bot_id_for_db);
         let dd_autonomy = crate::policy_shadow::autonomy_input_for_kind(
             crate::policy_shadow::ExecutionAutonomyKind::RoomTurn,
             &dd_settings,
-            af_protocol::policy::ElevationGrant::Owner,
+            crate::policy_shadow::narrow_elevation_grant(stored_grant, dd_caller_grant),
             crate::policy_shadow::is_blackbox_model(
                 &dd_settings,
                 &ctx.provider,
@@ -3245,6 +3246,7 @@ async fn run_room_deep_drill_entry_pass1(
             attachments: &[],
             extra_readable_dirs: &extra_readable_dirs,
             cwd_kind: room_cwd_kind,
+            elevation_grant: af_protocol::policy::ElevationGrant::Absent,
         },
         cancel_rx,
     )
@@ -3480,6 +3482,7 @@ async fn execute_room_chain(
                 raw_prompt: &initial_task_prompt,
                 effective_max_hops,
                 estop_epoch,
+                elevation_grant: req.elevation_grant,
             },
             cancel_rx,
         )
@@ -3762,6 +3765,7 @@ async fn execute_room_chain(
                 estop_epoch,
                 suppress_bot_deep_drill,
                 attachments: &req.attachments,
+                elevation_grant: req.elevation_grant,
             },
             cancel_rx,
         )
@@ -4986,6 +4990,7 @@ mod tests {
             attachments: &[],
             extra_readable_dirs: &[],
             cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
+            elevation_grant: af_protocol::policy::ElevationGrant::Owner,
         };
         let before_ms = chrono::Utc::now().timestamp_millis();
         let (_cancel_tx, mut cancel_rx) = oneshot::channel();
@@ -5100,6 +5105,7 @@ mod tests {
                 attachments: &[],
                 extra_readable_dirs: &[],
                 cwd_kind,
+                elevation_grant: af_protocol::policy::ElevationGrant::Owner,
             };
             let (_cancel_tx, mut cancel_rx) = oneshot::channel();
             let TurnExecutionResult::Failed(failure) =
@@ -5293,6 +5299,7 @@ mod tests {
             attachments: &[],
             extra_readable_dirs: &[],
             cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
+            elevation_grant: af_protocol::policy::ElevationGrant::Owner,
         };
         let (_cancel_tx, mut cancel_rx) = oneshot::channel();
         let outcome = run_room_cli_pass(&params, &mut cancel_rx).await;
@@ -5534,6 +5541,7 @@ mod tests {
             deep_drill: false,
             attachments: Vec::new(),
             owner_initiated: true,
+            elevation_grant: af_protocol::policy::ElevationGrant::Owner,
         };
         assert_eq!(
             pick_initial_bot(&standup_snap, &members, &req).as_deref(),

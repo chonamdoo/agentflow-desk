@@ -929,7 +929,9 @@ impl ClaudeAdapter {
                 }
                 TurnPermissionPolicy::BotWorkspaceWrite | TurnPermissionPolicy::ReadOnly => {}
                 TurnPermissionPolicy::Supervised => {
-                    if isolation == IsolationScope::Session {
+                    if isolation == IsolationScope::Session
+                        && !permission.rejects_interactive_prompts()
+                    {
                         inner.push("--input-format".to_string());
                         inner.push("stream-json".to_string());
                         inner.push("--permission-prompt-tool".to_string());
@@ -942,7 +944,8 @@ impl ClaudeAdapter {
         let has_mode = args
             .iter()
             .any(|arg| arg == "--permission-mode" || arg.starts_with("--permission-mode="));
-        let force_dont_ask = permission.rejects_interactive_prompts()
+        let force_dont_ask = (permission.rejects_interactive_prompts()
+            && permission.policy() != TurnPermissionPolicy::FullBypass)
             || (permission.profile() == ToolProfile::ReadOnlyExplorer
                 && matches!(
                     isolation,
@@ -1033,7 +1036,8 @@ impl ClaudeAdapter {
         );
         let framed_prompt = frame_prompt(&effective_prompt, None, handoff_context);
         let supervised_stdio = request.isolation == IsolationScope::Session
-            && request.permission.policy() == TurnPermissionPolicy::Supervised;
+            && request.permission.policy() == TurnPermissionPolicy::Supervised
+            && !request.permission.rejects_interactive_prompts();
         args.push("-p".to_string());
         args.push(framed_prompt.clone());
         args.push("--output-format".to_string());
@@ -1317,6 +1321,12 @@ impl ClaudeAdapter {
                     .permission
                     .allows_external_mcp_installs(IsolationScope::Bot)
                     && let Some(ext) = &request.external_mcp
+                    && !ext.servers.is_empty()
+                    && ext.servers.iter().all(|srv| {
+                        request
+                            .permission
+                            .allows_external_mcp_server(IsolationScope::Bot, &srv.risk_tier)
+                    })
                     && let Some(config_path) = &ext.mcp_config_path
                 {
                     args.push("--mcp-config".to_string());

@@ -2775,10 +2775,19 @@ async fn drain_next_queued_turn(
     else {
         return;
     };
-    let parked_grant = state.take_queued_turn_grant(session_id, &turn_id);
-    let effective_grant = parked_grant
-        .unwrap_or_else(|| crate::policy_shadow::session_stored_elevation_grant(&session));
-    spawn_session_turn_with_grant(
+    let db_prov = Arc::clone(db);
+    let sid_prov = session_id.to_string();
+    let tid_prov = turn_id.clone();
+    let effective_provenance = run_db(&db_prov, move |d| {
+        Ok(crate::policy_shadow::take_queued_turn_provenance_db(
+            d, &sid_prov, &tid_prov,
+        ))
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest);
+    spawn_session_turn_with_provenance(
         SpawnTurnParams {
             db: Arc::clone(db),
             state: Arc::clone(state),
@@ -2792,7 +2801,7 @@ async fn drain_next_queued_turn(
             is_queued_recovery: true,
             turn_wake: None,
         },
-        effective_grant,
+        effective_provenance,
     );
 }
 
@@ -3649,7 +3658,7 @@ async fn load_session_policy_autonomy(
     data_dir: &Path,
     session: &SessionRecord,
     effective_model: Option<&str>,
-    turn_grant: Option<af_protocol::policy::ElevationGrant>,
+    turn_provenance: Option<crate::policy_shadow::TurnProvenance>,
 ) -> (
     af_protocol::policy::AutonomyInput,
     af_protocol::policy::AutonomyLevel,
@@ -3666,62 +3675,22 @@ async fn load_session_policy_autonomy(
             &session_clone,
             &raw,
             model_clone.as_deref(),
-            turn_grant,
+            turn_provenance,
         ))
     })
     .await
-    .unwrap_or_else(|_| {
-        let settings_fb = read_settings_json(data_dir);
-        let raw = resolve_effective_session_autonomy(
-            session,
-            None,
-            None,
-            settings_fb
-                .get("autonomy")
-                .and_then(|a| a.get("default"))
-                .and_then(Value::as_str),
-        );
-        let stored_grant = crate::policy_shadow::session_stored_elevation_grant(session);
-        let grant = match turn_grant {
-            Some(tg) => crate::policy_shadow::narrow_elevation_grant(stored_grant, tg),
-            None => stored_grant,
-        };
-        af_protocol::policy::AutonomyInput {
-            requested: af_protocol::policy::AutonomyLevel::from_str_lossy(Some(&raw))
-                .unwrap_or(af_protocol::policy::AutonomyLevel::WorkspaceAuto),
-            owner_cap: crate::policy_shadow::read_owner_cap_level(&settings_fb),
-            unattended_cap: crate::policy_shadow::read_unattended_cap_level(&settings_fb),
-            shape_cap: if tool_profile_for_session_role(&session.role) != ToolProfile::WriteWorker
-                || session.plan_mode
-            {
-                af_protocol::policy::AutonomyLevel::ReadOnly
-            } else {
-                af_protocol::policy::AutonomyLevel::Full
-            },
-            parent_cap: af_protocol::policy::AutonomyLevel::Full,
-            grant,
-            attended: !is_unattended_session(session),
-            is_blackbox: crate::policy_shadow::is_blackbox_session_fields(
-                &session.role,
-                session.start_meta.as_ref(),
-                &settings_fb,
-                &session.provider,
-                effective_model.or(session.model.as_deref()),
-            ),
-        }
+    .unwrap_or(af_protocol::policy::AutonomyInput {
+        requested: af_protocol::policy::AutonomyLevel::ReadOnly,
+        owner_cap: af_protocol::policy::AutonomyLevel::ReadOnly,
+        unattended_cap: af_protocol::policy::AutonomyLevel::ReadOnly,
+        shape_cap: af_protocol::policy::AutonomyLevel::ReadOnly,
+        parent_cap: af_protocol::policy::AutonomyLevel::ReadOnly,
+        grant: af_protocol::policy::ElevationGrant::Absent,
+        attended: false,
+        is_blackbox: true,
     });
     let (autonomy, ask) = af_protocol::policy::effective_autonomy(&input);
     (input, autonomy, ask)
-}
-
-#[cfg(test)]
-async fn load_effective_session_autonomy(
-    db: &Arc<DeskDb>,
-    data_dir: &Path,
-    session: &SessionRecord,
-) -> String {
-    let (_, autonomy, _) = load_session_policy_autonomy(db, data_dir, session, None, None).await;
-    autonomy.as_str().to_string()
 }
 
 fn text_indicates_code_review(text: &str) -> bool {
@@ -5673,11 +5642,17 @@ async fn run_session_bot_handoff(
     turn: &SessionTurn<'_>,
     bot: &Value,
     task: String,
+    provenance: crate::policy_shadow::TurnProvenance,
     cancel: &mut oneshot::Receiver<()>,
 ) -> Result<(String, Option<Value>), CliTurnError> {
-    let (_, enforced_autonomy, enforced_ask) =
-        load_session_policy_autonomy(&runtime.db, &runtime.data_dir, turn.session, None, None)
-            .await;
+    let (_, enforced_autonomy, enforced_ask) = load_session_policy_autonomy(
+        &runtime.db,
+        &runtime.data_dir,
+        turn.session,
+        None,
+        Some(provenance),
+    )
+    .await;
     let session_permission =
         ResolvedPermission::from_session_policy(turn.session, enforced_autonomy, enforced_ask);
     let plan_mode = turn.session.plan_mode;
@@ -5778,6 +5753,7 @@ async fn run_session_bot_handoff(
         if let Some(turn) = &mut bot_turn {
             turn.attachments = handoff_attachments;
             turn.attachment_context = handoff_attachment_context;
+            turn.elevation_grant = provenance.grant;
             if let Some(mut sel) = selected {
                 if sel.preserve_account_if_same_provider
                     && sel.account_id.is_none()
@@ -5857,6 +5833,7 @@ async fn run_session_bot_handoff(
 async fn route_session_bot_mention(
     runtime: &BotChatRuntime,
     turn: &SessionTurn<'_>,
+    provenance: crate::policy_shadow::TurnProvenance,
     cancel: &mut oneshot::Receiver<()>,
 ) -> bool {
     if !turn.prompt.contains('@') {
@@ -5865,7 +5842,7 @@ async fn route_session_bot_mention(
     let result = match run_db(&runtime.db, DeskDb::list_bots).await {
         Ok(bots) => {
             if let Some((bot, task)) = resolve_mentioned_bot(turn.prompt, &bots) {
-                run_session_bot_handoff(runtime, turn, bot, task, cancel).await
+                run_session_bot_handoff(runtime, turn, bot, task, provenance, cancel).await
             } else if mentions_estopped_bot(turn.prompt, &bots) {
                 Err(CliTurnError::new(
                     "estop_active",
@@ -6412,6 +6389,8 @@ struct GatedSessionAttemptCtx<'a> {
     requested_model: Option<&'a str>,
     requested_account: Option<&'a str>,
     autonomy_input: af_protocol::policy::AutonomyInput,
+    expected_autonomy: af_protocol::policy::AutonomyLevel,
+    expected_ask: af_protocol::policy::ApprovalAskPolicy,
     heartbeat_interval: Duration,
     cancel_timeout: Duration,
     usage_sink: &'a UsageSnapshotSink,
@@ -6455,20 +6434,36 @@ async fn run_gated_session_turn_attempt(
                 backup_accounts: Vec::new(),
                 autonomy: gate_autonomy,
             },
-        )
-        .map(|_| ()))
+        ))
     })
     .await;
-    if let Err(err) = crate::policy_shadow::enforce_stop_run_db_result(policy_check) {
-        return match err {
-            crate::policy_shadow::StopEnforceError::Denied(reason) if !reason.is_stop_reason() => {
-                GatedSessionAttemptOutcome::Finished(Box::new(Err(CliTurnError::new(
-                    reason.as_str(),
-                    crate::policy_shadow::stop_deny_message(reason),
-                ))))
-            }
-            other => GatedSessionAttemptOutcome::PolicyDenied(other),
-        };
+    let enforced = match policy_check {
+        Ok(Ok(enforced)) => enforced,
+        Ok(Err(reason)) if !reason.is_stop_reason() => {
+            return GatedSessionAttemptOutcome::Finished(Box::new(Err(CliTurnError::new(
+                reason.as_str(),
+                crate::policy_shadow::stop_deny_message(reason),
+            ))));
+        }
+        Ok(Err(reason)) => {
+            return GatedSessionAttemptOutcome::PolicyDenied(
+                crate::policy_shadow::StopEnforceError::Denied(reason),
+            );
+        }
+        Err(err) => {
+            return GatedSessionAttemptOutcome::PolicyDenied(
+                crate::policy_shadow::StopEnforceError::StateUnavailable(err),
+            );
+        }
+    };
+    if enforced.autonomy < ctx.expected_autonomy
+        || (enforced.ask == af_protocol::policy::ApprovalAskPolicy::Reject
+            && ctx.expected_ask != af_protocol::policy::ApprovalAskPolicy::Reject)
+    {
+        return GatedSessionAttemptOutcome::Finished(Box::new(Err(CliTurnError::new(
+            "policy_changed",
+            "Execution autonomy policy tightened before provider launch.",
+        ))));
     }
     let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
     let mut acp_cancel_tx = Some(acp_cancel_tx);
@@ -6517,14 +6512,20 @@ async fn run_gated_session_turn_attempt(
 
 /// Spawns a background provider CLI task for a session turn, racing completion against cancellation and timeout.
 pub fn spawn_session_turn(params: SpawnTurnParams) {
-    let grant = crate::policy_shadow::session_stored_elevation_grant(&params.session);
-    spawn_session_turn_with_grant(params, grant);
+    let provenance = crate::policy_shadow::TurnProvenance {
+        grant: crate::policy_shadow::session_stored_elevation_grant_on_db(
+            &params.db,
+            &params.session,
+        ),
+        attended: !crate::policy_shadow::is_unattended_session_on_db(&params.db, &params.session),
+    };
+    spawn_session_turn_with_provenance(params, provenance);
 }
 
-/// Spawns a background provider CLI task for a session turn with an explicit caller elevation grant.
-pub fn spawn_session_turn_with_grant(
+/// Spawns a background provider CLI task for a session turn with explicit caller provenance.
+pub fn spawn_session_turn_with_provenance(
     mut params: SpawnTurnParams,
-    mut elevation_grant: af_protocol::policy::ElevationGrant,
+    mut provenance: crate::policy_shadow::TurnProvenance,
 ) {
     if let Err(reason) = crate::policy_shadow::enforce_stop_policy(
         &params.db,
@@ -6548,6 +6549,7 @@ pub fn spawn_session_turn_with_grant(
             );
         }
         params.state.clear_queued_turn_wakes(&params.session.id);
+        crate::policy_shadow::clear_queued_turn_provenance_db(&params.db, &params.session.id);
         let (db, realtime) = (params.db, params.realtime);
         tokio::spawn(async move { sync_db_events_and_notify(&db, &realtime).await });
         return;
@@ -6566,10 +6568,11 @@ pub fn spawn_session_turn_with_grant(
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(active) = active_guard.get(&params.session.id) {
                 if active.turn_id != params.turn_id {
-                    params.state.park_queued_turn_grant(
+                    crate::policy_shadow::park_queued_turn_provenance_db(
+                        &params.db,
                         &params.session.id,
-                        params.turn_id.clone(),
-                        elevation_grant,
+                        &params.turn_id,
+                        provenance,
                     );
                     if let Some(wake) = params.turn_wake.take() {
                         params.state.park_queued_turn_wake(
@@ -6586,17 +6589,20 @@ pub fn spawn_session_turn_with_grant(
             .db
             .next_queued_session_turn_with_attachments(&params.session.id)
         {
-            params.state.park_queued_turn_grant(
-                &params.session.id,
-                params.turn_id.clone(),
-                elevation_grant,
-            );
-            elevation_grant = params
-                .state
-                .take_queued_turn_grant(&params.session.id, &turn_id)
-                .unwrap_or_else(|| {
-                    crate::policy_shadow::session_stored_elevation_grant(&params.session)
-                });
+            if turn_id != params.turn_id {
+                crate::policy_shadow::park_queued_turn_provenance_db(
+                    &params.db,
+                    &params.session.id,
+                    &params.turn_id,
+                    provenance,
+                );
+                provenance = crate::policy_shadow::take_queued_turn_provenance_db(
+                    &params.db,
+                    &params.session.id,
+                    &turn_id,
+                )
+                .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest);
+            }
             params.turn_wake = params.state.exchange_queued_turn_wake(
                 &params.session.id,
                 params.turn_id.clone(),
@@ -6720,7 +6726,7 @@ pub fn spawn_session_turn_with_grant(
             realtime: realtime.clone(),
             data_dir: data_dir.clone(),
         };
-        if route_session_bot_mention(&bot_runtime, &turn, &mut cancel_rx).await {
+        if route_session_bot_mention(&bot_runtime, &turn, provenance, &mut cancel_rx).await {
             return;
         }
 
@@ -6746,15 +6752,113 @@ pub fn spawn_session_turn_with_grant(
             }
         };
 
-        let (session_autonomy_input, enforced_autonomy, enforced_ask) =
-            load_session_policy_autonomy(
-                &db,
-                &data_dir,
-                &session,
-                session.model.as_deref(),
-                Some(elevation_grant),
-            )
-            .await;
+        let policy_host_mode = state.current_host_mode();
+        let policy_data_dir = data_dir.clone();
+        let policy_session = session.clone();
+        let policy_provider = provider.id().to_string();
+        let initial_policy = run_db(&db, move |d| {
+            let settings = d
+                .ensure_initial_provider_policy_seeded(&policy_data_dir)
+                .unwrap_or_else(|_| read_settings_json(&policy_data_dir));
+            let raw = resolve_raw_session_autonomy_on_db(d, &settings, &policy_session);
+            let autonomy_input = crate::policy_shadow::build_session_autonomy_input(
+                d,
+                &settings,
+                &policy_session,
+                &raw,
+                policy_session.model.as_deref(),
+                Some(provenance),
+            );
+            let enforced = crate::policy_shadow::enforce_provider_policy(
+                crate::policy_shadow::ProviderPolicyParams {
+                    db: d,
+                    data_dir: &policy_data_dir,
+                    host_mode: policy_host_mode,
+                    scope_paused: false,
+                    project_paused: false,
+                    requested_provider: &policy_provider,
+                    requested_model: policy_session.model.as_deref(),
+                    requested_account: policy_session.account_id.as_deref(),
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                    autonomy: autonomy_input,
+                },
+            );
+            Ok((autonomy_input, enforced))
+        })
+        .await;
+        let (session_autonomy_input, enforced_policy) = match initial_policy {
+            Ok((autonomy_input, Ok(enforced))) => (autonomy_input, enforced),
+            Ok((_, Err(reason))) if !reason.is_stop_reason() => {
+                let session_lock = state.session_lock(&session.id);
+                let _session_guard = session_lock.lock().await;
+                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                    fail_turn_and_notify(
+                        &db,
+                        &realtime,
+                        &turn,
+                        reason.as_str(),
+                        crate::policy_shadow::stop_deny_message(reason),
+                        None,
+                        None,
+                    )
+                    .await;
+                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                }
+                return;
+            }
+            Ok((_, Err(reason))) => {
+                let session_lock = state.session_lock(&session.id);
+                let _session_guard = session_lock.lock().await;
+                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                    let sid_stop = session.id.clone();
+                    let _ = run_db(&db, move |d| {
+                        crate::policy_shadow::clear_queued_turn_provenance_db(d, &sid_stop);
+                        d.append_session_turn_message(
+                            &sid_stop,
+                            "interrupt",
+                            &json!({
+                                "reason": reason.as_str(),
+                                "message": crate::policy_shadow::stop_deny_message(reason),
+                            }),
+                            TurnOrigin::Host,
+                        )
+                    })
+                    .await;
+                    state.clear_queued_turn_wakes(&session.id);
+                    sync_db_events_and_notify(&db, &realtime).await;
+                }
+                return;
+            }
+            Err(err) => {
+                let session_lock = state.session_lock(&session.id);
+                let _session_guard = session_lock.lock().await;
+                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                    let sid_stop = session.id.clone();
+                    let msg = format!("Stop policy state unavailable: {err}");
+                    let _ = run_db(&db, move |d| {
+                        crate::policy_shadow::clear_queued_turn_provenance_db(d, &sid_stop);
+                        d.append_session_turn_message(
+                            &sid_stop,
+                            "interrupt",
+                            &json!({
+                                "reason": "internal_error",
+                                "message": msg,
+                            }),
+                            TurnOrigin::Host,
+                        )
+                    })
+                    .await;
+                    state.clear_queued_turn_wakes(&session.id);
+                    sync_db_events_and_notify(&db, &realtime).await;
+                }
+                return;
+            }
+        };
+        let enforced_autonomy = enforced_policy.autonomy;
+        let enforced_ask = enforced_policy.ask;
+        let effective_session_model =
+            crate::policy_shadow::resolved_model_for_cli(&enforced_policy.resolved_model);
         let effective_autonomy = enforced_autonomy.as_str().to_string();
         let permission =
             ResolvedPermission::from_session_policy(&session, enforced_autonomy, enforced_ask);
@@ -7086,24 +7190,6 @@ pub fn spawn_session_turn_with_grant(
                 None,
             )
             .await;
-        let seed_dir = data_dir.clone();
-        let settings_for_model = run_db(&db, move |d| {
-            d.ensure_initial_provider_policy_seeded(&seed_dir)
-        })
-        .await
-        .unwrap_or_else(|_| read_settings_json(&data_dir));
-        let model_res_input = crate::policy_shadow::build_model_resolution_input(
-            &settings_for_model,
-            provider.id(),
-            session.model.as_deref(),
-            resolved_account_id.as_deref(),
-            true,
-            Vec::new(),
-        );
-        let effective_session_model = match af_protocol::policy::resolve_model(&model_res_input) {
-            Ok(resolved) => crate::policy_shadow::resolved_model_for_cli(&resolved),
-            Err(_) => session.model.clone(),
-        };
         let model_requested = normalize_optional_model(effective_session_model.as_deref());
         let mut model_executed = model_requested.clone();
         let mut attempted_models: Vec<String> = model_requested.iter().cloned().collect();
@@ -7318,6 +7404,8 @@ pub fn spawn_session_turn_with_grant(
             requested_model: effective_session_model.as_deref(),
             requested_account: resolved_account_id.as_deref(),
             autonomy_input: session_autonomy_input,
+            expected_autonomy: enforced_autonomy,
+            expected_ask: enforced_ask,
             heartbeat_interval,
             cancel_timeout,
             usage_sink: &usage_sink,
@@ -7687,6 +7775,7 @@ pub fn spawn_session_turn_with_grant(
                 let stop_code = stop_err.code("internal_error");
                 let stop_msg = stop_err.message();
                 let _ = run_db(&db, move |d| {
+                    crate::policy_shadow::clear_queued_turn_provenance_db(d, &sid_stop);
                     d.append_session_turn_message(
                         &sid_stop,
                         "interrupt",
@@ -7766,7 +7855,6 @@ pub fn spawn_session_turn_with_grant(
                 attachments: &attachments,
                 extra_readable_dirs: &extra_readable_dirs,
                 trace: &trace,
-                permission,
                 autonomy_input: session_autonomy_input,
                 heartbeat_interval,
                 cancel_timeout,
@@ -8367,6 +8455,9 @@ pub fn spawn_session_turn_with_grant(
                             failed_turn_id: &turn_id,
                             resets_at: reset_for_retry.as_deref(),
                             turn_wake: turn_wake.clone(),
+                            provenance: crate::policy_shadow::TurnProvenance::unattended(
+                                provenance.grant,
+                            ),
                         },
                     )
                     .await;
@@ -8436,6 +8527,7 @@ struct UsageLimitRetry<'a> {
     failed_turn_id: &'a str,
     resets_at: Option<&'a str>,
     turn_wake: Option<crate::orchestration::role_wake::TurnWake>,
+    provenance: crate::policy_shadow::TurnProvenance,
 }
 
 async fn maybe_schedule_usage_limit_auto_retry(
@@ -8450,6 +8542,7 @@ async fn maybe_schedule_usage_limit_auto_retry(
         failed_turn_id,
         resets_at,
         turn_wake,
+        provenance,
     } = retry;
     if !read_sessions_settings(&read_settings_json(data_dir)).auto_retry {
         return;
@@ -8532,6 +8625,7 @@ async fn maybe_schedule_usage_limit_auto_retry(
         let host_mode_retry = state_c.current_host_mode();
         let retry_sid_for_gate = sid_c.clone();
         let retry_data_dir = data_dir_c.clone();
+        let retry_provenance = provenance;
         let stop_check = run_db(&db_c, move |d| {
             let current = d.get_session(&retry_sid_for_gate)?;
             let settings = read_settings_json(&retry_data_dir);
@@ -8542,7 +8636,7 @@ async fn maybe_schedule_usage_limit_auto_retry(
                 &current,
                 &raw,
                 current.model.as_deref(),
-                None,
+                Some(retry_provenance),
             );
             Ok(crate::policy_shadow::enforce_provider_policy(
                 crate::policy_shadow::ProviderPolicyParams {
@@ -8558,11 +8652,13 @@ async fn maybe_schedule_usage_limit_auto_retry(
                     backup_accounts: Vec::new(),
                     autonomy,
                 },
-            )
-            .map(|_| ()))
+            ))
         })
         .await;
-        if !matches!(stop_check, Ok(Ok(()))) {
+        let Ok(Ok(enforced_retry)) = stop_check else {
+            return;
+        };
+        if enforced_retry.resolved_model.provider.is_empty() {
             return;
         }
         let retry_prompt =
@@ -8591,19 +8687,22 @@ async fn maybe_schedule_usage_limit_auto_retry(
             return;
         };
         sync_db_events_and_notify(&db_c, &realtime_c).await;
-        spawn_session_turn(SpawnTurnParams {
-            db: db_c,
-            state: state_c,
-            realtime: realtime_c,
-            data_dir: data_dir_c,
-            session: refreshed,
-            thread_id,
-            turn_id,
-            prompt: retry_prompt,
-            attachments: Vec::new(),
-            is_queued_recovery: false,
-            turn_wake,
-        });
+        spawn_session_turn_with_provenance(
+            SpawnTurnParams {
+                db: db_c,
+                state: state_c,
+                realtime: realtime_c,
+                data_dir: data_dir_c,
+                session: refreshed,
+                thread_id,
+                turn_id,
+                prompt: retry_prompt,
+                attachments: Vec::new(),
+                is_queued_recovery: false,
+                turn_wake,
+            },
+            provenance,
+        );
     });
 }
 
@@ -8674,7 +8773,6 @@ struct SessionFailoverContext<'a> {
     attachments: &'a [crate::chat_attachments::SavedChatAttachment],
     extra_readable_dirs: &'a [PathBuf],
     trace: &'a InvocationTrace,
-    permission: ResolvedPermission,
     autonomy_input: af_protocol::policy::AutonomyInput,
     heartbeat_interval: Duration,
     cancel_timeout: Duration,
@@ -8828,13 +8926,58 @@ async fn execute_session_failover_attempt(
 
     let mut attempt_session = session.clone();
     attempt_session.resume_token = None;
+    let (shadow_req_account, shadow_account_ready, shadow_backups) = if is_account_failover {
+        let backups = next_resolved_id
+            .as_ref()
+            .map(|id| {
+                vec![af_protocol::policy::AccountCandidate {
+                    account: id.clone(),
+                    ready: true,
+                }]
+            })
+            .unwrap_or_default();
+        (None, false, backups)
+    } else {
+        (attempt_session.account_id.as_deref(), true, Vec::new())
+    };
+    let enforced_failover = match crate::policy_shadow::enforce_provider_policy(
+        crate::policy_shadow::ProviderPolicyParams {
+            db: ctx.db,
+            data_dir: ctx.data_dir,
+            host_mode: ctx.state.current_host_mode(),
+            scope_paused: false,
+            project_paused: false,
+            requested_provider: ctx.provider.id(),
+            requested_model: attempt_model.or(ctx.effective_model),
+            requested_account: shadow_req_account,
+            account_ready: shadow_account_ready,
+            backup_accounts: shadow_backups.clone(),
+            autonomy: ctx.autonomy_input,
+        },
+    ) {
+        Ok(enforced) => enforced,
+        Err(reason) => {
+            return FailoverAttemptOutcome::OtherError {
+                err: CliTurnError::new(
+                    reason.as_str(),
+                    crate::policy_shadow::stop_deny_message(reason),
+                ),
+                files: None,
+            };
+        }
+    };
+    let attempt_permission = ResolvedPermission::from_session_policy(
+        &attempt_session,
+        enforced_failover.autonomy,
+        enforced_failover.ask,
+    );
     let prepared = prepare_session_turn_context_for_permission(
         ctx.db,
         ctx.data_dir,
         &attempt_session,
         ctx.preferred_cwd,
         ctx.prompt,
-        ctx.permission,
+        attempt_permission,
         crate::orchestration::fleet_runtime::home_counter_line(ctx.state.orchestration()),
     )
     .await;
@@ -8868,7 +9011,7 @@ async fn execute_session_failover_attempt(
         env: account_env,
         env_remove: account_env_remove,
     };
-    let mcp = if should_attach_session_work_items_mcp(&attempt_session, ctx.permission) {
+    let mcp = if should_attach_session_work_items_mcp(&attempt_session, attempt_permission) {
         crate::work_items::maybe_prepare_session_work_items_mcp(
             ctx.db,
             ctx.data_dir,
@@ -8887,7 +9030,7 @@ async fn execute_session_failover_attempt(
         ctx.state.vault(),
         ctx.provider,
         IsolationScope::Session,
-        ctx.permission,
+        attempt_permission,
         None,
     )
     .await;
@@ -8908,54 +9051,6 @@ async fn execute_session_failover_attempt(
     if let Some(active) = backup_readonly_mcp.as_mut() {
         active.attachment.pm_swarm = ctx.role_extras.pm_swarm.clone();
     }
-    let (shadow_req_account, shadow_account_ready, shadow_backups) = if is_account_failover {
-        let backups = next_resolved_id
-            .as_ref()
-            .map(|id| {
-                vec![af_protocol::policy::AccountCandidate {
-                    account: id.clone(),
-                    ready: true,
-                }]
-            })
-            .unwrap_or_default();
-        (None, false, backups)
-    } else {
-        (attempt_session.account_id.as_deref(), true, Vec::new())
-    };
-    let enforced_failover = match crate::policy_shadow::enforce_provider_policy(
-        crate::policy_shadow::ProviderPolicyParams {
-            db: ctx.db,
-            data_dir: ctx.data_dir,
-            host_mode: ctx.state.current_host_mode(),
-            scope_paused: false,
-            project_paused: false,
-            requested_provider: ctx.provider.id(),
-            requested_model: ctx.effective_model,
-            requested_account: shadow_req_account,
-            account_ready: shadow_account_ready,
-            backup_accounts: shadow_backups.clone(),
-            autonomy: ctx.autonomy_input,
-        },
-    ) {
-        Ok(enforced) => enforced,
-        Err(reason) => {
-            if let Some(m) = mcp {
-                m.close().await;
-            }
-            return FailoverAttemptOutcome::OtherError {
-                err: CliTurnError::new(
-                    reason.as_str(),
-                    crate::policy_shadow::stop_deny_message(reason),
-                ),
-                files: None,
-            };
-        }
-    };
-    let attempt_permission = ResolvedPermission::from_session_policy(
-        &attempt_session,
-        enforced_failover.autonomy,
-        enforced_failover.ask,
-    );
     spawn_session_turn_shadow(SessionTurnShadowArgs {
         db: ctx.db,
         state: ctx.state,
@@ -9022,7 +9117,7 @@ async fn execute_session_failover_attempt(
     let (acp_tx, acp_rx) = oneshot::channel::<()>();
     let mut acp_tx = Some(acp_tx);
     let started_ms = chrono::Utc::now().timestamp_millis();
-    let _lease = if ctx.permission.is_workspace_writable() {
+    let _lease = if attempt_permission.is_workspace_writable() {
         use crate::workspace_isolation::{
             DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT, LeaseAcquireOutcome::*,
             acquire_workspace_write_lease_cancellable,
@@ -12889,23 +12984,26 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
 
+        let log_body = std::fs::read_to_string(&rpc_log)
+            .expect("unattended agy supervised session should run ACP and log permission replies");
         assert!(
-            !rpc_log.exists(),
-            "unattended agy non-full session must never spawn ACP binary"
+            log_body.contains("OUT1") && log_body.contains(r#""optionId":"no""#),
+            "unattended agy must reject edit permission immediately: {log_body}"
+        );
+        assert!(
+            log_body.contains("OUT2") && log_body.contains(r#""outcome":"cancelled""#),
+            "unattended agy must cancel interactive ask immediately: {log_body}"
         );
         let snap = db
             .session_snapshot(&unattended_sess.id, None)
             .expect("snapshot");
-        let failed_item = snap
-            .items
-            .iter()
-            .find(|rec| rec.item["kind"] == "turn_failed" || rec.item["kind"] == "error")
-            .expect("failed turn item recorded");
-        let failed_json = failed_item.item.to_string();
         assert!(
-            failed_json.contains("capability_unavailable")
-                && failed_json.contains("providers.agy_read_only"),
-            "unexpected failure item: {failed_json}"
+            !snap
+                .items
+                .iter()
+                .any(|rec| rec.item.to_string().contains("capability_unavailable")),
+            "D1: unattended agy must not fail with capability_unavailable: {:?}",
+            snap.items
         );
 
         drop(db);
@@ -13427,11 +13525,11 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .0;
         assert_eq!(human_omitted.autonomy, "auto");
 
-        let eff1 = super::load_effective_session_autonomy(&db, &data_dir, &human_omitted).await;
-        assert_eq!(eff1, "auto");
-        let tp1 = super::effective_session_tool_profile_with_autonomy(&human_omitted, &eff1);
-        let pol1 = super::resolve_turn_permission_policy_with_effective(&human_omitted, tp1, &eff1);
-        assert_eq!(pol1, TurnPermissionPolicy::WorkspaceAutoEdit);
+        let (_, eff1, ask1) =
+            super::load_session_policy_autonomy(&db, &data_dir, &human_omitted, None, None).await;
+        assert_eq!(eff1.as_str(), "auto");
+        let perm1 = super::ResolvedPermission::from_session_policy(&human_omitted, eff1, ask1);
+        assert_eq!(perm1.policy(), TurnPermissionPolicy::WorkspaceAutoEdit);
         let claude_default = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: "claude",
             prompt: "hi",
@@ -13441,8 +13539,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             agy_env: None,
             role_prompt: None,
             handoff_context: None,
-            tool_profile: tp1,
-            permission_policy: pol1,
+            tool_profile: perm1.profile(),
+            permission_policy: perm1.policy(),
         });
         assert!(
             claude_default
@@ -13459,8 +13557,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             agy_env: None,
             role_prompt: None,
             handoff_context: None,
-            tool_profile: tp1,
-            permission_policy: pol1,
+            tool_profile: perm1.profile(),
+            permission_policy: perm1.policy(),
         });
         assert!(
             codex_default
@@ -13471,11 +13569,11 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         db.patch_settings_json(&data_dir, &json!({ "autonomy": { "default": "full" } }))
             .expect("patch global full");
-        let eff2 = super::load_effective_session_autonomy(&db, &data_dir, &human_omitted).await;
-        assert_eq!(eff2, "full");
-        let tp2 = super::effective_session_tool_profile_with_autonomy(&human_omitted, &eff2);
-        let pol2 = super::resolve_turn_permission_policy_with_effective(&human_omitted, tp2, &eff2);
-        assert_eq!(pol2, TurnPermissionPolicy::FullBypass);
+        let (_, eff2, ask2) =
+            super::load_session_policy_autonomy(&db, &data_dir, &human_omitted, None, None).await;
+        assert_eq!(eff2.as_str(), "full");
+        let perm2 = super::ResolvedPermission::from_session_policy(&human_omitted, eff2, ask2);
+        assert_eq!(perm2.policy(), TurnPermissionPolicy::FullBypass);
         let claude_full = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: "claude",
             prompt: "hi",
@@ -13485,8 +13583,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             agy_env: None,
             role_prompt: None,
             handoff_context: None,
-            tool_profile: tp2,
-            permission_policy: pol2,
+            tool_profile: perm2.profile(),
+            permission_policy: perm2.policy(),
         });
         assert!(
             claude_full
@@ -13502,8 +13600,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             agy_env: None,
             role_prompt: None,
             handoff_context: None,
-            tool_profile: tp2,
-            permission_policy: pol2,
+            tool_profile: perm2.profile(),
+            permission_policy: perm2.policy(),
         });
         assert!(
             codex_full
@@ -13519,8 +13617,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             agy_env: None,
             role_prompt: None,
             handoff_context: None,
-            tool_profile: tp2,
-            permission_policy: pol2,
+            tool_profile: perm2.profile(),
+            permission_policy: perm2.policy(),
         });
         assert_eq!(
             acp_plan(&agy_full).permission_policy,
@@ -13529,14 +13627,11 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         db.update_project(&proj.id, &json!({ "autonomy": "supervised" }))
             .expect("project autonomy supervised");
-        let eff3a = super::load_effective_session_autonomy(&db, &data_dir, &human_omitted).await;
-        assert_eq!(eff3a, "supervised");
-        let pol3a = super::resolve_turn_permission_policy_with_effective(
-            &human_omitted,
-            super::effective_session_tool_profile_with_autonomy(&human_omitted, &eff3a),
-            &eff3a,
-        );
-        assert_eq!(pol3a, TurnPermissionPolicy::Supervised);
+        let (_, eff3a, ask3a) =
+            super::load_session_policy_autonomy(&db, &data_dir, &human_omitted, None, None).await;
+        assert_eq!(eff3a.as_str(), "supervised");
+        let perm3a = super::ResolvedPermission::from_session_policy(&human_omitted, eff3a, ask3a);
+        assert_eq!(perm3a.policy(), TurnPermissionPolicy::Supervised);
 
         let rejected_patch = db
             .update_project(
@@ -13559,8 +13654,9 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .map_err(af_desk_db::DbError::from)
         })
         .expect("seed legacy autonomy_mode=supervised row");
-        let eff3b = super::load_effective_session_autonomy(&db, &data_dir, &human_omitted).await;
-        assert_eq!(eff3b, "full");
+        let (_, eff3b, _) =
+            super::load_session_policy_autonomy(&db, &data_dir, &human_omitted, None, None).await;
+        assert_eq!(eff3b.as_str(), "full");
 
         db.update_project(&proj.id, &json!({ "autonomy": "full" }))
             .expect("project autonomy full");
@@ -13575,14 +13671,11 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 .and_then(serde_json::Value::as_bool),
             Some(true)
         );
-        let eff4 = super::load_effective_session_autonomy(&db, &data_dir, &explicit_sess).await;
-        assert_eq!(eff4, "supervised");
-        let pol4 = super::resolve_turn_permission_policy_with_effective(
-            &explicit_sess,
-            super::effective_session_tool_profile_with_autonomy(&explicit_sess, &eff4),
-            &eff4,
-        );
-        assert_eq!(pol4, TurnPermissionPolicy::Supervised);
+        let (_, eff4, ask4) =
+            super::load_session_policy_autonomy(&db, &data_dir, &explicit_sess, None, None).await;
+        assert_eq!(eff4.as_str(), "supervised");
+        let perm4 = super::ResolvedPermission::from_session_policy(&explicit_sess, eff4, ask4);
+        assert_eq!(perm4.policy(), TurnPermissionPolicy::Supervised);
 
         for started_by in [
             json!({ "kind": "cron" }),
@@ -13600,14 +13693,14 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 .expect("create unattended")
                 .0;
             assert_eq!(unattended.autonomy, "supervised");
-            let eff5 = super::load_effective_session_autonomy(&db, &data_dir, &unattended).await;
-            assert_eq!(eff5, "supervised");
-            let tp5 = super::effective_session_tool_profile_with_autonomy(&unattended, &eff5);
-            assert_eq!(tp5, ToolProfile::NoTools);
-            assert_eq!(
-                super::resolve_turn_permission_policy_with_effective(&unattended, tp5, &eff5),
-                TurnPermissionPolicy::UnattendedReject
-            );
+            let (_, eff5, ask5) =
+                super::load_session_policy_autonomy(&db, &data_dir, &unattended, None, None).await;
+            assert_eq!(eff5.as_str(), "supervised");
+            assert_eq!(ask5, af_protocol::policy::ApprovalAskPolicy::Reject);
+            let perm5 = super::ResolvedPermission::from_session_policy(&unattended, eff5, ask5);
+            assert_eq!(perm5.profile(), ToolProfile::WriteWorker);
+            assert_eq!(perm5.policy(), TurnPermissionPolicy::Supervised);
+            assert!(perm5.rejects_interactive_prompts());
         }
 
         drop(db);
@@ -13659,11 +13752,11 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         )
         .expect("patch global read_only");
         for sess in [&human_sess, &forked_sess] {
-            let eff = super::load_effective_session_autonomy(&db, &data_dir, sess).await;
-            assert_eq!(eff, "read_only");
-            let tp = super::effective_session_tool_profile_with_autonomy(sess, &eff);
-            let pol = super::resolve_turn_permission_policy_with_effective(sess, tp, &eff);
-            assert_eq!(pol, TurnPermissionPolicy::ReadOnly);
+            let (_, eff, ask) =
+                super::load_session_policy_autonomy(&db, &data_dir, sess, None, None).await;
+            assert_eq!(eff.as_str(), "read_only");
+            let perm = super::ResolvedPermission::from_session_policy(sess, eff, ask);
+            assert_eq!(perm.policy(), TurnPermissionPolicy::ReadOnly);
             let claude_inv = build_cli_turn_invocation(&CliTurnInvocationInput {
                 provider: "claude",
                 prompt: "inspect",
@@ -13673,8 +13766,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 agy_env: None,
                 role_prompt: None,
                 handoff_context: None,
-                tool_profile: tp,
-                permission_policy: pol,
+                tool_profile: perm.profile(),
+                permission_policy: perm.policy(),
             });
             assert!(
                 claude_inv
@@ -13697,8 +13790,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 agy_env: None,
                 role_prompt: None,
                 handoff_context: None,
-                tool_profile: tp,
-                permission_policy: pol,
+                tool_profile: perm.profile(),
+                permission_policy: perm.policy(),
             });
             assert!(
                 codex_inv
@@ -13715,15 +13808,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .update_project(&proj.id, &json!({ "autonomy": "read_only" }))
             .expect("set project autonomy read_only");
         assert_eq!(updated_proj.autonomy.as_deref(), Some("read_only"));
-        let eff_proj_ro =
-            super::load_effective_session_autonomy(&db, &data_dir, &forked_sess).await;
-        assert_eq!(eff_proj_ro, "read_only");
+        let (_, eff_proj_ro, ask_proj_ro) =
+            super::load_session_policy_autonomy(&db, &data_dir, &forked_sess, None, None).await;
+        assert_eq!(eff_proj_ro.as_str(), "read_only");
         assert_eq!(
-            super::resolve_turn_permission_policy_with_effective(
-                &forked_sess,
-                super::effective_session_tool_profile_with_autonomy(&forked_sess, &eff_proj_ro),
-                &eff_proj_ro,
-            ),
+            super::ResolvedPermission::from_session_policy(&forked_sess, eff_proj_ro, ask_proj_ro)
+                .policy(),
             TurnPermissionPolicy::ReadOnly
         );
 
@@ -13741,10 +13831,9 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .expect("fork explicit session");
         db.update_project(&proj.id, &json!({ "autonomy": "full" }))
             .expect("set project autonomy full");
-        assert_eq!(
-            super::load_effective_session_autonomy(&db, &data_dir, &forked_explicit).await,
-            "supervised"
-        );
+        let (_, eff_forked_explicit, _) =
+            super::load_session_policy_autonomy(&db, &data_dir, &forked_explicit, None, None).await;
+        assert_eq!(eff_forked_explicit.as_str(), "supervised");
 
         let (unattended_sess, _) = db
             .create_session(&json!({
@@ -13755,20 +13844,21 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 "cwd": project_dir.display().to_string(),
             }))
             .expect("create unattended session");
-        let eff_unattended =
-            super::load_effective_session_autonomy(&db, &data_dir, &unattended_sess).await;
-        assert_eq!(eff_unattended, "supervised");
-        let tp_unattended =
-            super::effective_session_tool_profile_with_autonomy(&unattended_sess, &eff_unattended);
-        assert_eq!(tp_unattended, ToolProfile::NoTools);
+        let (_, eff_unattended, ask_unattended) =
+            super::load_session_policy_autonomy(&db, &data_dir, &unattended_sess, None, None).await;
+        assert_eq!(eff_unattended.as_str(), "supervised");
         assert_eq!(
-            super::resolve_turn_permission_policy_with_effective(
-                &unattended_sess,
-                tp_unattended,
-                &eff_unattended,
-            ),
-            TurnPermissionPolicy::UnattendedReject
+            ask_unattended,
+            af_protocol::policy::ApprovalAskPolicy::Reject
         );
+        let perm_unattended = super::ResolvedPermission::from_session_policy(
+            &unattended_sess,
+            eff_unattended,
+            ask_unattended,
+        );
+        assert_eq!(perm_unattended.profile(), ToolProfile::WriteWorker);
+        assert_eq!(perm_unattended.policy(), TurnPermissionPolicy::Supervised);
+        assert!(perm_unattended.rejects_interactive_prompts());
 
         drop(db);
         let _ = std::fs::remove_dir_all(&root);
@@ -15033,7 +15123,6 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             test_exec_env: None,
         };
         let trace = InvocationTrace::root();
-        let permission = super::ResolvedPermission::for_session(&session);
         let mut resolved_account_id = Some("acc-c1".to_string());
         let (_cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -15053,7 +15142,6 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 attachments: &[],
                 extra_readable_dirs: &[],
                 trace: &trace,
-                permission,
                 autonomy_input: af_protocol::policy::AutonomyInput {
                     requested: af_protocol::policy::AutonomyLevel::WorkspaceAuto,
                     owner_cap: af_protocol::policy::AutonomyLevel::Full,
@@ -15826,7 +15914,6 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 attachments: &[],
                 extra_readable_dirs: &[],
                 trace: &trace,
-                permission,
                 autonomy_input: af_protocol::policy::AutonomyInput {
                     requested: af_protocol::policy::AutonomyLevel::WorkspaceAuto,
                     owner_cap: af_protocol::policy::AutonomyLevel::Full,

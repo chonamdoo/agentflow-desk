@@ -867,21 +867,43 @@ fn permission_matrix_matches_adr_0012_option1() {
             &bot_transport,
         );
 
-        for autonomy in ["full", "auto", "supervised", "read_only"] {
+        for (autonomy, level, expected_worker_policy) in [
+            (
+                "full",
+                af_protocol::policy::AutonomyLevel::Full,
+                TurnPermissionPolicy::FullBypass,
+            ),
+            (
+                "auto",
+                af_protocol::policy::AutonomyLevel::WorkspaceAuto,
+                TurnPermissionPolicy::WorkspaceAutoEdit,
+            ),
+            (
+                "supervised",
+                af_protocol::policy::AutonomyLevel::Supervised,
+                TurnPermissionPolicy::Supervised,
+            ),
+            (
+                "read_only",
+                af_protocol::policy::AutonomyLevel::ReadOnly,
+                TurnPermissionPolicy::ReadOnly,
+            ),
+        ] {
             let explorer = make_session_record(provider.id(), "explorer", autonomy, false, false);
-            let perm = ResolvedPermission::for_session_with_effective(&explorer, autonomy);
+            let perm = ResolvedPermission::from_session_policy(
+                &explorer,
+                level,
+                af_protocol::policy::ApprovalAskPolicy::Owner,
+            );
             assert_eq!(perm.profile(), ToolProfile::ReadOnlyExplorer);
             assert_eq!(perm.policy(), TurnPermissionPolicy::ReadOnly);
 
             let worker = make_session_record(provider.id(), "worker", autonomy, false, false);
-            let worker_perm = ResolvedPermission::for_session_with_effective(&worker, autonomy);
-            let expected_worker_policy = match autonomy {
-                "full" => TurnPermissionPolicy::FullBypass,
-                "auto" => TurnPermissionPolicy::WorkspaceAutoEdit,
-                "supervised" => TurnPermissionPolicy::Supervised,
-                "read_only" => TurnPermissionPolicy::ReadOnly,
-                _ => unreachable!(),
-            };
+            let worker_perm = ResolvedPermission::from_session_policy(
+                &worker,
+                level,
+                af_protocol::policy::ApprovalAskPolicy::Owner,
+            );
             assert_eq!(worker_perm.policy(), expected_worker_policy);
         }
     }
@@ -896,12 +918,35 @@ fn unattended_non_full_never_prompts() {
     let env = AccountRuntimeEnv::default();
 
     for provider in SupportedProvider::ALL {
-        for autonomy in ["auto", "supervised", "read_only"] {
+        for (autonomy, level, expected_profile, expected_policy) in [
+            (
+                "auto",
+                af_protocol::policy::AutonomyLevel::WorkspaceAuto,
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::WorkspaceAutoEdit,
+            ),
+            (
+                "supervised",
+                af_protocol::policy::AutonomyLevel::Supervised,
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::Supervised,
+            ),
+            (
+                "read_only",
+                af_protocol::policy::AutonomyLevel::ReadOnly,
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::ReadOnly,
+            ),
+        ] {
             let unattended = make_session_record(provider.id(), "worker", autonomy, false, true);
-            let perm = ResolvedPermission::for_session_with_effective(&unattended, autonomy);
+            let perm = ResolvedPermission::from_session_policy(
+                &unattended,
+                level,
+                af_protocol::policy::ApprovalAskPolicy::Reject,
+            );
             assert!(perm.rejects_interactive_prompts());
-            assert_eq!(perm.profile(), ToolProfile::NoTools);
-            assert_eq!(perm.policy(), TurnPermissionPolicy::UnattendedReject);
+            assert_eq!(perm.profile(), expected_profile);
+            assert_eq!(perm.policy(), expected_policy);
         }
 
         for policy in all_policies() {

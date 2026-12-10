@@ -1586,6 +1586,10 @@ impl DeskDb {
                     "DELETE FROM automation_schedules WHERE automation_id = ?1",
                     [&aid],
                 )?;
+                tx.execute(
+                    "DELETE FROM desk_flags WHERE key = ?1",
+                    [format!("automation_autonomy_actor:{aid}")],
+                )?;
                 tx.execute("DELETE FROM automations WHERE id = ?1", [&aid])?;
                 let _ = append_event_on_conn(
                     tx,
@@ -1595,6 +1599,66 @@ impl DeskDb {
                 )?;
                 Ok(())
             })
+        })
+    }
+
+    pub fn set_policy_flag(&self, key: &str, value: &str) -> Result<(), DbError> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    params![key, value, now_ms],
+                )?;
+                Ok(())
+            })
+        })
+    }
+
+    pub fn get_policy_flag(&self, key: &str) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| {
+            let val: Option<String> = conn
+                .query_row("SELECT value FROM desk_flags WHERE key = ?1", [key], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            Ok(val)
+        })
+    }
+
+    pub fn delete_policy_flag(&self, key: &str) -> Result<(), DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute("DELETE FROM desk_flags WHERE key = ?1", [key])?;
+                Ok(())
+            })
+        })
+    }
+
+    pub fn delete_policy_flags_by_prefix(&self, prefix: &str) -> Result<(), DbError> {
+        let like_pat = format!("{prefix}%");
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute("DELETE FROM desk_flags WHERE key LIKE ?1", [like_pat])?;
+                Ok(())
+            })
+        })
+    }
+
+    pub fn find_automation_id_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| {
+            let val: Option<String> = conn
+                .query_row(
+                    "SELECT automation_id FROM automation_runs WHERE session_id = ?1 ORDER BY started_at DESC LIMIT 1",
+                    [session_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(val)
         })
     }
 

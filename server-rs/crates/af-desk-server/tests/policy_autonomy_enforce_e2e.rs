@@ -27,7 +27,29 @@ for arg in "$@"; do
   fi
   PREV="$arg"
 done
-printf 'ARGS=%s | MCP=%s\n' "$*" "$MCP_JSON" >> "__LOG__"
+ARGS_FLAT=$(printf '%s' "$*" | tr '\n' ' ')
+printf 'ARGS=%s | MCP=%s\n' "$ARGS_FLAT" "$MCP_JSON" >> "__LOG__"
+if [ "${1:-}" = "acp" ]; then
+  while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+        ;;
+      *'"method":"session/new"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-pr7-1","modes":{"availableModes":[{"id":"code","name":"Code"},{"id":"plan","name":"Plan"}]},"configOptions":[{"id":"mode","type":"select","options":[{"value":"code"},{"value":"plan"}]}]}}\n' "$id"
+        ;;
+      *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+        ;;
+      *'"method":"session/prompt"'*)
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-pr7-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"agy-ok"}}}}\n'
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+        ;;
+    esac
+  done
+  exit 0
+fi
 for arg in "$@"; do
   if [ "$arg" = "exec" ]; then
     printf '{"type":"thread.started","thread_id":"codex-autonomy-thread"}\n'
@@ -229,6 +251,51 @@ impl AutonomyPolicyFx {
         }
     }
 
+    async fn wait_bot_message(&self, bot_id: &str, message_id: &str) -> Value {
+        let deadline = Instant::now() + POLL_TIMEOUT;
+        loop {
+            let (st, body) = self
+                .req(Method::GET, &format!("/api/bots/{bot_id}/messages"), None)
+                .await;
+            if st == StatusCode::OK
+                && let Some(msgs) = body.get("messages").and_then(Value::as_array)
+                && let Some(msg) = msgs
+                    .iter()
+                    .find(|m| m["messageId"].as_str() == Some(message_id))
+                && msg["isFinal"] == json!(true)
+            {
+                return msg.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "bot {bot_id} message {message_id} did not settle"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+
+    async fn wait_room_idle(&self, room_id: &str, min_messages: usize) -> Value {
+        let deadline = Instant::now() + POLL_TIMEOUT;
+        loop {
+            let (st, body) = self
+                .req(Method::GET, &format!("/api/rooms/{room_id}"), None)
+                .await;
+            if st == StatusCode::OK
+                && matches!(body["state"].as_str(), Some("COMPLETED" | "IDLE"))
+                && body["messages"]
+                    .as_array()
+                    .is_some_and(|m| m.len() >= min_messages)
+            {
+                return body;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "room {room_id} did not settle to IDLE with {min_messages} messages"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+
     async fn shutdown(mut self) {
         if let Some(srv) = self.srv.take() {
             srv.shutdown().await;
@@ -306,6 +373,83 @@ async fn approved_autonomy_mobile_standard_and_legacy_rows_enforce_p2_p6() {
     assert_eq!(st, StatusCode::FORBIDDEN, "{deny_blackbox_cfg}");
     assert_eq!(deny_blackbox_cfg["error"]["code"], "owner_required");
 
+    let (st, owner_auto) = fx
+        .req(
+            Method::POST,
+            "/api/automations",
+            Some(json!({
+                "name": "Owner Full Auto",
+                "enabled": true,
+                "approvedAutonomy": "full",
+                "action": {
+                    "prompt": "PR7_OWNER_AUTO_FULL_PROMPT",
+                    "provider": "claude",
+                },
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{owner_auto}");
+    let owner_auto_id = owner_auto["id"]
+        .as_str()
+        .expect("owner auto id")
+        .to_string();
+    let (st, owner_auto_run) = fx
+        .req(
+            Method::POST,
+            &format!("/api/automations/{owner_auto_id}/run"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{owner_auto_run}");
+    let owner_auto_sid = owner_auto_run["sessionId"]
+        .as_str()
+        .expect("owner auto sid");
+    let owner_auto_detail = fx.wait_session_turns(owner_auto_sid, 1).await;
+    assert_eq!(
+        owner_auto_detail["session"]["autonomy"], "full",
+        "{owner_auto_detail}"
+    );
+    let owner_auto_line = fx.invocation_lines().pop().expect("owner auto invocation");
+    assert!(
+        owner_auto_line.contains("--dangerously-skip-permissions"),
+        "D1: owner-approved full automation must run with full bypass on defaults: {owner_auto_line}"
+    );
+    assert!(
+        !owner_auto_line.contains("--permission-mode dontAsk"),
+        "D1: owner-approved full automation must not append dontAsk: {owner_auto_line}"
+    );
+
+    let (st, agy_auto) = fx
+        .req(
+            Method::POST,
+            "/api/automations",
+            Some(json!({
+                "name": "Owner Agy Default Auto",
+                "enabled": true,
+                "action": {
+                    "prompt": "PR7_AGY_DEFAULT_AUTO",
+                    "provider": "agy",
+                },
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{agy_auto}");
+    let agy_auto_id = agy_auto["id"].as_str().expect("agy auto id");
+    let (st, agy_auto_run) = fx
+        .req(
+            Method::POST,
+            &format!("/api/automations/{agy_auto_id}/run"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{agy_auto_run}");
+    let agy_auto_sid = agy_auto_run["sessionId"].as_str().expect("agy auto sid");
+    let agy_auto_detail = fx.wait_session_turns(agy_auto_sid, 1).await;
+    assert_eq!(
+        agy_auto_detail["turns"][0]["status"], "completed",
+        "D1: agy automation must not fail with capability_unavailable on default settings: {agy_auto_detail}"
+    );
+
     let (st, mobile_auto) = fx
         .req_with_token(
             Method::POST,
@@ -347,16 +491,69 @@ async fn approved_autonomy_mobile_standard_and_legacy_rows_enforce_p2_p6() {
         .approved_autonomy;
     assert_eq!(stored_approved.as_deref(), Some("full"));
 
-    let lines = fx.invocation_lines();
-    let auto_line = lines.last().expect("auto invocation");
+    let auto_line = fx.invocation_lines().pop().expect("auto invocation");
     assert!(
         auto_line.contains("--permission-mode dontAsk")
             || auto_line.contains("--permission-mode=dontAsk"),
-        "unattended automation must reject prompts: {auto_line}"
+        "unattended mobile automation must reject prompts: {auto_line}"
     );
     assert!(
         !auto_line.contains("--dangerously-skip-permissions"),
-        "automation must not receive bypass flag: {auto_line}"
+        "m1: mobile automation must not bypass even with unattendedCap=full: {auto_line}"
+    );
+    assert!(
+        !auto_line.contains("--tools  ") && !auto_line.contains("--tools ''"),
+        "D1: unattended supervised automation must preserve read tools instead of NoTools: {auto_line}"
+    );
+
+    let (st, mobile_created_sess) = fx
+        .req_with_token(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "autonomy": "full",
+                "cwd": fx.repo.display().to_string(),
+                "text": "PR7_M1_MOBILE_CREATED",
+            })),
+            &mobile_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{mobile_created_sess}");
+    let mobile_created_sid = mobile_created_sess["session"]["id"]
+        .as_str()
+        .expect("mobile created sid")
+        .to_string();
+    assert_eq!(mobile_created_sess["session"]["autonomy"], "full");
+    fx.wait_session_turns(&mobile_created_sid, 1).await;
+    let mobile_created_line = fx.invocation_lines().pop().expect("mobile created line");
+    assert!(
+        !mobile_created_line.contains("--dangerously-skip-permissions"),
+        "mobile-created full session must not bypass before owner approval: {mobile_created_line}"
+    );
+
+    let (st, owner_upgrade_patch) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{mobile_created_sid}"),
+            Some(json!({ "autonomy": "full" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{owner_upgrade_patch}");
+    assert_eq!(owner_upgrade_patch["autonomy"], "full");
+    let (st, owner_after_patch) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{mobile_created_sid}/messages"),
+            Some(json!({ "input": { "text": "PR7_M1_OWNER_UPGRADED" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{owner_after_patch}");
+    fx.wait_session_turns(&mobile_created_sid, 2).await;
+    let upgraded_line = fx.invocation_lines().pop().expect("upgraded line");
+    assert!(
+        upgraded_line.contains("--dangerously-skip-permissions"),
+        "M1: owner PATCH to full must refresh elevationGrant so UI == CLI: {upgraded_line}"
     );
 
     let (st, owner_session) = fx
@@ -408,7 +605,21 @@ async fn approved_autonomy_mobile_standard_and_legacy_rows_enforce_p2_p6() {
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{mobile_patch}");
-    assert_eq!(mobile_patch["autonomy"], "supervised", "{mobile_patch}");
+    assert_eq!(mobile_patch["autonomy"], "full", "{mobile_patch}");
+    let (st, post_mobile_patch_msg) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{owner_sid}/messages"),
+            Some(json!({ "input": { "text": "PR7_POST_MOBILE_PATCH" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{post_mobile_patch_msg}");
+    fx.wait_session_turns(&owner_sid, 3).await;
+    let post_mobile_patch_line = fx.invocation_lines().pop().expect("post mobile patch");
+    assert!(
+        !post_mobile_patch_line.contains("--dangerously-skip-permissions"),
+        "M1: non-owner PATCH must not keep/grant owner elevation: {post_mobile_patch_line}"
+    );
 
     let (st, legacy_session) = fx
         .req(
@@ -426,37 +637,95 @@ async fn approved_autonomy_mobile_standard_and_legacy_rows_enforce_p2_p6() {
         .as_str()
         .expect("legacy sid")
         .to_string();
+    let (st, legacy_auto) = fx
+        .req(
+            Method::POST,
+            "/api/automations",
+            Some(json!({
+                "name": "Legacy Main Auto",
+                "enabled": true,
+                "approvedAutonomy": "full",
+                "action": {
+                    "prompt": "PR7_LEGACY_MAIN_BASE",
+                    "provider": "claude",
+                },
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{legacy_auto}");
+    let legacy_auto_id = legacy_auto["id"]
+        .as_str()
+        .expect("legacy auto id")
+        .to_string();
+    let legacy_run_id = format!("legacy-run-{}", uuid::Uuid::new_v4());
+    let legacy_actor_key = format!("automation_autonomy_actor:{legacy_auto_id}");
     fx.db()
         .with_write_tx(|tx| {
             tx.execute(
-                "UPDATE sessions SET autonomy = 'full', started_by = ?1, start_meta = NULL WHERE id = ?2",
+                "DELETE FROM desk_flags WHERE key = ?1",
+                af_desk_db::rusqlite::params![&legacy_actor_key],
+            )?;
+            tx.execute(
+                "INSERT INTO automation_runs (id, automation_id, status, triggered_by, started_by, purpose, work_key, scope, session_id, started_at)
+                 VALUES (?1, ?2, 'running', 'manual', '{\"kind\":\"user\"}', 'Legacy Auto', 'auto:legacy', '{}', ?3, '2026-01-01T00:00:00Z')",
+                af_desk_db::rusqlite::params![&legacy_run_id, &legacy_auto_id, &legacy_sid],
+            )?;
+            tx.execute(
+                "UPDATE sessions SET autonomy = 'full', started_by = ?1, start_meta = ?2 WHERE id = ?3",
                 af_desk_db::rusqlite::params![
-                    r#"{"kind":"automation","automationId":"legacy-auto-1"}"#,
+                    r#"{"kind":"user"}"#,
+                    r#"{"autonomyExplicit":true}"#,
                     &legacy_sid
                 ],
             )?;
             Ok(())
         })
-        .expect("seed legacy automation row");
+        .expect("seed legacy origin/main automation row");
 
-    let (st, legacy_msg) = fx
+    let (st, legacy_msg_full) = fx
         .req(
             Method::POST,
             &format!("/api/sessions/{legacy_sid}/messages"),
-            Some(json!({ "input": { "text": "PR7_LEGACY_READ_TIME_CLAMP" } })),
+            Some(json!({ "input": { "text": "PR7_LEGACY_MAIN_DEFAULT_FULL" } })),
         )
         .await;
-    assert_eq!(st, StatusCode::OK, "{legacy_msg}");
+    assert_eq!(st, StatusCode::OK, "{legacy_msg_full}");
     fx.wait_session_turns(&legacy_sid, 1).await;
-    let legacy_line = fx.invocation_lines().pop().expect("legacy invocation");
+    let legacy_full_line = fx.invocation_lines().pop().expect("legacy full invocation");
     assert!(
-        legacy_line.contains("--permission-mode dontAsk")
-            || legacy_line.contains("--permission-mode=dontAsk"),
-        "legacy automation row must enforce unattended dontAsk at read time: {legacy_line}"
+        legacy_full_line.contains("--dangerously-skip-permissions"),
+        "D1: legacy origin/main automation row linked via automation_runs.session_id must stay full on default unattendedCap=full: {legacy_full_line}"
+    );
+
+    let (st, cap_down) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "autonomy": { "unattendedCap": "supervised" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{cap_down}");
+    let (st, legacy_msg_clamped) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{legacy_sid}/messages"),
+            Some(json!({ "input": { "text": "PR7_LEGACY_UNATTENDED_CAP_CLAMP" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{legacy_msg_clamped}");
+    fx.wait_session_turns(&legacy_sid, 2).await;
+    let legacy_clamped_line = fx
+        .invocation_lines()
+        .pop()
+        .expect("legacy clamped invocation");
+    assert!(
+        legacy_clamped_line.contains("--permission-mode dontAsk")
+            || legacy_clamped_line.contains("--permission-mode=dontAsk"),
+        "D1/M6: legacy automation row linked via automation_runs.session_id must be recognized as unattended when unattendedCap is lowered: {legacy_clamped_line}"
     );
     assert!(
-        !legacy_line.contains("--dangerously-skip-permissions"),
-        "legacy automation row must not bypass at read time: {legacy_line}"
+        !legacy_clamped_line.contains("--dangerously-skip-permissions"),
+        "D1/M6: legacy automation row must not bypass when unattendedCap=supervised: {legacy_clamped_line}"
     );
 
     fx.shutdown().await;
@@ -482,11 +751,15 @@ async fn blackbox_nodes_owner_unattended_and_parent_caps_enforce_p2_p9() {
     assert_eq!(st, StatusCode::CREATED, "{bb_claude}");
     let bb_claude_sid = bb_claude["session"]["id"].as_str().expect("bb claude sid");
     let bb_claude_detail = fx.wait_session_turns(bb_claude_sid, 1).await;
-    assert_eq!(bb_claude_detail["session"]["autonomy"], "auto");
+    assert_eq!(bb_claude_detail["session"]["autonomy"], "full");
     let bb_claude_line = fx.invocation_lines().pop().expect("bb claude invocation");
     assert!(
         !bb_claude_line.contains("--dangerously-skip-permissions"),
         "blackbox claude must not receive bypass flag: {bb_claude_line}"
+    );
+    assert!(
+        bb_claude_line.contains("--permission-mode auto"),
+        "blackbox claude must clamp to auto: {bb_claude_line}"
     );
 
     let (st, _) = fx
@@ -495,6 +768,7 @@ async fn blackbox_nodes_owner_unattended_and_parent_caps_enforce_p2_p9() {
             "/api/settings",
             Some(json!({
                 "providers": {
+                    "defaultModels": { "codex": "gpt-5.4" },
                     "blackboxModels": ["codex:gpt-5.4"]
                 }
             })),
@@ -502,28 +776,37 @@ async fn blackbox_nodes_owner_unattended_and_parent_caps_enforce_p2_p9() {
         .await;
     assert_eq!(st, StatusCode::OK);
 
-    let (st, bb_codex) = fx
-        .req(
-            Method::POST,
-            "/api/sessions",
-            Some(json!({
-                "provider": "codex",
-                "model": "gpt-5.4",
-                "autonomy": "full",
-                "cwd": fx.repo.display().to_string(),
-                "text": "PR7_BLACKBOX_CODEX",
-            })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::CREATED, "{bb_codex}");
-    let bb_codex_sid = bb_codex["session"]["id"].as_str().expect("bb codex sid");
-    let bb_codex_detail = fx.wait_session_turns(bb_codex_sid, 1).await;
-    assert_eq!(bb_codex_detail["session"]["autonomy"], "auto");
-    let bb_codex_line = fx.invocation_lines().pop().expect("bb codex invocation");
-    assert!(
-        !bb_codex_line.contains("--dangerously-bypass-approvals-and-sandbox"),
-        "blackbox codex must not receive bypass flag: {bb_codex_line}"
-    );
+    for (model_req, prompt_tag) in [
+        ("gpt-5.4", "PR7_BLACKBOX_CODEX_EXPLICIT"),
+        ("default", "PR7_BLACKBOX_CODEX_DEFAULT"),
+        ("auto", "PR7_BLACKBOX_CODEX_AUTO_ALIAS"),
+    ] {
+        let (st, bb_codex) = fx
+            .req(
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "provider": "codex",
+                    "model": model_req,
+                    "autonomy": "full",
+                    "cwd": fx.repo.display().to_string(),
+                    "text": prompt_tag,
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{bb_codex}");
+        let bb_codex_sid = bb_codex["session"]["id"].as_str().expect("bb codex sid");
+        fx.wait_session_turns(bb_codex_sid, 1).await;
+        let bb_codex_line = fx.invocation_lines().pop().expect("bb codex invocation");
+        assert!(
+            !bb_codex_line.contains("--dangerously-bypass-approvals-and-sandbox"),
+            "B3/P9: blackbox codex ({model_req}) must not receive bypass flag: {bb_codex_line}"
+        );
+        assert!(
+            bb_codex_line.contains("sandbox_mode=\"workspace-write\""),
+            "B3/P9: blackbox codex ({model_req}) must clamp to workspace-write: {bb_codex_line}"
+        );
+    }
 
     let (st, _) = fx
         .req(
@@ -554,7 +837,7 @@ async fn blackbox_nodes_owner_unattended_and_parent_caps_enforce_p2_p9() {
     assert_eq!(st, StatusCode::CREATED, "{capped_owner}");
     let capped_sid = capped_owner["session"]["id"].as_str().expect("capped sid");
     let capped_detail = fx.wait_session_turns(capped_sid, 1).await;
-    assert_eq!(capped_detail["session"]["autonomy"], "supervised");
+    assert_eq!(capped_detail["session"]["autonomy"], "full");
     let capped_line = fx.invocation_lines().pop().expect("capped invocation");
     assert!(!capped_line.contains("--dangerously-skip-permissions"));
 
@@ -598,16 +881,31 @@ async fn blackbox_nodes_owner_unattended_and_parent_caps_enforce_p2_p9() {
         .await;
     assert_eq!(st, StatusCode::OK);
 
+    let (st, sup_parent) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "autonomy": "supervised",
+                "cwd": fx.repo.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sup_parent}");
+    let sup_parent_sid = sup_parent["session"]["id"]
+        .as_str()
+        .expect("sup parent sid");
+
     let (st, forked) = fx
         .req(
             Method::POST,
-            &format!("/api/sessions/{capped_sid}/fork"),
+            &format!("/api/sessions/{sup_parent_sid}/fork"),
             Some(json!({ "autonomy": "full" })),
         )
         .await;
     assert_eq!(st, StatusCode::CREATED, "{forked}");
     let fork_sid = forked["session"]["id"].as_str().expect("fork sid");
-    assert_eq!(forked["session"]["autonomy"], "supervised", "{forked}");
     let (st, fork_msg) = fx
         .req(
             Method::POST,
@@ -629,6 +927,7 @@ async fn blackbox_nodes_owner_unattended_and_parent_caps_enforce_p2_p9() {
 #[tokio::test]
 async fn external_mcp_follows_p6_policy_across_unattended_auto_full_and_supervised() {
     let fx = AutonomyPolicyFx::start().await;
+    let mobile_token = fx.pair_mobile_standard().await;
     let mcp_script = fx.root.join("fake-ext-mcp.sh");
     write_executable(&mcp_script, FAKE_STDIO_MCP_SCRIPT);
 
@@ -703,7 +1002,7 @@ async fn external_mcp_follows_p6_policy_across_unattended_auto_full_and_supervis
     let unattended_line = fx.invocation_lines().pop().expect("unattended line");
     assert!(
         !unattended_line.contains("ext-pr7-ro") && !unattended_line.contains("ext-pr7-mut"),
-        "unattended turn must not attach external MCP servers: {unattended_line}"
+        "D2: unattended supervised turn must not attach external MCP servers: {unattended_line}"
     );
 
     let (st, full_sess) = fx
@@ -719,16 +1018,35 @@ async fn external_mcp_follows_p6_policy_across_unattended_auto_full_and_supervis
         )
         .await;
     assert_eq!(st, StatusCode::CREATED, "{full_sess}");
-    fx.wait_session_turns(full_sess["session"]["id"].as_str().expect("sid"), 1)
-        .await;
+    let full_sid = full_sess["session"]["id"]
+        .as_str()
+        .expect("sid")
+        .to_string();
+    fx.wait_session_turns(&full_sid, 1).await;
     let full_line = fx.invocation_lines().pop().expect("full line");
     assert!(
-        full_line.contains("ext-pr7-ro"),
-        "read_only external MCP should attach in full session: {full_line}"
+        full_line.contains("ext-pr7-ro") && full_line.contains("ext-pr7-mut"),
+        "D2: owner-approved full session must attach both read_only and mutating external MCP: {full_line}"
+    );
+
+    let (st, mobile_on_full) = fx
+        .req_with_token(
+            Method::POST,
+            &format!("/api/sessions/{full_sid}/messages"),
+            Some(json!({ "input": { "text": "PR7_MCP_MOBILE_NARROWED" } })),
+            &mobile_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{mobile_on_full}");
+    fx.wait_session_turns(&full_sid, 2).await;
+    let mobile_narrowed_line = fx.invocation_lines().pop().expect("mobile narrowed line");
+    assert!(
+        mobile_narrowed_line.contains("ext-pr7-ro"),
+        "D2: read_only external MCP should attach in mobile-narrowed supervised session: {mobile_narrowed_line}"
     );
     assert!(
-        !full_line.contains("ext-pr7-mut"),
-        "mutating external MCP must not auto-attach without approval in full session: {full_line}"
+        !mobile_narrowed_line.contains("ext-pr7-mut"),
+        "D2: mutating external MCP must be blocked when narrowed to supervised: {mobile_narrowed_line}"
     );
 
     let (st, auto_sess) = fx
@@ -748,12 +1066,8 @@ async fn external_mcp_follows_p6_policy_across_unattended_auto_full_and_supervis
         .await;
     let auto_line = fx.invocation_lines().pop().expect("auto line");
     assert!(
-        auto_line.contains("ext-pr7-ro"),
-        "read_only external MCP should attach in auto session: {auto_line}"
-    );
-    assert!(
-        !auto_line.contains("ext-pr7-mut"),
-        "mutating external MCP must not auto-attach without approval in auto session: {auto_line}"
+        auto_line.contains("ext-pr7-ro") && auto_line.contains("ext-pr7-mut"),
+        "D2: owner-approved auto session must attach both read_only and mutating external MCP: {auto_line}"
     );
 
     let (st, sup_sess) = fx
@@ -773,8 +1087,417 @@ async fn external_mcp_follows_p6_policy_across_unattended_auto_full_and_supervis
         .await;
     let sup_line = fx.invocation_lines().pop().expect("supervised line");
     assert!(
-        sup_line.contains("ext-pr7-ro") && sup_line.contains("ext-pr7-mut"),
-        "supervised interactive session should attach both external MCP servers: {sup_line}"
+        sup_line.contains("ext-pr7-ro"),
+        "D2: supervised session should attach read_only external MCP: {sup_line}"
+    );
+    assert!(
+        !sup_line.contains("ext-pr7-mut"),
+        "D2: supervised session must block mutating external MCP without approval: {sup_line}"
+    );
+
+    let (st, bot_created) = fx
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "bot-d2-mcp",
+                "slug": "bot-d2-mcp",
+                "displayName": "D2 MCP Bot",
+                "role": "developer",
+                "agentHarness": "claude",
+                "writeMode": "workspace_write",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot_created}");
+
+    let (st, owner_bot_msg) = fx
+        .req(
+            Method::POST,
+            "/api/bots/bot-d2-mcp/messages",
+            Some(json!({ "content": "D2_BOT_OWNER_TURN" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{owner_bot_msg}");
+    let owner_bot_mid = owner_bot_msg["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("owner bot mid");
+    fx.wait_bot_message("bot-d2-mcp", owner_bot_mid).await;
+    let owner_bot_line = fx.invocation_lines().pop().expect("owner bot line");
+    assert!(
+        owner_bot_line.contains("ext-pr7-ro") && owner_bot_line.contains("ext-pr7-mut"),
+        "D2: owner BotWorkspaceWrite turn must attach mutating external MCP: {owner_bot_line}"
+    );
+
+    let (st, mobile_bot_msg) = fx
+        .req_with_token(
+            Method::POST,
+            "/api/bots/bot-d2-mcp/messages",
+            Some(json!({ "content": "D2_BOT_MOBILE_TURN" })),
+            &mobile_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{mobile_bot_msg}");
+    let mobile_bot_mid = mobile_bot_msg["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("mobile bot mid");
+    fx.wait_bot_message("bot-d2-mcp", mobile_bot_mid).await;
+    let mobile_bot_line = fx.invocation_lines().pop().expect("mobile bot line");
+    assert!(
+        !mobile_bot_line.contains("ext-pr7-mut"),
+        "D2/Bot: mobile-narrowed bot turn must block mutating external MCP: {mobile_bot_line}"
+    );
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn b1_mobile_followup_usage_limit_auto_retry_preserves_narrowed_grant() {
+    let fx = AutonomyPolicyFx::start().await;
+    let mobile_token = fx.pair_mobile_standard().await;
+
+    let near_reset = (chrono::Utc::now() + chrono::TimeDelta::seconds(2)).to_rfc3339();
+    let limit_marker = fx.root.join("b1-limit-fired");
+    let b1_cli = fx.root.join("fake-b1-provider.sh");
+    let b1_script = format!(
+        r#"#!/bin/sh
+ARGS_FLAT=$(printf '%s' "$*" | tr '\n' ' ')
+printf 'ARGS=%s\n' "$ARGS_FLAT" >> '{log}'
+case "$*" in
+  *B1_MOBILE_LIMIT_TRIGGER*)
+    if [ ! -f '{marker}' ]; then
+      touch '{marker}'
+      echo 'HTTP 429 Too Many Requests · resets {reset}' >&2
+      exit 1
+    fi
+    ;;
+esac
+printf '{{"type":"system","subtype":"init","session_id":"claude-b1-sid"}}\n'
+printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"ok"}}]}}}}\n'
+printf '{{"type":"result","subtype":"success","session_id":"claude-b1-sid","result":"ok"}}\n'
+"#,
+        log = fx.invoke_log.display(),
+        marker = limit_marker.display(),
+        reset = near_reset,
+    );
+    write_executable(&b1_cli, &b1_script);
+    let srv = fx.srv.as_ref().expect("srv");
+    srv.set_test_provider_bin(Some(b1_cli));
+    srv.set_test_session_auto_retry_delays(Some(vec![Duration::from_millis(25)]));
+
+    let (st, _) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({
+                "sessions": { "autoRetry": true },
+                "providers": { "autoSwitchOnLimit": false }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, owner_session) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "autonomy": "full",
+                "cwd": fx.repo.display().to_string(),
+                "text": "B1_OWNER_BASELINE_FULL",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{owner_session}");
+    let sid = owner_session["session"]["id"]
+        .as_str()
+        .expect("sid")
+        .to_string();
+    fx.wait_session_turns(&sid, 1).await;
+    let first_line = fx.invocation_lines().pop().expect("first invocation");
+    assert!(
+        first_line.contains("--dangerously-skip-permissions"),
+        "owner baseline must run with bypass: {first_line}"
+    );
+
+    let (st, mobile_msg) = fx
+        .req_with_token(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "input": { "text": "B1_MOBILE_LIMIT_TRIGGER" } })),
+            &mobile_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{mobile_msg}");
+
+    let detail = fx.wait_session_turns(&sid, 3).await;
+    assert_eq!(detail["turns"][1]["status"], "failed", "{detail}");
+    assert_eq!(
+        detail["turns"][1]["error"]["code"], "usage_limit_reached",
+        "{detail}"
+    );
+    assert_eq!(detail["turns"][2]["status"], "completed", "{detail}");
+
+    let lines = fx.invocation_lines();
+    assert!(lines.len() >= 3, "expected 3 invocations, got {lines:?}");
+    let retry_line = lines.last().expect("retry line");
+    assert!(
+        !retry_line.contains("--dangerously-skip-permissions"),
+        "B1: usage_limit auto-retry of mobile turn must NOT escalate to full bypass: {retry_line}"
+    );
+    assert!(
+        retry_line.contains("--permission-mode dontAsk")
+            || retry_line.contains("--permission-mode=dontAsk"),
+        "B1: usage_limit auto-retry must stay unattended supervised (dontAsk): {retry_line}"
+    );
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn b2_mobile_bot_write_mode_and_room_turns_stay_read_only_without_bypass() {
+    let fx = AutonomyPolicyFx::start().await;
+    let mobile_token = fx.pair_mobile_standard().await;
+
+    for (bot_id, harness) in [("bot-b2-claude", "claude"), ("bot-b2-codex", "codex")] {
+        let (st, created) = fx
+            .req(
+                Method::POST,
+                "/api/bots",
+                Some(json!({
+                    "botId": bot_id,
+                    "slug": bot_id,
+                    "displayName": bot_id,
+                    "role": "developer",
+                    "agentHarness": harness,
+                    "writeMode": "read_only",
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+
+        let (st, patched) = fx
+            .req_with_token(
+                Method::PATCH,
+                &format!("/api/bots/{bot_id}"),
+                Some(json!({ "writeMode": "workspace_write" })),
+                &mobile_token,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{patched}");
+
+        let (st, mobile_sent) = fx
+            .req_with_token(
+                Method::POST,
+                &format!("/api/bots/{bot_id}/messages"),
+                Some(json!({ "content": format!("B2_MOBILE_{harness}") })),
+                &mobile_token,
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{mobile_sent}");
+        let mid = mobile_sent["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("mid");
+        fx.wait_bot_message(bot_id, mid).await;
+        let line = fx.invocation_lines().pop().expect("bot mobile line");
+        if harness == "claude" {
+            assert!(
+                !line.contains("--permission-mode dontAsk") && !line.contains("Edit,Write"),
+                "B2: mobile-patched claude bot must stay read-only without dontAsk: {line}"
+            );
+        } else {
+            assert!(
+                line.contains("--sandbox read-only")
+                    && !line.contains("sandbox_mode=\"workspace-write\"")
+                    && !line.contains("--dangerously-bypass-approvals-and-sandbox"),
+                "B2: mobile-patched codex bot must run in read-only sandbox without workspace-write or bypass: {line}"
+            );
+        }
+
+        let (st, owner_after_mobile_patch) = fx
+            .req(
+                Method::POST,
+                &format!("/api/bots/{bot_id}/messages"),
+                Some(json!({ "content": format!("B2_OWNER_ON_MOBILE_PATCHED_{harness}") })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{owner_after_mobile_patch}");
+        let owner_mid = owner_after_mobile_patch["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("owner mid");
+        fx.wait_bot_message(bot_id, owner_mid).await;
+        let owner_line = fx.invocation_lines().pop().expect("bot owner line");
+        if harness == "claude" {
+            assert!(
+                !owner_line.contains("--permission-mode dontAsk")
+                    && !owner_line.contains("Edit,Write"),
+                "B2: owner turn on mobile-patched claude bot must still stay read-only without dontAsk: {owner_line}"
+            );
+        } else {
+            assert!(
+                owner_line.contains("--sandbox read-only")
+                    && !owner_line.contains("sandbox_mode=\"workspace-write\"")
+                    && !owner_line.contains("--dangerously-bypass-approvals-and-sandbox"),
+                "B2: owner turn on mobile-patched codex bot must still stay read-only: {owner_line}"
+            );
+        }
+    }
+
+    let (st, owner_bot) = fx
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "bot-b2-room-codex",
+                "slug": "bot-b2-room-codex",
+                "displayName": "Room Codex Bot",
+                "role": "developer",
+                "agentHarness": "codex",
+                "writeMode": "workspace_write",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{owner_bot}");
+
+    let (st, room) = fx
+        .req(
+            Method::POST,
+            "/api/rooms",
+            Some(json!({
+                "roomId": "room-b2-policy",
+                "name": "B2 Room",
+                "mode": "pipeline",
+                "members": ["bot-b2-room-codex"],
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{room}");
+
+    let (st, room_owner_msg) = fx
+        .req(
+            Method::POST,
+            "/api/rooms/room-b2-policy/messages",
+            Some(json!({ "content": "@bot-b2-room-codex B2_ROOM_OWNER" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{room_owner_msg}");
+    fx.wait_room_idle("room-b2-policy", 2).await;
+    let room_owner_line = fx.invocation_lines().pop().expect("room owner line");
+    assert!(
+        room_owner_line.contains("sandbox_mode=\"workspace-write\""),
+        "B2 baseline: owner room message targeting owner workspace_write bot must retain workspace-write: {room_owner_line}"
+    );
+
+    let (st, room_mobile_msg) = fx
+        .req_with_token(
+            Method::POST,
+            "/api/rooms/room-b2-policy/messages",
+            Some(json!({ "content": "@bot-b2-room-codex B2_ROOM_MOBILE" })),
+            &mobile_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{room_mobile_msg}");
+    fx.wait_room_idle("room-b2-policy", 4).await;
+    let room_mobile_line = fx.invocation_lines().pop().expect("room mobile line");
+    assert!(
+        room_mobile_line.contains("--sandbox read-only")
+            && !room_mobile_line.contains("sandbox_mode=\"workspace-write\"")
+            && !room_mobile_line.contains("--dangerously-bypass-approvals-and-sandbox"),
+        "B2: mobile room message targeting owner workspace_write bot must be clamped to read-only: {room_mobile_line}"
+    );
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn m4_queued_turn_provenance_persists_in_db_and_narrows_when_missing() {
+    let fx = AutonomyPolicyFx::start().await;
+    let db = fx.db();
+    let prov = af_desk_server::policy_shadow::TurnProvenance::for_actor("mobile:standard");
+    af_desk_server::policy_shadow::park_queued_turn_provenance_db(&db, "s-m4", "t-m4", prov);
+    let reopened = fx.db();
+    let loaded =
+        af_desk_server::policy_shadow::take_queued_turn_provenance_db(&reopened, "s-m4", "t-m4");
+    assert_eq!(loaded, Some(prov));
+    assert_eq!(
+        af_desk_server::policy_shadow::take_queued_turn_provenance_db(&reopened, "s-m4", "t-m4"),
+        None
+    );
+
+    let (st, owner_session) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "autonomy": "full",
+                "cwd": fx.repo.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{owner_session}");
+    let sid = owner_session["session"]["id"]
+        .as_str()
+        .expect("sid")
+        .to_string();
+
+    let slow_marker = fx.root.join("m4-slow-done");
+    let slow_cli = fx.root.join("fake-m4-provider.sh");
+    let slow_script = format!(
+        r#"#!/bin/sh
+ARGS_FLAT=$(printf '%s' "$*" | tr '\n' ' ')
+printf 'ARGS=%s\n' "$ARGS_FLAT" >> '{log}'
+case "$*" in
+  *M4_TURN_ONE_HOLD*)
+    sleep 0.4
+    touch '{marker}'
+    ;;
+esac
+printf '{{"type":"system","subtype":"init","session_id":"claude-m4-sid"}}\n'
+printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"ok"}}]}}}}\n'
+printf '{{"type":"result","subtype":"success","session_id":"claude-m4-sid","result":"ok"}}\n'
+"#,
+        log = fx.invoke_log.display(),
+        marker = slow_marker.display(),
+    );
+    write_executable(&slow_cli, &slow_script);
+    fx.srv
+        .as_ref()
+        .expect("srv")
+        .set_test_provider_bin(Some(slow_cli));
+
+    let (st, m1) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "input": { "text": "M4_TURN_ONE_HOLD" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{m1}");
+
+    let (st, m2) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "input": { "text": "M4_TURN_TWO_QUEUED_MISSING_FLAG" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{m2}");
+    af_desk_server::policy_shadow::clear_queued_turn_provenance_db(&fx.db(), &sid);
+
+    fx.wait_session_turns(&sid, 2).await;
+    let lines = fx.invocation_lines();
+    assert!(lines.len() >= 2, "expected 2 invocations, got {lines:?}");
+    let second_line = lines.last().expect("second invocation");
+    assert!(
+        !second_line.contains("--dangerously-skip-permissions"),
+        "m4: queued turn with missing persisted provenance must fail closed to narrowest grant: {second_line}"
+    );
+    assert!(
+        second_line.contains("--permission-mode dontAsk")
+            || second_line.contains("--permission-mode=dontAsk"),
+        "m4: queued turn with missing persisted provenance must run unattended (dontAsk): {second_line}"
     );
 
     fx.shutdown().await;

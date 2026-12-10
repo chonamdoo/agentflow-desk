@@ -546,7 +546,7 @@ async fn policy_shadow_records_exact_mismatch_payloads_and_stays_silent_on_norma
         .await;
     assert_eq!(st, StatusCode::OK, "{full_auto_session}");
     assert_eq!(
-        full_auto_session["session"]["autonomy"], "supervised",
+        full_auto_session["session"]["autonomy"], "full",
         "{full_auto_session}"
     );
     fx.assert_no_shadow_events_after(

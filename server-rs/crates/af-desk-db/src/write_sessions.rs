@@ -1535,7 +1535,19 @@ impl DeskDb {
                     .unwrap_or(current.autonomy);
                 let patched_model_selection =
                     patch_clone.get("provider").is_some() || patch_clone.get("model").is_some();
-                let start_meta = if patched_autonomy.is_some() || patched_model_selection {
+                let patch_start_meta_grant = patch_clone
+                    .get("startMeta")
+                    .and_then(|v| v.get("elevationGrant"))
+                    .and_then(Value::as_str);
+                let patch_start_meta_blackbox = patch_clone
+                    .get("startMeta")
+                    .and_then(|v| v.get("blackbox"))
+                    .and_then(Value::as_bool);
+                let start_meta = if patched_autonomy.is_some()
+                    || patched_model_selection
+                    || patch_start_meta_grant.is_some()
+                    || patch_start_meta_blackbox.is_some()
+                {
                     let mut meta = current
                         .start_meta
                         .as_deref()
@@ -1551,6 +1563,21 @@ impl DeskDb {
                             meta.as_ref(),
                             true,
                         ));
+                    }
+                    if patch_start_meta_grant.is_some() || patch_start_meta_blackbox.is_some() {
+                        let mut map = meta
+                            .and_then(|v| v.as_object().cloned())
+                            .unwrap_or_default();
+                        if let Some(grant) = patch_start_meta_grant {
+                            map.insert(
+                                "elevationGrant".to_string(),
+                                Value::String(grant.to_string()),
+                            );
+                        }
+                        if let Some(bb) = patch_start_meta_blackbox {
+                            map.insert("blackbox".to_string(), Value::Bool(bb));
+                        }
+                        meta = Some(Value::Object(map));
                     }
                     meta.map(|val| serde_json::to_string(&val)).transpose()?
                 } else {

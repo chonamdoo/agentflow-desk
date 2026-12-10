@@ -1625,14 +1625,17 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 | 층 | 규칙 |
 |---|---|
 | 호출 인자 | 요청 권한과 실행 형태의 상한 중 작은 값 |
-| 소유자 | 소유자가 정한 상한 이하 |
+| 소유자 | 소유자가 정한 상한(`settings.autonomy.ownerCap`, 기본 `full`) 이하 |
 | 부모 | 부모 실행의 유효 권한 이하 |
-| 무인 | 사람이 지켜보지 않는 실행(일정, 자동화, 깨우기, 웹훅)은 무인 상한 이하이고, 승인 질문은 거절로 닫는다 |
+| 무인 | 사람이 지켜보지 않는 실행(일정, 자동화, 깨우기, PM 런타임, 웹훅)은 무인 상한(`settings.autonomy.unattendedCap`, 기본 `full`) 이하이고, 승인 질문은 거절로 닫는다 |
 | 승격 출처 | 소유자 승인 기록이 없으면 물어보고 실행 이하 |
 | 블랙박스 | 블랙박스 노드는 작업 폴더 자동 편집 이하 |
 
-- **승격 출처.** 소유자 승인 기록은 소유자 인증(로컬 소유자, 설치 토큰)으로 저장한 설정이나 1회용 승인 CAS(§26.2)다. 요청 본문의 필드(`approvedAutonomy` 포함), `mobile:standard` 범위, 봇·세션 토큰은 승격 출처가 아니다.
-- **블랙박스 노드.** 프로바이더가 제공하는 자체 오케스트레이터(하위 실행을 스스로 띄우는 모드)는 안을 들여다보지 않고 밖에서만 경계 짓는 노드다. 이 절의 정지·프로바이더·모델·권한 판정을 노드 전체에 적용하고, 전체 우회 인자(`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`)를 넘기지 않는다. 노드가 만든 저장소 변경의 완료는 `run.done`으로만 판정한다(§26.1).
+- **승격 출처.** 소유자 승인 기록은 소유자 인증(로컬 소유자, 설치 토큰)으로 저장한 설정(세션 `startMeta.elevationGrant`, 자동화 생성·수정 행위자, 봇 `writeMode` 저장 행위자)이나 1회용 승인 CAS(§26.2)다. 요청 본문의 필드(비소유자가 저장한 `approvedAutonomy` 포함), `mobile:standard` 범위, 봇·세션 토큰은 승격 출처가 아니다. 소유자가 생성·수정한 자동화의 `approvedAutonomy`와 봇의 `writeMode`는 소유자 승인 출처로 인정하며, 행위자 기록이 없는 기존 저장 행(마이그레이션 이전 레거시 행)은 기존 `main` 동작 유지를 위해 소유자 기록으로 간주한다. 비소유자가 생성·수정했거나 비소유자가 실행을 요청한 자동화·봇·세션 턴은 `supervised` 이하로 제한한다. 기존 저장 값은 마이그레이션으로 덮어쓰지 않고 읽을 때 판정하며, 기존 자동화 세션 판정은 `started_by.kind`뿐 아니라 `automation_runs.session_id` 연결도 함께 본다.
+- **무인 실행 도구 및 승인 질문.** 무인 실행(일정, 자동화, 역할 깨우기, PM 런타임, 웹훅)은 `Ask::Reject`로 승인 질문을 즉시 거절하되, 읽기 도구는 유지한다(`NoTools`/`--tools ""`로 강등하지 않으며 `agy` 자동화가 기본 설정에서 `capability_unavailable`로 실패하지 않게 한다). PM 런타임과 역할 깨우기 턴도 같은 무인 규칙을 적용해 판정(`Ask::Reject`)과 실제 실행(대화형 질문 비활성·즉시 거절)이 일치하게 한다.
+- **외부 MCP (`P6`).** 외부 MCP 서버(변경형 `mutating_requires_approval` 포함)는 `effective_autonomy` 정책 결과를 그대로 소비한다. 소유자 승인으로 유효 권한이 `auto` 또는 `full`(`WorkspaceAutoEdit`, `FullBypass`, `BotWorkspaceWrite`)이면 첨부하고, `supervised` 이하로 좁혀진 실행(또는 무인 `supervised` 이하)에서는 변경형 외부 MCP를 승인 없이 자동 첨부하지 않는다(`IsolationScope::Session`·`IsolationScope::Bot` 공통; 페일오버 시도는 정책 판정 뒤 MCP를 준비한다).
+- **소유자 전용 설정·프로젝트 키.** `PATCH /api/projects/:id`의 `autonomy`, `PATCH /api/settings`의 `autonomy`·`projects.*`(비객체 삭제 우회 포함)·`providers.blackboxModels`는 소유자 전용이며 비소유자 요청 시 HTTP 403 `owner_required`로 거부한다. 새 설정 키와 기본값은 `settings.autonomy.ownerCap` = `"full"`, `settings.autonomy.unattendedCap` = `"full"`, `settings.providers.blackboxModels` = `[]`이다.
+- **블랙박스 노드.** 프로바이더가 제공하는 자체 오케스트레이터(하위 실행을 스스로 띄우는 모드; `role == "blackbox"`, `startMeta.blackbox`/`nodeKind`/`executionKind`, 또는 정규화·기본 모델 해석 결과가 `settings.providers.blackboxModels`에 일치하는 경우)는 안을 들여다보지 않고 밖에서만 경계 짓는 노드다. 이 절의 정지·프로바이더·모델·권한 판정을 노드 전체에 적용하고, 전체 우회 인자(`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`)를 넘기지 않는다. 노드가 만든 저장소 변경의 완료는 `run.done`으로만 판정한다(§26.1).
 
 ### 30.6 거절, 보호 경로, 자동화 (`P6`, `P7`, `P8`)
 
@@ -1643,6 +1646,14 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-10, 설계 변경 (무인 실행 소유자 설정 존중·외부 MCP 정책 연동·소유자 전용 권한/블랙박스 설정 키 확정, ADR-0035 PR7, 소유자 결정 D1·D2·D3, #649 / #671)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§30.5` 무인 실행 규칙을 확정했다(D1): 소유자가 생성·수정한 자동화의 `approvedAutonomy`와 봇 `writeMode`는 소유자 승인 출처(`Owner`)로 인정하고 `settings.autonomy.unattendedCap` 기본값은 `"full"`로 두어 기존 `main` 동작(소유자 저장 자동화 `autonomy='full'`, 행위자 미기록 레거시 행 포함)을 유지한다. 비소유자(`mobile:standard` 등)가 생성·수정하거나 실행을 요청한 자동화·봇·세션 턴은 `supervised` 이하로 제한한다. 무인 실행은 승인 질문을 거절(`Ask::Reject`)로 닫되 읽기 도구는 유지(`NoTools`/`--tools ""` 강등 금지, `agy` 자동화가 기본 설정에서 `capability_unavailable`로 실패하지 않음)하고, 기존 자동화 세션은 `automation_runs.session_id` 연결로도 판별하며, PM 런타임·역할 깨우기 턴에도 같은 무인 규칙을 적용한다 | 기존 소유자 자동화·`agy` 자동화·읽기 도구를 깨지 않으면서 비소유자 승격과 무인 승인 질문 대기를 차단하고, 저장 값을 덮어쓰지 않고 읽기 시점에 `effective_autonomy`로 판정하기 위함(#649 / #671, 소유자 결정 D1). `policy_model` 무변경 반례 0(입력 75,497,522, 변이 22/22) | `af-desk-db`, `af-desk-server`(`policy_shadow.rs`, `providers/`, `automation_engine.rs`, `session_runner.rs`, `bot_chat_runner.rs`, `room_runner.rs`, `routes_batch3/`) |
+| 2 | `§30.5` 외부 MCP(`P6`) 연결 규칙을 확정했다(D2): 외부 MCP(변경형 `mutating_requires_approval` 포함)는 정책 밖 별도 규칙 없이 `effective_autonomy` 결과를 그대로 소비해 유효 권한이 소유자 승인 `auto`/`full`(`WorkspaceAutoEdit`·`FullBypass`·`BotWorkspaceWrite`)이면 첨부하고 `supervised` 이하로 좁혀진 실행에서는 승인 없이 자동 첨부하지 않는다(`IsolationScope::Session`·`IsolationScope::Bot` 공통, 페일오버 시도는 정책 판정 뒤 MCP 준비) | 소유자 승인 `auto`/`full` 세션의 외부 MCP 동작을 보존하면서 `supervised` 이하로 축소된 실행이나 비소유자 봇 턴에서 변경형 외부 MCP가 무단 연결되는 경로를 닫기 위함(#649 / #671, 소유자 결정 D2) | `af-desk-server`(`providers/mod.rs`, `providers/claude.rs`, `providers/codex.rs`, `providers/agy.rs`, `mcp_marketplace_runtime.rs`, `session_runner.rs`) |
+| 3 | `§30.5`에 새 설정 키(`settings.autonomy.ownerCap` 기본 `"full"`, `settings.autonomy.unattendedCap` 기본 `"full"`, `settings.providers.blackboxModels` 기본 `[]`)와 소유자 전용 쓰기 범위(`PATCH /api/projects/:id`의 `autonomy`, `PATCH /api/settings`의 `autonomy`·`projects.*`·`providers.blackboxModels` 및 비객체 우회 → 비소유자 HTTP 403 `owner_required`)를 확정했다(D3) | 비소유자(`mobile:standard` 등)가 권한 상한이나 블랙박스 모델 목록을 넓혀 정책을 우회하는 경로를 계약으로 닫기 위함(#649 / #671, 소유자 결정 D3) | `af-desk-db`(`settings.rs`), `af-desk-server`(`routes_batch2/projects_settings.rs`, `policy_shadow.rs`) |
 
 ### 2026-12-10, 설계 변경 (허용 목록 초깃값·기존 출처 카탈로그·`default` 항목·계정 추가 편입 및 소유자 전용 범위 확정, ADR-0035 PR6, 소유자 결정, #649 / #664)
 

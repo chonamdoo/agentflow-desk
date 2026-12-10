@@ -353,8 +353,13 @@ pub async fn handle_genui_approval_outcome(
         "content": prompt,
     });
     let delivery_bot_id = delivery.bot_id;
+    let delivery_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
     let (_payload, maybe_turn) = run_db(ctx.db, move |db| {
-        prepare_bot_chat_turn(db, &delivery_bot_id, &body, BotChatOrigin::Direct)
+        let (p, mut t) = prepare_bot_chat_turn(db, &delivery_bot_id, &body, BotChatOrigin::Direct)?;
+        if let Some(turn) = t.as_mut() {
+            turn.elevation_grant = delivery_grant;
+        }
+        Ok((p, t))
     })
     .await
     .map_err(|err| db_error_response(err, &b1))?;
@@ -751,6 +756,7 @@ pub async fn handle_pinned_release_skill_turn(
         let model_selection = input.model_selection;
         let effort_override = input.effort_override;
         let attachment_context = input.attachment_context;
+        let actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
         let res = run_db(ctx.db, move |db| {
             let (mut payload, mut turn) =
                 prepare_bot_chat_turn(db, &bid_turn, &body_owned, BotChatOrigin::Direct)?;
@@ -760,6 +766,7 @@ pub async fn handle_pinned_release_skill_turn(
                 turn.attachment_context = attachment_context;
                 turn.attachments = attachments_for_turn;
                 turn.pinned_skill = Some((skill_label.clone(), skill_instructions));
+                turn.elevation_grant = actor_grant;
             }
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("release".to_string(), Value::String(skill_label));

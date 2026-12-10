@@ -23,8 +23,7 @@ use crate::agy_routing::RoutingToolset;
 use crate::chat_attachments::SavedChatAttachment;
 use crate::session_runner::{
     CliUsageSnapshot, ToolProfile, TurnPermissionPolicy, effective_permission_policy,
-    effective_session_tool_profile_with_autonomy, effective_tool_profile_for_policy,
-    is_unattended_session, resolve_turn_permission_policy_with_effective,
+    effective_tool_profile_for_policy, is_unattended_session,
 };
 use crate::setup_status::{SetupCheck, SetupProbeEnv};
 
@@ -361,7 +360,6 @@ pub fn is_agy_read_only_session_input(
     role: &str,
     autonomy: Option<&str>,
     plan_mode: bool,
-    unattended: bool,
 ) -> bool {
     if !is_agy_provider_str(provider) || read_only_supported(SupportedProvider::Agy) {
         return false;
@@ -369,8 +367,7 @@ pub fn is_agy_read_only_session_input(
     if is_read_only_or_pm_session_role(role) || plan_mode {
         return true;
     }
-    let norm_autonomy = af_desk_db::normalize_autonomy_level(autonomy);
-    norm_autonomy == Some("read_only") || (unattended && norm_autonomy != Some("full"))
+    af_desk_db::normalize_autonomy_level(autonomy) == Some("read_only")
 }
 
 pub fn is_agy_read_only_session_record(session: &SessionRecord, effective_autonomy: &str) -> bool {
@@ -379,7 +376,6 @@ pub fn is_agy_read_only_session_record(session: &SessionRecord, effective_autono
         &session.role,
         Some(effective_autonomy),
         session.plan_mode,
-        is_unattended_session(session),
     )
 }
 
@@ -431,13 +427,7 @@ pub fn is_agy_read_only_resolved_session_body_with_default_role(
         .or_else(|| resolved.get("plan_mode"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    is_agy_read_only_session_input(
-        provider,
-        role,
-        autonomy,
-        plan_mode,
-        is_unattended_session_body(resolved),
-    )
+    is_agy_read_only_session_input(provider, role, autonomy, plan_mode)
 }
 
 pub fn is_agy_read_only_resolved_session_body(resolved: &Value) -> bool {
@@ -1042,23 +1032,32 @@ pub enum BotTurnContext {
 }
 
 impl ResolvedPermission {
-    /// Resolves permission for a session using its stored autonomy setting.
+    /// Resolves permission for a session using its stored autonomy setting through `effective_autonomy`.
     pub fn for_session(session: &SessionRecord) -> Self {
-        Self::for_session_with_effective(session, &session.autonomy)
-    }
-
-    /// Resolves permission for a session using an effective autonomy level from the Option 1 priority chain.
-    pub fn for_session_with_effective(session: &SessionRecord, effective_autonomy: &str) -> Self {
-        let tool_profile =
-            effective_session_tool_profile_with_autonomy(session, effective_autonomy);
-        let requested_policy = resolve_turn_permission_policy_with_effective(
-            session,
-            tool_profile,
-            effective_autonomy,
-        );
-        let unattended_non_full =
-            is_unattended_session(session) && !effective_autonomy.eq_ignore_ascii_case("full");
-        Self::from_parts(tool_profile, requested_policy, unattended_non_full)
+        use af_protocol::policy::{AutonomyInput, AutonomyLevel, effective_autonomy};
+        let attended = !is_unattended_session(session);
+        let shape_cap = if crate::session_runner::tool_profile_for_session_role(&session.role)
+            != ToolProfile::WriteWorker
+            || session.plan_mode
+        {
+            AutonomyLevel::ReadOnly
+        } else {
+            AutonomyLevel::Full
+        };
+        let input = AutonomyInput {
+            requested: AutonomyLevel::from_str_lossy(Some(&session.autonomy))
+                .unwrap_or(AutonomyLevel::WorkspaceAuto),
+            owner_cap: AutonomyLevel::Full,
+            unattended_cap: AutonomyLevel::Full,
+            shape_cap,
+            parent_cap: AutonomyLevel::Full,
+            grant: crate::policy_shadow::session_stored_elevation_grant(session),
+            attended,
+            is_blackbox: session.role.trim().eq_ignore_ascii_case("blackbox")
+                || crate::policy_shadow::is_blackbox_start_meta(session.start_meta.as_ref()),
+        };
+        let (autonomy, ask) = effective_autonomy(&input);
+        Self::from_session_policy(session, autonomy, ask)
     }
 
     /// Resolves permission for a session directly from `effective_policy` autonomy and ask outputs.
@@ -1089,25 +1088,6 @@ impl ResolvedPermission {
                         rejects_asks,
                     );
                 }
-                if rejects_asks && autonomy != AutonomyLevel::Full {
-                    return match autonomy {
-                        AutonomyLevel::WorkspaceAuto => Self::from_parts(
-                            ToolProfile::WriteWorker,
-                            TurnPermissionPolicy::WorkspaceAutoEdit,
-                            true,
-                        ),
-                        AutonomyLevel::ReadOnly | AutonomyLevel::Supervised => Self::from_parts(
-                            ToolProfile::NoTools,
-                            TurnPermissionPolicy::UnattendedReject,
-                            true,
-                        ),
-                        AutonomyLevel::Full => Self::from_parts(
-                            ToolProfile::WriteWorker,
-                            TurnPermissionPolicy::FullBypass,
-                            true,
-                        ),
-                    };
-                }
                 match autonomy {
                     AutonomyLevel::ReadOnly => Self::from_parts(
                         ToolProfile::ReadOnlyExplorer,
@@ -1127,7 +1107,7 @@ impl ResolvedPermission {
                     AutonomyLevel::Full => Self::from_parts(
                         ToolProfile::WriteWorker,
                         TurnPermissionPolicy::FullBypass,
-                        rejects_asks,
+                        false,
                     ),
                 }
             }
@@ -1143,7 +1123,7 @@ impl ResolvedPermission {
         use af_protocol::policy::{ApprovalAskPolicy, AutonomyLevel};
         let rejects_asks = self.unattended_non_full || ask == ApprovalAskPolicy::Reject;
         if self.policy == TurnPermissionPolicy::BotWorkspaceWrite
-            && (rejects_asks || autonomy < AutonomyLevel::WorkspaceAuto)
+            && autonomy < AutonomyLevel::WorkspaceAuto
         {
             Self {
                 policy: TurnPermissionPolicy::ReadOnly,
@@ -1297,7 +1277,13 @@ impl ResolvedPermission {
                         self.policy,
                         TurnPermissionPolicy::UnattendedReject | TurnPermissionPolicy::ReadOnly
                     )
-                    && !self.unattended_non_full
+                    && (!self.unattended_non_full
+                        || matches!(
+                            self.policy,
+                            TurnPermissionPolicy::WorkspaceAutoEdit
+                                | TurnPermissionPolicy::FullBypass
+                                | TurnPermissionPolicy::BotWorkspaceWrite
+                        ))
             }
         }
     }
@@ -1307,16 +1293,15 @@ impl ResolvedPermission {
         if !self.allows_external_mcp_installs(isolation) {
             return false;
         }
-        if isolation == IsolationScope::Session
-            && matches!(
-                self.policy,
-                TurnPermissionPolicy::WorkspaceAutoEdit | TurnPermissionPolicy::FullBypass
-            )
-            && !risk_tier.trim().eq_ignore_ascii_case("read_only")
-        {
-            return false;
+        if risk_tier.trim().eq_ignore_ascii_case("read_only") {
+            return true;
         }
-        true
+        matches!(
+            self.policy,
+            TurnPermissionPolicy::WorkspaceAutoEdit
+                | TurnPermissionPolicy::FullBypass
+                | TurnPermissionPolicy::BotWorkspaceWrite
+        )
     }
 }
 

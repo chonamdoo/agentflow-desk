@@ -309,6 +309,7 @@ async fn handle_summarize_new_chain(
                         owner_initiated: crate::triangulation::is_triangulation_owner_actor(
                             ctx.actor,
                         ),
+                        elevation_grant: crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
                     },
                 );
             }

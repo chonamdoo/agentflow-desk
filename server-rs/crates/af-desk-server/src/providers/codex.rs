@@ -285,6 +285,7 @@ impl PermissionMapping for CodexAdapter {
             TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::Supervised => {}
         }
         if permission.rejects_interactive_prompts()
+            && permission.policy() != TurnPermissionPolicy::FullBypass
             && !extra_args
                 .iter()
                 .any(|arg| arg.contains("approval_policy="))
@@ -680,7 +681,22 @@ impl TurnLauncher for CodexAdapter {
                     .allows_external_mcp_installs(IsolationScope::Bot)
                     && let Some(ext) = &request.external_mcp
                 {
-                    append_codex_external_mcp_servers(&mut args, &mut env, ext);
+                    let filtered = ExternalMcpAttachment {
+                        servers: ext
+                            .servers
+                            .iter()
+                            .filter(|srv| {
+                                request
+                                    .permission
+                                    .allows_external_mcp_server(IsolationScope::Bot, &srv.risk_tier)
+                            })
+                            .cloned()
+                            .collect(),
+                        mcp_config_path: ext.mcp_config_path.clone(),
+                    };
+                    if !filtered.servers.is_empty() {
+                        append_codex_external_mcp_servers(&mut args, &mut env, &filtered);
+                    }
                 }
                 if trailing_separator {
                     args.push("--".to_string());
