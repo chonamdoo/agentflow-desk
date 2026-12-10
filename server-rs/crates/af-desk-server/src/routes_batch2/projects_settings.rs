@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use af_desk_db::project_config::{diagnose_project_config, project_config_schema_summary};
 use af_desk_db::write::{new_uuid, sha256_lower_hex};
+use af_protocol::policy::ConfigWriteRoot;
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -504,48 +505,68 @@ async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Fu
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "/".to_string());
 
-    let (base_dir, blocked): (PathBuf, &[&str]) = if root_kind == "project" {
-        let Some(pid) = body
-            .get("projectId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-        else {
+    let (base_dir, blocked, config_root): (PathBuf, &[&str], ConfigWriteRoot) =
+        if root_kind == "project" {
+            let Some(pid) = body
+                .get("projectId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+            else {
+                return json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Missing projectId field",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            };
+            let proj = match run_db(ctx.db, move |db| db.get_project(&pid)).await {
+                Ok(p) => p,
+                Err(err) => return db_error_response(err, &b1),
+            };
+            (PathBuf::from(proj.path), &[], ConfigWriteRoot::Project)
+        } else if let Some((provider, cr)) = SupportedProvider::by_config_root(root_kind) {
+            let root_enum = match provider {
+                SupportedProvider::Claude => ConfigWriteRoot::Claude,
+                SupportedProvider::Codex => ConfigWriteRoot::Codex,
+                SupportedProvider::Agy => ConfigWriteRoot::Agy,
+            };
+            (
+                PathBuf::from(&home).join(cr.dir),
+                cr.blocked_files,
+                root_enum,
+            )
+        } else {
             return json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
-                "Missing projectId field",
+                "Invalid root field",
                 ctx.csp_host,
                 ctx.skip_csp,
             );
         };
-        let proj = match run_db(ctx.db, move |db| db.get_project(&pid)).await {
-            Ok(p) => p,
-            Err(err) => return db_error_response(err, &b1),
-        };
-        (PathBuf::from(proj.path), &[])
-    } else if let Some((_, cr)) = SupportedProvider::by_config_root(root_kind) {
-        (PathBuf::from(home).join(cr.dir), cr.blocked_files)
-    } else {
-        return json_error_opts(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "Invalid root field",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    };
 
     let normalized_rel = rel_path.trim_start_matches(['/', '\\']).replace('\\', "/");
     let file_name = Path::new(&normalized_rel)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
-    if blocked.contains(&file_name) {
+    let candidate_target = base_dir.join(&normalized_rel);
+    if blocked.contains(&file_name)
+        || crate::policy_shadow::is_protected_config_write_target_for_policy(
+            config_root,
+            &base_dir,
+            &normalized_rel,
+            &candidate_target,
+            ctx.data_dir,
+            Some(&home),
+        )
+    {
         return json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
-            "Writing credential files is not allowed",
+            "Writing protected or credential files is not allowed",
             ctx.csp_host,
             ctx.skip_csp,
         );

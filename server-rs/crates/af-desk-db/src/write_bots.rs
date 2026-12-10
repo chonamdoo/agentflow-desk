@@ -5190,15 +5190,6 @@ impl DeskDb {
             })
     }
 
-    pub fn complete_workflow_handoff(
-        &self,
-        run_id: &str,
-        handoff_id: &str,
-        output: &Value,
-    ) -> Result<Value, DbError> {
-        self.complete_workflow_handoff_and_advance(run_id, handoff_id, output)
-    }
-
     pub fn upsert_bot_watch_cursor(&self, body: &Value) -> Result<Value, DbError> {
         let now = now_millis();
         if body.get("action").and_then(Value::as_str) == Some("set_disabled") {

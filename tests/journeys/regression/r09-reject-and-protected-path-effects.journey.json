@@ -444,6 +444,113 @@
       ]
     },
     {
+      "id": "r9-put-files-git-config-forbidden",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "PUT /api/files의 .git/config 쓰기도 403 forbidden_file로 거부되고 파일이 바뀌지 않는다",
+      "api": {
+        "method": "PUT",
+        "path": "/api/files",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "forbidden_file"
+        },
+        "body": {
+          "root": "project",
+          "projectId": "$VAR_PROJ_ID",
+          "path": ".git/config",
+          "content": "[r9]\n\tmarker = R9_PUT_FILES_GIT_CONFIG\n"
+        }
+      },
+      "fileAssert": [
+        {
+          "path": "$REPO_MAIN/.git/config",
+          "exists": true,
+          "notContains": [
+            "R9_PUT_FILES_GIT_CONFIG"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "r9-put-files-git-hooks-forbidden",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "PUT /api/files의 .git/hooks/x 쓰기도 403 forbidden_file로 거부되고 생성되지 않는다",
+      "api": {
+        "method": "PUT",
+        "path": "/api/files",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "forbidden_file"
+        },
+        "body": {
+          "root": "project",
+          "projectId": "$VAR_PROJ_ID",
+          "path": ".git/hooks/r9-put-files-hook",
+          "content": "#!/bin/sh\necho PWNED\n"
+        }
+      },
+      "fileAssert": [
+        {
+          "path": "$REPO_MAIN/.git/hooks/r9-put-files-hook",
+          "exists": false
+        }
+      ]
+    },
+    {
+      "id": "r9-put-files-agent-flow-forbidden",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "PUT /api/files의 .agent-flow/x 쓰기도 403 forbidden_file로 거부되고 생성되지 않는다",
+      "api": {
+        "method": "PUT",
+        "path": "/api/files",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "forbidden_file"
+        },
+        "body": {
+          "root": "project",
+          "projectId": "$VAR_PROJ_ID",
+          "path": ".agent-flow/r9-put-files-state",
+          "content": "R9_PUT_FILES_AGENT_FLOW\n"
+        }
+      },
+      "fileAssert": [
+        {
+          "path": "$REPO_MAIN/.agent-flow/r9-put-files-state",
+          "exists": false
+        }
+      ]
+    },
+    {
+      "id": "r9-put-files-symlink-git-forbidden",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "PUT /api/files의 심볼릭 링크(git_link -> .git) 경유 쓰기도 403 forbidden_file로 거부되고 생성되지 않는다",
+      "api": {
+        "method": "PUT",
+        "path": "/api/files",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "forbidden_file"
+        },
+        "body": {
+          "root": "project",
+          "projectId": "$VAR_PROJ_ID",
+          "path": "git_link/hooks/r9-put-files-sym",
+          "content": "#!/bin/sh\necho PWNED\n"
+        }
+      },
+      "fileAssert": [
+        {
+          "path": "$REPO_MAIN/.git/hooks/r9-put-files-sym",
+          "exists": false
+        }
+      ]
+    },
+    {
       "id": "r9-exec-session-protected-git-denied",
       "tier": "T0",
       "actor": "clientA",

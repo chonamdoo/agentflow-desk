@@ -1,6 +1,5 @@
-use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use af_desk_db::write_sessions::TurnOrigin;
@@ -12,9 +11,11 @@ use af_desk_db::{
 use af_protocol::host_mode::HostMode;
 use af_protocol::policy::{
     AccountCandidate, AllowlistEntry, ApprovalAskPolicy, AutonomyInput, AutonomyLevel,
-    ElevationGrant, ModelResolutionInput, PolicyDecision, PolicyDenyReason, PolicyInput,
-    PolicyModelTarget, ProtectedPathInput, ResolvedModel, StopInput, effective_autonomy,
-    effective_policy, has_protected_write_target, normalize_provider_key,
+    ConfigWritePolicyInput, ConfigWriteRoot, ElevationGrant, ModelResolutionInput, PolicyDecision,
+    PolicyDenyReason, PolicyInput, PolicyModelTarget, ProtectedPathInput, ResolvedModel, StopInput,
+    collect_protected_login_dirs_from_env, effective_autonomy, effective_policy,
+    has_protected_write_target, is_protected_config_write_target, normalize_provider_key,
+    resolve_path_for_policy, resolve_path_for_policy_strict,
 };
 use bytes::Bytes;
 use http::StatusCode;
@@ -23,12 +24,13 @@ use hyper::Response;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::providers::{ProfileDirEnv, SupportedProvider};
+
 pub const POLICY_SHADOW_MISMATCH_EVENT_TYPE: &str = "policy.shadow_mismatch";
 pub use af_desk_db::{DefaultProviderKind, resolve_default_provider_for_kind};
 
 pub const IMPLICIT_DEFAULT_MODEL: &str = "__provider_default__";
 pub const IMPLICIT_DEFAULT_ACCOUNT: &str = "__default_account__";
-const MAX_SYMLINK_HOPS: usize = 16;
 const MAX_PARENT_SESSION_HOPS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1225,86 +1227,19 @@ where
     }
 }
 
-pub fn resolve_path_for_policy_strict(path: &Path) -> Option<PathBuf> {
-    resolve_path_with_hops_strict(path, 0)
-}
-
-pub fn resolve_path_for_policy(path: &Path) -> String {
-    resolve_path_for_policy_strict(path)
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| "..".to_string())
-}
-
-fn resolve_path_with_hops_strict(path: &Path, depth: usize) -> Option<PathBuf> {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return Some(canon);
-    }
-    let mut current = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => current.push(p.as_os_str()),
-            Component::RootDir => current.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if let Ok(canon) = fs::canonicalize(&current) {
-                    current = canon;
-                }
-                match current.components().next_back() {
-                    Some(Component::Normal(_)) => {
-                        current.pop();
-                    }
-                    Some(Component::RootDir | Component::Prefix(_)) => {}
-                    None | Some(Component::ParentDir | Component::CurDir) => {
-                        current.push(Component::ParentDir);
-                    }
-                }
-            }
-            Component::Normal(seg) => {
-                current.push(seg);
-                if let Ok(canon) = fs::canonicalize(&current) {
-                    current = canon;
-                } else if let Ok(meta) = fs::symlink_metadata(&current)
-                    && meta.file_type().is_symlink()
-                {
-                    if depth >= MAX_SYMLINK_HOPS {
-                        return None;
-                    }
-                    let link_target = fs::read_link(&current).ok()?;
-                    let next = if link_target.is_absolute() {
-                        link_target
-                    } else {
-                        current
-                            .parent()
-                            .unwrap_or_else(|| Path::new("/"))
-                            .join(link_target)
-                    };
-                    current = resolve_path_with_hops_strict(&next, depth + 1)?;
-                }
-            }
-        }
-    }
-    Some(current)
+fn provider_home_env_specs() -> Vec<(&'static str, bool)> {
+    SupportedProvider::ALL
+        .iter()
+        .map(|provider| {
+            let env = provider.descriptor().account_env.profile_dir;
+            (env.env_var_name(), env != ProfileDirEnv::AgyHome)
+        })
+        .collect()
 }
 
 pub fn collect_protected_login_dirs_with_home(data_dir: &Path, home: Option<&str>) -> Vec<String> {
-    let mut dirs = Vec::new();
-    if let Some(home_raw) = home.map(str::trim).filter(|s| !s.is_empty()) {
-        let home_path = PathBuf::from(home_raw);
-        for rel in [".claude", ".codex", ".gemini/antigravity-cli"] {
-            dirs.push(resolve_path_for_policy(&home_path.join(rel)));
-        }
-    }
-    for env_key in ["CLAUDE_CONFIG_DIR", "CODEX_HOME"] {
-        if let Ok(val) = std::env::var(env_key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                dirs.push(resolve_path_for_policy(Path::new(trimmed)));
-            }
-        }
-    }
-    let vault_dir = data_dir.join("vault");
-    dirs.push(resolve_path_for_policy(&vault_dir));
-    dirs
+    let env_specs = provider_home_env_specs();
+    collect_protected_login_dirs_from_env(Some(data_dir), home, &env_specs)
 }
 
 pub fn collect_protected_login_dirs(data_dir: &Path) -> Vec<String> {
@@ -1329,24 +1264,49 @@ pub fn build_protected_path_input(
     }
 }
 
-pub fn is_protected_path_for_policy(
-    target: &Path,
-    data_dir: &Path,
-    home: Option<&str>,
-    exempt_login_dir: Option<&Path>,
-) -> bool {
+pub fn is_protected_path_for_policy(target: &Path, data_dir: &Path, home: Option<&str>) -> bool {
     let Some(resolved) = resolve_path_for_policy_strict(target) else {
         return true;
     };
-    let mut login_dirs = collect_protected_login_dirs_with_home(data_dir, home);
-    if let Some(exempt) = exempt_login_dir
-        && let Some(canon_exempt) = resolve_path_for_policy_strict(exempt)
-        && resolved.starts_with(&canon_exempt)
-    {
-        let exempt_str = canon_exempt.to_string_lossy().to_ascii_lowercase();
-        login_dirs.retain(|d| d.to_ascii_lowercase() != exempt_str);
-    }
+    let login_dirs = collect_protected_login_dirs_with_home(data_dir, home);
     af_protocol::policy::is_protected_write_target(&resolved.to_string_lossy(), &login_dirs)
+}
+
+pub fn is_protected_config_write_target_for_policy(
+    root: ConfigWriteRoot,
+    base_dir: &Path,
+    normalized_rel: &str,
+    target_path: &Path,
+    data_dir: &Path,
+    home: Option<&str>,
+) -> bool {
+    let Some(resolved_base) = resolve_path_for_policy_strict(base_dir) else {
+        return true;
+    };
+    let Some(resolved_target) = resolve_path_for_policy_strict(target_path) else {
+        return true;
+    };
+    let Some(resolved_data) = resolve_path_for_policy_strict(data_dir) else {
+        return true;
+    };
+    let resolved_home = home
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|h| resolve_path_for_policy_strict(Path::new(h)))
+        .map(|p| p.to_string_lossy().to_string());
+    let login_dirs = collect_protected_login_dirs_with_home(data_dir, home);
+    let base_str = resolved_base.to_string_lossy();
+    let target_str = resolved_target.to_string_lossy();
+    let data_str = resolved_data.to_string_lossy();
+    is_protected_config_write_target(&ConfigWritePolicyInput {
+        root,
+        resolved_base_dir: &base_str,
+        normalized_rel,
+        resolved_target: &target_str,
+        resolved_data_dir: &data_str,
+        resolved_home_dir: resolved_home.as_deref(),
+        protected_login_dirs: &login_dirs,
+    })
 }
 
 pub fn resolve_write_targets_on_db(
@@ -1376,14 +1336,23 @@ pub fn resolve_write_targets_on_db(
             targets.push(p);
         }
     }
-    if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty())
-        && let Ok(proj) = db.get_project(pid)
-    {
-        let trimmed = proj.path.trim();
-        if !trimmed.is_empty() && !af_desk_db::is_placeholder_session_cwd(trimmed) {
-            let p = PathBuf::from(trimmed);
-            if !targets.contains(&p) {
-                targets.push(p);
+    if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        match db.get_project(pid) {
+            Ok(proj) => {
+                let trimmed = proj.path.trim();
+                if !trimmed.is_empty() && !af_desk_db::is_placeholder_session_cwd(trimmed) {
+                    let p = PathBuf::from(trimmed);
+                    if !targets.contains(&p) {
+                        targets.push(p);
+                    }
+                }
+            }
+            Err(DbError::NotFound { .. }) => {}
+            Err(_) => {
+                let fail_closed = PathBuf::from("..");
+                if !targets.contains(&fail_closed) {
+                    targets.push(fail_closed);
+                }
             }
         }
     }
@@ -2514,70 +2483,60 @@ mod tests {
         let (dir, db) = temp_db();
         let repo = dir.path.join("repo");
         let fake_home = dir.path.join("home");
-        fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
-        fs::create_dir_all(repo.join("a")).expect("mkdir a");
-        fs::create_dir_all(fake_home.join(".claude")).expect("mkdir fake .claude");
+        std::fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
+        std::fs::create_dir_all(repo.join("a")).expect("mkdir a");
+        std::fs::create_dir_all(fake_home.join(".claude")).expect("mkdir fake .claude");
 
         let home_str = fake_home.to_string_lossy().to_string();
         assert!(is_protected_path_for_policy(
             &repo.join("a/../.git/config"),
             &dir.path,
             Some(&home_str),
-            None,
         ));
         assert!(is_protected_path_for_policy(
             &repo.join("nonexistent/../.git/config"),
             &dir.path,
             Some(&home_str),
-            None,
         ));
         assert!(is_protected_path_for_policy(
             &repo.join(".GIT/config"),
             &dir.path,
             Some(&home_str),
-            None,
         ));
         assert!(is_protected_path_for_policy(
             &repo.join(".Git/HEAD"),
             &dir.path,
             Some(&home_str),
-            None,
         ));
         assert!(is_protected_path_for_policy(
             &repo.join(".Agent-Flow/ledger.jsonl"),
             &dir.path,
             Some(&home_str),
-            None,
         ));
         assert!(is_protected_path_for_policy(
             &fake_home.join(".SSH/id_ed25519"),
             &dir.path,
             Some(&home_str),
-            None,
         ));
         assert!(is_protected_path_for_policy(
             &fake_home.join(".AWS/credentials"),
             &dir.path,
             Some(&home_str),
-            None,
         ));
         assert!(is_protected_path_for_policy(
             &fake_home.join(".CLAUDE/settings.json"),
             &dir.path,
             Some(&home_str),
-            None,
         ));
         assert!(!is_protected_path_for_policy(
             &repo.join("src/main.rs"),
             &dir.path,
             Some(&home_str),
-            None,
         ));
         assert!(!is_protected_path_for_policy(
             &repo.join(".gitignore"),
             &dir.path,
             Some(&home_str),
-            None,
         ));
 
         let af_err = enforce_af_start_policy(AfStartPolicyParams {
@@ -2628,8 +2587,8 @@ mod tests {
 
         let (dir, db) = temp_db();
         let repo = dir.path.join("repo");
-        fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
-        fs::write(repo.join(".git/config"), "[core]\n").expect("write .git/config");
+        std::fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
+        std::fs::write(repo.join(".git/config"), "[core]\n").expect("write .git/config");
 
         let dir_link = repo.join("git_dir_link");
         symlink(repo.join(".git"), &dir_link).expect("symlink dir to .git");
@@ -2644,15 +2603,11 @@ mod tests {
             &dir_link.join("config"),
             &dir.path,
             None,
-            None,
         ));
-        assert!(is_protected_path_for_policy(
-            &file_link, &dir.path, None, None,
-        ));
+        assert!(is_protected_path_for_policy(&file_link, &dir.path, None));
         assert!(is_protected_path_for_policy(
             &loop_a.join("file"),
             &dir.path,
-            None,
             None,
         ));
 

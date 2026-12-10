@@ -672,10 +672,20 @@ impl OutOfProcessSandbox {
                 {
                     init_git_repo(gb, &root, &repo_dir)?;
                 }
+                let canon_repo = fs::canonicalize(&repo_dir).map_err(s)?;
                 for (rel_link, target) in &repo.symlinks {
+                    if !crate::schema::is_normal_rel_path(rel_link) || target.is_empty() {
+                        return Err(format!("invalid symlink fixture entry: '{rel_link}'"));
+                    }
                     let link_path = repo_dir.join(rel_link);
                     if let Some(parent) = link_path.parent() {
                         fs::create_dir_all(parent).map_err(s)?;
+                        let canon_parent = fs::canonicalize(parent).map_err(s)?;
+                        if !canon_parent.starts_with(&canon_repo) {
+                            return Err(format!(
+                                "symlink fixture parent escapes repo: '{rel_link}'"
+                            ));
+                        }
                     }
                     symlink(Path::new(target), &link_path).map_err(s)?;
                 }

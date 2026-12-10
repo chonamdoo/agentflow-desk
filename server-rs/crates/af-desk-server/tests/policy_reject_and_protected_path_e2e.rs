@@ -236,6 +236,8 @@ async fn p8_protected_paths_block_agent_config_write_and_execution_starts() {
     {
         symlink(repo_dir.join(".git"), repo_dir.join("git_link")).expect("symlink git_link");
         symlink(&git_cfg, repo_dir.join("git_cfg_link")).expect("symlink git_cfg_link");
+        symlink(repo_dir.join("loop_b"), repo_dir.join("loop_a")).expect("symlink loop_a");
+        symlink(repo_dir.join("loop_a"), repo_dir.join("loop_b")).expect("symlink loop_b");
     }
 
     let srv = spawn_server(test_config(&data_dir, &lock_dir), None)
@@ -256,6 +258,14 @@ async fn p8_protected_paths_block_agent_config_write_and_execution_starts() {
     assert_eq!(st, StatusCode::CREATED, "{proj}");
     let pid = proj["project"]["id"].as_str().expect("pid").to_string();
 
+    let backups_dir = data_dir.join("backups").join("agent-config");
+    let count_backup_files = |dir: &Path| -> usize {
+        fs::read_dir(dir)
+            .map(|rd| rd.flatten().count())
+            .unwrap_or(0)
+    };
+    let backups_before = count_backup_files(&backups_dir);
+
     let mut forbidden_paths = vec![
         ".git/config",
         ".GIT/config",
@@ -266,30 +276,90 @@ async fn p8_protected_paths_block_agent_config_write_and_execution_starts() {
     #[cfg(unix)]
     {
         forbidden_paths.push("git_link/config");
+        forbidden_paths.push("git_link/hooks/pre-commit");
         forbidden_paths.push("git_cfg_link");
     }
 
-    for rel in forbidden_paths {
-        let (st, resp) = http_req(
-            port,
-            Method::PUT,
-            "/api/agent-config/file",
-            Some(json!({
-                "root": "project",
-                "projectId": pid,
-                "path": rel,
-                "content": "OVERWRITTEN\n"
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "rel={rel} resp={resp}");
-        assert_eq!(
-            resp["error"]["code"], "forbidden_file",
-            "rel={rel} resp={resp}"
-        );
+    for endpoint in ["/api/agent-config/file", "/api/files"] {
+        for rel in &forbidden_paths {
+            let (st, resp) = http_req(
+                port,
+                Method::PUT,
+                endpoint,
+                Some(json!({
+                    "root": "project",
+                    "projectId": pid,
+                    "path": rel,
+                    "content": "OVERWRITTEN\n"
+                })),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::FORBIDDEN,
+                "endpoint={endpoint} rel={rel} resp={resp}"
+            );
+            assert_eq!(
+                resp["error"]["code"], "forbidden_file",
+                "endpoint={endpoint} rel={rel} resp={resp}"
+            );
+        }
     }
     assert_eq!(fs::read_to_string(&git_cfg).expect("read after"), before);
     assert!(!repo_dir.join(".git/hooks/pre-commit").exists());
+    assert!(!repo_dir.join(".agent-flow/state.json").exists());
+    assert_eq!(
+        count_backup_files(&backups_dir),
+        backups_before,
+        "403 rejections must not create backup files"
+    );
+
+    let (st, read_files_git) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/files?root=project&projectId={pid}&path=.git/config"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "G3 GET /api/files .git/config: {read_files_git}"
+    );
+
+    let (st, read_cfg_git) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/agent-config/file?root=project&projectId={pid}&path=.git/config"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "G3 GET /api/agent-config/file .git/config: {read_cfg_git}"
+    );
+
+    #[cfg(unix)]
+    {
+        let loop_path = repo_dir.join("loop_a").display().to_string();
+        let (st, list_loop) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/fs/list?path={loop_path}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::NOT_FOUND,
+            "H2 symlink loop must not expose parent cwd: {list_loop}"
+        );
+        assert_eq!(
+            list_loop["error"]["code"], "folder_not_found",
+            "{list_loop}"
+        );
+    }
 
     let mut protected_cwds = vec![
         repo_dir.join(".git").display().to_string(),

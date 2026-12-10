@@ -3232,6 +3232,53 @@ impl BotCliTurn {
             return Err((err, snapshot_evidence(&evidence_sink)));
         }
         {
+            let stop_db = Arc::clone(&self.db);
+            let stop_data_dir = cancel_ctx.runtime.data_dir.clone();
+            let stop_host_mode = cancel_ctx.runtime.state.current_host_mode();
+            let stop_bot_id = self.bot_id.clone();
+            let stop_provider = self.provider.clone();
+            let stop_model = effective_model.map(ToString::to_string);
+            let stop_account = self.account_id.clone();
+            let stop_write_targets: Vec<PathBuf> = effective_permission
+                .is_workspace_writable()
+                .then(|| self.cli.cwd.clone())
+                .into_iter()
+                .collect();
+            let stop_res = run_db(&stop_db, move |db| {
+                let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &stop_bot_id);
+                Ok(crate::policy_shadow::enforce_provider_policy(
+                    crate::policy_shadow::ProviderPolicyParams {
+                        db,
+                        data_dir: &stop_data_dir,
+                        host_mode: stop_host_mode,
+                        scope_paused: bot_paused,
+                        project_paused: false,
+                        requested_provider: &stop_provider,
+                        requested_model: stop_model.as_deref(),
+                        requested_account: stop_account.as_deref(),
+                        account_ready: true,
+                        backup_accounts: Vec::new(),
+                        write_targets: stop_write_targets,
+                        autonomy: bot_autonomy_input,
+                    },
+                )
+                .map(|_| ()))
+            })
+            .await;
+            if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_res) {
+                if let Some(session) = readonly_mcp_session {
+                    session.server.close_and_record_evidence(&evidence_sink);
+                }
+                if let Ok(mut guard) = self.pending_usage.lock() {
+                    *guard = None;
+                }
+                return Err((
+                    CliTurnError::new(stop_err.code("internal_error"), stop_err.message()),
+                    snapshot_evidence(&evidence_sink),
+                ));
+            }
+        }
+        {
             let shadow_db = Arc::clone(&self.db);
             let shadow_data_dir = cancel_ctx.runtime.data_dir.clone();
             let shadow_host_mode = cancel_ctx.runtime.state.current_host_mode();
@@ -3292,53 +3339,6 @@ impl BotCliTurn {
                     },
                 );
             });
-        }
-        {
-            let stop_db = Arc::clone(&self.db);
-            let stop_data_dir = cancel_ctx.runtime.data_dir.clone();
-            let stop_host_mode = cancel_ctx.runtime.state.current_host_mode();
-            let stop_bot_id = self.bot_id.clone();
-            let stop_provider = self.provider.clone();
-            let stop_model = effective_model.map(ToString::to_string);
-            let stop_account = self.account_id.clone();
-            let stop_write_targets: Vec<PathBuf> = effective_permission
-                .is_workspace_writable()
-                .then(|| self.cli.cwd.clone())
-                .into_iter()
-                .collect();
-            let stop_res = run_db(&stop_db, move |db| {
-                let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &stop_bot_id);
-                Ok(crate::policy_shadow::enforce_provider_policy(
-                    crate::policy_shadow::ProviderPolicyParams {
-                        db,
-                        data_dir: &stop_data_dir,
-                        host_mode: stop_host_mode,
-                        scope_paused: bot_paused,
-                        project_paused: false,
-                        requested_provider: &stop_provider,
-                        requested_model: stop_model.as_deref(),
-                        requested_account: stop_account.as_deref(),
-                        account_ready: true,
-                        backup_accounts: Vec::new(),
-                        write_targets: stop_write_targets,
-                        autonomy: bot_autonomy_input,
-                    },
-                )
-                .map(|_| ()))
-            })
-            .await;
-            if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_res) {
-                if let Some(session) = readonly_mcp_session {
-                    session.server.close_and_record_evidence(&evidence_sink);
-                }
-                if let Ok(mut guard) = self.pending_usage.lock() {
-                    *guard = None;
-                }
-                return Err((
-                    CliTurnError::new(stop_err.code("internal_error"), stop_err.message()),
-                    snapshot_evidence(&evidence_sink),
-                ));
-            }
         }
         let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
         let mut acp_cancel_tx = Some(acp_cancel_tx);

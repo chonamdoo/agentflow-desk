@@ -354,7 +354,7 @@ fn is_valid_label(n: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn is_normal_rel_path(rel: &str) -> bool {
+pub(crate) fn is_normal_rel_path(rel: &str) -> bool {
     if rel.is_empty() || rel.ends_with('/') || rel.contains('\\') {
         return false;
     }
