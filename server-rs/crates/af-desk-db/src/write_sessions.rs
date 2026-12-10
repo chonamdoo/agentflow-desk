@@ -327,6 +327,13 @@ pub fn is_resume_poisoning_failure_code(error_code: Option<&str>) -> bool {
     )
 }
 
+pub fn is_retryable_failure_code(error_code: &str) -> bool {
+    !matches!(
+        error_code.trim(),
+        "auth_required" | "usage_limit_reached" | "aborted" | "endpoint_host_not_allowed"
+    )
+}
+
 fn normalize_worktree_path_key(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -3015,6 +3022,7 @@ impl DeskDb {
                 let error_val = json!({
                     "code": code,
                     "message": msg,
+                    "retryable": is_retryable_failure_code(&code),
                     "recoverable": true
                 });
                 let mut item_json = json!({
@@ -6139,6 +6147,31 @@ mod tests {
             let loaded = db.get_session(&probe.id).unwrap();
             assert_eq!(loaded.session_mode, expected_mode);
             assert_eq!(loaded.lens, expected_lens);
+        }
+    }
+
+    #[test]
+    fn retryable_failure_code_is_false_only_when_resending_cannot_succeed() {
+        for code in [
+            "auth_required",
+            "usage_limit_reached",
+            "aborted",
+            "endpoint_host_not_allowed",
+            " auth_required ",
+        ] {
+            assert!(!super::is_retryable_failure_code(code), "{code}");
+        }
+        for code in [
+            "cli_error",
+            "cli_failed",
+            "overloaded",
+            "transient_error",
+            "service_unavailable",
+            "network_error",
+            "turn_timeout",
+            "session_not_found",
+        ] {
+            assert!(super::is_retryable_failure_code(code), "{code}");
         }
     }
 }

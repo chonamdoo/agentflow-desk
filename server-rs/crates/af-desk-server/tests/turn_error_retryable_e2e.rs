@@ -209,6 +209,7 @@ async fn failed_turn_error_items_carry_retryable_by_whether_resending_can_succee
         ],
     )
     .await;
+    assert_eq!(transient["code"], "cli_error", "{transient}");
     assert!(
         transient["message"]
             .as_str()
