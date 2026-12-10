@@ -772,6 +772,9 @@ async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_re
             .split("\n\n[User Message]\n")
             .next()
             .expect("prefix");
+        let reminder_prefix = &reminder_prefix[reminder_prefix
+            .find(AUTO_SKILLS_REMINDER_HEADER)
+            .expect("reminder header")..];
         assert!(
             reminder_prefix.len() <= MAX_RESUMED_SKILL_REMINDER_BYTES,
             "M5: reminder exceeded 512 B ({} B)",

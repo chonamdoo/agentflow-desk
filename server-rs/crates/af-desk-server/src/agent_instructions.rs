@@ -34,6 +34,8 @@ pub const AGENTFLOW_INSTRUCTIONS_FILENAME: &str = "INSTRUCTIONS.md";
 pub const DEFAULT_AGENTFLOW_INSTRUCTIONS_MD: &str = "";
 
 pub const RESPONSE_STYLE_SECTION_HEADER: &str = "[Response Style]";
+pub const RESPONSE_STYLE_SUPERSEDES_LINE: &str = "이 말투 지시가 이전 말투 지시를 대체한다.";
+pub const RESPONSE_STYLE_CLEARED_LINE: &str = "이전 말투 지시는 더 이상 적용하지 않는다.";
 
 pub const TOKEN_SAVER_SECTION_HEADER: &str = "[Token Saver]";
 

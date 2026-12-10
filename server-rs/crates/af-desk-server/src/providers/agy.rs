@@ -94,6 +94,7 @@ impl ProviderAdapter for AgyAdapter {
         instructions: InstructionPolicy {
             channel: InstructionChannel::FirstTurnPromptWithResumeFallback,
             handoff_on_resume: true,
+            reports_compaction: false,
         },
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::ManualOnly,
