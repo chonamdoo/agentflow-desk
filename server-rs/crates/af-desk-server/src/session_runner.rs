@@ -4182,6 +4182,7 @@ mod turn_context_dedup {
         pub(super) fn invalidate(&mut self, session_id: &str) {
             self.entries.remove(session_id);
             self.token_saver_entries.remove(session_id);
+            self.response_style_entries.remove(session_id);
         }
     }
 
