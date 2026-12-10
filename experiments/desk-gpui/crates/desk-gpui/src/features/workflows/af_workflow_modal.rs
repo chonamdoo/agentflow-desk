@@ -5,7 +5,8 @@ use std::sync::Arc;
 use desk_protocol::{
     AfCheckCompositionResponse, AfCompositionFinding, AfCompositionItem, AfCompositionKitStatus,
     AfCompositionListResponse, AfCompositionSource, AfSaveCompositionRequest, Capabilities,
-    CapabilityId, ProviderRegistry, is_capability_available, validate_composition_id,
+    CapabilityId, ProviderRegistry, filter_af_efforts, is_capability_available,
+    validate_composition_id,
 };
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
@@ -27,15 +28,12 @@ use super::af_workflow_codec::{
     EffectiveStepModel, MODEL_PRIORITY_SUMMARY_KO, RoundsMaxValue, YAML_INVALID_FORM_LOCK_KO,
     af_provider_display_name, af_provider_scope_hint_ko, available_af_efforts_for_model,
     builtin_flow_label_ko, clamp_af_effort_for_model, clone_template_yaml_with_id,
-    fallback_builtin_template_yaml, filter_af_efforts, format_finding_diagnostic_line,
-    format_finding_summary_ko, format_route_key_ko, format_route_target_ko,
-    lookup_workflow_default, normalize_af_provider_id, normalize_workflow_default_key,
-    parse_v2_composition_yaml, resolve_af_models_for_provider,
+    fallback_builtin_template_yaml, format_finding_diagnostic_line, format_finding_summary_ko,
+    format_route_key_ko, format_route_target_ko, lookup_workflow_default, normalize_af_provider_id,
+    normalize_workflow_default_key, parse_v2_composition_yaml, resolve_af_models_for_provider,
     resolve_effective_step_model_with_registry, serialize_v2_composition_yaml,
 };
-use super::review_slots_panel::{
-    ReviewPanelCallbacks, ReviewPanelRenderInput, ReviewSlotsState, render_review_panel,
-};
+use super::review_slots_panel::{ReviewPanelCallbacks, ReviewSlotsState, render_review_panel};
 
 const YAML_GUTTER_WIDTH_PX: f32 = 40.0;
 const YAML_TEXT_PAD_X_PX: f32 = 10.0;
@@ -4709,13 +4707,10 @@ impl AfWorkflowModal {
                                     self.state.parallel_review_available(),
                                     |d| {
                                         d.child(render_review_panel(
-                                            ReviewPanelRenderInput {
-                                                state: &self.state.review,
-                                                connection: self.state.connection,
-                                                project_id: self.state.project_id.clone(),
-                                                callbacks: self.review_callbacks.as_ref(),
-                                                palette,
-                                            },
+                                            &self.state.review,
+                                            (self.state.connection, self.state.project_id.clone()),
+                                            self.review_callbacks.as_ref(),
+                                            palette,
                                             cx,
                                             |this| &mut this.state.review,
                                             |this| this.state.effort_max_available(),

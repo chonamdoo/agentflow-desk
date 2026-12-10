@@ -21,8 +21,8 @@ use gpui::{
 };
 
 use review_slots_panel::{
-    ReviewPanelCallbacks, ReviewPanelRenderInput, ReviewSlotsState, render_preflight_banner,
-    render_review_panel, render_run_reviewers,
+    ReviewPanelCallbacks, ReviewSlotsState, render_preflight_banner, render_review_panel,
+    render_run_reviewers,
 };
 use theme::{ThemeMode, ThemePalette};
 
@@ -167,13 +167,10 @@ struct PanelHost {
 impl Render for PanelHost {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         render_review_panel(
-            ReviewPanelRenderInput {
-                state: &self.state,
-                connection: 1,
-                project_id: "proj-layout".to_string(),
-                callbacks: Some(&self.callbacks),
-                palette: self.palette,
-            },
+            &self.state,
+            (1, "proj-layout".to_string()),
+            Some(&self.callbacks),
+            self.palette,
             cx,
             |this| &mut this.state,
             |_| true,

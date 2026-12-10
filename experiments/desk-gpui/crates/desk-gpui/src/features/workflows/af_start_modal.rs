@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
     AfCompositionItem, AfCompositionListResponse, AfCompositionSource, AfStartRunOutcome,
-    AfStartRunRequest, Capabilities, CapabilityId, ProviderRegistry, is_capability_available,
+    AfStartRunRequest, Capabilities, CapabilityId, ProviderRegistry, filter_af_efforts,
+    is_af_start_accepted_model, is_capability_available,
 };
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
@@ -24,9 +25,8 @@ use crate::theme::{
 use super::af_workflow_codec::{
     AfStageKind, AfWorkflowModelDefault, StartRefusalActionKind, StartRefusalBannerKo,
     af_provider_display_name, available_af_efforts_for_model, builtin_flow_label_ko,
-    clamp_af_effort_for_model, filter_af_efforts, filter_af_start_models, format_start_refusal_ko,
-    is_af_start_accepted_model, lookup_workflow_default, normalize_af_provider_id,
-    parse_v2_composition_yaml, resolve_af_models_for_provider,
+    clamp_af_effort_for_model, format_start_refusal_ko, lookup_workflow_default,
+    normalize_af_provider_id, parse_v2_composition_yaml, resolve_af_models_for_provider,
 };
 use super::review_slots_panel::render_preflight_banner;
 
@@ -357,10 +357,15 @@ impl AfStartModalState {
             &self.default_provider,
             &self.picker_providers,
         );
-        filter_af_start_models(
-            resolve_af_models_for_provider(&self.registry, &self.picker_providers, &wire),
-            self.unverified_start_models_available(),
-        )
+        let models = resolve_af_models_for_provider(&self.registry, &self.picker_providers, &wire);
+        if self.unverified_start_models_available() {
+            models
+        } else {
+            models
+                .into_iter()
+                .filter(|m| is_af_start_accepted_model(&m.id))
+                .collect()
+        }
     }
 
     pub fn available_efforts(&self) -> Vec<String> {

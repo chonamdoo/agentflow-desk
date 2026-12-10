@@ -448,27 +448,15 @@ fn unit_reason_label(unit: &AfReviewUnit) -> &'static str {
     }
 }
 
-pub struct ReviewPanelRenderInput<'a> {
-    pub state: &'a ReviewSlotsState,
-    pub connection: u64,
-    pub project_id: String,
-    pub callbacks: Option<&'a ReviewPanelCallbacks>,
-    pub palette: &'static ThemePalette,
-}
-
 pub fn render_review_panel<T: 'static>(
-    input: ReviewPanelRenderInput<'_>,
+    state: &ReviewSlotsState,
+    (connection, project_id): (u64, String),
+    callbacks: Option<&ReviewPanelCallbacks>,
+    palette: &'static ThemePalette,
     cx: &mut Context<T>,
     access_state: impl Fn(&mut T) -> &mut ReviewSlotsState + Copy + 'static,
     allow_effort_max: impl Fn(&T) -> bool + Copy + 'static,
 ) -> AnyElement {
-    let ReviewPanelRenderInput {
-        state,
-        connection,
-        project_id,
-        callbacks,
-        palette,
-    } = input;
     let mut card = div()
         .id("af-review-panel")
         .w_full()

@@ -2220,6 +2220,13 @@ impl DeskApp {
         cx.notify();
     }
 
+    fn should_load_af_review_status(capabilities: Option<&desk_protocol::Capabilities>) -> bool {
+        desk_protocol::is_capability_available(
+            capabilities,
+            desk_protocol::CapabilityId::AfParallelReview,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn qa_pane_observation(&self, cx: &App) -> QaPaneObservation {
         let pane = self.qa_pane.read(cx);
@@ -9096,7 +9103,7 @@ impl DeskApp {
                 let picker_providers = self.enabled_picker_providers();
                 let af_wf_defaults = self.af_workflow_defaults.clone();
                 let caps = self.capabilities.clone();
-                let parallel_review_available = should_load_af_review_status(caps.as_ref());
+                let parallel_review_available = Self::should_load_af_review_status(caps.as_ref());
                 self.show_af_workflow_modal = true;
                 self.pending_af_workflow_focus = true;
                 self.af_workflow_modal.update(cx, |modal, cx| {
@@ -9407,7 +9414,7 @@ impl DeskApp {
                 let af_wf_defaults = self.af_workflow_defaults.clone();
                 let af_registry = self.provider_registry.clone();
                 let caps = self.capabilities.clone();
-                let parallel_review_available = should_load_af_review_status(caps.as_ref());
+                let parallel_review_available = Self::should_load_af_review_status(caps.as_ref());
                 self.show_af_start_modal = true;
                 self.pending_af_start_focus = true;
                 self.pending_af_start_open_tasks_pr
@@ -17759,13 +17766,6 @@ fn resolve_af_start_close_navigation(
     }
 }
 
-fn should_load_af_review_status(capabilities: Option<&desk_protocol::Capabilities>) -> bool {
-    desk_protocol::is_capability_available(
-        capabilities,
-        desk_protocol::CapabilityId::AfParallelReview,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -17778,7 +17778,7 @@ mod tests {
         };
         use std::collections::BTreeMap;
 
-        assert!(!should_load_af_review_status(None));
+        assert!(!DeskApp::should_load_af_review_status(None));
         let disabled = Capabilities {
             schema: CAPABILITIES_SCHEMA,
             items: BTreeMap::from([(
@@ -17788,7 +17788,7 @@ mod tests {
                 },
             )]),
         };
-        assert!(!should_load_af_review_status(Some(&disabled)));
+        assert!(!DeskApp::should_load_af_review_status(Some(&disabled)));
         let enabled = Capabilities {
             schema: CAPABILITIES_SCHEMA,
             items: BTreeMap::from([(
@@ -17796,7 +17796,7 @@ mod tests {
                 CapabilityState::Available,
             )]),
         };
-        assert!(should_load_af_review_status(Some(&enabled)));
+        assert!(DeskApp::should_load_af_review_status(Some(&enabled)));
     }
 
     #[test]

@@ -75,6 +75,39 @@ pub fn is_capability_available(caps: Option<&Capabilities>, id: CapabilityId) ->
     )
 }
 
+const AF_START_ACCEPTED_MODELS: [&str; 6] = [
+    "claude-fable-5-1",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "fable",
+    "opus",
+    "sonnet",
+];
+
+pub fn is_af_start_accepted_model(model_id: &str) -> bool {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return false;
+    }
+    if AF_START_ACCEPTED_MODELS.contains(&trimmed) {
+        return true;
+    }
+    if let Some((provider, full)) = trimmed.split_once(':') {
+        return matches!(provider, "claude" | "codex")
+            && (3..=128).contains(&full.len())
+            && full.contains('-')
+            && full.bytes().any(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+pub fn filter_af_efforts(efforts: Vec<String>, allow_max: bool) -> Vec<String> {
+    if allow_max {
+        return efforts;
+    }
+    efforts.into_iter().filter(|e| e != "max").collect()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotFeatures {
@@ -1428,5 +1461,37 @@ mod tests {
             Some(&enabled),
             CapabilityId::AfStageModels
         ));
+    }
+
+    #[test]
+    fn filters_unverified_af_start_models_and_effort_max_when_disabled() {
+        assert!(is_af_start_accepted_model("sonnet"));
+        assert!(is_af_start_accepted_model("opus"));
+        assert!(is_af_start_accepted_model("fable"));
+        assert!(is_af_start_accepted_model("claude-sonnet-5-5"));
+        assert!(is_af_start_accepted_model("claude-opus-5-5"));
+        assert!(is_af_start_accepted_model("claude-fable-5-1"));
+        assert!(is_af_start_accepted_model("claude:claude-sonnet-4-6"));
+        assert!(is_af_start_accepted_model("codex:gpt-5.4-codex"));
+        assert!(!is_af_start_accepted_model(""));
+        assert!(!is_af_start_accepted_model("default"));
+        assert!(!is_af_start_accepted_model("haiku"));
+        assert!(!is_af_start_accepted_model("gpt-6.1-sol"));
+        assert!(!is_af_start_accepted_model("agy:gemini-4-neon"));
+
+        let efforts = vec![
+            "low".to_string(),
+            "medium".to_string(),
+            "high".to_string(),
+            "max".to_string(),
+        ];
+        assert_eq!(
+            filter_af_efforts(efforts.clone(), false),
+            vec!["low", "medium", "high"]
+        );
+        assert_eq!(
+            filter_af_efforts(efforts, true),
+            vec!["low", "medium", "high", "max"]
+        );
     }
 }
