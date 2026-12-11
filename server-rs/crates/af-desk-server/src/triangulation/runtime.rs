@@ -52,6 +52,7 @@ pub struct AutoRoomTriangulationRequest {
 }
 
 pub fn build_second_vote_transport(
+    data_dir: Option<&Path>,
     checker: &SubscriptionCandidate,
     input: &SanitizedSecondVoteInput,
     account_env: &AccountRuntimeEnv,
@@ -69,25 +70,28 @@ pub fn build_second_vote_transport(
         true,
     );
     let routing = use_mcp.then_some(RoutingToolset::Triangulation { option_ids: ids });
-    checker.provider.try_launch(&TurnRequest {
-        prompt: &prompt,
-        resume_token: None,
-        model: checker.default_model.as_deref(),
-        effort: checker.default_effort.as_deref(),
-        instructions: &instructions,
-        handoff_context: None,
-        permission,
-        isolation: IsolationScope::Bot,
-        account_env,
-        routing,
-        readonly_mcp: None,
-        session_work_items_mcp: None,
-        skill_mcp: None,
-        external_mcp: None,
-        attachments: &[],
-        extra_readable_dirs: &[],
-        cwd: Some(cwd),
-    })
+    checker.provider.try_launch_in(
+        data_dir,
+        &TurnRequest {
+            prompt: &prompt,
+            resume_token: None,
+            model: checker.default_model.as_deref(),
+            effort: checker.default_effort.as_deref(),
+            instructions: &instructions,
+            handoff_context: None,
+            permission,
+            isolation: IsolationScope::Bot,
+            account_env,
+            routing,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            skill_mcp: None,
+            external_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: Some(cwd),
+        },
+    )
 }
 
 pub struct HostSecondVoteRunner {
@@ -123,6 +127,7 @@ impl SecondVoteRunner for HostSecondVoteRunner {
                 true,
             );
             crate::providers::ensure_provider_supports_permission(
+                Some(&self.data_dir),
                 checker.provider,
                 second_vote_perm,
             )
@@ -265,9 +270,14 @@ impl SecondVoteRunner for HostSecondVoteRunner {
                     },
                 );
             });
-            let transport =
-                build_second_vote_transport(&effective_checker, input, &acc_env, &cli.cwd)
-                    .map_err(|err| format!("{}: {}", err.code(), err.message()))?;
+            let transport = build_second_vote_transport(
+                Some(&self.data_dir),
+                &effective_checker,
+                input,
+                &acc_env,
+                &cli.cwd,
+            )
+            .map_err(|err| format!("{}: {}", err.code(), err.message()))?;
             let (acp_cancel_tx, acp_cancel_rx) = tokio::sync::oneshot::channel::<()>();
             let handles = TurnHandles {
                 provider_label: pid,
@@ -561,6 +571,7 @@ async fn plan_and_run(
     let usable = collect_usable_subscription_providers(&quota.0, &|p| {
         !is_provider_disabled(p.id(), &disabled)
             && crate::providers::ensure_provider_supports_permission(
+                Some(data_dir),
                 p,
                 ResolvedPermission::from_parts(
                     ToolProfile::NoTools,
@@ -880,7 +891,8 @@ mod tests {
         let san = sanitize_second_vote_input(&card, "cross_provider");
         let (env, cwd) = (AccountRuntimeEnv::default(), Path::new("/tmp"));
         let c = |p: P, d: D, b: &str, r: &[&str]| {
-            let t = build_second_vote_transport(&cand(p), &san, &env, cwd).expect("second vote");
+            let t =
+                build_second_vote_transport(None, &cand(p), &san, &env, cwd).expect("second vote");
             let T::OneShotCli { spawn, dialect, .. } = t else {
                 panic!("{p:?}")
             };
@@ -895,7 +907,7 @@ mod tests {
         c(P::Claude, D::ClaudeStreamJson, "--resume", cr);
         c(P::Codex, D::CodexJsonl, "--search", xr);
 
-        let agy_err = build_second_vote_transport(&cand(P::Agy), &san, &env, cwd)
+        let agy_err = build_second_vote_transport(None, &cand(P::Agy), &san, &env, cwd)
             .expect_err("agy second vote must fail closed");
         assert!(matches!(
             agy_err,
@@ -987,7 +999,7 @@ mod tests {
         let mut claude = cand(P::Claude);
         claude.default_effort = Some("high".to_string());
         let T::OneShotCli { spawn: cs, .. } =
-            build_second_vote_transport(&claude, &san, &env, cwd).expect("claude")
+            build_second_vote_transport(None, &claude, &san, &env, cwd).expect("claude")
         else {
             panic!("expected OneShotCli")
         };
@@ -996,7 +1008,7 @@ mod tests {
         let mut codex = cand(P::Codex);
         codex.default_effort = Some("high".to_string());
         let T::OneShotCli { spawn: xs, .. } =
-            build_second_vote_transport(&codex, &san, &env, cwd).expect("codex")
+            build_second_vote_transport(None, &codex, &san, &env, cwd).expect("codex")
         else {
             panic!("expected OneShotCli")
         };

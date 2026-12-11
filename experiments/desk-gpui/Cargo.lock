@@ -21,9 +21,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "af-policy"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "af-protocol"
 version = "0.1.0"
 dependencies = [
+ "af-policy",
  "serde",
  "serde_json",
  "uuid",

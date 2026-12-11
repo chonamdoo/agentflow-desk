@@ -1,6 +1,6 @@
 use af_desk_db::{
     ProjectionReader,
-    settings::{read_disabled_providers, read_ui_locale, try_read_settings_json},
+    settings::{disabled_providers_from_settings, read_ui_locale, try_read_settings_json},
 };
 use bytes::Bytes;
 use chrono::Utc;
@@ -29,12 +29,16 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let data_dir = ctx.data_dir.to_path_buf();
             let version = ctx.version.to_string();
             let host_mode = ctx.host_mode;
+            let grant = ctx.grant;
             let discovery = ctx.model_discovery.cloned();
             let capabilities = snapshot_capabilities(&ctx.capability_probe);
             let af_view = ctx.af_attach.clone();
             let res = run_db(ctx.db, move |db| {
                 let seq = db.head_seq()?;
                 let settings = try_read_settings_json(&data_dir)?;
+                let matrix = crate::policy_api::execution_matrix(
+                    db, &data_dir, &settings, host_mode, grant,
+                )?;
                 let projects = db.list_projects(false)?;
                 let sessions = db.snapshot_sessions()?;
                 let archived_counts = db.archived_session_counts()?;
@@ -112,8 +116,8 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     None
                 };
 
-                let disabled = read_disabled_providers(&data_dir);
-                let provider_descriptors = all_provider_dtos(&disabled);
+                let disabled = disabled_providers_from_settings(&settings);
+                let provider_descriptors = all_provider_dtos(Some(&data_dir), &disabled);
 
                 let locale = read_ui_locale(&settings);
                 let mut body = json!({
@@ -136,6 +140,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         "automations": automations_enabled,
                     },
                     "capabilities": capabilities,
+                    "executionMatrix": matrix,
                     "providers": provider_descriptors,
                     "runner": runner_status,
                     "runners": runners,

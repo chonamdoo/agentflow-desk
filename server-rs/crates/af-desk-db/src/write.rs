@@ -16,7 +16,7 @@ use crate::qa_nodes_leases::{
     is_any_qa_node_online_for_request, now_mono_ms, sweep_expired_qa_leases_on_conn,
 };
 use crate::read::get_project_on_conn;
-use crate::settings::try_read_settings_json;
+use crate::settings::{disabled_providers_from_settings, try_read_settings_json};
 use crate::write_bots::{
     ensure_open_channel_bindings_allow_disabled_providers_on_conn,
     ensure_open_channel_bindings_for_account_change_on_conn,
@@ -678,6 +678,16 @@ impl DeskDb {
         patch: &Value,
         is_owner: bool,
     ) -> Result<Value, DbError> {
+        if !is_owner
+            && patch
+                .get("providers")
+                .is_some_and(|p| !p.is_object() || p.get("agyReadOnlySandbox").is_some())
+        {
+            return Err(DbError::Forbidden {
+                code: "owner_required",
+                message: "Only the Desk owner can modify provider policy settings.".into(),
+            });
+        }
         crate::settings::validate_settings_patch(patch)?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -1927,6 +1937,14 @@ impl DeskDb {
     pub fn is_automation_project_paused(
         &self,
         automation_id: &str,
+        project_id: &str,
+    ) -> Result<bool, DbError> {
+        self.automation_project_pause_for_target(Some(automation_id), project_id)
+    }
+
+    pub fn automation_project_pause_for_target(
+        &self,
+        automation_id: Option<&str>,
         project_id: &str,
     ) -> Result<bool, DbError> {
         self.with_conn(|conn| {
@@ -3969,22 +3987,6 @@ fn append_providers_updated_on_conn(
         payload.insert("accountId".to_string(), Value::String(aid.to_string()));
     }
     append_event_on_conn(tx, None, "providers.updated", &Value::Object(payload))
-}
-
-fn disabled_providers_from_settings(settings: &Value) -> Vec<String> {
-    settings
-        .get("providers")
-        .and_then(|p| p.get("disabled"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 fn validate_account_failover_accounts_on_conn(

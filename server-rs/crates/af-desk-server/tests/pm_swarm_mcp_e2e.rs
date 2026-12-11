@@ -26,11 +26,32 @@ const PM_TOOLS: [&str; 5] = [
     "read_worker_digest",
 ];
 
-const FAKE_CLAUDE: &str = r#"#!__PY__
+const RECORDING_PROVIDER: &str = r#"#!__PY__
 import json, os, sys, threading, time, urllib.request
 log = "__LOG__"
 argv = sys.argv[1:]
 servers = {}
+def emit(obj):
+    print(json.dumps(obj),flush=True)
+
+if "acp" in argv:
+    for raw in sys.stdin:
+        req = json.loads(raw)
+        if "id" not in req or "method" not in req:
+            continue
+        method = req["method"]
+        result = {}
+        if method == "initialize":
+            result = {"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":True}}}
+        if method in ("session/new","session/load"):
+            sid = req["params"].get("sessionId","agy-test")
+            for entry in req["params"].get("mcpServers",[]):
+                if "url" in entry:
+                    servers[entry["name"]] = {"url":entry["url"],"headers":{h["name"]:h["value"] for h in entry.get("headers",[])}}
+            result = {"sessionId":sid,"modes":{"currentModeId":"plan","availableModes":[{"id":"plan","name":"Plan"}]}}
+        if method == "session/prompt":
+            break
+        emit({"jsonrpc":"2.0","id":req["id"],"result":result})
 for i, arg in enumerate(argv):
     if arg == "--mcp-config" and i + 1 < len(argv):
         try:
@@ -38,6 +59,14 @@ for i, arg in enumerate(argv):
         except Exception:
             continue
         servers.update(cfg.get("mcpServers", {}))
+for arg in argv:
+    if arg.startswith("mcp_servers.") and "=" in arg:
+        key, value = arg.split("=",1)
+        _, name, prop = key.split(".",2)
+        if prop == "url":
+            servers.setdefault(name,{})["url"] = json.loads(value)
+        if prop == "bearer_token_env_var":
+            servers.setdefault(name,{})["headers"] = {"Authorization":"Bearer " + os.environ[json.loads(value)]}
 scenario_file = os.path.join(log, "scenario")
 scenario = open(scenario_file).read().strip() if os.path.exists(scenario_file) else ""
 ctx_file = os.path.join(log, "ctx.json")
@@ -78,12 +107,15 @@ if "afdesk_pm" in servers:
         pm.append(["status_unknown_key", pm_tool("get_project_status", {"bogus": 1})])
         pm.append(["digest", pm_tool("read_worker_digest", {"cardId": "card-1"})])
         pm.append(["digest_cross_project", pm_tool("read_worker_digest", {"cardId": "card-x"})])
-        pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": [{"ref": "s1", "ownedPaths": ["src/**"], "acceptanceCommand": "cargo test", "provider": "claude", "model": "claude-sonnet-4-5"}]})])
-        pm.append(["start", pm_tool("start_session", start_args("req-full-1"))])
+        pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": [{"ref": "s1", "task": "Update the module", "ownedPaths": ["src/**"], "acceptanceCommand": "cargo test", "provider": "claude", "model": "claude-sonnet-4-5"}]})])
+        pm.append(["start", pm_tool("start_session", start_args("0190A1B2-C3D4-7E5F-8A9B-000000001234"))])
         pm.append(["start_unknown_key", pm_tool("start_session", dict(start_args("req-full-2"), bogus=True))])
         pm.append(["message_session", pm_tool("message_session", {"sessionId": ctx["sameSession"], "message": "hello from the PM"})])
         pm.append(["message_cross_project", pm_tool("message_session", {"sessionId": ctx["otherSession"], "message": "hello"})])
         pm.append(["message_card", pm_tool("message_session", {"cardId": "card-1", "message": "hello"})])
+    elif scenario == "stage4":
+        slices = [{"ref": name, "task": "  Update module " + name + " reporting  ", "ownedPaths": ["src/" + name + ".rs"], "acceptanceCommand": "cargo test", "provider": "claude", "model": "claude-sonnet-4-5"} for name in ("a", "b")]
+        pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": slices})])
     elif scenario == "concurrent":
         barrier = threading.Barrier(2)
         out = [None, None]
@@ -122,8 +154,33 @@ if "afdesk_pm" in servers:
         for i in range(7):
             pm.append(["status_%d" % i, pm_tool("get_project_status", {})])
     record["pm"] = pm
+if "afdesk_home" in servers and scenario == "home":
+    record["tools"] = rpc("afdesk_home","tools/list")["result"]["tools"]
+    record["status"] = rpc("afdesk_home","tools/call",{"name":"get_all_status","arguments":{}})["result"]
+    record["message"] = rpc("afdesk_home","tools/call",{"name":"message_pm","arguments":{"projectId":ctx["projectId"],"message":"Request project status"}})["result"]
+if "acp" in argv:
+    forbidden = os.path.join(log,"sandbox-write")
+    try:
+        open(forbidden,"w").close()
+        raise RuntimeError("Sandbox permitted a write outside its temporary directory")
+    except PermissionError:
+        pass
+    emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":json.dumps(record)}}}})
+    emit({"jsonrpc":"2.0","id":req["id"],"result":{"stopReason":"end_turn"}})
+    for raw in sys.stdin:
+        req = json.loads(raw)
+        if "id" in req:
+            emit({"jsonrpc":"2.0","id":req["id"],"result":{}})
+        if req.get("method") == "session/close":
+            break
+    sys.exit(0)
 with open(os.path.join(log, "call-%d.json" % os.getpid()), "w") as f:
     json.dump(record, f)
+if "exec" in argv:
+    print(json.dumps({"type":"thread.started","thread_id":"codex-pm"}))
+    print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"ok"}}))
+    print(json.dumps({"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}))
+    sys.exit(0)
 sid = "claude-pm-%d" % os.getpid()
 print(json.dumps({"type": "system", "subtype": "init", "session_id": sid}))
 print(json.dumps({"type": "assistant", "message": {"id": "m" + sid, "content": [{"type": "text", "text": "ok"}]}}))
@@ -153,10 +210,18 @@ case "$cmd" in
     exit 1
     ;;
   start)
+    if [ "$2" != "--request-id" ] || [ "${{#3}}" != 36 ] || ! printf '%s' "$3" | grep -Eq '^[[:xdigit:]]{{8}}(-[[:xdigit:]]{{4}}){{3}}-[[:xdigit:]]{{12}}$'; then
+      printf '%s\n' 'invalid_request_id' >&2
+      exit 2
+    fi
+    for task do :; done
+    printf '%s\n' "$task" >> "{root}/af-tasks.log"
     printf '%s\n' "$*" >> "{root}/af-start.log"
     printf '%s\n' "${{AF_HUMAN_SURFACE-unset}}" >> "{root}/af-start-env.log"
     sleep 0.3
-    printf '%s\n' '{{"run":"af-run-pm-1","branch":"af/pm-1","worktree":"{root}/wt"}}'
+    n=$(wc -l < "{root}/af-start.log" | tr -d ' ')
+    if [ -f "{root}/fail-start-$n" ]; then exit 1; fi
+    printf '{{"run":"af-run-pm-%s","branch":"af/pm-%s","worktree":"{root}/wt"}}\n' "$n" "$n"
     exit 0
     ;;
   status)
@@ -222,9 +287,25 @@ impl Drop for Fx {
     }
 }
 
+fn acp_report(detail: &Value) -> Value {
+    let text = detail["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|i| {
+            i["item"]["text"]
+                .as_str()
+                .filter(|_| i["item"]["kind"] == "assistant_message")
+        })
+        .unwrap_or_else(|| panic!("missing ACP reply: {}", detail["turns"]));
+    serde_json::from_str(text).unwrap()
+}
+
 struct Seeded {
     project_id: String,
     pm_session: String,
+    provider: String,
 }
 
 impl Fx {
@@ -301,6 +382,16 @@ impl Fx {
         path: &str,
         body: Option<Value>,
     ) -> Option<(StatusCode, Value)> {
+        self.api_with_token(method, path, body, TEST_TOKEN).await
+    }
+
+    async fn api_with_token(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        token: &str,
+    ) -> Option<(StatusCode, Value)> {
         let stream = TcpStream::connect(("127.0.0.1", self.port)).await.ok()?;
         let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
@@ -315,7 +406,7 @@ impl Fx {
             .method(method)
             .uri(path)
             .header("host", format!("127.0.0.1:{}", self.port))
-            .header("authorization", format!("Bearer {TEST_TOKEN}"));
+            .header("authorization", format!("Bearer {token}"));
         if !bytes.is_empty() {
             req = req.header("content-type", "application/json");
         }
@@ -336,8 +427,19 @@ impl Fx {
         let logs = self.sub("logs");
         write_exec(
             &self.sub("bin").join("claude"),
-            &FAKE_CLAUDE
+            &RECORDING_PROVIDER
                 .replace("__PY__", &python3_path())
+                .replace("__LOG__", &logs.display().to_string()),
+        );
+        fs::copy(
+            self.sub("bin").join("claude"),
+            self.sub("bin").join("codex"),
+        )
+        .unwrap();
+        write_exec(
+            &self.sub("bin").join("agy"),
+            &RECORDING_PROVIDER
+                .replace("__PY__", "/usr/bin/python3")
                 .replace("__LOG__", &logs.display().to_string()),
         );
         let af_bin = self.sub("fake-af.sh");
@@ -389,6 +491,10 @@ impl Fx {
     }
 
     async fn seed(&self) -> Seeded {
+        self.seed_provider("claude").await
+    }
+
+    async fn seed_provider(&self, provider: &str) -> Seeded {
         self.install_fakes();
         let alpha_dir = self.make_repo("alpha");
         let beta_dir = self.make_repo("beta");
@@ -431,6 +537,15 @@ impl Fx {
             .to_string(),
         )
         .expect("board");
+        let (status, role) = self
+            .api(
+                Method::POST,
+                &format!("/api/orchestration/projects/{project_id}/pm"),
+                Some(json!({"provider":provider})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{role}");
+        assert_eq!(role["session"]["provider"], provider, "{role}");
         let (st, resp) = self
             .api(
                 Method::POST,
@@ -450,6 +565,7 @@ impl Fx {
         Seeded {
             project_id,
             pm_session,
+            provider: provider.to_owned(),
         }
     }
 
@@ -530,6 +646,9 @@ impl Fx {
             )
             .await;
         assert_eq!(st, StatusCode::OK, "{out}");
+        if seeded.provider == "agy" {
+            return acp_report(&self.wait_idle(&seeded.pm_session, prev + 1).await);
+        }
         let record = self.wait_record("pm record", |r| !r["pm"].is_null()).await;
         self.wait_idle(&seeded.pm_session, prev + 1).await;
         record
@@ -605,14 +724,7 @@ async fn pm_turn_serves_five_tools_with_real_effects_and_strict_arguments() {
     assert!(servers.iter().any(|n| n == "afdesk_pm"), "{record}");
     assert!(servers.iter().any(|n| n == "afdesk_ro"), "{record}");
 
-    let listed = &pm_entry(&record, "tools_list")["result"]["tools"];
-    let tools = listed.as_array().expect("tools");
-    assert_eq!(tools.len(), 5);
-    for tool in tools {
-        let name = tool["name"].as_str().expect("name");
-        assert!(PM_TOOLS.contains(&name), "{name}");
-        validate_codemode_tool_descriptor(tool, name).unwrap_or_else(|err| panic!("{err}"));
-    }
+    validate_pm_contracts(&record);
 
     let status = assert_ok_envelope(pm_entry(&record, "status"), "afdesk.pm-status/1");
     let rows = status["rows"].as_array().expect("rows");
@@ -659,7 +771,7 @@ async fn pm_turn_serves_five_tools_with_real_effects_and_strict_arguments() {
     assert_eq!(starts.len(), 1, "{starts:?}");
     let slice_id = start["slice_id"].as_str().expect("slice id");
     assert!(
-        starts[0].contains("--request-id req-full-1"),
+        starts[0].contains("--request-id 0190A1B2-C3D4-7E5F-8A9B-000000001234"),
         "{}",
         starts[0]
     );
@@ -965,4 +1077,380 @@ async fn class_b_off_keeps_afdesk_ro_drops_afdesk_pm_and_class_a_refusals_still_
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(fx.records().is_empty(), "no provider spawn under estop");
     assert!(fx.af_start_lines().is_empty());
+}
+
+async fn proposed_batch(fx: &Fx, seeded: &Seeded) -> (String, Value) {
+    let record = fx
+        .pm_turn(seeded, "stage4", "plan two independent changes")
+        .await;
+    let plan = assert_ok_envelope(pm_entry(&record, "plan"), "afdesk.pm-plan-slices/1");
+    assert_eq!(plan["accepted"].as_array().unwrap().len(), 2, "{plan}");
+    assert_eq!(plan["started"], false);
+    assert!(fx.af_start_lines().is_empty());
+    let path = format!(
+        "/api/projects/{}/swarm/batches/{}",
+        seeded.project_id,
+        plan["plan_id"].as_str().unwrap()
+    );
+    let (status, pending) = fx
+        .api(
+            Method::GET,
+            &format!("/api/projects/{}/swarm/batches", seeded.project_id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{pending}");
+    let batches = pending["batches"].as_array().unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0]["state"], "proposed");
+    assert_eq!(batches[0]["planSha"], plan["plan_sha"]);
+    let displayed_plan = json!({"baseOid": batches[0]["baseOid"], "slices": batches[0]["slices"]});
+    assert_eq!(
+        af_redact::sha256_hex(displayed_plan.to_string().as_bytes()),
+        plan["plan_sha"]
+    );
+    let slices = batches[0]["slices"].as_array().unwrap();
+    assert_eq!(slices.len(), 2);
+    for slice in slices {
+        assert_eq!(
+            slice["task"],
+            format!("Update module {} reporting", slice["ref"].as_str().unwrap())
+        );
+    }
+    (path, json!({"planSha": plan["plan_sha"]}))
+}
+
+#[tokio::test]
+async fn stage4_approval_dispatches_each_slice_once() {
+    check_stage4_approval("claude").await;
+}
+
+#[tokio::test]
+async fn codex_stage4_approval_dispatches_each_slice_once() {
+    check_stage4_approval("codex").await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn sandboxed_agy_stage4_approval_dispatches_each_slice_once() {
+    check_stage4_approval("agy").await;
+}
+
+async fn check_stage4_approval(provider: &str) {
+    let extra = [("AFDESK_AGY_PM_SANDBOX", "1")];
+    let fx = Fx::start(
+        "batch-approve",
+        if provider == "agy" { &extra } else { &[] },
+    )
+    .await;
+    let seeded = fx.seed_provider(provider).await;
+    let (path, body) = proposed_batch(&fx, &seeded).await;
+    let path = format!("{path}/approve");
+    let (status, err) = fx
+        .api(Method::POST, &path, Some(json!({"planSha":"stale"})))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err["error"]["code"], "plan_sha_mismatch");
+    let (status, _) = fx
+        .api(
+            Method::POST,
+            &path.replace(&seeded.project_id, "another-project"),
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, pair) = fx
+        .api(
+            Method::POST,
+            "/api/network/mobile-pair",
+            Some(json!({"allowLoopback":true,"scope":"mobile:standard"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, device) = fx.api(Method::POST,"/api/auth/pair/exchange",Some(json!({"code":pair["code"],"env":pair["environmentId"],"deviceId":"batch-mobile","deviceName":"Batch Mobile","platform":"ios"}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, denial) = fx
+        .api_with_token(
+            Method::POST,
+            &path,
+            Some(body.clone()),
+            device["sessionToken"].as_str().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denial}");
+    assert!(fx.af_start_lines().is_empty());
+    let (first, second) = tokio::join!(
+        fx.api(Method::POST, &path, Some(body.clone())),
+        fx.api(Method::POST, &path, Some(body)),
+    );
+    let mut statuses = [first.0, second.0];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::OK, StatusCode::CONFLICT],
+        "{first:?}, {second:?}"
+    );
+    let starts = fx.af_start_lines();
+    assert_eq!(starts.len(), 2);
+    assert_ne!(starts[0], starts[1]);
+    let log = fs::read_to_string(fx.sub("af-tasks.log")).unwrap();
+    let tasks: Vec<_> = log.lines().collect();
+    let stored = fx.db().list_pm_swarm_slices(&seeded.project_id).unwrap();
+    for slice in stored {
+        let index = starts
+            .iter()
+            .position(|args| args.contains(&format!("--origin card:{}", slice.slice_id)))
+            .unwrap();
+        assert!(starts[index].contains(&format!("--request-id {} ", slice.slice_id)));
+        let (_, name) = slice.request_id.rsplit_once(':').unwrap();
+        assert_eq!(tasks[index], format!("Update module {name} reporting"));
+    }
+    assert!(
+        fx.db()
+            .list_pm_swarm_slices(&seeded.project_id)
+            .unwrap()
+            .iter()
+            .all(|s| s.state.as_str() == "submitted")
+    );
+}
+
+#[tokio::test]
+async fn partial_batch_dispatch_returns_receipts_and_refuses_replay() {
+    let fx = Fx::start("batch-partial", &[]).await;
+    let seeded = fx.seed().await;
+    let (path, body) = proposed_batch(&fx, &seeded).await;
+    fs::write(fx.sub("fail-start-2"), "").unwrap();
+    let path = format!("{path}/approve");
+    let (status, result) = fx.api(Method::POST, &path, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["dispatchError"]["code"], "af_start_declined");
+    let slices = result["slices"].as_array().unwrap();
+    assert_eq!(slices.len(), 2);
+    assert_eq!(slices[0]["afRunId"], "af-run-pm-1");
+    assert_eq!(slices[1]["state"], "unknown");
+    assert_eq!(
+        fx.api(Method::POST, &path, Some(body)).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(fx.af_start_lines().len(), 2);
+}
+
+#[tokio::test]
+async fn first_dispatch_failure_returns_every_consumed_slice() {
+    let fx = Fx::start("batch-first-failure", &[]).await;
+    let seeded = fx.seed().await;
+    let (path, body) = proposed_batch(&fx, &seeded).await;
+    fs::write(fx.sub("fail-start-1"), "").unwrap();
+    let path = format!("{path}/approve");
+    let (status, result) = fx.api(Method::POST, &path, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["dispatchError"]["code"], "af_start_declined");
+    let slices = result["slices"].as_array().unwrap();
+    assert_eq!(slices.len(), 2);
+    assert_eq!(slices[0]["state"], "unknown");
+    assert_eq!(slices[1]["state"], "withdrawn");
+    assert!(slices.iter().all(|s| s["afRunId"].is_null()));
+    assert_eq!(
+        fx.api(Method::POST, &path, Some(body)).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(fx.af_start_lines().len(), 1);
+}
+
+#[tokio::test]
+async fn stage4_epoch_change_withdraws_the_batch() {
+    check_stale_batch("claude").await;
+}
+
+#[tokio::test]
+async fn codex_stage4_epoch_change_withdraws_the_batch() {
+    check_stale_batch("codex").await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn sandboxed_agy_stage4_epoch_change_withdraws_the_batch() {
+    check_stale_batch("agy").await;
+}
+
+async fn check_stale_batch(provider: &str) {
+    let extra = [("AFDESK_AGY_PM_SANDBOX", "1")];
+    let fx = Fx::start("batch-stale", if provider == "agy" { &extra } else { &[] }).await;
+    let seeded = fx.seed_provider(provider).await;
+    let (path, body) = proposed_batch(&fx, &seeded).await;
+    for active in [true, false] {
+        let (status, result) = fx
+            .api(
+                Method::POST,
+                "/api/bots/estop",
+                Some(json!({"active":active})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+    }
+    let (status, result) = fx
+        .api(Method::POST, &format!("{path}/approve"), Some(body))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    assert_eq!(result["error"]["code"], "estop_epoch_changed");
+    let slices = fx.db().list_pm_swarm_slices(&seeded.project_id).unwrap();
+    assert_eq!(slices.len(), 2);
+    let plan_id = slices[0].plan_id.as_deref().unwrap();
+    let plan = fx.db().get_pm_plan(plan_id).unwrap().unwrap();
+    assert!(
+        plan.approved_at.is_none(),
+        "stale proposal consumed a human approval"
+    );
+    assert!(plan.approved_estop_epoch.is_none());
+    assert!(
+        slices
+            .iter()
+            .all(|s| s.state.as_str() == "withdrawn" && !s.start_attempted)
+    );
+    assert!(fx.af_start_lines().is_empty());
+}
+
+fn validate_pm_contracts(record: &Value) {
+    let listed = &pm_entry(record, "tools_list")["result"]["tools"];
+    let tools = listed.as_array().expect("tools");
+    assert_eq!(tools.len(), 5);
+    for tool in tools {
+        let name = tool["name"].as_str().expect("name");
+        assert!(PM_TOOLS.contains(&name), "{name}");
+        validate_codemode_tool_descriptor(tool, name).unwrap_or_else(|err| panic!("{err}"));
+        let label = match name {
+            "get_project_status" => "status",
+            "read_worker_digest" => "digest",
+            "plan_slices" => "plan",
+            "start_session" => "start",
+            "message_session" => "message_session",
+            _ => unreachable!(),
+        };
+        af_desk_server::mcp_contract::validate_dual_payload_tool_call_result(
+            &pm_entry(record, label)["result"],
+            &tool["outputSchema"],
+            name,
+        )
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn codex_parent_receives_all_five_live_code_mode_tools() {
+    let fx = Fx::start("codex-parent", &[]).await;
+    let seeded = fx.seed_provider("codex").await;
+    let record = fx.pm_turn(&seeded, "full", "exercise the PM tools").await;
+    assert!(
+        record["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|arg| arg == "exec")
+    );
+    validate_pm_contracts(&record);
+    for label in ["status", "digest", "plan", "start", "message_session"] {
+        assert_eq!(
+            pm_entry(&record, label)["result"]["isError"],
+            false,
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejected_stage4_batch_can_never_start() {
+    let fx = Fx::start("batch-reject", &[]).await;
+    let seeded = fx.seed_provider("codex").await;
+    let (path, body) = proposed_batch(&fx, &seeded).await;
+    fs::rename(fx.sub("alpha"), fx.sub("moved-alpha")).unwrap();
+    let (status, result) = fx
+        .api(Method::POST, &format!("{path}/reject"), Some(body.clone()))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(
+        result["slices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["state"] == "withdrawn" && s["startAttempted"] == false)
+    );
+    assert_eq!(
+        fx.api(Method::POST, &format!("{path}/approve"), Some(body))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert!(fx.af_start_lines().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn sandboxed_agy_parents_call_live_pm_and_home_tools() {
+    let fx = Fx::start("agy-parent", &[("AFDESK_AGY_PM_SANDBOX", "1")]).await;
+    let seeded = fx.seed_provider("agy").await;
+    assert_eq!(
+        fx.api(Method::GET, "/api/snapshot", None).await.1["capabilities"]["items"]["providers.agy_read_only"]
+            ["state"],
+        "available"
+    );
+    fx.set_scenario("full");
+    let (status, response) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{}/messages", seeded.pm_session),
+            Some(json!({"text":"exercise the PM tools"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let record = acp_report(&fx.wait_idle(&seeded.pm_session, 2).await);
+    validate_pm_contracts(&record);
+    for label in ["status", "digest", "plan", "start", "message_session"] {
+        assert_eq!(
+            pm_entry(&record, label)["result"]["isError"],
+            false,
+            "{label}"
+        );
+    }
+    fx.set_scenario("home");
+    let (status, role) = fx
+        .api(
+            Method::POST,
+            "/api/orchestration/orchestrator",
+            Some(json!({"provider":"agy"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{role}");
+    let (status, home) = fx
+        .api(
+            Method::POST,
+            "/api/orchestration/orchestrator/messages",
+            Some(json!({"text":"Request project status"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{home}");
+    let record = acp_report(&fx.wait_idle(home["sessionId"].as_str().unwrap(), 1).await);
+    let tools = record["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        validate_codemode_tool_descriptor(tool, name).unwrap();
+        let result = if name == "get_all_status" {
+            &record["status"]
+        } else {
+            &record["message"]
+        };
+        af_desk_server::mcp_contract::validate_dual_payload_tool_call_result(
+            result,
+            &tool["outputSchema"],
+            name,
+        )
+        .unwrap();
+        assert_eq!(result["isError"], false, "{result}");
+    }
+    assert_eq!(
+        record["message"]["structuredContent"]["data"]["sessionId"],
+        seeded.pm_session
+    );
+    assert_eq!(fx.af_start_lines().len(), 1);
 }

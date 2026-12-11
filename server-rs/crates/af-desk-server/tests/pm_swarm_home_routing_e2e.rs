@@ -31,13 +31,42 @@ argv = sys.argv[1:]
 record = {"argv": argv, "mcp": None}
 probe_file = os.path.join(log_dir, "probe")
 probe = open(probe_file).read().strip() if os.path.exists(probe_file) else ""
+configs = []
+codex = {}
 for i, arg in enumerate(argv):
-    if arg != "--mcp-config" or i + 1 >= len(argv):
-        continue
-    try:
-        cfg = json.load(open(argv[i + 1]))
-    except Exception:
-        continue
+    if arg.startswith("mcp_servers.") and "=" in arg:
+        key, value = arg.split("=",1)
+        _, name, prop = key.split(".",2)
+        if prop == "url":
+            codex.setdefault(name,{})["url"] = json.loads(value)
+        if prop == "bearer_token_env_var":
+            codex.setdefault(name,{})["headers"] = {"Authorization": "Bearer " + os.environ[json.loads(value)]}
+    if arg == "--mcp-config" and i + 1 < len(argv):
+        try:
+            configs.append(json.load(open(argv[i+1])))
+        except Exception:
+            continue
+if codex:
+    configs.append({"mcpServers":codex})
+for cfg in configs:
+    pm = cfg.get("mcpServers",{}).get("afdesk_pm")
+    if pm and os.path.exists(os.path.join(log_dir,"home-targets.json")):
+        for name, args in (("start_session",{"requestId":"relay-start","provider":"claude","model":"default","ownedPaths":["a.rs"],"prompt":"work"}),("plan_slices",{"baseOid":"0"*40,"slices":[{"ref":"s","task":"Update the module","ownedPaths":["a.rs"],"acceptanceCommand":"test","provider":"claude","model":"default"}]})):
+            data = json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}).encode()
+            req = urllib.request.Request(pm["url"],data=data,headers=dict(pm["headers"], **{"Content-Type":"application/json"}))
+            record[name] = json.load(urllib.request.urlopen(req,timeout=5))["result"]["structuredContent"]["error"]["code"]
+    home = cfg.get("mcpServers", {}).get("afdesk_home")
+    targets = os.path.join(log_dir, "home-targets.json")
+    if home and os.path.exists(targets):
+        def home_rpc(method, params):
+            data = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+            headers = dict(home["headers"], **{"Content-Type": "application/json"})
+            req = urllib.request.Request(home["url"], data=data, headers=headers)
+            return json.load(urllib.request.urlopen(req,timeout=10))["result"]
+        record["tools"] = home_rpc("tools/list", {})["tools"]
+        record["status"] = home_rpc("tools/call", {"name":"get_all_status","arguments":{}})
+        for label, target in json.load(open(targets)).items():
+            record[label] = home_rpc("tools/call", {"name":"message_pm","arguments":{"projectId":target, "message":"  Review the current status\n"}})
     server = cfg.get("mcpServers", {}).get("afdesk_ro")
     if not server:
         continue
@@ -54,6 +83,11 @@ with open(os.path.join(log_dir, f"call-{idx}.json"), "w") as f:
 if idx == 1 and any("SLOW_TURN" in a for a in argv):
     import time
     time.sleep(30)
+if "exec" in argv:
+    print(json.dumps({"type":"thread.started","thread_id":"home-codex"}))
+    print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"ok"}}))
+    print(json.dumps({"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}))
+    sys.exit(0)
 print(json.dumps({"type": "system", "subtype": "init", "session_id": f"claude-home-{idx}"}))
 print(json.dumps({"type": "assistant", "message": {"id": f"m{idx}", "content": [{"type": "text", "text": "pm ok"}]}}))
 print(json.dumps({"type": "result", "subtype": "success", "session_id": f"claude-home-{idx}", "result": "pm ok"}))
@@ -1065,5 +1099,146 @@ async fn explicit_target_project_id_stays_direct_even_with_pm_directive_prefix_a
         1,
     )
     .await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn home_mcp_triages_and_relays_only_to_existing_pms() {
+    check_home_contracts("claude").await;
+}
+
+#[tokio::test]
+async fn codex_home_mcp_triages_and_relays_only_to_existing_pms() {
+    check_home_contracts("codex").await;
+}
+
+async fn check_home_contracts(provider: &str) {
+    use af_desk_server::mcp_contract::{
+        validate_codemode_tool_descriptor, validate_dual_payload_tool_call_result,
+    };
+    let h = Harness::start("home-mcp").await;
+    let (project, _) = h.project("Alpha").await;
+    let (other, _) = h.project("Beta").await;
+    let pm = pm_session(&h, &project).await;
+    let (status, role) = h
+        .req(
+            Method::POST,
+            "/api/orchestration/orchestrator",
+            Some(json!({"provider":provider})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{role}");
+    assert_eq!(role["session"]["provider"], provider);
+    report_project_degraded(&h, &project);
+    fs::write(
+        h.log_dir.join("home-targets.json"),
+        json!({"1missing":other,"2existing":project,"3again":project,"4limit":project}).to_string(),
+    )
+    .unwrap();
+    let (status, home) = h
+        .req(
+            Method::POST,
+            "/api/orchestration/orchestrator/messages",
+            Some(json!({"text":"  Review the current status\n"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{home}");
+    h.wait_idle(home["sessionId"].as_str().unwrap(), 1).await;
+    let record = h.call(1);
+    let tools = record["tools"].as_array().expect("Home MCP tools");
+    assert_eq!(tools.len(), 2);
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        validate_codemode_tool_descriptor(tool, name).unwrap();
+        let read = name == "get_all_status";
+        assert_eq!(
+            tool["annotations"],
+            json!({"readOnlyHint":read,"idempotentHint":read,"destructiveHint":false,"openWorldHint":false})
+        );
+        for label in if read {
+            vec!["status"]
+        } else {
+            vec!["1missing", "2existing", "3again", "4limit"]
+        } {
+            validate_dual_payload_tool_call_result(&record[label], &tool["outputSchema"], name)
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        record["status"]["structuredContent"]["schema"],
+        "afdesk.fleet-triage/1"
+    );
+    assert_eq!(
+        record["2existing"]["structuredContent"]["data"]["sessionId"],
+        pm
+    );
+    assert_eq!(
+        record["1missing"]["structuredContent"]["error"]["code"],
+        "pm_not_running"
+    );
+    let rows = record["status"]["structuredContent"]["data"]["rows"]
+        .as_array()
+        .unwrap();
+    assert!(
+        rows.iter().any(|row| row["project_id"] == project),
+        "{rows:?}"
+    );
+    assert_eq!(record["3again"]["structuredContent"]["data"]["turnNo"], 3);
+    assert_eq!(
+        record["4limit"]["structuredContent"]["error"]["code"],
+        "turn_budget_exhausted"
+    );
+    h.wait_idle(&pm, 2).await;
+    for idx in [2, 3] {
+        let calls = h.call(idx);
+        assert_eq!(calls["start_session"], "provenance_not_user");
+        assert_eq!(calls["plan_slices"], "provenance_not_user");
+    }
+    assert!(
+        h.server
+            .state()
+            .db
+            .as_ref()
+            .unwrap()
+            .active_role_session_id("pm", Some(&other))
+            .unwrap()
+            .is_none()
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn cancel_hold_blocks_home_relay_to_existing_pm() {
+    use af_desk_server::orchestration::fleet_projector::HoldMode;
+    let h = Harness::start("home-cancel-hold").await;
+    let (project, _) = h.project("Alpha").await;
+    let pm = pm_session(&h, &project).await;
+    fs::write(
+        h.log_dir.join("home-targets.json"),
+        json!({"held": project}).to_string(),
+    )
+    .unwrap();
+    h.server
+        .orchestration()
+        .fleet
+        .with_projector(|p| p.activate_global_hold(1, HoldMode::Cancel))
+        .unwrap();
+    let (status, home) = h
+        .req(
+            Method::POST,
+            "/api/orchestration/orchestrator/messages",
+            Some(json!({"text":"  Review the current status\n"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{home}");
+    h.wait_idle(home["sessionId"].as_str().unwrap(), 1).await;
+    assert_eq!(
+        h.call(1)["held"]["structuredContent"]["error"]["code"],
+        "global_hold_active"
+    );
+    let (_, detail) = h
+        .req(Method::GET, &format!("/api/sessions/{pm}"), None)
+        .await;
+    assert!(detail["turns"].as_array().unwrap().is_empty(), "{detail}");
     h.finish().await;
 }

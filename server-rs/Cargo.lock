@@ -86,6 +86,7 @@ dependencies = [
  "af-desk-db",
  "af-desk-server",
  "af-factory-core",
+ "af-policy",
  "af-protocol",
  "af-redact",
  "af-review-gate",
@@ -127,13 +128,19 @@ dependencies = [
  "af-review-gate",
  "af-skill-bundle",
  "chrono",
+ "getrandom 0.4.3",
+ "http",
  "icu_normalizer",
  "icu_properties",
  "libc",
+ "nix",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
+ "tokio",
  "ts-rs",
+ "url",
 ]
 
 [[package]]
@@ -173,9 +180,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "af-policy"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "ts-rs",
+]
+
+[[package]]
 name = "af-protocol"
 version = "0.1.0"
 dependencies = [
+ "af-policy",
  "serde",
  "serde_json",
  "ts-rs",

@@ -2014,44 +2014,11 @@ pub fn enforce_provider_policy_with_stop(
     params: ProviderPolicyStopParams<'_>,
 ) -> Result<EnforcedProviderPolicy, PolicyDenyReason> {
     let settings = read_settings_json(params.data_dir);
-    let disabled = read_disabled_providers(params.data_dir);
-    let model_input = build_model_resolution_input(
+    match effective_policy(&provider_policy_input(
         &settings,
-        params.requested_provider,
-        params.requested_model,
-        params.requested_account,
-        params.account_ready,
-        params.backup_accounts,
-    );
-    let enforced_autonomy = AutonomyInput {
-        owner_cap: params
-            .autonomy
-            .owner_cap
-            .min(read_owner_cap_level(&settings)),
-        unattended_cap: params
-            .autonomy
-            .unattended_cap
-            .min(read_unattended_cap_level(&settings)),
-        is_blackbox: params.autonomy.is_blackbox
-            || is_blackbox_model(
-                &settings,
-                &model_input.provider,
-                model_input
-                    .requested_model
-                    .as_deref()
-                    .or(model_input.default_model.as_deref()),
-            ),
-        ..params.autonomy
-    };
-    let protected_paths = build_protected_path_input(params.data_dir, &params.write_targets);
-    let input = PolicyInput {
-        stop: params.stop,
-        disabled_providers: disabled,
-        target: PolicyModelTarget::Provider(model_input),
-        protected_paths,
-        autonomy: enforced_autonomy,
-    };
-    match effective_policy(&input) {
+        params,
+        PolicyModelTarget::Provider,
+    )) {
         PolicyDecision::Allow {
             resolved_model: Some(resolved_model),
             autonomy,
@@ -2066,6 +2033,49 @@ pub fn enforce_provider_policy_with_stop(
             resolved_model: None,
             ..
         } => Err(PolicyDenyReason::ModelNotAllowed),
+    }
+}
+
+pub(crate) fn provider_policy_input(
+    settings: &Value,
+    params: ProviderPolicyStopParams<'_>,
+    target: fn(ModelResolutionInput) -> PolicyModelTarget,
+) -> PolicyInput {
+    let model_input = build_model_resolution_input(
+        settings,
+        params.requested_provider,
+        params.requested_model,
+        params.requested_account,
+        params.account_ready,
+        params.backup_accounts,
+    );
+    let enforced_autonomy = AutonomyInput {
+        owner_cap: params
+            .autonomy
+            .owner_cap
+            .min(read_owner_cap_level(settings)),
+        unattended_cap: params
+            .autonomy
+            .unattended_cap
+            .min(read_unattended_cap_level(settings)),
+        is_blackbox: params.autonomy.is_blackbox
+            || is_blackbox_model(
+                settings,
+                &model_input.provider,
+                model_input
+                    .requested_model
+                    .as_deref()
+                    .or(model_input.default_model.as_deref()),
+            ),
+        ..params.autonomy
+    };
+    let protected_paths = build_protected_path_input(params.data_dir, &params.write_targets);
+    PolicyInput {
+        stop: params.stop,
+        disabled_providers: af_desk_db::settings::disabled_providers_from_settings(settings),
+        target: target(model_input),
+        protected_paths,
+        autonomy: enforced_autonomy,
     }
 }
 
@@ -2300,6 +2310,9 @@ pub const fn stop_deny_message(reason: PolicyDenyReason) -> &'static str {
         PolicyDenyReason::ModelNotAllowed => "Model is not allowed.",
         PolicyDenyReason::AccountUnavailable => "Account is unavailable.",
         PolicyDenyReason::ProtectedPath => "Target path is protected.",
+        PolicyDenyReason::ReadOnlyUnavailable => {
+            "The provider does not support read-only execution."
+        }
     }
 }
 

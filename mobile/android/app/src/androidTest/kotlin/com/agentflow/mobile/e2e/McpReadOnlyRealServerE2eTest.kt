@@ -34,7 +34,7 @@ class McpReadOnlyRealServerE2eTest {
         val args = InstrumentationRegistry.getArguments()
         val pairUri = args.getString("afdesk_pair_uri")?.trim().orEmpty()
         require(pairUri.isNotEmpty()) {
-            "Missing instrumentation argument 'afdesk_pair_uri'; run via mobile/scripts/run-mobile-real-server-ui-e2e.py --platform android"
+            "Missing instrumentation argument 'afdesk_pair_uri'; run via cargo run --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools -- mobile-real-server-ui-e2e --platform android"
         }
 
         val context = ApplicationProvider.getApplicationContext<Context>()

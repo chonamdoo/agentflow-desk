@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "compilation": {
-    "source_root": "../../../server-rs/crates/af-protocol/src",
+    "source_root": "../../../server-rs/crates/af-policy/src",
     "crate_root": "scalars.rs",
     "crate_name": "policy_scalars",
     "edition": "2024",

@@ -80,6 +80,7 @@ pub enum WakeOrigin<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WakeGrant {
+    home_relay: Option<af_desk_db::pm_swarm::HomeRelay>,
     target: RoleTarget,
     provenance: WakeProvenance,
     estop_epoch: i64,
@@ -114,8 +115,15 @@ impl WakeGrant {
         self.may_start_sessions
     }
 
+    pub fn user_turn_id<'a>(&'a self, local_turn: &'a str) -> &'a str {
+        self.home_relay
+            .as_ref()
+            .map_or(local_turn, |relay| &relay.home_turn)
+    }
+
     pub fn turn_guard(&self) -> RoleTurnGuard {
         RoleTurnGuard {
+            home_relay: self.home_relay.clone(),
             estop_epoch: self.estop_epoch,
             binding: self.binding_id.clone().zip(self.pending_consume.clone()),
         }
@@ -195,6 +203,7 @@ pub fn authorize_role_wake_with_host_mode(
     let may_start_sessions =
         provenance == WakeProvenance::User && !matches!(origin, WakeOrigin::SharedTurn { .. });
     Ok(WakeGrant {
+        home_relay: None,
         target,
         provenance,
         estop_epoch,
@@ -236,6 +245,7 @@ pub fn authorize_session_turn_with_host_mode(
         return Ok(None);
     }
     Ok(Some(RoleTurnGuard {
+        home_relay: None,
         estop_epoch: current_estop_epoch(db, host_mode)?,
         binding: None,
     }))
@@ -307,6 +317,79 @@ pub async fn wake_role<P: RoleWakePort + Sync>(
     })
     .await?;
     let session_id = port.ensure_role_session(grant.target()).await?;
+    deliver_granted_role(port, db, session_id, grant, body).await
+}
+
+pub(crate) async fn relay_to_existing_pm<P: RoleWakePort + Sync>(
+    port: &P,
+    db: &Arc<DeskDb>,
+    parent: &TurnWake,
+    home_session: String,
+    project_id: String,
+    message: String,
+) -> Result<WakeOutcome, P::Error> {
+    if parent.grant.target != RoleTarget::Orchestrator || !parent.grant.may_start_sessions {
+        return Err(DbError::Forbidden {
+            code: "provenance_not_user",
+            message: "Only a user Home turn can relay a request".into(),
+        }
+        .into());
+    }
+    let project = project_id.clone();
+    let home_turn = parent.user_turn_id.clone();
+    let epoch = parent.grant.estop_epoch;
+    let (session_id, turn_no) = run_db(db, move |db| {
+        db.recheck_estop_epoch(epoch)?;
+        let sid = db
+            .active_role_session_id("pm", Some(&project))?
+            .ok_or_else(|| DbError::Conflict {
+                code: "pm_not_running",
+                message: "This project has no active PM".into(),
+            })?;
+        let next = db.home_relay_count(&home_turn, MAX_TURNS_PER_USER_MESSAGE)? + 2;
+        if next > MAX_TURNS_PER_USER_MESSAGE {
+            return Err(DbError::Conflict {
+                code: "turn_budget_exhausted",
+                message: "Shared Home and PM turn limit reached".into(),
+            });
+        }
+        Ok((sid, next))
+    })
+    .await?;
+    let grant = WakeGrant {
+        home_relay: Some(af_desk_db::pm_swarm::HomeRelay {
+            home_session,
+            home_turn: parent.user_turn_id.clone(),
+            project_id: project_id.clone(),
+            turn_no,
+            original_message: message.clone(),
+        }),
+        target: RoleTarget::Pm(project_id),
+        provenance: parent.grant.provenance,
+        estop_epoch: epoch,
+        binding_id: None,
+        pending_consume: None,
+        turn_index: turn_no,
+        may_start_sessions: false,
+    };
+    deliver_granted_role(
+        port,
+        db,
+        session_id,
+        grant,
+        json!({"input":{"text":message}}),
+    )
+    .await
+}
+
+async fn deliver_granted_role<P: RoleWakePort + Sync>(
+    port: &P,
+    db: &Arc<DeskDb>,
+    session_id: String,
+    grant: WakeGrant,
+    body: Value,
+) -> Result<WakeOutcome, P::Error> {
+    let wake_host_mode = port.host_mode();
     let gate_sid = session_id.clone();
     run_db(db, move |db| {
         let data_dir = db

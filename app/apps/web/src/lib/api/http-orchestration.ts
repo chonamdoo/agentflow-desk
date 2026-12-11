@@ -12,12 +12,14 @@ import {
   Notice,
   Overview,
   ProjectStatus,
+  ProposedSwarmBatches,
   ResolveConflictResponse,
   RoleMessageResponse,
   RoleSessionResponse,
   Session,
   SessionGithubResponse,
   StartFreshRoleResponse,
+  SwarmBatchDecision,
 } from "@codeden/contracts";
 import type { CodeDenClient } from "./client";
 import type {
@@ -170,6 +172,14 @@ export function confirmHomeProjectRequest(
 export function httpOrchestrationApi(http: Fetcher): OrchestrationApi {
   const { get, post } = http;
   return {
+    proposedBatches: (projectId) =>
+      get(`/projects/${enc(projectId)}/swarm/batches`, (v) => ProposedSwarmBatches.parse(v)),
+    decideBatch: (projectId, batchId, planSha, decision) =>
+      post(
+        `/projects/${enc(projectId)}/swarm/batches/${enc(batchId)}/${decision}`,
+        { planSha },
+        (v) => SwarmBatchDecision.parse(v),
+      ),
     ensure: (role, projectId) =>
       post(rolePath(role, projectId), {}, (v) => RoleSessionResponse.parse(v).session),
     send: (role, projectId, input, whenBusy = "queue") =>
