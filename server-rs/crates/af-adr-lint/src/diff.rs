@@ -576,7 +576,7 @@ pub(crate) fn content_matches_added_lines(content: &str, file_diff: &FileDiff) -
     true
 }
 
-fn validate_git_ref_arg(value: &str, flag: &str) -> Result<(), String> {
+pub(crate) fn validate_git_ref_arg(value: &str, flag: &str) -> Result<(), String> {
     if value.is_empty() || value.starts_with('-') {
         return Err(format!("invalid {flag} value: {value:?}"));
     }

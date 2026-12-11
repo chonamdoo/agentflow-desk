@@ -4,6 +4,10 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use af_adr_lint::dead_write::{
+    DEAD_WRITE_BASELINE_PATH, DeadWriteFormat, DeadWriteMode, check_dead_writes,
+    render_dead_write_baseline, scan_dead_writes,
+};
 use af_adr_lint::diff::DiffSource;
 use af_adr_lint::rules::{collect_doc_ref_findings, render_doc_ref_pending, tracked_files};
 use af_adr_lint::token_baseline::{Snapshot, count_tree, nonzero_counts, render_baseline};
@@ -13,6 +17,14 @@ enum CliAction {
     Help,
     PrintDesignTokenBaseline(PathBuf),
     PrintDocRefPending(PathBuf),
+    PrintDeadWriteBaseline(PathBuf),
+    CheckDeadWritesStandalone {
+        repo_root: PathBuf,
+        mode: DeadWriteMode,
+        format: DeadWriteFormat,
+        baseline: String,
+        base_ref: Option<String>,
+    },
     Run(LintConfig),
 }
 
@@ -57,6 +69,51 @@ fn main() -> ExitCode {
                 }
             };
         }
+        CliAction::PrintDeadWriteBaseline(repo_root) => {
+            return match scan_dead_writes(&repo_root) {
+                Ok(findings) => {
+                    print!("{}", render_dead_write_baseline(&findings));
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("af-adr-lint: {err}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+        CliAction::CheckDeadWritesStandalone {
+            repo_root,
+            mode,
+            format,
+            baseline,
+            base_ref,
+        } => {
+            return match check_dead_writes(&repo_root, mode, &baseline, base_ref.as_deref()) {
+                Ok(report) => {
+                    match format {
+                        DeadWriteFormat::Json => {
+                            println!("{}", report.render_json());
+                        }
+                        DeadWriteFormat::Text => {
+                            if mode == DeadWriteMode::Ratchet && !report.violations.is_empty() {
+                                eprint!("{}", report.render_text());
+                            } else {
+                                print!("{}", report.render_text());
+                            }
+                        }
+                    }
+                    if mode == DeadWriteMode::Ratchet && !report.violations.is_empty() {
+                        ExitCode::from(1)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(err) => {
+                    eprintln!("af-adr-lint: {err}");
+                    ExitCode::from(2)
+                }
+            };
+        }
         CliAction::Run(cfg) => cfg,
     };
 
@@ -85,9 +142,15 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut repo_guards_base: Option<String> = None;
     let mut print_design_token_baseline = false;
     let mut print_doc_ref_pending = false;
+    let mut print_dead_write_baseline = false;
     let mut allow_legacy_ts = env::var("ADR_ALLOW_LEGACY_TS").as_deref() == Ok("1");
     let mut check_pending_zero = false;
     let mut check_vertical_slice = false;
+    let mut check_dead_writes = false;
+    let mut dead_write_base = None;
+    let mut dead_write_mode = DeadWriteMode::Ratchet;
+    let mut dead_write_format = DeadWriteFormat::Text;
+    let mut dead_write_baseline: Option<String> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -131,6 +194,28 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             "--print-doc-ref-pending" => {
                 print_doc_ref_pending = true;
             }
+            "--print-dead-write-baseline" => {
+                print_dead_write_baseline = true;
+            }
+            "--check-dead-writes" => {
+                check_dead_writes = true;
+            }
+            "--dead-write-base" => {
+                let base = take_value(args, &mut i, "--dead-write-base")?;
+                dead_write_base = Some(base);
+            }
+            "--dead-write-mode" => {
+                let val = take_value(args, &mut i, "--dead-write-mode")?;
+                dead_write_mode = DeadWriteMode::parse(&val)?;
+            }
+            "--dead-write-format" => {
+                let val = take_value(args, &mut i, "--dead-write-format")?;
+                dead_write_format = DeadWriteFormat::parse(&val)?;
+            }
+            "--dead-write-baseline" => {
+                let val = take_value(args, &mut i, "--dead-write-baseline")?;
+                dead_write_baseline = Some(val);
+            }
             "--allow-legacy-ts" => {
                 allow_legacy_ts = true;
             }
@@ -152,8 +237,10 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         && !check_design_tokens
         && !check_repo_guards
         && !check_pending_zero
+        && !check_dead_writes
         && !print_design_token_baseline
         && !print_doc_ref_pending
+        && !print_dead_write_baseline
     {
         return Err("missing mode flag".to_string());
     }
@@ -172,27 +259,47 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         || check_vertical_slice
         || repo_guards_base.is_some();
 
+    if dead_write_base.is_some() && (!check_dead_writes || other_modes) {
+        return Err("--dead-write-base requires standalone --check-dead-writes".to_string());
+    }
+
     if print_doc_ref_pending {
-        if other_modes || print_design_token_baseline {
+        if other_modes
+            || print_design_token_baseline
+            || print_dead_write_baseline
+            || check_dead_writes
+        {
             return Err("--print-doc-ref-pending cannot be combined with other modes".to_string());
         }
         return Ok(CliAction::PrintDocRefPending(resolved_root));
     }
 
     if print_design_token_baseline {
-        if diff_source.is_some()
-            || check_manifests
-            || check_design_tokens
-            || check_repo_guards
-            || check_pending_zero
-            || check_vertical_slice
-            || repo_guards_base.is_some()
-        {
+        if other_modes || check_dead_writes || print_dead_write_baseline {
             return Err(
                 "--print-design-token-baseline cannot be combined with other modes".to_string(),
             );
         }
         return Ok(CliAction::PrintDesignTokenBaseline(resolved_root));
+    }
+
+    if print_dead_write_baseline {
+        if other_modes || check_dead_writes {
+            return Err(
+                "--print-dead-write-baseline cannot be combined with other modes".to_string(),
+            );
+        }
+        return Ok(CliAction::PrintDeadWriteBaseline(resolved_root));
+    }
+
+    if check_dead_writes && !other_modes {
+        return Ok(CliAction::CheckDeadWritesStandalone {
+            repo_root: resolved_root,
+            mode: dead_write_mode,
+            format: dead_write_format,
+            baseline: dead_write_baseline.unwrap_or_else(|| DEAD_WRITE_BASELINE_PATH.to_string()),
+            base_ref: dead_write_base,
+        });
     }
 
     Ok(CliAction::Run(LintConfig {
@@ -205,6 +312,10 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         allow_legacy_ts,
         check_pending_zero,
         check_vertical_slice,
+        check_dead_writes,
+        dead_write_mode,
+        dead_write_format,
+        dead_write_baseline,
     }))
 }
 
@@ -228,5 +339,5 @@ fn take_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, 
 }
 
 fn usage() -> &'static str {
-    "Usage: af-adr-lint [--staged | --base <git-ref> | --diff <range> | --diff-file <path>] [--repo-root <dir>] [--check-manifests] [--check-design-tokens] [--check-repo-guards] [--repo-guards-base <git-ref>] [--check-pending-zero] [--check-vertical-slice] [--allow-legacy-ts]\n       af-adr-lint --print-design-token-baseline [--repo-root <dir>]\n       af-adr-lint --print-doc-ref-pending [--repo-root <dir>]"
+    "Usage: af-adr-lint [--staged | --base <git-ref> | --diff <range> | --diff-file <path>] [--repo-root <dir>] [--check-manifests] [--check-design-tokens] [--check-repo-guards] [--repo-guards-base <git-ref>] [--check-pending-zero] [--check-vertical-slice] [--check-dead-writes] [--dead-write-mode count|ratchet] [--dead-write-format text|json] [--dead-write-baseline <path>] [--allow-legacy-ts]\n       af-adr-lint --check-dead-writes [--dead-write-base <git-ref>] [--dead-write-mode count|ratchet] [--dead-write-format text|json] [--dead-write-baseline <path>] [--repo-root <dir>]\n       af-adr-lint --print-design-token-baseline [--repo-root <dir>]\n       af-adr-lint --print-doc-ref-pending [--repo-root <dir>]\n       af-adr-lint --print-dead-write-baseline [--repo-root <dir>]"
 }

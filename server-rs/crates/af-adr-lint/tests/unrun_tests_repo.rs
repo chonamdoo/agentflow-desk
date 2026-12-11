@@ -77,6 +77,10 @@ impl TempRepo {
             allow_legacy_ts: false,
             check_pending_zero: false,
             check_vertical_slice: false,
+            check_dead_writes: false,
+            dead_write_mode: af_adr_lint::dead_write::DeadWriteMode::Ratchet,
+            dead_write_format: af_adr_lint::dead_write::DeadWriteFormat::Text,
+            dead_write_baseline: None,
         };
         config(&mut cfg);
         run_lint(&cfg)
