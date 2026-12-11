@@ -6,87 +6,12 @@ pub(crate) const MANAGED_COST_UNOBSERVED: &str = "managed_cost_unobserved";
 
 const CORE_MODEL_ALIASES: [&str; 3] = ["fable", "opus", "sonnet"];
 
-type TokenPrefix = (&'static str, fn(u8) -> bool, usize);
-
-const CORE_TOKEN_PREFIXES: [TokenPrefix; 14] = [
-    ("sk-ant-", alnum_dash_underscore, 10),
-    ("sk-proj-", alnum_dash_underscore, 20),
-    ("sk-", alnum, 20),
-    ("ghp_", alnum, 30),
-    ("gho_", alnum, 30),
-    ("ghu_", alnum, 30),
-    ("ghs_", alnum, 30),
-    ("ghr_", alnum, 30),
-    ("github_pat_", alnum_dash_underscore, 30),
-    ("glpat-", alnum_dash_underscore, 20),
-    ("npm_", alnum, 36),
-    ("xoxb-", alnum_dash_underscore, 10),
-    ("xoxp-", alnum_dash_underscore, 10),
-    ("xoxa-", alnum_dash_underscore, 10),
-];
-
 pub(crate) type StartModelRefusal = (&'static str, String);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StartModelArgs {
     pub(crate) provider: SupportedProvider,
     pub(crate) worker_model: String,
-}
-
-fn alnum(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-}
-
-fn alnum_dash_underscore(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
-}
-
-fn run_len(bytes: &[u8], start: usize, ok: fn(u8) -> bool) -> usize {
-    bytes
-        .get(start..)
-        .map_or(0, |rest| rest.iter().take_while(|b| ok(**b)).count())
-}
-
-fn jwt_shaped_at(bytes: &[u8], start: usize) -> bool {
-    let first = run_len(bytes, start, alnum_dash_underscore);
-    if first < 10 {
-        return false;
-    }
-    let mut at = start + first;
-    for _ in 0..2 {
-        if bytes.get(at) != Some(&b'.') {
-            return false;
-        }
-        let n = run_len(bytes, at + 1, alnum_dash_underscore);
-        if n < 10 {
-            return false;
-        }
-        at += 1 + n;
-    }
-    true
-}
-
-fn core_token_shaped(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    (0..bytes.len()).any(|start| {
-        if start > 0 && alnum(bytes[start - 1]) {
-            return false;
-        }
-        let rest = &bytes[start..];
-        let prefixed = CORE_TOKEN_PREFIXES.iter().any(|(prefix, ok, min)| {
-            rest.starts_with(prefix.as_bytes()) && run_len(bytes, start + prefix.len(), *ok) >= *min
-        });
-        let cloud_key = [b"AKIA", b"ASIA"].iter().any(|prefix| {
-            rest.starts_with(*prefix)
-                && run_len(bytes, start + 4, |b| {
-                    b.is_ascii_uppercase() || b.is_ascii_digit()
-                }) >= 16
-        });
-        let api_key =
-            rest.starts_with(b"AIza") && run_len(bytes, start + 4, alnum_dash_underscore) >= 35;
-        let jwt = rest.starts_with(b"eyJ") && jwt_shaped_at(bytes, start);
-        prefixed || cloud_key || api_key || jwt
-    })
 }
 
 pub(crate) fn is_valid_managed_worker_model_name(name: &str) -> bool {
@@ -99,7 +24,7 @@ pub(crate) fn is_valid_managed_worker_model_name(name: &str) -> bool {
         && bytes.contains(&b'-')
         && bytes.iter().any(u8::is_ascii_digit)
         && !CORE_MODEL_ALIASES.contains(&name)
-        && !core_token_shaped(name)
+        && !af_redact::core_token_pattern(name)
 }
 
 fn body_text<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
