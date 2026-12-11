@@ -31,7 +31,7 @@ STAGE|6|gate_g1|run_stage_6|Gate G1: Rust release sizes, Rust < Bun/Node bench, 
 STAGE|7|repo_guards|run_stage_7|Rust repo guards|tools/lint-diff.sh
 STAGE|8|provider_conformance|run_stage_8|provider conformance + bot permission e2e suites|server-rs/Cargo.toml:af-desk-server::provider_conformance+agy_ro_failclosed_e2e+bot_resume_reseed_e2e+bot_write_scope_e2e+af_delegation_and_room_reply_target_e2e+af_delegation_completion_seal+fix_rust_sessions_audit+mcp_codemode_contract_e2e+pm_swarm_home_routing_e2e+pm_swarm_mcp_e2e+room_skill_mcp_e2e+agy_pm_sandbox_e2e+dc3_grounding_wiring_e2e+dc4_session_turn_origin+dc4_decision_metrics_e2e+policy_shadow_e2e+policy_stop_enforce_e2e+policy_provider_model_enforce_e2e+policy_autonomy_enforce_e2e+policy_reject_and_protected_path_e2e+qa_lease_evidence_session_approver_e2e+response_style_redelivery_e2e+turn_error_retryable_e2e+setup_status_auth_invalidation_e2e+mcp_filesystem_risk_tier_e2e::resolve_bot_turn_permission+resolved_permission_for_bot_turn+classify_bot_cwd+classify_executed_cwd+repo_cwd+turn_failover_history+ensure_provider_supports_permission+bot_workspace_write+decision_grounding+session_genui+file_line_check+owner_input+decision_metrics+conversation_grounding+policy_shadow
 STAGE|9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|server-rs/Cargo.toml:af-arch-lint,.agent-flow/arch-rules.toml
-STAGE|10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,server-rs/Cargo.toml:af-desk-tools+af-journey-runner+af-protocol+af-desk-db+af-tamper-verdict,app/apps/web/src/generated/contracts,design/model/Cargo.toml:check_model_drift
+STAGE|10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,server-rs/Cargo.toml:af-desk-tools+af-journey-runner+af-protocol+af-desk-db+af-tamper-verdict+af-arch-lint,app/apps/web/src/generated/contracts,design/model/Cargo.toml:check_model_drift
 STAGE|11|release_wiring_ratchet|run_stage_11|Release wiring & audit ratchet (G1/G3/G5 --release) + bots write-scope real-server e2e|server-rs/Cargo.toml:af-desk-server::g1_wiring_gate+af-desk-tools,experiments/desk-gpui/Cargo.toml:desk-protocol::bots_write_scope_real_server_e2e
 STAGE|12|journeys_and_redlist|run_stage_12|Journeys (report-only) & red-list --expect-fail gate|server-rs/Cargo.toml:af-journey-runner+af-desk-server,tests/journeys,tests/journeys-redlist
 TEST|server-rs/Cargo.toml|af-adr-lint|flags:
@@ -42,6 +42,7 @@ TEST|server-rs/Cargo.toml|af-journey-runner|flags:--lib+--bins
 TEST|server-rs/Cargo.toml|af-protocol|flags:
 TEST|server-rs/Cargo.toml|af-desk-db|flags:--test+pm_swarm_db+--test+af_delegate_tool_gate+--test+project_brief_read+--test+dc4_conversation_refs
 TEST|server-rs/Cargo.toml|af-tamper-verdict|flags:
+TEST|server-rs/Cargo.toml|af-arch-lint|flags:--test+execution_sites_policy_matrix
 TEST|server-rs/Cargo.toml|af-desk-server|flags:--test+g1_wiring_gate
 TEST|experiments/desk-gpui/Cargo.toml|desk-protocol|flags:--test+bots_write_scope_real_server_e2e
 EOF

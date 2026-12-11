@@ -7011,7 +7011,8 @@ pub fn spawn_session_turn_with_provenance(
                 let _session_guard = session_lock.lock().await;
                 if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
                     let sid_stop = session.id.clone();
-                    let msg = format!("Stop policy state unavailable: {err}");
+                    crate::policy_shadow::log_stop_state_unavailable(&err);
+                    let msg = crate::policy_shadow::STOP_STATE_UNAVAILABLE_MESSAGE;
                     let _ = run_db(&db, move |d| {
                         crate::policy_shadow::clear_queued_turn_provenance_db(d, &sid_stop);
                         d.append_session_turn_message(

@@ -172,6 +172,7 @@ STAGE10_CARGO_TEST_SPECS=(
   "$PROTOCOL_PKG|"
   "af-desk-db|--test pm_swarm_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs"
   "af-tamper-verdict|"
+  "af-arch-lint|--test execution_sites_policy_matrix"
 )
 
 G1_SERVER_PKGS_SUMMARY="$(join_by '+' ${G1_SERVER_PKGS[@]+"${G1_SERVER_PKGS[@]}"})"

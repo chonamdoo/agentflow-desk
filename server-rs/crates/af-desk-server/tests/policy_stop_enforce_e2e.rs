@@ -880,6 +880,16 @@ async fn d1_d2_owner_decisions_delegate_boot_hold_disabled_automation_and_dry_ru
     assert_eq!(st, StatusCode::CONFLICT, "{proj_paused_run}");
     assert_eq!(proj_paused_run["error"]["code"], "project_paused");
     assert_eq!(fx.invocation_count(), 3);
+    let (st, forced_paused_run) = fx
+        .req(
+            Method::POST,
+            &format!("/api/automations/{paused_auto_id}/run"),
+            Some(json!({ "projectId": "proj-d2", "force": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{forced_paused_run}");
+    assert_eq!(forced_paused_run["error"]["code"], "project_paused");
+    assert_eq!(fx.invocation_count(), 3);
 
     let (st, bot_res) = fx
         .req(
@@ -1082,6 +1092,137 @@ fi
         .expect("image task join");
     assert_eq!(img_st, StatusCode::FORBIDDEN, "{img_body}");
     assert_eq!(img_body["error"]["code"], "estop_active");
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn event_dispatch_skips_global_pause_and_settings_disabled_automations_e2e() {
+    let fx = StopFx::start(HostMode::Normal, false).await;
+    let (st, proj) = fx
+        .req(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "id": "proj-ev",
+                "name": "EventProj",
+                "path": fx.repo.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+
+    let (st, ev_auto) = fx
+        .req(
+            Method::POST,
+            "/api/automations",
+            Some(json!({
+                "name": "Event Auto Paused",
+                "enabled": true,
+                "trigger": { "type": "event", "event": "github.issue.opened" },
+                "target": { "projectId": "proj-ev" },
+                "action": {
+                    "prompt": "EVENT_PATH_PAUSE_PROBE",
+                    "provider": "claude",
+                },
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{ev_auto}");
+    let ev_auto_id = ev_auto["id"].as_str().expect("event auto id").to_string();
+    let ev_body = json!({
+        "event": "github.issue.opened",
+        "projectId": "proj-ev",
+        "payload": { "issueNumber": 7 },
+    });
+    let runs_for = |fx: &StopFx| {
+        fx.db()
+            .list_scheduled_runs(100)
+            .expect("list runs")
+            .into_iter()
+            .filter(|r| r.automation_id == ev_auto_id)
+            .count()
+    };
+
+    let (st, pause_res) = fx
+        .req(
+            Method::POST,
+            &format!("/api/automations/{ev_auto_id}/pause"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{pause_res}");
+    let (st, paused_ev) = fx
+        .req(
+            Method::POST,
+            "/api/automations/events",
+            Some(ev_body.clone()),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{paused_ev}");
+    assert_eq!(
+        paused_ev["count"], 0,
+        "global /pause must skip event dispatch: {paused_ev}"
+    );
+    assert_eq!(runs_for(&fx), 0);
+    assert_eq!(fx.invocation_count(), 0);
+
+    let (st, resume_res) = fx
+        .req(
+            Method::POST,
+            &format!("/api/automations/{ev_auto_id}/resume"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{resume_res}");
+    let (st, _) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "automations": { "enabled": false } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, scope_off_ev) = fx
+        .req(
+            Method::POST,
+            "/api/automations/events",
+            Some(ev_body.clone()),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{scope_off_ev}");
+    assert_eq!(
+        scope_off_ev["count"], 0,
+        "settings.automations.enabled=false must skip event dispatch: {scope_off_ev}"
+    );
+    assert_eq!(runs_for(&fx), 0);
+    assert_eq!(fx.invocation_count(), 0);
+
+    let (st, _) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "automations": { "enabled": true } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, live_ev) = fx
+        .req(Method::POST, "/api/automations/events", Some(ev_body))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{live_ev}");
+    assert_eq!(live_ev["count"], 1, "{live_ev}");
+    assert_eq!(live_ev["runs"][0]["automationId"], ev_auto_id.as_str());
+    assert_eq!(live_ev["runs"][0]["triggeredBy"], "event");
+    assert_eq!(runs_for(&fx), 1);
+    let deadline = Instant::now() + POLL_TIMEOUT;
+    while fx.invocation_count() < 1 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for fake provider invocation on unpaused event dispatch"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(fx.invocation_count(), 1);
 
     fx.shutdown().await;
 }

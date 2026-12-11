@@ -40,3 +40,11 @@ pub async fn spawn_provider_cmd_with_policy() {
     }
     let _ = Command::new("codex").arg("app-server").spawn();
 }
+
+pub async fn launch_provider_with_typed_gate_binding() {
+    let gate: Result<(), StopReason> = crate::policy_shadow::enforce_stop_policy(db, host_mode, false, false);
+    if gate.is_err() {
+        return;
+    }
+    let _ = run_turn(&cli, &transport, handles, |_| {}).await;
+}

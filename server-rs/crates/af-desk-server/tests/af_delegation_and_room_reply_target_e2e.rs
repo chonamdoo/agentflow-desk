@@ -2514,6 +2514,10 @@ async fn resubmit_is_blocked_when_estop_was_raised_and_cleared_after_persist() {
 
     assert_eq!(failed.status, "FAILED", "{failed:?}");
     assert_eq!(reason_code(&failed), "estop_active");
+    assert_eq!(
+        failed.receipt_json.as_ref().expect("receipt")["reason"],
+        "긴급 중지(E-STOP) 상태 또는 이력 때문에 af start를 부르지 않았습니다."
+    );
     assert!(
         read_lines(&rig.start_log).is_empty(),
         "af start must not be called after an estop epoch change"
@@ -2568,6 +2572,29 @@ async fn refused_start_fails_the_delegation_and_a_refused_resubmit_reports_unkno
         assert_eq!(reason_code(&failed), "unknown", "{refusal}");
         assert_eq!(read_lines(&rig.start_log).len(), 2, "{refusal}");
     }
+}
+
+#[tokio::test]
+async fn active_estop_refuses_a_new_delegation_with_the_korean_reason_and_no_af_start() {
+    let rig = SubmitRig::new();
+    rig.db.set_estop(true).expect("estop on");
+
+    let outcome = rig.submit(rig.bot_params()).await;
+
+    let AfDelegationOutcome::FallbackPrefill {
+        fallback_reason_code,
+        reason,
+        ..
+    } = outcome
+    else {
+        panic!("an active estop must not delegate");
+    };
+    assert_eq!(fallback_reason_code, "estop_active");
+    assert_eq!(
+        reason,
+        "긴급 중지(E-STOP)가 활성화되어 코딩 위임을 시작할 수 없습니다."
+    );
+    assert!(read_lines(&rig.start_log).is_empty());
 }
 
 #[tokio::test]

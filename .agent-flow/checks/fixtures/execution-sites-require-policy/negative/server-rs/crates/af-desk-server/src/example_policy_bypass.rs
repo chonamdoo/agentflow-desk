@@ -61,3 +61,18 @@ pub async fn bypass_run_one_shot() {
 pub fn bypass_provider_command_new() {
     let _ = Command::new("codex").arg("app-server").spawn();
 }
+
+pub async fn bypass_discarded_typed_underscore_gate() {
+    let _: Result<(), StopReason> = crate::policy_shadow::enforce_stop_policy(db, host_mode, false, false);
+    let _ = run_turn(&cli, &transport, handles, |_| {}).await;
+}
+
+pub async fn bypass_discarded_std_mem_drop_gate() {
+    std::mem::drop(crate::policy_shadow::enforce_stop_policy(db, host_mode, false, false));
+    let _ = run_turn(&cli, &transport, handles, |_| {}).await;
+}
+
+pub async fn bypass_swallowed_unwrap_or_default_gate() {
+    let allowed = crate::policy_shadow::enforce_stop_policy(db, host_mode, false, false).unwrap_or_default();
+    let _ = run_turn(&cli, &transport, handles, |_| {}).await;
+}
