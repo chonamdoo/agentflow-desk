@@ -9,6 +9,7 @@ use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use af_review_gate::attribute::{AttributeOptions, attribute_repo};
 use af_review_gate::breaker::{
     BreakerEvent, BreakerGuards, BreakerState, evaluate_breaker, parse_breaker_events_json,
 };
@@ -58,6 +59,7 @@ fn main() -> ExitCode {
         "breaker" => cmd_breaker(&args[1..]),
         "conform" => cmd_conform(&args[1..]),
         "eval" => cmd_eval(&args[1..]),
+        "attribute" => cmd_attribute(&args[1..]),
         other => {
             eprintln!("af-review-gate: unknown subcommand '{other}'");
             print_usage();
@@ -2515,6 +2517,94 @@ fn write_json_output<T: serde::Serialize>(value: &T, out_path: Option<&PathBuf>)
     ExitCode::SUCCESS
 }
 
+fn cmd_attribute(args: &[String]) -> ExitCode {
+    const UNSHIP_TRIGGER: &str = af_review_gate::attribute::UNSHIP_TRIGGER;
+    let _ = UNSHIP_TRIGGER;
+    let mut repo_root = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut opts = AttributeOptions {
+        class_b_disabled: env::var("AFDESK_B_OFF").ok().as_deref() == Some("1")
+            || env::var("AF_B_OFF").ok().as_deref() == Some("1"),
+        ..AttributeOptions::default()
+    };
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo-root" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate attribute: --repo-root requires a path");
+                    return ExitCode::from(2);
+                };
+                repo_root = PathBuf::from(val);
+                i += 2;
+            }
+            "--head" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate attribute: --head requires a git ref");
+                    return ExitCode::from(2);
+                };
+                opts.head_ref = val.clone();
+                i += 2;
+            }
+            "--max-commits" => {
+                let Some(val) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                    eprintln!(
+                        "af-review-gate attribute: --max-commits requires a positive integer"
+                    );
+                    return ExitCode::from(2);
+                };
+                opts.max_commits = val.max(1);
+                i += 2;
+            }
+            "--window-days" => {
+                let Some(val) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
+                    eprintln!("af-review-gate attribute: --window-days requires an integer");
+                    return ExitCode::from(2);
+                };
+                opts.window_days = val;
+                i += 2;
+            }
+            "--null-window-days" => {
+                let Some(val) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
+                    eprintln!("af-review-gate attribute: --null-window-days requires an integer");
+                    return ExitCode::from(2);
+                };
+                opts.null_window_days = val;
+                i += 2;
+            }
+            "--seed" => {
+                let Some(val) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
+                    eprintln!("af-review-gate attribute: --seed requires an integer");
+                    return ExitCode::from(2);
+                };
+                opts.seed = val;
+                i += 2;
+            }
+            "--out" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate attribute: --out requires a path");
+                    return ExitCode::from(2);
+                };
+                out_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            other => {
+                eprintln!("af-review-gate attribute: unknown argument '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    match attribute_repo(&repo_root, &opts) {
+        Ok(report) => write_json_output(&report, out_path.as_ref()),
+        Err(err) => {
+            eprintln!("af-review-gate attribute: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn print_usage() {
     eprintln!("Usage:");
     eprintln!(
@@ -2544,6 +2634,9 @@ fn print_usage() {
     );
     eprintln!(
         "  af-review-gate eval run --live --config <path> --cases-dir <dir> --runner-cmd <bin> --run-date <YYYY-MM-DD> [--repo-root <dir>] [--seal <file>] [--budget <N>] [--cassettes-out <dir>] [--out <json>]"
+    );
+    eprintln!(
+        "  af-review-gate attribute [--repo-root <dir>] [--head <ref>] [--max-commits <N>] [--window-days <N>] [--null-window-days <N>] [--seed <N>] [--out <json>]"
     );
 }
 
