@@ -29,6 +29,9 @@ const VERIFIED_EVIDENCE_PATH_PREFIXES: [&str; 4] = [
     "mobile/",
 ];
 
+const COMPLETION_BINDING_VIOLATION_CODES: [&str; 2] =
+    ["stale_completion_report", "invalid_completion_report"];
+
 static SELF_TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -37,6 +40,14 @@ pub enum LedgerCheckMode {
     Warn,
     Block,
     Off,
+}
+
+impl LedgerCheckReport {
+    pub fn has_completion_binding_violation(&self) -> bool {
+        self.violations
+            .iter()
+            .any(|v| COMPLETION_BINDING_VIOLATION_CODES.contains(&v.code.as_str()))
+    }
 }
 
 impl LedgerCheckMode {
@@ -537,7 +548,10 @@ fn git_rev_parse(repo_root: &Path, rev: &str) -> Result<String, String> {
 }
 
 fn git_status_porcelain(repo_root: &Path) -> Result<String, String> {
-    git_command_output(repo_root, &["status", "--porcelain"])
+    git_command_output(
+        repo_root,
+        &["status", "--porcelain=v1", "--untracked-files=all"],
+    )
 }
 
 fn load_completion_report(path: &Path) -> Result<ParsedCompletionReport, String> {
@@ -695,7 +709,23 @@ pub fn verify_feature_map_ledger(
         Some(path) => match load_completion_report(path) {
             Ok(parsed) => {
                 match git_rev_parse(repo_root, "--show-toplevel") {
-                    Ok(_) => {
+                    Ok(toplevel) => {
+                        let same_root = matches!(
+                            (fs::canonicalize(&toplevel), fs::canonicalize(repo_root)),
+                            (Ok(top), Ok(root)) if top == root
+                        );
+                        if !same_root {
+                            push_violation(
+                                &mut violations,
+                                "stale_completion_report",
+                                1,
+                                "completion-report",
+                                format!(
+                                    "repo root {} is not the git toplevel {toplevel}; completion report cannot be bound to this checkout",
+                                    repo_root.display()
+                                ),
+                            );
+                        }
                         match (
                             git_rev_parse(repo_root, "HEAD"),
                             git_rev_parse(repo_root, "HEAD^{tree}"),
@@ -1666,7 +1696,18 @@ pub fn run_ledger_self_test_probes() -> Result<usize, String> {
     )?;
     git_command_output(&git_tmp.path, &["config", "user.name", "Probe"])?;
     git_command_output(&git_tmp.path, &["add", "."])?;
-    git_command_output(&git_tmp.path, &["commit", "-q", "-m", "probe init"])?;
+    git_command_output(
+        &git_tmp.path,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--no-verify",
+            "-q",
+            "-m",
+            "probe init",
+        ],
+    )?;
     let head_sha = git_rev_parse(&git_tmp.path, "HEAD")?;
     let tree_sha = git_rev_parse(&git_tmp.path, "HEAD^{tree}")?;
     let bound_report = report_dir.write(

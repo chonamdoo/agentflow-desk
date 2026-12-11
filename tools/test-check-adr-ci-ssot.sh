@@ -394,6 +394,10 @@ for a in "$@"; do
       exit 0
       ;;
     status)
+      if [ "${MOCK_GIT_STATUS_FAIL:-0}" = "1" ]; then
+        echo "fatal: not a git repository" >&2
+        exit 128
+      fi
       if [ "${MOCK_DIRTY_TREE:-0}" = "1" ]; then
         echo " M docs/qa/desk-feature-map.md"
       fi
@@ -577,6 +581,43 @@ fi
 if ! grep -Fqx "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-feature-map-check -- --repo-root $POS_BOX --ledger-mode warn" "$DIRTY_LOCAL_LOG"; then
   echo "FAIL: non-strict local dirty tree did not still run af-feature-map-check in warn mode" >&2
   cat "$DIRTY_LOCAL_LOG" >&2
+  exit 1
+fi
+
+GITFAIL_LOCAL_LOG="$TMP_DIR/gitfail-local.log"
+: > "$GITFAIL_LOCAL_LOG"
+GITFAIL_LOCAL_OUT="$(
+  PATH="$POS_BOX/bin:/usr/bin:/bin" \
+    CI=false \
+    MOCK_GIT_STATUS_FAIL=1 \
+    MOCK_LOG="$GITFAIL_LOCAL_LOG" \
+    env -u CARGO_TARGET_DIR \
+    /bin/bash "$POS_BOX/tools/check-adr-ci.sh" --base main --stage 10
+)"
+case "$GITFAIL_LOCAL_OUT" in
+  *"git status failed; skipping auto completion-report generation"*) ;;
+  *)
+    echo "FAIL: git status failure must not be reported as a dirty working tree" >&2
+    printf '%s\n' "$GITFAIL_LOCAL_OUT" >&2
+    exit 1
+    ;;
+esac
+case "$GITFAIL_LOCAL_OUT" in
+  *"working tree is dirty"*)
+    echo "FAIL: git status failure was mislabeled as dirty" >&2
+    exit 1
+    ;;
+esac
+
+TMPFILE_LEFTOVER_BEFORE="$(ls "${TMPDIR:-/tmp}" | grep -c '^af-stage10-completion-report\.' || true)"
+PATH="$POS_BOX/bin:/usr/bin:/bin" \
+  CI=true \
+  MOCK_LOG="$TMP_DIR/tmpfile.log" \
+  env -u CARGO_TARGET_DIR \
+  /bin/bash "$POS_BOX/tools/check-adr-ci.sh" --base main --stage 10 >/dev/null
+TMPFILE_LEFTOVER_AFTER="$(ls "${TMPDIR:-/tmp}" | grep -c '^af-stage10-completion-report\.' || true)"
+if [ "$TMPFILE_LEFTOVER_BEFORE" != "$TMPFILE_LEFTOVER_AFTER" ]; then
+  echo "FAIL: Stage 10 left a temporary completion report behind" >&2
   exit 1
 fi
 

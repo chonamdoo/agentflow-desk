@@ -176,7 +176,18 @@ fn init_clean_git_repo(repo: &Path) -> (String, String) {
     run_git(repo, &["config", "user.email", "test@example.com"]);
     run_git(repo, &["config", "user.name", "Test"]);
     run_git(repo, &["add", "."]);
-    run_git(repo, &["commit", "-q", "-m", "fixture commit"]);
+    run_git(
+        repo,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--no-verify",
+            "-q",
+            "-m",
+            "fixture commit",
+        ],
+    );
     let head = run_git(repo, &["rev-parse", "HEAD"]);
     let tree = run_git(repo, &["rev-parse", "HEAD^{tree}"]);
     (head, tree)
@@ -1124,5 +1135,213 @@ fn c2_dirty_working_tree_rejects_matching_head_completion_report() {
             .any(|c| c == "stale_completion_report"),
         "expected stale_completion_report for staged change, got {:?}",
         violation_codes(&dirty_staged_out)
+    );
+}
+
+#[test]
+fn c2_binding_violations_fail_even_in_warn_mode_while_other_violations_stay_warn() {
+    let tmp = TempRepo::new("warn-binding");
+    let report_holder = TempRepo::new("warn-binding-report");
+    seed_minimal_repo(&tmp, "disabled");
+    let map = format!(
+        concat!(
+            "{}## 10. 정책·안전 약속 원장\n\n",
+            "| 기능 | 약속 | 검증 경로 | 상태 | effect |\n",
+            "|---|---|---|---|---|\n",
+            "| X01 샘플 | 단언 | `api:/api/sample` | `pass` | `X01-sample` |\n",
+            "| X02 없음 | 단언 | `api:/api/sample` | `pass` | `X404-missing` |\n",
+        ),
+        base_map_header()
+    );
+    tmp.write("docs/qa/desk-feature-map.md", &map);
+    let (head, tree) = init_clean_git_repo(&tmp.path);
+    let cmds = vec![json!({
+        "id": "journey:tests/journeys/regression/x01-sample.journey.json",
+        "command": "af-journey-runner run",
+        "status": "executed",
+        "exitCode": 0,
+        "logSha256": "abc"
+    })];
+    let bound = write_bound_completion_report(
+        &report_holder,
+        "bound.json",
+        &head,
+        &tree,
+        cmds.clone(),
+        vec![],
+    );
+    let warn_other = run_check(&[
+        "--repo-root",
+        &tmp.path.display().to_string(),
+        "--format",
+        "json",
+        "--ledger-mode",
+        "warn",
+        "--completion-report",
+        &bound.display().to_string(),
+    ]);
+    assert!(
+        warn_other.status.success(),
+        "non-binding ledger violations must stay warn-only: {}",
+        String::from_utf8_lossy(&warn_other.stdout)
+    );
+    assert!(
+        violation_codes(&warn_other)
+            .iter()
+            .any(|c| c == "missing_journey_file")
+    );
+
+    let stale = write_bound_completion_report(
+        &report_holder,
+        "stale.json",
+        "1111111111111111111111111111111111111111",
+        "2222222222222222222222222222222222222222",
+        cmds,
+        vec![],
+    );
+    let warn_stale = run_check(&[
+        "--repo-root",
+        &tmp.path.display().to_string(),
+        "--format",
+        "json",
+        "--ledger-mode",
+        "warn",
+        "--completion-report",
+        &stale.display().to_string(),
+    ]);
+    assert_eq!(
+        warn_stale.status.code(),
+        Some(1),
+        "stale completion report must fail even in warn mode: {}",
+        String::from_utf8_lossy(&warn_stale.stdout)
+    );
+    assert!(
+        violation_codes(&warn_stale)
+            .iter()
+            .any(|c| c == "stale_completion_report")
+    );
+
+    let invalid = report_holder.write("invalid.json", "{not json");
+    let warn_invalid = run_check(&[
+        "--repo-root",
+        &tmp.path.display().to_string(),
+        "--format",
+        "json",
+        "--ledger-mode",
+        "warn",
+        "--completion-report",
+        &invalid.display().to_string(),
+    ]);
+    assert_eq!(warn_invalid.status.code(), Some(1));
+    assert!(
+        violation_codes(&warn_invalid)
+            .iter()
+            .any(|c| c == "invalid_completion_report")
+    );
+}
+
+#[test]
+fn c2_repo_root_must_be_the_git_toplevel() {
+    let tmp = TempRepo::new("subdir-root");
+    let report_holder = TempRepo::new("subdir-root-report");
+    seed_minimal_repo(&tmp, "disabled");
+    let map = format!(
+        concat!(
+            "{}## 10. 정책·안전 약속 원장\n\n",
+            "| 기능 | 약속 | 검증 경로 | 상태 | effect |\n",
+            "|---|---|---|---|---|\n",
+            "| X01 샘플 | 단언 | `api:/api/sample` | `pass` | `X01-sample` |\n",
+        ),
+        base_map_header()
+    );
+    tmp.write("docs/qa/desk-feature-map.md", &map);
+    let (head, tree) = init_clean_git_repo(&tmp.path);
+    let rep = write_bound_completion_report(
+        &report_holder,
+        "report.json",
+        &head,
+        &tree,
+        vec![json!({
+            "id": "journey:tests/journeys/regression/x01-sample.journey.json",
+            "command": "af-journey-runner run",
+            "status": "executed",
+            "exitCode": 0,
+            "logSha256": "abc"
+        })],
+        vec![],
+    );
+    let nested = tmp.path.join("nested");
+    fs::create_dir_all(&nested).expect("nested dir");
+    let nested_map = tmp.path.join("docs/qa/desk-feature-map.md");
+    let out = run_check(&[
+        "--repo-root",
+        &nested.display().to_string(),
+        "--feature-map",
+        &nested_map.display().to_string(),
+        "--format",
+        "json",
+        "--ledger-mode",
+        "block",
+        "--completion-report",
+        &rep.display().to_string(),
+    ]);
+    assert!(
+        violation_codes(&out)
+            .iter()
+            .any(|c| c == "stale_completion_report"),
+        "sub-directory repo root must not be accepted as the git checkout: {:?}",
+        violation_codes(&out)
+    );
+}
+
+#[test]
+fn c2_untracked_files_hidden_by_git_config_still_count_as_dirty() {
+    let tmp = TempRepo::new("hidden-untracked");
+    let report_holder = TempRepo::new("hidden-untracked-report");
+    seed_minimal_repo(&tmp, "disabled");
+    let map = format!(
+        concat!(
+            "{}## 10. 정책·안전 약속 원장\n\n",
+            "| 기능 | 약속 | 검증 경로 | 상태 | effect |\n",
+            "|---|---|---|---|---|\n",
+            "| X01 샘플 | 단언 | `api:/api/sample` | `pass` | `X01-sample` |\n",
+        ),
+        base_map_header()
+    );
+    tmp.write("docs/qa/desk-feature-map.md", &map);
+    let (head, tree) = init_clean_git_repo(&tmp.path);
+    run_git(&tmp.path, &["config", "status.showUntrackedFiles", "no"]);
+    let rep = write_bound_completion_report(
+        &report_holder,
+        "report.json",
+        &head,
+        &tree,
+        vec![json!({
+            "id": "journey:tests/journeys/regression/x01-sample.journey.json",
+            "command": "af-journey-runner run",
+            "status": "executed",
+            "exitCode": 0,
+            "logSha256": "abc"
+        })],
+        vec![],
+    );
+    tmp.write("sneaky-untracked/new-journey.txt", "x\n");
+    let out = run_check(&[
+        "--repo-root",
+        &tmp.path.display().to_string(),
+        "--format",
+        "json",
+        "--ledger-mode",
+        "block",
+        "--completion-report",
+        &rep.display().to_string(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        violation_codes(&out)
+            .iter()
+            .any(|c| c == "stale_completion_report"),
+        "status.showUntrackedFiles=no must not hide untracked files: {:?}",
+        violation_codes(&out)
     );
 }
