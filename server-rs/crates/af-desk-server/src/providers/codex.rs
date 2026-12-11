@@ -252,15 +252,17 @@ impl ProviderAdapter for CodexAdapter {
     };
 }
 
-impl PermissionMapping for CodexAdapter {
-    type Plan = CodexPermissionPlan;
-
-    fn permission_plan(&self, permission: ResolvedPermission) -> CodexPermissionPlan {
+impl CodexAdapter {
+    fn permission_plan_for_scope(
+        &self,
+        permission: ResolvedPermission,
+        isolation: IsolationScope,
+    ) -> CodexPermissionPlan {
         let read_only_sandbox = match permission.profile() {
             ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer => true,
             ToolProfile::WriteWorker => {
                 permission.policy() == TurnPermissionPolicy::Supervised
-                    && permission.rejects_interactive_prompts()
+                    && isolation != IsolationScope::AfWorker
             }
         };
         let mut extra_args = Vec::new();
@@ -286,7 +288,13 @@ impl PermissionMapping for CodexAdapter {
                 extra_args.push("-c".to_string());
                 extra_args.push("approval_policy=\"never\"".to_string());
             }
-            TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::Supervised => {}
+            TurnPermissionPolicy::Supervised => {
+                if isolation != IsolationScope::AfWorker {
+                    extra_args.push("-c".to_string());
+                    extra_args.push("approval_policy=\"never\"".to_string());
+                }
+            }
+            TurnPermissionPolicy::ReadOnly => {}
         }
         if permission.rejects_interactive_prompts()
             && permission.policy() != TurnPermissionPolicy::FullBypass
@@ -301,6 +309,14 @@ impl PermissionMapping for CodexAdapter {
             read_only_sandbox,
             extra_args,
         }
+    }
+}
+
+impl PermissionMapping for CodexAdapter {
+    type Plan = CodexPermissionPlan;
+
+    fn permission_plan(&self, permission: ResolvedPermission) -> CodexPermissionPlan {
+        self.permission_plan_for_scope(permission, IsolationScope::Session)
     }
 }
 
@@ -571,7 +587,7 @@ impl TurnLauncher for CodexAdapter {
             }
         }
         args.extend(
-            self.permission_plan(request.permission)
+            self.permission_plan_for_scope(request.permission, request.isolation)
                 .into_args(clean_resume.is_some()),
         );
         let mut env = request.account_env.env.clone();
@@ -634,6 +650,7 @@ impl TurnLauncher for CodexAdapter {
                             .iter()
                             .filter(|srv| {
                                 request.permission.allows_external_mcp_server(
+                                    SupportedProvider::Codex,
                                     IsolationScope::Session,
                                     &srv.risk_tier,
                                 )
@@ -690,9 +707,11 @@ impl TurnLauncher for CodexAdapter {
                             .servers
                             .iter()
                             .filter(|srv| {
-                                request
-                                    .permission
-                                    .allows_external_mcp_server(IsolationScope::Bot, &srv.risk_tier)
+                                request.permission.allows_external_mcp_server(
+                                    SupportedProvider::Codex,
+                                    IsolationScope::Bot,
+                                    &srv.risk_tier,
+                                )
                             })
                             .cloned()
                             .collect(),
@@ -1974,5 +1993,273 @@ mod tests {
             .expect("fallback unarchive succeeds");
         assert_eq!(std::fs::read_to_string(&marker).expect("marker"), "th-fb-1");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn codex_supervised_matrix_enforces_readonly_and_never_approval_for_fresh_and_resume() {
+        use crate::providers::{
+            AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
+            SupportedProvider, TurnInstructions, TurnRequest,
+        };
+        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+
+        let instructions =
+            TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
+        let account_env = AccountRuntimeEnv::default();
+
+        for unattended in [false, true] {
+            let perm = ResolvedPermission::from_parts(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::Supervised,
+                unattended,
+            );
+            for resume_token in [None, Some("cx-sup-thread-1")] {
+                let is_resume = resume_token.is_some();
+                let transport = SupportedProvider::Codex.launch(&TurnRequest {
+                    prompt: "check repo",
+                    resume_token,
+                    model: Some("gpt-5.4"),
+                    effort: None,
+                    instructions: &instructions,
+                    handoff_context: None,
+                    permission: perm,
+                    isolation: IsolationScope::Session,
+                    account_env: &account_env,
+                    routing: None,
+                    readonly_mcp: None,
+                    session_work_items_mcp: None,
+                    skill_mcp: None,
+                    external_mcp: None,
+                    attachments: &[],
+                    extra_readable_dirs: &[],
+                    cwd: None,
+                });
+                let args = &transport.spawn_spec().args;
+                let cell = format!("unattended={unattended} resume={is_resume} args={args:?}");
+                if is_resume {
+                    assert!(
+                        args.windows(2)
+                            .any(|w| w == ["-c", "sandbox_mode=\"read-only\""]),
+                        "codex supervised resume must enforce -c sandbox_mode=\"read-only\": {cell}"
+                    );
+                    assert!(
+                        !args.iter().any(|a| a == "--sandbox"),
+                        "codex supervised resume must not pass --sandbox: {cell}"
+                    );
+                } else {
+                    assert!(
+                        args.windows(2).any(|w| w == ["--sandbox", "read-only"]),
+                        "codex supervised fresh must enforce --sandbox read-only: {cell}"
+                    );
+                }
+                let approval_count = args
+                    .windows(2)
+                    .filter(|w| *w == ["-c", "approval_policy=\"never\""])
+                    .count();
+                assert_eq!(
+                    approval_count, 1,
+                    "codex supervised must pass -c approval_policy=\"never\" exactly once: {cell}"
+                );
+                assert!(
+                    !args.iter().any(|a| {
+                        a.contains("sandbox_mode=\"workspace-write\"")
+                            || a == "--dangerously-bypass-approvals-and-sandbox"
+                    }),
+                    "codex supervised must not enable workspace-write or full bypass: {cell}"
+                );
+                let iso_last = args
+                    .iter()
+                    .position(|a| a == CODEX_SESSION_ISOLATION_ARGS.last().expect("iso last"))
+                    .expect("isolation args present");
+                let approval_pos = args
+                    .iter()
+                    .position(|a| a == "approval_policy=\"never\"")
+                    .expect("approval_policy arg");
+                let prompt_pos = args.len() - 1;
+                assert!(
+                    approval_pos > iso_last && approval_pos < prompt_pos,
+                    "approval_policy override must follow isolation args and precede prompt: {cell}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn codex_interactive_supervised_preserves_readonly_external_mcp_and_excludes_mutating() {
+        use crate::providers::{
+            AccountRuntimeEnv, EffectiveInstructions, ExternalMcpAttachment, ExternalMcpHttpKind,
+            ExternalMcpServer, ExternalMcpTransport, IsolationScope, ResolvedPermission,
+            SupportedProvider, TurnInstructions, TurnRequest,
+        };
+        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+
+        let instructions =
+            TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
+        let account_env = AccountRuntimeEnv::default();
+        let attachment = ExternalMcpAttachment {
+            servers: vec![
+                ExternalMcpServer {
+                    install_id: "ext-ro".to_string(),
+                    server_name: "ext-ro".to_string(),
+                    display_name: "RO Server".to_string(),
+                    risk_tier: "read_only".to_string(),
+                    discovered_tool_names: vec!["search".to_string()],
+                    transport: ExternalMcpTransport::Stdio {
+                        command: "/usr/bin/true".to_string(),
+                        args: vec![],
+                        env: std::collections::BTreeMap::new(),
+                        secret_env_keys: vec![],
+                        cwd: None,
+                    },
+                },
+                ExternalMcpServer {
+                    install_id: "ext-mut".to_string(),
+                    server_name: "ext-mut".to_string(),
+                    display_name: "Mutating Server".to_string(),
+                    risk_tier: "mutating_requires_approval".to_string(),
+                    discovered_tool_names: vec!["write_issue".to_string()],
+                    transport: ExternalMcpTransport::Stdio {
+                        command: "/usr/bin/true".to_string(),
+                        args: vec![],
+                        env: std::collections::BTreeMap::new(),
+                        secret_env_keys: vec![],
+                        cwd: None,
+                    },
+                },
+                ExternalMcpServer {
+                    install_id: "ext-http-mut".to_string(),
+                    server_name: "ext-http-mut".to_string(),
+                    display_name: "HTTP Mutating Server".to_string(),
+                    risk_tier: "mutating_requires_approval".to_string(),
+                    discovered_tool_names: vec!["create_pr".to_string()],
+                    transport: ExternalMcpTransport::Http {
+                        transport_kind: ExternalMcpHttpKind::StreamableHttp,
+                        url: "https://mcp.example.test/http".to_string(),
+                        headers: std::collections::BTreeMap::new(),
+                        secret_header_keys: vec![],
+                    },
+                },
+                ExternalMcpServer {
+                    install_id: "ext-unknown".to_string(),
+                    server_name: "ext-unknown".to_string(),
+                    display_name: "Unknown Risk Server".to_string(),
+                    risk_tier: String::new(),
+                    discovered_tool_names: vec!["do_something".to_string()],
+                    transport: ExternalMcpTransport::Stdio {
+                        command: "/usr/bin/true".to_string(),
+                        args: vec![],
+                        env: std::collections::BTreeMap::new(),
+                        secret_env_keys: vec![],
+                        cwd: None,
+                    },
+                },
+            ],
+            mcp_config_path: None,
+        };
+
+        let sup_perm = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::Supervised,
+            false,
+        );
+        let sup_launch = SupportedProvider::Codex.launch(&TurnRequest {
+            prompt: "inspect",
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: sup_perm,
+            isolation: IsolationScope::Session,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            skill_mcp: None,
+            external_mcp: Some(attachment.clone()),
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: None,
+        });
+        let sup_args = &sup_launch.spawn_spec().args;
+        assert!(
+            sup_args
+                .iter()
+                .any(|a| a.starts_with("mcp_servers.ext-ro.command=")),
+            "codex interactive supervised must keep read_only external MCP: {sup_args:?}"
+        );
+        assert!(
+            !sup_args
+                .iter()
+                .any(|a| a.starts_with("mcp_servers.ext-mut.")
+                    || a.starts_with("mcp_servers.ext-http-mut.")
+                    || a.starts_with("mcp_servers.ext-unknown.")),
+            "codex interactive supervised must exclude mutating, streamable-http, and unknown-risk external MCP: {sup_args:?}"
+        );
+
+        for policy in [
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            TurnPermissionPolicy::FullBypass,
+        ] {
+            let perm = ResolvedPermission::from_parts(ToolProfile::WriteWorker, policy, false);
+            let launch = SupportedProvider::Codex.launch(&TurnRequest {
+                prompt: "edit",
+                resume_token: None,
+                model: None,
+                effort: None,
+                instructions: &instructions,
+                handoff_context: None,
+                permission: perm,
+                isolation: IsolationScope::Session,
+                account_env: &account_env,
+                routing: None,
+                readonly_mcp: None,
+                session_work_items_mcp: None,
+                skill_mcp: None,
+                external_mcp: Some(attachment.clone()),
+                attachments: &[],
+                extra_readable_dirs: &[],
+                cwd: None,
+            });
+            let args = &launch.spawn_spec().args;
+            assert!(
+                args.iter()
+                    .any(|a| a.starts_with("mcp_servers.ext-ro.command="))
+                    && args
+                        .iter()
+                        .any(|a| a.starts_with("mcp_servers.ext-mut.command=")),
+                "codex {policy:?} must keep both read_only and mutating external MCP: {args:?}"
+            );
+        }
+
+        let af_worker_launch = SupportedProvider::Codex.launch(&TurnRequest {
+            prompt: "code",
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: sup_perm,
+            isolation: IsolationScope::AfWorker,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            skill_mcp: None,
+            external_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: None,
+        });
+        let af_worker_args = &af_worker_launch.spawn_spec().args;
+        assert!(
+            !af_worker_args
+                .windows(2)
+                .any(|w| w == ["--sandbox", "read-only"])
+                && !af_worker_args
+                    .iter()
+                    .any(|a| a.contains("approval_policy=")),
+            "AfWorker isolation must not inject interactive supervised read-only or approval_policy flags: {af_worker_args:?}"
+        );
     }
 }

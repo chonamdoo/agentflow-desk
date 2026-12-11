@@ -2337,3 +2337,169 @@ async fn item1_non_owner_name_patch_narrows_owner_full_automation() {
 
     fx.shutdown().await;
 }
+
+#[tokio::test]
+async fn issue_676_codex_interactive_supervised_enforces_readonly_never_approval_and_excludes_mutating_mcp()
+ {
+    let fx = AutonomyPolicyFx::start().await;
+    let mcp_script = fx.root.join("fake-ext-mcp-676.sh");
+    write_executable(&mcp_script, FAKE_STDIO_MCP_SCRIPT);
+
+    for (install_id, risk_tier) in [
+        ("ext-676-ro", "read_only"),
+        ("ext-676-mut", "mutating_requires_approval"),
+    ] {
+        let (st, installed) = fx
+            .req(
+                Method::POST,
+                "/api/mcp-marketplace/install",
+                Some(json!({
+                    "installId": install_id,
+                    "catalogId": "custom",
+                    "name": install_id,
+                    "publisher": "test",
+                    "trustTier": "community_pinned",
+                    "category": "dev_code",
+                    "transport": "stdio",
+                    "riskTier": risk_tier,
+                    "pinnedVersion": "1.0.0",
+                    "enabled": true,
+                    "specWithoutSecrets": {
+                        "type": "stdio",
+                        "command": mcp_script.display().to_string(),
+                        "args": []
+                    },
+                    "secrets": {},
+                    "targetProviders": ["codex", "claude"],
+                    "targetBotIds": []
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{installed}");
+        let (st, tested) = fx
+            .req(
+                Method::POST,
+                &format!("/api/mcp-marketplace/installs/{install_id}/test"),
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{tested}");
+        assert_eq!(tested["result"]["ok"], json!(true), "{tested}");
+    }
+
+    let (st, codex_sess) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "codex",
+                "autonomy": "supervised",
+                "cwd": fx.repo.display().to_string(),
+                "text": "ISSUE_676_CODEX_INTERACTIVE_SUPERVISED_TURN1",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{codex_sess}");
+    let codex_sid = codex_sess["session"]["id"]
+        .as_str()
+        .expect("codex sid")
+        .to_string();
+    fx.wait_session_turns(&codex_sid, 1).await;
+    let turn1_line = fx
+        .invocation_lines()
+        .pop()
+        .expect("codex supervised turn1 invocation");
+    assert!(
+        turn1_line.contains("--sandbox read-only"),
+        "issue #676: codex interactive supervised fresh turn must pass --sandbox read-only: {turn1_line}"
+    );
+    assert!(
+        turn1_line.contains("approval_policy=\"never\""),
+        "issue #676: codex interactive supervised fresh turn must pass approval_policy=\"never\": {turn1_line}"
+    );
+    assert!(
+        !turn1_line.contains("sandbox_mode=\"workspace-write\"")
+            && !turn1_line.contains("--dangerously-bypass-approvals-and-sandbox"),
+        "issue #676: codex interactive supervised fresh turn must not enable workspace-write or bypass: {turn1_line}"
+    );
+    assert!(
+        turn1_line.contains("mcp_servers.ext-676-ro."),
+        "issue #676: codex interactive supervised fresh turn must preserve read_only external MCP: {turn1_line}"
+    );
+    assert!(
+        !turn1_line.contains("ext-676-mut"),
+        "issue #676: codex interactive supervised fresh turn must exclude mutating external MCP: {turn1_line}"
+    );
+
+    let (st, followup) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{codex_sid}/messages"),
+            Some(json!({ "input": { "text": "ISSUE_676_CODEX_INTERACTIVE_SUPERVISED_TURN2_RESUME" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{followup}");
+    fx.wait_session_turns(&codex_sid, 2).await;
+    let turn2_line = fx
+        .invocation_lines()
+        .pop()
+        .expect("codex supervised turn2 resume invocation");
+    assert!(
+        turn2_line.contains("exec resume codex-autonomy-thread"),
+        "issue #676: turn2 must invoke codex exec resume: {turn2_line}"
+    );
+    assert!(
+        turn2_line.contains("sandbox_mode=\"read-only\""),
+        "issue #676: codex interactive supervised resume turn must pass sandbox_mode=\"read-only\": {turn2_line}"
+    );
+    assert!(
+        !turn2_line.contains("--sandbox read-only"),
+        "issue #676: codex exec resume must not pass --sandbox flag: {turn2_line}"
+    );
+    assert!(
+        turn2_line.contains("approval_policy=\"never\""),
+        "issue #676: codex interactive supervised resume turn must pass approval_policy=\"never\": {turn2_line}"
+    );
+    assert!(
+        !turn2_line.contains("sandbox_mode=\"workspace-write\"")
+            && !turn2_line.contains("--dangerously-bypass-approvals-and-sandbox"),
+        "issue #676: codex interactive supervised resume turn must not enable workspace-write or bypass: {turn2_line}"
+    );
+    assert!(
+        turn2_line.contains("mcp_servers.ext-676-ro."),
+        "issue #676: codex interactive supervised resume turn must preserve read_only external MCP: {turn2_line}"
+    );
+    assert!(
+        !turn2_line.contains("ext-676-mut"),
+        "issue #676: codex interactive supervised resume turn must exclude mutating external MCP: {turn2_line}"
+    );
+
+    let (st, claude_sess) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "autonomy": "supervised",
+                "cwd": fx.repo.display().to_string(),
+                "text": "ISSUE_676_CLAUDE_INTERACTIVE_SUPERVISED_UNCHANGED",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{claude_sess}");
+    let claude_sid = claude_sess["session"]["id"]
+        .as_str()
+        .expect("claude sid")
+        .to_string();
+    fx.wait_session_turns(&claude_sid, 1).await;
+    let claude_line = fx
+        .invocation_lines()
+        .pop()
+        .expect("claude supervised invocation");
+    assert!(
+        claude_line.contains("ext-676-ro") && claude_line.contains("ext-676-mut"),
+        "issue #676: claude interactive supervised must remain unchanged and keep both external MCPs: {claude_line}"
+    );
+
+    fx.shutdown().await;
+}

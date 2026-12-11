@@ -246,9 +246,11 @@ impl TurnLauncher for AgyAdapter {
                         .servers
                         .iter()
                         .filter(|srv| {
-                            request
-                                .permission
-                                .allows_external_mcp_server(request.isolation, &srv.risk_tier)
+                            request.permission.allows_external_mcp_server(
+                                SupportedProvider::Agy,
+                                request.isolation,
+                                &srv.risk_tier,
+                            )
                         })
                         .cloned()
                         .collect();

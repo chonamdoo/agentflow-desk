@@ -820,6 +820,10 @@ fn cli_invocation_and_output_parsing_cover_claude_codex_and_agy() {
             r#"skills.config=[{name="ego-browser",enabled=false},{name="orchestration",enabled=false},{name="herdr",enabled=false}]"#,
             "-m",
             "gpt-5.4",
+            "--sandbox",
+            "read-only",
+            "-c",
+            "approval_policy=\"never\"",
             "fix bug"
         ]
     );
@@ -869,6 +873,10 @@ fn cli_invocation_and_output_parsing_cover_claude_codex_and_agy() {
             r#"skills.config=[{name="ego-browser",enabled=false},{name="orchestration",enabled=false},{name="herdr",enabled=false}]"#,
             "-m",
             "gpt-5.4",
+            "-c",
+            "sandbox_mode=\"read-only\"",
+            "-c",
+            "approval_policy=\"never\"",
             "next step"
         ]
     );

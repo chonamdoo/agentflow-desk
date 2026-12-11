@@ -1278,9 +1278,11 @@ impl ClaudeAdapter {
                     && let Some(ext) = &request.external_mcp
                     && !ext.servers.is_empty()
                     && ext.servers.iter().all(|srv| {
-                        request
-                            .permission
-                            .allows_external_mcp_server(IsolationScope::Session, &srv.risk_tier)
+                        request.permission.allows_external_mcp_server(
+                            SupportedProvider::Claude,
+                            IsolationScope::Session,
+                            &srv.risk_tier,
+                        )
                     })
                     && let Some(config_path) = &ext.mcp_config_path
                 {
@@ -1324,9 +1326,11 @@ impl ClaudeAdapter {
                     && let Some(ext) = &request.external_mcp
                     && !ext.servers.is_empty()
                     && ext.servers.iter().all(|srv| {
-                        request
-                            .permission
-                            .allows_external_mcp_server(IsolationScope::Bot, &srv.risk_tier)
+                        request.permission.allows_external_mcp_server(
+                            SupportedProvider::Claude,
+                            IsolationScope::Bot,
+                            &srv.risk_tier,
+                        )
                     })
                     && let Some(config_path) = &ext.mcp_config_path
                 {
