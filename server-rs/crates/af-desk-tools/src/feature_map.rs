@@ -804,9 +804,10 @@ pub fn verify_feature_map_with_options(
             completion_report_path,
         ))
     };
-    let ledger_failed = ledger_report
-        .as_ref()
-        .is_some_and(|rep| rep.mode == LedgerCheckMode::Block && !rep.violations.is_empty());
+    let ledger_failed = ledger_report.as_ref().is_some_and(|rep| {
+        (rep.mode == LedgerCheckMode::Block && !rep.violations.is_empty())
+            || rep.has_completion_binding_violation()
+    });
     let ok = missing.is_empty() && empty_kinds.is_empty() && !ledger_failed;
     FeatureMapReport {
         ok,
@@ -1131,16 +1132,10 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
                         ledger.completion_report_loaded
                     );
                 } else {
-                    let prefix = if ledger.mode == LedgerCheckMode::Block {
-                        "FAIL"
-                    } else {
-                        "WARN"
-                    };
-                    let out: &mut dyn Write = if ledger.mode == LedgerCheckMode::Block {
-                        stderr
-                    } else {
-                        stdout
-                    };
+                    let blocking = ledger.mode == LedgerCheckMode::Block
+                        || ledger.has_completion_binding_violation();
+                    let prefix = if blocking { "FAIL" } else { "WARN" };
+                    let out: &mut dyn Write = if blocking { stderr } else { stdout };
                     let _ = writeln!(
                         out,
                         "{prefix} [ledger:{:?}]: {} violation(s) (effect_rows={} hidden_rows={} hidden_annotations={} completion_report_loaded={})",
