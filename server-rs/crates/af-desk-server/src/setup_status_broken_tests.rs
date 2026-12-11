@@ -474,24 +474,33 @@ fn duplicate_and_empty_search_dirs_are_probed_once() {
 
     let unix = probe_executable(
         "claude",
-        [PathBuf::new(), dir.clone(), dir.clone(), trailing],
+        [PathBuf::new(), dir.clone(), dir.join("."), trailing],
         ProbeRules::Unix,
     );
-    assert_eq!(unix.broken.len(), 1, "{:?}", unix.broken);
+    assert_eq!(
+        unix.broken,
+        vec![broken(
+            &dir.join("claude"),
+            BrokenCode::DanglingLink,
+            Some(path_string(&dir.join("missing")))
+        )]
+    );
 
-    let upper = root.join("BIN");
-    write_file(&dir.join("claude.cmd"), &cmd_shim("pkg"), 0o644);
+    let mixed = sub_dir(&root, "Shims");
+    let lower = sub_dir(&root, "shims");
+    write_file(&mixed.join("claude.cmd"), &cmd_shim("pkg"), 0o644);
+    write_file(&lower.join("claude.cmd"), &cmd_shim("pkg"), 0o644);
     let windows = probe_executable(
         "claude",
-        [dir.clone(), dir.clone(), upper],
+        [mixed.clone(), mixed.join("."), lower],
         ProbeRules::Windows,
     );
     assert_eq!(
         windows.broken,
         vec![broken(
-            &dir.join("claude.cmd"),
+            &mixed.join("claude.cmd"),
             BrokenCode::ShimTargetMissing,
-            Some(package_target(&dir, "pkg"))
+            Some(package_target(&mixed, "pkg"))
         )]
     );
     let _ = fs::remove_dir_all(&root);
@@ -565,5 +574,11 @@ fn provider_turning_from_ok_to_broken_install_raises_a_warning() {
             message: "broken".to_string(),
         }]
     );
-    assert!(build_warnings(&[now_broken], None).is_empty());
+    assert!(build_warnings(std::slice::from_ref(&now_broken), None).is_empty());
+
+    now_broken.broken.clear();
+    assert!(
+        build_warnings(&[now_broken], Some(&previous)).is_empty(),
+        "an error state without broken copies is not a broken install"
+    );
 }

@@ -757,14 +757,11 @@ impl ProbeRules {
         }
     }
 
-    fn dir_identity(self, dir: &Path) -> Vec<String> {
+    fn dir_identity(self, dir: &Path) -> Vec<std::ffi::OsString> {
         dir.components()
-            .map(|part| {
-                let text = part.as_os_str().to_string_lossy();
-                match self {
-                    Self::Unix => text.into_owned(),
-                    Self::Windows => text.to_ascii_lowercase(),
-                }
+            .map(|part| match self {
+                Self::Unix => part.as_os_str().to_os_string(),
+                Self::Windows => part.as_os_str().to_ascii_lowercase(),
             })
             .collect()
     }
@@ -790,7 +787,7 @@ where
     I: IntoIterator<Item = PathBuf>,
 {
     let mut probe = ExecutableProbe::default();
-    let mut seen: Vec<Vec<String>> = Vec::new();
+    let mut seen: Vec<Vec<std::ffi::OsString>> = Vec::new();
     for dir in dirs {
         if dir.as_os_str().is_empty() {
             continue;
