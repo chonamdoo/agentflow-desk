@@ -216,8 +216,9 @@ sync_structured_copy() {
     if [ -d "$_src_policy" ]; then
       mkdir -p "$_dst_policy"
       rsync -rlpc --delete --exclude 'target/' "$_src_policy/" "$_dst_policy/" >> "$_log_file" 2>&1 || return 1
+    else
+      rm -rf "$_dst_policy"
     fi
-  else
     rm -rf "$_dst_root/server-rs"
   fi
 }
