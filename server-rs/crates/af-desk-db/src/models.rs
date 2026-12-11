@@ -479,6 +479,8 @@ pub struct UsageReportResponse {
     pub by_project: Vec<UsageBucket>,
 }
 
+pub use af_protocol::{AfRunUsageBreakdown, AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageSessionSummary {
