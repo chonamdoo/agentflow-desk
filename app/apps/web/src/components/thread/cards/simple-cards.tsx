@@ -1,4 +1,4 @@
-import { type ItemOf, LoginToolId, type SetupCheck } from "@codeden/contracts";
+import { type ItemOf, LoginToolId } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -14,13 +14,13 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
-import { SetupFixDialog } from "@/components/setup/fix-dialog";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { copyWithFeedback } from "@/lib/copy";
 import { useI18n } from "@/lib/i18n";
-import { useRecheckSetup, useSession, useSetupStatus } from "@/lib/queries";
+import { useSession, useSetupStatus } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import { useSetupFixStore } from "@/stores/setup-fix";
 import { Markdown } from "../markdown";
 
 /** A proposed plan, clipped when long, with copy and expand. */
@@ -134,34 +134,24 @@ function SignInButton({ sessionId }: { sessionId: string }) {
   const { t } = useI18n();
   const tool = LoginToolId.safeParse(useSession(sessionId)?.provider);
   const { data } = useSetupStatus();
-  const recheck = useRecheckSetup();
-  const [fixing, setFixing] = useState<Pick<SetupCheck, "label" | "fix"> | null>(null);
+  const openFix = useSetupFixStore((s) => s.open);
   const check = tool.success ? data?.checks.find((c) => c.id === tool.data) : undefined;
   const loginCommand = useMutation({
     mutationFn: (id: LoginToolId) => client.loginCommand(id),
     onSuccess: (res) =>
-      setFixing({ label: check?.label ?? res.tool, fix: { kind: "login", command: res.command } }),
+      openFix({ label: check?.label ?? res.tool, fix: { kind: "login", command: res.command } }),
     onError: (e) =>
       toast.error(t("setup.loginCommandError"), { description: (e as Error).message }),
   });
   if (!tool.success) return null;
   const signIn = () => {
-    if (check?.fix?.kind === "login") setFixing(check);
+    if (check?.fix?.kind === "login") openFix(check);
     else loginCommand.mutate(tool.data);
   };
-  const close = () => {
-    setFixing(null);
-    recheck.mutate(undefined, {
-      onError: (e) => toast.error(t("setup.recheckError"), { description: (e as Error).message }),
-    });
-  };
   return (
-    <>
-      <Button size="xs" variant="outline" onClick={signIn} disabled={loginCommand.isPending}>
-        <LogIn /> {t("setup.fix.login")}
-      </Button>
-      <SetupFixDialog check={fixing} onClose={close} />
-    </>
+    <Button size="xs" variant="outline" onClick={signIn} disabled={loginCommand.isPending}>
+      <LogIn /> {t("setup.fix.login")}
+    </Button>
   );
 }
 

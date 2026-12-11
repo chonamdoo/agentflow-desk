@@ -1,4 +1,5 @@
 import type { SetupCheck } from "@codeden/contracts";
+import { toast } from "sonner";
 import { TerminalView } from "@/components/on-demand";
 import { Button } from "@/components/ui/design-system";
 import {
@@ -10,6 +11,8 @@ import {
 } from "@/components/ui/dialog";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
+import { useRecheckSetup } from "@/lib/queries";
+import { type SetupFix, useSetupFixStore } from "@/stores/setup-fix";
 
 export const fixLabelKey: Record<NonNullable<SetupCheck["fix"]>["kind"], MessageKey> = {
   install: "setup.fix.install",
@@ -22,7 +25,7 @@ export function SetupFixDialog({
   check,
   onClose,
 }: {
-  check: Pick<SetupCheck, "label" | "fix"> | null;
+  check: SetupFix | null;
   onClose: () => void;
 }) {
   const { t } = useI18n();
@@ -57,4 +60,17 @@ export function SetupFixDialog({
       </DialogContent>
     </Dialog>
   );
+}
+
+export function SetupFixDialogHost() {
+  const { t } = useI18n();
+  const fixing = useSetupFixStore((s) => s.fixing);
+  const recheck = useRecheckSetup();
+  const close = () => {
+    useSetupFixStore.getState().close();
+    recheck.mutate(undefined, {
+      onError: (e) => toast.error(t("setup.recheckError"), { description: (e as Error).message }),
+    });
+  };
+  return <SetupFixDialog check={fixing} onClose={close} />;
 }

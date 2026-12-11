@@ -1,14 +1,9 @@
 import type { ItemOf, SetupCheck } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
-import * as setupFix from "@/components/setup/fix-dialog";
+import { SetupFixDialogHost as Host } from "@/components/setup/fix-dialog";
 import { ErrorCard } from "@/components/thread/cards/simple-cards";
-
-const Host =
-  ((setupFix as Record<string, unknown>).SetupFixDialogHost as (() => ReactNode) | undefined) ??
-  (() => null);
 
 const live = vi.hoisted(() => ({
   setupCalls: 0,
