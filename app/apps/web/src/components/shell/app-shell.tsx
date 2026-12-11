@@ -3,6 +3,7 @@ import { useEffect } from "react";
 import { AfHoldBanner, AfUnregisteredScopesBanner } from "@/components/af/af-hold-banner";
 import { useRoleSession } from "@/components/orchestration/role-chat";
 import { AddProjectDialog } from "@/components/setup/add-project-dialog";
+import { SetupFixDialogHost } from "@/components/setup/fix-dialog";
 import { HandoffDialog } from "@/components/thread/handoff-dialog";
 import { ReviewDialog } from "@/components/thread/review-dialog";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
@@ -188,6 +189,7 @@ export function AppShell() {
       {!isDisconnected && <HandoffDialog />}
       {!isDisconnected && <ReviewDialog />}
       <ShortcutsDialog />
+      <SetupFixDialogHost />
       <LiveEffects />
     </div>
   );

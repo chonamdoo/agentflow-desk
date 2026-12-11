@@ -1,4 +1,4 @@
-import type { ItemOf } from "@codeden/contracts";
+import { type ItemOf, LoginToolId } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -8,14 +8,19 @@ import {
   Info,
   ListTodo,
   Loader2,
+  LogIn,
   OctagonX,
   RotateCcw,
 } from "lucide-react";
 import { useState } from "react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { copyWithFeedback } from "@/lib/copy";
+import { useI18n } from "@/lib/i18n";
+import { useSession, useSetupStatus } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import { useSetupFixStore } from "@/stores/setup-fix";
 import { Markdown } from "../markdown";
 
 /** A proposed plan, clipped when long, with copy and expand. */
@@ -124,6 +129,32 @@ export function NoticeCard({ item }: { item: ItemOf<"notice"> }) {
   );
 }
 
+function SignInButton({ sessionId }: { sessionId: string }) {
+  const client = useClient();
+  const { t } = useI18n();
+  const tool = LoginToolId.safeParse(useSession(sessionId)?.provider);
+  const { data } = useSetupStatus();
+  const openFix = useSetupFixStore((s) => s.open);
+  const check = tool.success ? data?.checks.find((c) => c.id === tool.data) : undefined;
+  const loginCommand = useMutation({
+    mutationFn: (id: LoginToolId) => client.loginCommand(id),
+    onSuccess: (res) =>
+      openFix({ label: check?.label ?? res.tool, fix: { kind: "login", command: res.command } }),
+    onError: (e) =>
+      toast.error(t("setup.loginCommandError"), { description: (e as Error).message }),
+  });
+  if (!tool.success) return null;
+  const signIn = () => {
+    if (check?.fix?.kind === "login") openFix(check);
+    else loginCommand.mutate(tool.data);
+  };
+  return (
+    <Button size="xs" variant="outline" onClick={signIn} disabled={loginCommand.isPending}>
+      <LogIn /> {t("setup.fix.login")}
+    </Button>
+  );
+}
+
 /** Inline error with a retry when the provider says it may succeed. */
 export function ErrorCard({ item, sessionId }: { item: ItemOf<"error">; sessionId: string }) {
   const client = useClient();
@@ -143,6 +174,7 @@ export function ErrorCard({ item, sessionId }: { item: ItemOf<"error">; sessionI
             </pre>
           )}
         </div>
+        {item.error.code === "auth_required" && <SignInButton sessionId={sessionId} />}
         {item.error.retryable && (
           <Button
             size="xs"
