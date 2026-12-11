@@ -78,7 +78,7 @@ use crate::ui_components::{
 use crate::working_card::{
     WORKING_LATE_THRESHOLD_MS, WorkingCardCallbacks, WorkingCardData, WorkingDetails,
     WorkingFileEntry, WorkingHeaderKind, WorkingStage, WorkingStep, WorkingStepKind,
-    WorkingVisualState, default_failed_note, default_late_note, default_stopped_note,
+    WorkingVisualState, default_failed_note_with_code, default_late_note, default_stopped_note,
     format_done_summary, render_working_card,
 };
 use slash_commands::{
@@ -8979,6 +8979,7 @@ pub(crate) fn build_thread_working_card_data(
     let mut commands = Vec::new();
     let mut files = Vec::new();
     let mut turn_error: Option<String> = None;
+    let mut turn_error_code: Option<String> = None;
     let mut has_streaming_reply = false;
     let mut running_tools = 0;
     let mut failed_tools = 0;
@@ -9047,6 +9048,14 @@ pub(crate) fn build_thread_working_card_data(
             ThreadRoleKind::Error => {
                 let reason = compact_single_line(item.body.trim(), 96);
                 turn_error = Some(reason);
+                if !matches!(item.badge.as_str(), "훅 실패" | "훅 차단") {
+                    turn_error_code = item
+                        .meta
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
                 push_compact_working_step(
                     &mut steps,
                     WorkingStep::failed(WorkingStepKind::RunCommand, "명령 실패", None),
@@ -9100,9 +9109,10 @@ pub(crate) fn build_thread_working_card_data(
     let note = match visual_state {
         WorkingVisualState::Late => Some(default_late_note(silent_ms / 1000)),
         WorkingVisualState::Stopped => Some(default_stopped_note()),
-        WorkingVisualState::Failed => {
-            Some(default_failed_note(turn_error.as_deref().or(error_message)))
-        }
+        WorkingVisualState::Failed => Some(default_failed_note_with_code(
+            turn_error_code.as_deref(),
+            turn_error.as_deref().or(error_message),
+        )),
         WorkingVisualState::Active | WorkingVisualState::Done => None,
     };
 
@@ -12331,6 +12341,110 @@ mod tests {
                 Err("network error".to_string()),
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn working_card_marks_auth_required_error_code_with_unauthorized_reason_as_expired() {
+        let now = Instant::now();
+        let items = vec![
+            ThreadItemView {
+                id: "u1".to_string(),
+                badge: "나".to_string(),
+                role_kind: ThreadRoleKind::User,
+                body: "hello".to_string(),
+                meta: None,
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+            ThreadItemView {
+                id: "e1".to_string(),
+                badge: "오류".to_string(),
+                role_kind: ThreadRoleKind::Error,
+                body: "unauthorized".to_string(),
+                meta: Some("auth_required".to_string()),
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+        ];
+        let card = build_thread_working_card_data(
+            "sess-auth-code",
+            "idle",
+            false,
+            &items,
+            None,
+            Some(now),
+            Some(now),
+            Some(1200),
+            false,
+            false,
+            now + Duration::from_secs(2),
+        )
+        .expect("failed auth_required turn builds working card");
+        assert_eq!(card.visual_state, WorkingVisualState::Failed);
+        let note = card.note.expect("failed note present");
+        assert_eq!(
+            note.lead.as_deref(),
+            Some("프로바이더 로그인이 만료되었습니다.")
+        );
+        assert!(note.body.contains("다시 로그인"));
+    }
+
+    #[test]
+    fn working_card_ignores_failed_hook_duration_meta_after_auth_required_error() {
+        let now = Instant::now();
+        let items = vec![
+            ThreadItemView {
+                id: "u1".to_string(),
+                badge: "나".to_string(),
+                role_kind: ThreadRoleKind::User,
+                body: "hello".to_string(),
+                meta: None,
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+            ThreadItemView {
+                id: "e1".to_string(),
+                badge: "오류".to_string(),
+                role_kind: ThreadRoleKind::Error,
+                body: "unauthorized".to_string(),
+                meta: Some("auth_required".to_string()),
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+            ThreadItemView {
+                id: "h1".to_string(),
+                badge: "훅 실패".to_string(),
+                role_kind: ThreadRoleKind::Error,
+                body: "post-turn hook failed".to_string(),
+                meta: Some("120ms".to_string()),
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+        ];
+        let card = build_thread_working_card_data(
+            "sess-auth-hook",
+            "idle",
+            false,
+            &items,
+            None,
+            Some(now),
+            Some(now),
+            Some(1200),
+            false,
+            false,
+            now + Duration::from_secs(2),
+        )
+        .expect("failed turn with trailing failed hook builds working card");
+        let note = card.note.expect("failed note present");
+        assert_eq!(
+            note.lead.as_deref(),
+            Some("프로바이더 로그인이 만료되었습니다.")
         );
     }
 }

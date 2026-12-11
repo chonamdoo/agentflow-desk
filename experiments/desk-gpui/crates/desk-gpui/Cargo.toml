@@ -134,3 +134,7 @@ harness = false
 [[test]]
 name = "bot_write_scope_real_server_journey"
 harness = false
+
+[[test]]
+name = "auth_required_real_server_journey"
+harness = false

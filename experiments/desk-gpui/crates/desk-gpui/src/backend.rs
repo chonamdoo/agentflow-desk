@@ -121,6 +121,7 @@ pub struct NetworkStateBundle {
 pub struct ThreadLoadedPayload {
     pub title: String,
     pub status: String,
+    pub provider: String,
     pub items: Vec<ThreadItemView>,
     pub item_thread_ids: HashMap<String, String>,
     pub raw_item_count: usize,
@@ -296,6 +297,11 @@ pub enum BackendMsg {
         label: String,
         phase: Option<String>,
         heartbeat: bool,
+    },
+    SessionTurnFailed {
+        connection: u64,
+        session_id: String,
+        error_code: Option<String>,
     },
     ThreadLoaded {
         session_id: String,
@@ -821,6 +827,10 @@ impl BackendMsg {
             | Self::ProviderAccountActionResult(generation, ..)
             | Self::ProviderFailoverToast(generation, _)
             | Self::ProviderLimitReached(generation, _)
+            | Self::SessionTurnFailed {
+                connection: generation,
+                ..
+            }
             | Self::SettingsDocumentLoaded {
                 connection: generation,
                 ..
@@ -2271,6 +2281,7 @@ impl BackendController {
                             item_thread_ids.insert(format!("hooks-{id}"), rec.thread_id.clone());
                         }
                     }
+                    let provider = snap.session.provider.clone();
                     let views = build_thread_items(&snap);
                     let work_items = snap.work_items;
                     let seq = snap.seq;
@@ -2284,6 +2295,7 @@ impl BackendController {
                     Ok(ThreadLoadedPayload {
                         title,
                         status,
+                        provider,
                         items: views,
                         item_thread_ids,
                         raw_item_count,
@@ -9255,6 +9267,15 @@ pub fn map_realtime_notice_to_backend_msg(
             label,
             phase,
             heartbeat,
+        }),
+        RealtimeNotice::SessionTurnFailed {
+            session_id,
+            error_code,
+            ..
+        } => Some(BackendMsg::SessionTurnFailed {
+            connection,
+            session_id,
+            error_code,
         }),
         RealtimeNotice::BotGenUiBlock { bot_id, .. } => {
             Some(BackendMsg::BotGenUiBlockChanged(bot_id))

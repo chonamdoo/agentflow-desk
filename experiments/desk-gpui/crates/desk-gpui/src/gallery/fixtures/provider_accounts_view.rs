@@ -20,6 +20,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ProviderAccountsView, SOUR
     "empty", Empty, empty, || sv(&["등록된 프로바이더 계정이 없습니다."]), None;
     "dense", Dense, dense, || sv(&["Claude 업무", "AGY 보조", "Codex CLI"]), None;
     "error", Blocked, error, || sv(&["계정 목록을 불러오지 못했습니다."]), None;
+    "auth-expired", Blocked, auth_expired, || sv(&["재로그인 필요", "다시 로그인"]), None;
     "long-text", LongText, long_text, || sv(&["매우긴프로바이더계정별칭-사내호환게이트웨이운영자용-01"]), None;
 );
 
@@ -113,6 +114,24 @@ fn error(fx: &mut FixtureCx) -> GalleryView {
         error_message: Some("계정 목록을 불러오지 못했습니다.".into()),
         ..Default::default()
     };
+    view_from_state(fx, state, "")
+}
+
+fn auth_expired(fx: &mut FixtureCx) -> GalleryView {
+    let mut state = ProviderAccountsViewState {
+        registry: sample_registry(),
+        installed_providers: installed(),
+        accounts: vec![acct(
+            "a1",
+            "claude",
+            "Claude 업무",
+            AccountAuthState::Ready,
+            true,
+            Some("dev@agentflow.dev"),
+        )],
+        ..Default::default()
+    };
+    state.mark_provider_auth_expired("claude");
     view_from_state(fx, state, "")
 }
 

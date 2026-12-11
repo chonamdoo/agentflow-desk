@@ -575,6 +575,8 @@ pub fn default_stopped_note() -> WorkingNote {
     }
 }
 
+pub const AUTH_REQUIRED_ERROR_CODE: &str = "auth_required";
+
 pub fn is_auth_expired_error_message(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
     lower.contains("oauth session expired")
@@ -587,17 +589,30 @@ pub fn is_auth_expired_error_message(raw: &str) -> bool {
         || lower.contains("login required")
 }
 
-pub fn default_failed_note(reason: Option<&str>) -> WorkingNote {
+pub fn is_auth_expired_error(code: Option<&str>, reason: Option<&str>) -> bool {
+    if let Some(code) = code.map(str::trim).filter(|s| !s.is_empty()) {
+        return code.eq_ignore_ascii_case(AUTH_REQUIRED_ERROR_CODE);
+    }
+    reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(is_auth_expired_error_message)
+}
+
+pub fn default_failed_note_with_code(code: Option<&str>, reason: Option<&str>) -> WorkingNote {
     let trimmed = reason.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(raw) = trimmed
-        && is_auth_expired_error_message(raw)
-    {
+    if is_auth_expired_error(code, trimmed) {
+        let body = match trimmed {
+            Some(raw) => format!(
+                "OAuth 세션이 만료되어 자동 갱신에 실패했습니다. 설정 → 연결에서 다시 로그인한 뒤 다시 시도해 주세요. ({raw})"
+            ),
+            None => "OAuth 세션이 만료되어 자동 갱신에 실패했습니다. 설정 → 연결에서 다시 로그인한 뒤 다시 시도해 주세요."
+                .to_string(),
+        };
         return WorkingNote {
             kind: WorkingNoteKind::Bad,
             lead: Some("프로바이더 로그인이 만료되었습니다.".to_string()),
-            body: format!(
-                "OAuth 세션이 만료되어 자동 갱신에 실패했습니다. 설정 → 연결에서 다시 로그인한 뒤 다시 시도해 주세요. ({raw})"
-            ),
+            body,
         };
     }
     let detail = trimmed
@@ -611,6 +626,10 @@ pub fn default_failed_note(reason: Option<&str>) -> WorkingNote {
         lead: Some("명령이 실패했습니다.".to_string()),
         body: detail,
     }
+}
+
+pub fn default_failed_note(reason: Option<&str>) -> WorkingNote {
+    default_failed_note_with_code(None, reason)
 }
 
 pub fn room_active_count(entries: &[WorkingRoomEntry]) -> usize {
@@ -2064,5 +2083,26 @@ mod tests {
         );
         assert!(note.body.contains("다시 로그인"));
         assert!(!note.body.contains("같은 자리에서 이어서 합니다"));
+    }
+
+    #[test]
+    fn failed_note_prefers_structured_error_code_over_message_text() {
+        let auth = default_failed_note_with_code(Some("auth_required"), Some("unauthorized"));
+        assert_eq!(auth.kind, WorkingNoteKind::Bad);
+        assert_eq!(
+            auth.lead.as_deref(),
+            Some("프로바이더 로그인이 만료되었습니다.")
+        );
+        assert!(auth.body.contains("다시 로그인"));
+        assert!(auth.body.contains("unauthorized"));
+
+        let auth_no_reason = default_failed_note_with_code(Some("auth_required"), None);
+        assert_eq!(
+            auth_no_reason.lead.as_deref(),
+            Some("프로바이더 로그인이 만료되었습니다.")
+        );
+
+        let non_auth = default_failed_note_with_code(Some("cli_error"), Some("token expired"));
+        assert_eq!(non_auth.lead.as_deref(), Some("명령이 실패했습니다."));
     }
 }
