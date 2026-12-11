@@ -1119,7 +1119,7 @@ pub async fn start_pm_turn_mcp(
         provider,
         read_budget,
     } = spec;
-    if !crate::providers::read_only_supported(provider) || is_class_b_off() {
+    if !crate::providers::read_only_supported(Some(data_dir), provider) || is_class_b_off() {
         return None;
     }
     let TurnWake {

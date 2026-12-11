@@ -715,7 +715,10 @@ fn ensure_role_session_with_enabled_provider(
         let (session, seq, archived) =
             db.ensure_role_session_with_archived(role, project_id, false, body)?;
         if is_write_request
-            && !crate::providers::read_only_supported(crate::providers::SupportedProvider::Agy)
+            && !crate::providers::read_only_supported(
+                Some(data_dir),
+                crate::providers::SupportedProvider::Agy,
+            )
             && crate::providers::SupportedProvider::from_id(&session.provider).ok()
                 == Some(crate::providers::SupportedProvider::Agy)
         {

@@ -1195,7 +1195,7 @@ pub async fn maybe_start_readonly_brief_mcp_for_role_session(
     provider: SupportedProvider,
     budget: Option<TurnReadOnlyCallBudget>,
 ) -> Option<ActiveReadOnlyMcpSession> {
-    if !crate::providers::read_only_supported(provider) {
+    if !crate::providers::read_only_supported(Some(&data_dir), provider) {
         return None;
     }
     let role_owned = role.to_string();
