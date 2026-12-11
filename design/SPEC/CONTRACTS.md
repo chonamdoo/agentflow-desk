@@ -1710,7 +1710,80 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ---
 
+## 32. 프로바이더 CLI 새 판 알림과 사람이 시작하는 갱신 (#667 P6, #684)
+
+이 절은 Desk가 이미 설치된 프로바이더 CLI(`claude`, `codex`, `agy`)의 새 판을 알리고, **사람이 누를 때만** 그 CLI를 갱신하는 규칙이다. §23의 "갱신은 사람이 시작한다. 자동으로 내려받아 바꾸지 않는다"를 프로바이더 CLI에도 같게 적용한다. §23의 본문은 바꾸지 않는다. 세 프로바이더에 같은 함수와 같은 규칙을 쓰고, 다른 점은 4번의 데이터 표에만 둔다(#667 균일 프로바이더 원칙).
+
+1. **소유자 결정.** 이 절은 소유자 결정 D5①=A(#684, #725에서 결정, #713 판 `D5 #684=A(알림만)`)를 따른다: 새 판은 알리기만 하고, 갱신은 사람이 시작한다. 이 결정은 #667 본문 P6의 "자동 업데이트, 기본 켬, 끄는 설정 하나" 문구와 #684 선택지 (1)(§23 범위를 `af` 설치본으로 좁히는 안)를 **대체한다.** 그래서 Desk에는 자동 갱신이 없고, 자동 갱신을 켜고 끄는 설정도 없다.
+2. **하지 않는 것.**
+   - 사람의 요청 없이 갱신 명령을 실행하지 않는다. 타이머, 기동, 한가함, 세션 종료, 새 판 발견은 갱신을 시작하지 않는다.
+   - 설치되지 않은 CLI를 설치하지 않는다. 설치 안내(`ProviderDescriptor.setup.install`, §31.6의 `fix`)는 지금 그대로다.
+   - 패키지 관리자(`npm`, `brew` 등)나 설치 스크립트를 직접 부르지 않는다. 설치 방식은 CLI 자신이 안다(openai/codex `codex-rs/tui/src/update_action.rs:10-22`).
+   - `af install`, `af tools resolve`를 자동으로 부르지 않는다. `tools.lock.json`(§14)을 고치지 않는다.
+3. **함수 하나.** 순수 함수 하나가 갱신 여부를 정한다. 입출력에 I/O가 없다. 세 프로바이더가 같은 함수를 지난다.
+   - 입력: 4번 표의 그 프로바이더 행, 사람의 요청 여부, 설치 여부, 끝나지 않은 `af` run 수, 그 프로바이더로 실행 중인 Desk 턴 수, 그 프로바이더의 갱신이 이미 도는가.
+   - 설치 여부는 §31.1의 판정 함수가 실행 가능 사본을 찾았는가다(`executablePath`가 있음). 깨진 설치(§31.6)는 설치되지 않은 것으로 본다.
+   - 끝나지 않은 `af` run 수는 Desk의 `af` 투영(§20.1)에서 읽는다. `af`가 설치되지 않았으면(`tools_lock_missing`) 0이다. 투영을 읽지 못하면 수를 모르는 것이고, run이 있는 것으로 본다.
+   - 출력(닫힌 집합, 판정 순서대로):
+
+     | 순서 | 조건 | 결과 | HTTP |
+     |---|---|---|---|
+     | 1 | 사람의 요청이 아니다 | `skip_not_requested` | (부르지 않는다) |
+     | 2 | 설치되지 않았다 | `skip_not_installed` | 409 `provider_not_installed` |
+     | 3 | 그 프로바이더의 갱신이 이미 돈다 | `defer_update_in_progress` | 409 `provider_update_in_progress` |
+     | 4 | 끝나지 않은 `af` run이 있거나 수를 모른다 | `defer_af_run_active` | 409 `provider_update_deferred`, `reason: "af_run_active"` |
+     | 5 | 그 프로바이더로 실행 중인 턴이 있다 | `defer_provider_turn_running` | 409 `provider_update_deferred`, `reason: "provider_turn_running"` |
+     | 6 | 위에 걸리지 않는다 | `run { argv: update_argv }` | 202 |
+
+   - **미룸은 거절이다.** 조건이 풀려도 Desk는 스스로 다시 실행하지 않는다. 스스로 다시 실행하면 자동 갱신이 된다. 사람이 다시 누른다. 화면은 미룬 이유를 보인다.
+   - 4번의 근거: 코어의 관리형 실행은 워커를 띄우기 전에 핀의 sha256을 비교하고, 다르면 `"provider digest changed; reinstall when no run is active"`로 거절한다(chonamdoo/agentflow-core `5942482` `crates/af-cli/src/managed.rs:1087-1095`). run 도중에 실행 파일이 바뀌면 그 run의 다음 관리형 워커가 이 거절에 걸린다.
+   - 5번의 근거: 세 CLI에 같은 함수를 쓰기 위한 단순성이다. 실행 중 교체가 해롭다는 증거는 `[미확인]`이다.
+4. **프로바이더 데이터 표.** 프로바이더 능력 데이터(`providers/mod.rs` `ProviderDescriptor`)에 둔다. 칸 값을 바꾸는 것은 이 절의 개정이다.
+
+   | 프로바이더 | 갱신 명령 `update_argv` | 세션 안 자동 갱신을 끄는 환경 변수 | 새 판 확인 출처 |
+   |---|---|---|---|
+   | `claude` | `["update"]`(`claude --help` 실측) | 비움. `DISABLE_AUTOUPDATER` 문자열이 실행 파일에 있으나 효과는 `[미확인]`이다 | 비움 `[미확인]` |
+   | `codex` | `["update"]`(openai/codex `update_action.rs:10-22`) | 해당 없음. Desk가 쓰는 `codex exec`에는 갱신 코드가 없다 | 비움 `[미확인]` |
+   | `agy` | `["update"]`(소유자 확인, #667 D6) | `AGY_CLI_DISABLE_AUTO_UPDATE=true`(지금 값, `agy_acp.rs:45` `AGY_ACP_ENV_DEFAULTS`를 이 칸으로 옮긴다) | 비움 `[미확인]` |
+
+   - **세션 안 자동 갱신.** Desk가 띄운 세션에서 CLI가 스스로 내려받아 바뀌는 것도 §23의 "자동으로 바꾸지 않는다"에 걸린다. 그래서 값이 확인된 CLI는 이 칸의 환경 변수로 끈다. 값이 비면 아무것도 넣지 않는다. 확인되지 않은 변수를 넣지 않는다.
+   - **새 판 확인 출처.** 내려받거나 바꾸지 않고 최신 판 번호만 읽는 방법이다. 세 칸 모두 `[미확인]`이라 비운다. 칸이 비면 `latestVersion`과 `newVersionAvailable`은 `null`이고, 화면은 "새 판 확인 불가"와 지금 판을 보이며 갱신 버튼은 그대로 둔다. 칸을 채우는 것은 이 절의 개정이다. 채운 출처도 판 번호를 읽기만 하고, 확인 실패는 `null`로 둔다.
+5. **API.** 기능 표지 `providers.cli_update`(§28의 규칙)가 `available`일 때만 클라이언트가 갱신 버튼을 보인다.
+   - `GET /api/providers/:id/update`: `{"provider","installed","currentVersion","latestVersion","newVersionAvailable","state","lastUpdate","afReinstallNeeded"}`. `state`는 `idle` | `updating`이다. `currentVersion`은 §31.6의 `version`과 같은 값이다. `lastUpdate`는 6번의 기록이고 없으면 `null`이다.
+   - `POST /api/providers/:id/update`: 사람의 요청이다. 3번 함수를 부르고, `run`이면 갱신을 시작하고 202와 `state: "updating"`을 돌려준다. 결과는 `GET`으로 읽는다. 모르는 `:id`는 404 `not_found`다. `:id`는 정식 id로 정규화한다.
+   - **사람.** 모바일 범위(`is_cds_denied_path`)는 이 경로를 막는다. SSH 연결 범위는 §30.6 R4처럼 소유자의 원격 Mac 화면으로 보고 허용한다.
+6. **실행과 기록.**
+   - 실행 파일은 §31.1의 함수가 고른 `executablePath`다. 셸을 거치지 않고 `update_argv`로 부른다. stdin은 닫는다. 제한 시간은 600초이고, 넘으면 그 프로세스 그룹을 끝내고 실패로 기록한다.
+   - 실행 전후에 같은 사본으로 `--version`을 부르고 첫 줄을 다듬어 `beforeVersion`, `afterVersion`에 남긴다. 읽지 못하면 `null`이다.
+   - 기록은 프로바이더마다 마지막 1건이다: `{"startedAt","finishedAt","outcome","beforeVersion","afterVersion","exitCode","detail"}`. `outcome`은 `updated`(종료 0, 판이 바뀜) | `unchanged`(종료 0, 판이 같음) | `failed`(종료 0이 아님, 제한 시간 초과, 실행 실패) | `unknown`(종료 0, 한쪽 판이 `null`)이다. `detail`은 출력 끝 4 KiB를 비밀 가림(`redact_sensitive_text`) 뒤 싣는다.
+   - 기록은 `<data_dir>`의 JSON 파일에 둔다. DB 표를 더하지 않는다(§9·§20 무변경).
+   - **갱신 실패는 세션·작업 실패가 아니다.** 실패는 기록과 화면 표시로만 남는다. 세션, 턴, `af` run, 자동화의 상태를 바꾸지 않는다.
+   - 갱신이 도는 동안 그 프로바이더로 새 턴을 시작하면 409 `provider_update_in_progress`로 거절한다. 다른 프로바이더의 턴은 영향이 없다. `af start`는 막지 않는다. 그 사이 실행 파일이 바뀐 run은 코어가 위 digest 거절로 멈추고 사유를 보인다.
+7. **`af` 재설치 안내 (소유자 결정 D7=(b)).**
+   - `outcome`이 `updated` 또는 `unknown`이고 기계 층 `af`가 설치돼 있으면 `afReinstallNeeded: true`다. 화면은 "이 프로바이더를 쓰는 `af` 프로젝트는 재설치가 필요합니다"를 보인다. 갱신으로 `tools.lock.json`의 그 프로바이더 `sha256`(§14)이 낡았기 때문이다.
+   - 안내의 버튼 하나가 기존 Desk 설치 동작 `POST /api/af/install`(`features/af_cli/cli.rs` `build_af_op_argv`의 `"install"` 갈래, 지금 `:923`)을 부른다. **Desk는 `af install`을 자동으로 부르지 않는다.**
+   - 끝나지 않은 run이 있는 저장소는 `af install`이 78 `kit_upgrade_blocked`(§23, §25.4)로 거절하고, Desk는 이 코드를 지금처럼 안내 문구로 바꾼다(`cli.rs` 종료 코드 78 분기).
+   - 그 갱신 기록 뒤에 `POST /api/af/install`이 성공하면 `afReinstallNeeded`는 `false`가 된다.
+8. **층과 범위.** 이 절은 Desk 쪽 사람이 시작하는 동작과 읽기 전용 표시다. 원장, 중단, 게이트, 실행 정책(`effective_policy`, §30), 공장 루프(§7.7)의 입력과 결과를 바꾸지 않는다. 그래서 `design/model`의 모델은 바뀌지 않는다. `GET /api/setup/status`(§31)의 응답도 바꾸지 않는다.
+9. **수락 시험.** 기록용 가짜 CLI(받은 argv만 적는다)로 세 프로바이더 각각 시험한다. 실제 네트워크와 실제 CLI는 쓰지 않는다.
+   - 설치됨, 한가함, 사람 요청 → `update` 1회, 전후 `--version` 기록.
+   - 사람 요청 없음(서버 기동, 시간 경과) → `update` 0회.
+   - 실행 중 턴 → 0회, 409 `provider_turn_running`. 끝나지 않은 `af` run → 0회, 409 `af_run_active`. 설치 안 됨·깨진 설치 → 0회, 409 `provider_not_installed`.
+   - 미룬 뒤 조건이 풀려도 → 0회(다시 실행하지 않음).
+   - 판이 바뀜 → `afReinstallNeeded: true`, 누르기 전 `af install` 0회, 누른 뒤 1회.
+   - 갱신 실패(종료 1, 제한 시간) → `failed` 기록, 같은 프로바이더의 다음 턴은 정상.
+   - agy 세션의 환경 변수는 4번 표에서 오고, claude·codex 세션에는 넣지 않는다.
+   - 끄면 실패: 3번 함수에서 4번 또는 5번 조건을 빼면 해당 시험이 `update` 1회로 실패한다.
+
+---
+
 ## 변경 기록
+
+### 2026-12-11, 설계 변경 (프로바이더 CLI 새 판 알림과 사람이 시작하는 갱신 — §32 신설, 소유자 결정 D5①=A(#684)·D6·D7=(b), §23 보존, #667 P6)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§32`를 신설했다. Desk는 설치된 `claude`·`codex`·`agy`의 새 판을 알리고, 사람이 누를 때만(`POST /api/providers/:id/update`) 그 CLI의 `update` 하위 명령을 부른다. 순수 함수 하나(닫힌 결과 `skip_not_requested`·`skip_not_installed`·`defer_update_in_progress`·`defer_af_run_active`·`defer_provider_turn_running`·`run`)와 프로바이더 데이터 표(`update_argv` 세 CLI 모두 `["update"]`, 세션 안 자동 갱신 끄는 환경 변수 agy `AGY_CLI_DISABLE_AUTO_UPDATE=true`·claude 비움·codex 해당 없음, 새 판 확인 출처 세 칸 모두 `[미확인]` 비움)로 정한다. 설치 안 된 CLI는 설치하지 않고, 끝나지 않은 `af` run이나 그 프로바이더의 실행 중 턴이 있으면 거절하며 스스로 다시 실행하지 않는다. 전후 `--version`을 기록하고 갱신 실패는 세션·작업 실패가 아니다. 판이 바뀌면 `af` 재설치 안내와 기존 `POST /api/af/install` 버튼을 보이고 `af install`을 자동으로 부르지 않는다(D7=(b)). 기능 표지 `providers.cli_update` | 소유자 결정 D5①=A(#684, #725, #713 판 `D5 #684=A(알림만)`)가 #667 본문 P6의 "자동 업데이트, 기본 켬, 끄는 설정 하나"와 #684 선택지 (1)을 대체했다. 그래서 `§23`의 "갱신은 사람이 시작한다. 자동으로 내려받아 바꾸지 않는다"(`CONTRACTS.md:1271`)를 바꾸지 않고 프로바이더 CLI에도 같게 적용한다. 끝나지 않은 run 중 미룸의 근거는 코어 digest 거절(chonamdoo/agentflow-core `5942482` `crates/af-cli/src/managed.rs:1087-1095`)이다. Desk 쪽 사람이 시작하는 동작과 표시라 원장·중단·게이트·`effective_policy`·공장 루프 밖이므로 `design/model` 무변경(`abort_model`·`gates_model`·`policy_model` 반례 0) | `af-desk-server`(`providers/mod.rs` 데이터 표, 새 갱신 모듈, `agy_acp.rs` `AGY_ACP_ENV_DEFAULTS` 이동, `session_runner.rs` 갱신 중 턴 거절, `auth.rs` 모바일 범위, `capability`), `app/packages/contracts`, `app/apps/web`, `experiments/desk-gpui` |
 
 ### 2026-12-11, 설계 변경 (프로바이더 깨진 설치·남은 shim 진단과 안내 — §31 신설, Unix 끊긴 링크·실행 비트 없음, Windows `.cmd`·`.ps1` shim 대상 없음, #727 Step 1)
 
