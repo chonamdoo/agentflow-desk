@@ -5563,8 +5563,15 @@ async fn handle_bot_subroute(
                 "bindingId and positive expectedBindingGeneration are required",
             ));
         }
+        let switch_actor = (!crate::oncall_repro::is_owner_approval_actor(ctx.actor))
+            .then(|| ctx.actor.trim().to_string());
         let res = run_db(ctx.db, move |db| {
-            let bot = db.switch_bot_binding(&bot_id, &binding_id, expected_gen)?;
+            let bot = db.switch_bot_binding_as(
+                &bot_id,
+                &binding_id,
+                expected_gen,
+                switch_actor.as_deref(),
+            )?;
             crate::bot_write_scope::with_effective_write_scope(db, bot)
         })
         .await;

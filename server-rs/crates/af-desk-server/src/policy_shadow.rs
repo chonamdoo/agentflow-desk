@@ -504,6 +504,21 @@ pub fn record_last_turn_provenance_db(
     db.set_policy_flag(&key, &provenance.encode())
 }
 
+pub fn prenarrow_last_turn_provenance_db(
+    db: &DeskDb,
+    session_id: &str,
+    provenance: TurnProvenance,
+) -> Result<(), DbError> {
+    match get_last_turn_provenance_db(db, session_id) {
+        Some(previous) => record_last_turn_provenance_db(
+            db,
+            session_id,
+            narrow_turn_provenance(previous, provenance),
+        ),
+        None => Ok(()),
+    }
+}
+
 pub fn get_last_turn_provenance_db(db: &DeskDb, session_id: &str) -> Option<TurnProvenance> {
     let key = format!("{LAST_TURN_PROVENANCE_PREFIX}{session_id}");
     db.get_policy_flag(&key)
@@ -2355,6 +2370,29 @@ pub async fn activate_estop_and_sweep(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prenarrow_keeps_the_narrower_previous_turn_and_never_creates_a_missing_record() {
+        let (_dir, db) = temp_db();
+        let owner = TurnProvenance {
+            grant: ElevationGrant::Owner,
+            attended: true,
+        };
+        let mobile = TurnProvenance {
+            grant: ElevationGrant::MobileStandard,
+            attended: true,
+        };
+        prenarrow_last_turn_provenance_db(&db, "s-missing", owner).expect("prenarrow missing");
+        assert_eq!(get_last_turn_provenance_db(&db, "s-missing"), None);
+
+        record_last_turn_provenance_db(&db, "s-mobile", mobile).expect("record mobile");
+        prenarrow_last_turn_provenance_db(&db, "s-mobile", owner).expect("prenarrow owner");
+        assert_eq!(get_last_turn_provenance_db(&db, "s-mobile"), Some(mobile));
+
+        record_last_turn_provenance_db(&db, "s-owner", owner).expect("record owner");
+        prenarrow_last_turn_provenance_db(&db, "s-owner", mobile).expect("prenarrow mobile");
+        assert_eq!(get_last_turn_provenance_db(&db, "s-owner"), Some(mobile));
+    }
 
     fn temp_db() -> (tempfile_dir::TempDir, DeskDb) {
         let dir = tempfile_dir::TempDir::new("policy-shadow");

@@ -484,6 +484,11 @@ async fn dispatch_session_turn_action_locked(
                 )?,
             }
         };
+        if !matches!(act.as_str(), "interrupt" | "stop" | "compact")
+            && extract_prompt_text(&body).is_some()
+        {
+            crate::policy_shadow::prenarrow_last_turn_provenance_db(db, &sid_c, turn_provenance)?;
+        }
         let val = db.append_session_turn_guarded(
             &sid_c,
             &act,
@@ -1161,7 +1166,7 @@ pub async fn handle(
                 &body_create,
             )?;
             let settings = af_desk_db::read_settings_json(&data_dir);
-            let (autonomy_input, effective_grant) =
+            let (mut autonomy_input, effective_grant) =
                 crate::policy_shadow::build_session_body_autonomy_input(
                     db,
                     &settings,
@@ -1170,6 +1175,7 @@ pub async fn handle(
                     create_actor_grant,
                     None,
                 );
+            autonomy_input.is_blackbox |= top_blackbox_create;
             let enforced_autonomy = if has_initial_turn {
                 let req_provider = resolved
                     .get("provider")
@@ -1852,7 +1858,7 @@ pub async fn handle(
                         .filter(|s| !s.is_empty())
                         .unwrap_or(&source.role)
                         .to_string();
-                    let (fork_input, fork_grant) =
+                    let (mut fork_input, fork_grant) =
                         crate::policy_shadow::build_fork_session_autonomy_input(
                             db,
                             &settings,
@@ -1862,6 +1868,7 @@ pub async fn handle(
                             &next_role,
                             fork_actor_grant,
                         );
+                    fork_input.is_blackbox |= top_blackbox_fork;
                     let (clamped_fork, _) = af_protocol::policy::effective_autonomy(&fork_input);
                     let next_autonomy = clamped_fork.as_str().to_string();
                     if let Some(obj) = resolved.as_object_mut() {

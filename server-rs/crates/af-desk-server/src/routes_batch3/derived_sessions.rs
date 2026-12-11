@@ -1158,6 +1158,7 @@ async fn run_handoff_or_review(
                 derived_provenance.grant,
                 Some(&source_id_for_cap),
             );
+        let derived_attended = derived_autonomy.attended;
         let write_targets = crate::policy_shadow::resolve_session_body_write_targets_on_db(
             db,
             &create_input,
@@ -1201,6 +1202,14 @@ async fn run_handoff_or_review(
             "messages",
             &json!({ "text": brief_clone, "from": "codeden" }),
             TurnOrigin::Host,
+        )?;
+        crate::policy_shadow::record_last_turn_provenance_db(
+            db,
+            &created.id,
+            crate::policy_shadow::TurnProvenance {
+                grant: effective_grant,
+                attended: derived_attended,
+            },
         )?;
         Ok((created, turn_info))
     })

@@ -2078,10 +2078,12 @@ impl DeskDb {
                     code: "expected_binding_generation_required",
                     message: "Switching binding requires expectedBindingGeneration".to_string(),
                 })?;
-            let _ = self.switch_bot_binding(&bid, new_binding, expected_gen)?;
-            if !is_owner {
-                self.set_policy_flag(&format!("bot_write_mode_actor:{bid}"), actor.trim())?;
-            }
+            let _ = self.switch_bot_binding_as(
+                &bid,
+                new_binding,
+                expected_gen,
+                (!is_owner).then(|| actor.trim()),
+            )?;
             if patch.as_object().is_some_and(|m| {
                 m.keys().all(|k| {
                     matches!(
@@ -4784,6 +4786,16 @@ impl DeskDb {
         new_binding_id: &str,
         expected_binding_generation: i64,
     ) -> Result<Value, DbError> {
+        self.switch_bot_binding_as(bot_id, new_binding_id, expected_binding_generation, None)
+    }
+
+    pub fn switch_bot_binding_as(
+        &self,
+        bot_id: &str,
+        new_binding_id: &str,
+        expected_binding_generation: i64,
+        write_mode_actor: Option<&str>,
+    ) -> Result<Value, DbError> {
         let target_binding = new_binding_id.trim();
         if target_binding.is_empty() {
             return Err(DbError::InvalidInput {
@@ -4853,6 +4865,14 @@ impl DeskDb {
                     });
                 }
                 ensure_bot_channel_bindings_allow_auth_on_conn(tx, self.data_dir(), &bid)?;
+                if let Some(actor) = write_mode_actor {
+                    crate::write::set_policy_flag_on_tx(
+                        tx,
+                        &format!("bot_write_mode_actor:{bid}"),
+                        actor,
+                        now,
+                    )?;
+                }
                 tx.execute(
                     "UPDATE bot_approvals SET status = 'void' \
                      WHERE bot_id = ?1 AND status IN ('pending', 'approved')",
