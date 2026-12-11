@@ -352,6 +352,30 @@ struct MidPassStopArgs<'a> {
     resume: &'a mut ResumeCursor,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CostUnverifiedThrottle {
+    CostUnknown(String),
+    CostReadFailed(String),
+}
+
+impl CostUnverifiedThrottle {
+    fn to_json(&self) -> Value {
+        let (reason, detail) = match self {
+            Self::CostUnknown(detail) => ("cost_unknown", detail),
+            Self::CostReadFailed(detail) => ("cost_read_failed", detail),
+        };
+        let detail = detail.trim();
+        json!({
+            "reason": reason,
+            "detail": if detail.is_empty() { Value::Null } else { Value::String(detail.to_string()) },
+        })
+    }
+}
+
+fn start_throttle_json(throttle: Option<&CostUnverifiedThrottle>) -> Value {
+    throttle.map_or(Value::Null, CostUnverifiedThrottle::to_json)
+}
+
 enum StartCallResult {
     Stopped(PassReport),
     Continued,
@@ -1807,7 +1831,7 @@ impl FactorySupervisor {
         });
         let should_check_cost = (limits.item_budget_usd.is_some() && has_budget_checkable_item)
             || limits.has_valid_daily_budget();
-        let mut cost_unverified_throttle = false;
+        let mut cost_unverified_throttle: Option<CostUnverifiedThrottle> = None;
         if should_check_cost {
             if let Some(report) = self
                 .check_mid_pass_or_stop(MidPassStopArgs {
@@ -1837,14 +1861,16 @@ impl FactorySupervisor {
                         }
                         CostAmount::Unknown { reason } => {
                             record_error(&mut last_gh_error, format!("cost_unknown: {reason}"));
-                            cost_unverified_throttle = true;
+                            cost_unverified_throttle =
+                                Some(CostUnverifiedThrottle::CostUnknown(reason.clone()));
                         }
                     }
                     Some(snap)
                 }
                 Err(err) => {
                     record_error(&mut last_gh_error, err.to_string());
-                    cost_unverified_throttle = true;
+                    cost_unverified_throttle =
+                        Some(CostUnverifiedThrottle::CostReadFailed(err.to_string()));
                     None
                 }
             };
@@ -1940,7 +1966,7 @@ impl FactorySupervisor {
 
         recompute_loop_counts(&mut loop_state, &items);
         let mut board_dirty = false;
-        let mut start_throttled = cost_unverified_throttle;
+        let mut start_throttled = cost_unverified_throttle.is_some();
 
         let gh_repo = match (repo.as_ref(), viewer_login.as_ref()) {
             (None, _) => GhRepoState::Unconfigured,
@@ -2133,7 +2159,7 @@ impl FactorySupervisor {
         reconcile_daily_budget_pause(
             &mut loop_state,
             &limits,
-            should_check_cost && !cost_unverified_throttle,
+            should_check_cost && cost_unverified_throttle.is_none(),
         );
         let core_items: Vec<ItemState> = items.iter().map(|r| r.state.clone()).collect();
         loop_state.active_builds = count_active_builds(&core_items);
@@ -2166,6 +2192,8 @@ impl FactorySupervisor {
             .as_ref()
             .map_or(Value::Null, |err_msg| Value::String(err_msg.clone()));
         next_loop.insert("lastError".to_string(), err_val.clone());
+        let start_throttle_val = start_throttle_json(cost_unverified_throttle.as_ref());
+        next_loop.insert("startThrottle".to_string(), start_throttle_val.clone());
 
         let mut resumed_loop_state = loop_state.apply_resume();
         normalize_sticky_pause(&mut resumed_loop_state, &limits);
@@ -2185,6 +2213,7 @@ impl FactorySupervisor {
             },
         );
         resumed_next_loop.insert("lastError".to_string(), err_val);
+        resumed_next_loop.insert("startThrottle".to_string(), start_throttle_val);
 
         let persisted = self
             .persist_loop_summary_checked(
@@ -4452,6 +4481,7 @@ fn write_safety_loop_fields(dst: &mut Map<String, Value>, loop_state: &LoopState
         }
     }
     dst.insert("spendToday".to_string(), json!(loop_state.spend_today_usd));
+    dst.insert("startThrottle".to_string(), Value::Null);
     dst.insert(
         "consecutiveFailures".to_string(),
         Value::from(loop_state.consecutive_failures),
