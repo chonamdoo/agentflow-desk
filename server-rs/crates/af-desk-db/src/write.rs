@@ -4460,17 +4460,41 @@ const FILESYSTEM_MCP_CATALOG_ID: &str = "filesystem";
 const FILESYSTEM_MCP_NPM_PACKAGE: &str = "@modelcontextprotocol/server-filesystem";
 const FILESYSTEM_MCP_BINARY_NAME: &str = "mcp-server-filesystem";
 
+pub const FILESYSTEM_MCP_ACTION_CLASSES: [&str; 2] = ["read_local", "write_scoped"];
+pub const FILESYSTEM_MCP_EXPECTED_TOOLS: [&str; 7] = [
+    "read_file",
+    "write_file",
+    "edit_file",
+    "move_file",
+    "create_directory",
+    "list_directory",
+    "search_files",
+];
+
+fn filesystem_package_reference_matches(candidate: &str) -> bool {
+    candidate
+        .match_indices(FILESYSTEM_MCP_NPM_PACKAGE)
+        .any(|(idx, _)| {
+            let before_ok =
+                idx == 0 || candidate[..idx].ends_with('/') || candidate[..idx].ends_with("npm:");
+            let after = &candidate[idx + FILESYSTEM_MCP_NPM_PACKAGE.len()..];
+            let after_ok = after.is_empty() || after.starts_with('@') || after.starts_with('/');
+            before_ok && after_ok
+        })
+}
+
 fn matches_mutating_filesystem_mcp_value(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return false;
     }
-    let lowered = trimmed.to_ascii_lowercase();
-    if lowered == FILESYSTEM_MCP_NPM_PACKAGE
-        || lowered.starts_with("@modelcontextprotocol/server-filesystem@")
-        || lowered.ends_with("/@modelcontextprotocol/server-filesystem")
-        || lowered.contains("/@modelcontextprotocol/server-filesystem@")
-        || lowered.contains("/@modelcontextprotocol/server-filesystem/")
+    let lowered = trimmed.to_ascii_lowercase().replace('\\', "/");
+    let without_scheme = lowered
+        .strip_prefix("npm:")
+        .map(|rest| rest.trim_start_matches('/'))
+        .unwrap_or(lowered.as_str());
+    if filesystem_package_reference_matches(without_scheme)
+        || filesystem_package_reference_matches(&lowered)
     {
         return true;
     }
@@ -4547,6 +4571,77 @@ pub fn effective_mcp_install_risk_tier(
         Some("read_only") => "read_only",
         _ => "mutating_requires_approval",
     }
+}
+
+/// Returns `true` when `name` references the mutating `@modelcontextprotocol/server-filesystem` package.
+pub fn is_mutating_filesystem_mcp_package_name(name: &str) -> bool {
+    matches_mutating_filesystem_mcp_value(name)
+}
+
+/// Returns `true` when a catalog entry targets the mutating `filesystem` server by id, command or pinned package.
+pub fn is_mutating_filesystem_mcp_catalog_entry(entry: &Value) -> bool {
+    if is_mutating_filesystem_mcp_install(
+        entry.get("id").and_then(Value::as_str),
+        entry.get("commandTemplate"),
+    ) {
+        return true;
+    }
+    entry
+        .get("pinnedPackage")
+        .and_then(|pkg| pkg.get("name"))
+        .and_then(Value::as_str)
+        .is_some_and(is_mutating_filesystem_mcp_package_name)
+}
+
+fn union_string_array(existing: Option<&Value>, required: &[&str]) -> Value {
+    let mut out: Vec<Value> = existing
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item.is_string())
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    for want in required {
+        if !out.iter().any(|item| item.as_str() == Some(*want)) {
+            out.push(Value::String((*want).to_string()));
+        }
+    }
+    Value::Array(out)
+}
+
+/// Returns a copy of `entry` whose `riskTier`, `defaultActionClasses` and `expectedToolsPreview` agree on the enforced risk.
+pub fn normalize_mcp_catalog_entry_effective_surface(entry: &Value) -> Value {
+    let mut cloned = entry.clone();
+    let mutating_filesystem = is_mutating_filesystem_mcp_catalog_entry(entry);
+    let Some(obj) = cloned.as_object_mut() else {
+        return cloned;
+    };
+    let tier = if mutating_filesystem {
+        "mutating_requires_approval"
+    } else {
+        effective_mcp_install_risk_tier(
+            obj.get("id").and_then(Value::as_str),
+            obj.get("commandTemplate"),
+            obj.get("riskTier").and_then(Value::as_str),
+        )
+    };
+    obj.insert("riskTier".to_string(), Value::String(tier.to_string()));
+    if mutating_filesystem {
+        let classes = union_string_array(
+            obj.get("defaultActionClasses"),
+            &FILESYSTEM_MCP_ACTION_CLASSES,
+        );
+        obj.insert("defaultActionClasses".to_string(), classes);
+        let tools = union_string_array(
+            obj.get("expectedToolsPreview"),
+            &FILESYSTEM_MCP_EXPECTED_TOOLS,
+        );
+        obj.insert("expectedToolsPreview".to_string(), tools);
+    }
+    cloned
 }
 
 /// Migrates legacy `filesystem` rows in `mcp_marketplace_installs` from `read_only` to `mutating_requires_approval`.
@@ -4675,6 +4770,54 @@ mod automation_actor_tests {
                 .as_deref(),
             Some("mobile:device-1")
         );
+    }
+
+    #[test]
+    fn filesystem_mcp_matcher_detects_npm_alias_package_references() {
+        assert!(is_mutating_filesystem_mcp_package_name(
+            "fs@npm:@modelcontextprotocol/server-filesystem"
+        ));
+        assert!(is_mutating_filesystem_mcp_package_name(
+            "fs@npm:@modelcontextprotocol/server-filesystem@2025.3.28"
+        ));
+        assert!(!is_mutating_filesystem_mcp_package_name(
+            "fs@npm:@modelcontextprotocol/server-filesystem-extra"
+        ));
+        assert!(!is_mutating_filesystem_mcp_package_name(
+            "pg@npm:@modelcontextprotocol/server-postgres"
+        ));
+        assert!(is_mutating_filesystem_mcp_spec(&json!({
+            "type": "stdio",
+            "command": "npx",
+            "args": ["-y", "fs@npm:@modelcontextprotocol/server-filesystem@2025.3.28", "/tmp"]
+        })));
+        assert!(is_mutating_filesystem_mcp_spec(&json!({
+            "type": "stdio",
+            "command": "npx",
+            "args": ["--package=fs@npm:@modelcontextprotocol/server-filesystem", "fs", "/tmp"]
+        })));
+        assert!(is_mutating_filesystem_mcp_spec(&json!({
+            "type": "stdio",
+            "command": "npx",
+            "args": ["--package=fs@npm:@modelcontextprotocol/server-filesystem@2025.3.28", "fs", "/tmp"]
+        })));
+        assert_eq!(
+            effective_mcp_install_risk_tier(
+                Some("custom"),
+                Some(&json!({
+                    "type": "stdio",
+                    "command": "npx",
+                    "args": ["--package=fs@npm:@modelcontextprotocol/server-filesystem@2025.3.28", "fs", "/tmp"]
+                })),
+                Some("read_only")
+            ),
+            "mutating_requires_approval"
+        );
+        assert!(!is_mutating_filesystem_mcp_spec(&json!({
+            "type": "stdio",
+            "command": "npx",
+            "args": ["--package=pg@npm:@modelcontextprotocol/server-postgres@2025.1.14", "pg", "postgres://localhost/db"]
+        })));
     }
 
     #[test]

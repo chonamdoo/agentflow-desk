@@ -1813,6 +1813,22 @@ fn claude_readonly_session_work_items_allowed_tools_use_underscores() {
             "expected {expected} in --allowedTools, got {entries:?}"
         );
     }
+    let work_item_entries: std::collections::BTreeSet<&str> = entries
+        .iter()
+        .copied()
+        .filter(|entry| entry.starts_with("mcp__afdesk_work_items__"))
+        .collect();
+    let expected_work_item_entries: std::collections::BTreeSet<&str> = [
+        "mcp__afdesk_work_items__desk_session_work_items_list",
+        "mcp__afdesk_work_items__desk_session_work_items_upsert",
+        "mcp__afdesk_work_items__desk_session_work_items_transition",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        work_item_entries, expected_work_item_entries,
+        "afdesk_work_items prefix set must be exactly the 3 expected tools: {entries:?}"
+    );
     assert!(
         !entries
             .iter()
@@ -2244,4 +2260,47 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
         }
         other => panic!("expected AcpSession for AGY BotWorkspaceWrite, got {other:?}"),
     }
+}
+
+#[test]
+fn claude_bot_allowed_tools_normalizes_external_mcp_tool_names() {
+    use af_desk_server::providers::{
+        ExternalMcpAttachment, ExternalMcpServer, ExternalMcpTransport,
+    };
+
+    let server = |server_name: &str, risk_tier: &str, tools: &[&str]| ExternalMcpServer {
+        install_id: format!("install-{server_name}"),
+        server_name: server_name.to_string(),
+        display_name: server_name.to_string(),
+        risk_tier: risk_tier.to_string(),
+        discovered_tool_names: tools.iter().map(ToString::to_string).collect(),
+        transport: ExternalMcpTransport::Stdio {
+            command: "npx".to_string(),
+            args: vec![],
+            env: Default::default(),
+            secret_env_keys: vec![],
+            cwd: None,
+        },
+    };
+    let attachment = ExternalMcpAttachment {
+        servers: vec![
+            server(
+                "docs",
+                "read_only",
+                &["search.docs", "get_issue", "list.v2.items"],
+            ),
+            server("fs", "mutating_requires_approval", &["write.file"]),
+            server("bare", "read_only", &[]),
+        ],
+        mcp_config_path: None,
+    };
+    assert_eq!(
+        attachment.claude_bot_allowed_tools(),
+        vec![
+            "mcp__docs__search_docs".to_string(),
+            "mcp__docs__get_issue".to_string(),
+            "mcp__docs__list_v2_items".to_string(),
+            "mcp__bare".to_string(),
+        ]
+    );
 }

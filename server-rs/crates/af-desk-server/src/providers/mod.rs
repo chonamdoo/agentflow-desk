@@ -1864,7 +1864,10 @@ impl ExternalMcpAttachment {
                 out.push(format!("mcp__{}", srv.server_name));
             } else {
                 for tool in &srv.discovered_tool_names {
-                    out.push(format!("mcp__{}__{tool}", srv.server_name));
+                    out.push(claude::format_claude_mcp_allowed_tool(
+                        &srv.server_name,
+                        tool,
+                    ));
                 }
             }
         }
