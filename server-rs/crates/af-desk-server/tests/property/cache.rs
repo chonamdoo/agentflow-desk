@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use af_desk_server::git_env::{strip_git_env_std, strip_git_env_tokio};
+use af_desk_server::git_env::{git_std_command, strip_git_env_std, strip_git_env_tokio};
 use af_desk_server::setup_status::{SetupProbeEnv, SetupStatusCache};
 
 use super::runner;
@@ -132,7 +132,7 @@ fn property_p07_git_environment() {
     fs::create_dir(&inner).unwrap();
     for dir in [&outer, &inner] {
         assert!(
-            af_desk_server::git_env::git_std_command()
+            git_std_command()
                 .current_dir(dir)
                 .args(["init", "--quiet"])
                 .status()
@@ -157,7 +157,7 @@ fn property_p07_git_environment() {
         [128, 2],
         8,
         |[mask, asynchronous]| {
-            let mut cmd = std::process::Command::new("git");
+            let mut cmd = git_std_command();
             cmd.current_dir(&inner).args([
                 "config",
                 "--local",
