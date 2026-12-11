@@ -41,8 +41,6 @@ pub const AGY_ACP_STRIP_ENV_KEYS: [&str; 5] = [
     "AGY_ACP_ENABLE_OAUTH",
     "CHROME_CRASHPAD_PIPE_NAME",
 ];
-/// Environment defaults applied to every agy ACP child.
-pub const AGY_ACP_ENV_DEFAULTS: [(&str, &str); 1] = [("AGY_CLI_DISABLE_AUTO_UPDATE", "true")];
 /// The only ACP protocol version this client speaks.
 pub const ACP_PROTOCOL_VERSION: u64 = 1;
 
@@ -3741,7 +3739,11 @@ pub async fn probe_sandboxed_agy_acp_session_new_with_support(
 ) -> Result<(u64, String), AgyPmSandboxTurnError> {
     let mut base_cmd = Command::new(bin);
     base_cmd.args(AGY_ACP_ARGS);
-    for (key, value) in AGY_ACP_ENV_DEFAULTS {
+    if let Some((key, value)) = SupportedProvider::Agy
+        .descriptor()
+        .cli_update
+        .disable_auto_update_env
+    {
         base_cmd.env(key, value);
     }
     let (mut wrapped, _sandbox_session) =

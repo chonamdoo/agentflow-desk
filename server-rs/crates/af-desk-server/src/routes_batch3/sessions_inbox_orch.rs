@@ -422,6 +422,7 @@ async fn dispatch_session_turn_action_locked(
     let metrics_enabled = crate::decision_metrics::is_enabled();
     let host_mode = env.state.current_host_mode();
     let turn_provenance = crate::policy_shadow::TurnProvenance::for_actor(env.actor);
+    let provider_update_action = Arc::clone(&env.state.provider_update);
     let (val, spawn_info) = run_db(env.db, move |db| {
         if is_control {
             crate::policy_shadow::clear_queued_turn_provenance_db(db, &sid_c);
@@ -472,6 +473,11 @@ async fn dispatch_session_turn_action_locked(
                 },
             ) {
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));
+            }
+            if !current.is_af_bound()
+                && provider_update_action.is_provider_id_updating(req_provider)
+            {
+                return Err(crate::provider_update::provider_update_in_progress_db_error());
             }
             if session_violates_agy_read_only(
                 db,
@@ -783,6 +789,10 @@ impl RoleWakePort for RouteRoleWakePort<'_, '_> {
     fn host_mode(&self) -> af_protocol::host_mode::HostMode {
         self.ctx.host_state.current_mode()
     }
+
+    fn provider_update(&self) -> Option<&crate::provider_update::ProviderUpdateManager> {
+        Some(&self.ctx.state.provider_update)
+    }
 }
 
 fn wake_turn_origin(provenance: WakeProvenance) -> TurnOrigin {
@@ -804,6 +814,10 @@ impl RoleWakePort for EnvRoleWakePort {
 
     fn host_mode(&self) -> af_protocol::host_mode::HostMode {
         self.state.current_host_mode()
+    }
+
+    fn provider_update(&self) -> Option<&crate::provider_update::ProviderUpdateManager> {
+        Some(&self.state.provider_update)
     }
 
     fn ensure_role_session(
@@ -1254,6 +1268,7 @@ pub async fn handle(
                 body.get("startMeta").or_else(|| body.get("start_meta")),
             );
         crate::policy_shadow::strip_client_policy_start_meta(&mut body_create);
+        let provider_update_create = Arc::clone(&ctx.state.provider_update);
         let resolved_res = run_db(ctx.db, move |db| {
             if has_initial_turn
                 && let Err(reason) =
@@ -1321,6 +1336,11 @@ pub async fn handle(
                     },
                 )
                 .map_err(crate::policy_shadow::stop_deny_db_error)?;
+                if provider_update_create
+                    .is_provider_id_updating(&policy_enforced.resolved_model.provider)
+                {
+                    return Err(crate::provider_update::provider_update_in_progress_db_error());
+                }
                 if let Some(model) =
                     crate::policy_shadow::resolved_model_for_cli(&policy_enforced.resolved_model)
                     && let Some(obj) = resolved.as_object_mut()
@@ -1767,6 +1787,7 @@ pub async fn handle(
                 let data_dir_for_rec = ctx.data_dir.to_path_buf();
                 let host_mode_rec = ctx.host_state.current_mode();
                 let rec_provenance = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
+                let provider_update_rec = Arc::clone(&ctx.state.provider_update);
                 let res = run_db(ctx.db, move |db| {
                     let current = db.get_session(&sid_c)?;
                     let settings = af_desk_db::read_settings_json(&data_dir_for_rec);
@@ -1813,6 +1834,11 @@ pub async fn handle(
                         },
                     ) {
                         return Err(crate::policy_shadow::stop_deny_db_error(reason));
+                    }
+                    if !current.is_af_bound()
+                        && provider_update_rec.is_provider_id_updating(&current.provider)
+                    {
+                        return Err(crate::provider_update::provider_update_in_progress_db_error());
                     }
                     if session_violates_agy_read_only(db, &data_dir_for_rec, &current, None) {
                         return Err(agy_ro_conflict_err());
@@ -2381,6 +2407,7 @@ async fn handle_session_switch_account(
     let gate_retry = retry_prompt.is_some();
     let switch_host_mode = ctx.host_state.current_mode();
     let switch_provenance = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
+    let provider_update_switch = Arc::clone(&ctx.state.provider_update);
     let outcome = match run_db(ctx.db, move |db| {
         if gate_retry {
             let current = db.get_session(&sid_db)?;
@@ -2423,6 +2450,11 @@ async fn handle_session_switch_account(
                 },
             ) {
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));
+            }
+            if !current.is_af_bound()
+                && provider_update_switch.is_provider_id_updating(&current.provider)
+            {
+                return Err(crate::provider_update::provider_update_in_progress_db_error());
             }
             authorize_session_turn_with_host_mode(
                 db,
@@ -2524,6 +2556,7 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
     let question_for_create = question.clone();
     let turn_id_for_create = turn_id_ref.clone();
     let side_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
+    let provider_update_side = Arc::clone(&ctx.state.provider_update);
     let create_res = run_db(ctx.db, move |db| {
         let source = db.get_session(&sid_create)?;
         let norm_provider = normalize_session_provider_id(&source.provider)
@@ -2553,6 +2586,11 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
                 },
             )
             .map_err(crate::policy_shadow::stop_deny_db_error)?;
+            if provider_update_side
+                .is_provider_id_updating(&policy_enforced.resolved_model.provider)
+            {
+                return Err(crate::provider_update::provider_update_in_progress_db_error());
+            }
             policy_enforced.resolved_model.provider
         } else {
             norm_provider
@@ -2749,6 +2787,7 @@ async fn handle_queue(
         let data_dir_peek = ctx.data_dir.to_path_buf();
         let host_mode_peek = ctx.host_state.current_mode();
         let send_now_provenance = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
+        let provider_update_peek = Arc::clone(&ctx.state.provider_update);
         let peeked = match run_db(ctx.db, move |db| {
             let current = db.get_session(&sid_peek)?;
             let settings = af_desk_db::read_settings_json(&data_dir_peek);
@@ -2781,6 +2820,11 @@ async fn handle_queue(
                 },
             ) {
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));
+            }
+            if !current.is_af_bound()
+                && provider_update_peek.is_provider_id_updating(&current.provider)
+            {
+                return Err(crate::provider_update::provider_update_in_progress_db_error());
             }
             if session_violates_agy_read_only(db, &data_dir_peek, &current, None) {
                 return Err(agy_ro_conflict_err());

@@ -499,6 +499,11 @@ impl TextOnlyModelExecutor for HostTextOnlyModelExecutor {
         .map_err(|reason| reason.as_str())?;
         let resolved_model =
             crate::policy_shadow::resolved_model_for_cli(&policy_resolved.resolved_model);
+        let _provider_turn_guard = self
+            .state
+            .provider_update
+            .try_acquire_turn_guard(provider)
+            .map_err(|_| crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE)?;
 
         let cwd = ensure_bot_workspace_dir(&self.data_dir, &self.bot_id)
             .map_err(|_| "model_unreachable")?;

@@ -1959,6 +1959,28 @@ async fn run_room_cli_pass(
             };
         }
     }
+    let _provider_turn_guard = match params
+        .runtime
+        .state
+        .provider_update
+        .try_acquire_turn_guard(params.provider)
+    {
+        Ok(guard) => guard,
+        Err(_) => {
+            if let Some(mcp_session) = readonly_mcp_session {
+                mcp_session.server.close();
+            }
+            return TurnExecutionResult::Failed(BotTurnFailure {
+                error: CliTurnError::new(
+                    crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE,
+                    crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_MESSAGE,
+                ),
+                provider: Some(provider_id.to_string()),
+                model: params.model.map(ToString::to_string),
+                tokens_used: 0,
+            });
+        }
+    };
     let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
     let mut acp_cancel_tx = Some(acp_cancel_tx);
     let pass_outcome = {

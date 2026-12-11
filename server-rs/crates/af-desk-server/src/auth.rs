@@ -1030,6 +1030,7 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         || matches_path_prefix(path, "/api/skills/sync/trust-key")
         || matches_path_prefix(path, "/api/bots/backups")
         || matches_path_prefix(path, "/api/studios/backup")
+        || is_provider_update_path(path)
     {
         return true;
     }
@@ -1074,6 +1075,14 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         return !readonly_action;
     }
     scope != "mobile:standard" && scope != "mobile:readonly"
+}
+
+fn is_provider_update_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/providers/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    matches!(parts.next(), Some(id) if !id.is_empty()) && matches!(parts.next(), Some("update"))
 }
 
 fn matches_path_prefix(path: &str, prefix: &str) -> bool {
@@ -1698,6 +1707,24 @@ mod cds_denied_path_tests {
                 scope
             ));
         }
+    }
+
+    #[test]
+    fn provider_cli_update_is_denied_for_mobile_and_allowed_for_ssh_attach() {
+        for provider in ["claude", "codex", "agy"] {
+            let path = format!("/api/providers/{provider}/update");
+            for scope in ["mobile:standard", "mobile:readonly"] {
+                assert!(is_cds_denied_path(&Method::GET, &path, scope));
+                assert!(is_cds_denied_path(&Method::POST, &path, scope));
+            }
+            assert!(!is_ssh_attach_denied_path(&Method::GET, &path));
+            assert!(!is_ssh_attach_denied_path(&Method::POST, &path));
+        }
+        assert!(!is_cds_denied_path(
+            &Method::GET,
+            "/api/providers/claude",
+            "mobile:standard"
+        ));
     }
 
     #[test]

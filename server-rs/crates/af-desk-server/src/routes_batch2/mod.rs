@@ -151,6 +151,7 @@ pub struct Batch2State {
     pub ws_tickets: Mutex<HashMap<String, Instant>>,
     pub diagnostics: Mutex<DiagnosticsState>,
     pub setup_status_cache: Arc<crate::setup_status::SetupStatusCache>,
+    pub provider_update: Arc<crate::provider_update::ProviderUpdateManager>,
     pub power_gate: Mutex<Option<Arc<crate::power_gate::PowerGate>>>,
     pair_codes: Mutex<HashMap<String, PairCodeGrant>>,
     mobile_sessions: Mutex<HashMap<String, MobileSessionRecord>>,

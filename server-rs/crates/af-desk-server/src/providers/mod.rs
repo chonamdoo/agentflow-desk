@@ -690,6 +690,7 @@ pub struct ProviderDescriptor {
     pub account_env: AccountEnvSpec,
     pub turn: TurnSpec,
     pub capabilities: Capabilities,
+    pub cli_update: CliUpdateSpec,
 }
 
 impl ProviderDescriptor {
@@ -780,6 +781,13 @@ impl SetupSpec {
 pub struct InstallHint {
     pub command: &'static str,
     pub docs_url: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CliUpdateSpec {
+    pub update_argv: &'static [&'static str],
+    pub disable_auto_update_env: Option<(&'static str, &'static str)>,
+    pub latest_version_source: Option<&'static str>,
 }
 
 /// How setup probes verify login status for a provider.

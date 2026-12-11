@@ -21,12 +21,12 @@ use crate::providers::drivers::{
 };
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec,
-    ConfigRootSpec, DiscoveryContext, ExternalMcpAttachment, InstallHint, InstructionChannel,
-    InstructionPolicy, IsolationScope, LoginVerification, ModelDiscoverer, ModelPolicy,
-    ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
-    ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec,
-    StartupTimeout, StreamDialect, SupportedProvider, TurnLauncher, TurnRequest, TurnSpec,
-    TurnTransport, UsageMode,
+    CliUpdateSpec, ConfigRootSpec, DiscoveryContext, ExternalMcpAttachment, InstallHint,
+    InstructionChannel, InstructionPolicy, IsolationScope, LoginVerification, ModelDiscoverer,
+    ModelPolicy, ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv,
+    ProviderAdapter, ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission,
+    SetupProbe, SetupSpec, StartupTimeout, StreamDialect, SupportedProvider, TurnLauncher,
+    TurnRequest, TurnSpec, TurnTransport, UsageMode,
 };
 use crate::readonly_brief_mcp::READONLY_BRIEF_TOKEN_ENV_VAR;
 use crate::session_runner::{
@@ -249,6 +249,11 @@ impl ProviderAdapter for CodexAdapter {
             supports_isolated_bot_resume: false,
             read_only: crate::providers::ReadOnlySupport::Native,
             usage_mode: UsageMode::CumulativeThread,
+        },
+        cli_update: CliUpdateSpec {
+            update_argv: &["update"],
+            disable_auto_update_env: None,
+            latest_version_source: None,
         },
     };
 }
@@ -752,6 +757,9 @@ impl TurnLauncher for CodexAdapter {
             prefixed_role_prompt,
             handoff_context,
         ));
+        if let Some((key, value)) = Self::DESCRIPTOR.cli_update.disable_auto_update_env {
+            env.insert(key.to_string(), value.to_string());
+        }
 
         TurnTransport::OneShotCli {
             spawn: ProcessSpec {
