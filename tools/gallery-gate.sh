@@ -219,6 +219,7 @@ sync_structured_copy() {
     else
       rm -rf "$_dst_policy"
     fi
+  else
     rm -rf "$_dst_root/server-rs"
   fi
 }
