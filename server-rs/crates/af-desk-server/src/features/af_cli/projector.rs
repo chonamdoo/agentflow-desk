@@ -248,12 +248,31 @@ impl AfProjector {
             || *self.local_stop_tx.borrow()
     }
 
+    fn log_refresh_outcome(trigger: &str, result: Result<ProjectionRefreshOutcome, String>) {
+        match result {
+            Ok(ProjectionRefreshOutcome::Applied(report)) => {
+                if !report.is_complete() {
+                    tracing::warn!(
+                        trigger,
+                        validation_errors = ?report.validation_errors,
+                        project_errors = ?report.project_errors,
+                        "af projection refresh completed with partial validation or project errors"
+                    );
+                }
+            }
+            Ok(ProjectionRefreshOutcome::AfUnavailable) => {}
+            Err(err) => {
+                tracing::warn!(trigger, error = %err, "af projection refresh failed");
+            }
+        }
+    }
+
     async fn run_poll_loop(self: Arc<Self>) {
         let mut shutdown_rx = self.shutdown_rx.clone();
         let mut local_stop_rx = self.local_stop_tx.subscribe();
 
         if !self.is_stopping() {
-            let _ = self.refresh_now().await;
+            Self::log_refresh_outcome("startup_poll", self.refresh_now().await);
         }
 
         let mut ticker = tokio::time::interval(self.poll_interval);
@@ -269,14 +288,14 @@ impl AfProjector {
                     if self.is_stopping() {
                         break;
                     }
-                    let _ = self.refresh_now().await;
+                    Self::log_refresh_outcome("periodic_poll", self.refresh_now().await);
                 }
                 _ = self.refresh_notify.notified() => {
                     while self.pending_refresh.swap(false, Ordering::SeqCst) {
                         if self.is_stopping() {
                             return;
                         }
-                        let _ = self.refresh_now().await;
+                        Self::log_refresh_outcome("notified_refresh", self.refresh_now().await);
                     }
                 }
                 _ = wait_for_stop(&mut local_stop_rx, &mut shutdown_rx) => {
