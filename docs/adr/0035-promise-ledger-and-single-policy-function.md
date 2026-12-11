@@ -60,7 +60,7 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 | # | 도입 | 같이 들어온 시험 | 그 시험의 상태 | 정본의 약속 |
 |---|---|---|---|---|
 | X01 | `2d6b82f31`, PR #530 (생성 1시간 56분 뒤 작성자 병합, GitHub 리뷰 0건) | `tests/bot_workflows_g11_g39_e2e.rs:404` — `approved: true`만 단언 | `tools/ci-unrun-tests-pending.txt:77` (CI 미실행) | `CONTRACTS.md`에 `ask_owner`·핸드오프 경로 언급 0건, 기능 지도 0행 |
-| X02 | 엔진 `a778e2639`·`2887ee44d`, PR #491·#498. 정지 조건 `d144ea864`, PR #608 (파일 131개, +32,467줄, 생성 16분 뒤 병합, 리뷰 0건) | `tests/automations_engine_g05_g59_e2e.rs` — 정지 관련 단언 0건 | 같은 목록 `:59` (CI 미실행) | `CONTRACTS.md:1386`이 정지 범위를 봇 영역으로 한정. 자동화는 `:1410` 기동 보류 목록에만 등장 |
+| X02 | 엔진 `a778e2639`·`2887ee44d`, PR #491·#498. 정지 조건 `d144ea864`, PR #608 (파일 131개, +32,467줄, 생성 16분 뒤 병합, 리뷰 0건) | `tests/automations_engine_g05_g59_e2e.rs` — 정지 관련 단언 0건 | 같은 목록 `:59` (CI 미실행) | `CONTRACTS.md:1392`이 정지 범위를 봇 영역으로 한정. 자동화는 `:1416` 기동 보류 목록에만 등장 |
 | X03 | 위와 같은 PR #491·#498 | 위와 같음 — 프로바이더 끄기 단언 0건 | CI 미실행 | `providers.disabled` 정의 0건 |
 | X04 | `056ea83ae`(PR 없음), `524a71f36`(PR 없음), `89af2b39b` PR #585 | 여정 J08이 교차 프로바이더 폴백을 기본 동작으로 전제 | 여정은 CI 미실행 | 당시에는 의도된 동작이다. "자동 폴백 없음"은 이번에 내린 결정이다 |
 | X05 | `1dfd24cf6` (PR 없음, `main`에 직접 병합) | `tests/security_fs_cors_repairing.rs`, `tests/agent_config_unified_api.rs` — `.git` 단언 0건 | 같은 목록 `:151`, `:55` (CI 미실행) | `agent-config` 언급 0건 |
@@ -135,7 +135,7 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 | 승격 출처 | 소유자 승인 기록이 없으면 "물어보고 실행" 이하. 요청 본문, 모바일 표준 권한, 봇·세션 토큰은 승격 출처가 아니다 |
 | 블랙박스 | 블랙박스 노드는 "작업 폴더 자동 편집" 이하 |
 
-정지 중인 것을 어떻게 다루는지는 계약을 그대로 따른다. Desk가 띄운 턴은 끊고, 진행 중인 코딩 `af` run에는 중단 신호를 보내지 않는다(`CONTRACTS.md:1386`).
+정지 중인 것을 어떻게 다루는지는 계약을 그대로 따른다. Desk가 띄운 턴은 끊고, 진행 중인 코딩 `af` run에는 중단 신호를 보내지 않는다(`CONTRACTS.md:1392`).
 
 해석 두 가지(되돌릴 수 있어서 내가 정했다):
 
@@ -233,7 +233,7 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 §5.2의 "`af start`가 거부하는 모델 선택지" 줄을 숨김에서 "claude 연결, codex 숨김 유지"로 바꿨다. 소유자 결정 3("숨김만")은 이 한 줄에서만 바뀐다. 계약은 `CONTRACTS.md` §7.7("시작 보류 사유"), §28(`af.unverified_start_models`), §30.7("`af start` 모델 선택")에 있다.
 
 - **E: claude 연결.** 모델 목록의 원본은 서버의 실행 중 조회 하나다(`model_discovery.rs:320` `warmup`, `:325` `refresh_stale_providers`). 서버는 고른 모델을 `--model worker=claude:<이름>`으로 바꾸고 `--managed`를 붙인다. 코어 고정 판은 `--managed`와 함께 온 `claude:<이름>`을 형식만 보고 받는다(#708 본문 3번에 적힌 코어 `start.rs:2131-2145`, 이 PR에서 코어를 다시 열지 않음). 웹과 Mac의 손 목록(`AF_START_ACCEPTED_MODELS`, `FALLBACK_MODELS_BY_PROVIDER`, `desk-protocol` 사본)은 2·3단계에서 지운다.
-- **codex 숨김 유지.** 관리 모드 워커의 비용은 claude일 때만 CLI 보고값(`total_cost_usd`)으로 남고, codex 관리 모드 워커는 항상 `usd: null`이다(#708 정정 댓글의 코어 `managed.rs:1568-1572`). codex 관리 모드를 열면 일일 예산이 있는 프로젝트에서 공장이 새 실행을 멈춘다. 그래서 codex는 모델 하나하나가 아니라 프로바이더 단위로 숨기고, 숨김 사유를 이 하나로 적는다. 서버도 codex 모델을 지정한 시작 요청을 거부한다.
+- **codex 숨김 유지.** 관리 모드 워커의 비용은 claude일 때만 CLI 보고값(`total_cost_usd`)으로 남고, codex 관리 모드 워커는 항상 `usd: null`이다(#708 정정 댓글의 코어 `managed.rs:1568-1572`). codex 관리 모드를 열면 일일 예산이 있는 프로젝트에서 공장이 새 실행을 멈춘다. 그래서 codex는 모델 하나하나가 아니라 프로바이더 단위로 숨기고, 숨김 사유를 이 하나로 적는다. 서버도 codex 모델을 지정하거나 관리 모드(`managed == true`)를 켠 시작 요청을 거부한다. 이때 `provider`는 정식 id로 정규화해 비교한다(`CONTRACTS.md` §30.7).
 - **D: 보류 사유 표시.** 공장 루프는 오늘 비용이 `Unknown`이거나 비용을 읽지 못하면 새 실행을 시작하지 않는다(`loop_task.rs:1836-1848` `cost_unverified_throttle`, `:1943` `start_throttled`). 이 이유는 지금 `lastError` 문자열(`cost_unknown: <사유>`, `:1839`)에만 남는다. 공장 화면은 이 값을 읽지 않고, 웹·Mac·`docs/qa/`에서 `cost_unknown`은 0건이다. 비용 미관측은 host 세션 워커에서도 생기므로(#708 댓글의 코어 `interp.rs:188`) D는 E와 무관하게 필요하다.
 - **철회한 선택지.** 코어 `pricing.json`에 가격을 더하는 안은 관리 모드 비용 경로가 가격표를 읽지 않아 효과가 없다. codex 관리 모드가 필요해지면 코어 §16.2 변경(codex 관리 모드 usage 관측과 가격표 `source` 형식)을 별도 코어 이슈로 연다.
 - **관리 모드 표시.** §5.2의 "모델 선택이 관리 모드를 말없이 켬" 줄은 E를 화면에 내는 2·3단계에서 함께 닫는다. 모델을 고르면 워커를 띄우는 주체가 host 세션에서 제어기로 바뀌므로 화면이 이를 알린다.
