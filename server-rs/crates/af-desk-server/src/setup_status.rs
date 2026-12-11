@@ -444,7 +444,7 @@ fn build_warnings(checks: &[SetupCheck], previous: Option<&SetupStatus>) -> Vec<
         .filter(|check| {
             check.state == "warning"
                 || ((check.state == "missing"
-                    || (check.state == "error" && !check.broken.is_empty()))
+                    || (!check.installed && check.state == "error" && !check.broken.is_empty()))
                     && previous.is_some_and(|prev| {
                         prev.checks
                             .iter()
@@ -829,13 +829,18 @@ fn judge_unix_copy(dir: &Path, path: &Path) -> Verdict {
         Ok(meta) if meta.is_file() && has_exec_bit(&meta) => Verdict::Executable,
         Ok(meta) if meta.is_file() => Verdict::Broken(BrokenCode::NotExecutable, None),
         Ok(_) => Verdict::Skip,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound || is_link_loop(&err) => {
-            let target = fs::read_link(path)
-                .ok()
-                .map(|link| dir.join(link).display().to_string());
-            Verdict::Broken(BrokenCode::DanglingLink, target)
-        }
-        Err(_) => Verdict::Skip,
+        Err(err) => classify_unix_metadata_error(dir, path, &err),
+    }
+}
+
+fn classify_unix_metadata_error(dir: &Path, path: &Path, err: &std::io::Error) -> Verdict {
+    if err.kind() == std::io::ErrorKind::NotFound || is_link_loop(err) {
+        let target = fs::read_link(path)
+            .ok()
+            .map(|link| dir.join(link).display().to_string());
+        Verdict::Broken(BrokenCode::DanglingLink, target)
+    } else {
+        Verdict::Skip
     }
 }
 

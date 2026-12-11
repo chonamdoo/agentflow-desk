@@ -444,7 +444,13 @@ fn unix_rules_do_not_report_permission_not_a_directory_or_directory_candidates()
     let locked = sub_dir(&root, "locked");
     write_file(&locked.join("claude"), "#!/bin/sh\n", 0o755);
     let denied_dir = sub_dir(&root, "denied");
-    symlink(locked.join("claude"), denied_dir.join("claude")).expect("link into locked");
+    let denied_link = denied_dir.join("claude");
+    symlink(locked.join("claude"), &denied_link).expect("link into locked");
+    let permission_err = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    assert!(matches!(
+        classify_unix_metadata_error(&denied_dir, &denied_link, &permission_err),
+        Verdict::Skip
+    ));
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock dir");
     let plain_file = root.join("plain");
     write_file(&plain_file, "", 0o644);
@@ -453,12 +459,16 @@ fn unix_rules_do_not_report_permission_not_a_directory_or_directory_candidates()
     let dir_dir = sub_dir(&root, "dircand");
     sub_dir(&dir_dir, "claude");
     let empty_dir = sub_dir(&root, "empty");
+    let mut search_dirs = Vec::new();
+    if fs::metadata(&denied_link)
+        .err()
+        .is_some_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+    {
+        search_dirs.push(denied_dir);
+    }
+    search_dirs.extend([notdir_dir, dir_dir, empty_dir]);
 
-    let probe = probe_executable(
-        "claude",
-        [denied_dir, notdir_dir, dir_dir, empty_dir],
-        ProbeRules::Unix,
-    );
+    let probe = probe_executable("claude", search_dirs, ProbeRules::Unix);
 
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("unlock dir");
     assert_eq!(probe, ExecutableProbe::default());
@@ -575,6 +585,13 @@ fn provider_turning_from_ok_to_broken_install_raises_a_warning() {
         }]
     );
     assert!(build_warnings(std::slice::from_ref(&now_broken), None).is_empty());
+
+    let mut installed_with_broken_shadow = now_broken.clone();
+    installed_with_broken_shadow.installed = true;
+    assert!(
+        build_warnings(&[installed_with_broken_shadow], Some(&previous)).is_empty(),
+        "an installed provider with a shadowed broken copy and another error is not a broken install"
+    );
 
     now_broken.broken.clear();
     assert!(
