@@ -96,15 +96,60 @@ pub(super) fn sanitize_nodes(nodes: &mut [SemanticNode], secrets: &[String]) {
     }
 }
 
+fn mask_log_lines(logs: &str, secrets: &[String]) -> String {
+    let mut hidden = vec![false; logs.len()];
+    for secret in secrets {
+        for (start, _) in logs.match_indices(secret) {
+            hidden[start..start + secret.len()].fill(true);
+        }
+    }
+    if !hidden.contains(&true) {
+        return logs.to_owned();
+    }
+    let original = af_redact::scan_secret_spans(logs);
+    if original.fail_closed {
+        return "[REDACTED]".into();
+    }
+    let mut ranges = Vec::new();
+    let mut offset = 0;
+    for line in logs.split_inclusive('\n') {
+        let end = offset + line.len();
+        if hidden[offset..end].contains(&true) {
+            ranges.push((
+                offset,
+                offset + line.strip_suffix('\n').unwrap_or(line).len(),
+                true,
+            ));
+        }
+        offset = end;
+    }
+    ranges.extend(original.spans.into_iter().map(|s| (s.start, s.end, false)));
+    ranges.sort_unstable();
+    let mut ranges = ranges.into_iter().peekable();
+    let mut masked = String::with_capacity(logs.len());
+    let mut copied = 0;
+    while let Some((start, mut end, mut has_registered_value)) = ranges.next() {
+        while let Some(next) = ranges.next_if(|next| next.0 < end) {
+            end = end.max(next.1);
+            has_registered_value |= next.2;
+        }
+        masked.push_str(&logs[copied..start]);
+        if has_registered_value {
+            masked.push_str("[REDACTED]");
+        } else {
+            masked.push_str(&af_redact::redacted_marker(&logs[start..end]));
+        }
+        copied = end;
+    }
+    masked.push_str(&logs[copied..]);
+    masked
+}
+
 fn sanitize_logs(logs: &str, secrets: &[String]) -> Vec<String> {
     let mut ring = LogRing::default();
-    let mut input = logs.to_owned();
-    for secret in secrets.iter().filter(|s| s.contains('\n')) {
-        input = input.replace(secret, "[REDACTED]");
-    }
-    let redacted = RedactedText::redact(&input);
+    let redacted = RedactedText::redact(&mask_log_lines(logs, secrets));
     for line in redacted.as_str().lines() {
-        ring.append(&format!("{}\n", mask(line, secrets)));
+        ring.append(&format!("{line}\n"));
     }
     ring.select(0, None, usize::MAX)
         .lines

@@ -368,6 +368,61 @@ async fn gate_five_provider_contract_evidence_replay_and_deletion() {
 }
 
 #[test]
+fn composite_secure_value_is_absent_from_snapshot_logs_and_evidence() {
+    let mut client = Client::new(&json!({
+        "command":env!("CARGO_BIN_EXE_af-desk-server"), "args":["qa-mcp"]
+    }));
+    let prefix = "wrap-prefix:";
+    let suffix = ":wrap-suffix";
+    let token = ["gh", "p_", &"q".repeat(40)].concat();
+    let composite = format!("{prefix}{token}{suffix}");
+    let nodes = json!([
+        {"surface":"web","kind":"status","label":composite},
+        {"surface":"web","kind":"textbox","secure":true,"value":token},
+        {"surface":"web","kind":"textbox","secure":true,"value":composite}
+    ]);
+    let builtin = ["gh", "p_", &"z".repeat(40)].concat();
+    let logs = format!(
+        "ready\r\nbefore {composite} after\nstandalone {builtin}\n{composite} -----BEGIN PRIVATE KEY-----\nkey-body-canary\n-----END PRIVATE KEY-----\nfinished"
+    );
+    client.call(
+        "qa_record_start",
+        json!({
+            "lease_id":LEASE, "commit_sha":COMMIT, "nodes":nodes, "logs":logs
+        }),
+        false,
+    );
+    let snapshot = client.call("qa_snapshot", json!({}), false);
+    client.call("qa_assert", json!({"reference":"@e1"}), false);
+    let stopped = client.call("qa_record_stop", json!({}), false);
+    let bundle = stopped["bundle_json"].as_str().unwrap();
+    let evidence: Value = serde_json::from_str(bundle).unwrap();
+    let snapshot = snapshot["snapshot"].as_str().unwrap();
+    assert!(snapshot.contains("[REDACTED]"));
+    assert_eq!(evidence["nodes"][0]["label"], "[REDACTED]");
+    assert_eq!(evidence["logs"][0], "ready");
+    assert_eq!(evidence["logs"][1], "[REDACTED]");
+    assert!(
+        evidence["logs"][2]
+            .as_str()
+            .unwrap()
+            .starts_with("standalone [REDACTED")
+    );
+    assert_eq!(evidence["logs"][3], "[REDACTED]");
+    assert_eq!(evidence["logs"][4], "finished");
+    for fragment in [
+        prefix,
+        token.as_str(),
+        suffix,
+        builtin.as_str(),
+        "key-body-canary",
+    ] {
+        assert!(!snapshot.contains(fragment));
+        assert!(!bundle.contains(fragment));
+    }
+}
+
+#[test]
 fn disabled_stdio_hides_catalog_and_rejects_direct_calls() {
     for toggle in ["AFDESK_B_OFF", "AFDESK_QA_MCP_OFF"] {
         let mut process = Command::new(env!("CARGO_BIN_EXE_af-desk-server"))
