@@ -1,140 +1,3 @@
-#![forbid(unsafe_code)]
-#![allow(dead_code, unused_imports)]
-
-#[path = "../src/banners.rs"]
-mod banners;
-#[path = "../src/bot_avatars.rs"]
-mod bot_avatars;
-#[path = "../src/bot_genui_skills_view.rs"]
-mod bot_genui_skills_view;
-#[path = "../src/bots_pane.rs"]
-mod bots_pane;
-#[path = "../src/channels_ops_view.rs"]
-mod channels_ops_view;
-#[path = "../src/cli.rs"]
-mod cli;
-#[path = "../src/composer.rs"]
-mod composer;
-#[path = "../src/connections_pane.rs"]
-mod connections_pane;
-#[path = "../src/diff_pane.rs"]
-mod diff_pane;
-#[path = "../src/evidence_decision_card.rs"]
-mod evidence_decision_card;
-#[path = "../src/genui_view.rs"]
-mod genui_view;
-#[path = "../src/icons.rs"]
-mod icons;
-#[path = "../src/ime.rs"]
-mod ime;
-#[path = "../src/inbox_pane.rs"]
-mod inbox_pane;
-#[path = "../src/mcp_marketplace_pane.rs"]
-mod mcp_marketplace_pane;
-#[path = "../src/media_preview.rs"]
-mod media_preview;
-#[path = "../src/mobile_pairing_view.rs"]
-mod mobile_pairing_view;
-#[path = "../src/model_picker.rs"]
-mod model_picker;
-#[path = "../src/provider_accounts_view.rs"]
-mod provider_accounts_view;
-#[path = "../src/features"]
-mod features {
-    pub mod qa;
-    pub mod workflows {
-        pub mod review_slots_panel;
-        pub mod workflow_progress;
-    }
-}
-#[path = "../src/remote_attach.rs"]
-mod remote_attach;
-#[path = "../src/schedule_pane.rs"]
-mod schedule_pane;
-#[path = "../src/selectable_text.rs"]
-mod selectable_text;
-#[path = "../src/settings_pane.rs"]
-mod settings_pane;
-#[path = "../src/slash_commands.rs"]
-mod slash_commands;
-#[path = "../src/surface_state.rs"]
-mod surface_state;
-#[path = "../src/task_pane.rs"]
-mod task_pane;
-#[path = "../src/theme.rs"]
-mod theme;
-#[path = "../src/thread_pane.rs"]
-mod thread_pane;
-#[path = "../src/ui_components.rs"]
-mod ui_components;
-#[path = "../src/workbench_git_pane.rs"]
-mod workbench_git_pane;
-#[path = "../src/working_card.rs"]
-mod working_card;
-
-mod backend {
-    #[derive(Debug, Clone)]
-    pub enum BackendMsg {
-        RemoteTunnelExited { reason: String },
-    }
-
-    #[derive(Debug, Default)]
-    pub struct BotChatSettings {
-        pub execution_mode: Option<String>,
-        pub instructions_md: Option<String>,
-    }
-
-    pub fn is_allowed_local_browser_url(raw: &str) -> bool {
-        let trimmed = raw.trim();
-        !trimmed.is_empty()
-            && (trimmed.starts_with("http://127.0.0.1:")
-                || trimmed.starts_with("http://localhost:"))
-    }
-}
-
-mod add_bot_modal {
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct PickerBotRunEntry {
-        pub title: String,
-        pub state_label: String,
-        pub running: bool,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct PickerBotMessageEntry {
-        pub preview: String,
-        pub timestamp_label: String,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct PickerBotEntry {
-        pub bot_id: String,
-        pub slug: String,
-        pub name: String,
-        pub role: String,
-        pub avatar_seed: Option<String>,
-        pub origin_template_id: Option<String>,
-        pub state: String,
-        pub autonomy_level: u8,
-        pub exec_host_id: Option<String>,
-        pub provider_badge: Option<String>,
-        pub active_runs: Vec<PickerBotRunEntry>,
-        pub last_message: Option<PickerBotMessageEntry>,
-    }
-
-    pub fn resolve_latest_template_instructions(
-        _slug: &str,
-        _origin_template_id: Option<&str>,
-        _display_name: &str,
-    ) -> Option<&'static str> {
-        None
-    }
-
-    pub fn is_legacy_or_empty_bot_instructions(_current: Option<&str>) -> bool {
-        false
-    }
-}
-
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -148,9 +11,9 @@ use desk_protocol::{
     RemoteDevice,
 };
 use gpui::{
-    AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, FontWeight,
-    IntoElement, ParentElement, Pixels, Render, SharedString, Styled, TextRun, Window,
-    WindowBounds, WindowOptions, canvas, div, point, px, rgb, rgba, size,
+    AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, IntoElement,
+    ParentElement, Pixels, Render, SharedString, Styled, TextRun, Window, WindowBounds,
+    WindowOptions, canvas, div, point, px, rgb, rgba, size,
 };
 
 use crate::bots_pane::{BotListItemView, BotsPane, BotsPaneCallbacks};
@@ -161,9 +24,7 @@ use crate::mobile_pairing_view::{
 use crate::provider_accounts_view::{
     ProviderAccountsViewState, render_provider_accounts_settings_observed,
 };
-use crate::selectable_text::{
-    ChatTextSelection, SelectableText, SharedChatTextSelection, make_block_id,
-};
+use crate::selectable_text::{ChatTextSelection, SelectableText, SharedChatTextSelection};
 use crate::settings_pane::{SettingsPane, SettingsPaneCallbacks};
 use crate::theme::{MONO_FONT_FAMILY, ThemeMode, ThemePalette, radius};
 use crate::thread_pane::{
@@ -179,14 +40,6 @@ const EPS: f32 = 1.5;
 
 fn px_f(v: Pixels) -> f32 {
     f32::from(v)
-}
-
-fn right_of(b: Bounds<Pixels>) -> f32 {
-    px_f(b.origin.x) + px_f(b.size.width)
-}
-
-fn bottom_of(b: Bounds<Pixels>) -> f32 {
-    px_f(b.origin.y) + px_f(b.size.height)
 }
 
 fn prepaint_sized(element: AnyElement, width: f32, height: f32, window: &mut Window, cx: &mut App) {
@@ -2733,7 +2586,7 @@ impl Render for AuditRoot {
     }
 }
 
-fn main() {
+pub fn run() {
     Application::new().run(move |cx: &mut App| {
         let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(900.0)));
         if let Err(err) = cx.open_window(

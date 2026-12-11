@@ -1,125 +1,4 @@
-#![forbid(unsafe_code)]
-#![cfg(unix)]
-
-#[path = "../src/banners.rs"]
-mod banners;
-#[path = "../src/bot_avatars.rs"]
-mod bot_avatars;
-#[path = "../src/bot_genui_skills_view.rs"]
-mod bot_genui_skills_view;
-#[path = "../src/bots_pane.rs"]
-mod bots_pane;
-#[path = "../src/channels_ops_view.rs"]
-mod channels_ops_view;
-#[path = "../src/cli.rs"]
-mod cli;
-#[path = "../src/composer.rs"]
-mod composer;
-#[path = "../src/connections_pane.rs"]
-mod connections_pane;
-#[path = "../src/evidence_decision_card.rs"]
-mod evidence_decision_card;
-#[path = "../src/genui_view.rs"]
-mod genui_view;
-#[path = "../src/icons.rs"]
-mod icons;
-#[path = "../src/ime.rs"]
-mod ime;
-#[path = "../src/inbox_pane.rs"]
-mod inbox_pane;
-#[path = "../src/media_preview.rs"]
-mod media_preview;
-#[path = "../src/model_picker.rs"]
-mod model_picker;
-#[path = "../src/features"]
-mod features {
-    pub mod qa;
-    pub mod workflows {
-        pub mod review_slots_panel;
-        pub mod workflow_progress;
-    }
-}
-#[path = "../src/remote_attach.rs"]
-mod remote_attach;
-#[path = "../src/selectable_text.rs"]
-mod selectable_text;
-#[path = "../src/slash_commands.rs"]
-mod slash_commands;
-#[path = "../src/surface_state.rs"]
-mod surface_state;
-#[path = "../src/task_pane.rs"]
-mod task_pane;
-#[path = "../src/theme.rs"]
-mod theme;
-#[path = "../src/thread_pane.rs"]
-mod thread_pane;
-#[path = "../src/ui_components.rs"]
-mod ui_components;
-#[path = "../src/working_card.rs"]
-mod working_card;
-
-mod backend {
-    #[derive(Debug, Clone)]
-    pub enum BackendMsg {
-        RemoteTunnelExited { reason: String },
-    }
-
-    #[derive(Debug, Default)]
-    pub struct BotChatSettings {
-        pub execution_mode: Option<String>,
-        pub instructions_md: Option<String>,
-    }
-
-    pub fn is_allowed_local_browser_url(raw: &str) -> bool {
-        let trimmed = raw.trim();
-        !trimmed.is_empty()
-            && (trimmed.starts_with("http://127.0.0.1:")
-                || trimmed.starts_with("http://localhost:"))
-    }
-}
-
-mod add_bot_modal {
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct PickerBotRunEntry {
-        pub title: String,
-        pub state_label: String,
-        pub running: bool,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct PickerBotMessageEntry {
-        pub preview: String,
-        pub timestamp_label: String,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct PickerBotEntry {
-        pub bot_id: String,
-        pub slug: String,
-        pub name: String,
-        pub role: String,
-        pub avatar_seed: Option<String>,
-        pub origin_template_id: Option<String>,
-        pub state: String,
-        pub autonomy_level: u8,
-        pub exec_host_id: Option<String>,
-        pub provider_badge: Option<String>,
-        pub active_runs: Vec<PickerBotRunEntry>,
-        pub last_message: Option<PickerBotMessageEntry>,
-    }
-
-    pub fn resolve_latest_template_instructions(
-        _slug: &str,
-        _origin_template_id: Option<&str>,
-        _display_name: &str,
-    ) -> Option<&'static str> {
-        None
-    }
-
-    pub fn is_legacy_or_empty_bot_instructions(_current: Option<&str>) -> bool {
-        false
-    }
-}
+use crate::evidence_decision_card;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -200,8 +79,10 @@ impl Render for IsolatedFormRoot {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         self.render_seq.fetch_add(1, Ordering::SeqCst);
         let palette = ThemePalette::for_mode(ThemeMode::Dark);
-        let mut callbacks = GenUiCallbacks::default();
-        callbacks.on_submit_form = Some(Arc::new(|_, _| {}));
+        let callbacks = GenUiCallbacks {
+            on_submit_form: Some(Arc::new(|_, _| {})),
+            ..Default::default()
+        };
         let mut ctx = GenUiRenderContext::new("AgentFlow", palette, &callbacks);
         ctx.scope_key = Some("b1-scope");
         ctx.banner_override = Some("스레드 인터랙티브 폼");
@@ -804,7 +685,7 @@ fn invoke_click_handler(
     });
 }
 
-fn main() {
+pub fn run() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

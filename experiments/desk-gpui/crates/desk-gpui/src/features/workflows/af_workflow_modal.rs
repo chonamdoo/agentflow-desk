@@ -180,6 +180,9 @@ pub struct AfWorkflowSave {
     pub model_default: Option<AfWorkflowModelDefault>,
 }
 
+type ApplyModelDefaultsHandler =
+    Arc<dyn Fn(u64, Vec<String>, Option<AfWorkflowModelDefault>) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct AfWorkflowModalCallbacks {
     pub on_refresh: Arc<dyn Fn(u64, String) + Send + Sync>,
@@ -190,8 +193,7 @@ pub struct AfWorkflowModalCallbacks {
     pub on_install_kit: Arc<dyn Fn(String) + Send + Sync>,
     pub on_save_model_default:
         Arc<dyn Fn(u64, String, Option<AfWorkflowModelDefault>) + Send + Sync>,
-    pub on_apply_all_model_defaults:
-        Arc<dyn Fn(u64, Vec<String>, Option<AfWorkflowModelDefault>) + Send + Sync>,
+    pub on_apply_all_model_defaults: ApplyModelDefaultsHandler,
     pub on_close: Arc<dyn Fn() + Send + Sync>,
 }
 

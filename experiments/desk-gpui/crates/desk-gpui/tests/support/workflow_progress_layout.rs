@@ -3,6 +3,7 @@ use crate::composer::{ComposerAttachment, ComposerAttachmentKind};
 use crate::features::workflows::workflow_progress::{
     FactoryObservation, ObservedItem, WorkflowRecords, detail, summary, with_drawer,
 };
+use crate::thread_pane;
 use serde_json::json;
 
 pub(super) fn run(window: &mut Window, cx: &mut App) {

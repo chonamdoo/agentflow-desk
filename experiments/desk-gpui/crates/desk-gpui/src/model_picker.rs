@@ -580,22 +580,28 @@ fn render_provider_connect_shortcut(
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
+pub struct ModelPickerPopover<'a> {
+    pub id_prefix: &'static str,
+    pub providers: &'a [PickerProvider],
+    pub selection: Option<&'a ModelSelection>,
+    pub active_tab_provider: Option<&'a str>,
+    pub lock_provider_for_session: bool,
+    pub show_effort: bool,
+    pub palette: &'static ThemePalette,
+    pub trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    pub auth_needed_providers: Option<&'a HashSet<String>>,
+}
+
+pub struct ModelPickerHandlers {
+    pub on_switch_tab: ModelTabSwitchHandler,
+    pub on_select: ModelSelectHandler,
+    pub on_close: ModelPickerCloseHandler,
+    pub on_refresh: Option<ModelTabSwitchHandler>,
+    pub on_connect: Option<ModelTabSwitchHandler>,
+}
+
 pub fn render_model_picker_popover(
-    id_prefix: &'static str,
-    providers: &[PickerProvider],
-    selection: Option<&ModelSelection>,
-    active_tab_provider: Option<&str>,
-    lock_provider_for_session: bool,
-    show_effort: bool,
-    palette: &'static ThemePalette,
-    trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
-    on_switch_tab: ModelTabSwitchHandler,
-    on_select: ModelSelectHandler,
-    on_close: ModelPickerCloseHandler,
-    on_refresh: Option<ModelTabSwitchHandler>,
-) -> AnyElement {
-    render_model_picker_popover_with_connect(
+    ModelPickerPopover {
         id_prefix,
         providers,
         selection,
@@ -604,30 +610,15 @@ pub fn render_model_picker_popover(
         show_effort,
         palette,
         trigger_bounds,
+        auth_needed_providers,
+    }: ModelPickerPopover<'_>,
+    ModelPickerHandlers {
         on_switch_tab,
         on_select,
         on_close,
         on_refresh,
-        None,
-        None,
-    )
-}
-
-pub fn render_model_picker_popover_with_connect(
-    id_prefix: &'static str,
-    providers: &[PickerProvider],
-    selection: Option<&ModelSelection>,
-    active_tab_provider: Option<&str>,
-    lock_provider_for_session: bool,
-    show_effort: bool,
-    palette: &'static ThemePalette,
-    trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
-    on_switch_tab: ModelTabSwitchHandler,
-    on_select: ModelSelectHandler,
-    on_close: ModelPickerCloseHandler,
-    on_refresh: Option<ModelTabSwitchHandler>,
-    on_connect: Option<ModelTabSwitchHandler>,
-    auth_needed_providers: Option<&HashSet<String>>,
+        on_connect,
+    }: ModelPickerHandlers,
 ) -> AnyElement {
     let active_provider = resolve_active_popover_provider(
         providers,
@@ -1438,46 +1429,64 @@ mod tests {
         ] {
             let palette = ThemePalette::for_mode(mode);
             let _with_refresh = render_model_picker_popover(
-                "test-picker",
-                &providers,
-                Some(&locked_sel),
-                Some("codex"),
-                false,
-                true,
-                palette,
-                Arc::new(Mutex::new(None)),
-                Arc::new(|_, _, _| {}),
-                Arc::new(|_, _, _| {}),
-                Arc::new(|_, _| {}),
-                Some(Arc::new(|_, _, _| {})),
+                ModelPickerPopover {
+                    id_prefix: "test-picker",
+                    providers: &providers,
+                    selection: Some(&locked_sel),
+                    active_tab_provider: Some("codex"),
+                    lock_provider_for_session: false,
+                    show_effort: true,
+                    palette,
+                    trigger_bounds: Arc::new(Mutex::new(None)),
+                    auth_needed_providers: None,
+                },
+                ModelPickerHandlers {
+                    on_switch_tab: Arc::new(|_, _, _| {}),
+                    on_select: Arc::new(|_, _, _| {}),
+                    on_close: Arc::new(|_, _| {}),
+                    on_refresh: Some(Arc::new(|_, _, _| {})),
+                    on_connect: None,
+                },
             );
             let _single_provider_refresh = render_model_picker_popover(
-                "test-picker-single",
-                &providers[..1],
-                Some(&locked_sel),
-                None,
-                false,
-                true,
-                palette,
-                Arc::new(Mutex::new(None)),
-                Arc::new(|_, _, _| {}),
-                Arc::new(|_, _, _| {}),
-                Arc::new(|_, _| {}),
-                Some(Arc::new(|_, _, _| {})),
+                ModelPickerPopover {
+                    id_prefix: "test-picker-single",
+                    providers: &providers[..1],
+                    selection: Some(&locked_sel),
+                    active_tab_provider: None,
+                    lock_provider_for_session: false,
+                    show_effort: true,
+                    palette,
+                    trigger_bounds: Arc::new(Mutex::new(None)),
+                    auth_needed_providers: None,
+                },
+                ModelPickerHandlers {
+                    on_switch_tab: Arc::new(|_, _, _| {}),
+                    on_select: Arc::new(|_, _, _| {}),
+                    on_close: Arc::new(|_, _| {}),
+                    on_refresh: Some(Arc::new(|_, _, _| {})),
+                    on_connect: None,
+                },
             );
             let _without_refresh = render_model_picker_popover(
-                "test-picker-no-refresh",
-                &providers,
-                Some(&locked_sel),
-                Some("claude"),
-                true,
-                true,
-                palette,
-                Arc::new(Mutex::new(None)),
-                Arc::new(|_, _, _| {}),
-                Arc::new(|_, _, _| {}),
-                Arc::new(|_, _| {}),
-                None,
+                ModelPickerPopover {
+                    id_prefix: "test-picker-no-refresh",
+                    providers: &providers,
+                    selection: Some(&locked_sel),
+                    active_tab_provider: Some("claude"),
+                    lock_provider_for_session: true,
+                    show_effort: true,
+                    palette,
+                    trigger_bounds: Arc::new(Mutex::new(None)),
+                    auth_needed_providers: None,
+                },
+                ModelPickerHandlers {
+                    on_switch_tab: Arc::new(|_, _, _| {}),
+                    on_select: Arc::new(|_, _, _| {}),
+                    on_close: Arc::new(|_, _| {}),
+                    on_refresh: None,
+                    on_connect: None,
+                },
             );
         }
     }
@@ -1541,53 +1550,65 @@ mod tests {
             crate::theme::ThemeMode::Light,
         ] {
             let palette = ThemePalette::for_mode(mode);
-            let _empty_prov = render_model_picker_popover_with_connect(
-                "test-connect-empty",
-                &empty_provider,
-                None,
-                Some("codex"),
-                false,
-                true,
-                palette,
-                Arc::new(Mutex::new(None)),
-                Arc::new(|_, _, _| {}),
-                Arc::new(|_, _, _| {}),
-                Arc::new(|_, _| {}),
-                None,
-                Some(Arc::new(|_, _, _| {})),
-                Some(&auth_needed),
+            let _empty_prov = render_model_picker_popover(
+                ModelPickerPopover {
+                    id_prefix: "test-connect-empty",
+                    providers: &empty_provider,
+                    selection: None,
+                    active_tab_provider: Some("codex"),
+                    lock_provider_for_session: false,
+                    show_effort: true,
+                    palette,
+                    trigger_bounds: Arc::new(Mutex::new(None)),
+                    auth_needed_providers: Some(&auth_needed),
+                },
+                ModelPickerHandlers {
+                    on_switch_tab: Arc::new(|_, _, _| {}),
+                    on_select: Arc::new(|_, _, _| {}),
+                    on_close: Arc::new(|_, _| {}),
+                    on_refresh: None,
+                    on_connect: Some(Arc::new(|_, _, _| {})),
+                },
             );
-            let _no_providers = render_model_picker_popover_with_connect(
-                "test-connect-none",
-                &[],
-                None,
-                None,
-                false,
-                true,
-                palette,
-                Arc::new(Mutex::new(None)),
-                Arc::new(|_, _, _| {}),
-                Arc::new(|_, _, _| {}),
-                Arc::new(|_, _| {}),
-                None,
-                Some(Arc::new(|_, _, _| {})),
-                None,
+            let _no_providers = render_model_picker_popover(
+                ModelPickerPopover {
+                    id_prefix: "test-connect-none",
+                    providers: &[],
+                    selection: None,
+                    active_tab_provider: None,
+                    lock_provider_for_session: false,
+                    show_effort: true,
+                    palette,
+                    trigger_bounds: Arc::new(Mutex::new(None)),
+                    auth_needed_providers: None,
+                },
+                ModelPickerHandlers {
+                    on_switch_tab: Arc::new(|_, _, _| {}),
+                    on_select: Arc::new(|_, _, _| {}),
+                    on_close: Arc::new(|_, _| {}),
+                    on_refresh: None,
+                    on_connect: Some(Arc::new(|_, _, _| {})),
+                },
             );
-            let _needs_reauth = render_model_picker_popover_with_connect(
-                "test-connect-reauth",
-                &sample,
-                None,
-                Some("claude"),
-                false,
-                true,
-                palette,
-                Arc::new(Mutex::new(None)),
-                Arc::new(|_, _, _| {}),
-                Arc::new(|_, _, _| {}),
-                Arc::new(|_, _| {}),
-                None,
-                Some(Arc::new(|_, _, _| {})),
-                Some(&auth_needed),
+            let _needs_reauth = render_model_picker_popover(
+                ModelPickerPopover {
+                    id_prefix: "test-connect-reauth",
+                    providers: &sample,
+                    selection: None,
+                    active_tab_provider: Some("claude"),
+                    lock_provider_for_session: false,
+                    show_effort: true,
+                    palette,
+                    trigger_bounds: Arc::new(Mutex::new(None)),
+                    auth_needed_providers: Some(&auth_needed),
+                },
+                ModelPickerHandlers {
+                    on_switch_tab: Arc::new(|_, _, _| {}),
+                    on_select: Arc::new(|_, _, _| {}),
+                    on_close: Arc::new(|_, _| {}),
+                    on_refresh: None,
+                    on_connect: Some(Arc::new(|_, _, _| {})),
+                },
             );
         }
     }

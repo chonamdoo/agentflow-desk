@@ -1,25 +1,3 @@
-#![forbid(unsafe_code)]
-#![allow(dead_code, unused_imports)]
-
-#[path = "../src/agent_config_pane.rs"]
-mod agent_config_pane;
-#[path = "../src/bot_avatars.rs"]
-mod bot_avatars;
-#[path = "../src/channels_ops_view.rs"]
-mod channels_ops_view;
-#[path = "../src/composer.rs"]
-mod composer;
-#[path = "../src/connections_pane.rs"]
-mod connections_pane;
-#[path = "../src/icons.rs"]
-mod icons;
-#[path = "../src/ime.rs"]
-mod ime;
-#[path = "../src/theme.rs"]
-mod theme;
-#[path = "../src/ui_components.rs"]
-mod ui_components;
-
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
@@ -602,7 +580,7 @@ impl Render for ProbeRoot {
     }
 }
 
-fn main() {
+pub fn run() {
     Application::new().run(|cx: &mut App| {
         let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
         if let Err(err) = cx.open_window(

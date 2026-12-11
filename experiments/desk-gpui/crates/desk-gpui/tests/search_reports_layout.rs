@@ -1,30 +1,6 @@
-#![forbid(unsafe_code)]
-#![allow(dead_code, unused_imports)]
-
-#[path = "../src/bot_avatars.rs"]
-mod bot_avatars;
-#[path = "../src/composer.rs"]
-mod composer;
-#[path = "../src/global_search_modal.rs"]
-mod global_search_modal;
-#[path = "../src/icons.rs"]
-mod icons;
-#[path = "../src/ime.rs"]
-mod ime;
-#[path = "../src/reports_pane.rs"]
-mod reports_pane;
-#[path = "../src/schedule_pane.rs"]
-mod schedule_pane;
-#[path = "../src/theme.rs"]
-mod theme;
-#[path = "../src/ui_components.rs"]
-mod ui_components;
-
-mod bots_pane {
-    pub type LayoutProbe = std::sync::Arc<
-        std::sync::Mutex<std::collections::BTreeMap<&'static str, gpui::Bounds<gpui::Pixels>>>,
-    >;
-}
+use crate::reports_pane;
+use crate::theme;
+use crate::ui_components;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -1170,7 +1146,7 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
     Ok(())
 }
 
-fn main() {
+pub fn run() {
     Application::new().run(|cx: &mut App| {
         if let Err(err) = verify_global_search_real_server_e2e(cx) {
             eprintln!("FAIL: {err}");

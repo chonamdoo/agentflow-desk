@@ -1579,6 +1579,11 @@ fn b1_check_adr_ci_stage7_runs_rust_repo_guards_and_fails_closed() {
         "server-rs/target/release/af-journey-runner",
         "#!/bin/sh\nexit 0\n",
     );
+    sandbox.write(
+        "server-rs/target/debug/af-desk-server",
+        "#!/bin/sh\nexit 0\n",
+    );
+    sandbox.write("bin/pnpm", "#!/bin/sh\nexit 0\n");
     sandbox.write("bin/cargo", "#!/bin/sh\necho mock_test: test\nexit 0\n");
     sandbox.write("bin/rustfmt", "#!/bin/sh\nexit 0\n");
     sandbox.write(
@@ -1595,6 +1600,8 @@ fn b1_check_adr_ci_stage7_runs_rust_repo_guards_and_fails_closed() {
             "server-rs/target/release/af-desk-tools",
             "server-rs/target/release/af-desk-server",
             "server-rs/target/release/af-journey-runner",
+            "server-rs/target/debug/af-desk-server",
+            "bin/pnpm",
             "bin/cargo",
             "bin/rustfmt",
             "bin/git",
@@ -1615,7 +1622,12 @@ fn b1_check_adr_ci_stage7_runs_rust_repo_guards_and_fails_closed() {
         .env_remove("CARGO_TARGET_DIR")
         .output()
         .expect("run check-adr-ci with CI=true without vitest");
-    assert_eq!(ci_ok.status.code(), Some(0));
+    assert_eq!(
+        ci_ok.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&ci_ok.stderr)
+    );
     let ci_stdout = String::from_utf8_lossy(&ci_ok.stdout);
     assert!(ci_stdout.contains("[stage 7/12] Rust repo guards"));
     assert!(ci_stdout.contains("all 12 stages passed"));

@@ -1,11 +1,5 @@
-#![forbid(unsafe_code)]
-
-#[path = "../src/icons.rs"]
-mod icons;
-#[path = "../src/project_header_bar.rs"]
-mod project_header_bar;
-#[path = "../src/theme.rs"]
-mod theme;
+use crate::project_header_bar;
+use crate::theme;
 
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -582,7 +576,7 @@ impl Render for ProbeRoot {
     }
 }
 
-fn main() {
+pub fn run() {
     Application::new().run(move |cx: &mut App| {
         let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1440.0), px(900.0)));
         if let Err(err) = cx.open_window(

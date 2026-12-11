@@ -1,28 +1,5 @@
-#![forbid(unsafe_code)]
-
-#[path = "../src/main.rs"]
-mod desk_app_bin;
-
-pub(crate) use desk_app_bin::{
-    ConfirmedSessionModelPatch, EmptyProjectSessionFallback, PendingDeleteConfirm, ProjectOverview,
-    ProjectSelectionTarget, ProjectTaskItem, SessionModelMeta, add_account_modal, add_bot_modal,
-    add_project_modal, agent_config_pane, apply_session_model_patch_confirmed,
-    apply_session_model_patch_failed, automations_pane, backend, banners, bench, bot_avatars,
-    bot_genui_skills_view, bot_import_views, bots_pane, build_delete_confirm_copy,
-    build_sidebar_project_items, channels_ops_view, cli, composer, connect_wizard_modal,
-    connections_pane, diff_pane, evidence_decision_card, factory_incidents_pane, failover_toast,
-    features, genui_view, global_search_modal, health_studio, home_start_fresh_button_label, icons,
-    ime, inbox_pane, is_active_turn_status, mcp_install_modal, mcp_marketplace_pane, media_preview,
-    mobile_pairing_view, model_picker, new_session_modal, next_session_for_project,
-    normalize_session_provider_id, provider_accounts_view, remote_attach, reports_pane,
-    resolve_active_session_selection, resolve_empty_project_session_fallback,
-    resolve_project_selection_target, resolve_session_model_patch, routine_modal, schedule_pane,
-    selectable_text, server_host, settings_pane, setup_view,
-    should_enter_workspace_empty_on_project_remove, studios_think_pane, surface_state, task_pane,
-    theme, thread_pane, ui_components, workbench_git_pane, working_card, workspace_empty_subtitle,
-};
-
-use std::collections::{BTreeMap, HashMap};
+use crate::{factory_incidents_pane, ui_components};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -40,14 +17,14 @@ use gpui::{
 };
 use serde_json::{Value, json};
 
-use desk_app_bin::backend::{BackendController, BackendMsg, ConnectionMode};
-use desk_app_bin::bench::BenchTracker;
-use desk_app_bin::bots_pane::LayoutProbe;
-use desk_app_bin::cli::Args;
-use desk_app_bin::features::workflows::af_start_modal::{AfStartClickProbe, AfStartProviderChoice};
-use desk_app_bin::features::workflows::af_workflow_codec::StartRefusalActionKind;
-use desk_app_bin::icons::DeskAssets;
-use desk_app_bin::{CenterMode, DeskApp, ProjectTab, build_app_keybindings};
+use crate::backend::{BackendController, BackendMsg, ConnectionMode};
+use crate::bench::BenchTracker;
+use crate::bots_pane::LayoutProbe;
+use crate::cli::Args;
+use crate::features::workflows::af_start_modal::{AfStartClickProbe, AfStartProviderChoice};
+use crate::features::workflows::af_workflow_codec::StartRefusalActionKind;
+use crate::icons::DeskAssets;
+use crate::{CenterMode, DeskApp, ProjectTab, build_app_keybindings};
 
 const DISCOVERED_MODEL: &str = "claude-fable-5-2";
 
@@ -206,10 +183,10 @@ fn start_isolated_desk_server(
     af_bin: &Path,
     token: &str,
 ) -> (String, ChildGuard) {
-    let bin = desk_app_bin::test_server_bin::af_desk_server_bin();
+    let bin = crate::test_server_bin::af_desk_server_bin();
     let lock_dir = root.join("lock");
     std::fs::create_dir_all(&lock_dir).expect("create lock_dir");
-    let migrations_dir = desk_app_bin::test_server_bin::migrations_dir();
+    let migrations_dir = crate::test_server_bin::migrations_dir();
     assert!(
         migrations_dir.is_dir(),
         "migrations_dir missing: {}",
@@ -478,8 +455,7 @@ fn trigger_rendered_click(
         "invalid bounds for {element_id}: {bounds:?}"
     );
     let handler = click_probe
-        .lock()
-        .expect("click probe")
+        .borrow()
         .get(element_id)
         .cloned()
         .unwrap_or_else(|| panic!("{element_id} on_click handler not captured during render"));
@@ -653,8 +629,7 @@ async fn verify_factory_readouts(
     }
 }
 
-fn main() {
-    let _main_fn: fn() -> anyhow::Result<()> = desk_app_bin::main;
+pub fn run() {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -716,13 +691,13 @@ fn main() {
             cx.bind_keys(build_app_keybindings());
             let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
             let probe: LayoutProbe = Arc::new(Mutex::new(BTreeMap::new()));
-            let click_probe: AfStartClickProbe = Arc::new(Mutex::new(HashMap::new()));
+            let click_probe: AfStartClickProbe = Default::default();
             let backend_win = Arc::clone(&backend);
             let bench_win = Arc::clone(&bench);
             let args_win = args.clone();
             let ui_rx_win = ui_rx.clone();
             let probe_win = Arc::clone(&probe);
-            let click_probe_win = Arc::clone(&click_probe);
+            let click_probe_win = click_probe.clone();
 
             let app_entity_slot = Arc::new(Mutex::new(None));
             let app_slot_init = Arc::clone(&app_entity_slot);
@@ -828,7 +803,7 @@ fn main() {
                 }
 
                 probe.lock().expect("probe").clear();
-                click_probe.lock().expect("click probe").clear();
+                click_probe.borrow_mut().clear();
                 any_win
                     .update(cx, |_, window, cx| {
                         window.draw(cx).clear();
@@ -895,7 +870,7 @@ fn main() {
                     .expect("populate AfStartTaskModal title");
 
                 probe.lock().expect("probe").clear();
-                click_probe.lock().expect("click probe").clear();
+                click_probe.borrow_mut().clear();
                 any_win
                     .update(cx, |_, window, cx| {
                         window.draw(cx).clear();
@@ -958,7 +933,7 @@ fn main() {
                     .expect("assert pre-click refusal state");
 
                 probe.lock().expect("probe").clear();
-                click_probe.lock().expect("click probe").clear();
+                click_probe.borrow_mut().clear();
                 any_win
                     .update(cx, |_, window, cx| {
                         window.draw(cx).clear();

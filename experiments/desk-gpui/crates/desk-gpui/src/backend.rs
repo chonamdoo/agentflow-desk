@@ -815,7 +815,7 @@ pub enum BackendMsg {
 }
 
 impl BackendMsg {
-    pub(crate) fn from_previous_quota_connection(&self, current: u64) -> bool {
+    pub(crate) fn is_from_previous_quota_connection(&self, current: u64) -> bool {
         match self {
             Self::AfCompositionSaved { save, .. } => save.connection != current,
             Self::ProviderAccountsLoaded(generation, ..)
@@ -1050,6 +1050,7 @@ impl BoundedReconnectBackoff {
     }
 
     /// Returns the number of consecutive failure attempts recorded since the last reset.
+    #[cfg(test)]
     pub fn attempt(&self) -> u32 {
         self.attempt
     }
@@ -1453,6 +1454,8 @@ async fn run_bot_computer_stream_loop(mut params: BotComputerStreamLoop) {
     }
 }
 
+type ComputerStream = (String, u64, tokio::task::JoinHandle<()>);
+
 pub struct BackendController {
     pub runtime: Arc<Runtime>,
     pub ui_tx: async_channel::Sender<BackendMsg>,
@@ -1485,7 +1488,7 @@ pub struct BackendController {
     active_bot_model_patches: Arc<Mutex<HashMap<String, usize>>>,
     last_bot_patch_completed_at: Arc<Mutex<HashMap<String, Instant>>>,
     last_bot_model_patch_completed_at: Arc<Mutex<HashMap<String, Instant>>>,
-    computer_stream_slot: Arc<Mutex<Option<(String, u64, tokio::task::JoinHandle<()>)>>>,
+    computer_stream_slot: Arc<Mutex<Option<ComputerStream>>>,
 }
 
 fn increment_bot_patch_counter(map: &Arc<Mutex<HashMap<String, usize>>>, bot_id: &str) {
@@ -10955,8 +10958,8 @@ mod tests {
             )
             .unwrap(),
         ] {
-            assert!(message.from_previous_quota_connection(4));
-            assert!(!message.from_previous_quota_connection(3));
+            assert!(message.is_from_previous_quota_connection(4));
+            assert!(!message.is_from_previous_quota_connection(3));
         }
     }
 
@@ -11302,7 +11305,7 @@ mod tests {
                 modal.select_default_provider(Some("agy"));
                 settings_reply(a_save, "200 OK", &ack("a-sha")).await;
                 let late = rx.recv().await.unwrap();
-                assert!(late.from_previous_quota_connection(current));
+                assert!(late.is_from_previous_quota_connection(current));
                 let BackendMsg::AfCompositionSaved { save, project_id, result, default_error } = late else {
                     panic!("expected A's save acknowledgement")
                 };
@@ -11315,7 +11318,7 @@ mod tests {
                 let list = serde_json::json!({"project": project, "kit": {}}).to_string();
                 settings_reply(a_list, "200 OK", &list).await;
                 let late = rx.recv().await.unwrap();
-                assert!(late.from_previous_quota_connection(current));
+                assert!(late.is_from_previous_quota_connection(current));
                 let BackendMsg::AfCompositionsLoaded { connection, project_id, request, result: Ok(_) } = late else {
                     panic!("expected A's list acknowledgement")
                 };
@@ -11488,10 +11491,9 @@ mod tests {
             _ => panic!("unexpected backend message"),
         }
 
-        let client = DeskClient::new(
-            DeskConfig::new("http://127.0.0.1:1".to_string(), "t".repeat(32)).unwrap(),
-        )
-        .unwrap();
+        let client =
+            DeskClient::new(DeskConfig::new("http://127.0.0.1:1", "t".repeat(32)).unwrap())
+                .unwrap();
         let active_connection =
             install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
         let stale_connection = active_connection + 1;
@@ -15324,7 +15326,7 @@ Idle: 2
         });
 
         let client = DeskClient::new(
-            DeskConfig::new(&format!("http://127.0.0.1:{port}"), "t".repeat(32)).unwrap(),
+            DeskConfig::new(format!("http://127.0.0.1:{port}"), "t".repeat(32)).unwrap(),
         )
         .unwrap();
         let generation = Arc::new(AtomicU64::new(1));

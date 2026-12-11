@@ -1,10 +1,3 @@
-#![forbid(unsafe_code)]
-
-#[path = "../src/evidence_decision_card.rs"]
-mod evidence_decision_card;
-#[path = "../src/theme.rs"]
-mod theme;
-
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -390,7 +383,7 @@ impl Render for ProbeRoot {
     }
 }
 
-fn main() {
+pub fn run() {
     Application::new().run(|cx: &mut App| {
         let bounds = Bounds::new(
             point(px(-20000.0), px(-20000.0)),

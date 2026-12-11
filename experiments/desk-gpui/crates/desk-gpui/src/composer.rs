@@ -2543,8 +2543,11 @@ mod tests {
         let png = Image::from_bytes(ImageFormat::Png, PNG_MAGIC.to_vec());
 
         let mut list = Vec::new();
-        let (added, errs) =
-            add_composer_clipboard_images_in_dir(&mut list, &[png.clone()], &secure_dir);
+        let (added, errs) = add_composer_clipboard_images_in_dir(
+            &mut list,
+            std::slice::from_ref(&png),
+            &secure_dir,
+        );
         assert_eq!(added, 1);
         assert!(errs.is_empty());
         let dir_mode = std::fs::symlink_metadata(&secure_dir)

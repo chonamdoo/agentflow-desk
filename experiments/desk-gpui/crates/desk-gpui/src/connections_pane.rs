@@ -1,8 +1,5 @@
-use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-
-use gpui::{Bounds, Pixels};
 
 use desk_protocol::{
     ConnectorGateState, ConnectorTransportMode, DeskClient, ExternalConnectorKind,
@@ -33,7 +30,12 @@ pub enum ConnectionsTab {
 }
 
 impl ConnectionsTab {
-    pub const ALL: [Self; 4] = [Self::Connectors, Self::Pairings, Self::Tickets, Self::Inbound];
+    pub const ALL: [Self; 4] = [
+        Self::Connectors,
+        Self::Pairings,
+        Self::Tickets,
+        Self::Inbound,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -77,7 +79,7 @@ pub struct ConnectionsPane {
     pub status_banner: Option<String>,
     scroll: ScrollHandle,
     callbacks: ConnectionsPaneCallbacks,
-    pub(crate) layout_probe: Option<Rc<RefCell<Vec<(String, Bounds<Pixels>)>>>>,
+    pub(crate) layout_probe: Option<crate::ui_components::ChildLayoutProbe>,
 }
 
 impl Focusable for ConnectionsPane {
@@ -146,15 +148,11 @@ pub fn gate_block_reason(
     }
     if estop_active || gate.estop {
         return Some(
-            "전체 봇 멈춤이 켜져 있어 외부 연결 수정·동기화·발송이 모두 잠겼습니다."
-                .to_string(),
+            "전체 봇 멈춤이 켜져 있어 외부 연결 수정·동기화·발송이 모두 잠겼습니다.".to_string(),
         );
     }
     if host_mode != HostMode::Normal || !gate.host_mode.is_empty() && gate.host_mode != "normal" {
-        return Some(
-            "재개 대기 중에는 외부 연결 작업이 차단됩니다."
-                .to_string(),
-        );
+        return Some("재개 대기 중에는 외부 연결 작업이 차단됩니다.".to_string());
     }
     Some(
         gate.code
@@ -250,10 +248,7 @@ impl ConnectionsPane {
         cx.notify();
     }
 
-    fn render_gate_banner(
-        &self,
-        palette: &'static ThemePalette,
-    ) -> Option<gpui::Div> {
+    fn render_gate_banner(&self, palette: &'static ThemePalette) -> Option<gpui::Div> {
         let reason = gate_block_reason(&self.gate, self.host_mode, self.estop_active)?;
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         Some(
@@ -321,7 +316,11 @@ impl ConnectionsPane {
         if let Some(acct) = item.account_label.as_deref().filter(|s| !s.is_empty()) {
             meta_parts.push(acct.to_string());
         }
-        if let Some(fp) = item.credential_fingerprint.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(fp) = item
+            .credential_fingerprint
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
             meta_parts.push(format!("키 #{fp}"));
         }
         if item.bound_bot_count > 0 {
@@ -531,7 +530,8 @@ impl ConnectionsPane {
             );
         } else {
             for (ix, item) in items.iter().enumerate() {
-                section = section.child(self.render_connector_card(ix, item, gate_blocked, palette));
+                section =
+                    section.child(self.render_connector_card(ix, item, gate_blocked, palette));
             }
         }
         section
@@ -897,7 +897,11 @@ impl Render for ConnectionsPane {
                                         .child(format!(
                                             "{}{}",
                                             mcp.connector_id,
-                                            if mcp.verified_read_only { " (읽기 전용)" } else { "" }
+                                            if mcp.verified_read_only {
+                                                " (읽기 전용)"
+                                            } else {
+                                                ""
+                                            }
                                         )),
                                 )
                                 .child(
@@ -907,11 +911,20 @@ impl Render for ConnectionsPane {
                                         .child(format!(
                                             "봇 {} · {}",
                                             mcp.bot_id,
-                                            if mcp.has_vault_ref { "시크릿 키 연결됨" } else { "헤더 없음" }
+                                            if mcp.has_vault_ref {
+                                                "시크릿 키 연결됨"
+                                            } else {
+                                                "헤더 없음"
+                                            }
                                         )),
                                 ),
                         )
-                        .child(status_pill(palette, "🔒", "시크릿 보호됨", StatusTone::Done)),
+                        .child(status_pill(
+                            palette,
+                            "🔒",
+                            "시크릿 보호됨",
+                            StatusTone::Done,
+                        )),
                 );
             }
         }
@@ -1026,7 +1039,11 @@ mod tests {
             code: None,
         };
         assert!(!is_connector_gate_blocked(&normal, HostMode::Normal, false));
-        assert!(is_connector_gate_blocked(&normal, HostMode::BootHold, false));
+        assert!(is_connector_gate_blocked(
+            &normal,
+            HostMode::BootHold,
+            false
+        ));
         assert!(is_connector_gate_blocked(&normal, HostMode::Normal, true));
         let msg = gate_block_reason(&normal, HostMode::BootHold, false).expect("reason");
         assert!(msg.contains("재개 대기"));
