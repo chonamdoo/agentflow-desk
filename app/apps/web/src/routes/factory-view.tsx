@@ -10,6 +10,7 @@ import { Bot, Factory, MessageSquare } from "lucide-react";
 import { type ReactNode, useMemo, useState } from "react";
 import { EmptyState } from "@/components/common/bits";
 import { FactoryNotConnectedNotice } from "@/components/factory/factory-not-connected";
+import { StartThrottleNotice } from "@/components/factory/start-throttle-notice";
 import type { SceneChat } from "@/components/factory-view/floor/floor-scene";
 import { useChatColumn, useNow, useRoomy, useWide } from "@/components/factory-view/hooks";
 import { ItemSheet } from "@/components/factory-view/item-sheet";
@@ -231,6 +232,9 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
             ) : undefined
           }
         />
+        {f.startThrottle && (
+          <StartThrottleNotice throttle={f.startThrottle} testId="factory-view-start-throttle" />
+        )}
         <div className="flex min-h-0 flex-1">
           {scene ? (
             // Floor fills the space; its dial and status board stand in for the figures, and

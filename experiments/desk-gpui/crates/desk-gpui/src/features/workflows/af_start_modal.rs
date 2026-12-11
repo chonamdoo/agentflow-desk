@@ -349,11 +349,14 @@ impl AfStartModalState {
     }
 
     pub fn available_models(&self) -> Vec<PickerModelOption> {
-        let provider = self.wire_provider();
-        if self.models_hidden_for(&provider) {
+        self.models_for(&self.wire_provider())
+    }
+
+    fn models_for(&self, provider: &str) -> Vec<PickerModelOption> {
+        if self.models_hidden_for(provider) {
             return Vec::new();
         }
-        resolve_af_models_for_provider(&self.registry, &self.picker_providers, &provider)
+        resolve_af_models_for_provider(&self.registry, &self.picker_providers, provider)
     }
 
     fn wire_provider(&self) -> String {
@@ -369,7 +372,11 @@ impl AfStartModalState {
     }
 
     fn listed_model_id(&self, id: &str) -> Option<String> {
-        self.available_models()
+        self.listed_model_for(&self.wire_provider(), id)
+    }
+
+    fn listed_model_for(&self, provider: &str, id: &str) -> Option<String> {
+        self.models_for(provider)
             .into_iter()
             .find(|m| m.id == id || m.resolved_id.as_deref() == Some(id))
             .map(|m| m.id)
@@ -390,10 +397,11 @@ impl AfStartModalState {
         let provider = normalize_af_provider_id(
             &self.registry,
             saved.provider.as_deref().unwrap_or(&self.default_provider),
-        )?;
-        if self.models_hidden_for(&provider) {
-            saved.model = None;
-        }
+        );
+        saved.model = saved
+            .model
+            .as_deref()
+            .and_then(|id| self.listed_model_for(provider.as_deref().unwrap_or("claude"), id));
         saved.badge_label_with_providers_ko(&self.registry, &self.picker_providers)
     }
 
@@ -2447,6 +2455,36 @@ mod tests {
         assert_eq!(state.selected_model, None);
         assert_eq!(state.selected_effort, None);
         assert_eq!(state.model_source, AfStartModelSource::None);
+    }
+
+    #[test]
+    fn workflow_badge_omits_unlisted_model_and_preserves_step_only_defaults() {
+        let mut state = AfStartModalState::default();
+        state.set_registry(sample_af_start_registry(false));
+        let step = super::super::af_workflow_codec::AfStepModelOverride {
+            model: Some("sonnet".into()),
+            ..Default::default()
+        };
+        let saved = AfWorkflowModelDefault {
+            provider: Some("claude".into()),
+            model: Some("retired-model".into()),
+            steps: HashMap::from([("work".into(), step)]),
+            ..Default::default()
+        };
+        state.sync_workflow_defaults(HashMap::from([("bugfix".into(), saved.clone())]));
+        assert_eq!(state.workflow_badge("bugfix").as_deref(), Some("Claude"));
+
+        state.sync_workflow_defaults(HashMap::from([(
+            "bugfix".into(),
+            AfWorkflowModelDefault {
+                provider: None,
+                ..saved
+            },
+        )]));
+        assert_eq!(
+            state.workflow_badge("bugfix").as_deref(),
+            Some("1개 단계 개별 모델")
+        );
     }
 
     #[test]

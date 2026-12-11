@@ -1,14 +1,18 @@
 import { FactoryLimits, FactoryStatus, type Project } from "@codeden/contracts";
-import { screen } from "@testing-library/react";
+import { fireEvent, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { FactoryPanel } from "@/components/factory/factory-panel";
 import { budgetGauge } from "@/components/factory-view/scene/scene-model";
-import { StatsStrip } from "@/components/factory-view/stats-strip";
 import { httpFactoryApi } from "@/lib/api/factory-api";
 import type { Fetcher } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { projects } from "@/lib/api/mock/fixtures/world";
+import { FactoryViewPage } from "@/routes/factory-view";
 import { renderWithClient } from "./utils";
+
+vi.mock("@/components/factory-view/floor/floor-scene", () => ({
+  FloorScene: () => <div data-testid="floor-scene" />,
+}));
 
 const storefront = projects.find((p) => p.id === "p-storefront") as Project;
 
@@ -115,12 +119,16 @@ describe("factory startThrottle (CONTRACTS §7.7)", () => {
     expect(panel.textContent).not.toContain("$13");
   });
 
-  it("shows the throttle in the Factory view figures without a verified spend value or gauge", () => {
+  it("shows the throttle on the Board and Floor without a verified spend value or gauge", async () => {
     const throttled = makeStatus({
       startThrottle: { reason: "cost_read_failed", detail: "af cost exited with code 1" },
     });
-    const { container } = renderWithClient(<StatsStrip f={throttled} />);
-    const notice = screen.getByTestId("factory-view-start-throttle");
+    const client = createMockClient();
+    vi.spyOn(client.factory, "status").mockResolvedValue(throttled);
+    const { container } = renderWithClient(<FactoryViewPage projectId={storefront.id} />, client, {
+      withRouter: true,
+    });
+    const notice = await screen.findByTestId("factory-view-start-throttle");
     expect(notice.getAttribute("data-reason")).toBe("cost_read_failed");
     expect(notice.textContent).toContain("비용을 확인하지 못해 새 실행 시작을 멈춤");
     expect(screen.getByTestId("factory-view-start-throttle-detail").textContent).toBe(
@@ -129,6 +137,15 @@ describe("factory startThrottle (CONTRACTS §7.7)", () => {
     const spendTile = container.querySelector('[data-stat="spend"]');
     expect(spendTile?.textContent).toContain("비용 미확인");
     expect(spendTile?.textContent).not.toContain("$13");
+    fireEvent.click(screen.getByTestId("factory-view-mode-floor"));
+    await screen.findByTestId("floor-scene");
+    expect(screen.queryByTestId("factory-view-stats")).toBeNull();
+    expect(screen.getByTestId("factory-view-start-throttle").textContent).toContain(
+      "cost_read_failed",
+    );
+    expect(screen.getByTestId("factory-view-start-throttle-detail").textContent).toBe(
+      "af cost exited with code 1",
+    );
     expect(budgetGauge(throttled)).toBeNull();
 
     const verified = makeStatus({ startThrottle: null });
