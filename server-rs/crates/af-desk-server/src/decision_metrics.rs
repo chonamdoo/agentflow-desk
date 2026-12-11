@@ -8,12 +8,12 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::agy_routing::ActionProposalSpec;
-use crate::codex_code_mode::is_class_b_disabled;
 use crate::decision_evidence::{
     CardEvidence, EvidenceClaim, EvidenceNormalizationSummary, GENUI_CONTAINER_PATHS,
     RecommendationOutcome, evidence_rejected_card, genui_block_kind, resolve_genui_options_key,
 };
 use crate::decision_grounding::GroundingSummary;
+use crate::mcp_schema_compat::is_class_b_disabled;
 use crate::session_genui::SessionGenuiBlocks;
 
 pub const UNSHIP_TRIGGER: &str = "Remove, once the tool-output storage proposal has been decided: decision_metrics.rs and its export in lib.rs; features/read_api/decision_metrics.rs and its registration in features/read_api/mod.rs and routes_batch1/mod.rs; every record call in the session, room and bot paths; the summary extensions (EvidenceNormalizationSummary.claims_total and extra / SummaryExtra, GroundingSummary.moved_codes, SessionGenuiBlocks.stats); af-desk-db decision_metrics.rs with session_item_before and RoomBotTurnOutcome.created_card_ids if nothing else reads them; tests/dc4_decision_metrics_e2e.rs with its tools/check-adr-ci.sh registration; and add a migration that drops decision_card_metrics. After removal the behavior must equal AFDESK_B_OFF=1, which disables recording and the API until then.";
@@ -590,9 +590,9 @@ pub fn record_bot_selection(
 mod tests {
     use super::*;
     use crate::agy_routing::redact_clean_text;
-    use crate::codex_code_mode::is_class_b_disabled_values;
     use crate::decision_evidence::normalize_genui_block_agent_input;
     use crate::decision_grounding::FileLineGrounder;
+    use crate::mcp_schema_compat::is_class_b_disabled_values;
     use serde_json::json;
 
     fn open_db() -> DeskDb {

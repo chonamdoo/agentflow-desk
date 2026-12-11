@@ -15,7 +15,6 @@ pub mod bot_chat_runner;
 pub mod bot_write_scope;
 pub mod capability;
 pub mod chat_attachments;
-pub mod codex_code_mode;
 pub mod comment_policy;
 pub mod computer_use;
 pub mod config;

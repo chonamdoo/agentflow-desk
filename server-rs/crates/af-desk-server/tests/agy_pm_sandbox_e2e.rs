@@ -997,7 +997,6 @@ done
         server_name: "afdesk_ro".to_string(),
         allowed_tool_names: vec!["get_project_status".to_string()],
         mcp_config_path: None,
-        codex_code_mode: None,
         pm_swarm: None,
     }));
     plan.skill_mcp = Some(Box::new(SkillMcpAttachment {

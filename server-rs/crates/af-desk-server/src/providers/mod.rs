@@ -1527,13 +1527,6 @@ pub struct AccountRuntimeEnv {
     pub env_remove: Vec<String>,
 }
 
-/// Opt-in P1 experimental Codex Code Mode feature flag (disabled by default).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CodexCodeModeExperiment {
-    CodeMode,
-    CodeModeOnly,
-}
-
 /// Per-turn read-only loopback MCP server attachment (`afdesk_ro`) for bot turns.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ReadOnlyMcpAttachment {
@@ -1542,7 +1535,6 @@ pub struct ReadOnlyMcpAttachment {
     pub server_name: String,
     pub allowed_tool_names: Vec<String>,
     pub mcp_config_path: Option<PathBuf>,
-    pub codex_code_mode: Option<CodexCodeModeExperiment>,
     pub pm_swarm: Option<PmSwarmMcpAttachment>,
 }
 
@@ -1576,7 +1568,6 @@ impl std::fmt::Debug for ReadOnlyMcpAttachment {
             .field("server_name", &self.server_name)
             .field("allowed_tool_names", &self.allowed_tool_names)
             .field("mcp_config_path", &self.mcp_config_path)
-            .field("codex_code_mode", &self.codex_code_mode)
             .field("pm_swarm", &self.pm_swarm)
             .finish()
     }
@@ -2145,7 +2136,6 @@ mod tests {
             server_name: "afdesk_ro".to_string(),
             allowed_tool_names: vec!["desk.projects.brief".to_string()],
             mcp_config_path: None,
-            codex_code_mode: None,
             pm_swarm: None,
         };
         let ro_dbg = format!("{ro:?}");

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use af_desk_db::DeskDb;
 use af_desk_db::conversation_quotes::ConversationMessage;
 
-use crate::codex_code_mode::is_class_b_disabled;
+use crate::mcp_schema_compat::is_class_b_disabled;
 
 pub const UNSHIP_TRIGGER: &str = "Remove conversation_grounding.rs and its export in lib.rs, the conversation_ref branch of FileLineGrounder::check and the conversation scope arguments of the session, bot and room grounding call sites in decision_grounding.rs, session_genui.rs, session_runner.rs, bot_genui_skills.rs and room_runner.rs, the conversation_ref normalization branch, the messageId and quote allowed keys, the quote helpers and the MCP schema entries in decision_evidence.rs, and the conv: branches in triangulation.rs, when quote_not_found plus conversation_ref evidence stay under 1% of decision card evidence over three months of measurements. After removal conversation_ref must behave as with Class B off: every conversation_ref evidence item is dropped as invalid_evidence, never kept unverified.";
 
@@ -168,9 +168,9 @@ impl ConversationRefVerifier {
 mod tests {
     use super::*;
     use crate::agy_routing::redact_clean_text;
-    use crate::codex_code_mode::is_class_b_disabled_values;
     use crate::decision_evidence::normalize_genui_block_agent_input;
     use crate::decision_grounding::FileLineGrounder;
+    use crate::mcp_schema_compat::is_class_b_disabled_values;
     use af_desk_db::rusqlite::params;
     use serde_json::{Value, json};
     use std::path::Path;

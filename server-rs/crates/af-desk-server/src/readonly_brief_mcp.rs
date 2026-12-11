@@ -30,9 +30,7 @@ use uuid::Uuid;
 
 use crate::auth::tokens_equal;
 use crate::orchestration::pm_mcp::SharedReadBudget;
-use crate::providers::{
-    CodexCodeModeExperiment, ReadOnlyMcpAttachment, SupportedProvider, TurnExecutionEvidenceSink,
-};
+use crate::providers::{ReadOnlyMcpAttachment, SupportedProvider, TurnExecutionEvidenceSink};
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::af_cli::{AfCallKind, AfInvokeOptions, invoke_af_with_options};
 use crate::routes_batch4::mcp_endpoint::redact_mcp_output;
@@ -1027,11 +1025,7 @@ impl ReadOnlyBriefMcpServer {
     }
 
     /// Builds a `ReadOnlyMcpAttachment` suitable for `TurnRequest::readonly_mcp`.
-    pub fn to_attachment(
-        &self,
-        mcp_config_path: Option<PathBuf>,
-        codex_code_mode: Option<CodexCodeModeExperiment>,
-    ) -> ReadOnlyMcpAttachment {
+    pub fn to_attachment(&self, mcp_config_path: Option<PathBuf>) -> ReadOnlyMcpAttachment {
         ReadOnlyMcpAttachment {
             url: self.url(),
             token: self.shared.token.clone(),
@@ -1041,7 +1035,6 @@ impl ReadOnlyBriefMcpServer {
                 .map(|name| (*name).to_string())
                 .collect(),
             mcp_config_path,
-            codex_code_mode,
             pm_swarm: None,
         }
     }
@@ -1164,7 +1157,7 @@ async fn start_active_readonly_session(
     let config_path = claude_config_guard
         .as_ref()
         .map(|guard| guard.path().to_path_buf());
-    let attachment = server.to_attachment(config_path, None);
+    let attachment = server.to_attachment(config_path);
     server.open();
     shared_budget.mark_attached();
     Some(ActiveReadOnlyMcpSession {
