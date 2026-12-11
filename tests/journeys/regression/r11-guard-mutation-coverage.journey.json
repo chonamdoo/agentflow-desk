@@ -1,0 +1,234 @@
+{
+  "schemaVersion": 1,
+  "id": "R11-guard-mutation-coverage",
+  "title": "모바일 접근과 전체 정지 해제 권한, 호스트 보류 판정을 검증한다.",
+  "category": "regression",
+  "ciBucket": "nightly",
+  "tiers": [
+    "T0_fake"
+  ],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "fakeProviders": {
+      "claude": {
+        "mode": "ok"
+      },
+      "codex": {
+        "mode": "ok"
+      },
+      "agy": {
+        "mode": "ok"
+      },
+      "cursor": {
+        "mode": "ok"
+      }
+    },
+    "gitRepos": [
+      {
+        "name": "main",
+        "initGit": true,
+        "initialFiles": {
+          "README.md": "# R11 fixture\n"
+        }
+      }
+    ]
+  },
+  "clients": [
+    "clientA"
+  ],
+  "steps": [
+    {
+      "id": "r11-mobile-secrets",
+      "tier": "T0",
+      "actor": "mobile:standard",
+      "intent": "모바일 표준 권한으로 비밀 목록을 읽으면 접근을 거부한다.",
+      "api": {
+        "method": "GET",
+        "path": "/api/secrets",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "forbidden"
+        }
+      }
+    },
+    {
+      "id": "r11-project",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "실제 .git과 심볼릭 링크가 있는 프로젝트를 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects",
+        "expectStatus": 201,
+        "body": {
+          "name": "R11 guarded writes",
+          "path": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "proj_id": "/project/id"
+      }
+    },
+    {
+      "id": "r11-config-write",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "프로젝트의 .git 디렉터리에 표식 파일을 쓰면 거부되고 파일이 생기지 않는다.",
+      "api": {
+        "method": "PUT",
+        "path": "/api/files",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "forbidden_file"
+        },
+        "body": {
+          "root": "project",
+          "projectId": "$VAR_PROJ_ID",
+          "path": ".git/r11-marker",
+          "content": "R11_GUARD"
+        }
+      },
+      "fileAssert": [
+        {
+          "path": "$REPO_MAIN/.git/r11-marker",
+          "exists": false
+        }
+      ]
+    },
+    {
+      "id": "r11-stop",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "소유자가 전체 정지를 켠다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/estop",
+        "expectStatus": 200,
+        "body": {
+          "active": true
+        },
+        "expectJson": {
+          "/active": true
+        }
+      }
+    },
+    {
+      "id": "r11-mobile-release",
+      "tier": "T0",
+      "actor": "mobile:standard",
+      "intent": "서명 없는 모바일 해제를 거부하고 전체 정지 상태를 보존한다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/estop",
+        "expectStatus": 403,
+        "body": {
+          "active": false
+        },
+        "expectJson": {
+          "/error/code": "biometric_required"
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "desk_flags",
+          "where": {
+            "key": "estop",
+            "value": "true"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ]
+    },
+    {
+      "id": "r11-session-estop",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "전체 정지 중 PM 역할 턴이 시작되면 403 estop_active로 거부하고 프로바이더 호출 0건을 유지한다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 403,
+        "expectJson": {
+          "/error/code": "estop_active"
+        },
+        "body": {
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "text": "R11_STOPPED_SESSION",
+          "cwd": "$REPO_MAIN",
+          "role": "pm"
+        }
+      },
+      "fakeAssert": {
+        "noInvocations": {}
+      }
+    },
+    {
+      "id": "r11-release",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "소유자가 전체 정지를 해제한다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/estop",
+        "expectStatus": 200,
+        "body": {
+          "active": false
+        },
+        "expectJson": {
+          "/active": false
+        }
+      }
+    },
+    {
+      "id": "r11-read-only",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "읽기 전용 잠금이 없는 프로바이더를 거부한다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/policy/evaluate",
+        "expectStatus": 200,
+        "body": {
+          "provider": "agy",
+          "surface": "session",
+          "role": "pm"
+        },
+        "expectJson": {
+          "/allowed": false,
+          "/code": "capability_unavailable"
+        }
+      }
+    },
+    {
+      "id": "r11-boot",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "호스트를 보류 모드로 다시 시작한다.",
+      "serverControl": {
+        "action": "restart",
+        "hostMode": "boot-hold"
+      }
+    },
+    {
+      "id": "r11-boot-policy",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "전체 정지가 꺼져 있어도 호스트 보류 중에는 실행을 거부한다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/policy/evaluate",
+        "expectStatus": 200,
+        "body": {
+          "surface": "session",
+          "provider": "claude"
+        },
+        "expectJson": {
+          "/allowed": false,
+          "/code": "host_boot_hold"
+        }
+      }
+    }
+  ]
+}

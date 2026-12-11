@@ -1,0 +1,168 @@
+{
+  "schemaVersion": 1,
+  "id": "R11-workflow-estop",
+  "title": "전체 정지 중 워크플로의 시작과 승인 완료를 거부한다.",
+  "category": "regression",
+  "ciBucket": "nightly",
+  "tiers": [
+    "T0_fake"
+  ],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "fakeProviders": {
+      "claude": {
+        "mode": "ok"
+      },
+      "codex": {
+        "mode": "ok"
+      },
+      "agy": {
+        "mode": "ok"
+      },
+      "cursor": {
+        "mode": "ok"
+      }
+    }
+  },
+  "clients": [
+    "clientA"
+  ],
+  "steps": [
+    {
+      "id": "r11-bot",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "워크플로를 실행할 봇을 만든다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "r11-bot",
+          "slug": "r11-bot",
+          "displayName": "R11 Bot",
+          "agentHarness": "claude"
+        }
+      }
+    },
+    {
+      "id": "r11-workflow",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "승인 단계가 있는 워크플로를 만든다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/r11-bot/workflows",
+        "expectStatus": 201,
+        "body": {
+          "workflowId": "r11-wf",
+          "name": "R11 Approval",
+          "enabled": true,
+          "steps": [
+            {
+              "stepName": "confirm",
+              "kind": "ask_owner",
+              "question": "진행할까요?",
+              "outputKey": "decision"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "r11-waiting",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "전체 정지 전에 승인 요청을 연다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/r11-bot/workflows/r11-wf/run",
+        "expectStatus": 201,
+        "body": {
+          "workflowRunId": "r11-waiting"
+        }
+      },
+      "save": {
+        "handoff": "/outcome/pendingHandoff/handoffId"
+      }
+    },
+    {
+      "id": "r11-stop",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "소유자가 전체 정지를 켠다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/estop",
+        "expectStatus": 200,
+        "body": {
+          "active": true
+        },
+        "expectJson": {
+          "/active": true
+        }
+      }
+    },
+    {
+      "id": "r11-workflow-start",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "전체 정지 중 워크플로를 시작하면 실행 기록이 생기지 않는다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/r11-bot/workflows/r11-wf/run",
+        "expectStatus": 403,
+        "body": {
+          "workflowRunId": "r11-stopped"
+        },
+        "expectJson": {
+          "/error/code": "estop_active"
+        }
+      },
+      "fakeAssert": {
+        "noInvocations": {}
+      },
+      "dbAssert": [
+        {
+          "table": "workflow_runs",
+          "where": {
+            "workflow_run_id": "r11-stopped"
+          },
+          "maxRows": 0,
+          "minRows": 0
+        }
+      ]
+    },
+    {
+      "id": "r11-workflow-advance",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "전체 정지 중 기존 승인 요청을 완료해도 다음 단계로 진행하지 않는다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/workflows/r11-waiting/handoffs/$VAR_HANDOFF/complete",
+        "expectStatus": 403,
+        "body": {
+          "approved": true
+        },
+        "expectJson": {
+          "/error/code": "estop_active"
+        }
+      },
+      "fakeAssert": {
+        "noInvocations": {}
+      },
+      "dbAssert": [
+        {
+          "table": "workflow_runs",
+          "where": {
+            "workflow_run_id": "r11-waiting",
+            "status": "WAITING_HANDOFF"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ]
+    }
+  ]
+}

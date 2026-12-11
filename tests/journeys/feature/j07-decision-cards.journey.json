@@ -624,7 +624,10 @@
       "fakeAssert": {
         "recording": {
           "provider": "claude",
-          "promptContains": ["skeptical refuter stance"]
+          "promptContains": ["skeptical refuter stance"],
+          "sandboxFlagsContains": ["--permission-mode=dontAsk"],
+          "bypassPresent": false,
+          "bypassFlagsNotContains": ["--dangerously-skip-permissions"]
         }
       }
     },
