@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../../server-rs/crates/af-policy/src",
+    "crate_root": "swarm_scalars.rs",
+    "crate_name": "swarm_provenance_scalars",
+    "edition": "2024",
+    "target": "x86_64-unknown-linux-gnu",
+    "cfg": [],
+    "source_files": [
+      "swarm_scalars.rs"
+    ]
+  },
+  "scope": {
+    "kind": "crate"
+  },
+  "proof": {
+    "source_root": "..",
+    "specification": "Spec.specs",
+    "theorem": "Proof.verify",
+    "sources": [
+      {
+        "module": "ScalarSpec",
+        "path": "shared/ScalarSpec.lean",
+        "role": "specification"
+      },
+      {
+        "module": "Spec",
+        "path": "swarm_provenance_scalars/Spec.lean",
+        "role": "specification"
+      },
+      {
+        "module": "ScalarProof",
+        "path": "shared/ScalarProof.lean",
+        "role": "proof"
+      },
+      {
+        "module": "Proof",
+        "path": "swarm_provenance_scalars/Proof.lean",
+        "role": "proof"
+      }
+    ]
+  }
+}
