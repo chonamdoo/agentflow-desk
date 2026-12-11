@@ -4406,14 +4406,14 @@ fn builtin_mcp_marketplace_catalog() -> Vec<Value> {
             "id": "filesystem",
             "name": "filesystem",
             "titleKo": "파일시스템",
-            "summaryKo": "지정한 로컬 작업 폴더의 파일을 안전하게 읽고 검색합니다.",
+            "summaryKo": "지정한 로컬 작업 폴더의 파일을 읽고 쓰며 검색합니다.",
             "publisher": "Model Context Protocol",
             "trustTier": "verified_official",
             "category": "dev_code",
             "transport": "stdio",
             "hostCompat": "local_mac",
-            "riskTier": "read_only",
-            "defaultActionClasses": ["read_local"],
+            "riskTier": "mutating_requires_approval",
+            "defaultActionClasses": ["read_local", "write_scoped"],
             "pinnedPackage": {
                 "registry": "npm",
                 "name": "@modelcontextprotocol/server-filesystem",
@@ -4437,7 +4437,7 @@ fn builtin_mcp_marketplace_catalog() -> Vec<Value> {
                     "kind": "path"
                 }
             ],
-            "expectedToolsPreview": ["read_file", "list_directory", "search_files"],
+            "expectedToolsPreview": ["read_file", "write_file", "list_directory", "search_files"],
             "tags": ["files", "local", "official"]
         }),
         json!({

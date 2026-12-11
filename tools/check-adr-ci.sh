@@ -139,6 +139,7 @@ SERVER_TEST_TARGETS=(
   "response_style_redelivery_e2e"
   "turn_error_retryable_e2e"
   "setup_status_auth_invalidation_e2e"
+  "mcp_filesystem_risk_tier_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(
