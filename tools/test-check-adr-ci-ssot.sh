@@ -46,7 +46,7 @@ TEST|server-rs/Cargo.toml|af-protocol|flags:
 TEST|server-rs/Cargo.toml|af-desk-db|flags:--test+pm_swarm_db+--test+af_delegate_tool_gate+--test+project_brief_read+--test+dc4_conversation_refs+--test+provider_allowlist_seed
 TEST|server-rs/Cargo.toml|af-tamper-verdict|flags:
 TEST|server-rs/Cargo.toml|af-arch-lint|flags:--test+execution_sites_policy_matrix
-TEST|server-rs/Cargo.toml|af-desk-server|flags:--test+room_runner_e2e+--test+triangulation_e2e
+TEST|server-rs/Cargo.toml|af-desk-server|flags:--test+room_runner_e2e+--test+triangulation_e2e+--test+qa_codemode_mcp_e2e
 TEST|server-rs/Cargo.toml|af-desk-server|flags:--test+g1_wiring_gate
 TEST|experiments/desk-gpui/Cargo.toml|desk-protocol|flags:--test+bots_write_scope_real_server_e2e+--test+setup_broken_real_server_e2e
 EOF
@@ -127,6 +127,7 @@ node -e '
     [hasTarget(serverMeta, "af-desk-server", "af_delegation_and_room_reply_target_e2e", "test"), "af-desk-server::af_delegation_and_room_reply_target_e2e test"],
     [hasTarget(serverMeta, "af-desk-server", "af_delegation_completion_seal", "test"), "af-desk-server::af_delegation_completion_seal test"],
     [hasTarget(serverMeta, "af-desk-server", "pinned_af_capability_contract", "test"), "af-desk-server::pinned_af_capability_contract test"],
+    [hasTarget(serverMeta, "af-desk-server", "qa_codemode_mcp_e2e", "test"), "af-desk-server::qa_codemode_mcp_e2e test"],
     [hasTarget(serverMeta, "af-desk-server", "mcp_codemode_contract_e2e", "test"), "af-desk-server::mcp_codemode_contract_e2e test"],
     [hasTarget(serverMeta, "af-desk-server", "pm_swarm_home_routing_e2e", "test"), "af-desk-server::pm_swarm_home_routing_e2e test"],
     [hasTarget(serverMeta, "af-desk-server", "pm_swarm_mcp_e2e", "test"), "af-desk-server::pm_swarm_mcp_e2e test"],
@@ -525,7 +526,7 @@ for shell_bin in bash /bin/bash; do
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-protocol" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-db --test pm_swarm_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs --test provider_allowlist_seed" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-tamper-verdict" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --test room_runner_e2e --test triangulation_e2e" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --test room_runner_e2e --test triangulation_e2e --test qa_codemode_mcp_e2e" \
     "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- contract-parity-gate --repo-root $POS_BOX --base main" \
     "cargo:run --locked --manifest-path $POS_BOX/design/model/Cargo.toml --bin check_model_drift -- --repo-root $POS_BOX --strict" \
     "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- gen-ts-contracts --out $POS_BOX/app/apps/web/src/generated/contracts --check" \

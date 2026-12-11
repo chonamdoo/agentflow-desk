@@ -18,6 +18,7 @@ pub(super) struct Session {
     default_agent: String,
     viewport: Viewport,
     frame_seq: u64,
+    redactor: af_journey_runner::ui_core::SurfaceRedactor,
 }
 
 impl Session {
@@ -58,6 +59,7 @@ impl Session {
             default_agent,
             viewport,
             frame_seq: 0,
+            redactor: Default::default(),
         })
     }
 
@@ -103,6 +105,80 @@ impl Session {
             self.cdp.refresh_metadata().await?;
         }
         Ok(())
+    }
+
+    pub async fn surface(&mut self) -> QaResult<Value> {
+        let snapshot = Uuid::new_v4().to_string();
+        let js = include_str!("surface.js");
+        self.cdp
+            .command("Network.setBypassServiceWorker", json!({"bypass":true}))
+            .await?;
+        let observed = self
+            .cdp
+            .evaluate(&format!("{js}({})", json!(snapshot)))
+            .await;
+        self.cdp
+            .command("Network.setBypassServiceWorker", json!({"bypass":false}))
+            .await?;
+        #[derive(serde::Deserialize)]
+        struct Dom {
+            nodes: Vec<af_journey_runner::ui_core::SemanticNode>,
+            secrets: Vec<String>,
+        }
+        let observed = observed?;
+        if observed["pageStatus"].is_number() {
+            return Err(QaError::new(
+                hyper::StatusCode::UNPROCESSABLE_ENTITY,
+                "qa_page_status",
+                "Live page returned an error",
+            ));
+        }
+        if observed["overBudget"] == true {
+            return Err(QaError::invalid("surface node limit"));
+        }
+        let mut dom: Dom =
+            serde_json::from_value(observed).map_err(|_| QaError::browser("Invalid live DOM"))?;
+        self.redactor
+            .observe(&mut dom.nodes, dom.secrets)
+            .map_err(QaError::browser)?;
+        Ok(json!({"snapshot":snapshot,"nodes":dom.nodes}))
+    }
+
+    pub async fn surface_action(&mut self, body: &Value) -> QaResult<Value> {
+        let snapshot = body["snapshot"]
+            .as_str()
+            .ok_or_else(|| QaError::invalid("Missing snapshot"))?;
+        let index = body["index"]
+            .as_u64()
+            .ok_or_else(|| QaError::invalid("Missing index"))?;
+        let action: af_journey_runner::ui_core::Action =
+            serde_json::from_value(body["action"].clone())
+                .map_err(|_| QaError::invalid("Invalid surface action"))?;
+        if !self.redactor.permits(&action) {
+            return Ok(json!({"applied":false}));
+        }
+        let js = include_str!("surface_action.js");
+        let key = match &action {
+            af_journey_runner::ui_core::Action::Press { key } => {
+                Some(Key::parse(if key == "Space" { " " } else { key })?)
+            }
+            _ => None,
+        };
+        let applied = self
+            .cdp
+            .evaluate(&format!(
+                "{js}({},{index},{})",
+                json!(snapshot),
+                json!(action)
+            ))
+            .await?;
+        if applied != true {
+            return Ok(json!({"applied":false}));
+        }
+        if let Some(key) = key {
+            key.dispatch(&self.cdp).await?;
+        }
+        Ok(json!({"applied":true}))
     }
 
     pub async fn screenshot(&mut self) -> QaResult<Vec<u8>> {

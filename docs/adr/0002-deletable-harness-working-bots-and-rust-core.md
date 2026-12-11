@@ -34,6 +34,7 @@ Phase 5(`design/SPEC/P5-DELETABLE-HARNESS-RUST.md`) 구현에 앞서 Fable 5.2 �
 - **신뢰된 내장 확장 경계 (Class B → `NoStaticExtensionImport` 영구 가드 유지):** `extensions/ext-mcp-{tasks,skills,files}/` 폴더 삭제 후에도 코어(`app/`, `server-rs/`)가 `ext-mcp-*`를 정적 import/require/`mod` 하지 못하도록 `NoStaticExtensionImport` 영구 가드는 `af-adr-lint`에 그대로 유지한다. `From a link` 및 가져온 스킬은 절대 실행 코드로 로드하지 않고 데이터로만 처리한다.
 
 ### 2.3 Ship & Unship 적합성 (삭제를 전제한 설계)
+- **QA 재생과 MCP 어댑터 (#754).** 화면 관측, 대상 찾기, 결과 검증과 기록 재생은 `af-journey-runner`가 맡는다(Class A). 세션별 `afdesk_qa` 연결은 `server-rs/crates/af-desk-server/src/qa_mcp.rs`와 그 하위 모듈(Class B)에 둔다. 세 프로바이더는 세션의 쓰기 권한이 허용할 때 같은 `af-desk-server qa-mcp` 프로세스에 표준 입출력으로 연결한다. `AFDESK_QA_MCP_OFF=1` 또는 `AFDESK_B_OFF=1`이면 이 연결을 끈다. **삭제 조건(Unship Trigger)** 세 프로바이더가 같은 `journey.v1`을 직접 기록하고 실행하며 재생 검사에 통과하면 `qa_mcp`와 연결 코드를 함께 삭제한다. 삭제 후에는 저장한 여정을 `--strict-replay`로 검증한다.
 - CLI(`app/apps/cli/scripts/copy-assets.mjs`)와 Desktop(`app/apps/desktop/scripts/copy-assets.mjs`) 패키징 모두에 `af-provider-exec`와 `extensions/ext-mcp-*`를 포함한다.
 - Unship 적합성 시험은 반드시 **패키징 상태에서 native + 3개 shim이 각각 실제 호출되는 기준선**을 먼저 증명한 뒤, 임시 사본에서 각 폴더 개별 삭제 3회 + 전체 삭제 1회(총 4회)마다 frozen install·build·start·call·restart를 검증한다.
 - `ShimRegistry`는 노출(`evaluations`), 네이티브 우회(`bypassed`), shim 발동(`firings`)을 **완전한 일별 버킷** 단위로 집계하며, 연속 N일 동안 유효 노출 하에 `firings == 0`일 때만 사람 승인 삭제 후보로 제안한다.

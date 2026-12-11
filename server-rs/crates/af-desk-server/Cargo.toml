@@ -13,6 +13,7 @@ test-support = []
 skills-sync = ["dep:af-skills-sync"]
 
 [dependencies]
+af-journey-runner = { path = "../af-journey-runner" }
 af-review-gate = { path = "../af-review-gate" }
 af-policy = { path = "../af-policy" }
 af-adr-lint = { path = "../af-adr-lint" }

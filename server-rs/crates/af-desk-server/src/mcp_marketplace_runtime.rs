@@ -2633,7 +2633,7 @@ fn is_protected_external_env_key(key: &str) -> bool {
 fn is_reserved_internal_mcp_server_name(name: &str) -> bool {
     matches!(
         name,
-        "afdesk" | "afdesk_ro" | "afdesk_work_items" | "af_skills"
+        "afdesk" | "afdesk_ro" | "afdesk_work_items" | "af_skills" | crate::qa_mcp::NAME
     )
 }
 
@@ -3003,7 +3003,7 @@ pub async fn maybe_prepare_external_mcp_installs_with_class_b_off(
     let installs = crate::routes_batch1::run_db(db, |d| d.list_mcp_installs())
         .await
         .ok()?;
-    let servers = build_external_mcp_servers_from_installs_with_class_b_off(
+    let mut servers = build_external_mcp_servers_from_installs_with_class_b_off(
         &installs,
         vault.as_deref(),
         scope.provider,
@@ -3012,6 +3012,7 @@ pub async fn maybe_prepare_external_mcp_installs_with_class_b_off(
         scope.bot_id,
         class_b_off,
     );
+    servers.extend(crate::qa_mcp::attachment(&scope, class_b_off));
     if servers.is_empty() {
         return None;
     }

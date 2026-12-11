@@ -56,6 +56,7 @@ fn ensure_paths() -> RunnerPaths {
         server_bin,
         runner_bin,
         migrations_dir,
+        ui_cache_dir: None,
         fixtures_dir,
     }
 }
@@ -82,6 +83,33 @@ async fn schema_template_and_smoke_journey_execute_end_to_end() {
         (rep.id.as_str(), rep.steps_executed, rep.invocations),
         ("S01-runner-self-check", 5, 3)
     );
+}
+
+#[tokio::test]
+async fn normal_t0_api_step_requires_its_ui_cache_entry() {
+    let mut step = json!({"id":"s","tier":"T0","actor":"client","intent":"read","ui":{"surface":"settings","action":"read"}});
+    let spec = |step: &Value| {
+        parse_and_validate_journey(&json!({"schemaVersion":1,"id":"Q1","title":"UI","category":"smoke","ciBucket":"ci1","tiers":["T0_fake"],"steps":[step]}).to_string())
+    };
+    assert!(spec(&step).is_err());
+    step["api"] = json!({"method":"GET","path":"/api/health","expectStatus":200});
+    assert!(spec(&step).is_ok());
+    step["ui"] =
+        json!({"lease_id":"lease-1","commit_sha":"a".repeat(40),"cache_sha256":"0".repeat(64)});
+    let paths = ensure_paths();
+    let err = run_journey_t0_classified(&spec(&step).unwrap(), &paths)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, JourneyError::Harness(message) if message == "UI_CACHE_MISS"));
+    for (key, value) in [
+        ("lease_id", ""),
+        ("commit_sha", "bogus"),
+        ("cache_sha256", &"A".repeat(64)),
+    ] {
+        let mut invalid = step.clone();
+        invalid["ui"][key] = json!(value);
+        assert!(spec(&invalid).unwrap_err().contains(key));
+    }
 }
 
 #[test]
@@ -967,4 +995,212 @@ async fn mobile_actor_provisions_cds_token_and_enforces_scope_end_to_end() {
         .await
         .expect("mobile actor journey");
     assert_eq!(rep.steps_executed, 5);
+}
+
+#[test]
+fn ui_log_cursor_survives_eviction_and_multibyte_truncation() {
+    use af_journey_runner::ui_core::LogRing;
+
+    let mut logs = LogRing::default();
+    for i in 1..=5002 {
+        logs.append(&format!("line {i}"));
+    }
+    let first = logs.select(0, Some("line 3"), 1);
+    assert_eq!(first.dropped, 2);
+    assert_eq!(first.lines[0].seq, 3);
+    assert_eq!(first.cursor, 3);
+    assert!(first.more);
+    logs.append(&"한".repeat(1000));
+    let last = logs.select(5002, None, 1);
+    assert_eq!(last.lines[0].text.len(), 1998);
+    assert_eq!(last.cursor, 5003);
+    assert!(!last.more);
+}
+
+#[test]
+fn ui_relocation_tiers_and_ambiguous_twins() {
+    use af_journey_runner::ui_core::{
+        RelocationError, SemanticNode, Tier, TraceTargetDescriptor, relocate_target,
+    };
+
+    let node = |id: &str, label: &str| -> SemanticNode {
+        serde_json::from_value(serde_json::json!({
+            "surface":"web", "kind":"button", "testId":id, "label":label, "container":"rows"
+        }))
+        .unwrap()
+    };
+    let original = node("row-123e4567-e89b-12d3-a456-426614174000-delete", "Delete");
+    let target = TraceTargetDescriptor::from_nodes(std::slice::from_ref(&original), 0).unwrap();
+    assert_eq!(
+        relocate_target(&target, std::slice::from_ref(&original)),
+        Ok((0, Tier::Strict))
+    );
+    let changed = node("new-delete", "Delete");
+    assert_eq!(
+        relocate_target(&target, std::slice::from_ref(&changed)),
+        Ok((0, Tier::Semantic))
+    );
+    assert_eq!(
+        relocate_target(&target, &[changed.clone(), changed]),
+        Err(RelocationError::TargetAmbiguous { count: 2 })
+    );
+    let repeated = |first: &str, second: &str| [node(first, "Delete"), node(second, "Delete")];
+    let old = repeated(
+        "row-12345678-e89b-12d3-a456-426614174000-delete",
+        "row-23456789-e89b-12d3-a456-426614174000-delete",
+    );
+    let new = repeated(
+        "row-34567890-e89b-12d3-a456-426614174000-delete",
+        "row-45678901-e89b-12d3-a456-426614174000-delete",
+    );
+    let second = TraceTargetDescriptor::from_nodes(&old, 1).unwrap();
+    assert_eq!(relocate_target(&second, &new), Ok((1, Tier::Shape)));
+    let reshaped = node("row-55555555-e89b-12d3-a456-426614174001-delete", "Remove");
+    assert_eq!(relocate_target(&target, &[reshaped]), Ok((0, Tier::Shape)));
+    assert_eq!(
+        relocate_target(&target, &[]),
+        Err(RelocationError::TargetNotFound)
+    );
+    assert_eq!(
+        relocate_target(&target, &[original.clone(), original]),
+        Err(RelocationError::TargetAmbiguous { count: 2 })
+    );
+}
+
+#[test]
+fn semantic_delta_separates_motion_and_verifies_both_anchor_sets() {
+    use af_journey_runner::ui_core::{
+        SemanticNode, compute_delta_anchors, semantic_diff, verify_delta_anchors,
+    };
+    let node = |id: &str, kind: &str, text: &str, x: i32| -> SemanticNode {
+        serde_json::from_value(serde_json::json!({
+            "surface":"web","kind":kind,"testId":id,"text":text,"bounds":[x,1,10,12]
+        }))
+        .unwrap()
+    };
+    let start = vec![
+        node("move", "button", "Save", 0),
+        node("spinner", "status", "Waiting", 0),
+        node("field", "textbox", "Draft", 0),
+    ];
+    let end = vec![
+        node("move", "button", "Save", 20),
+        node("complete", "alert", "Done", 0),
+        node("field", "textbox", "Saved", 0),
+    ];
+    let diff = semantic_diff(&start, &end);
+    assert_eq!(diff.added, [1]);
+    assert_eq!(diff.removed, [1]);
+    assert_eq!(diff.moved, [(0, 0)]);
+    assert_eq!(diff.changed, [(2, 2)]);
+    let anchors = compute_delta_anchors(&start, &end).unwrap();
+    assert_eq!(anchors.end_anchors[0].target.kind, "alert");
+    assert_eq!(anchors.gone_anchors.len(), 1);
+    assert!(verify_delta_anchors(&anchors, &end).is_ok());
+    assert!(verify_delta_anchors(&anchors, &start).is_err());
+    let mut still_waiting = end.clone();
+    still_waiting.push(start[1].clone());
+    assert!(verify_delta_anchors(&anchors, &still_waiting).is_err());
+}
+
+#[test]
+fn fixture_driver_changes_only_the_target_and_checks_input() {
+    use af_journey_runner::ui_core::{Action, SemanticNode, SnapshotFixtureDriver};
+    let nodes: Vec<SemanticNode> = serde_json::from_value(serde_json::json!([
+        {"surface":"web","kind":"textbox","testId":"query"},
+        {"surface":"web","kind":"checkbox","checked":false,"testId":"enabled"},
+        {"surface":"web","kind":"button","disabled":true,"testId":"locked"}
+    ]))
+    .unwrap();
+    let mut driver = SnapshotFixtureDriver::new(nodes);
+    driver
+        .act(
+            0,
+            &Action::Fill {
+                value: "query".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(driver.nodes()[0].value, "query");
+    driver.act(1, &Action::Tap).unwrap();
+    assert_eq!(driver.nodes()[1].checked, Some(true));
+    assert!(!driver.nodes()[0].focused);
+    assert!(driver.act(2, &Action::Tap).is_err());
+    assert!(
+        driver
+            .act(
+                1,
+                &Action::Fill {
+                    value: "ignored".into()
+                }
+            )
+            .is_err()
+    );
+    assert!(
+        driver
+            .act(
+                1,
+                &Action::Press {
+                    key: "unsupported".into()
+                }
+            )
+            .is_err()
+    );
+    assert!(driver.nodes()[1].focused);
+}
+
+#[test]
+fn dom_snapshot_uses_accessible_labels_and_html_control_state() {
+    use af_journey_runner::ui_core::nodes_from_dom;
+    let tree = serde_json::json!({"root":{"nodeName":"#document","nodeType":9,"children":[
+        {"nodeType":1,"nodeName":"FORM","attributes":["id","settings"],"children":[
+            {"nodeType":1,"nodeName":"LABEL","attributes":["for","pwd"],"children":[{"nodeType":3,"nodeName":"#text","nodeValue":"Password"}]},
+            {"nodeType":1,"nodeName":"INPUT","attributes":["id","pwd","type","password","data-testid","pwd","value","sample"]},
+            {"nodeType":1,"nodeName":"BUTTON","attributes":["data-testid","save","disabled",""],"children":[{"nodeType":3,"nodeName":"#text","nodeValue":"Save"}]}
+        ]}
+    ]}});
+    let nodes = nodes_from_dom(&tree).unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert!(nodes[0].secure);
+    assert_eq!(nodes[0].label, "Password");
+    assert_eq!(nodes[0].container.as_deref(), Some("settings"));
+    assert_eq!(nodes[1].label, "Save");
+    assert!(nodes[1].disabled);
+}
+
+#[test]
+fn absence_assertion_rejects_ambiguous_twins_and_checks_exact_text() {
+    use af_journey_runner::ui_core::{SemanticNode, TraceTargetDescriptor, UiAssertion};
+    let node: SemanticNode = serde_json::from_value(serde_json::json!({
+        "surface":"gpui","role":"status","label":"Result","text":"Saved"
+    }))
+    .unwrap();
+    let unique = std::slice::from_ref(&node);
+    let target = TraceTargetDescriptor::from_nodes(unique, 0).unwrap();
+    let missing = UiAssertion::NotExists {
+        target: target.clone(),
+    };
+    assert!(missing.verify(&[]).is_ok());
+    assert!(
+        missing
+            .verify(&[node.clone(), node.clone()])
+            .unwrap_err()
+            .contains("TargetAmbiguous")
+    );
+    assert!(
+        UiAssertion::TextEquals {
+            target: target.clone(),
+            text: "Saved".to_string()
+        }
+        .verify(unique)
+        .is_ok()
+    );
+    assert!(
+        UiAssertion::TextEquals {
+            target,
+            text: "Save".to_string()
+        }
+        .verify(unique)
+        .is_err()
+    );
 }

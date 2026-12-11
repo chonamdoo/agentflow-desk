@@ -67,6 +67,7 @@ pub struct RunnerPaths {
     pub runner_bin: PathBuf,
     pub migrations_dir: PathBuf,
     pub fixtures_dir: Option<PathBuf>,
+    pub ui_cache_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1605,6 +1606,7 @@ pub fn resolve_default_paths(
         runner_bin,
         migrations_dir,
         fixtures_dir: None,
+        ui_cache_dir: None,
     })
 }
 

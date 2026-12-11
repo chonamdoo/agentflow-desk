@@ -1241,6 +1241,28 @@ pub async fn run_journey_t0_classified(
                 message,
             };
             executed += 1;
+            if let Some(crate::schema::UiStep::Cached(cached)) = &step.ui {
+                use crate::ui_core::{LiveSurfaceDriver, ReplayError};
+                let session = cached.session_id.as_deref().map(|id| subst_str(id, &vars));
+                let mut driver = LiveSurfaceDriver::new(
+                    Some(&sb.base_url),
+                    session.as_deref(),
+                    Some(crate::sandbox::SANDBOX_TOKEN.into()),
+                );
+                cached
+                    .run(
+                        paths
+                            .ui_cache_dir
+                            .as_deref()
+                            .unwrap_or(Path::new(".e2e/cache")),
+                        &mut driver,
+                    )
+                    .await
+                    .map_err(|e| match e {
+                        ReplayError::Harness(message) => JourneyError::Harness(message),
+                        ReplayError::Assertion(message) => step_assert(message),
+                    })?;
+            }
             if let Some(fc) = &step.fake_control {
                 apply_fake_control(&step.id, &sb, fc, &mut vars, &jvars)
                     .map_err(JourneyError::Harness)?;

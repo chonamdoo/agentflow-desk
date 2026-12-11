@@ -7,4 +7,5 @@ pub mod runner;
 pub mod sandbox;
 pub mod schema;
 pub mod self_test;
+pub mod ui_core;
 pub mod ws_db;
