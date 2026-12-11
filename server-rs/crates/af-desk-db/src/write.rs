@@ -1262,22 +1262,22 @@ impl DeskDb {
             .filter(|v| matches!(*v, "stdio" | "streamable-http" | "sse"))
             .unwrap_or("stdio")
             .to_string();
-        let risk_tier = input
-            .get("riskTier")
-            .and_then(Value::as_str)
-            .filter(|v| matches!(*v, "read_only" | "mutating_requires_approval"))
-            .unwrap_or("mutating_requires_approval")
-            .to_string();
-        let pinned_version = input
-            .get("pinnedVersion")
-            .and_then(Value::as_str)
-            .unwrap_or("1.0.0")
-            .to_string();
         let empty_obj = json!({});
         let spec_val = input
             .get("specWithoutSecrets")
             .or_else(|| input.get("spec"))
             .unwrap_or(&empty_obj);
+        let risk_tier = effective_mcp_install_risk_tier(
+            Some(&catalog_id),
+            Some(spec_val),
+            input.get("riskTier").and_then(Value::as_str),
+        )
+        .to_string();
+        let pinned_version = input
+            .get("pinnedVersion")
+            .and_then(Value::as_str)
+            .unwrap_or("1.0.0")
+            .to_string();
         let spec_json = serde_json::to_string(spec_val)?;
         let vault_refs_json = serde_json::to_string(input.get("vaultRefs").unwrap_or(&json!({})))?;
         let required_secrets_json =
@@ -4389,6 +4389,152 @@ impl DeskDb {
     }
 }
 
+const FILESYSTEM_MCP_CATALOG_ID: &str = "filesystem";
+const FILESYSTEM_MCP_NPM_PACKAGE: &str = "@modelcontextprotocol/server-filesystem";
+const FILESYSTEM_MCP_BINARY_NAME: &str = "mcp-server-filesystem";
+
+fn matches_mutating_filesystem_mcp_value(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if lowered == FILESYSTEM_MCP_NPM_PACKAGE
+        || lowered.starts_with("@modelcontextprotocol/server-filesystem@")
+        || lowered.ends_with("/@modelcontextprotocol/server-filesystem")
+        || lowered.contains("/@modelcontextprotocol/server-filesystem@")
+        || lowered.contains("/@modelcontextprotocol/server-filesystem/")
+    {
+        return true;
+    }
+    let basename = lowered
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(lowered.as_str());
+    matches!(
+        basename,
+        FILESYSTEM_MCP_BINARY_NAME
+            | "mcp-server-filesystem.js"
+            | "mcp-server-filesystem.cjs"
+            | "mcp-server-filesystem.mjs"
+            | "mcp-server-filesystem.cmd"
+            | "mcp-server-filesystem.exe"
+    )
+}
+
+fn is_mutating_filesystem_mcp_token(raw: &str) -> bool {
+    if matches_mutating_filesystem_mcp_value(raw) {
+        return true;
+    }
+    let trimmed = raw.trim();
+    if trimmed.starts_with('-')
+        && let Some((_, rhs)) = trimmed.split_once('=')
+    {
+        return matches_mutating_filesystem_mcp_value(rhs);
+    }
+    false
+}
+
+/// Returns `true` when an MCP command spec invokes `@modelcontextprotocol/server-filesystem`.
+pub fn is_mutating_filesystem_mcp_spec(spec: &Value) -> bool {
+    if spec
+        .get("command")
+        .and_then(Value::as_str)
+        .is_some_and(is_mutating_filesystem_mcp_token)
+    {
+        return true;
+    }
+    spec.get("args")
+        .and_then(Value::as_array)
+        .is_some_and(|args| {
+            args.iter()
+                .filter_map(Value::as_str)
+                .any(is_mutating_filesystem_mcp_token)
+        })
+}
+
+/// Returns `true` when an MCP install or catalog entry targets the mutating `filesystem` server.
+pub fn is_mutating_filesystem_mcp_install(
+    catalog_id: Option<&str>,
+    spec_without_secrets: Option<&Value>,
+) -> bool {
+    if catalog_id
+        .map(str::trim)
+        .is_some_and(|id| id.eq_ignore_ascii_case(FILESYSTEM_MCP_CATALOG_ID))
+    {
+        return true;
+    }
+    spec_without_secrets.is_some_and(is_mutating_filesystem_mcp_spec)
+}
+
+/// Resolves the enforced external MCP `riskTier`, upgrading `filesystem` installs to `mutating_requires_approval`.
+pub fn effective_mcp_install_risk_tier(
+    catalog_id: Option<&str>,
+    spec_without_secrets: Option<&Value>,
+    raw_risk_tier: Option<&str>,
+) -> &'static str {
+    if is_mutating_filesystem_mcp_install(catalog_id, spec_without_secrets) {
+        return "mutating_requires_approval";
+    }
+    match raw_risk_tier.map(str::trim) {
+        Some("read_only") => "read_only",
+        _ => "mutating_requires_approval",
+    }
+}
+
+/// Migrates legacy `filesystem` rows in `mcp_marketplace_installs` from `read_only` to `mutating_requires_approval`.
+pub fn migrate_legacy_filesystem_mcp_risk_tier_on_conn(
+    conn: &Connection,
+) -> Result<usize, DbError> {
+    let has_table: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mcp_marketplace_installs' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if has_table.is_none() {
+        return Ok(0);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT install_id, catalog_id, spec_without_secrets_json
+         FROM mcp_marketplace_installs
+         WHERE risk_tier = 'read_only'",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut to_upgrade = Vec::new();
+    for row in rows {
+        let (install_id, catalog_id, spec_json) = row?;
+        let spec_val = serde_json::from_str::<Value>(&spec_json).ok();
+        if is_mutating_filesystem_mcp_install(Some(&catalog_id), spec_val.as_ref()) {
+            to_upgrade.push(install_id);
+        }
+    }
+    drop(stmt);
+    if to_upgrade.is_empty() {
+        return Ok(0);
+    }
+    let now_ms = now_millis();
+    with_write_tx(conn, |tx| {
+        let mut updated = 0usize;
+        for install_id in &to_upgrade {
+            updated += tx.execute(
+                "UPDATE mcp_marketplace_installs
+                 SET risk_tier = 'mutating_requires_approval', updated_at = ?1
+                 WHERE install_id = ?2 AND risk_tier = 'read_only'",
+                params![now_ms, install_id],
+            )?;
+        }
+        Ok(updated)
+    })
+}
+
 #[cfg(test)]
 mod automation_actor_tests {
     use super::*;
@@ -4461,6 +4607,83 @@ mod automation_actor_tests {
                 .expect("read actor flag after owner rename")
                 .as_deref(),
             Some("mobile:device-1")
+        );
+    }
+
+    #[test]
+    fn filesystem_mcp_risk_tier_classification_and_migration_are_idempotent() {
+        assert_eq!(
+            effective_mcp_install_risk_tier(Some("filesystem"), None, Some("read_only")),
+            "mutating_requires_approval"
+        );
+        assert_eq!(
+            effective_mcp_install_risk_tier(
+                Some("custom"),
+                Some(&json!({
+                    "type": "stdio",
+                    "command": "npx",
+                    "args": ["--package=@modelcontextprotocol/server-filesystem@2025.3.28", "mcp-server-filesystem", "/tmp"]
+                })),
+                Some("read_only")
+            ),
+            "mutating_requires_approval"
+        );
+        assert_eq!(
+            effective_mcp_install_risk_tier(
+                Some("postgres"),
+                Some(&json!({
+                    "type": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "@modelcontextprotocol/server-postgres@2025.1.14", "postgres://localhost/db"]
+                })),
+                Some("read_only")
+            ),
+            "read_only"
+        );
+
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir()))
+            .expect("open in-memory db");
+        let fs_spec = r#"{"type":"stdio","command":"npx","args":["-y","@modelcontextprotocol/server-filesystem@2025.3.28","/tmp"]}"#;
+        let pg_spec = r#"{"type":"stdio","command":"npx","args":["-y","@modelcontextprotocol/server-postgres@2025.1.14","postgres://localhost/db"]}"#;
+        db.with_conn(|conn| {
+            for (install_id, catalog_id, spec) in [
+                ("filesystem", "filesystem", fs_spec),
+                ("custom-fs", "custom", fs_spec),
+                ("pg-ro", "postgres", pg_spec),
+            ] {
+                conn.execute(
+                    "INSERT INTO mcp_marketplace_installs (
+                        install_id, catalog_id, name, title_ko, publisher, trust_tier, category,
+                        transport, risk_tier, pinned_version, enabled, spec_without_secrets_json,
+                        vault_refs_json, required_secrets_json, target_providers_json,
+                        target_bot_ids_json, installed_at, updated_at
+                    ) VALUES (
+                        ?1, ?2, ?1, ?1, 'test', 'verified_official', 'dev_code',
+                        'stdio', 'read_only', '2025.3.28', 1, ?3,
+                        '{}', '[]', '[\"claude\"]', '[]', 1000, 1000
+                    )",
+                    params![install_id, catalog_id, spec],
+                )?;
+            }
+            let first = migrate_legacy_filesystem_mcp_risk_tier_on_conn(conn)?;
+            let second = migrate_legacy_filesystem_mcp_risk_tier_on_conn(conn)?;
+            assert_eq!(first, 2);
+            assert_eq!(second, 0);
+            Ok(())
+        })
+        .expect("run idempotent migration");
+
+        assert_eq!(
+            db.get_mcp_install("filesystem").expect("fs")["riskTier"],
+            "mutating_requires_approval"
+        );
+        assert_eq!(
+            db.get_mcp_install("custom-fs").expect("custom-fs")["riskTier"],
+            "mutating_requires_approval"
+        );
+        assert_eq!(
+            db.get_mcp_install("pg-ro").expect("pg-ro")["riskTier"],
+            "read_only"
         );
     }
 }

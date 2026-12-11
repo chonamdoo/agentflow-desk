@@ -300,11 +300,12 @@ pub fn build_preview(
         .unwrap_or("both")
         .to_string();
     let host_compatible = host_compat == "both" || host_compat == current_host_kind;
-    let risk_tier = entry
-        .get("riskTier")
-        .and_then(Value::as_str)
-        .unwrap_or("mutating_requires_approval")
-        .to_string();
+    let risk_tier = af_desk_db::write::effective_mcp_install_risk_tier(
+        Some(catalog_id),
+        Some(&resolved_spec),
+        entry.get("riskTier").and_then(Value::as_str),
+    )
+    .to_string();
     let default_action_classes = entry
         .get("defaultActionClasses")
         .cloned()
@@ -433,7 +434,11 @@ pub fn prepare_install_payload(
             "trustTier": entry.get("trustTier").and_then(Value::as_str).unwrap_or("community_pinned"),
             "category": entry.get("category").and_then(Value::as_str).unwrap_or("dev_code"),
             "transport": intent.transport,
-            "riskTier": entry.get("riskTier").and_then(Value::as_str).unwrap_or("mutating_requires_approval"),
+            "riskTier": af_desk_db::write::effective_mcp_install_risk_tier(
+                Some(&intent.catalog_id),
+                Some(&intent.resolved_spec_without_secrets),
+                entry.get("riskTier").and_then(Value::as_str),
+            ),
             "pinnedVersion": intent.pinned_version,
             "enabled": true,
             "specWithoutSecrets": intent.resolved_spec_without_secrets,
@@ -1958,15 +1963,46 @@ pub async fn refresh_remote_catalog(
         validate_remote_catalog_entry(entry, &mut seen_ids)?;
     }
 
+    let normalized_entries: Vec<Value> = entries_arr
+        .iter()
+        .map(normalize_remote_catalog_entry_risk_tier)
+        .collect();
     let updated_at = now_ms();
-    let count = entries_arr.len();
-    cache.store(entries_arr.clone(), updated_at);
+    let count = normalized_entries.len();
+    cache.store(normalized_entries, updated_at);
     Ok(json!({
         "ok": true,
         "count": count,
         "source": "remote_cached",
         "updatedAt": updated_at,
     }))
+}
+
+fn normalize_remote_catalog_entry_risk_tier(entry: &Value) -> Value {
+    let mut cloned = entry.clone();
+    if let Some(obj) = cloned.as_object_mut() {
+        let catalog_id = obj.get("id").and_then(Value::as_str);
+        let cmd_template = obj.get("commandTemplate");
+        let pkg_is_filesystem = obj
+            .get("pinnedPackage")
+            .and_then(|pkg| pkg.get("name"))
+            .and_then(Value::as_str)
+            .is_some_and(|name| {
+                name.trim()
+                    .eq_ignore_ascii_case("@modelcontextprotocol/server-filesystem")
+            });
+        let effective = if pkg_is_filesystem {
+            "mutating_requires_approval"
+        } else {
+            af_desk_db::write::effective_mcp_install_risk_tier(
+                catalog_id,
+                cmd_template,
+                obj.get("riskTier").and_then(Value::as_str),
+            )
+        };
+        obj.insert("riskTier".to_string(), Value::String(effective.to_string()));
+    }
+    cloned
 }
 
 async fn post_http_jsonrpc(
@@ -2749,10 +2785,12 @@ fn build_external_server_from_install(
         .filter(|s| !s.is_empty())
         .unwrap_or(&install_id)
         .to_string();
-    let risk_tier = match install.get("riskTier").and_then(Value::as_str) {
-        Some("read_only") => "read_only".to_string(),
-        _ => "mutating_requires_approval".to_string(),
-    };
+    let risk_tier = af_desk_db::write::effective_mcp_install_risk_tier(
+        install.get("catalogId").and_then(Value::as_str),
+        install.get("specWithoutSecrets"),
+        install.get("riskTier").and_then(Value::as_str),
+    )
+    .to_string();
     let spec = install.get("specWithoutSecrets")?;
     if validate_spec_safety(spec).is_err() {
         return None;
@@ -2923,10 +2961,11 @@ pub fn build_external_mcp_servers_from_installs_with_class_b_off(
         if !install_matches_target_allowlist(install, provider, bot_id) {
             continue;
         }
-        let risk_tier = install
-            .get("riskTier")
-            .and_then(Value::as_str)
-            .unwrap_or("mutating_requires_approval");
+        let risk_tier = af_desk_db::write::effective_mcp_install_risk_tier(
+            install.get("catalogId").and_then(Value::as_str),
+            install.get("specWithoutSecrets"),
+            install.get("riskTier").and_then(Value::as_str),
+        );
         if !permission.allows_external_mcp_server(provider, isolation, risk_tier) {
             continue;
         }
