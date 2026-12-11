@@ -1,11 +1,18 @@
 import type { ItemOf, SetupCheck } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
+import * as setupFix from "@/components/setup/fix-dialog";
 import { ErrorCard } from "@/components/thread/cards/simple-cards";
+
+const Host =
+  ((setupFix as Record<string, unknown>).SetupFixDialogHost as (() => ReactNode) | undefined) ??
+  (() => null);
 
 const live = vi.hoisted(() => ({
   setupCalls: 0,
+  killed: 0,
   check: null as unknown,
   loginCommand: vi.fn(),
   recheck: vi.fn(),
@@ -32,11 +39,20 @@ const claudeCheck = (overrides: Partial<SetupCheck>): SetupCheck =>
 vi.mock("@/lib/api", () => ({
   useClient: () => ({ sendMessage: vi.fn(), loginCommand: live.loginCommand }),
 }));
-vi.mock("@/components/on-demand", () => ({
-  TerminalView: ({ command }: { command?: string }) => (
-    <div data-testid="terminal-command">{command}</div>
-  ),
-}));
+vi.mock("@/components/on-demand", async () => {
+  const { useEffect } = await import("react");
+  return {
+    TerminalView: ({ command }: { command?: string }) => {
+      useEffect(
+        () => () => {
+          live.killed += 1;
+        },
+        [],
+      );
+      return <div data-testid="terminal-command">{command}</div>;
+    },
+  };
+});
 vi.mock("@/lib/queries", () => ({
   useSession: () => ({ id: "s1", provider: "claude" }),
   useSetupStatus: () => {
@@ -53,13 +69,28 @@ const errorItem = (code: string, retryable: boolean): ItemOf<"error"> =>
     error: { code, message: `failed: ${code}`, retryable },
   }) as ItemOf<"error">;
 
+function Harness({
+  client,
+  code,
+  retryable,
+  showCard = true,
+}: {
+  client: QueryClient;
+  code: string;
+  retryable: boolean;
+  showCard?: boolean;
+}) {
+  return (
+    <QueryClientProvider client={client}>
+      {showCard && <ErrorCard item={errorItem(code, retryable)} sessionId="s1" />}
+      <Host />
+    </QueryClientProvider>
+  );
+}
+
 function renderCard(code: string, retryable: boolean) {
   live.setupCalls = 0;
-  return render(
-    <QueryClientProvider client={new QueryClient()}>
-      <ErrorCard item={errorItem(code, retryable)} sessionId="s1" />
-    </QueryClientProvider>,
-  );
+  return render(<Harness client={new QueryClient()} code={code} retryable={retryable} />);
 }
 
 describe("error card sign-in (#672 A3)", () => {
@@ -97,5 +128,25 @@ describe("error card sign-in (#672 A3)", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Done, re-check" }));
     expect(live.recheck).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the sign-in terminal running when the error card row unmounts", async () => {
+    live.check = claudeCheck({});
+    live.killed = 0;
+    live.recheck.mockReset();
+    const client = new QueryClient();
+    const view = render(<Harness client={client} code="auth_required" retryable={false} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await screen.findByRole("dialog");
+    view.rerender(
+      <Harness client={client} code="auth_required" retryable={false} showCard={false} />,
+    );
+    expect(screen.queryByRole("dialog")).not.toBeNull();
+    expect(live.killed).toBe(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Done, re-check" }));
+    expect(live.recheck).toHaveBeenCalledTimes(1);
+    expect(live.killed).toBe(1);
   });
 });
