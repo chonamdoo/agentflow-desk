@@ -11,7 +11,11 @@ use crate::submission::{
     FindingCloser, FindingOutcome, FindingRecord, FindingState, Lens, Severity, Verdict,
 };
 
-pub const MAX_REVIEW_ROUNDS: u8 = 3;
+pub use af_protocol::MAX_REVIEW_ROUNDS;
+
+pub fn next_review_round(prior_rounds: usize) -> Option<u8> {
+    (prior_rounds < usize::from(MAX_REVIEW_ROUNDS)).then(|| prior_rounds as u8 + 1)
+}
 pub const MAX_REJECTIONS_PER_ROUND: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,7 +298,7 @@ pub fn apply_round_event(
                 });
             }
 
-            if state.opened_rounds >= MAX_REVIEW_ROUNDS || state.round >= MAX_REVIEW_ROUNDS {
+            if next_review_round(usize::from(state.opened_rounds.max(state.round))).is_none() {
                 next.stage = RoundStage::NeedsHuman;
                 next.manifest_head_sha = None;
                 next.accepted_head_sha = None;

@@ -115,6 +115,7 @@ impl DerivedHarness {
         let script = format!(
             r#"#!/bin/sh
 set -eu
+printf '%s\n' "$@" >> "{root_str}/provider-args"
 last=""
 for arg do last="$arg"; done
 case "$last" in
@@ -287,6 +288,27 @@ async fn checkpoints_restore_handoff_and_review_real_server_journey() {
         .expect("project id")
         .to_string();
 
+    let project_state = format!("/api/projects/{project_id}/self-improvement");
+    let (st, _) = harness
+        .call(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({
+                "selfImprovement": {"enabled": true, "captureReviewLessons": true}
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    for n in 1..=4 {
+        let (st, _) = harness
+            .call(
+                Method::POST,
+                &format!("{project_state}/lessons"),
+                Some(json!({"text": format!("Check regression scenario {n}")})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+    }
     let (st, sess_resp) = harness
         .call(
             Method::POST,
@@ -317,6 +339,15 @@ async fn checkpoints_restore_handoff_and_review_real_server_journey() {
         .as_str()
         .expect("turn1 id")
         .to_string();
+
+    let delivered = fs::read_to_string(harness.root.join("provider-args")).expect("provider input");
+    assert!(
+        delivered.contains("[Project Learnings]")
+            && delivered.contains("Check regression scenario 4")
+    );
+    let (_, before) = harness.call(Method::GET, &project_state, None).await;
+    assert_eq!(before["slopMeter"]["recent7dLessonCount"], 4);
+    assert_eq!(before["slopMeter"]["tightenVerificationRecommended"], false);
 
     let (st, restore_t1) = harness
         .call(
@@ -397,6 +428,17 @@ async fn checkpoints_restore_handoff_and_review_real_server_journey() {
         fs::symlink_metadata(harness.repo_dir.join("added_symlink")).is_err(),
         "symlink added before turn 2 should be unlinked when restoring before turn 2"
     );
+    let (_, after) = harness.call(Method::GET, &project_state, None).await;
+    assert!(
+        after["lessons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|lesson| lesson["text"].as_str().unwrap().starts_with("[rollback]"))
+    );
+    assert!(after["slopMeter"]["activeLessonCount"].as_u64().unwrap() >= 5);
+    assert_eq!(after["slopMeter"]["tightenVerificationRecommended"], true);
+    assert_eq!(after["slopMeter"]["weeklyThreshold"], 5);
     let (st, hold_msg) = harness
         .call(
             Method::POST,
@@ -569,6 +611,140 @@ async fn checkpoints_restore_handoff_and_review_real_server_journey() {
     assert!(!review_wt_path.join("dirty_after_cp.txt").exists());
     assert!(!review_wt_path.join("added_after_t1.txt").exists());
 
+    let review_path = format!("/api/sessions/{sid}/review");
+    let mut previous_sha = String::new();
+    for round in 1..=3 {
+        if round == 2 {
+            let (st, _) = harness
+                .call(
+                    Method::POST,
+                    &format!("/api/sessions/{sid}/messages"),
+                    Some(json!({"text":"Validate revised source"})),
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK);
+            wait_for_session_idle(&harness, &sid).await;
+            wait_for_checkpoint_count(&harness, &sid, 5).await;
+        }
+        let request = || {
+            harness.call(
+                Method::POST,
+                &review_path,
+                Some(json!({"provider":"claude"})),
+            )
+        };
+        let rid = match round {
+            1 => review_id.clone(),
+            2 => {
+                let (status, result) = request().await;
+                assert_eq!(status, StatusCode::OK, "{result}");
+                result["sessionId"].as_str().unwrap().to_owned()
+            }
+            _ => {
+                let (first, second) = tokio::join!(request(), request());
+                let (accepted, blocked) = if first.0 == StatusCode::OK {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                assert_eq!(accepted.0, StatusCode::OK, "{}", accepted.1);
+                assert_eq!(blocked.0, StatusCode::CONFLICT, "{}", blocked.1);
+                assert_eq!(blocked.1["error"]["code"], "review_round_cap_reached");
+                accepted.1["sessionId"].as_str().unwrap().to_owned()
+            }
+        };
+        let settled = wait_for_session_idle(&harness, &rid).await;
+        let head = settled["forkedFrom"]["reviewedSha"].as_str().unwrap();
+        let snapshot = harness
+            .server()
+            .state()
+            .db
+            .as_ref()
+            .unwrap()
+            .load_derived_source_snapshot(&rid)
+            .unwrap();
+        let brief = snapshot
+            .root_items
+            .iter()
+            .find(|item| item["kind"] == "user_message")
+            .unwrap()["input"]["text"]
+            .as_str()
+            .unwrap();
+        for required in [
+            format!("Round {round} of 3").as_str(),
+            "BLOCKING: N | MAJOR: N | MINOR: N",
+            "VERDICT: APPROVE | REQUEST_CHANGES",
+            "[class:<name>]",
+        ] {
+            assert!(brief.contains(required), "{required} missing in {brief}");
+        }
+        if round >= 2 {
+            for required in [
+                "diff-only",
+                "Pre-existing",
+                "conformance ok",
+                "Do not repeat",
+                &format!("git diff {previous_sha} {head}"),
+            ] {
+                assert!(brief.contains(required), "{required} missing in {brief}");
+            }
+        }
+        if round == 2 {
+            assert_ne!(previous_sha, head);
+        }
+        previous_sha = head.to_owned();
+    }
+    let db = harness.server().state().db.clone().unwrap();
+    db.with_conn(|conn| Ok(conn.execute_batch("CREATE TEMP TRIGGER fail_review_ledger BEFORE INSERT ON self_improvement_proposals BEGIN SELECT RAISE(ABORT, 'capture failure'); END;")?)).unwrap();
+    let (status, cap) = harness
+        .call(
+            Method::POST,
+            &review_path,
+            Some(json!({"provider":"claude"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(cap["error"]["code"], "review_round_cap_reached");
+    assert_eq!(cap["error"]["ledgerWriteFailed"], true);
+    db.with_conn(|conn| Ok(conn.execute_batch("DROP TRIGGER fail_review_ledger")?))
+        .unwrap();
+    for _ in 0..2 {
+        let (status, cap) = harness
+            .call(
+                Method::POST,
+                &review_path,
+                Some(json!({"provider":"claude"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{cap}");
+        assert_eq!(cap["error"]["code"], "review_round_cap_reached");
+        assert_eq!(cap["error"]["roundCap"], 3);
+        assert_eq!(cap["error"]["stepBackRequired"], true);
+    }
+    let (_, ledger) = harness
+        .call(Method::GET, &format!("{project_state}/impossible"), None)
+        .await;
+    let proposals = ledger["proposals"].as_array().unwrap();
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0]["payload"]["sourceSessionId"], sid);
+    assert_eq!(
+        proposals[0]["payload"]["reasonCategory"],
+        "verification_gap"
+    );
+    assert_eq!(proposals[0]["payload"]["roundsAttempted"], 3);
+
+    db.with_conn(|conn| Ok(conn.execute_batch("CREATE TEMP TRIGGER fail_rollback_lesson BEFORE INSERT ON self_improvement_lessons BEGIN SELECT RAISE(ABORT, 'lesson failure'); END;")?)).unwrap();
+    fs::write(harness.repo_dir.join("capture_failure_case"), "discard me").unwrap();
+    let (st, restored) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            Some(json!({"index":0})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(restored["lessonCaptureFailed"], true);
+    assert!(!harness.repo_dir.join("capture_failure_case").exists());
     let (st, bad_promote) = harness
         .call(
             Method::POST,
@@ -983,5 +1159,71 @@ exit 1
     );
     assert!(!cp1_rv_wt.join("dirty_after_cp1.txt").exists());
 
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn disabled_class_b_omits_project_learnings_at_provider_entry() {
+    if std::env::var("AFDESK_B_OFF").as_deref() != Ok("1") {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "disabled_class_b_omits_project_learnings_at_provider_entry",
+                "--nocapture",
+            ])
+            .env("AFDESK_B_OFF", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let harness = DerivedHarness::start("class-b-off").await;
+    harness.install_provider(SupportedProvider::Codex);
+    init_git_repo(&harness.repo_dir);
+    let (st, project) = harness
+        .call(
+            Method::POST,
+            "/api/projects",
+            Some(json!({"name":"Disabled loop","path":harness.repo_dir})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pid = project["project"]["id"].as_str().unwrap();
+    let (st, _) = harness
+        .call(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({"selfImprovement":{"enabled":true,"captureReviewLessons":true}})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    harness
+        .server()
+        .state()
+        .db
+        .as_ref()
+        .unwrap()
+        .upsert_self_improvement_lesson(pid, "Previously saved sentinel lesson", None)
+        .unwrap();
+    let path = format!("/api/projects/{pid}/self-improvement/impossible");
+    let (st, err) = harness.call(Method::POST, &path, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["error"]["code"], "class_b_disabled");
+    let (st, err) = harness.call(Method::GET, &path, None).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["error"]["code"], "class_b_disabled");
+    let (st, session) = harness.call(Method::POST, "/api/sessions", Some(json!({"provider":"codex","projectId":pid,"role":"agent","purpose":"Verify disabled context","cwd":harness.repo_dir,"input":{"text":"Confirm delivery sentinel"}}))).await;
+    assert_eq!(st, StatusCode::CREATED, "{session}");
+    let settled = wait_for_session_idle(&harness, session["sessionId"].as_str().unwrap()).await;
+    assert_eq!(settled["status"], "idle");
+    let args = fs::read_to_string(harness.root.join("provider-args")).unwrap();
+    assert!(args.contains("Confirm delivery sentinel"));
+    assert!(
+        !args.contains("[Project Learnings]") && !args.contains("Previously saved sentinel lesson")
+    );
     harness.shutdown().await;
 }

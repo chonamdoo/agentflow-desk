@@ -53,7 +53,40 @@ fn collect_edited_paths_from_item(item: &Value, seen: &mut HashSet<String>, out:
     }
 }
 
+pub struct PriorSessionReview {
+    pub reviewed_sha: Option<String>,
+    pub summary: Option<String>,
+}
+
 impl DeskDb {
+    pub fn prior_session_reviews(
+        &self,
+        source_id: &str,
+    ) -> Result<Vec<PriorSessionReview>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT COALESCE(json_extract(s.forked_from, '$.reviewedSha'), c.commit_sha),
+                    (SELECT json_extract(i.data, '$.text') FROM items i
+                     WHERE i.session_id = s.id AND i.thread_id = s.root_thread_id
+                       AND json_extract(i.data, '$.kind') = 'assistant_message'
+                     ORDER BY i.position DESC LIMIT 1)
+                 FROM sessions s LEFT JOIN checkpoints c ON c.session_id = ?1
+                    AND c.idx = json_extract(s.forked_from, '$.checkpoint')
+                 WHERE json_valid(s.forked_from) AND json_extract(s.forked_from, '$.sessionId') = ?1
+                    AND json_extract(s.forked_from, '$.kind') = 'review'
+                 ORDER BY s.created_at, s.rowid LIMIT ?2",
+            )?;
+            Ok(stmt
+                .query_map(params![source_id, af_protocol::MAX_REVIEW_ROUNDS], |row| {
+                    Ok(PriorSessionReview {
+                        reviewed_sha: row.get(0)?,
+                        summary: row.get(1)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
     pub fn list_session_checkpoints(
         &self,
         session_id: &str,

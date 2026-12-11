@@ -4677,6 +4677,15 @@ async fn prepare_session_turn_context_with_options(
         TurnInstructions::empty()
     };
 
+    let base_instructions = if !has_resume
+        && let Some(pid) = session.project_id.as_deref()
+        && let Some(block) = crate::self_improvement::project_learnings(db, data_dir, pid).await
+    {
+        base_instructions.with_section(&block)
+    } else {
+        base_instructions
+    };
+
     let (effective_ts_level, effective_ts_note) =
         crate::agent_instructions::load_active_token_saver(
             data_dir,
