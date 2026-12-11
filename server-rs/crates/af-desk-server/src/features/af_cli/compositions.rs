@@ -23,7 +23,7 @@ use super::cli::{AfInvokeError, resolve_af_executable};
 
 const AF_COMPOSITION_MAX_BYTES: usize = 64 * 1024;
 const AF_DECL_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
-const CUSTOM_WORKFLOW_CAPABILITY: &str = "afdesk/5";
+pub const CUSTOM_WORKFLOW_CAPABILITY: &str = "afdesk/5";
 static COMP_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const BUILTIN_IDS: &[&str] = &[

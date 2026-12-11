@@ -153,6 +153,7 @@ SERVER_TEST_TARGETS=(
   "mcp_filesystem_risk_tier_e2e"
   "git_dir_isolation"
   "af_start_model_selection"
+  "pinned_af_capability_contract"
 )
 
 SERVER_LIB_TEST_FILTERS=(

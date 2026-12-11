@@ -929,7 +929,7 @@ pub(crate) fn build_af_op_argv(op: &str, body: &Value) -> AfOpArgvResult {
     build_af_op_argv_with_mode(op, body, StartModelMode::Passthrough)
 }
 
-pub(crate) fn build_screen_af_op_argv(
+pub fn build_screen_af_op_argv(
     op: &str,
     body: &Value,
     resolve: &dyn Fn(SupportedProvider, &str) -> Option<String>,

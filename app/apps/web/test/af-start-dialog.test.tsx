@@ -157,6 +157,44 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
     });
   });
 
+  it("hides custom start choices when the installed kit and machine lack afdesk/5", async () => {
+    const client = createMockClient();
+    const list = makeListResponse();
+    const selector = ".agent-flow/compositions/team-flow.yaml";
+    list.customs = [
+      {
+        ...list.builtins[0]!,
+        id: "team-flow",
+        label: "Team flow",
+        selector,
+        source: "custom",
+        relPath: selector,
+        readOnly: false,
+      },
+    ];
+    list.kit = {
+      ...list.kit,
+      capabilities: ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4"],
+      supportsCustomWorkflows: false,
+      differsFromMachine: false,
+    };
+    list.builtins[0] = { ...list.builtins[0]!, label: "Installed built-in" };
+    vi.spyOn(client, "listAfCompositions").mockResolvedValue(list);
+    renderWithClient(
+      <AfStartDialog
+        projectId="proj-1"
+        card={null}
+        busy={false}
+        onOpenChange={() => {}}
+        executeAf={vi.fn()}
+      />,
+      client,
+    );
+    await screen.findByRole("option", { name: /Installed built-in/ });
+    expect(screen.queryByRole("option", { name: "Team flow" })).toBeNull();
+    expect(screen.queryByTestId("af-start-flow-chip-team-flow")).toBeNull();
+  });
+
   it("renders structured 422 composition_invalid and 409 kit_too_old refusal banners with one-click actions", async () => {
     const projectState: AfProjectState = {
       id: "proj-1",
