@@ -649,10 +649,10 @@ async fn dc1_compaction_excludes_approval_and_run_messages_and_estop_guards_main
     let db_path = root.join("agentflow.db");
     let db = Arc::new(DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db"));
 
-    assert!(should_reseed_bot_resume(90_000, 200_000));
-    assert!(!should_reseed_bot_resume(89_999, 200_000));
-    assert!(should_reseed_bot_resume(64_000, 128_000));
-    assert!(!should_reseed_bot_resume(63_999, 128_000));
+    assert!(should_reseed_bot_resume(150_000, 200_000));
+    assert!(!should_reseed_bot_resume(149_999, 200_000));
+    assert!(should_reseed_bot_resume(96_000, 128_000));
+    assert!(!should_reseed_bot_resume(95_999, 128_000));
 
     db.create_bot(&json!({
         "botId": "bot-dc1",
@@ -744,7 +744,7 @@ async fn dc1_compaction_excludes_approval_and_run_messages_and_estop_guards_main
             conversation_id: "conv-dc1",
             before_seq: 26,
             incoming_resume_token: Some("resume-tok-old-123"),
-            last_input_tokens: 95_000,
+            last_input_tokens: 155_000,
             model_context_window: 200_000,
             estop_active: false,
         },

@@ -2,31 +2,30 @@
 
 use std::path::PathBuf;
 
-use af_desk_db::history_paging::{CONVERSATION_SUMMARY_MAX_BYTES, roll_checkpoint_summary};
-use af_desk_db::migrate::DeskDb;
-use af_desk_db::rusqlite::params;
-use af_desk_server::bot_chat_runner::{
-    BotResumeDecisionInput, compact_bot_conversation_checkpoint, resolve_bot_resume_decision,
-};
-use af_desk_server::prompt_compaction::{
-    BotCompactionRequest, CompactionEvalArtifacts, CompactionMessage, CompactionOptions,
-    CompactionRubricGroundTruth, CompactionToolEvent, FailureAnchorExpectation, LiveOpenItemRef,
-    OPEN_ITEMS_HEADER, SECTION_CONSTRAINTS_DECISIONS, SECTION_CURRENT_STATE_EVIDENCE,
-    SECTION_EARLIER_SUMMARY, SECTION_FILE_IDENTIFIER_ANCHORS, SECTION_GOAL,
-    SECTION_OPEN_RISKS_NEXT_STEPS, STRUCTURED_CHECKPOINT_FORMAT_VERSION,
-    UnverifiedCompletionExpectation, adjust_cutoff_for_tool_pair_boundary,
-    compact_bot_conversation_checkpoint_structured, compact_structured_checkpoint,
-    compact_structured_checkpoint_with_options, compute_static_prefix_sha256,
-    evaluate_compaction_rubric, parse_structured_checkpoint, parse_tool_events_json,
+use super::rubric::*;
+use super::{
+    BotCompactionRequest, CompactionMessage, CompactionOptions, CompactionToolEvent,
+    LiveOpenItemRef, OPEN_ITEMS_HEADER, SECTION_CONSTRAINTS_DECISIONS,
+    SECTION_CURRENT_STATE_EVIDENCE, SECTION_EARLIER_SUMMARY, SECTION_FILE_IDENTIFIER_ANCHORS,
+    SECTION_GOAL, SECTION_OPEN_RISKS_NEXT_STEPS, STRUCTURED_CHECKPOINT_FORMAT_VERSION,
+    adjust_cutoff_for_tool_pair_boundary, compact_bot_conversation_checkpoint_structured,
+    compact_structured_checkpoint, compact_structured_checkpoint_with_options,
+    compute_static_prefix_sha256, parse_structured_checkpoint, parse_tool_events_json,
     partition_messages_for_compaction, render_bot_checkpoint_handoff_prefix,
     render_handoff_summary_block,
 };
-use af_desk_server::providers::claude::ClaudeAdapter;
-use af_desk_server::providers::{
+use crate::bot_chat_runner::{
+    BotResumeDecisionInput, compact_bot_conversation_checkpoint, resolve_bot_resume_decision,
+};
+use crate::providers::claude::ClaudeAdapter;
+use crate::providers::{
     AccountRuntimeEnv, IsolationScope, ResolvedPermission, TurnInstructions, TurnLauncher,
     TurnRequest, TurnTransport,
 };
-use af_desk_server::session_runner::ToolProfile;
+use crate::session_runner::ToolProfile;
+use af_desk_db::history_paging::{CONVERSATION_SUMMARY_MAX_BYTES, roll_checkpoint_summary};
+use af_desk_db::migrate::DeskDb;
+use af_desk_db::rusqlite::params;
 use af_redact::{RedactedText, inspect_text_clean};
 use serde_json::json;
 
@@ -697,8 +696,7 @@ fn disable_to_fail_axis5_disabling_completion_guard_fails_rubric() {
     );
 }
 
-#[test]
-fn recent_window_and_no_checkpoint_open_items_render_in_handoff() {
+fn short_conversation_with_approval() -> DeskDb {
     let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
     db.create_bot(&json!({
         "botId": "bot-recent-open",
@@ -737,6 +735,56 @@ fn recent_window_and_no_checkpoint_open_items_render_in_handoff() {
     })
     .expect("seed short conversation");
 
+    db
+}
+
+#[test]
+fn class_b_off_preserves_resume_redaction_and_live_open_items() {
+    const CHILD: &str = "AFDESK_TEST_COMPACTION_BYPASS";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "prompt_compaction::tests::class_b_off_preserves_resume_redaction_and_live_open_items"])
+            .env(CHILD, "1")
+            .env("AFDESK_B_OFF", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let db = short_conversation_with_approval();
+    let input = BotResumeDecisionInput {
+        bot_id: "bot-recent-open",
+        conversation_id: "conv-short",
+        before_seq: 30,
+        incoming_resume_token: Some("resume"),
+        last_input_tokens: 180_000,
+        model_context_window: 200_000,
+        estop_active: false,
+    };
+    let decision = resolve_bot_resume_decision(&db, &input).unwrap();
+    assert_eq!(decision.effective_resume_token.as_deref(), Some("resume"));
+    let fresh = resolve_bot_resume_decision(
+        &db,
+        &BotResumeDecisionInput {
+            incoming_resume_token: None,
+            ..input
+        },
+    )
+    .unwrap();
+    assert!(
+        db.get_prompt_checkpoint("conversation", "conv-short")
+            .unwrap()
+            .is_none()
+    );
+    let handoff = fresh.handoff_context.unwrap();
+    assert!(handoff.contains(OPEN_ITEMS_HEADER) && handoff.contains("appr-recent-3"));
+    assert!(!handoff.contains("RECENT_APPROVAL_SECRET_BODY"));
+    assert!(inspect_text_clean(&handoff).is_ok());
+}
+
+#[test]
+fn recent_window_and_no_checkpoint_open_items_render_in_handoff() {
+    let db = short_conversation_with_approval();
     let decision = resolve_bot_resume_decision(
         &db,
         &BotResumeDecisionInput {
@@ -1221,7 +1269,7 @@ fn db_live_open_items_enforce_dc1_refresh_without_checkpoint_rewrite_and_honor_r
             conversation_id: "conv-tc",
             before_seq: 61,
             incoming_resume_token: Some("resume-old"),
-            last_input_tokens: 95_000,
+            last_input_tokens: 155_000,
             model_context_window: 200_000,
             estop_active: false,
         },

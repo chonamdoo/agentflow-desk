@@ -149,7 +149,7 @@
       "id": "r4-room-turn",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "룸 태그 경로 안내에 새 문구가 전달되고 옛 부정형 문장은 없다",
+      "intent": "룸 MCP 도구 안내에 새 문구가 전달되고 옛 부정형 문장은 없다",
       "api": {
         "method": "POST",
         "path": "/api/bots/rooms/r4-room/messages",
@@ -164,8 +164,8 @@
           "invocationOrder": 2,
           "provider": "claude",
           "instructionsContains": [
-            "Attach evidence to each claim; the host moves a claim without evidence to [미확인].",
-            "{\"kind\":\"conversation_ref\",\"quote\":\"...\"}"
+            "Every option in `propose_next_actions` should carry evidence-backed `impact`, `pros`, and `cons`",
+            "put anything you could not verify in `unverified`."
           ],
           "instructionsNotContains": [
             "Do not infer"

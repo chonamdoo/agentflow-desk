@@ -106,10 +106,11 @@ impl Fx {
         let m = af_desk_db::test_support::migrations_dir();
         DeskDb::open(&self.root.join("data/agentflow.db"), Some(&m)).expect("db")
     }
-    fn seed_sub(&self, p: &str) -> String {
+    async fn seed_sub(&self, p: &str) -> String {
         let k = "subscription_cli";
         let b = json!({"providerKind": p, "label": p, "authMode": k, "enabled": true});
-        let a = self.db().create_provider_account(&b).expect("acc");
+        let (status, a) = self.post("/api/provider-accounts", b).await;
+        assert_eq!(status, S::CREATED, "{a}");
         a["id"].as_str().expect("id").into()
     }
     fn seed_quota(&self, acc: &str, provider: &str, used_percent: Option<f64>) {
@@ -242,8 +243,9 @@ async fn wait_ws(ws: &mut WsConn, wanted: &str) -> Value {
 fn write_fake_cli(path: &Path) {
     fs::write(
         path,
-        r#"#!/bin/sh
+        concat!(r#"#!/bin/sh
 set -eu
+"#, include_str!("fixtures/room_native_tool.sh"), r#"
 root=${0%/*} ; count=0 ; mode="split"
 [ -f "$root/count" ] && read -r count < "$root/count"
 count=$((count + 1)) ; printf '%s\n' "$count" > "$root/count"
@@ -272,11 +274,15 @@ emit_vote() {
     *) printf '<triangulation_vote>{"optionId":"opt-2","reason":"Prefers opt-2","evidenceRefs":["file:src/target.rs:2"]}</triangulation_vote>' ;;
   esac
 }
+propose() {
+  native_tool propose_next_actions "$1"
+  printf '%s\n' '{"session_id":"c-prop","result":"Proposing."}'
+}
 if [ "$provider" = "claude" ]; then
   case "$prompt" in
-    *"PROPOSE_HIGH_STAKES_AUTO"*) printf '%s\n' '{"session_id":"c-prop","result":"Proposing.\n<action_proposal>{\"reason\":\"Ship\",\"prompt\":\"Select rollout\",\"options\":[{\"optionId\":\"opt-1\",\"actionKind\":\"start_coding_new_branch\",\"label\":\"Branch\",\"params\":{\"projectId\":\"proj-dc2\"},\"pros\":[{\"text\":\"Scoped\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/target.rs\",\"line\":2}]}]},{\"optionId\":\"opt-2\",\"actionKind\":\"dismiss\",\"label\":\"Hold\",\"params\":{\"projectId\":\"proj-dc2\"}}],\"recommendation\":{\"optionId\":\"opt-1\",\"reason\":\"SECRET_PROPOSER_ANCHOR_XYZ\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/target.rs\",\"line\":2}]},\"unverified\":[{\"text\":\"PROPOSER_UNV_LEAK_XYZ\",\"field\":\"recommendation\"}]}</action_proposal>\n<room_control action=\"complete\"/>"}' ;;
-    *"PROPOSE_LOW_STAKES_AUTO"*) printf '%s\n' '{"session_id":"c-low","result":"Low.\n<action_proposal>{\"reason\":\"Save\",\"prompt\":\"Save notes\",\"options\":[{\"optionId\":\"opt-1\",\"actionKind\":\"save_research_artifact\",\"label\":\"Save\",\"params\":{\"projectId\":\"proj-dc2\"}},{\"optionId\":\"opt-2\",\"actionKind\":\"dismiss\",\"label\":\"Hold\"}],\"recommendation\":{\"optionId\":\"opt-1\",\"reason\":\"SECRET_PROPOSER_ANCHOR_XYZ\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/target.rs\",\"line\":2}]}}</action_proposal>\n<room_control action=\"complete\"/>"}' ;;
-    *"PROPOSE_NO_REC_AUTO"*) printf '%s\n' '{"session_id":"c-nr","result":"No rec.\n<action_proposal>{\"reason\":\"No rec\",\"prompt\":\"Pick\",\"options\":[{\"optionId\":\"opt-1\",\"actionKind\":\"start_coding_new_branch\",\"label\":\"Start\",\"params\":{\"projectId\":\"proj-dc2\"}},{\"optionId\":\"opt-2\",\"actionKind\":\"dismiss\",\"label\":\"Hold\"}]}</action_proposal>\n<room_control action=\"complete\"/>"}' ;;
+    *"PROPOSE_HIGH_STAKES_AUTO"*) propose '{"reason":"Ship","prompt":"Select rollout","options":[{"optionId":"opt-1","actionKind":"start_coding_new_branch","label":"Branch","params":{"projectId":"proj-dc2"},"pros":[{"text":"Scoped","evidence":[{"kind":"file_line","path":"src/target.rs","line":2}]}]},{"optionId":"opt-2","actionKind":"dismiss","label":"Hold","params":{"projectId":"proj-dc2"}}],"recommendation":{"optionId":"opt-1","reason":"SECRET_PROPOSER_ANCHOR_XYZ","evidence":[{"kind":"file_line","path":"src/target.rs","line":2}]},"unverified":[{"text":"PROPOSER_UNV_LEAK_XYZ","field":"recommendation"}]}' ;;
+    *"PROPOSE_LOW_STAKES_AUTO"*) propose '{"reason":"Save","prompt":"Save notes","options":[{"optionId":"opt-1","actionKind":"save_research_artifact","label":"Save","params":{"projectId":"proj-dc2"}},{"optionId":"opt-2","actionKind":"dismiss","label":"Hold"}],"recommendation":{"optionId":"opt-1","reason":"SECRET_PROPOSER_ANCHOR_XYZ","evidence":[{"kind":"file_line","path":"src/target.rs","line":2}]}}' ;;
+    *"PROPOSE_NO_REC_AUTO"*) propose '{"reason":"No rec","prompt":"Pick","options":[{"optionId":"opt-1","actionKind":"start_coding_new_branch","label":"Start","params":{"projectId":"proj-dc2"}},{"optionId":"opt-2","actionKind":"dismiss","label":"Hold"}]}' ;;
     *) txt=$(emit_vote) ; esc=$(printf '%s' "$txt" | sed 's/\\/\\\\/g; s/"/\\"/g')
       printf '{"session_id":"c-v-%s","result":"%s"}\n' "$count" "$esc" ;;
   esac
@@ -316,7 +322,7 @@ else
       *'"method":"session/close"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ; exit 0 ;;
     esac
   done
-fi"#,
+fi"#),
     )
     .expect("cli");
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -325,7 +331,7 @@ fi"#,
 #[tokio::test]
 async fn room_auto_triangulation_split_quota_fail_closed_and_proposer_non_voting_e2e() {
     let fx = Fx::start().await;
-    let (_c, x) = (fx.seed_sub("claude"), fx.seed_sub("codex"));
+    let (_c, x) = (fx.seed_sub("claude").await, fx.seed_sub("codex").await);
     fx.seed_quota(&x, "codex", Some(30.0));
     let mut ws = fx.ws().await;
     let rooms = ["r-auto", "r-low", "r-norec", "r-quota"];
@@ -391,7 +397,7 @@ async fn room_auto_triangulation_split_quota_fail_closed_and_proposer_non_voting
 #[tokio::test]
 async fn manual_genui_single_sub_unknown_proposer_abstain_and_owner_guards_e2e() {
     let fx = Fx::start().await;
-    let c_id = fx.seed_sub("claude");
+    let c_id = fx.seed_sub("claude").await;
     fx.seed_quota(&c_id, "claude", Some(10.0));
     let mut ws = fx.ws().await;
     fx.setup_room("bot-g", "claude", &["r-single", "r-off"])
@@ -408,7 +414,7 @@ async fn manual_genui_single_sub_unknown_proposer_abstain_and_owner_guards_e2e()
     assert!(p_single.contains("skeptical refuter stance"));
     no_leak(&p_single);
 
-    let x_id = fx.seed_sub("codex");
+    let x_id = fx.seed_sub("codex").await;
     let cid_anon = fx.card("r-single", None, "Anon", Some("opt-1"), 60_000);
     let r_anon = ok_json(fx.tri_card("r-single", &cid_anon).await);
     assert_eq!(r_anon["triangulation"]["independence"], "same_provider");
@@ -518,7 +524,7 @@ async fn manual_genui_single_sub_unknown_proposer_abstain_and_owner_guards_e2e()
     fx.set_mode("split");
     let dis = json!({ "enabled": false });
     fx.db().update_provider_account(&x_id, &dis).expect("dis");
-    let _g = fx.seed_sub("agy");
+    let _g = fx.seed_sub("agy").await;
     let cid_mcp = mc("Evaluate https://example.com/spec");
     let agy_blocked = &ok_json(fx.tri_card("r-single", &cid_mcp).await)["triangulation"];
     assert!(

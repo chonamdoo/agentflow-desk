@@ -240,6 +240,7 @@ impl ProviderAdapter for CodexAdapter {
             startup_timeout: StartupTimeout::CodexAppServer,
         },
         capabilities: Capabilities {
+            room_routing: BotRouting::DeskMcpTools,
             bot_routing: BotRouting::ResponseTags,
             auto_fallback: true,
             auto_fallback_priority: Some(1),
@@ -318,6 +319,31 @@ impl PermissionMapping for CodexAdapter {
     fn permission_plan(&self, permission: ResolvedPermission) -> CodexPermissionPlan {
         self.permission_plan_for_scope(permission, IsolationScope::Session)
     }
+}
+
+pub(crate) fn attach_room_routing(
+    spawn: &mut ProcessSpec,
+    url: &str,
+    token_env: &str,
+    token: &str,
+    names: &[String],
+) {
+    let mut args = Vec::new();
+    append_codex_mcp_server_args(
+        &mut args,
+        &mut spawn.env,
+        "afdesk",
+        url,
+        token_env,
+        token,
+        names,
+    );
+    let index = spawn
+        .args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or_else(|| spawn.args.len().saturating_sub(1));
+    spawn.args.splice(index..index, args);
 }
 
 pub(crate) fn append_codex_mcp_server_args(
@@ -594,8 +620,8 @@ impl TurnLauncher for CodexAdapter {
         match request.isolation {
             IsolationScope::AfWorker => {}
             IsolationScope::Session => {
-                if request.permission.allows_session_work_items_mcp()
-                    && let Some(wi) = &request.session_work_items_mcp
+                if let Some(wi) = &request.session_work_items_mcp
+                    && (wi.is_report_only() || request.permission.allows_session_work_items_mcp())
                 {
                     append_codex_mcp_server_args(
                         &mut args,

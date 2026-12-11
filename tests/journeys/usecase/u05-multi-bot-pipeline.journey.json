@@ -15,7 +15,18 @@
         "provider": "claude",
         "promptContains": "U5_PIPELINE_SEED",
         "action": "ok",
-        "responseText": "U5_WRITER_OUT: Initial article drafted.\n<handoff to=\"u5-editor\" brief=\"U5_STAGE_1_DRAFT: Polish structure and clarity\"/>"
+        "responseText": "U5_WRITER_OUT: Initial article drafted.",
+        "mcpCalls": [
+          {
+            "server": "afdesk",
+            "tool": "room_route",
+            "arguments": {
+              "action": "handoff",
+              "to": "u5-editor",
+              "brief": "U5_STAGE_1_DRAFT: Polish structure and clarity"
+            }
+          }
+        ]
       },
       {
         "provider": "codex",

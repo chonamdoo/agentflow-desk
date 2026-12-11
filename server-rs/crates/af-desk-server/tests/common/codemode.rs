@@ -29,7 +29,7 @@ pub fn unique_temp_dir(label: &str) -> PathBuf {
 }
 
 pub fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../af-desk-db/migrations")
+    af_desk_db::test_support::migrations_dir()
 }
 
 pub struct ChildServer {

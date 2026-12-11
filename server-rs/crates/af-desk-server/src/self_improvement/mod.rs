@@ -1,3 +1,4 @@
+pub(crate) mod report_mcp;
 pub mod retro_proposals;
 
 use std::collections::{BTreeMap, HashMap};
@@ -360,6 +361,71 @@ pub const UNSHIP_TRIGGER: &str = "Remove the project learning, impossible-task c
 
 fn class_b_off() -> bool {
     std::env::var("AFDESK_B_OFF").is_ok_and(|value| value.trim() == "1")
+}
+
+pub(crate) const REPORT_HARNESS_ISSUE: &str = "report_harness_issue";
+
+pub(crate) fn harness_issue_descriptor() -> Value {
+    json!({
+        "name": REPORT_HARNESS_ISSUE,
+        "description": "Record an environment or harness failure for the owner to investigate.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "category": {"type":"string","minLength":1,"maxLength":80},
+                "summary": {"type":"string","minLength":1,"maxLength":512},
+                "evidence": {"type":"string","minLength":1,"maxLength":4096},
+                "tool_name": {"type":"string","minLength":1,"maxLength":128}
+            },
+            "required": ["category","summary","evidence","tool_name"],
+            "additionalProperties": false
+        },
+        "outputSchema": {
+            "type":"object","properties":{"seq":{"type":"integer"}},
+            "required":["seq"],"additionalProperties":false
+        },
+        "annotations": crate::mcp_contract::ToolAnnotations::local_write(false).to_json()
+    })
+}
+
+pub(crate) async fn record_harness_issue(
+    db: &std::sync::Arc<af_desk_db::DeskDb>,
+    session_id: Option<String>,
+    args: &Value,
+    install_token: &str,
+    caller_token: &str,
+) -> Result<Value, DbError> {
+    let schema = &harness_issue_descriptor()["inputSchema"];
+    crate::mcp_contract::validate_value_against_schema(schema, args, REPORT_HARNESS_ISSUE)
+        .map_err(|_| DbError::InvalidInput {
+            code: "invalid_harness_issue",
+            message: "Expected a category, summary, evidence and tool_name within the tool limits"
+                .into(),
+        })?;
+    let mut issue = serde_json::Map::new();
+    for key in ["category", "summary", "evidence", "tool_name"] {
+        let value = args[key].as_str().unwrap_or_default().trim();
+        if value.is_empty() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_harness_issue",
+                message: format!("{key} must contain text"),
+            });
+        }
+        let masked = mask_install_token(&mask_install_token(value, install_token), caller_token);
+        issue.insert(
+            key.to_owned(),
+            json!(af_redact::RedactedText::redact(&masked).as_str()),
+        );
+    }
+    let seq = run_db(db, move |db| {
+        db.append_event(
+            session_id.as_deref(),
+            "self_improvement.harness_issue",
+            &Value::Object(issue),
+        )
+    })
+    .await?;
+    Ok(json!({"seq":seq}))
 }
 
 fn mask_install_token(text: &str, token: &str) -> String {

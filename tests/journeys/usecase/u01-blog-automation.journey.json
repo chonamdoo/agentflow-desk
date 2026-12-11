@@ -15,7 +15,18 @@
         "provider": "claude",
         "promptContains": "U1_PIPELINE_START",
         "action": "ok",
-        "responseText": "U1_RESEARCH_DONE: Key product highlights collected.\n<handoff to=\"u1-drafter\" brief=\"U1_HANDOFF_DRAFT: Write post from collected highlights\"/>"
+        "responseText": "U1_RESEARCH_DONE: Key product highlights collected.",
+        "mcpCalls": [
+          {
+            "server": "afdesk",
+            "tool": "room_route",
+            "arguments": {
+              "action": "handoff",
+              "to": "u1-drafter",
+              "brief": "U1_HANDOFF_DRAFT: Write post from collected highlights"
+            }
+          }
+        ]
       },
       {
         "provider": "codex",

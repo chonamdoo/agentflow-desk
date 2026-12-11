@@ -1989,13 +1989,11 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
     }
 
     fn is_session_work_items_mcp_permission(&self, params: &Value) -> bool {
-        if self.tool_profile == ToolProfile::NoTools
-            || self.permission_policy == TurnPermissionPolicy::UnattendedReject
-        {
-            return false;
-        }
         self.session_work_items_mcp.as_ref().is_some_and(|wi| {
-            self.matches_allowed_mcp_tool(params, &wi.server_name, &wi.allowed_tool_names)
+            (wi.is_report_only()
+                || (self.tool_profile != ToolProfile::NoTools
+                    && self.permission_policy != TurnPermissionPolicy::UnattendedReject))
+                && self.matches_allowed_mcp_tool(params, &wi.server_name, &wi.allowed_tool_names)
         })
     }
 
@@ -2114,8 +2112,9 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         }
         if let Some(wi) = &self.session_work_items_mcp
             && http_supported
-            && self.tool_profile != ToolProfile::NoTools
-            && self.permission_policy != TurnPermissionPolicy::UnattendedReject
+            && (wi.is_report_only()
+                || (self.tool_profile != ToolProfile::NoTools
+                    && self.permission_policy != TurnPermissionPolicy::UnattendedReject))
         {
             servers.push(wi.acp_server_entry());
             eager.push(Value::String(wi.server_name.clone()));
@@ -3938,8 +3937,9 @@ where
             }
         }
         if let Some(wi) = request.plan.session_work_items_mcp.as_deref()
-            && request.plan.tool_profile != ToolProfile::NoTools
-            && request.plan.permission_policy != TurnPermissionPolicy::UnattendedReject
+            && (wi.is_report_only()
+                || (request.plan.tool_profile != ToolProfile::NoTools
+                    && request.plan.permission_policy != TurnPermissionPolicy::UnattendedReject))
             && let Some(port) =
                 crate::providers::agy_sandbox_profile::extract_loopback_http_port(&wi.url)
         {

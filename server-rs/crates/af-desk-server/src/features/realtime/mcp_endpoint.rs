@@ -102,6 +102,9 @@ pub fn mcp_tools_list_payload() -> Value {
             }
         }),
     ];
+    if !crate::mcp_schema_compat::is_class_b_off() {
+        tools.push(crate::self_improvement::harness_issue_descriptor());
+    }
     tools.extend(crate::work_items::mcp_work_item_tool_descriptors());
     let extra = json!([
         {
@@ -546,20 +549,19 @@ impl McpCaller {
         }
     }
 
-    /// Returns `true` when this caller holds a session work-items token restricted to `desk.session.work_items.*`.
-    pub fn is_session_work_items_only(&self) -> bool {
-        matches!(
-            self,
-            Self::ScopedToken { role, .. }
-                if role.eq_ignore_ascii_case(crate::work_items::MCP_ROLE_SESSION_WORK_ITEMS)
-        )
+    fn session_tool_scope(&self) -> Option<crate::work_items::SessionMcpScope> {
+        match self {
+            Self::ScopedToken { role, .. } => crate::work_items::SessionMcpScope::from_role(role),
+            Self::HostInstallToken => None,
+        }
     }
 }
 
 fn is_full_desk_scope_tool(tool: &str) -> bool {
     matches!(
         tool,
-        "desk.snapshot"
+        crate::self_improvement::REPORT_HARNESS_ISSUE
+            | "desk.snapshot"
             | "desk.projects.list"
             | "desk.sessions.list"
             | "desk.bots.list"
@@ -579,10 +581,18 @@ fn require_full_desk_scope(caller: &McpCaller, tool: &str) -> Result<(), DbError
 
 /// Returns the `tools/list` payload filtered to the tools permitted for `caller`.
 pub fn mcp_tools_list_payload_for_caller(caller: &McpCaller) -> Value {
-    if caller.is_session_work_items_only() {
-        return json!({ "tools": crate::work_items::mcp_work_item_tool_descriptors() });
-    }
     let mut payload = mcp_tools_list_payload();
+    if let Some(scope) = caller.session_tool_scope() {
+        let names = scope.tools();
+        if let Some(tools) = payload["tools"].as_array_mut() {
+            tools.retain(|entry| {
+                entry["name"]
+                    .as_str()
+                    .is_some_and(|name| names.contains(&name))
+            });
+        }
+        return payload;
+    }
     if !caller.has_full_desk_scope()
         && let Some(tools) = payload.get_mut("tools").and_then(Value::as_array_mut)
     {
@@ -1538,7 +1548,10 @@ async fn handle_tool_call(
         );
     };
 
-    if caller.is_session_work_items_only() && !crate::work_items::is_mcp_work_items_tool(tool) {
+    if caller
+        .session_tool_scope()
+        .is_some_and(|scope| !scope.tools().contains(&tool))
+    {
         return db_error_to_jsonrpc(
             id,
             DbError::Forbidden {
@@ -1551,7 +1564,8 @@ async fn handle_tool_call(
         );
     }
 
-    if is_full_desk_scope_tool(tool)
+    if caller.session_tool_scope().is_none()
+        && is_full_desk_scope_tool(tool)
         && let Err(err) = require_full_desk_scope(caller, tool)
     {
         return db_error_to_jsonrpc(id, err, ctx);
@@ -1574,6 +1588,17 @@ async fn handle_tool_call(
 
     let mut mutated = false;
     let result: Result<McpToolOutput, DbError> = match tool {
+        crate::self_improvement::REPORT_HARNESS_ISSUE if !crate::mcp_schema_compat::is_class_b_off() => {
+            mutated = true;
+            let caller_token = bearer_token(ctx.headers).unwrap_or_default();
+            let bound_session = match caller {
+                McpCaller::ScopedToken { session_id, .. } if caller.session_tool_scope().is_some() => Some(session_id.clone()),
+                _ => None,
+            };
+            crate::self_improvement::record_harness_issue(ctx.db, bound_session, &args, ctx.install_token, &caller_token)
+                .await
+                .map(McpToolOutput::structured)
+        }
         "desk.snapshot" => run_db(ctx.db, |db| {
             let seq = db.head_seq()?;
             let projects = db.list_projects(false)?;

@@ -1492,6 +1492,7 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
             SupportedProvider::Claude | SupportedProvider::Codex => BotRouting::ResponseTags,
         };
         assert_eq!(desc.capabilities.bot_routing, expected_routing);
+        assert_eq!(desc.capabilities.room_routing, BotRouting::DeskMcpTools);
         assert_eq!(
             dto["capabilities"]["routingTools"],
             json!(expected_routing == BotRouting::DeskMcpTools)

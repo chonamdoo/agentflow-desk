@@ -39,7 +39,7 @@
         "provider": "claude",
         "promptContains": "R3_ROOM_OWNER_SEED",
         "action": "ok",
-        "responseText": "R3_ACK_ROOM 룸 목표를 확인했습니다.\n<room_control action=\"complete\"/>"
+        "responseText": "R3_ACK_ROOM 룸 목표를 확인했습니다."
       },
       {
         "provider": "claude",
@@ -848,15 +848,111 @@
         "updateScript": [
           {
             "provider": "claude",
-            "promptContains": "R3_11_ROOM_TAG",
+            "promptContains": "R3_11_ROOM_MCP",
             "action": "ok",
-            "responseText": "룸 제안입니다.\n<action_proposal>{\"reason\":\"R3 room proposal\",\"prompt\":\"Pick\",\"options\":[{\"optionId\":\"opt-1\",\"actionKind\":\"dismiss\",\"label\":\"Hold\",\"params\":{\"projectId\":\"$VAR_PROJ_ID\"},\"pros\":[{\"text\":\"룸 소유자 제약\",\"evidence\":[{\"kind\":\"conversation_ref\",\"quote\":\"이번 주 배포 고정입니다\"}]},{\"text\":\"룸 위조 인용\",\"evidence\":[{\"kind\":\"conversation_ref\",\"quote\":\"이번 주 배포 무조건 취소합니다\"}]},{\"text\":\"룸 봇 발언 인용\",\"evidence\":[{\"kind\":\"conversation_ref\",\"quote\":\"룸 목표를 확인했습니다\"}]}]},{\"optionId\":\"opt-2\",\"actionKind\":\"dismiss\",\"label\":\"Skip\",\"params\":{\"projectId\":\"$VAR_PROJ_ID\"}}]}</action_proposal>\n<room_control action=\"complete\"/>"
+            "responseText": "룸 제안입니다.",
+            "mcpCalls": [
+              {
+                "server": "afdesk",
+                "tool": "propose_next_actions",
+                "arguments": {
+                  "reason": "R3 room proposal",
+                  "prompt": "Pick",
+                  "options": [
+                    {
+                      "optionId": "opt-1",
+                      "actionKind": "dismiss",
+                      "label": "Hold",
+                      "params": {
+                        "projectId": "$VAR_PROJ_ID"
+                      },
+                      "pros": [
+                        {
+                          "text": "룸 소유자 제약",
+                          "evidence": [
+                            {
+                              "kind": "conversation_ref",
+                              "quote": "이번 주 배포 고정입니다"
+                            }
+                          ]
+                        },
+                        {
+                          "text": "룸 위조 인용",
+                          "evidence": [
+                            {
+                              "kind": "conversation_ref",
+                              "quote": "이번 주 배포 무조건 취소합니다"
+                            }
+                          ]
+                        },
+                        {
+                          "text": "룸 봇 발언 인용",
+                          "evidence": [
+                            {
+                              "kind": "conversation_ref",
+                              "quote": "룸 목표를 확인했습니다"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "optionId": "opt-2",
+                      "actionKind": "dismiss",
+                      "label": "Skip",
+                      "params": {
+                        "projectId": "$VAR_PROJ_ID"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
           },
           {
             "provider": "claude",
             "promptContains": "R3_13_ROOM_GUEST",
             "action": "ok",
-            "responseText": "게스트 인용 제안입니다.\n<action_proposal>{\"reason\":\"R3 guest quote\",\"prompt\":\"Pick\",\"options\":[{\"optionId\":\"opt-1\",\"actionKind\":\"dismiss\",\"label\":\"Hold\",\"params\":{\"projectId\":\"$VAR_PROJ_ID\"},\"pros\":[{\"text\":\"게스트 말 인용\",\"evidence\":[{\"kind\":\"conversation_ref\",\"quote\":\"게스트 전용 문장 룸 배포 유예 요청\"}]}]},{\"optionId\":\"opt-2\",\"actionKind\":\"dismiss\",\"label\":\"Skip\",\"params\":{\"projectId\":\"$VAR_PROJ_ID\"}}]}</action_proposal>\n<room_control action=\"complete\"/>"
+            "responseText": "게스트 인용 제안입니다.",
+            "mcpCalls": [
+              {
+                "server": "afdesk",
+                "tool": "propose_next_actions",
+                "arguments": {
+                  "reason": "R3 guest quote",
+                  "prompt": "Pick",
+                  "options": [
+                    {
+                      "optionId": "opt-1",
+                      "actionKind": "dismiss",
+                      "label": "Hold",
+                      "params": {
+                        "projectId": "$VAR_PROJ_ID"
+                      },
+                      "pros": [
+                        {
+                          "text": "게스트 말 인용",
+                          "evidence": [
+                            {
+                              "kind": "conversation_ref",
+                              "quote": "게스트 전용 문장 룸 배포 유예 요청"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "optionId": "opt-2",
+                      "actionKind": "dismiss",
+                      "label": "Skip",
+                      "params": {
+                        "projectId": "$VAR_PROJ_ID"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
           }
         ]
       }
@@ -872,7 +968,7 @@
         "expectStatus": 200,
         "waitTerminal": "room",
         "body": {
-          "content": "R3_11_ROOM_TAG 다음 행동을 제안해 주세요"
+          "content": "R3_11_ROOM_MCP 다음 행동을 제안해 주세요"
         }
       }
     },

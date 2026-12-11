@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 #[path = "common/codemode.rs"]
 mod codemode;
@@ -80,6 +81,278 @@ fn published_skills_discovery_and_verified_read_satisfy_codemode_contract() {
         hit["digest"],
         format!("sha256:{}", sha256_lower_hex(body.as_bytes()))
     );
+}
+
+fn write_mcp_probe_provider(path: &Path, probe: &str) {
+    fs::copy(env!("CARGO_BIN_EXE_fake_provider"), path).unwrap();
+    fs::write(
+        path.with_extension("json"),
+        json!({
+            "provider":"probe", "probe":probe, "testToken":TEST_TOKEN,
+            "responses":agy_measured_acp_responses()
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn live_room_records_identical_native_routes_from_all_providers() {
+    let root = unique_temp_dir("room-native-routing");
+    let cli = root.join("room-provider");
+    write_mcp_probe_provider(&cli, "afdesk");
+    let srv =
+        spawn_server_subprocess(&root, Some(&cli), &[("AFDESK_AGY_PM_SANDBOX", Some("1"))]).await;
+    let request =
+        |method, path, body| http_req_with_bearer(srv.port, method, path, TEST_TOKEN, body);
+    let models = [
+        ("claude", "claude-sonnet-5-5"),
+        ("codex", "gpt-6.2"),
+        ("agy", "gemini-4-neon"),
+    ];
+    let allowlist: Vec<_> = models
+        .iter()
+        .map(|(provider, model)| json!({"provider":provider,"account":"default","model":model}))
+        .collect();
+    let (status, settings) = request(
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"providers":{"allowlist":allowlist}})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK, "{settings}");
+    for (provider, model) in models {
+        let (status,bot) = request(Method::POST, "/api/bots", Some(json!({"botId":provider,"slug":provider,"displayName":provider,"agentHarness":provider,"model":model}))).await.unwrap();
+        assert_eq!(status, StatusCode::CREATED, "{bot}");
+    }
+    for (provider, _) in models {
+        let room_id = format!("room-{provider}");
+        let partner = if provider == "codex" {
+            "claude"
+        } else {
+            "codex"
+        };
+        let (status, room) = request(Method::POST, "/api/rooms", Some(json!({"roomId":room_id,"name":room_id,"mode":"coordinator","coordinatorBotId":provider,"memberBotIds":[provider,partner]}))).await.unwrap();
+        assert_eq!(status, StatusCode::CREATED, "{room}");
+        let (status, sent) = http_req_with_bearer(
+            srv.port,
+            Method::POST,
+            &format!("/api/bots/rooms/{room_id}/messages"),
+            TEST_TOKEN,
+            Some(json!({"content":"Request owner review"})),
+        )
+        .await
+        .unwrap();
+        assert!(status.is_success(), "{provider} {status} {sent}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let (status, room) = http_req_with_bearer(
+                srv.port,
+                Method::GET,
+                &format!("/api/rooms/{room_id}"),
+                TEST_TOKEN,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(status, StatusCode::OK, "{room}");
+            if room["state"] == "AWAITING_OWNER" {
+                let message = room["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|message| message["senderBotId"] == provider)
+                    .unwrap();
+                let recorded: Value =
+                    serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+                assert_eq!(recorded["provider"], provider);
+                let guidance = recorded["proposalGuidance"].as_str().unwrap();
+                assert!(guidance.contains("the host moves any claim without valid evidence there"));
+                assert!(guidance.contains(
+                    "`conversation_ref` (`quote`: the owner's exact words from this conversation"
+                ));
+                let descriptor = &recorded["descriptor"];
+                validate_codemode_tool_descriptor(descriptor, "room_route").unwrap();
+                assert_eq!(recorded["result"]["isError"], false);
+                validate_dual_payload_tool_call_result(
+                    &recorded["result"],
+                    &descriptor["outputSchema"],
+                    "room_route",
+                )
+                .unwrap();
+                break;
+            }
+            assert!(
+                room["state"] != "COMPLETED" && tokio::time::Instant::now() < deadline,
+                "{provider} {room}"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+    drop(srv);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn live_server_harness_issue_records_redacted_evidence_only_when_enabled() {
+    for provider in ["claude", "codex", "agy"] {
+        for off in [false, true] {
+            check_unattended_harness_tool(provider, off, false).await;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn sandboxed_agy_can_report_a_harness_issue_while_desk_port_is_blocked() {
+    check_unattended_harness_tool("agy", false, true).await;
+}
+
+async fn check_unattended_harness_tool(provider: &str, off: bool, sandboxed: bool) {
+    let root = unique_temp_dir("harness-issue");
+    let cli = root.join("unattended-provider");
+    write_mcp_probe_provider(&cli, "afdesk_harness");
+    let srv = spawn_server_subprocess(
+        &root,
+        Some(&cli),
+        &[
+            ("AFDESK_B_OFF", off.then_some("1")),
+            ("AFDESK_AGY_PM_SANDBOX", Some("1")),
+        ],
+    )
+    .await;
+    if sandboxed {
+        let (status, settings) = http_req_with_bearer(
+            srv.port,
+            Method::PATCH,
+            "/api/settings",
+            TEST_TOKEN,
+            Some(json!({"autonomy":{"unattendedCap":"read_only"}})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "{settings}");
+        let config_path = cli.with_extension("json");
+        let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        config["deskPort"] = json!(srv.port);
+        fs::write(config_path, config.to_string()).unwrap();
+    }
+    let db = DeskDb::open(&srv.data_dir.join("agentflow.db"), Some(&migrations_dir())).unwrap();
+    let post =
+        |path, body| http_req_with_bearer(srv.port, Method::POST, path, TEST_TOKEN, Some(body));
+    let (status, project) = post("/api/projects", json!({"name":"Harness test","path":root}))
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{project}");
+    let project_id = project["project"]["id"].as_str().unwrap();
+    let (status, automation) = post("/api/automations",json!({"name":"Harness probe","enabled":true,"trigger":{"type":"manual"},"action":{"provider":provider,"type":"start_session","prompt":"Check the provider environment"},"target":{"projectId":project_id}})).await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{automation}");
+    let path = format!(
+        "/api/automations/{}/run",
+        automation["id"].as_str().unwrap()
+    );
+    let (status, run) = http_req_with_bearer(
+        srv.port,
+        Method::POST,
+        &path,
+        TEST_TOKEN,
+        Some(json!({"projectId":project_id})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK, "{run}");
+    let session_id = run["sessionId"].as_str().expect("background session");
+    let path = format!("/api/sessions/{session_id}/snapshot");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let observed: Value = loop {
+        let (status, snap) = http_req_with_bearer(srv.port, Method::GET, &path, TEST_TOKEN, None)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{snap}");
+        if let Some(text) = snap["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| &row["item"])
+            .find(|item| item["kind"] == "assistant_message")
+            .and_then(|item| item["text"].as_str())
+            && let Ok(observed) = serde_json::from_str(text)
+        {
+            break observed;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{provider} off={off} {snap}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(observed["provider"], provider);
+    let request = |method, params| {
+        http_req_with_bearer(
+            srv.port,
+            Method::POST,
+            "/mcp",
+            TEST_TOKEN,
+            Some(json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})),
+        )
+    };
+    let (_, listing) = request("tools/list", json!({})).await.unwrap();
+    let descriptor = listing["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "report_harness_issue");
+    if off {
+        assert!(descriptor.is_none());
+        assert_eq!(observed, json!({"provider":provider}));
+        let (_, call) = request(
+            "tools/call",
+            json!({"name":"report_harness_issue","arguments":{"category":"environment","summary":"Probe","evidence":"Disabled probe","tool_name":"provider_probe"}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(call["error"]["code"], -32602, "{call}");
+        assert_eq!(
+            call["error"]["message"],
+            "Unknown tool: report_harness_issue"
+        );
+    }
+    let events = db.list_events_after(0, 1000).unwrap();
+    let records: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_type == "self_improvement.harness_issue")
+        .collect();
+    if off {
+        assert!(records.is_empty());
+    } else {
+        let descriptor = descriptor.expect("report tool");
+        let port = observed["reportPort"].as_u64().expect("report port");
+        assert_ne!(port, u64::from(srv.port));
+        if sandboxed {
+            assert_eq!(observed["deskConnectDenied"], true, "{observed}");
+        }
+        assert_eq!(observed["tools"], json!([descriptor]));
+        assert_eq!(observed["denied"], "mcp_tool_not_allowed_for_scope");
+        let call = &observed["call"];
+        validate_codemode_tool_descriptor(descriptor, "report_harness_issue").unwrap();
+        validate_dual_payload_tool_call_result(
+            &call["result"],
+            &descriptor["outputSchema"],
+            "report_harness_issue",
+        )
+        .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].session_id.as_deref(), Some(session_id));
+        assert_eq!(call["result"]["structuredContent"]["seq"], records[0].seq);
+        assert_eq!(
+            records[0].payload,
+            json!({"category":"environment","summary":"CLI unavailable","evidence":"missing binary [REDACTED] [REDACTED]","tool_name":"provider_probe"})
+        );
+    }
+    drop(db);
+    drop(srv);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]

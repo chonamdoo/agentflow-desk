@@ -47,19 +47,184 @@
             "provider": "claude",
             "promptContains": "J7_EMPTY_EV",
             "action": "ok",
-            "responseText": "Empty.\n<action_proposal>{\"reason\":\"Empty ev\",\"prompt\":\"Pick\",\"options\":[{\"optionId\":\"opt-1\",\"actionKind\":\"dismiss\",\"label\":\"OK\"}]}</action_proposal>\n<room_control action=\"complete\"/>"
+            "responseText": "Empty.",
+            "mcpCalls": [
+              {
+                "server": "afdesk",
+                "tool": "propose_next_actions",
+                "arguments": {
+                  "reason": "Empty ev",
+                  "prompt": "Pick",
+                  "options": [
+                    {
+                      "optionId": "opt-1",
+                      "actionKind": "dismiss",
+                      "label": "OK"
+                    }
+                  ]
+                }
+              }
+            ]
           },
           {
             "provider": "claude",
             "promptContains": "J7_DC1_CARD",
             "action": "ok",
-            "responseText": "Proposing.\n<action_proposal>{\"reason\":\"DC1 4 kinds\",\"prompt\":\"Choose\",\"options\":[{\"optionId\":\"opt-1\",\"actionKind\":\"save_research_artifact\",\"label\":\"Save\",\"params\":{\"projectId\":\"$VAR_PROJ_ID\",\"title\":\"DC1 Report\",\"content\":\"# DC1\"},\"impact\":[{\"text\":\"Touches target\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/target.rs\",\"line\":2}]}],\"pros\":[{\"text\":\"Fast\",\"evidence\":[{\"kind\":\"measured_value\",\"metric\":\"ms\",\"value\":\"12\"}]},{\"text\":\"Unbacked pro\"}],\"cons\":[{\"text\":\"Cmd check\",\"evidence\":[{\"kind\":\"command_output\",\"command\":\"cargo test\",\"output\":\"ok\"}]},{\"text\":\"Bad url\",\"evidence\":[{\"kind\":\"link\",\"url\":\"javascript:alert(1)\"}]}]},{\"optionId\":\"opt-2\",\"actionKind\":\"dismiss\",\"label\":\"Skip\",\"pros\":[{\"text\":\"Ref doc\",\"evidence\":[{\"kind\":\"link\",\"url\":\"https://example.com/spec\"}]}]}],\"recommendation\":{\"optionId\":\"opt-1\",\"reason\":\"Backed by 4 kinds\",\"evidence\":[{\"kind\":\"measured_value\",\"metric\":\"ms\",\"value\":\"12\"}]}}</action_proposal>\n<room_control action=\"complete\"/>"
+            "responseText": "Proposing.",
+            "mcpCalls": [
+              {
+                "server": "afdesk",
+                "tool": "propose_next_actions",
+                "arguments": {
+                  "reason": "DC1 4 kinds",
+                  "prompt": "Choose",
+                  "options": [
+                    {
+                      "optionId": "opt-1",
+                      "actionKind": "save_research_artifact",
+                      "label": "Save",
+                      "params": {
+                        "projectId": "$VAR_PROJ_ID",
+                        "title": "DC1 Report",
+                        "content": "# DC1"
+                      },
+                      "impact": [
+                        {
+                          "text": "Touches target",
+                          "evidence": [
+                            {
+                              "kind": "file_line",
+                              "path": "src/target.rs",
+                              "line": 2
+                            }
+                          ]
+                        }
+                      ],
+                      "pros": [
+                        {
+                          "text": "Fast",
+                          "evidence": [
+                            {
+                              "kind": "measured_value",
+                              "metric": "ms",
+                              "value": "12"
+                            }
+                          ]
+                        },
+                        {
+                          "text": "Unbacked pro"
+                        }
+                      ],
+                      "cons": [
+                        {
+                          "text": "Cmd check",
+                          "evidence": [
+                            {
+                              "kind": "command_output",
+                              "command": "cargo test",
+                              "output": "ok"
+                            }
+                          ]
+                        },
+                        {
+                          "text": "Bad url",
+                          "evidence": [
+                            {
+                              "kind": "link",
+                              "url": "javascript:alert(1)"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "optionId": "opt-2",
+                      "actionKind": "dismiss",
+                      "label": "Skip",
+                      "pros": [
+                        {
+                          "text": "Ref doc",
+                          "evidence": [
+                            {
+                              "kind": "link",
+                              "url": "https://example.com/spec"
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ],
+                  "recommendation": {
+                    "optionId": "opt-1",
+                    "reason": "Backed by 4 kinds",
+                    "evidence": [
+                      {
+                        "kind": "measured_value",
+                        "metric": "ms",
+                        "value": "12"
+                      }
+                    ]
+                  }
+                }
+              }
+            ]
           },
           {
             "provider": "claude",
             "promptContains": "J7_MANUAL_CARD",
             "action": "ok",
-            "responseText": "Manual.\n<action_proposal>{\"reason\":\"High stakes manual\",\"prompt\":\"Pick branch\",\"options\":[{\"optionId\":\"opt-1\",\"actionKind\":\"start_coding_new_branch\",\"label\":\"Branch\",\"params\":{\"projectId\":\"$VAR_PROJ_ID\"},\"pros\":[{\"text\":\"Scoped\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/target.rs\",\"line\":2}]}]},{\"optionId\":\"opt-2\",\"actionKind\":\"dismiss\",\"label\":\"Hold\",\"params\":{\"projectId\":\"$VAR_PROJ_ID\"}}],\"recommendation\":{\"optionId\":\"opt-1\",\"reason\":\"Safe scoped change\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/target.rs\",\"line\":2}]}}</action_proposal>\n<room_control action=\"complete\"/>"
+            "responseText": "Manual.",
+            "mcpCalls": [
+              {
+                "server": "afdesk",
+                "tool": "propose_next_actions",
+                "arguments": {
+                  "reason": "High stakes manual",
+                  "prompt": "Pick branch",
+                  "options": [
+                    {
+                      "optionId": "opt-1",
+                      "actionKind": "start_coding_new_branch",
+                      "label": "Branch",
+                      "params": {
+                        "projectId": "$VAR_PROJ_ID"
+                      },
+                      "pros": [
+                        {
+                          "text": "Scoped",
+                          "evidence": [
+                            {
+                              "kind": "file_line",
+                              "path": "src/target.rs",
+                              "line": 2
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "optionId": "opt-2",
+                      "actionKind": "dismiss",
+                      "label": "Hold",
+                      "params": {
+                        "projectId": "$VAR_PROJ_ID"
+                      }
+                    }
+                  ],
+                  "recommendation": {
+                    "optionId": "opt-1",
+                    "reason": "Safe scoped change",
+                    "evidence": [
+                      {
+                        "kind": "file_line",
+                        "path": "src/target.rs",
+                        "line": 2
+                      }
+                    ]
+                  }
+                }
+              }
+            ]
           },
           {
             "provider": "claude",
@@ -71,7 +236,58 @@
             "provider": "claude",
             "promptContains": "J7_AUTO_CARD",
             "action": "ok",
-            "responseText": "Auto.\n<action_proposal>{\"reason\":\"High stakes auto\",\"prompt\":\"Select rollout\",\"options\":[{\"optionId\":\"opt-1\",\"actionKind\":\"start_coding_new_branch\",\"label\":\"Branch\",\"params\":{\"projectId\":\"$VAR_PROJ_ID\"},\"pros\":[{\"text\":\"Scoped\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/target.rs\",\"line\":2}]}]},{\"optionId\":\"opt-2\",\"actionKind\":\"dismiss\",\"label\":\"Hold\",\"params\":{\"projectId\":\"$VAR_PROJ_ID\"}}],\"recommendation\":{\"optionId\":\"opt-1\",\"reason\":\"Proceed with branch\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/target.rs\",\"line\":2}]}}</action_proposal>\n<room_control action=\"complete\"/>"
+            "responseText": "Auto.",
+            "mcpCalls": [
+              {
+                "server": "afdesk",
+                "tool": "propose_next_actions",
+                "arguments": {
+                  "reason": "High stakes auto",
+                  "prompt": "Select rollout",
+                  "options": [
+                    {
+                      "optionId": "opt-1",
+                      "actionKind": "start_coding_new_branch",
+                      "label": "Branch",
+                      "params": {
+                        "projectId": "$VAR_PROJ_ID"
+                      },
+                      "pros": [
+                        {
+                          "text": "Scoped",
+                          "evidence": [
+                            {
+                              "kind": "file_line",
+                              "path": "src/target.rs",
+                              "line": 2
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "optionId": "opt-2",
+                      "actionKind": "dismiss",
+                      "label": "Hold",
+                      "params": {
+                        "projectId": "$VAR_PROJ_ID"
+                      }
+                    }
+                  ],
+                  "recommendation": {
+                    "optionId": "opt-1",
+                    "reason": "Proceed with branch",
+                    "evidence": [
+                      {
+                        "kind": "file_line",
+                        "path": "src/target.rs",
+                        "line": 2
+                      }
+                    ]
+                  }
+                }
+              }
+            ]
           }
         ]
       }
@@ -455,7 +671,58 @@
             "provider": "claude",
             "promptContains": "J7_AUTO_CARD",
             "action": "ok",
-            "responseText": "Auto.\n<action_proposal>{\"reason\":\"High stakes auto\",\"prompt\":\"Select rollout\",\"options\":[{\"optionId\":\"opt-1\",\"actionKind\":\"start_coding_new_branch\",\"label\":\"Branch\",\"params\":{\"projectId\":\"$VAR_PROJ_ID\"},\"pros\":[{\"text\":\"Scoped\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/target.rs\",\"line\":2}]}]},{\"optionId\":\"opt-2\",\"actionKind\":\"dismiss\",\"label\":\"Hold\",\"params\":{\"projectId\":\"$VAR_PROJ_ID\"}}],\"recommendation\":{\"optionId\":\"opt-1\",\"reason\":\"Proceed with branch\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/target.rs\",\"line\":2}]}}</action_proposal>\n<room_control action=\"complete\"/>"
+            "responseText": "Auto.",
+            "mcpCalls": [
+              {
+                "server": "afdesk",
+                "tool": "propose_next_actions",
+                "arguments": {
+                  "reason": "High stakes auto",
+                  "prompt": "Select rollout",
+                  "options": [
+                    {
+                      "optionId": "opt-1",
+                      "actionKind": "start_coding_new_branch",
+                      "label": "Branch",
+                      "params": {
+                        "projectId": "$VAR_PROJ_ID"
+                      },
+                      "pros": [
+                        {
+                          "text": "Scoped",
+                          "evidence": [
+                            {
+                              "kind": "file_line",
+                              "path": "src/target.rs",
+                              "line": 2
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "optionId": "opt-2",
+                      "actionKind": "dismiss",
+                      "label": "Hold",
+                      "params": {
+                        "projectId": "$VAR_PROJ_ID"
+                      }
+                    }
+                  ],
+                  "recommendation": {
+                    "optionId": "opt-1",
+                    "reason": "Proceed with branch",
+                    "evidence": [
+                      {
+                        "kind": "file_line",
+                        "path": "src/target.rs",
+                        "line": 2
+                      }
+                    ]
+                  }
+                }
+              }
+            ]
           },
           {
             "provider": "codex",
@@ -513,7 +780,58 @@
             "provider": "claude",
             "promptContains": "J7_AUTO_CARD",
             "action": "ok",
-            "responseText": "Auto.\n<action_proposal>{\"reason\":\"High stakes auto\",\"prompt\":\"Select rollout\",\"options\":[{\"optionId\":\"opt-1\",\"actionKind\":\"start_coding_new_branch\",\"label\":\"Branch\",\"params\":{\"projectId\":\"$VAR_PROJ_ID\"},\"pros\":[{\"text\":\"Scoped\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/target.rs\",\"line\":2}]}]},{\"optionId\":\"opt-2\",\"actionKind\":\"dismiss\",\"label\":\"Hold\",\"params\":{\"projectId\":\"$VAR_PROJ_ID\"}}],\"recommendation\":{\"optionId\":\"opt-1\",\"reason\":\"Proceed with branch\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/target.rs\",\"line\":2}]}}</action_proposal>\n<room_control action=\"complete\"/>"
+            "responseText": "Auto.",
+            "mcpCalls": [
+              {
+                "server": "afdesk",
+                "tool": "propose_next_actions",
+                "arguments": {
+                  "reason": "High stakes auto",
+                  "prompt": "Select rollout",
+                  "options": [
+                    {
+                      "optionId": "opt-1",
+                      "actionKind": "start_coding_new_branch",
+                      "label": "Branch",
+                      "params": {
+                        "projectId": "$VAR_PROJ_ID"
+                      },
+                      "pros": [
+                        {
+                          "text": "Scoped",
+                          "evidence": [
+                            {
+                              "kind": "file_line",
+                              "path": "src/target.rs",
+                              "line": 2
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "optionId": "opt-2",
+                      "actionKind": "dismiss",
+                      "label": "Hold",
+                      "params": {
+                        "projectId": "$VAR_PROJ_ID"
+                      }
+                    }
+                  ],
+                  "recommendation": {
+                    "optionId": "opt-1",
+                    "reason": "Proceed with branch",
+                    "evidence": [
+                      {
+                        "kind": "file_line",
+                        "path": "src/target.rs",
+                        "line": 2
+                      }
+                    ]
+                  }
+                }
+              }
+            ]
           },
           {
             "provider": "codex",
