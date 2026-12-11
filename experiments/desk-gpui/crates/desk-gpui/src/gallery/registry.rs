@@ -158,6 +158,12 @@ screens! {
         frame: Center,
         required: [Typical, Empty, Dense, Blocked, LongText],
     },
+    HomeProjectRequest => {
+        key: "component.home-project-request",
+        entries: fixtures::home_project_request::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, Busy, Blocked, LongText],
+    },
     BotAvatars => {
         key: "component.bot-avatars",
         entries: fixtures::bot_avatars::ENTRIES,
