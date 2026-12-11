@@ -131,10 +131,10 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     "토스트와 데스크톱 알림에 적용됩니다. 승인과 질문은 항상 알림이 울리며, 모든 항목은 받은함에 기록됩니다.",
   "settings.notifications.catNeedsYou": "확인 필요",
   "settings.notifications.catNeedsYouHelp":
-    "사람만 병합할 수 있는 PR, 팩토리가 확인을 요청한 결정, 충돌.",
+    "사람이 병합해야 하는 PR, 팩토리가 확인을 요청한 결정, 충돌, 항목별 예산 한도에 도달해 보류된 팩토리 작업.",
   "settings.notifications.catFailure": "실패",
   "settings.notifications.catFailureHelp":
-    "세션 실행 실패, 일시 중지된 팩토리 루프, 회귀, 제거하지 못한 워크트리.",
+    "내 세션의 실행 실패, 회귀, 제거하지 못한 워크트리.",
   "settings.notifications.catFactory": "팩토리 활동",
   "settings.notifications.catFactoryHelp":
     "팩토리가 스스로 처리하는 항목: 자체 결정, 리뷰·병합한 PR, 팩토리 세션 실패, 일일 요약.",

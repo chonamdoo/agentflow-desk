@@ -295,7 +295,7 @@ export function UpdateBanner() {
             <span className="text-muted-foreground">
               {data.source === "source"
                 ? t("update.fromSource")
-                : t("update.onVersion", { current: data.current })}
+                : t("update.currentVersion", { current: data.current })}
             </span>
           </Bar>
           <WhatsNewDialog

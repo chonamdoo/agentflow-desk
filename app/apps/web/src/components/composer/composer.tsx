@@ -245,7 +245,7 @@ function ExecutionLocationBar({ session }: { session: Session }) {
   const everyday = isEverydaySession(session);
   const worktreeName = session.worktreePath?.split(/[\\/]/).at(-1);
   const folderName = session.cwd?.split(/[\\/]/).at(-1);
-  const readOnly = session.role !== "agent" || everyday || session.autonomy === "read_only";
+  const readOnly = session.role !== "agent" || session.autonomy === "read_only";
   return (
     <div
       className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
@@ -266,7 +266,9 @@ function ExecutionLocationBar({ session }: { session: Session }) {
         <span className="inline-flex max-w-48 items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 font-mono text-[var(--fg2,var(--foreground))]">
           <FolderTree className="size-2.5 shrink-0 text-[var(--fg3,var(--muted-foreground))]" />
           <span className="truncate">
-            {worktreeName ?? folderName ?? t("composer.workspaceFallback")}
+            {everyday
+              ? t("role.scratchWorkspace")
+              : (worktreeName ?? folderName ?? t("composer.workspaceFallback"))}
           </span>
         </span>
       )}

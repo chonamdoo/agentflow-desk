@@ -129,10 +129,10 @@ export const enSettings = {
     "For toasts and desktop notifications. Approvals and questions always notify; everything still lands in the inbox.",
   "settings.notifications.catNeedsYou": "Needs you",
   "settings.notifications.catNeedsYouHelp":
-    "PRs only a person can merge, factory decisions it flagged for you, and conflicts.",
+    "PRs that need a human merge, factory decisions that need review, conflicts, and factory items held at their budget limit.",
   "settings.notifications.catFailure": "Failures",
   "settings.notifications.catFailureHelp":
-    "Your sessions' failed runs, a paused factory loop, a regression, a worktree that couldn't be removed.",
+    "Your sessions' failed runs, regressions, and worktrees that could not be removed.",
   "settings.notifications.catFactory": "Factory activity",
   "settings.notifications.catFactoryHelp":
     "What the factory handles itself: its decisions, the PRs it reviews and merges, its sessions' failures, the daily digest.",

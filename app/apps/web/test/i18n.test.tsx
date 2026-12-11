@@ -42,13 +42,13 @@ describe("EN/KO i18n catalog and helpers", () => {
       "en",
       "Check for updates",
       "Use Check now to look for a new version in the configured update feed.",
-      "PRs only a person can merge, factory decisions it flagged for you, and conflicts.",
+      "PRs that need a human merge, factory decisions that need review, conflicts, and factory items held at their budget limit.",
     ],
     [
       "ko",
       "버전 확인",
       "업데이트를 확인하면 설정된 배포 주소에서 새 버전을 조회합니다.",
-      "사람만 병합할 수 있는 PR, 팩토리가 확인을 요청한 결정, 충돌.",
+      "사람이 병합해야 하는 PR, 팩토리가 확인을 요청한 결정, 충돌, 항목별 예산 한도에 도달해 보류된 팩토리 작업.",
     ],
   ] as const)(
     "shows the saved auto mode and supported inbox categories in %s",

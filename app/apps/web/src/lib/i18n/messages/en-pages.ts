@@ -36,6 +36,7 @@ export const enPages = {
   "role.orchestratorLower": "home chat",
   "role.readonlyNoWorktree": "Read-only · No worktree",
   "role.readonlyProjectScope": "Read-only · Project scope",
+  "role.scratchWorkspace": "Scratch workspace",
   "role.readonlyScratch": "Scratch workspace · Read-only",
   "role.readonlyProject": "Read-only · {project}",
   "role.startingChat": "Starting conversation",

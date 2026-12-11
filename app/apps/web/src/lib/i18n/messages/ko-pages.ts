@@ -38,6 +38,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "role.orchestratorLower": "홈 대화",
   "role.readonlyNoWorktree": "읽기 전용 · 워크트리 없음",
   "role.readonlyProjectScope": "읽기 전용 · 프로젝트 범위",
+  "role.scratchWorkspace": "임시 작업 공간",
   "role.readonlyScratch": "임시 작업 공간 · 읽기 전용",
   "role.readonlyProject": "읽기 전용 · {project}",
   "role.startingChat": "대화 시작하는 중",

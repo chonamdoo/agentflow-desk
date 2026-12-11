@@ -55,6 +55,20 @@ beforeEach(() => localStorage.clear());
 afterEach(() => vi.restoreAllMocks());
 
 describe("update banner on a phone (#296)", () => {
+  it("shows the current packaged version when in-app updates are disabled", async () => {
+    const client = createMockClient();
+    const snapshot = await client.getSnapshot();
+    if (!snapshot.capabilities) throw new Error("missing mock capabilities");
+    snapshot.capabilities.items["app.self_update"] = { state: "unavailable", reason: "disabled" };
+    vi.spyOn(client, "getSnapshot").mockResolvedValue(snapshot);
+    vi.spyOn(client, "getUpdates").mockResolvedValue({ ...available, canRestart: false });
+
+    renderWithClient(<UpdateBanner />, client);
+    expect(await screen.findByText("You're on 0.7.1.")).toBeTruthy();
+    expect(screen.queryByText(/restarts AgentFlow/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Update now" })).toBeNull();
+  });
+
   it("puts the message above the actions instead of beside them", async () => {
     renderWithClient(<UpdateBanner />, clientWithUpdate());
     await screen.findByRole("button", { name: "Update now" });
