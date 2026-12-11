@@ -596,6 +596,8 @@ pub async fn handle(
         let group_by = body
             .get("groupBy")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .unwrap_or("provider")
             .to_string();
         let (from, to) = crate::routes_batch1::usage::default_usage_date_range(
@@ -603,18 +605,25 @@ pub async fn handle(
             body.get("to").and_then(Value::as_str),
             tz_offset,
         );
-        let project_id = body
-            .get("projectId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        return Some(
-            crate::routes_batch1::usage::handle_usage_breakdown(
-                &b1, group_by, from, to, project_id, tz_offset,
-            )
-            .await,
-        );
+        let opt_body = |key: &str| {
+            body.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        };
+        let params = crate::routes_batch1::usage::UsageBreakdownParams {
+            group_by,
+            from,
+            to,
+            project_id: opt_body("projectId"),
+            provider: opt_body("provider"),
+            model: opt_body("model"),
+            role: opt_body("role"),
+            source: opt_body("source"),
+            tz_offset,
+        };
+        return Some(crate::routes_batch1::usage::handle_usage_breakdown(&b1, params).await);
     }
     if path == "/usage/settings" && *method == Method::PUT {
         let body = match parse_json_body(ctx.body, ctx) {

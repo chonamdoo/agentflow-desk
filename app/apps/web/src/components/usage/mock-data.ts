@@ -184,6 +184,7 @@ export function mockBreakdown(q: UsageBreakdownQuery): UsageBreakdownResponse {
   ];
   const afTasks = [
     {
+      afRun: "run-checkout-1",
       afTask: "task-checkout-retry",
       afRuns: ["run-checkout-1"],
       projectId: "p-web",
@@ -206,6 +207,7 @@ export function mockBreakdown(q: UsageBreakdownQuery): UsageBreakdownResponse {
       cacheHitRate: 0.41,
     },
     {
+      afRun: "run-billing-2",
       afTask: "task-webhook-sync",
       afRuns: ["run-billing-2"],
       projectId: "p-api",

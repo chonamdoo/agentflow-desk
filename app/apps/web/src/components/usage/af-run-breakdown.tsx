@@ -58,7 +58,7 @@ function RunRows({ rows }: { rows: AfRunUsageRow[] }) {
       </TableHeader>
       <TableBody>
         {rows.map((row) => (
-          <TableRow key={row.afRun} data-testid="af-run-usage-row">
+          <TableRow key={`${row.projectId ?? ""}:${row.afRun}`} data-testid="af-run-usage-row">
             <TableCell className="max-w-64">
               <div className="flex min-w-0 flex-col">
                 <span className="truncate font-mono text-fg">{row.afRun}</span>
@@ -110,9 +110,15 @@ function TaskRows({ rows }: { rows: AfTaskUsageRow[] }) {
       </TableHeader>
       <TableBody>
         {rows.map((row) => (
-          <TableRow key={row.afTask} data-testid="af-task-usage-row">
+          <TableRow
+            key={`${row.projectId ?? ""}:${row.afRun}:${row.afTask}`}
+            data-testid="af-task-usage-row"
+          >
             <TableCell className="max-w-64">
-              <span className="truncate font-mono text-fg">{row.afTask}</span>
+              <div className="flex min-w-0 flex-col">
+                <span className="truncate font-mono text-fg">{row.afTask}</span>
+                {row.afRun && <span className="truncate text-2xs text-fg4">{row.afRun}</span>}
+              </div>
             </TableCell>
             <TableCell>
               <span
@@ -143,10 +149,14 @@ export function AfRunBreakdownCard({
   breakdown,
   groupBy,
   onGroupBy,
+  isError = false,
+  errorMessage,
 }: {
   breakdown: UsageBreakdownResponse | undefined;
   groupBy: AfRunGroupBy;
   onGroupBy: (next: AfRunGroupBy) => void;
+  isError?: boolean;
+  errorMessage?: string;
 }) {
   const summary = breakdown?.afRunSummary;
   const runs = breakdown?.afRuns ?? [];
@@ -159,10 +169,16 @@ export function AfRunBreakdownCard({
     summary && summary.tokensPerCompletedTask !== null
       ? tokens(Math.round(summary.tokensPerCompletedTask))
       : "—";
-  const costLabel = summary
-    ? nullableCostText(summary.costUsd, summary.knownCostUsd, summary.estimatedCostUsd)
-    : "—";
-
+  const costLabel =
+    summary && summary.turns > 0
+      ? nullableCostText(summary.costUsd, summary.knownCostUsd, summary.estimatedCostUsd)
+      : "—";
+  const costSub =
+    !summary || summary.turns === 0
+      ? "No tracked turns"
+      : summary.unpricedTurns > 0
+        ? `${summary.unpricedTurns} unpriced turns`
+        : "All turns priced";
   return (
     <section className="card overflow-hidden" data-testid="af-run-breakdown-card">
       <div className="flex flex-wrap items-center gap-2 border-b border-line px-5 py-3.5">
@@ -220,16 +236,25 @@ export function AfRunBreakdownCard({
             testId="af-run-total-cost"
             label="Tracked run cost"
             value={costLabel}
-            sub={
-              summary.unpricedTurns > 0
-                ? `${summary.unpricedTurns} unpriced turns`
-                : "All turns priced"
-            }
+            sub={costSub}
           />
         </div>
       )}
       <div className="overflow-x-auto">
-        {groupBy === "af_run" ? <RunRows rows={runs} /> : <TaskRows rows={tasks} />}
+        {isError ? (
+          <p
+            className="py-6 text-center text-xs text-destructive"
+            data-testid="af-run-breakdown-error"
+          >
+            {errorMessage
+              ? `Couldn't load run usage breakdown: ${errorMessage}`
+              : "Couldn't load run usage breakdown."}
+          </p>
+        ) : groupBy === "af_run" ? (
+          <RunRows rows={runs} />
+        ) : (
+          <TaskRows rows={tasks} />
+        )}
       </div>
     </section>
   );

@@ -542,5 +542,49 @@ describe("usage components", () => {
     rerender(<AfRunBreakdownCard breakdown={sample} groupBy="af_task" onGroupBy={onGroupBy} />);
     expect(screen.getAllByTestId("af-task-usage-row")).toHaveLength(2);
     expect(screen.getByText("task-checkout-retry")).toBeTruthy();
+
+    rerender(
+      <AfRunBreakdownCard
+        breakdown={{
+          groupBy: "af_run",
+          from: "2026-11-01",
+          to: "2026-11-07",
+          afRuns: [],
+          afTasks: [],
+          afRunSummary: {
+            totalRuns: 0,
+            completedRuns: 0,
+            totalTasks: 0,
+            completedTasks: 0,
+            totalTokens: 0,
+            completedRunTokens: 0,
+            completedTaskTokens: 0,
+            tokensPerCompletedRun: null,
+            tokensPerCompletedTask: null,
+            costUsd: 0,
+            knownCostUsd: 0,
+            estimatedCostUsd: 0,
+            unpricedTurns: 0,
+            turns: 0,
+            sessions: 0,
+          },
+        }}
+        groupBy="af_run"
+        onGroupBy={onGroupBy}
+      />,
+    );
+    expect(screen.getByTestId("af-run-total-cost").textContent).toBe("—");
+    expect(screen.getByText("No tracked turns")).toBeTruthy();
+
+    rerender(
+      <AfRunBreakdownCard
+        breakdown={undefined}
+        groupBy="af_run"
+        onGroupBy={onGroupBy}
+        isError
+        errorMessage="HTTP 500"
+      />,
+    );
+    expect(screen.getByTestId("af-run-breakdown-error").textContent).toContain("HTTP 500");
   });
 });

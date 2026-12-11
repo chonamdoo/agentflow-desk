@@ -341,6 +341,7 @@ export const AfRunUsageRow = z.object({
 export type AfRunUsageRow = z.infer<typeof AfRunUsageRow>;
 
 export const AfTaskUsageRow = z.object({
+  afRun: z.string().default(""),
   afTask: z.string(),
   afRuns: z.array(z.string()),
   projectId: z.string().nullable().optional(),
@@ -398,6 +399,10 @@ export const UsageBreakdownQuery = z.object({
   from: z.iso.date(),
   to: z.iso.date(),
   projectId: Id.optional(),
+  provider: ProviderId.optional(),
+  model: z.string().optional(),
+  role: Role.optional(),
+  source: UsageSource.optional(),
 });
 export type UsageBreakdownQuery = z.infer<typeof UsageBreakdownQuery>;
 

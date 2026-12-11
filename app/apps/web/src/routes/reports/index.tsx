@@ -86,9 +86,7 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
   const query = toQuery(range, filters);
   const report = useUsageReport(query);
   const breakdown = useUsageBreakdown({
-    from: range.from,
-    to: range.to,
-    projectId: query.projectId,
+    ...query,
     groupBy: runGroup,
   });
   const drillQuery = drill
@@ -213,6 +211,10 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
                 breakdown={breakdown.data}
                 groupBy={runGroup}
                 onGroupBy={setRunGroup}
+                isError={breakdown.isError}
+                errorMessage={
+                  breakdown.error instanceof Error ? breakdown.error.message : undefined
+                }
               />
               {drill && (
                 <section className="card overflow-hidden border-[color-mix(in_oklch,var(--running)_40%,var(--line))]">

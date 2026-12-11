@@ -47,6 +47,8 @@ pub struct AfRunUsageRow {
 #[serde(rename_all = "camelCase")]
 pub struct AfTaskUsageRow {
     #[serde(default)]
+    pub af_run: String,
+    #[serde(default)]
     pub af_task: String,
     #[serde(default)]
     pub af_runs: Vec<String>,

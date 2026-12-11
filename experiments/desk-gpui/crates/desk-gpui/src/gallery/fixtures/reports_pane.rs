@@ -125,6 +125,7 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
                 ..Default::default()
             }],
             af_tasks: vec![AfTaskUsageRow {
+                af_run: "run-typical-1".to_string(),
                 af_task: "task-auth".to_string(),
                 af_runs: vec!["run-typical-1".to_string()],
                 completed: true,

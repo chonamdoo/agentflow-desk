@@ -26,27 +26,47 @@ pub struct ProjectedRunCompletion {
 #[derive(Debug, Clone, Default)]
 pub struct ProjectedRunCompletionMap {
     by_project_and_run: HashMap<(String, String), ProjectedRunCompletion>,
-    by_run: HashMap<String, ProjectedRunCompletion>,
+    projection_projects: Vec<(String, String)>,
 }
 
 impl ProjectedRunCompletionMap {
     pub fn lookup(
         &self,
         project_id: Option<&str>,
+        project_path: Option<&str>,
         af_run: &str,
     ) -> Option<&ProjectedRunCompletion> {
         let run_key = af_run.trim();
         if run_key.is_empty() {
             return None;
         }
-        if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty())
-            && let Some(entry) = self
-                .by_project_and_run
-                .get(&(pid.to_string(), run_key.to_string()))
-        {
-            return Some(entry);
+        let mut candidate_ids: Vec<&str> = Vec::new();
+        if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            candidate_ids.push(pid);
         }
-        self.by_run.get(run_key)
+        if let Some(raw_path) = project_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let canonical_target = fs::canonicalize(raw_path).ok();
+            for (proj_id, proj_path) in &self.projection_projects {
+                let path_matches = proj_path == raw_path
+                    || canonical_target.as_ref().is_some_and(|target| {
+                        fs::canonicalize(proj_path)
+                            .ok()
+                            .is_some_and(|cand| &cand == target)
+                    });
+                if path_matches && !candidate_ids.contains(&proj_id.as_str()) {
+                    candidate_ids.push(proj_id.as_str());
+                }
+            }
+        }
+        for cand_pid in candidate_ids {
+            if let Some(entry) = self
+                .by_project_and_run
+                .get(&(cand_pid.to_string(), run_key.to_string()))
+            {
+                return Some(entry);
+            }
+        }
+        None
     }
 }
 
@@ -84,48 +104,29 @@ impl ProjectionReader {
             return ProjectedRunCompletionMap::default();
         };
         let mut map = ProjectedRunCompletionMap::default();
-        if has_table(&conn, "runs") {
-            for (_, project, run, card_state, desired, row_json) in read_projection_runs(&conn) {
-                let proj_key = project.trim().to_string();
-                let run_key = run.trim().to_string();
-                if run_key.is_empty() {
-                    continue;
+        if has_table(&conn, "projects") {
+            for (id, path, _) in read_projection_projects(&conn) {
+                let proj_id = id.trim().to_string();
+                let proj_path = path.trim().to_string();
+                if !proj_id.is_empty() && !proj_path.is_empty() {
+                    map.projection_projects.push((proj_id, proj_path));
                 }
-                let completed = is_projected_run_row_completed(&desired, &card_state, &row_json);
-                let state = non_empty_trimmed(&card_state)
-                    .or_else(|| non_empty_trimmed(&desired))
-                    .map(ToString::to_string);
-                let entry = ProjectedRunCompletion { completed, state };
-                if !proj_key.is_empty() {
-                    map.by_project_and_run
-                        .insert((proj_key, run_key.clone()), entry.clone());
-                }
-                map.by_run
-                    .entry(run_key)
-                    .and_modify(|existing| {
-                        if !existing.completed && entry.completed {
-                            *existing = entry.clone();
-                        }
-                    })
-                    .or_insert(entry);
             }
         }
-        if has_table(&conn, "cards") {
-            for card in read_projection_cards(&conn) {
-                let Some(run_key) = card.run.as_deref().and_then(non_empty_trimmed) else {
+        if has_table(&conn, "runs") {
+            for (_, project, run, _, desired, _) in read_projection_runs(&conn) {
+                let proj_key = project.trim().to_string();
+                let run_key = run.trim().to_string();
+                if proj_key.is_empty() || run_key.is_empty() {
                     continue;
-                };
-                let card_state = card.card_state.as_deref().unwrap_or_default();
-                let completed = is_terminal_completed_card_state(card_state);
-                let state = non_empty_trimmed(card_state).map(ToString::to_string);
-                let entry = ProjectedRunCompletion { completed, state };
-                let proj_key = card.project.trim().to_string();
-                if !proj_key.is_empty() {
-                    map.by_project_and_run
-                        .entry((proj_key, run_key.to_string()))
-                        .or_insert_with(|| entry.clone());
                 }
-                map.by_run.entry(run_key.to_string()).or_insert(entry);
+                let desired_norm = desired.trim();
+                let completed = desired_norm == "done";
+                let state = non_empty_trimmed(desired_norm).map(ToString::to_string);
+                map.by_project_and_run.insert(
+                    (proj_key, run_key),
+                    ProjectedRunCompletion { completed, state },
+                );
             }
         }
         map
@@ -601,42 +602,4 @@ fn has_table(conn: &Connection, table: &str) -> bool {
 fn non_empty_trimmed(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then_some(trimmed)
-}
-
-fn is_terminal_completed_card_state(card_state: &str) -> bool {
-    matches!(
-        card_state.trim().to_ascii_uppercase().as_str(),
-        "DONE" | "MERGED" | "COMPLETED" | "RUN.DONE"
-    )
-}
-
-fn is_projected_run_row_completed(desired: &str, card_state: &str, row_json: &str) -> bool {
-    let desired_norm = desired.trim();
-    if desired_norm.eq_ignore_ascii_case("done") || desired_norm.eq_ignore_ascii_case("run.done") {
-        return true;
-    }
-    if !desired_norm.is_empty() {
-        return false;
-    }
-    if let Ok(val) = serde_json::from_str::<Value>(row_json) {
-        if let Some(d) = val.get("desired").and_then(Value::as_str) {
-            let d = d.trim();
-            if d.eq_ignore_ascii_case("done") || d.eq_ignore_ascii_case("run.done") {
-                return true;
-            }
-            if !d.is_empty() {
-                return false;
-            }
-        }
-        if let Some(ev) = val
-            .get("last_event")
-            .or_else(|| val.get("terminal_event"))
-            .or_else(|| val.get("event"))
-            .and_then(Value::as_str)
-            && ev.trim().eq_ignore_ascii_case("run.done")
-        {
-            return true;
-        }
-    }
-    is_terminal_completed_card_state(card_state)
 }

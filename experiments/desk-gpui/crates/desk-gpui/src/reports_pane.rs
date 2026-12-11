@@ -1673,21 +1673,24 @@ fn render_breakdown_rows(
     for (ix, bucket) in buckets.iter().enumerate() {
         let share = match metric {
             ReportChartMetric::Cost => {
-                if total_cost > 0.0 {
-                    (bucket.totals.cost_usd / total_cost).clamp(0.0, 1.0)
+                if bucket.totals.unpriced_turns > 0 {
+                    None
+                } else if total_cost > 0.0 {
+                    Some((bucket.totals.cost_usd / total_cost).clamp(0.0, 1.0))
                 } else {
-                    0.0
+                    Some(0.0)
                 }
             }
             ReportChartMetric::Tokens => {
                 if total_tokens > 0 {
-                    (bucket.totals.total_tokens as f64 / total_tokens as f64).clamp(0.0, 1.0)
+                    Some((bucket.totals.total_tokens as f64 / total_tokens as f64).clamp(0.0, 1.0))
                 } else {
-                    0.0
+                    Some(0.0)
                 }
             }
         };
-        let fill_pct = (share * 100.0) as f32;
+        let share_val = share.unwrap_or(0.0);
+        let fill_pct = (share_val * 100.0) as f32;
         let color = series_color_hex(palette, ix);
         let label = if bucket.label.trim().is_empty() {
             bucket.key.as_str()
@@ -1744,11 +1747,13 @@ fn render_breakdown_rows(
                                 .child(
                                     div()
                                         .h_full()
-                                        .w(gpui::relative((fill_pct / 100.0).max(if share > 0.0 {
-                                            0.03
-                                        } else {
-                                            0.0
-                                        })))
+                                        .w(gpui::relative(
+                                            (fill_pct / 100.0).max(if share_val > 0.0 {
+                                                0.03
+                                            } else {
+                                                0.0
+                                            }),
+                                        ))
                                         .rounded_full()
                                         .bg(rgb(color)),
                                 ),
@@ -1760,7 +1765,7 @@ fn render_breakdown_rows(
                                 .text_size(px(type_scale::legacy::T10_5))
                                 .text_color(rgb(palette.fg3))
                                 .whitespace_nowrap()
-                                .child(format_fraction_percent(Some(share))),
+                                .child(format_fraction_percent(share)),
                         ),
                 )
                 .child(
@@ -1807,10 +1812,14 @@ fn render_af_run_usage_section(
     dimension: UsageBreakdownDimension,
     palette: &'static ThemePalette,
 ) -> Option<Div> {
-    if af_run_summary.is_none() && af_runs.is_empty() && af_tasks.is_empty() {
+    let is_af_dim = matches!(
+        dimension,
+        UsageBreakdownDimension::AfRun | UsageBreakdownDimension::AfTask
+    );
+    if !is_af_dim && af_run_summary.is_none() && af_runs.is_empty() && af_tasks.is_empty() {
         return None;
     }
-    let show_tasks = dimension == UsageBreakdownDimension::AfTask && !af_tasks.is_empty();
+    let show_tasks = dimension == UsageBreakdownDimension::AfTask;
     let mut card = div()
         .w_full()
         .min_w_0()
@@ -1852,11 +1861,22 @@ fn render_af_run_usage_section(
             .tokens_per_completed_task
             .map(|v| format_tokens_compact(v.round() as i64))
             .unwrap_or_else(|| "—".to_string());
-        let cost_text = format_nullable_cost_ko(
-            summary.cost_usd,
-            summary.known_cost_usd,
-            summary.unpriced_turns,
-        );
+        let (cost_text, cost_sub) = if summary.turns == 0 {
+            ("—".to_string(), "집계된 턴 없음".to_string())
+        } else {
+            (
+                format_nullable_cost_ko(
+                    summary.cost_usd,
+                    summary.known_cost_usd,
+                    summary.unpriced_turns,
+                ),
+                if summary.unpriced_turns > 0 {
+                    format!("미책정 {}턴", summary.unpriced_turns)
+                } else {
+                    "전 턴 단가 반영".to_string()
+                },
+            )
+        };
         card = card.child(
             div()
                 .w_full()
@@ -1895,11 +1915,7 @@ fn render_af_run_usage_section(
                 .child(render_kpi_tile(
                     "추적 실행 비용",
                     cost_text,
-                    if summary.unpriced_turns > 0 {
-                        format!("미책정 {}턴", summary.unpriced_turns)
-                    } else {
-                        "전 턴 단가 반영".to_string()
-                    },
+                    cost_sub,
                     palette,
                 )),
         );
@@ -1912,6 +1928,18 @@ fn render_af_run_usage_section(
         .flex_col()
         .gap(px(space::S1_5U));
     if show_tasks {
+        if af_tasks.is_empty() {
+            list = list.child(
+                div()
+                    .w_full()
+                    .py(px(space::S4U))
+                    .flex()
+                    .justify_center()
+                    .text_size(px(type_scale::legacy::T12))
+                    .text_color(rgb(palette.fg3))
+                    .child("집계된 작업 사용량이 없습니다."),
+            );
+        }
         for row in af_tasks.iter().take(12) {
             let (badge_label, badge_tone) = if row.completed {
                 ("완료", StatusTone::Done)
@@ -1942,7 +1970,15 @@ fn render_af_run_usage_section(
                             .font_family(MONO_FONT_FAMILY)
                             .text_size(px(type_scale::legacy::T11_5))
                             .text_color(rgb(palette.fg))
-                            .child(truncate_utf8_preview(&row.af_task, 34, "…")),
+                            .child(truncate_utf8_preview(
+                                &if row.af_run.is_empty() {
+                                    row.af_task.clone()
+                                } else {
+                                    format!("{} ({})", row.af_task, row.af_run)
+                                },
+                                34,
+                                "…",
+                            )),
                     )
                     .child(status_pill(palette, "•", badge_label, badge_tone))
                     .child(
@@ -1971,6 +2007,18 @@ fn render_af_run_usage_section(
             );
         }
     } else {
+        if af_runs.is_empty() {
+            list = list.child(
+                div()
+                    .w_full()
+                    .py(px(space::S4U))
+                    .flex()
+                    .justify_center()
+                    .text_size(px(type_scale::legacy::T12))
+                    .text_color(rgb(palette.fg3))
+                    .child("집계된 실행 사용량이 없습니다."),
+            );
+        }
         for row in af_runs.iter().take(12) {
             let (badge_label, badge_tone) = if row.completed {
                 ("완료", StatusTone::Done)
@@ -2033,9 +2081,7 @@ fn render_af_run_usage_section(
             );
         }
     }
-    if !af_runs.is_empty() || !af_tasks.is_empty() {
-        card = card.child(list);
-    }
+    card = card.child(list);
     Some(card)
 }
 
@@ -2713,13 +2759,18 @@ pub fn render_reports_inner(
                 .child(clear_btn),
         );
     }
-    spend_card = spend_card.child(render_breakdown_rows(
-        snap.buckets,
-        breakdown_total_cost,
-        breakdown_total_tokens,
-        snap.metric,
-        palette,
-    ));
+    if !matches!(
+        snap.dimension,
+        UsageBreakdownDimension::AfRun | UsageBreakdownDimension::AfTask
+    ) {
+        spend_card = spend_card.child(render_breakdown_rows(
+            snap.buckets,
+            breakdown_total_cost,
+            breakdown_total_tokens,
+            snap.metric,
+            palette,
+        ));
+    }
 
     let adding_budget = live.as_ref().is_some_and(|l| l.adding_budget);
     let saving_settings = live.as_ref().is_some_and(|l| l.saving_settings);

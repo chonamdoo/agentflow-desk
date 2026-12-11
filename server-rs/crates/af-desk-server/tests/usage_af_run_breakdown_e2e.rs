@@ -341,6 +341,7 @@ async fn usage_breakdown_aggregates_af_run_and_af_task_with_projection_done_and_
 
     let r_live = find_run("run-live-self-done");
     assert_eq!(r_live["completed"], false, "{r_live}");
+    assert_eq!(r_live["runState"], "live", "{r_live}");
     assert_eq!(r_live["totalTokens"], 50_000, "{r_live}");
     assert_eq!(r_live["unpricedTurns"], 0, "{r_live}");
     assert_eq!(r_live["costUsd"], 0.25, "{r_live}");
@@ -349,7 +350,7 @@ async fn usage_breakdown_aggregates_af_run_and_af_task_with_projection_done_and_
     assert_eq!(run_buckets.len(), 3, "{run_bd}");
     let unpriced_bucket = run_buckets
         .iter()
-        .find(|b| b["key"] == "run-done-unpriced")
+        .find(|b| b["afRun"] == "run-done-unpriced")
         .expect("unpriced bucket");
     assert!(
         unpriced_bucket["totals"]["costUsd"].is_null(),
@@ -385,31 +386,47 @@ async fn usage_breakdown_aggregates_af_run_and_af_task_with_projection_done_and_
     assert_eq!(task_buckets.len(), 3, "{task_bd}");
     let t_auth = task_buckets
         .iter()
-        .find(|b| b["key"] == "task-auth")
+        .find(|b| b["afTask"] == "task-auth")
         .expect("task-auth");
+    assert_eq!(t_auth["afRun"], "run-done-multi", "{t_auth}");
     assert_eq!(t_auth["completed"], true, "{t_auth}");
     assert_eq!(t_auth["totals"]["totalTokens"], 165_000, "{t_auth}");
     assert_eq!(t_auth["totals"]["costUsd"], 0.6, "{t_auth}");
     let t_billing = task_buckets
         .iter()
-        .find(|b| b["key"] == "task-billing")
+        .find(|b| b["afTask"] == "task-billing")
         .expect("task-billing");
+    assert_eq!(t_billing["afRun"], "run-done-unpriced", "{t_billing}");
     assert_eq!(t_billing["completed"], true, "{t_billing}");
     assert_eq!(t_billing["totals"]["totalTokens"], 210_000, "{t_billing}");
     assert!(t_billing["totals"]["costUsd"].is_null(), "{t_billing}");
     let t_wip = task_buckets
         .iter()
-        .find(|b| b["key"] == "task-wip")
+        .find(|b| b["afTask"] == "task-wip")
         .expect("task-wip");
+    assert_eq!(t_wip["afRun"], "run-live-self-done", "{t_wip}");
     assert_eq!(t_wip["completed"], false, "{t_wip}");
     assert_eq!(t_wip["totals"]["totalTokens"], 50_000, "{t_wip}");
+
+    let (st, filtered_bd) = send_request(
+        port,
+        Method::GET,
+        "/api/usage/breakdown?groupBy=af_run&from=2026-12-10&to=2026-12-10&provider=agy",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{filtered_bd}");
+    assert_eq!(filtered_bd["afRuns"].as_array().map(Vec::len), Some(1));
+    assert_eq!(filtered_bd["afRuns"][0]["afRun"], "run-done-unpriced");
+    assert_eq!(filtered_bd["afRuns"][0]["totalTokens"], 100_000);
+    assert!(filtered_bd["afRuns"][0]["costUsd"].is_null());
 
     let (st, post_bd) = send_request(
         port,
         Method::POST,
         "/api/usage/breakdown",
         Some(json!({
-            "groupBy": "provider",
+            "groupBy": "   ",
             "from": "2026-12-10",
             "to": "2026-12-10"
         })),
@@ -431,6 +448,223 @@ async fn usage_breakdown_aggregates_af_run_and_af_task_with_projection_done_and_
     assert_eq!(empty_bd["afRuns"].as_array().map(Vec::len), Some(0));
     assert!(empty_bd["afRunSummary"]["tokensPerCompletedRun"].is_null());
     assert!(empty_bd["afRunSummary"]["tokensPerCompletedTask"].is_null());
+    srv_task.abort();
+    state.release_lock();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn usage_breakdown_isolates_shared_task_and_cross_project_runs_and_reads_start_meta() {
+    let root = temp_dir("r2-isolation");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let repo_a = root.join("repo-a");
+    let repo_b = root.join("repo-b");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&repo_a).expect("mkdir repo-a");
+    fs::create_dir_all(&repo_b).expect("mkdir repo-b");
+    fs::write(
+        data_dir.join("usage-settings.json"),
+        r#"{"prices":[],"budgets":[],"rateLimitWarnPercent":85,"timezone":"UTC"}"#,
+    )
+    .expect("write usage settings");
+
+    let proj_conn = Connection::open(data_dir.join("projection.db")).expect("open projection.db");
+    proj_conn
+        .execute_batch(&format!(
+            "CREATE TABLE projects (id TEXT PRIMARY KEY, path TEXT, kit_json TEXT);
+             CREATE TABLE runs (project TEXT, run TEXT, origin TEXT, card_state TEXT, desired TEXT, row_json TEXT, PRIMARY KEY (project, run));
+             CREATE TABLE cards (project TEXT, key TEXT, origin TEXT, title TEXT, provider TEXT, host TEXT, request_id TEXT, run TEXT, card_state TEXT, exec_args_json TEXT, PRIMARY KEY (project, key));
+             CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+             INSERT INTO projects (id, path, kit_json) VALUES
+               ('af-repo-a', '{}', NULL),
+               ('af-repo-b', '{}', NULL);
+             INSERT INTO runs (project, run, origin, card_state, desired, row_json) VALUES
+               ('af-repo-a', 'run-a', 'issue:1', 'DONE', 'done', '{{}}'),
+               ('af-repo-a', 'run-b', 'issue:2', 'DONE', 'live', '{{}}'),
+               ('af-repo-b', 'run-cross', 'issue:3', 'DONE', 'done', '{{}}'),
+               ('af-repo-a', 'run-meta', 'issue:4', 'DONE', 'done', '{{}}');",
+            repo_a.display(),
+            repo_b.display()
+        ))
+        .expect("seed projection.db");
+    drop(proj_conn);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let cfg = Config {
+        host: "127.0.0.1".to_string(),
+        port,
+        token: TEST_TOKEN.to_string(),
+        version: "0.7.10-usage-af-run-r2".to_string(),
+        host_mode: HostMode::Normal,
+        attach_port: None,
+        headless_host: true,
+        instance_id: "inst-usage-af-run-r2".to_string(),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        resume_cmd: None,
+        lock_home: lock_dir.clone(),
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+    };
+    let state = Arc::new(
+        ServerState::from_config(cfg, port, None)
+            .await
+            .expect("from_config"),
+    );
+
+    if let Some(db) = state.db.as_ref() {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, is_git_repo, created_at, updated_at) VALUES
+                 ('desk-proj-a', 'local', 'Repo A', 'repo-a', ?1, 1, '2026-12-10T08:00:00Z', '2026-12-10T08:00:00Z'),
+                 ('desk-proj-b', 'local', 'Repo B', 'repo-b', ?2, 1, '2026-12-10T08:00:00Z', '2026-12-10T08:00:00Z')",
+                params![repo_a.display().to_string(), repo_b.display().to_string()],
+            )?;
+            insert_session(conn, "s-a", "desk-proj-a", "done", Some("run-a"), Some("t1"));
+            insert_session(conn, "s-b", "desk-proj-a", "done", Some("run-b"), Some("t1"));
+            insert_session(
+                conn,
+                "s-cross-a",
+                "desk-proj-a",
+                "done",
+                Some("run-cross"),
+                Some("t-cross"),
+            );
+            insert_session(
+                conn,
+                "s-cross-b",
+                "desk-proj-b",
+                "done",
+                Some("run-cross"),
+                Some("t-cross"),
+            );
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, model, autonomy, status, cwd, created_at, updated_at, start_meta, af_run, af_task)
+                 VALUES ('s-meta', 'desk-proj-a', 'agent', 'user', 'meta session', 's-meta', 'write', 'codex', 'gpt-5.4', 'standard', 'done', '/tmp', '2026-12-10T09:00:00Z', '2026-12-10T09:00:00Z', '{\"afRun\":\"run-meta\",\"afTask\":\"t-meta\"}', NULL, NULL)",
+                [],
+            )?;
+            for seed in [
+                TurnSeed {
+                    session_id: "s-a",
+                    turn_id: "t-a",
+                    project_id: "desk-proj-a",
+                    provider: "codex",
+                    model: "gpt-5.4",
+                    input_tokens: 100_000,
+                    output_tokens: 10_000,
+                    ts: "2026-12-10T10:00:00Z",
+                },
+                TurnSeed {
+                    session_id: "s-b",
+                    turn_id: "t-b",
+                    project_id: "desk-proj-a",
+                    provider: "codex",
+                    model: "gpt-5.4",
+                    input_tokens: 200_000,
+                    output_tokens: 20_000,
+                    ts: "2026-12-10T10:05:00Z",
+                },
+                TurnSeed {
+                    session_id: "s-cross-a",
+                    turn_id: "t-ca",
+                    project_id: "desk-proj-a",
+                    provider: "codex",
+                    model: "gpt-5.4",
+                    input_tokens: 50_000,
+                    output_tokens: 5_000,
+                    ts: "2026-12-10T10:10:00Z",
+                },
+                TurnSeed {
+                    session_id: "s-cross-b",
+                    turn_id: "t-cb",
+                    project_id: "desk-proj-b",
+                    provider: "codex",
+                    model: "gpt-5.4",
+                    input_tokens: 60_000,
+                    output_tokens: 6_000,
+                    ts: "2026-12-10T10:15:00Z",
+                },
+                TurnSeed {
+                    session_id: "s-meta",
+                    turn_id: "t-meta",
+                    project_id: "desk-proj-a",
+                    provider: "codex",
+                    model: "gpt-5.4",
+                    input_tokens: 80_000,
+                    output_tokens: 8_000,
+                    ts: "2026-12-10T10:20:00Z",
+                },
+            ] {
+                insert_usage_turn(conn, &seed);
+            }
+            Ok(())
+        })
+        .expect("seed desk db");
+    }
+
+    let signals = af_desk_server::server::ShutdownSignals::register().expect("signals");
+    let srv_state = Arc::clone(&state);
+    let srv_task = tokio::spawn(async move {
+        let _ = af_desk_server::server::serve_with_signals(listener, srv_state, signals).await;
+    });
+
+    let (st, bd) = send_request(
+        port,
+        Method::GET,
+        "/api/usage/breakdown?groupBy=af_task&from=2026-12-10&to=2026-12-10",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{bd}");
+
+    let tasks = bd["afTasks"].as_array().expect("afTasks");
+    let t1_rows: Vec<&Value> = tasks.iter().filter(|t| t["afTask"] == "t1").collect();
+    assert_eq!(t1_rows.len(), 2, "{bd}");
+    let t1_a = t1_rows
+        .iter()
+        .find(|t| t["afRun"] == "run-a")
+        .expect("run-a t1");
+    let t1_b = t1_rows
+        .iter()
+        .find(|t| t["afRun"] == "run-b")
+        .expect("run-b t1");
+    assert_eq!(t1_a["completed"], true, "{t1_a}");
+    assert_eq!(t1_a["totalTokens"], 110_000, "{t1_a}");
+    assert_eq!(t1_b["completed"], false, "{t1_b}");
+    assert_eq!(t1_b["totalTokens"], 220_000, "{t1_b}");
+
+    let runs = bd["afRuns"].as_array().expect("afRuns");
+    let cross_a = runs
+        .iter()
+        .find(|r| r["projectId"] == "desk-proj-a" && r["afRun"] == "run-cross")
+        .expect("proj-a run-cross");
+    let cross_b = runs
+        .iter()
+        .find(|r| r["projectId"] == "desk-proj-b" && r["afRun"] == "run-cross")
+        .expect("proj-b run-cross");
+    assert_eq!(cross_a["completed"], false, "{cross_a}");
+    assert_eq!(cross_b["completed"], true, "{cross_b}");
+
+    let meta_run = runs
+        .iter()
+        .find(|r| r["afRun"] == "run-meta")
+        .expect("run-meta");
+    assert_eq!(meta_run["completed"], true, "{meta_run}");
+    assert_eq!(meta_run["afTask"], "t-meta", "{meta_run}");
+
+    assert_eq!(bd["afRunSummary"]["completedTasks"], 3, "{bd}");
+    assert_eq!(bd["afRunSummary"]["completedTaskTokens"], 264_000, "{bd}");
+    assert_eq!(
+        bd["afRunSummary"]["tokensPerCompletedTask"], 88_000.0,
+        "{bd}"
+    );
 
     srv_task.abort();
     state.release_lock();

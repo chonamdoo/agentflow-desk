@@ -78,12 +78,24 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             .unwrap_or("provider")
             .to_string();
         let (from, to) = default_range(&q, tz_offset);
-        let project_id = q
-            .get("projectId")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        return Some(handle_usage_breakdown(ctx, group_by, from, to, project_id, tz_offset).await);
+        let opt_param = |key: &str| {
+            q.get(key)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        };
+        let params = UsageBreakdownParams {
+            group_by,
+            from,
+            to,
+            project_id: opt_param("projectId"),
+            provider: opt_param("provider"),
+            model: opt_param("model"),
+            role: opt_param("role"),
+            source: opt_param("source"),
+            tz_offset,
+        };
+        return Some(handle_usage_breakdown(ctx, params).await);
     }
 
     if path == "/usage/export.csv" {
@@ -206,17 +218,43 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     None
 }
 
+pub(crate) struct UsageBreakdownParams {
+    pub group_by: String,
+    pub from: String,
+    pub to: String,
+    pub project_id: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub role: Option<String>,
+    pub source: Option<String>,
+    pub tz_offset: i32,
+}
+
 pub(crate) async fn handle_usage_breakdown(
     ctx: &Batch1Context<'_>,
-    group_by: String,
-    from: String,
-    to: String,
-    project_id: Option<String>,
-    tz_offset: i32,
+    params: UsageBreakdownParams,
 ) -> Response<Full<Bytes>> {
+    let UsageBreakdownParams {
+        group_by,
+        from,
+        to,
+        project_id,
+        provider,
+        model,
+        role,
+        source,
+        tz_offset,
+    } = params;
     let res = run_db(ctx.db, move |db| {
-        let report = db.usage_report_with_tz(&from, &to, project_id.as_deref(), tz_offset)?;
-        let af = db.usage_af_run_breakdown_with_tz(&from, &to, project_id.as_deref(), tz_offset)?;
+        let filters = af_desk_db::read::UsageReportFilters {
+            project_id: project_id.as_deref(),
+            provider: provider.as_deref(),
+            model: model.as_deref(),
+            role: role.as_deref(),
+            source: source.as_deref(),
+        };
+        let report = db.usage_report_with_filters(&from, &to, tz_offset, filters.clone())?;
+        let af = db.usage_af_run_breakdown_with_filters(&from, &to, tz_offset, filters)?;
         Ok((report, af))
     })
     .await;
@@ -291,13 +329,17 @@ fn breakdown_bucket_json(bucket: &UsageBucket) -> Value {
 }
 
 fn af_run_bucket_json(row: &AfRunUsageRow) -> Value {
+    let key = match row.project_id.as_deref() {
+        Some(pid) => format!("{pid}:{}", row.af_run),
+        None => row.af_run.clone(),
+    };
     let label = row
         .af_task
         .as_deref()
         .map(|task| format!("{} ({task})", row.af_run))
         .unwrap_or_else(|| row.af_run.clone());
     json!({
-        "key": row.af_run,
+        "key": key,
         "label": label,
         "afRun": row.af_run,
         "afTask": row.af_task,
@@ -324,9 +366,14 @@ fn af_run_bucket_json(row: &AfRunUsageRow) -> Value {
 }
 
 fn af_task_bucket_json(row: &AfTaskUsageRow) -> Value {
+    let key = match row.project_id.as_deref() {
+        Some(pid) => format!("{pid}:{}:{}", row.af_run, row.af_task),
+        None => format!("{}:{}", row.af_run, row.af_task),
+    };
     json!({
-        "key": row.af_task,
-        "label": row.af_task,
+        "key": key,
+        "label": format!("{} ({})", row.af_task, row.af_run),
+        "afRun": row.af_run,
         "afTask": row.af_task,
         "afRuns": row.af_runs,
         "projectId": row.project_id,
