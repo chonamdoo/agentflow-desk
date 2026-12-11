@@ -303,11 +303,7 @@ pub struct WorkingStep {
 }
 
 impl WorkingStep {
-    pub fn running(
-        kind: WorkingStepKind,
-        label: impl Into<String>,
-        detail: Option<String>,
-    ) -> Self {
+    pub fn running(kind: WorkingStepKind, label: impl Into<String>, detail: Option<String>) -> Self {
         Self {
             kind,
             label: label.into(),
@@ -325,11 +321,7 @@ impl WorkingStep {
         }
     }
 
-    pub fn skipped(
-        kind: WorkingStepKind,
-        label: impl Into<String>,
-        detail: Option<String>,
-    ) -> Self {
+    pub fn skipped(kind: WorkingStepKind, label: impl Into<String>, detail: Option<String>) -> Self {
         Self {
             kind,
             label: label.into(),
@@ -1067,7 +1059,12 @@ fn render_note_bar(
         );
     }
     if !note.body.trim().is_empty() {
-        text_col = text_col.child(div().w_full().max_w_full().child(note.body.clone()));
+        text_col = text_col.child(
+            div()
+                .w_full()
+                .max_w_full()
+                .child(note.body.clone()),
+        );
     }
 
     div()
@@ -1083,10 +1080,7 @@ fn render_note_bar(
         .child(text_col)
 }
 
-fn render_detail_section_label(
-    text: impl Into<SharedString>,
-    palette: &'static ThemePalette,
-) -> Div {
+fn render_detail_section_label(text: impl Into<SharedString>, palette: &'static ThemePalette) -> Div {
     div()
         .text_size(px(type_scale::XS3))
         .line_height(px(type_scale::LH_XS3))
@@ -1266,13 +1260,7 @@ fn render_expanded_details(
                 continue;
             }
             let ratio = (ms as f32 / total).max(0.04);
-            bar = bar.child(
-                div()
-                    .h_full()
-                    .flex_grow()
-                    .w(gpui::relative(ratio))
-                    .bg(color),
-            );
+            bar = bar.child(div().h_full().flex_grow().w(gpui::relative(ratio)).bg(color));
             legend = legend.child(
                 div()
                     .flex()
@@ -1917,12 +1905,8 @@ mod tests {
             WorkingVisualState::Stopped.header_status_label(None),
             WorkingVisualState::Failed.header_status_label(None),
             WorkingVisualState::Done.header_status_label(format_done_summary(1, 3).as_deref()),
-            WorkingVisualState::Active
-                .action_label_ko(false)
-                .to_string(),
-            WorkingVisualState::Stopped
-                .action_label_ko(false)
-                .to_string(),
+            WorkingVisualState::Active.action_label_ko(false).to_string(),
+            WorkingVisualState::Stopped.action_label_ko(false).to_string(),
             WorkingVisualState::Done.action_label_ko(false).to_string(),
             WorkingVisualState::Done.action_label_ko(true).to_string(),
             room_count_label_ko(0),

@@ -9048,12 +9048,14 @@ pub(crate) fn build_thread_working_card_data(
             ThreadRoleKind::Error => {
                 let reason = compact_single_line(item.body.trim(), 96);
                 turn_error = Some(reason);
-                turn_error_code = item
-                    .meta
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
+                if !matches!(item.badge.as_str(), "훅 실패" | "훅 차단") {
+                    turn_error_code = item
+                        .meta
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
                 push_compact_working_step(
                     &mut steps,
                     WorkingStep::failed(WorkingStepKind::RunCommand, "명령 실패", None),
@@ -12388,5 +12390,61 @@ mod tests {
             Some("프로바이더 로그인이 만료되었습니다.")
         );
         assert!(note.body.contains("다시 로그인"));
+    }
+
+    #[test]
+    fn working_card_ignores_failed_hook_duration_meta_after_auth_required_error() {
+        let now = Instant::now();
+        let items = vec![
+            ThreadItemView {
+                id: "u1".to_string(),
+                badge: "나".to_string(),
+                role_kind: ThreadRoleKind::User,
+                body: "hello".to_string(),
+                meta: None,
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+            ThreadItemView {
+                id: "e1".to_string(),
+                badge: "오류".to_string(),
+                role_kind: ThreadRoleKind::Error,
+                body: "unauthorized".to_string(),
+                meta: Some("auth_required".to_string()),
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+            ThreadItemView {
+                id: "h1".to_string(),
+                badge: "훅 실패".to_string(),
+                role_kind: ThreadRoleKind::Error,
+                body: "post-turn hook failed".to_string(),
+                meta: Some("120ms".to_string()),
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+        ];
+        let card = build_thread_working_card_data(
+            "sess-auth-hook",
+            "idle",
+            false,
+            &items,
+            None,
+            Some(now),
+            Some(now),
+            Some(1200),
+            false,
+            false,
+            now + Duration::from_secs(2),
+        )
+        .expect("failed turn with trailing failed hook builds working card");
+        let note = card.note.expect("failed note present");
+        assert_eq!(
+            note.lead.as_deref(),
+            Some("프로바이더 로그인이 만료되었습니다.")
+        );
     }
 }
