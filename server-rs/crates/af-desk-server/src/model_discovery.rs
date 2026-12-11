@@ -756,7 +756,9 @@ impl ModelDiscoveryCache {
         }
         let (home_dir, env_path) = self.effective_env(data_dir);
         let bin_path = resolve_discovery_binary(provider, Some(&home_dir), env_path.as_deref())?;
-        let current_fp = compute_fingerprint(&bin_path, entry.fingerprint.active_agy_home.clone())?;
+        let agy_env = resolve_agy_env_if_needed(provider, data_dir, &home_dir, &[]);
+        let active_agy_home = agy_env.map(|(home, _)| home);
+        let current_fp = compute_fingerprint(&bin_path, active_agy_home)?;
         if entry.fingerprint != current_fp {
             return None;
         }

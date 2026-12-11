@@ -141,7 +141,7 @@ xcodebuild -project mobile/ios/AgentFlow.xcodeproj -scheme AgentFlow -destinatio
 |---|---|---|
 | **IOS-1** | `AgentFlowKit` 전체 스위프트 단위 테스트 (`SchedulesView`, `ScheduleComposer`, 파싱·정책·모델 전체) | PASS (`267/267`) |
 | **IOS-2** | `xcodebuild` 시뮬레이터 빌드·설치·런치 및 첫 화면(`홈`/`확인`/`프로젝트`/`봇` 플로팅 탭바, `기기 연결`, 모델 선택기) 시각 확인 | PASS |
-| **IOS-3** | **[자동화됨, #718/#752]** `mobile/ios/UITests/McpReadOnlyRealServerUITests.swift` (`cargo run --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools -- mobile-real-server-ui-e2e --platform ios`): 실서버(`af-desk-server`, 격리 빈 dir·모델 호출 0회) `iPhone 18 Pro` 시뮬레이터 딥링크 페어링 후 봇 스레드 `연결된 MCP 도구` XCUITest(`AgentFlowUITests`) 접근성 트리 검증: `app.switches.count == 0`, `Attached MCP`(`stdio · 미점검`, `연결됨`) vs `Unattached MCP`(`stdio · 비활성`, `연결 안 됨`) 구분 노출, `"MCP 연결은 데스크톱에서 바꿀 수 있습니다."` 노출 | PASS (#718/#752 모바일 실서버 UI E2E 하네스 병합 반영; 단독 실행 기준, Android 동시 실행 회귀는 #773 추적) |
+| **IOS-3** | **[자동화됨]** `mobile/ios/UITests/McpReadOnlyRealServerUITests.swift` (`cargo run --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools -- mobile-real-server-ui-e2e --platform ios`): 실서버(`af-desk-server`, 격리 빈 dir·모델 호출 0회) `iPhone 18 Pro` 시뮬레이터 딥링크 페어링 후 봇 스레드 `연결된 MCP 도구` XCUITest(`AgentFlowUITests`) 접근성 트리 검증: `app.switches.count == 0`, `Attached MCP`(`stdio · 미점검`, `연결됨`) vs `Unattached MCP`(`stdio · 비활성`, `연결 안 됨`) 구분 노출, `"MCP 연결은 데스크톱에서 바꿀 수 있습니다."` 노출 | FAIL (pre-existing: `MCP Verify Bot row must exist`, `xcodebuild` exit 65) |
 
 ---
 

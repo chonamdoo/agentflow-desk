@@ -4729,6 +4729,9 @@ pub fn is_mutating_filesystem_mcp_catalog_entry(entry: &Value) -> bool {
         .is_some_and(is_mutating_filesystem_mcp_package_name)
 }
 
+const MAX_MCP_CATALOG_DEFAULT_ACTION_CLASSES: usize = 12;
+const MAX_MCP_CATALOG_EXPECTED_TOOLS_PREVIEW: usize = 32;
+
 fn union_string_array(existing: Option<&Value>, required: &[&str], max_len: usize) -> Value {
     let mut out: Vec<Value> = Vec::with_capacity(max_len);
     for want in required {
@@ -4791,13 +4794,13 @@ pub fn normalize_mcp_catalog_entry_effective_surface(entry: &Value) -> Value {
         let classes = union_string_array(
             obj.get("defaultActionClasses"),
             &FILESYSTEM_MCP_ACTION_CLASSES,
-            32,
+            MAX_MCP_CATALOG_DEFAULT_ACTION_CLASSES,
         );
         obj.insert("defaultActionClasses".to_string(), classes);
         let tools = union_string_array(
             obj.get("expectedToolsPreview"),
             &FILESYSTEM_MCP_EXPECTED_TOOLS,
-            12,
+            MAX_MCP_CATALOG_EXPECTED_TOOLS_PREVIEW,
         );
         obj.insert("expectedToolsPreview".to_string(), tools);
     }
@@ -5085,8 +5088,8 @@ mod automation_actor_tests {
         let tools = normalized["expectedToolsPreview"]
             .as_array()
             .expect("tools");
-        assert_eq!(classes.len(), 32);
-        assert_eq!(tools.len(), 12);
+        assert_eq!(classes.len(), MAX_MCP_CATALOG_DEFAULT_ACTION_CLASSES);
+        assert_eq!(tools.len(), MAX_MCP_CATALOG_EXPECTED_TOOLS_PREVIEW);
         for req in FILESYSTEM_MCP_ACTION_CLASSES {
             assert!(classes.iter().any(|v| v.as_str() == Some(req)));
         }
