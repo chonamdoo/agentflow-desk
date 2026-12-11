@@ -1283,30 +1283,21 @@ mod tests {
     }
 
     async fn start_local_provider_account_server(
+        server_bin: &std::path::Path,
+        migrations_dir: &std::path::Path,
         root: &std::path::Path,
         data_dir: &std::path::Path,
         fake_host_home: &std::path::Path,
         token: &str,
     ) -> (String, ChildGuard) {
         use std::io::{BufRead, BufReader};
-        use std::path::PathBuf;
         use std::process::{Command, Stdio};
 
         use serde_json::Value;
 
-        let bin = std::env::var_os("AF_DESK_SERVER_BIN")
-            .filter(|v| !v.is_empty())
-            .expect("AF_DESK_SERVER_BIN must be set to a real af-desk-server binary");
-        assert!(
-            std::path::Path::new(&bin).is_file(),
-            "AF_DESK_SERVER_BIN does not point to an existing file: {}",
-            bin.to_string_lossy()
-        );
         let lock_dir = root.join("lock");
         std::fs::create_dir_all(&lock_dir).unwrap();
-        let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../../server-rs/crates/af-desk-db/migrations");
-        let mut child = Command::new(bin)
+        let mut child = Command::new(server_bin)
             .args([
                 "--host",
                 "127.0.0.1",
@@ -1361,8 +1352,15 @@ mod tests {
         let _tmp_guard = TempDirGuard(root.clone());
 
         let token = "g17-isolated-cli-test-token-0123456789abcdef";
-        let (base_url, _server_guard) =
-            start_local_provider_account_server(&root, &data_dir, &fake_host_home, token).await;
+        let (base_url, _server_guard) = start_local_provider_account_server(
+            &crate::test_server_bin::af_desk_server_bin(),
+            &crate::test_server_bin::migrations_dir(),
+            &root,
+            &data_dir,
+            &fake_host_home,
+            token,
+        )
+        .await;
         let client = DeskClient::new(DeskConfig::new(base_url, token).unwrap()).unwrap();
 
         let mut state = AddAccountModalState::default();

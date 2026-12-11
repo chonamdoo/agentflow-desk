@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "../src/test_server_bin.rs"]
+mod test_server_bin;
+
 use std::collections::BTreeMap;
 use std::io::BufRead;
 use std::path::PathBuf;
@@ -26,29 +29,8 @@ impl Drop for TempServer {
     }
 }
 
-fn find_server_bin() -> PathBuf {
-    if let Ok(p) = std::env::var("AF_DESK_SERVER_BIN") {
-        return PathBuf::from(p);
-    }
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest
-        .join("..")
-        .join("..")
-        .join("..")
-        .join("..")
-        .join("server-rs")
-        .join("target")
-        .join("debug")
-        .join("af-desk-server")
-}
-
 fn spawn_real_server() -> TempServer {
-    let bin = find_server_bin();
-    assert!(
-        bin.is_file(),
-        "af-desk-server binary missing at {}",
-        bin.display()
-    );
+    let bin = test_server_bin::af_desk_server_bin();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
@@ -58,8 +40,7 @@ fn spawn_real_server() -> TempServer {
     let data_dir = home.join("data");
     std::fs::create_dir_all(&lock_dir).expect("create lock_dir");
     std::fs::create_dir_all(&data_dir).expect("create data_dir");
-    let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../../server-rs/crates/af-desk-db/migrations");
+    let migrations_dir = test_server_bin::migrations_dir();
     assert!(
         migrations_dir.is_dir(),
         "migrations_dir missing: {}",

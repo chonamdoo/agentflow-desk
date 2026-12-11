@@ -60,6 +60,8 @@ pub(crate) mod setup_view;
 pub(crate) mod studios_think_pane;
 pub(crate) mod surface_state;
 pub(crate) mod task_pane;
+#[cfg(test)]
+pub(crate) mod test_server_bin;
 pub(crate) mod theme;
 pub(crate) mod thread_pane;
 #[cfg(not(test))]

@@ -3696,24 +3696,7 @@ mod tests {
             }
         }
 
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let server_bin = std::env::var_os("AF_DESK_SERVER_BIN")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("CARGO_TARGET_DIR")
-                    .filter(|v| !v.is_empty())
-                    .map(|d| PathBuf::from(d).join("debug/af-desk-server"))
-                    .filter(|p| p.is_file())
-            })
-            .unwrap_or_else(|| {
-                manifest_dir.join("../../../../server-rs/target/debug/af-desk-server")
-            });
-        assert!(
-            server_bin.is_file(),
-            "af-desk-server binary missing: {}",
-            server_bin.display()
-        );
+        let server_bin = crate::test_server_bin::af_desk_server_bin();
 
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -3734,8 +3717,7 @@ mod tests {
         let _guard = TempDirGuard(root.clone());
 
         let token = "g30-g61-view-e2e-token-0123456789abcdef";
-        let migrations_dir =
-            manifest_dir.join("../../../../server-rs/crates/af-desk-db/migrations");
+        let migrations_dir = crate::test_server_bin::migrations_dir();
         let child = Command::new(&server_bin)
             .args([
                 "--host",

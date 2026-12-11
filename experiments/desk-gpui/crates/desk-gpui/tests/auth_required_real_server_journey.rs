@@ -67,54 +67,13 @@ impl Drop for TempRealServer {
     }
 }
 
-fn resolve_desk_server_bin() -> PathBuf {
-    if let Some(bin) = std::env::var_os("AF_DESK_SERVER_BIN").filter(|v| !v.is_empty()) {
-        let path = PathBuf::from(bin);
-        assert!(
-            path.is_file(),
-            "AF_DESK_SERVER_BIN does not point to an existing file: {}",
-            path.display()
-        );
-        return path;
-    }
-
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let server_manifest = manifest_dir.join("../../../../server-rs/Cargo.toml");
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| manifest_dir.join("../../../../server-rs/target"));
-    for profile in ["debug", "release"] {
-        let candidate = target_dir.join(profile).join("af-desk-server");
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-
-    let status = Command::new("cargo")
-        .args(["build", "--locked", "--manifest-path"])
-        .arg(&server_manifest)
-        .args(["-p", "af-desk-server", "--bin", "af-desk-server"])
-        .env("CARGO_TARGET_DIR", &target_dir)
-        .status()
-        .expect("invoke cargo build for af-desk-server");
-    assert!(status.success(), "cargo build af-desk-server failed");
-    let candidate = target_dir.join("debug/af-desk-server");
-    assert!(
-        candidate.is_file(),
-        "af-desk-server binary missing after build: {}",
-        candidate.display()
-    );
-    candidate
-}
-
 fn write_executable(path: &Path, body: &str) {
     std::fs::write(path, body).expect("write executable");
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 }
 
 fn spawn_real_server_with_unauthorized_claude() -> TempRealServer {
-    let bin = resolve_desk_server_bin();
+    let bin = desk_app_bin::test_server_bin::af_desk_server_bin();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
@@ -144,8 +103,7 @@ fn spawn_real_server_with_unauthorized_claude() -> TempRealServer {
          exit 1\n",
     );
 
-    let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../../server-rs/crates/af-desk-db/migrations");
+    let migrations_dir = desk_app_bin::test_server_bin::migrations_dir();
     assert!(
         migrations_dir.is_dir(),
         "migrations_dir missing: {}",
