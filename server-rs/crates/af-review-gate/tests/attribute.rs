@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_review_gate::attribute::{
     ATTRIBUTE_SCHEMA, AttributeOptions, attribute_repo, is_excluded_path, is_fix_subject,
+    parse_unified_zero_deleted_ranges,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -73,16 +74,26 @@ fn commit_file(dir: &Path, rel: &str, content: &str, msg: &str, ts: i64) -> Stri
 }
 
 #[test]
-fn attribute_traces_direct_and_inner_merge_fixes_excludes_docs_and_is_deterministic() {
+fn attribute_traces_direct_and_inner_merge_fixes_without_overattributing_sibling_feat() {
     let repo = new_temp_repo("szz");
     let t0 = 1_760_000_000i64;
 
-    let origin_sha = commit_file(
+    run_git_at(&repo.0, &["config", "diff.noprefix", "true"], None);
+    run_git_at(&repo.0, &["config", "color.diff", "always"], None);
+
+    let origin_a = commit_file(
         &repo.0,
         "src/core.rs",
         "pub fn calc(x: i32) -> i32 {\n    x + 1\n}\n",
         "feat(core): initial calc",
         t0,
+    );
+    let origin_b = commit_file(
+        &repo.0,
+        "src/unrelated.rs",
+        "pub fn helper() -> i32 {\n    10\n}\n",
+        "feat(unrelated): helper",
+        t0 + 1_800,
     );
     let docs_sha = commit_file(
         &repo.0,
@@ -106,13 +117,20 @@ fn attribute_traces_direct_and_inner_merge_fixes_excludes_docs_and_is_determinis
         t0 + 2 * 86_400,
     );
 
-    run_git_at(&repo.0, &["checkout", "-b", "branch-inner-fix"], None);
+    run_git_at(&repo.0, &["checkout", "-b", "branch-mixed"], None);
+    let _sibling_feat = commit_file(
+        &repo.0,
+        "src/unrelated.rs",
+        "pub fn helper() -> i32 {\n    20\n}\n",
+        "feat(unrelated): bump helper",
+        t0 + 3 * 86_400,
+    );
     let _inner_fix_sha = commit_file(
         &repo.0,
         "src/core.rs",
         "pub fn calc(x: i32) -> i32 {\n    x.saturating_add(2)\n}\n",
         "fix(core): guard overflow inside merge",
-        t0 + 3 * 86_400,
+        t0 + 3 * 86_400 + 60,
     );
     run_git_at(&repo.0, &["checkout", "main"], None);
     let merge_ts = t0 + 3 * 86_400 + 600;
@@ -121,9 +139,9 @@ fn attribute_traces_direct_and_inner_merge_fixes_excludes_docs_and_is_determinis
         &[
             "merge",
             "--no-ff",
-            "branch-inner-fix",
+            "branch-mixed",
             "-m",
-            "Merge branch 'branch-inner-fix'",
+            "Merge branch 'branch-mixed'",
         ],
         Some(merge_ts),
     );
@@ -137,42 +155,127 @@ fn attribute_traces_direct_and_inner_merge_fixes_excludes_docs_and_is_determinis
     assert_eq!(report1, report2);
     assert_eq!(report1.schema, ATTRIBUTE_SCHEMA);
     assert!(!report1.disabled);
+    assert!(report1.skipped_errors.is_empty());
 
-    let origin_row = report1
+    let row_a = report1
         .commits
         .iter()
-        .find(|c| c.sha == origin_sha)
-        .expect("origin commit");
-    assert!(origin_row.followup_fix_within_window);
-    assert!(origin_row.attributed_fix_count >= 1);
+        .find(|c| c.sha == origin_a)
+        .expect("origin a");
+    assert!(row_a.followup_fix_within_window_title);
+    assert!(row_a.followup_fix_within_window_upper_bound);
+
+    let row_b = report1
+        .commits
+        .iter()
+        .find(|c| c.sha == origin_b)
+        .expect("origin b");
+    assert!(
+        !row_b.followup_fix_within_window_upper_bound,
+        "sibling feat commit inside merge must not attribute origin_b as a fix"
+    );
 
     let docs_row = report1
         .commits
         .iter()
         .find(|c| c.sha == docs_sha)
         .expect("docs commit");
-    assert!(!docs_row.followup_fix_within_window);
+    assert!(!docs_row.followup_fix_within_window_upper_bound);
     assert_eq!(docs_row.loc_added, 0);
 
-    assert!(
-        report1.pairs.iter().any(|p| p.via_inner_merge),
-        "inner merge fix commit must be attributed even when merge title is not fix:"
-    );
+    assert_eq!(report1.summary.title_pair_count, 1);
+    assert_eq!(report1.summary.upper_bound_pair_count, 2);
     assert_eq!(report1.summary.inner_merge_fix_commits, 1);
-    assert!(report1.summary.null_expected_attributed_commits > 0.0);
+    assert_eq!(report1.summary.null_sampled_pair_count, 2);
     assert!(report1.summary.within_7d_ratio > 0.99);
+}
 
-    let disabled = attribute_repo(
-        &repo.0,
-        &AttributeOptions {
-            class_b_disabled: true,
-            ..opts
-        },
-    )
-    .expect("disabled report");
-    assert!(disabled.disabled);
-    assert!(disabled.commits.is_empty());
-    assert!(disabled.pairs.is_empty());
+#[test]
+fn null_baseline_exact_when_single_logic_candidate_and_zero_when_only_docs_fix() {
+    let repo = new_temp_repo("null-exact");
+    let t0 = 1_760_100_000i64;
+    let _c1 = commit_file(&repo.0, "src/a.rs", "fn a() {}\n", "feat: a", t0);
+    let _docs = commit_file(&repo.0, "README.md", "hi\n", "docs: hi", t0 + 100);
+    let _docs_fix = commit_file(&repo.0, "README.md", "hello\n", "fix: docs", t0 + 200);
+
+    let r0 = attribute_repo(&repo.0, &AttributeOptions::default()).expect("docs-only fix");
+    assert_eq!(r0.summary.null_sampled_pair_count, 0);
+    assert_eq!(r0.summary.null_expected_attributed_commits, 0.0);
+
+    let _logic_fix = commit_file(&repo.0, "src/a.rs", "fn a() { () }\n", "fix: a", t0 + 300);
+    let r1 = attribute_repo(&repo.0, &AttributeOptions::default()).expect("one logic pair");
+    assert_eq!(r1.summary.null_sampled_pair_count, 1);
+    assert_eq!(
+        r1.summary.null_expected_attributed_commits, 1.0,
+        "with exactly 1 prior logic commit (docs excluded), null must pick it with probability 1.0"
+    );
+}
+
+#[test]
+fn diff_parser_ignores_deleted_body_lines_resembling_diff_headers() {
+    let diff = "\
+diff --git a/src/demo.rs b/src/demo.rs
+index 1111111..2222222 100644
+--- a/src/demo.rs
++++ b/src/demo.rs
+@@ -10,2 +10,1 @@
+--- a/fake/path.rs
+--- /dev/null
++replacement
+@@ -20,1 +19,1 @@
+-old_line
++new_line
+";
+    let ranges = parse_unified_zero_deleted_ranges(diff);
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(ranges.get("src/demo.rs"), Some(&vec![(10, 2), (20, 1)]));
+}
+
+#[test]
+fn cli_attribute_enforces_class_b_off_and_rejects_zero_max_commits() {
+    let repo = new_temp_repo("cli");
+    let t0 = 1_760_200_000i64;
+    commit_file(&repo.0, "src/lib.rs", "pub fn x() {}\n", "feat: x", t0);
+
+    let bin = env!("CARGO_BIN_EXE_af-review-gate");
+    let bad = Command::new(bin)
+        .args(["attribute", "--repo-root"])
+        .arg(&repo.0)
+        .args(["--max-commits", "0"])
+        .output()
+        .expect("run bin bad");
+    assert_eq!(bad.status.code(), Some(2));
+
+    let off = Command::new(bin)
+        .env("AFDESK_B_OFF", "1")
+        .args(["attribute", "--repo-root"])
+        .arg(&repo.0)
+        .output()
+        .expect("run bin off");
+    assert!(off.status.success());
+    let val: serde_json::Value = serde_json::from_slice(&off.stdout).expect("parse json");
+    assert_eq!(val["disabled"], true);
+    assert_eq!(val["commits"].as_array().map(Vec::len), Some(0));
+}
+
+#[test]
+fn class_a_modules_never_import_class_b_attribute() {
+    let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    for file in [
+        "tier.rs",
+        "judge.rs",
+        "eligibility.rs",
+        "rounds.rs",
+        "policy.rs",
+        "submission.rs",
+        "manifest.rs",
+    ] {
+        let body = fs::read_to_string(src_dir.join(file)).expect("read class A module");
+        assert!(
+            !body.contains("crate::attribute") && !body.contains("af_review_gate::attribute"),
+            "Class A module {file} must not import Class B attribute"
+        );
+    }
 }
 
 #[test]

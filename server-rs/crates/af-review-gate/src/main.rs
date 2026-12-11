@@ -9,7 +9,7 @@ use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use af_review_gate::attribute::{AttributeOptions, attribute_repo};
+use af_review_gate::attribute::{AttributeOptions, attribute_repo, is_class_b_disabled_from_env};
 use af_review_gate::breaker::{
     BreakerEvent, BreakerGuards, BreakerState, evaluate_breaker, parse_breaker_events_json,
 };
@@ -2518,12 +2518,9 @@ fn write_json_output<T: serde::Serialize>(value: &T, out_path: Option<&PathBuf>)
 }
 
 fn cmd_attribute(args: &[String]) -> ExitCode {
-    const UNSHIP_TRIGGER: &str = af_review_gate::attribute::UNSHIP_TRIGGER;
-    let _ = UNSHIP_TRIGGER;
     let mut repo_root = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut opts = AttributeOptions {
-        class_b_disabled: env::var("AFDESK_B_OFF").ok().as_deref() == Some("1")
-            || env::var("AF_B_OFF").ok().as_deref() == Some("1"),
+        class_b_disabled: is_class_b_disabled_from_env(),
         ..AttributeOptions::default()
     };
     let mut out_path: Option<PathBuf> = None;
@@ -2548,13 +2545,17 @@ fn cmd_attribute(args: &[String]) -> ExitCode {
                 i += 2;
             }
             "--max-commits" => {
-                let Some(val) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                let Some(val) = args
+                    .get(i + 1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|n| *n >= 1)
+                else {
                     eprintln!(
                         "af-review-gate attribute: --max-commits requires a positive integer"
                     );
                     return ExitCode::from(2);
                 };
-                opts.max_commits = val.max(1);
+                opts.max_commits = val;
                 i += 2;
             }
             "--window-days" => {
