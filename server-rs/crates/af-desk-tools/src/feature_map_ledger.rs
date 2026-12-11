@@ -1,15 +1,28 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use af_protocol::capabilities::CapabilityId;
 use serde::Serialize;
 
 use crate::completion_report::{CompletionReport, SCHEMA_VERSION as COMPLETION_REPORT_SCHEMA};
-use crate::feature_map::{is_rust_test_file, parse_cited_tokens_str, strip_rust_cfg_test};
+use crate::feature_map::{
+    is_rust_test_file, parse_cited_tokens_str, strip_rust_cfg_test, verify_feature_map_with_options,
+};
 
 const UI_SELECTOR_KINDS: [&str; 4] = ["testid", "gpui-id", "ios-id", "android-tag"];
 const TEMPLATE_JOURNEY_FILE: &str = "TEMPLATE.journey.json";
+const VERIFIED_EVIDENCE_PATH_PREFIXES: [&str; 4] = [
+    "server-rs/crates/",
+    "app/apps/",
+    "experiments/desk-gpui/crates/",
+    "mobile/",
+];
+
+static SELF_TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,6 +75,8 @@ enum JourneyExecResult {
 
 #[derive(Debug, Default)]
 struct ParsedCompletionReport {
+    commit_sha: String,
+    tree_sha: String,
     journeys: BTreeMap<String, JourneyExecResult>,
     redlist: BTreeMap<String, String>,
 }
@@ -155,23 +170,76 @@ fn extract_status_tag(raw: &str) -> (String, String) {
     (strip_backticks(t), String::new())
 }
 
+fn parse_line_spec_max(line_part: &str) -> Option<usize> {
+    let mut max_line = 0usize;
+    let mut saw_any = false;
+    for segment in line_part.split(',') {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            return None;
+        }
+        if let Some((start_raw, end_raw)) = seg.split_once('-') {
+            let start_str = start_raw
+                .trim()
+                .strip_prefix('L')
+                .unwrap_or(start_raw.trim());
+            let end_str = end_raw.trim().strip_prefix('L').unwrap_or(end_raw.trim());
+            if start_str.is_empty()
+                || end_str.is_empty()
+                || !start_str.bytes().all(|b| b.is_ascii_digit())
+                || !end_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let start: usize = start_str.parse().ok()?;
+            let end: usize = end_str.parse().ok()?;
+            if start == 0 || end < start {
+                return None;
+            }
+            max_line = max_line.max(end);
+            saw_any = true;
+        } else {
+            let num_str = seg.strip_prefix('L').unwrap_or(seg);
+            if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let num: usize = num_str.parse().ok()?;
+            if num == 0 {
+                return None;
+            }
+            max_line = max_line.max(num);
+            saw_any = true;
+        }
+    }
+    saw_any.then_some(max_line)
+}
+
 fn has_verified_repo_file_evidence(repo_root: &Path, line: &str) -> bool {
     for span in extract_backtick_spans(line) {
         let trimmed = span.trim();
         let Some((path_part, line_part)) = trimmed.split_once(':') else {
             continue;
         };
-        if !path_part.contains('/') || path_part.contains("..") || path_part.starts_with('/') {
+        if path_part.contains("..")
+            || path_part.starts_with('/')
+            || !VERIFIED_EVIDENCE_PATH_PREFIXES
+                .iter()
+                .any(|prefix| path_part.starts_with(prefix))
+        {
             continue;
         }
-        let line_ok = !line_part.is_empty()
-            && line_part
-                .chars()
-                .all(|c| c.is_ascii_digit() || matches!(c, '-' | ',' | 'L'));
-        if !line_ok {
+        let Some(max_line) = parse_line_spec_max(line_part) else {
+            continue;
+        };
+        let full_path = repo_root.join(path_part);
+        if !full_path.is_file() {
             continue;
         }
-        if repo_root.join(path_part).is_file() {
+        let Ok(contents) = fs::read_to_string(&full_path) else {
+            continue;
+        };
+        let total_lines = contents.lines().count();
+        if total_lines > 0 && max_line <= total_lines {
             return true;
         }
     }
@@ -436,6 +504,27 @@ fn collect_server_capability_states(repo_root: &Path) -> Option<BTreeMap<String,
     Some(states)
 }
 
+fn git_rev_parse(repo_root: &Path, rev: &str) -> Result<String, String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .arg("rev-parse")
+        .arg(rev)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .output()
+        .map_err(|err| format!("failed to run git rev-parse {rev}: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git rev-parse {rev} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
 fn load_completion_report(path: &Path) -> Result<ParsedCompletionReport, String> {
     let raw = fs::read_to_string(path)
         .map_err(|err| format!("Failed to read completion report {}: {err}", path.display()))?;
@@ -451,7 +540,11 @@ fn load_completion_report(path: &Path) -> Result<ParsedCompletionReport, String>
             report.schema_version
         ));
     }
-    let mut parsed = ParsedCompletionReport::default();
+    let mut parsed = ParsedCompletionReport {
+        commit_sha: report.commit_sha,
+        tree_sha: report.tree_sha,
+        ..ParsedCompletionReport::default()
+    };
     for cmd in report.commands {
         if let Some(rel_path) = cmd.id.strip_prefix("journey:") {
             let result = if cmd.status != "executed" {
@@ -525,6 +618,15 @@ fn check_server_capability_disabled(
     violations: &mut Vec<LedgerViolation>,
 ) {
     let Some(states) = server_states else {
+        push_violation(
+            violations,
+            "server_capability_registry_missing",
+            line,
+            feature,
+            format!(
+                "server capability registry directory is missing; cannot verify hidden capability '{cap_id}' (Capability::{variant})"
+            ),
+        );
         return;
     };
     match states.get(variant) {
@@ -576,7 +678,41 @@ pub fn verify_feature_map_ledger(
     let mut violations = Vec::new();
     let (completion_report, completion_report_loaded) = match completion_report_path {
         Some(path) => match load_completion_report(path) {
-            Ok(parsed) => (Some(parsed), true),
+            Ok(parsed) => {
+                if repo_root.join(".git").exists() {
+                    match (
+                        git_rev_parse(repo_root, "HEAD"),
+                        git_rev_parse(repo_root, "HEAD^{tree}"),
+                    ) {
+                        (Ok(head_sha), Ok(head_tree_sha)) => {
+                            if parsed.commit_sha != head_sha || parsed.tree_sha != head_tree_sha {
+                                push_violation(
+                                    &mut violations,
+                                    "stale_completion_report",
+                                    1,
+                                    "completion-report",
+                                    format!(
+                                        "completion report commit/tree ({}/{}) does not match repo HEAD ({head_sha}/{head_tree_sha})",
+                                        parsed.commit_sha, parsed.tree_sha
+                                    ),
+                                );
+                            }
+                        }
+                        (Err(err), _) | (_, Err(err)) => {
+                            push_violation(
+                                &mut violations,
+                                "stale_completion_report",
+                                1,
+                                "completion-report",
+                                format!(
+                                    "unable to verify completion report against git HEAD: {err}"
+                                ),
+                            );
+                        }
+                    }
+                }
+                (Some(parsed), true)
+            }
             Err(err) => {
                 push_violation(
                     &mut violations,
@@ -596,6 +732,7 @@ pub fn verify_feature_map_ledger(
     let mut ledger_table_found = false;
     let mut ledger_header_line = 0usize;
     let mut usable_ledger_rows = 0usize;
+    let mut redlist_ledger_rows = 0usize;
     let mut effect_rows_checked = 0usize;
     let mut hidden_rows_checked = 0usize;
     let mut hidden_annotations_checked = 0usize;
@@ -681,6 +818,7 @@ pub fn verify_feature_map_ledger(
                 let effects = extract_effect_ids(effect_cell);
 
                 if status == "redlist" {
+                    redlist_ledger_rows += 1;
                     if effects.is_empty() {
                         push_violation(
                             &mut violations,
@@ -696,11 +834,10 @@ pub fn verify_feature_map_ledger(
                     for eid in &effects {
                         if let Some(rel_path) = redlist_journeys.get(eid) {
                             in_redlist += 1;
-                            if let Some(rep) = &completion_report
-                                && let Some(outcome) = rep.redlist.get(rel_path)
-                            {
-                                if outcome == "unexpected_pass" {
-                                    push_violation(
+                            if let Some(rep) = &completion_report {
+                                match rep.redlist.get(rel_path).map(String::as_str) {
+                                    Some("still_red") => {}
+                                    Some("unexpected_pass") => push_violation(
                                         &mut violations,
                                         "redlist_unexpected_pass",
                                         line_no,
@@ -708,9 +845,8 @@ pub fn verify_feature_map_ledger(
                                         format!(
                                             "redlist journey '{eid}' ({rel_path}) passed unexpectedly; move it to tests/journeys/regression/ and update status"
                                         ),
-                                    );
-                                } else if outcome == "harness_error" {
-                                    push_violation(
+                                    ),
+                                    Some("harness_error") => push_violation(
                                         &mut violations,
                                         "redlist_harness_error",
                                         line_no,
@@ -718,7 +854,34 @@ pub fn verify_feature_map_ledger(
                                         format!(
                                             "redlist journey '{eid}' ({rel_path}) hit harness_error in completion report"
                                         ),
-                                    );
+                                    ),
+                                    Some("not_run") => push_violation(
+                                        &mut violations,
+                                        "redlist_not_run",
+                                        line_no,
+                                        feature,
+                                        format!(
+                                            "redlist journey '{eid}' ({rel_path}) has outcome=not_run in completion report"
+                                        ),
+                                    ),
+                                    Some(other) => push_violation(
+                                        &mut violations,
+                                        "redlist_unknown_outcome",
+                                        line_no,
+                                        feature,
+                                        format!(
+                                            "redlist journey '{eid}' ({rel_path}) has unexpected outcome '{other}' in completion report"
+                                        ),
+                                    ),
+                                    None => push_violation(
+                                        &mut violations,
+                                        "redlist_not_in_report",
+                                        line_no,
+                                        feature,
+                                        format!(
+                                            "redlist journey '{eid}' ({rel_path}) is absent from completion report"
+                                        ),
+                                    ),
                                 }
                             }
                         } else if active_journeys.contains_key(eid) {
@@ -887,9 +1050,18 @@ pub fn verify_feature_map_ledger(
                     .map(|s| s.as_str())
                     .unwrap_or("")
                     .trim();
-                let status =
-                    strip_backticks(cells.get(*status_col).map(|s| s.as_str()).unwrap_or(""));
-                if status != "hidden" {
+                let (status, qualifier) =
+                    extract_status_tag(cells.get(*status_col).map(|s| s.as_str()).unwrap_or(""));
+                if status != "hidden" || !qualifier.is_empty() {
+                    push_violation(
+                        &mut violations,
+                        "hidden_invalid_status",
+                        line_no,
+                        feature,
+                        format!(
+                            "hidden surface table row must have exact status 'hidden' (got '{status}' qualifier='{qualifier}')"
+                        ),
+                    );
                     continue;
                 }
                 hidden_rows_checked += 1;
@@ -997,7 +1169,19 @@ pub fn verify_feature_map_ledger(
                     .trim();
                 let (status, qualifier) =
                     extract_status_tag(cells.get(*status_col).map(|s| s.as_str()).unwrap_or(""));
+                if status == "해당 없음" || status.eq_ignore_ascii_case("n/a") {
+                    continue;
+                }
                 if status != "hidden" {
+                    push_violation(
+                        &mut violations,
+                        "hidden_invalid_status",
+                        line_no,
+                        feature,
+                        format!(
+                            "§10 status table row must have status 'hidden' or '해당 없음' (got '{status}')"
+                        ),
+                    );
                     continue;
                 }
                 hidden_rows_checked += 1;
@@ -1110,7 +1294,7 @@ pub fn verify_feature_map_ledger(
         }
     }
 
-    if !ledger_table_found && mode == LedgerCheckMode::Block {
+    if !ledger_table_found {
         push_violation(
             &mut violations,
             "missing_ledger_table",
@@ -1120,13 +1304,16 @@ pub fn verify_feature_map_ledger(
         );
     }
 
-    if ledger_table_found && usable_ledger_rows > 0 && completion_report_path.is_none() {
+    if ledger_table_found
+        && (usable_ledger_rows > 0 || redlist_ledger_rows > 0)
+        && completion_report_path.is_none()
+    {
         push_violation(
             &mut violations,
             "missing_completion_report",
             ledger_header_line.max(1),
             "§10",
-            "no --completion-report JSON provided; last tool execution results for usable effect journeys are unverified (warn mode: warning, block mode: fail)",
+            "no --completion-report JSON provided; last tool execution results for usable/redlist effect journeys are unverified (warn mode: warning, block mode: fail)",
         );
     }
 
@@ -1141,46 +1328,143 @@ pub fn verify_feature_map_ledger(
     }
 }
 
-pub fn run_ledger_self_test_probes(repo_root: &Path) -> Result<usize, String> {
-    let probes: [(&str, &str, &str); 6] = [
+struct SelfTestTempDir {
+    path: PathBuf,
+}
+
+impl SelfTestTempDir {
+    fn new() -> Result<Self, String> {
+        let id = SELF_TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!("af-ledger-selftest-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path)
+            .map_err(|err| format!("failed to create ledger self-test temp dir: {err}"))?;
+        Ok(Self { path })
+    }
+
+    fn write(&self, rel: &str, body: &str) -> Result<PathBuf, String> {
+        let full = self.path.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("failed to mkdir {}: {err}", parent.display()))?;
+        }
+        fs::write(&full, body)
+            .map_err(|err| format!("failed to write {}: {err}", full.display()))?;
+        Ok(full)
+    }
+}
+
+impl Drop for SelfTestTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+pub fn run_ledger_self_test_probes() -> Result<usize, String> {
+    let tmp = SelfTestTempDir::new()?;
+    tmp.write("app/apps/web/src/App.tsx", r#"<div data-testid="probe" />"#)?;
+    tmp.write(
+        "experiments/desk-gpui/crates/desk-gpui/src/view.rs",
+        "fn v() { div().id(\"probe-gpui\"); }\n",
+    )?;
+    tmp.write(
+        "mobile/ios/App.swift",
+        r#"v.accessibilityIdentifier("probe-ios")"#,
+    )?;
+    tmp.write(
+        "mobile/android/App.kt",
+        r#"Modifier.testTag("probe-android")"#,
+    )?;
+    tmp.write(
+        "server-rs/crates/af-desk-server/src/routes_wave0.rs",
+        r#"fn r(path: &str) -> bool { path == "/api/health" }"#,
+    )?;
+    tmp.write(
+        "server-rs/crates/af-desk-server/src/capability/misc.rs",
+        "pub const ROWS: &[Row] = &[Row { capability: Capability::AfParallelReview, routes: &[], state: disabled, }];\n",
+    )?;
+    tmp.write(
+        "tests/journeys/regression/x01-probe.journey.json",
+        r#"{"id":"X01-probe","steps":[]}"#,
+    )?;
+
+    let header = concat!(
+        "# Feature Map\n\n",
+        "| Surface | Selectors |\n|---|---|\n",
+        "| Web | `testid:probe` |\n",
+        "| GPUI | `gpui-id:probe-gpui` |\n",
+        "| iOS | `ios-id:probe-ios` |\n",
+        "| Android | `android-tag:probe-android` |\n",
+        "| API | `api:/api/health` |\n\n",
+    );
+
+    let probes: [(&str, String, &str); 6] = [
         (
             "missing_effect_journey",
-            "## 10. 정책·안전 약속 원장\n\n| 기능 | 약속 | 검증 경로 | 상태 | effect |\n|---|---|---|---|---|\n| P1 | 단언 | `api:/api/health` | `pass` | `-` |\n",
+            format!(
+                "{header}## 10. 정책·안전 약속 원장\n\n| 기능 | 약속 | 검증 경로 | 상태 | effect |\n|---|---|---|---|---|\n| P1 | 단언 | `api:/api/health` | `pass` | `-` |\n"
+            ),
             "missing_effect_journey",
         ),
         (
             "missing_journey_file",
-            "## 10. 정책·안전 약속 원장\n\n| 기능 | 약속 | 검증 경로 | 상태 | effect |\n|---|---|---|---|---|\n| P2 | 단언 | `api:/api/health` | `pass` | `X999-nonexistent-probe` |\n",
+            format!(
+                "{header}## 10. 정책·안전 약속 원장\n\n| 기능 | 약속 | 검증 경로 | 상태 | effect |\n|---|---|---|---|---|\n| P2 | 단언 | `api:/api/health` | `pass` | `X999-nonexistent-probe` |\n"
+            ),
             "missing_journey_file",
         ),
         (
             "missing_completion_report",
-            "## 10. 정책·안전 약속 원장\n\n| 기능 | 약속 | 검증 경로 | 상태 | effect |\n|---|---|---|---|---|\n| P3 | 단언 | `api:/api/health` | `pass` | `X01-workflow-reject-must-not-advance` |\n",
+            format!(
+                "{header}## 10. 정책·안전 약속 원장\n\n| 기능 | 약속 | 검증 경로 | 상태 | effect |\n|---|---|---|---|---|\n| P3 | 단언 | `api:/api/health` | `pass` | `X01-probe` |\n"
+            ),
             "missing_completion_report",
         ),
         (
             "stale_redlist_status",
-            "## 10. 정책·안전 약속 원장\n\n| 기능 | 약속 | 검증 경로 | 상태 | effect |\n|---|---|---|---|---|\n| P4 | 단언 | `api:/api/health` | `redlist` | `X01-workflow-reject-must-not-advance` |\n",
+            format!(
+                "{header}## 10. 정책·안전 약속 원장\n\n| 기능 | 약속 | 검증 경로 | 상태 | effect |\n|---|---|---|---|---|\n| P4 | 단언 | `api:/api/health` | `redlist` | `X01-probe` |\n"
+            ),
             "stale_redlist_status",
         ),
         (
             "hidden_unknown_capability",
-            "## 10. 정책·안전 약속 원장\n\n### 10.1 숨김\n\n| 기능 | 능력 표지 ID | 숨긴 선택자 | 근거 | 상태 |\n|---|---|---|---|---|\n| P5 | `nonexistent.cap_probe` | `testid:probe` (hidden: `nonexistent.cap_probe`) | ADR | `hidden` |\n",
+            format!(
+                "{header}## 10. 정책·안전 약속 원장\n\n### 10.1 숨김\n\n| 기능 | 능력 표지 ID | 숨긴 선택자 | 근거 | 상태 |\n|---|---|---|---|---|\n| P5 | `nonexistent.cap_probe` | `testid:probe` (hidden: `nonexistent.cap_probe`) | ADR | `hidden` |\n"
+            ),
             "hidden_unknown_capability",
         ),
         (
             "hidden_not_in_ledger",
-            "## 1. 일반\n\n| Web | `testid:probe` (hidden: `af.parallel_review`) |\n\n## 10. 정책·안전 약속 원장\n\n| 기능 | 약속 | 검증 경로 | 상태 | effect |\n|---|---|---|---|---|\n| P6 | 단언 | `api:/api/health` | `pass` | `X01-workflow-reject-must-not-advance` |\n",
+            format!(
+                "{header}## 1. 일반\n\n| Web | `testid:probe` (hidden: `af.parallel_review`) |\n\n## 10. 정책·안전 약속 원장\n\n| 기능 | 약속 | 검증 경로 | 상태 | effect |\n|---|---|---|---|---|\n| P6 | 단언 | `api:/api/health` | `pass` | `X01-probe` |\n"
+            ),
             "hidden_not_in_ledger",
         ),
     ];
 
-    for (name, sample_md, expected_code) in probes {
-        let rep = verify_feature_map_ledger(repo_root, sample_md, LedgerCheckMode::Block, None);
-        if !rep.violations.iter().any(|v| v.code == expected_code) {
+    for (name, sample_md, expected_code) in &probes {
+        let map_path = tmp.write(&format!("probe-{name}.md"), sample_md)?;
+        let report =
+            verify_feature_map_with_options(&tmp.path, &map_path, LedgerCheckMode::Block, None);
+        if report.ok {
+            return Err(format!(
+                "ledger self-test probe '{name}' unexpectedly returned ok=true through verify_feature_map_with_options"
+            ));
+        }
+        if !report.missing.is_empty() || report.error.is_some() {
+            return Err(format!(
+                "ledger self-test probe '{name}' failed selector check instead of ledger check: {report:?}"
+            ));
+        }
+        let matched = report
+            .ledger
+            .as_ref()
+            .is_some_and(|l| l.violations.iter().any(|v| v.code == *expected_code));
+        if !matched {
             return Err(format!(
                 "ledger self-test probe '{name}' did not trigger '{expected_code}' (got: {:?})",
-                rep.violations
+                report.ledger
             ));
         }
     }

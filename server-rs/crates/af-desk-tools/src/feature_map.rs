@@ -927,7 +927,7 @@ pub fn run_self_test(
         }
     }
 
-    let ledger_probe_count = match run_ledger_self_test_probes(repo_root) {
+    let ledger_probe_count = match run_ledger_self_test_probes() {
         Ok(count) => count,
         Err(err) => {
             let _ = writeln!(stderr, "self-test failed: {err}");

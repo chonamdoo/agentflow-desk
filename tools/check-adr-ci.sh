@@ -492,6 +492,7 @@ run_stage_12() {
   local journey_total=0
   local journey_pass=0
   local journey_fail=0
+  local regression_fail=0
   local rel_path out rc
   while IFS= read -r rel_path; do
     [ -n "$rel_path" ] || continue
@@ -505,15 +506,26 @@ run_stage_12() {
       echo "  [journey PASS rc=0] $rel_path"
     else
       journey_fail=$((journey_fail + 1))
-      echo "  [journey FAIL rc=${rc} (report-only)] $rel_path"
-      if [ -n "$out" ]; then
-        printf '%s\n' "$out" | sed 's/^/    /'
-      fi
+      case "$rel_path" in
+        tests/journeys/regression/*)
+          regression_fail=$((regression_fail + 1))
+          echo "  [journey FAIL rc=${rc} (regression-floor)] $rel_path" >&2
+          if [ -n "$out" ]; then
+            printf '%s\n' "$out" | sed 's/^/    /' >&2
+          fi
+          ;;
+        *)
+          echo "  [journey FAIL rc=${rc} (report-only)] $rel_path"
+          if [ -n "$out" ]; then
+            printf '%s\n' "$out" | sed 's/^/    /'
+          fi
+          ;;
+      esac
     fi
   done <<EOF
 $journeys_raw
 EOF
-  echo "[stage 12/${TOTAL_STAGES}] journeys summary (report-only): total=${journey_total} pass=${journey_pass} fail=${journey_fail}"
+  echo "[stage 12/${TOTAL_STAGES}] journeys summary: total=${journey_total} pass=${journey_pass} fail=${journey_fail} regression_fail=${regression_fail}"
 
   local redlist_raw=""
   if [ -d "$REPO_ROOT/tests/journeys-redlist" ]; then
@@ -558,6 +570,10 @@ EOF
   fi
   if [ "$redlist_unexpected_pass" -gt 0 ]; then
     echo "check-adr-ci.sh: Stage 12 failed (red-list unexpected pass count=${redlist_unexpected_pass}; move passing red-list journeys to tests/journeys/regression/)" >&2
+    exit 1
+  fi
+  if [ "$regression_fail" -gt 0 ]; then
+    echo "check-adr-ci.sh: Stage 12 failed (regression journey floor failure count=${regression_fail})" >&2
     exit 1
   fi
 }
