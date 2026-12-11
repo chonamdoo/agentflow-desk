@@ -6,6 +6,7 @@ pub mod delegation;
 pub mod factory;
 pub mod host_mode;
 pub mod policy;
+pub mod review_verdict;
 pub mod settings;
 
 pub use bots::{BotDirectWriteScope, BotEffectiveWriteScope, BotWriteScopeReason};

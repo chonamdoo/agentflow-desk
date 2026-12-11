@@ -1659,3 +1659,156 @@ async fn retro_proposals_sc7_disqualifies_sandbox_failure_arm_over_http() {
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&lock_dir);
 }
+
+#[tokio::test]
+async fn impossible_ledger_and_strengthened_replay_real_server() {
+    let root = unique_temp_dir("replay");
+    let repo = root.join("repo");
+    fs::create_dir(&repo).unwrap();
+    fs::create_dir(root.join("data")).unwrap();
+    fs::write(
+        root.join("data/settings.json"),
+        json!({"providers":{"disabled":["codex","claude","agy"]}}).to_string(),
+    )
+    .unwrap();
+    let srv = spawn_isolated_server(
+        &root,
+        &root.join("data"),
+        &root.join("lock"),
+        &root.join("home"),
+        None,
+    )
+    .await;
+    let port = srv.port;
+    let (st, project) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({"name":"Replay","path":repo})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{project}");
+    let path = format!(
+        "/api/projects/{}/self-improvement/impossible",
+        project["project"]["id"].as_str().unwrap()
+    );
+    let mut input = json!({"asked":"Rebuild the cache","wentWrong":format!("Stale rows survived {TEST_TOKEN}"),"failedModel":"old","reasonCategory":"other"});
+    let (st, _) = http_req(port, Method::POST, &path, Some(input.clone())).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"selfImprovement":{"enabled":true}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, err) = http_req(port, Method::POST, &path, Some(input.clone())).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "invalid_reason_category");
+    let (st, err) = http_req(port, Method::POST, &path, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "invalid_impossible_task");
+    for reason in ["unclear_request", "verification_gap", "real_model_limit"] {
+        input["reasonCategory"] = json!(reason);
+        let (st, created) = http_req(port, Method::POST, &path, Some(input.clone())).await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+        assert_eq!(created["proposal"]["deviceClass"], "class_b");
+        assert!(!created.to_string().contains(TEST_TOKEN));
+        assert!(
+            created["proposal"]["payload"]["wentWrong"]
+                .as_str()
+                .unwrap()
+                .contains("[REDACTED]")
+        );
+    }
+    let (st, list) = http_req(
+        port,
+        Method::GET,
+        &format!("{path}?candidateModel=new"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let entries = list["proposals"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert!(entries.iter().all(|entry| entry["replayCandidate"] == true));
+    let dismissed = entries[1]["id"].as_str().unwrap();
+    let proposals = path.strip_suffix("/impossible").unwrap();
+    let (st, result) = http_req(
+        port,
+        Method::PATCH,
+        &format!("{proposals}/proposals/{dismissed}"),
+        Some(json!({"status":"dismissed"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{result}");
+    let (st, list) = http_req(
+        port,
+        Method::GET,
+        &format!("{path}?candidateModel=new"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let entry = list["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == dismissed)
+        .unwrap();
+    assert_eq!(entry["replayCandidate"], false);
+    let replay = format!("{path}/{}/replay", entries[0]["id"].as_str().unwrap());
+    let (st, err) = http_req(port, Method::POST, &replay, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "model_required");
+    let mut request = json!({"model":"new","verifyCommand":"cargo test cache"});
+    let (st, err) = http_req(port, Method::POST, &replay, Some(request.clone())).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "acceptance_criteria_required");
+    request["acceptanceCriteria"] = json!(["Old rows are absent"]);
+    request["verifyCommand"] = Value::Null;
+    let (st, err) = http_req(port, Method::POST, &replay, Some(request.clone())).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "verify_command_required");
+    request["verifyCommand"] = json!("cargo test cache");
+    request["model"] = json!("old");
+    let (st, _) = http_req(port, Method::POST, &replay, Some(request.clone())).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    request["allowSameModelWithNewVerification"] = json!(true);
+    let (st, _) = http_req(port, Method::POST, &replay, Some(request.clone())).await;
+    assert_eq!(st, StatusCode::OK);
+    request["model"] = json!("new");
+    request["allowSameModelWithNewVerification"] = json!(false);
+    let mut oversized = request.clone();
+    oversized["verifyCommand"] = json!("a".repeat(1300));
+    let (st, err) = http_req(port, Method::POST, &replay, Some(oversized)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "invalid_replay_spec");
+    let (st, result) = http_req(port, Method::POST, &replay, Some(request)).await;
+    assert_eq!(st, StatusCode::OK, "{result}");
+    let spec = &result["replaySpec"];
+    assert_eq!(spec["verifyCommand"], "cargo test cache");
+    let prompt = spec["prompt"].as_str().unwrap();
+    assert!(!prompt.contains(TEST_TOKEN));
+    for required in [
+        "# Done when",
+        "- [ ] Old rows are absent",
+        "Rebuild the cache",
+        "Stale rows survived",
+        "Before you call it done, what are you missing to check your own work?",
+    ] {
+        assert!(prompt.contains(required), "{prompt}");
+    }
+    let (_, list) = http_req(port, Method::GET, &path, None).await;
+    assert!(
+        list["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["payload"]["lastReplay"]["model"] == "new"
+                && p["payload"]["replayCount"] == 2)
+    );
+    drop(srv);
+    fs::remove_dir_all(root).unwrap();
+}

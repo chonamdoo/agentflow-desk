@@ -151,12 +151,7 @@ fn is_model_variant_tag(tok: &str) -> bool {
     tok.starts_with('v') && tok.len() >= 2 && tok[1..].bytes().all(|b| b.is_ascii_digit())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Verdict {
-    Approve,
-    RequestChanges,
-}
+pub use af_protocol::review_verdict::ReviewVerdict as Verdict;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -452,7 +447,7 @@ pub mod text_fallback {
                 continue;
             }
 
-            if let Some(verdict) = parse_verdict_line(&line) {
+            if let Some(verdict) = Verdict::from_line(&line) {
                 explicit_verdict = Some(verdict);
                 continue;
             }
@@ -585,19 +580,6 @@ pub mod text_fallback {
             .trim_matches(|c: char| !c.is_ascii_digit())
             .parse()
             .ok()
-    }
-
-    fn parse_verdict_line(line: &str) -> Option<Verdict> {
-        let cleaned = line.replace("**", "").replace('`', "");
-        let lower = cleaned.to_ascii_lowercase();
-        let rest = lower.strip_prefix("verdict:")?.trim();
-        match rest {
-            "approve" | "approved" => Some(Verdict::Approve),
-            "request_changes" | "request changes" | "changes_requested" => {
-                Some(Verdict::RequestChanges)
-            }
-            _ => None,
-        }
     }
 
     fn parse_coverage_line(line: &str) -> Option<CoverageClaim> {

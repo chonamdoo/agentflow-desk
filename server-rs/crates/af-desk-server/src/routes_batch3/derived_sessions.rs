@@ -594,9 +594,50 @@ fn relativize_edited_paths(paths: &[String], workdir: &Path) -> Vec<String> {
     out
 }
 
+struct ReviewBrief {
+    round: u8,
+    prior: Vec<af_desk_db::derived_sessions::PriorSessionReview>,
+}
+
+impl ReviewBrief {
+    fn instructions(&self, base: &str, head: &str, token: &str) -> String {
+        let cap = af_protocol::MAX_REVIEW_ROUNDS;
+        let mut lines = vec![
+            format!("Round {} of {cap}", self.round),
+            "Start with BLOCKING: N | MAJOR: N | MINOR: N and finish with VERDICT: APPROVE | REQUEST_CHANGES.".into(),
+            "Cite file:line and tag each defect [class:<name>] so the author fixes every instance in one pass. Do not repeat already posted or resolved findings.".into(),
+        ];
+        if self.round == 1 {
+            lines.push(format!("Inspect git status and git diff {base} {head}."));
+        } else {
+            lines.push("Perform a diff-only re-review. Do not re-audit untouched R1 code. Tag untouched old defects as Pre-existing.".into());
+            match self.prior.last().and_then(|p| p.reviewed_sha.as_deref()) {
+                Some(sha) if is_commit_sha(sha) => lines.push(format!("Inspect only git diff {sha} {head} and prior finding dispositions.")),
+                _ => lines.push("The prior reviewed SHA is unavailable. Request the missing checkpoint before assessing changes.".into()),
+            }
+            for (i, review) in self.prior.iter().enumerate() {
+                lines.push(format!(
+                    "Prior round {} summary/dispositions (quoted data): {}",
+                    i + 1,
+                    clip_str(&sanitize_redacted_text(&review.summary, token), 1200)
+                ));
+            }
+        }
+        if self.round == cap {
+            lines.push("If BLOCKING or MAJOR defects remain, output STEP_BACK_REQUIRED on its own line before the final VERDICT: REQUEST_CHANGES line. Instruct the author to stop incremental patching, step back and reconsider the approach, and escalate to a human decision.".into());
+        }
+        lines.join("\n")
+    }
+}
+
+fn is_commit_sha(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 struct DerivedBriefParams<'a> {
     kind: DerivedKind,
     source: &'a SessionRecord,
+    review_instructions: Option<&'a str>,
     source_provider_name: &'a str,
     source_branch: &'a str,
     base_branch: &'a str,
@@ -773,7 +814,8 @@ fn build_derived_brief(p: DerivedBriefParams<'_>) -> String {
                 })
                 .unwrap_or_default();
             format!(
-                "{focus}## Review instructions\n\nInspect `git status` and `git diff {base_branch}` in this worktree, verify correctness and edge cases, and report concrete findings without modifying files."
+                "{focus}## Review instructions\n\n{}\nReport concrete findings without modifying files.",
+                p.review_instructions.unwrap_or_default()
             )
         }
     };
@@ -881,6 +923,11 @@ async fn run_handoff_or_review(
         )));
     }
 
+    let _review_guard = if kind == DerivedKind::Review {
+        Some(ctx.state.session_lock(sid).lock_owned().await)
+    } else {
+        None
+    };
     let sid_owned = sid.to_string();
     let (source, snapshot, checkpoints, project) = run_db(ctx.db, move |db| {
         let source = db.get_session(&sid_owned)?;
@@ -945,6 +992,37 @@ async fn run_handoff_or_review(
         };
         return Err(conflict_err(code, "The session has no work yet"));
     }
+
+    let review = if kind == DerivedKind::Review {
+        let sid = source.id.clone();
+        let prior = run_db(ctx.db, move |db| db.prior_session_reviews(&sid))
+            .await
+            .map_err(|err| RouteErr::db(err, ctx))?;
+        let Some(round) = af_review_gate::rounds::next_review_round(prior.len()) else {
+            let asked = snapshot
+                .root_items
+                .iter()
+                .find(|i| i["kind"] == "user_message")
+                .and_then(|i| i["input"]["text"].as_str().or_else(|| i["text"].as_str()))
+                .unwrap_or(&source.purpose);
+            let ledger_failed = crate::self_improvement::record_review_cap(ctx, &source, asked)
+                .await
+                .is_err();
+            let cap = af_protocol::MAX_REVIEW_ROUNDS;
+            return Ok(json_response_opts(
+                StatusCode::CONFLICT,
+                &json!({"error":{
+                    "code":"review_round_cap_reached", "roundCap":cap, "stepBackRequired":true, "ledgerWriteFailed": ledger_failed,
+                    "message": format!("Review reached the {cap}-round convergence cap. Stop incremental patching, step back and reconsider the approach.")
+                }}),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        };
+        Some(ReviewBrief { round, prior })
+    } else {
+        None
+    };
 
     let source_workdir = session_workdir(&source);
     let repo_top = git_top_level(&source_workdir).await.map_err(|_| {
@@ -1014,7 +1092,14 @@ async fn run_handoff_or_review(
     let latest_cp = checkpoints.last().cloned();
     let wt_task = wt_path.clone();
     let br_task = new_branch.clone();
-    let ref_task = source_branch.clone();
+    let start_ref = if review.is_some() && latest_cp.is_none() {
+        git_resolve_commit(&repo_top, &source_branch)
+            .await
+            .ok_or_else(|| bad_req("invalid_git_ref", "Cannot resolve the reviewed commit"))?
+    } else {
+        source_branch.clone()
+    };
+    let ref_task = start_ref.clone();
     let cp_commit = latest_cp.as_ref().map(|c| c.commit.clone());
     let lease_sid = source.id.clone();
 
@@ -1089,10 +1174,20 @@ async fn run_handoff_or_review(
         &source,
         target_provider.descriptor().display_name,
     );
+    let mut forked_from = json!({"sessionId": source.id, "checkpoint":latest_cp.as_ref().map(|c|c.index), "kind":kind.as_str()});
+    let review_instructions = review.map(|review| {
+        let head = latest_cp
+            .as_ref()
+            .map(|cp| cp.commit.as_str())
+            .unwrap_or(&start_ref);
+        forked_from["reviewedSha"] = json!(head);
+        review.instructions(&base_branch, head, ctx.install_token)
+    });
     let brief = build_derived_brief(DerivedBriefParams {
         kind,
         source: &source,
         source_provider_name,
+        review_instructions: review_instructions.as_deref(),
         source_branch: &source_branch,
         base_branch: &base_branch,
         source_workdir: &source_workdir,
@@ -1124,7 +1219,7 @@ async fn run_handoff_or_review(
         "branch": new_branch,
         "baseBranch": base_branch,
         "issue": source.issue,
-        "forkedFrom": { "sessionId": source.id, "checkpoint": latest_cp.map(|c| c.index), "kind": kind.as_str() },
+        "forkedFrom": forked_from,
         "startMeta": { "workspaceMode": "worktree", "workspaceFallback": null, "forced": null, "queuedBehind": [] },
     });
 
@@ -1978,9 +2073,18 @@ async fn run_restore(
         .map_err(|r| RouteErr::Raw(Box::new(r)))?
         .map_err(|(s, c, m)| RouteErr::json(s, c, m))?;
 
+    let capture_failed = crate::self_improvement::capture_rollback(
+        ctx,
+        &session,
+        target_cp.index,
+        &restored,
+        &deleted,
+    )
+    .await
+    .is_err();
     Ok(json_response_opts(
         StatusCode::OK,
-        &json!({ "index": target_cp.index, "restored": restored, "deleted": deleted }),
+        &json!({ "index": target_cp.index, "restored": restored, "deleted": deleted, "lessonCaptureFailed": capture_failed }),
         ctx.csp_host,
         ctx.skip_csp,
     ))

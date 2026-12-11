@@ -16,6 +16,7 @@ name = "af-review-gate"
 path = "src/main.rs"
 
 [dependencies]
+af-protocol = { path = "../af-protocol" }
 af-adr-lint = { path = "../af-adr-lint" }
 af-arch-lint = { path = "../af-arch-lint" }
 serde = { version = "1", features = ["derive"] }

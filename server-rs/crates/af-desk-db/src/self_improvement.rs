@@ -621,7 +621,8 @@ impl DeskDb {
                             suggested_command = excluded.suggested_command,
                             source_run_ids_json = excluded.source_run_ids_json,
                             payload_json = excluded.payload_json,
-                            updated_at = excluded.updated_at",
+                            updated_at = excluded.updated_at
+                         WHERE self_improvement_proposals.kind <> 'impossible_task'",
                         params![
                             id,
                             pid,
@@ -723,6 +724,45 @@ impl DeskDb {
             })
         })?;
         self.get_self_improvement_proposal(&pid, &prop_id)
+    }
+
+    pub fn record_impossible_replay(
+        &self,
+        project_id: &str,
+        proposal_id: &str,
+        replay: &Value,
+    ) -> Result<Value, DbError> {
+        let mut sanitized = sanitize_json_payload(replay, 0);
+        if &sanitized != replay {
+            return Err(DbError::InvalidInput {
+                code: "invalid_replay_spec",
+                message: "Replay fields must fit storage limits and contain no credentials or control characters".into(),
+            });
+        }
+        let now = now_iso();
+        sanitized["preparedAt"] = json!(now);
+        self.with_write_tx(|tx| {
+            let count = tx.execute("UPDATE self_improvement_proposals SET
+                payload_json = json_set(payload_json, '$.lastReplay', json(?3), '$.replayCount', COALESCE(json_extract(payload_json, '$.replayCount'), 0) + 1),
+                updated_at = ?4 WHERE project_id = ?1 AND id = ?2 AND kind = 'impossible_task'",
+                params![project_id, proposal_id, sanitized.to_string(), now])?;
+            if count == 0 {
+                return Err(DbError::NotFound { code: "proposal_not_found", message: "Impossible task not found".into() });
+            }
+            append_event_on_conn(tx, None, "self_improvement.replay.prepared", &json!({"projectId":project_id,"proposalId":proposal_id}))?;
+            Ok(sanitized)
+        })
+    }
+
+    pub fn self_improvement_slop_meter(&self, project_id: &str) -> Result<Value, DbError> {
+        self.with_conn(|conn| {
+            let (active, recent): (i64, i64) = conn.query_row(
+                "SELECT COUNT(*), COUNT(*) FILTER (WHERE julianday(last_seen_at) >= julianday('now', '-7 days'))
+                 FROM self_improvement_lessons WHERE project_id = ?1 AND removed_at IS NULL",
+                [project_id], |row| Ok((row.get(0)?,row.get(1)?)))?;
+            let threshold = 5;
+            Ok(json!({"activeLessonCount":active,"recent7dLessonCount":recent,"weeklyThreshold":threshold,"tightenVerificationRecommended":recent >= threshold}))
+        })
     }
 
     pub fn list_self_improvement_lessons(&self, project_id: &str) -> Result<Vec<Value>, DbError> {

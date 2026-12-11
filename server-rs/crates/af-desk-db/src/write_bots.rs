@@ -9438,7 +9438,7 @@ mod bot_name_dedup_tests {
             }
         ));
         let err = db
-            .toggle_provider_disabled(&dir, "codex", false)
+            .toggle_provider_disabled_for_actor(&dir, "codex", false, false)
             .expect_err("toggling off primary provider of open channel bot must fail");
         assert!(matches!(
             err,

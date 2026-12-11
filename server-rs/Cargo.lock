@@ -88,6 +88,7 @@ dependencies = [
  "af-factory-core",
  "af-protocol",
  "af-redact",
+ "af-review-gate",
  "af-skill-bundle",
  "af-skills-mcp",
  "af-skills-sync",
@@ -217,6 +218,7 @@ version = "0.1.0"
 dependencies = [
  "af-adr-lint",
  "af-arch-lint",
+ "af-protocol",
  "serde",
  "serde_json",
  "sha2",
