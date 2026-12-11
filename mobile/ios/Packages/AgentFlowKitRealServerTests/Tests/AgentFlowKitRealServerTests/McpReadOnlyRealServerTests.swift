@@ -223,7 +223,14 @@ final class McpReadOnlyRealServerTests: XCTestCase {
             onOpenApproval: { _ in },
             onOpenApprovals: {}
         )
-        let host = NSHostingController(rootView: view)
+        let probeHost = NSHostingController(
+            rootView: Toggle("", isOn: .constant(true)).labelsHidden().toggleStyle(.switch)
+        )
+        probeHost.view.frame = NSRect(x: 0, y: 0, width: 120, height: 40)
+        probeHost.view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(Self.countSwitches(in: probeHost.view), 1)
+
+        let host = NSHostingController(rootView: view.toggleStyle(.switch))
         host.view.frame = NSRect(x: 0, y: 0, width: 375, height: 800)
         host.view.layoutSubtreeIfNeeded()
         XCTAssertEqual(Self.countSwitches(in: host.view), 0)
