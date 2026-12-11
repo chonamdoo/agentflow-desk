@@ -825,7 +825,8 @@ public struct BotLiveRunView: View {
                 if !mcpInstalls.isEmpty || mcpError != nil {
                     SectionHeading(text: "연결된 MCP 도구")
                     if let mcpError {
-                        RefusalNoticeBanner(title: "MCP 목록 불러오기 실패", detail: mcpError)
+                        let mcpErrorTitle = mcpInstalls.isEmpty ? "MCP 목록 불러오기 실패" : "MCP 연결 변경 실패"
+                        RefusalNoticeBanner(title: mcpErrorTitle, detail: mcpError)
                     }
                     let showMcpToggle = mcpToggleAvailable && canToggleMcp
                     let mcpRows = Self.readOnlyMcpRows(installs: mcpInstalls, botId: botId)

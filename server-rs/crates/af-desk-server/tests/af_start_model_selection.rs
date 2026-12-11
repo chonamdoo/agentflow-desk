@@ -372,3 +372,49 @@ async fn post_af_cost_is_read_only_without_human_surface_and_validates_run() {
         "invalid run must not invoke af cost"
     );
 }
+
+#[tokio::test]
+async fn policy_denial_precedes_codex_managed_cost_unobserved_on_af_start() {
+    let h = StartHarness::start("policy-before-codex-cost").await;
+    let pid = h.project().await;
+    let codex_body = json!({
+        "project": pid,
+        "task": "t1",
+        "provider": "codex",
+        "model": "gpt-5.4"
+    });
+
+    let (st, res) = http_req(
+        h.server.port(),
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "providers": {
+                "allowlist": [
+                    { "provider": "claude", "model": "claude-fable-5-2", "account": "default" }
+                ]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{res}");
+
+    let (st, res) = h.post_start(codex_body.clone()).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "model_not_allowed", "{res}");
+    assert!(h.start_lines().is_empty());
+
+    let (st, res) = http_req(
+        h.server.port(),
+        Method::POST,
+        "/api/bots/estop",
+        Some(json!({ "active": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{res}");
+
+    let (st, res) = h.post_start(codex_body).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{res}");
+    assert_eq!(res["error"]["code"], "estop_active", "{res}");
+    assert!(h.start_lines().is_empty());
+}

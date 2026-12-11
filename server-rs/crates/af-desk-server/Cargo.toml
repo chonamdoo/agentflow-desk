@@ -55,6 +55,7 @@ pty-process = { version = "0.5", features = ["async"] }
 af-desk-server = { path = ".", features = ["test-support"] }
 af-desk-db = { path = "../af-desk-db", features = ["test-support"] }
 af-skills-sync = { path = "../af-skills-sync", features = ["test-seams"] }
+tokio = { version = "1", features = ["test-util"] }
 
 [[test]]
 name = "skills_sync_e2e"

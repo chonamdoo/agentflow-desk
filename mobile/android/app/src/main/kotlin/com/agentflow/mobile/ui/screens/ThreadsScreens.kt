@@ -1064,8 +1064,9 @@ private fun BotThreadMessageList(
         if (mcpInstalls.isNotEmpty() || mcpError != null) {
             item(key = "mcp-section", contentType = "section") { SectionLabel("연결된 MCP 도구") }
             if (mcpError != null) {
+                val mcpErrorTitle = if (mcpInstalls.isNotEmpty()) "MCP 연결 변경 실패" else "MCP 목록 불러오기 실패"
                 item(key = "mcp-error", contentType = "notice") {
-                    NoticeBox("MCP 목록 불러오기 실패", mcpError, tone = NoticeTone.DANGER)
+                    NoticeBox(mcpErrorTitle, mcpError, tone = NoticeTone.DANGER)
                 }
             }
             val showMcpToggle = mcpToggleAvailable && canToggleMcp

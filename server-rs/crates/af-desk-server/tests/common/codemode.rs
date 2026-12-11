@@ -122,6 +122,7 @@ pub async fn spawn_server_with_token(
     let bin = env!("CARGO_BIN_EXE_af-desk-server");
     let mut cmd = af_desk_server::git_env::command_std_without_git_env(bin);
     cmd.env("AFDESK_MIGRATIONS_DIR", migrations_dir())
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
         .env_remove("AFDESK_B_OFF")
         .env_remove("AF_B_OFF")
         .args([

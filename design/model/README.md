@@ -192,16 +192,16 @@ cargo test --release --manifest-path design/model/Cargo.toml --bin failover_mode
 |---|---|---|---|---|---|
 | 1 | 복수 계정 페일오버 안 B 상태 기계(사전 전환→1단계·`single:reseed`, 심화 `pass1`→`pass2`, 메인→하위 에이전트, 팬아웃→`synthesis` 4개 교차 단계 `TurnFailoverHistory` 보존, `autoSwitchOnLimit=false`·`AFDESK_B_OFF=1`·한도 외 오류·`failover_on_limit=false` 차단, `backupAccountIds` 허용 목록(`C2`·`C4`), `claim_candidate` 계정 이력 기록, 실행 성공 전 토스트·`tool_event` 금지, 계정 재사용 금지, 홉 상한·소진 시 즉시 중단, 하위 에이전트 상속, 교차 프로바이더 전환 금지) | 574 | 1,008 | F1 F2 F3 F4 F5 F6 F7 F8 (반례 0, 순환 0) | 16 / 16 |
 
-### 커버리지 기록 (`failover_model`, `sync_commit: 20a66f477`)
+### 커버리지 기록 (`failover_model`, `sync_commit: b33a763d8`)
 
-- `sync_commit`: `20a66f477` (`Merge pull request #322 from chonamdoo/agy/s26-7-server`)
+- `sync_commit`: `b33a763d8` (`design/model/coverage.tsv` 기준)
 - 커버 대상 파일:
   - `server-rs/crates/af-desk-db/src/settings.rs`
   - `server-rs/crates/af-desk-server/src/account_failover.rs`
   - `server-rs/crates/af-desk-server/src/bot_chat_runner.rs`
   - `server-rs/crates/af-desk-server/tests/account_failover_bot_e2e.rs`
 
-| 모델 동작 / 불변식 | 대응 코드 파일 및 함수 (`20a66f477`) |
+| 모델 동작 / 불변식 | 대응 코드 파일 및 함수 (`b33a763d8`) |
 |---|---|
 | `F1` 교차 단계 1 (`proactive` → `single`/`pass1`·`single:reseed`) `TurnFailoverHistory` 보존 | `bot_chat_runner.rs`: `TurnFailoverHistory::record`, `SubagentPoolResolution::begin_failover`, `claim_candidate`, `resolve_subagent_pool_on_db`, `run_bot_passes` (`pool.primary_limited` (`bot_chat_runner.rs:5734`) → `run_pass_with_failover_and_evidence` / `single:reseed`) |
 | `F1` 교차 단계 2 (`pass1` → `pass2`) `TurnFailoverHistory` 보존 | `bot_chat_runner.rs`: `run_bot_passes` (`pass1` `&mut pool` → `pass2` `&mut pool`), `SubagentPoolResolution::begin_failover` |
