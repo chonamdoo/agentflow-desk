@@ -1783,13 +1783,47 @@ pub(crate) fn apply_turn_failure_auth_expiry(
     true
 }
 
+pub(crate) type PendingAuthExpiredSessions = HashMap<String, HashSet<String>>;
+
+pub(crate) fn record_provider_recovery_on_pending(
+    accounts: &ProviderAccountsViewState,
+    pending_auth_expired_sessions: &mut PendingAuthExpiredSessions,
+    provider: &str,
+) {
+    let norm = accounts.registry.normalize_or_raw(provider);
+    if norm.is_empty() {
+        return;
+    }
+    for recovered in pending_auth_expired_sessions.values_mut() {
+        recovered.insert(norm.clone());
+    }
+}
+
+pub(crate) fn settle_pending_auth_expired_session(
+    accounts: &mut ProviderAccountsViewState,
+    recovered_since_pending: &HashSet<String>,
+    provider: &str,
+) -> bool {
+    let norm = accounts.registry.normalize_or_raw(provider);
+    if recovered_since_pending.contains(&norm) {
+        return false;
+    }
+    apply_turn_failure_auth_expiry(
+        accounts,
+        provider,
+        Some(working_card::AUTH_REQUIRED_ERROR_CODE),
+    )
+}
+
 pub(crate) fn clear_recovered_provider_auth_expiry(
     accounts: &mut ProviderAccountsViewState,
+    pending_auth_expired_sessions: &mut PendingAuthExpiredSessions,
     status: &desk_protocol::SetupStatusResponse,
 ) {
     for check in &status.checks {
         if check.state == desk_protocol::SetupCheckState::Ok && check.logged_in == Some(true) {
             accounts.clear_provider_auth_expired(&check.id);
+            record_provider_recovery_on_pending(accounts, pending_auth_expired_sessions, &check.id);
         }
     }
 }
@@ -1812,7 +1846,7 @@ pub(crate) fn probe_recovery_recheck_account(
 
 pub(crate) fn apply_probed_account_recovery(
     accounts: &mut ProviderAccountsViewState,
-    pending_auth_expired_sessions: &mut HashSet<String>,
+    pending_auth_expired_sessions: &mut PendingAuthExpiredSessions,
     refreshed: &[desk_protocol::ProviderAccountWithStatus],
     probed_account_id: &str,
 ) -> bool {
@@ -1824,35 +1858,35 @@ pub(crate) fn apply_probed_account_recovery(
         return false;
     };
     accounts.clear_provider_auth_expired(&entry.account.provider_kind);
-    pending_auth_expired_sessions.clear();
+    record_provider_recovery_on_pending(
+        accounts,
+        pending_auth_expired_sessions,
+        &entry.account.provider_kind,
+    );
     true
 }
 
 pub(crate) fn resolve_pending_auth_expired_sessions(
     accounts: &mut ProviderAccountsViewState,
-    pending_auth_expired_sessions: &mut HashSet<String>,
+    pending_auth_expired_sessions: &mut PendingAuthExpiredSessions,
     sessions_meta: &HashMap<String, SessionModelMeta>,
 ) -> bool {
-    let mut resolved_providers = Vec::new();
-    pending_auth_expired_sessions.retain(|sid| {
+    let mut resolved = Vec::new();
+    pending_auth_expired_sessions.retain(|sid, recovered| {
         if let Some(provider) = sessions_meta
             .get(sid)
             .map(|meta| meta.provider.trim().to_string())
             .filter(|p| !p.is_empty())
         {
-            resolved_providers.push(provider);
+            resolved.push((provider, std::mem::take(recovered)));
             false
         } else {
             true
         }
     });
     let mut marked = false;
-    for provider in resolved_providers {
-        if apply_turn_failure_auth_expiry(
-            accounts,
-            &provider,
-            Some(working_card::AUTH_REQUIRED_ERROR_CODE),
-        ) {
+    for (provider, recovered) in resolved {
+        if settle_pending_auth_expired_session(accounts, &recovered, &provider) {
             marked = true;
         }
     }
@@ -1982,7 +2016,7 @@ pub struct DeskApp {
     show_add_account_modal: bool,
     pending_add_account_focus: bool,
     pub(crate) provider_accounts_state: ProviderAccountsViewState,
-    pending_auth_expired_sessions: HashSet<String>,
+    pending_auth_expired_sessions: PendingAuthExpiredSessions,
     pending_account_reauth_recheck: Option<String>,
     provider_account_probe_request: Option<u64>,
     provider_account_search_state: ProviderAccountSearchState,
@@ -4212,7 +4246,7 @@ impl DeskApp {
             show_add_account_modal: false,
             pending_add_account_focus: false,
             provider_accounts_state: ProviderAccountsViewState::default(),
-            pending_auth_expired_sessions: HashSet::new(),
+            pending_auth_expired_sessions: HashMap::new(),
             pending_account_reauth_recheck: None,
             provider_account_probe_request: None,
             provider_account_search_state: ProviderAccountSearchState::default(),
@@ -7515,7 +7549,8 @@ impl DeskApp {
                             cx.notify();
                         }
                     } else {
-                        self.pending_auth_expired_sessions.insert(session_id);
+                        self.pending_auth_expired_sessions
+                            .insert(session_id, HashSet::new());
                     }
                 }
             }
@@ -7573,11 +7608,12 @@ impl DeskApp {
                             pane.error_message = None;
                             cx.notify();
                         });
-                        if self.pending_auth_expired_sessions.remove(&session_id)
-                            && apply_turn_failure_auth_expiry(
+                        if let Some(recovered) =
+                            self.pending_auth_expired_sessions.remove(&session_id)
+                            && settle_pending_auth_expired_session(
                                 &mut self.provider_accounts_state,
+                                &recovered,
                                 &payload_provider,
-                                Some(working_card::AUTH_REQUIRED_ERROR_CODE),
                             )
                         {
                             self.sync_picker_auth_needed(cx);
@@ -10468,6 +10504,7 @@ impl DeskApp {
                         self.setup_state.auto_entry_evaluated = true;
                         clear_recovered_provider_auth_expiry(
                             &mut self.provider_accounts_state,
+                            &mut self.pending_auth_expired_sessions,
                             &status,
                         );
                         self.setup_state.status = Some(status);
@@ -21249,7 +21286,7 @@ mod tests {
         let mut state = recovery_test_accounts_state();
         state.mark_provider_auth_expired("claude");
         state.mark_provider_auth_expired("codex");
-        let mut pending = HashSet::new();
+        let mut pending = PendingAuthExpiredSessions::new();
         let refreshed = vec![
             recovery_test_account("acct-claude", "claude", AccountAuthState::Ready),
             recovery_test_account("acct-codex", "codex", AccountAuthState::Ready),
@@ -21278,11 +21315,8 @@ mod tests {
         assert!(state.auth_expired_providers.contains("codex"));
     }
 
-    #[test]
-    fn probe_recovery_drops_unresolved_pending_expiry_so_later_resolution_does_not_re_expire() {
-        use desk_protocol::AccountAuthState;
-
-        let session_meta = |provider: &str| SessionModelMeta {
+    fn pending_test_session_meta(provider: &str) -> SessionModelMeta {
+        SessionModelMeta {
             role: "orchestrator".to_string(),
             provider: provider.to_string(),
             model: None,
@@ -21293,27 +21327,63 @@ mod tests {
             branch: None,
             worktree_path: None,
             status: "idle".to_string(),
-        };
-        let resolved_meta = HashMap::from([("sess-auto".to_string(), session_meta("claude"))]);
+        }
+    }
 
-        let mut without_recovery = recovery_test_accounts_state();
-        let mut pending_without_recovery = HashSet::from(["sess-auto".to_string()]);
+    fn pending_test_setup_ok(provider: &str) -> desk_protocol::SetupStatusResponse {
+        desk_protocol::SetupStatusResponse {
+            setup_completed: true,
+            ready: true,
+            checks: vec![desk_protocol::SetupCheck {
+                id: provider.to_string(),
+                label: provider.to_string(),
+                state: desk_protocol::SetupCheckState::Ok,
+                installed: true,
+                version: None,
+                executable_path: None,
+                logged_in: Some(true),
+                auth_method: None,
+                account: None,
+                login_expires_at: None,
+                login_deferred_to_session: false,
+                message: String::new(),
+                detail: None,
+                fix: None,
+                broken: Vec::new(),
+                duration_ms: 1,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unresolved_pending_without_recovery_marks_provider_once_resolved() {
+        let mut state = recovery_test_accounts_state();
+        let mut pending =
+            PendingAuthExpiredSessions::from([("sess-auto".to_string(), HashSet::new())]);
         assert!(!resolve_pending_auth_expired_sessions(
-            &mut without_recovery,
-            &mut pending_without_recovery,
-            &HashMap::from([("sess-auto".to_string(), session_meta(""))]),
+            &mut state,
+            &mut pending,
+            &HashMap::from([("sess-auto".to_string(), pending_test_session_meta(""))]),
         ));
-        assert!(pending_without_recovery.contains("sess-auto"));
+        assert!(pending.contains_key("sess-auto"));
         assert!(resolve_pending_auth_expired_sessions(
-            &mut without_recovery,
-            &mut pending_without_recovery,
-            &resolved_meta,
+            &mut state,
+            &mut pending,
+            &HashMap::from([("sess-auto".to_string(), pending_test_session_meta("claude"))]),
         ));
-        assert!(without_recovery.auth_expired_providers.contains("claude"));
+        assert!(pending.is_empty());
+        assert!(state.auth_expired_providers.contains("claude"));
+    }
+
+    #[test]
+    fn probe_recovery_drops_pending_session_that_resolves_to_recovered_provider() {
+        use desk_protocol::AccountAuthState;
 
         let mut state = recovery_test_accounts_state();
         state.mark_provider_auth_expired("claude");
-        let mut pending = HashSet::from(["sess-auto".to_string()]);
+        let mut pending =
+            PendingAuthExpiredSessions::from([("sess-auto".to_string(), HashSet::new())]);
         assert!(apply_probed_account_recovery(
             &mut state,
             &mut pending,
@@ -21324,12 +21394,108 @@ mod tests {
             )],
             "acct-claude",
         ));
-        assert!(pending.is_empty());
+        assert!(pending.contains_key("sess-auto"));
         assert!(!resolve_pending_auth_expired_sessions(
             &mut state,
             &mut pending,
-            &resolved_meta,
+            &HashMap::from([("sess-auto".to_string(), pending_test_session_meta("claude"))]),
         ));
+        assert!(pending.is_empty());
+        assert!(!state.auth_expired_providers.contains("claude"));
+    }
+
+    #[test]
+    fn probe_recovery_of_other_provider_keeps_pending_session_expiry() {
+        use desk_protocol::AccountAuthState;
+
+        let mut state = recovery_test_accounts_state();
+        state.mark_provider_auth_expired("claude");
+        let mut pending =
+            PendingAuthExpiredSessions::from([("sess-codex".to_string(), HashSet::new())]);
+        assert!(apply_probed_account_recovery(
+            &mut state,
+            &mut pending,
+            &[recovery_test_account(
+                "acct-claude",
+                "claude",
+                AccountAuthState::Ready,
+            )],
+            "acct-claude",
+        ));
+        assert!(pending.contains_key("sess-codex"));
+        assert!(resolve_pending_auth_expired_sessions(
+            &mut state,
+            &mut pending,
+            &HashMap::from([("sess-codex".to_string(), pending_test_session_meta("codex"))]),
+        ));
+        assert!(pending.is_empty());
+        assert!(state.auth_expired_providers.contains("codex"));
+        assert!(!state.auth_expired_providers.contains("claude"));
+    }
+
+    #[test]
+    fn pending_session_inserted_after_recovery_still_marks_provider() {
+        use desk_protocol::AccountAuthState;
+
+        let mut state = recovery_test_accounts_state();
+        let mut pending = PendingAuthExpiredSessions::new();
+        assert!(apply_probed_account_recovery(
+            &mut state,
+            &mut pending,
+            &[recovery_test_account(
+                "acct-claude",
+                "claude",
+                AccountAuthState::Ready,
+            )],
+            "acct-claude",
+        ));
+        pending.insert("sess-late".to_string(), HashSet::new());
+        assert!(resolve_pending_auth_expired_sessions(
+            &mut state,
+            &mut pending,
+            &HashMap::from([("sess-late".to_string(), pending_test_session_meta("claude"))]),
+        ));
+        assert!(state.auth_expired_providers.contains("claude"));
+    }
+
+    #[test]
+    fn setup_status_recovery_records_recovered_provider_on_pending_sessions() {
+        let mut state = recovery_test_accounts_state();
+        state.mark_provider_auth_expired("claude");
+        let mut pending = PendingAuthExpiredSessions::from([
+            ("sess-claude".to_string(), HashSet::new()),
+            ("sess-codex".to_string(), HashSet::new()),
+        ]);
+        clear_recovered_provider_auth_expiry(
+            &mut state,
+            &mut pending,
+            &pending_test_setup_ok("claude"),
+        );
+        assert!(!state.auth_expired_providers.contains("claude"));
+        assert_eq!(pending.len(), 2);
+
+        assert!(!resolve_pending_auth_expired_sessions(
+            &mut state,
+            &mut pending,
+            &HashMap::from([
+                (
+                    "sess-claude".to_string(),
+                    pending_test_session_meta("claude")
+                ),
+                ("sess-codex".to_string(), pending_test_session_meta("")),
+            ]),
+        ));
+        assert!(!state.auth_expired_providers.contains("claude"));
+        assert!(pending.contains_key("sess-codex"));
+        assert!(!pending.contains_key("sess-claude"));
+
+        assert!(resolve_pending_auth_expired_sessions(
+            &mut state,
+            &mut pending,
+            &HashMap::from([("sess-codex".to_string(), pending_test_session_meta("codex"))]),
+        ));
+        assert!(pending.is_empty());
+        assert!(state.auth_expired_providers.contains("codex"));
         assert!(!state.auth_expired_providers.contains("claude"));
     }
 
@@ -21438,7 +21604,8 @@ mod tests {
             }],
             ..Default::default()
         };
-        clear_recovered_provider_auth_expiry(&mut state, &recovered_status);
+        let mut pending = PendingAuthExpiredSessions::new();
+        clear_recovered_provider_auth_expiry(&mut state, &mut pending, &recovered_status);
         assert!(
             !state
                 .provider_toggle_rows()
