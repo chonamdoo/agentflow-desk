@@ -79,24 +79,21 @@ fn format_item_markdown(item: &Value) -> Option<String> {
                 .and_then(|v| v.get("text"))
                 .or_else(|| item.get("text"))
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?;
+                .filter(|s| !s.trim().is_empty())?;
             Some(format!("**User**\n\n{text}"))
         }
         "assistant_message" => {
             let text = item
                 .get("text")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?;
+                .filter(|s| !s.trim().is_empty())?;
             Some(format!("**Agent**\n\n{text}"))
         }
         "plan" => {
             let text = item
                 .get("text")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?;
+                .filter(|s| !s.trim().is_empty())?;
             Some(format!("### Plan\n\n{text}"))
         }
         "tool_call" => {
@@ -132,8 +129,7 @@ fn format_item_markdown(item: &Value) -> Option<String> {
                 .and_then(|q| q.get("question"))
                 .and_then(Value::as_str)
                 .or_else(|| item.get("text").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?;
+                .filter(|s| !s.trim().is_empty())?;
             Some(format!("### Question\n\n{prompt}"))
         }
         "reasoning" => None,
@@ -142,8 +138,7 @@ fn format_item_markdown(item: &Value) -> Option<String> {
                 .get("text")
                 .or_else(|| item.get("input").and_then(|v| v.get("text")))
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?;
+                .filter(|s| !s.trim().is_empty())?;
             Some(format!("### {kind}\n\n{text}"))
         }
     }

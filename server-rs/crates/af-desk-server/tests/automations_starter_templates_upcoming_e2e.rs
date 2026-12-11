@@ -521,13 +521,18 @@ async fn t3_upcoming_runs_respects_switches_pause_skip_next_filter_and_sort() {
         2,
         "only 2 enabled cron automations: {all_upcoming}"
     );
-    assert_eq!(items[0]["automationId"], fast_id);
-    assert_eq!(items[0]["projectId"], p1);
-    assert_eq!(items[0]["name"], "Fast Sweep");
-    assert_eq!(items[0]["workKey"], "automation:fast-sweep");
-    assert_eq!(items[0]["skipped"], false);
-    assert!(items[0]["at"].as_str().is_some_and(|s| s.ends_with('Z')));
-    assert!(items[0]["at"].as_str() <= items[1]["at"].as_str());
+    let first = items[0]["at"].as_str().expect("first time");
+    let second = items[1]["at"].as_str().expect("second time");
+    assert!(first.ends_with('Z') && second.ends_with('Z'));
+    assert!(first <= second);
+    let fast_index = usize::from(first == second && fast_id > hourly_id);
+    let fast = &items[fast_index];
+    assert_eq!(fast["automationId"], fast_id);
+    assert_eq!(fast["projectId"], p1);
+    assert_eq!(fast["name"], "Fast Sweep");
+    assert_eq!(fast["workKey"], "automation:fast-sweep");
+    assert_eq!(fast["skipped"], false);
+    assert_eq!(items[1 - fast_index]["automationId"], hourly_id);
 
     let (st, limited) = req_json(
         h.port(),

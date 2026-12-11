@@ -19,7 +19,7 @@ use af_desk_server::event_hub::Batch4State;
 use af_desk_server::features::af_cli::delegation::{
     AfDelegationPollContext, DelegationOrigin, poll_af_delegation_until_terminal,
 };
-use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::session_runner::{extract_cli_error, retry_queue_drain_db};
 use http::{Method, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -147,7 +147,7 @@ async fn spawn_test_server(root: &Path, fake_cli: Option<PathBuf>) -> RunningSer
     let lock_home = root.join("lock-home");
     fs::create_dir_all(&data_dir).expect("data dir");
     fs::create_dir_all(&lock_home).expect("lock home");
-    let srv = spawn_server(
+    let srv = spawn_server_with_isolated_discovery(
         Config {
             port: 0,
             host: "127.0.0.1".to_string(),
@@ -166,7 +166,9 @@ async fn spawn_test_server(root: &Path, fake_cli: Option<PathBuf>) -> RunningSer
             host_mode: HostMode::Normal,
             resume_cmd: None,
         },
-        None,
+        root.join("home"),
+        root.join("bin"),
+        true,
     )
     .await
     .expect("spawn server");
@@ -1172,8 +1174,11 @@ printf '{{"type":"result","subtype":"success","session_id":"%s","result":"reply-
     let sid = sess["sessionId"].as_str().expect("sid").to_string();
     assert!(db.get_session(&sid).expect("sess").account_id.is_none());
 
-    let acct_a = db
-        .create_provider_account(&json!({
+    let (status, acct_a) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
             "providerKind": "claude",
             "label": "Account A",
             "authMode": "subscription_cli",
@@ -1181,11 +1186,16 @@ printf '{{"type":"result","subtype":"success","session_id":"%s","result":"reply-
             "profileDir": "acct-a",
             "isDefault": true,
             "enabled": true
-        }))
-        .expect("create acct a");
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{acct_a}");
     let acct_a_id = acct_a["id"].as_str().expect("acct a id").to_string();
-    let acct_b = db
-        .create_provider_account(&json!({
+    let (status, acct_b) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
             "providerKind": "claude",
             "label": "Account B",
             "authMode": "subscription_cli",
@@ -1193,8 +1203,10 @@ printf '{{"type":"result","subtype":"success","session_id":"%s","result":"reply-
             "profileDir": "acct-b",
             "isDefault": false,
             "enabled": true
-        }))
-        .expect("create acct b");
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{acct_b}");
     let acct_b_id = acct_b["id"].as_str().expect("acct b id").to_string();
 
     let (st_m1, _) = http_req(

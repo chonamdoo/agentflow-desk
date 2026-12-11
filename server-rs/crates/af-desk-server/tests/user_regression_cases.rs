@@ -1783,7 +1783,7 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
         port,
         Method::POST,
         "/api/projects",
-        Some(json!({ "name": "Alpha Service", "path": alpha_dir.display().to_string() })),
+        Some(json!({ "id": "alpha", "name": "Alpha Service", "path": alpha_dir.display().to_string() })),
     )
     .await;
     let alpha_id = p1["project"]["id"].as_str().expect("alpha id");
@@ -1792,7 +1792,9 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
         port,
         Method::POST,
         "/api/projects",
-        Some(json!({ "name": "Beta Mobile", "path": beta_dir.display().to_string() })),
+        Some(
+            json!({ "id": "beta", "name": "Beta Mobile", "path": beta_dir.display().to_string() }),
+        ),
     )
     .await;
 

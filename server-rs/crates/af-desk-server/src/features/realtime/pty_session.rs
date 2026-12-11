@@ -533,7 +533,7 @@ mod unix_pty {
     struct ManagedPtyTaskArgs {
         pty_id: String,
         pid: u32,
-        pty_tty: Option<String>,
+        guard: PtySessionGuard,
         pty: pty_process::Pty,
         child: tokio::process::Child,
         cmd_rx: mpsc::Receiver<PtySessionCommand>,
@@ -546,7 +546,7 @@ mod unix_pty {
         let ManagedPtyTaskArgs {
             pty_id,
             pid,
-            pty_tty,
+            guard,
             pty,
             mut child,
             mut cmd_rx,
@@ -555,8 +555,8 @@ mod unix_pty {
             registry,
         } = args;
 
-        let mut guard = PtySessionGuard::new(pid, pty_tty.clone());
         let (mut pty_read, mut pty_write) = pty.into_split();
+        let mut guard = guard;
         let mut read_buf = [0u8; PTY_READ_BUF_BYTES];
         let mut pending_write: VecDeque<u8> = VecDeque::new();
         let mut pty_write_closed = false;
@@ -670,7 +670,10 @@ mod unix_pty {
             }
         }
 
-        let tty_for_reap = pty_tty.or_else(|| if pid > 1 { query_pty_tty(pid) } else { None });
+        let tty_for_reap = guard
+            .tty
+            .clone()
+            .or_else(|| if pid > 1 { query_pty_tty(pid) } else { None });
         let (pre_pids, pre_pgids) = if pid > 1 {
             collect_pty_targets(pid, tty_for_reap.as_deref())
         } else {
@@ -678,8 +681,6 @@ mod unix_pty {
         };
 
         if kill_reply.is_some() || shutdown_reply.is_some() || idle_timed_out {
-            drop(pty_read);
-            drop(pty_write);
             if !pre_pids.is_empty() || !pre_pgids.is_empty() {
                 signal_targets(&pre_pids, &pre_pgids, "TERM");
             }
@@ -716,8 +717,6 @@ mod unix_pty {
             deliver_output_to_client(&state, tail).await;
         }
 
-        drop(pty_read);
-        drop(pty_write);
         if exit_status.is_none() {
             exit_status = reap_pty_and_descendants(
                 &mut child,
@@ -1085,7 +1084,6 @@ mod unix_pty {
                     } else {
                         (Vec::new(), Vec::new())
                     };
-                    drop(pty);
                     let _ = reap_pty_and_descendants(
                         &mut child,
                         pid,
@@ -1098,11 +1096,10 @@ mod unix_pty {
                     return;
                 }
 
-                pre_guard.disarm();
                 let task_args = ManagedPtyTaskArgs {
                     pty_id: pty_id.clone(),
                     pid,
-                    pty_tty: pty_tty.clone(),
+                    guard: pre_guard,
                     pty,
                     child,
                     cmd_rx,
@@ -1113,7 +1110,6 @@ mod unix_pty {
                 let task = tokio::spawn(run_managed_pty_session(task_args));
                 let entry = ManagedPtyEntry {
                     pid,
-                    tty: pty_tty,
                     session_id: launch.session_id,
                     cmd_tx: cmd_tx.clone(),
                     state,
@@ -1154,9 +1150,9 @@ mod unix_pty {
 
         use super::{
             AttachOutcome, IncomingWsAction, ManagedPtyEntry, ManagedPtyTaskArgs,
-            PtySessionRegistry, PtySessionSharedState, ScrollbackBuffer, decode_utf8_streaming,
-            flush_utf8_tail, parse_ws_text_command, query_pty_tty, run_managed_pty_session,
-            scrub_pty_env_map,
+            PtySessionCommand, PtySessionGuard, PtySessionRegistry, PtySessionSharedState,
+            ScrollbackBuffer, decode_utf8_streaming, flush_utf8_tail, parse_ws_text_command,
+            query_pty_tty, run_managed_pty_session, scrub_pty_env_map,
         };
 
         #[test]
@@ -1286,6 +1282,81 @@ mod unix_pty {
         }
 
         #[tokio::test]
+        async fn cancelling_an_unpolled_pty_task_reaps_only_its_terminal_before_return() {
+            let registry = Arc::new(PtySessionRegistry::default());
+            let (other_pty, other_pts) = pty_process::open().expect("other pty");
+            let mut other = pty_process::Command::new("/bin/sleep")
+                .arg("30")
+                .kill_on_drop(true)
+                .spawn(other_pts)
+                .expect("other child");
+            let other_pid = other.id().expect("other pid");
+            let (mut pty, pts) = pty_process::open().expect("target pty");
+            let child = pty_process::Command::new("/bin/sh")
+                .args(["-c", "sleep 30 & echo $!; wait"])
+                .kill_on_drop(true)
+                .spawn(pts)
+                .expect("target child");
+            let pid = child.id().expect("target pid");
+            let mut descendant = String::new();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::io::AsyncBufReadExt::read_line(
+                    &mut tokio::io::BufReader::new(&mut pty),
+                    &mut descendant,
+                ),
+            )
+            .await
+            .expect("descendant startup")
+            .expect("descendant pid line");
+            let descendant: u32 = descendant.trim().parse().expect("descendant pid");
+            assert!(is_pid_running(descendant));
+            let (cmd_tx, cmd_rx) = mpsc::channel(1);
+            assert!(
+                cmd_tx
+                    .try_send(PtySessionCommand::Resize { cols: 80, rows: 24 })
+                    .is_ok()
+            );
+            let state = Arc::new(Mutex::new(PtySessionSharedState {
+                scrollback: ScrollbackBuffer::new(1024),
+                cols: 80,
+                rows: 24,
+                active_client: None,
+                detached_at: None,
+                exited: false,
+                exit_code: None,
+                exited_at: None,
+            }));
+            let detach_notify = Arc::new(Notify::new());
+            let args = ManagedPtyTaskArgs {
+                pty_id: "unpolled".to_owned(),
+                pid,
+                guard: PtySessionGuard::new(pid, query_pty_tty(pid)),
+                pty,
+                child,
+                cmd_rx,
+                state: Arc::clone(&state),
+                detach_notify: Arc::clone(&detach_notify),
+                registry,
+            };
+            let task = tokio::spawn(run_managed_pty_session(args));
+            PtySessionRegistry::terminate_entries(vec![ManagedPtyEntry {
+                pid,
+                session_id: None,
+                cmd_tx,
+                state,
+                detach_notify,
+                task,
+            }])
+            .await;
+            assert!(!is_pid_running(pid));
+            assert!(!is_pid_running(descendant));
+            assert!(is_pid_running(other_pid));
+            other.kill().await.expect("reap other child");
+            drop(other_pty);
+        }
+
+        #[tokio::test]
         async fn detached_pty_is_reaped_after_idle_timeout_and_on_session_kill() {
             let registry = Arc::new(PtySessionRegistry::with_ttls(
                 Duration::from_millis(120),
@@ -1315,7 +1386,7 @@ mod unix_pty {
             let task = tokio::spawn(run_managed_pty_session(ManagedPtyTaskArgs {
                 pty_id: "pty-idle-test".to_string(),
                 pid,
-                pty_tty: tty.clone(),
+                guard: PtySessionGuard::new(pid, tty),
                 pty,
                 child,
                 cmd_rx,
@@ -1328,7 +1399,6 @@ mod unix_pty {
                     "pty-idle-test".to_string(),
                     ManagedPtyEntry {
                         pid,
-                        tty,
                         session_id: Some("sess-1".to_string()),
                         cmd_tx,
                         state,
@@ -1372,7 +1442,7 @@ mod unix_pty {
             let task2 = tokio::spawn(run_managed_pty_session(ManagedPtyTaskArgs {
                 pty_id: "pty-sess-kill".to_string(),
                 pid: pid2,
-                pty_tty: tty2.clone(),
+                guard: PtySessionGuard::new(pid2, tty2),
                 pty: pty2,
                 child: child2,
                 cmd_rx: cmd_rx2,
@@ -1385,7 +1455,6 @@ mod unix_pty {
                     "pty-sess-kill".to_string(),
                     ManagedPtyEntry {
                         pid: pid2,
-                        tty: tty2,
                         session_id: Some("sess-kill-target".to_string()),
                         cmd_tx: cmd_tx2,
                         state: state2,

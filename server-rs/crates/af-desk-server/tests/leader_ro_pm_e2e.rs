@@ -13,7 +13,7 @@ use af_desk_server::config::{Config, HostMode};
 use af_desk_server::event_hub::Batch4State;
 use af_desk_server::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE;
 use af_desk_server::routes_batch3::Batch3State;
-use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::session_runner::{SpawnTurnParams, spawn_session_turn};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -121,7 +121,7 @@ impl TestHarness {
             .replace("__OUTSIDE_DIR__", &outside_dir.display().to_string());
         write_executable(&cli, &script);
 
-        let server = spawn_server(
+        let server = spawn_server_with_isolated_discovery(
             Config {
                 port: 0,
                 host: "127.0.0.1".to_string(),
@@ -140,7 +140,9 @@ impl TestHarness {
                 host_mode: HostMode::Normal,
                 resume_cmd: None,
             },
-            None,
+            root.join("home"),
+            root.join("bin"),
+            true,
         )
         .await
         .expect("spawn server");
@@ -1132,10 +1134,18 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": f"claude
         "worktree-subdir worker @bot must not stage /tmp/afdesk-turn-att-*: {argv1:?}"
     );
     assert!(
+        argv1.windows(2).any(|w| w == ["--tools", ""]),
+        "workspace_write @bot inside a git worktree must run read-only: {argv1:?}"
+    );
+    assert!(
+        !argv1
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "bypassPermissions"])
+    );
+    assert!(
         !argv1
             .iter()
-            .any(|arg| arg.contains("Edit") || arg.contains("Write")),
-        "workspace_write @bot inside a git worktree must run read-only: {argv1:?}"
+            .any(|a| a == "--dangerously-skip-permissions" || a.starts_with("--allowedTools"))
     );
     let sys1 = argv1
         .windows(2)

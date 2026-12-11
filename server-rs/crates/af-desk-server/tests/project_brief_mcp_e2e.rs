@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "common/provider_models.rs"]
+mod provider_models;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::Ipv4Addr;
@@ -34,7 +37,7 @@ use af_desk_server::readonly_brief_mcp::{
     persist_readonly_brief_turn_audit, readonly_brief_tool_definitions,
 };
 use af_desk_server::routes_batch3::Batch3State;
-use af_desk_server::server::spawn_server;
+use af_desk_server::server::spawn_server_with_isolated_discovery;
 use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
 use chrono::{Duration as ChronoDuration, Utc};
 use http::{Method, StatusCode};
@@ -1771,6 +1774,14 @@ sys.stdout.write(json.dumps({{"type": "result", "result": "claude brief ok", "se
         data_dir: fixture.data_dir.clone(),
     };
 
+    provider_models::seed(
+        &fixture.data_dir,
+        &[
+            ("claude", "claude-sonnet-4-5"),
+            ("codex", "gpt-5.4"),
+            ("agy", "gemini-3-pro"),
+        ],
+    );
     let approvals_before = fixture.row_count("bot_approvals");
     let qa_before = fixture.row_count("qa_attempts");
     let inbox_before = fixture.row_count("inbox_items");
@@ -2279,7 +2290,7 @@ async fn room_runner_persists_readonly_brief_audit_for_single_pass_zero_call_and
     fs::create_dir_all(project_repo.join(".git")).expect("mkdir repo");
 
     let api_token = "room-readonly-audit-token-0123456789abcdef";
-    let server = spawn_server(
+    let server = spawn_server_with_isolated_discovery(
         Config {
             port: 0,
             host: "127.0.0.1".to_string(),
@@ -2298,7 +2309,9 @@ async fn room_runner_persists_readonly_brief_audit_for_single_pass_zero_call_and
             host_mode: HostMode::Normal,
             resume_cmd: None,
         },
-        None,
+        root.join("home"),
+        root.join("bin"),
+        true,
     )
     .await
     .expect("spawn server");
@@ -2322,6 +2335,7 @@ async fn room_runner_persists_readonly_brief_audit_for_single_pass_zero_call_and
     write_fake_af_script(&af_bin, &af_counter, 0, &board_json);
     write_tools_lock(&data_dir, &af_bin);
 
+    provider_models::seed(&data_dir, &[("codex", "codex-room-test")]);
     let fake_cli = root.join("fake-room-codex");
     let script = r#"#!/usr/bin/env python3
 import json
