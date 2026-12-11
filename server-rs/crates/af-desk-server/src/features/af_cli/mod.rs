@@ -7,5 +7,6 @@ pub mod compositions;
 pub mod delegation;
 pub mod grade_d_model_preset;
 pub mod js_json;
+pub mod projector;
 pub mod review;
 pub mod tamper_verdict_gate;

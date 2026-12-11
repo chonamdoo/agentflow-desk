@@ -66,6 +66,9 @@ async fn main() -> ExitCode {
         if let Some(attach) = &state.af_attach {
             attach.shutdown().await;
         }
+        if let Some(projector) = &state.af_projector {
+            projector.shutdown().await;
+        }
         state.ssh_attach.shutdown().await;
         state.tailscale_serve.shutdown().await;
         state.release_lock();
@@ -78,6 +81,9 @@ async fn main() -> ExitCode {
             eprintln!("af-desk-server: failed to register shutdown signals: {err}");
             if let Some(attach) = &state.af_attach {
                 attach.shutdown().await;
+            }
+            if let Some(projector) = &state.af_projector {
+                projector.shutdown().await;
             }
             state.ssh_attach.shutdown().await;
             state.tailscale_serve.shutdown().await;

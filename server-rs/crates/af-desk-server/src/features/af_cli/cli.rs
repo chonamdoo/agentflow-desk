@@ -37,8 +37,14 @@ const AF_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const AF_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const AF_LONG_WRITE_TIMEOUT: Duration = Duration::from_secs(600);
 const AF_KILL_GRACE: Duration = Duration::from_secs(2);
+const AF_CALLS_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
-static AF_CALLS_LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+struct AfAuditLogState {
+    last_seq: u64,
+    last_len: u64,
+}
+
+static AF_CALLS_LOG_STATE: OnceLock<Mutex<HashMap<PathBuf, AfAuditLogState>>> = OnceLock::new();
 static AF_INCIDENTS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static DESK_HOST_IDS: OnceLock<Mutex<HashMap<(PathBuf, PathBuf), String>>> = OnceLock::new();
 
@@ -1590,8 +1596,37 @@ fn append_af_call_audit(
     code: Option<i32>,
     stdout: &str,
 ) -> Result<(), AfInvokeError> {
-    let lock = AF_CALLS_LOG_LOCK.get_or_init(|| Mutex::new(()));
-    let _guard = lock.lock().map_err(|_| AfInvokeError {
+    append_af_call_audit_with_limit(opts, exe, code, stdout, AF_CALLS_LOG_MAX_BYTES)
+}
+
+fn read_existing_audit_last_seq(log_path: &Path) -> Result<u64, AfInvokeError> {
+    let raw = fs::read_to_string(log_path).map_err(|err| AfInvokeError {
+        code: "af_audit_log_failed",
+        message: format!("Failed to read {}: {err}", log_path.display()),
+    })?;
+    let mut line_count = 0u64;
+    let mut max_seq = 0u64;
+    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+        line_count += 1;
+        if let Ok(val) = serde_json::from_str::<Value>(line)
+            && let Some(seq) = val.get("seq").and_then(Value::as_u64)
+            && seq > max_seq
+        {
+            max_seq = seq;
+        }
+    }
+    Ok(max_seq.max(line_count))
+}
+
+fn append_af_call_audit_with_limit(
+    opts: &AfInvokeOptions<'_>,
+    exe: &str,
+    code: Option<i32>,
+    stdout: &str,
+    max_bytes: u64,
+) -> Result<(), AfInvokeError> {
+    let state_lock = AF_CALLS_LOG_STATE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut states = state_lock.lock().map_err(|_| AfInvokeError {
         code: "af_audit_log_failed",
         message: "af-calls.jsonl mutex poisoned".to_string(),
     })?;
@@ -1602,17 +1637,37 @@ fn append_af_call_audit(
             message: format!("Failed to create {}: {err}", parent.display()),
         })?;
     }
-    let existing_count = match fs::read_to_string(&log_path) {
-        Ok(s) => s.lines().filter(|l| !l.is_empty()).count() as u64,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+    let (mut current_len, last_seq) = match fs::metadata(&log_path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                return Err(AfInvokeError {
+                    code: "af_audit_log_failed",
+                    message: format!("{} is a directory", log_path.display()),
+                });
+            }
+            let len = meta.len();
+            let seq = match states.get(&log_path) {
+                Some(cached) if cached.last_len == len => cached.last_seq,
+                _ => read_existing_audit_last_seq(&log_path)?,
+            };
+            (len, seq)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let rotated = opts.home_dir.join("af-calls.jsonl.1");
+            let backup_seq = match fs::metadata(&rotated) {
+                Ok(meta) if meta.is_file() => read_existing_audit_last_seq(&rotated)?,
+                _ => 0,
+            };
+            (0, backup_seq)
+        }
         Err(err) => {
             return Err(AfInvokeError {
                 code: "af_audit_log_failed",
-                message: format!("Failed to read {}: {err}", log_path.display()),
+                message: format!("Failed to stat {}: {err}", log_path.display()),
             });
         }
     };
-    let seq = existing_count + 1;
+    let seq = last_seq + 1;
     let redacted_argv = redact_cli_argv(opts.argv, code, stdout, opts.publish_credential);
     let mut redacted_exe = redact_text_secrets_untruncated_json(exe);
     if inspect_text_for_persistence(&redacted_exe) != SecretVerdict::Clean {
@@ -1629,10 +1684,20 @@ fn append_af_call_audit(
         "code": code,
         "human": opts.human,
     });
-    let line = serde_json::to_string(&entry).map_err(|err| AfInvokeError {
+    let mut line = serde_json::to_string(&entry).map_err(|err| AfInvokeError {
         code: "af_audit_log_failed",
         message: format!("Failed to serialize af-calls.jsonl entry: {err}"),
     })?;
+    line.push('\n');
+    let line_len = line.len() as u64;
+    if current_len > 0 && max_bytes > 0 && current_len.saturating_add(line_len) > max_bytes {
+        let rotated = opts.home_dir.join("af-calls.jsonl.1");
+        fs::rename(&log_path, &rotated).map_err(|err| AfInvokeError {
+            code: "af_audit_log_failed",
+            message: format!("Failed to rotate {}: {err}", log_path.display()),
+        })?;
+        current_len = 0;
+    }
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
@@ -1641,10 +1706,17 @@ fn append_af_call_audit(
             code: "af_audit_log_failed",
             message: format!("Failed to open {}: {err}", log_path.display()),
         })?;
-    writeln!(f, "{line}").map_err(|err| AfInvokeError {
+    f.write_all(line.as_bytes()).map_err(|err| AfInvokeError {
         code: "af_audit_log_failed",
         message: format!("Failed to write {}: {err}", log_path.display()),
     })?;
+    states.insert(
+        log_path,
+        AfAuditLogState {
+            last_seq: seq,
+            last_len: current_len + line_len,
+        },
+    );
     Ok(())
 }
 
@@ -1908,6 +1980,92 @@ async fn run_af_with_launch(
         stderr,
         timed_out,
         exe: exe_str,
+    })
+}
+
+pub struct AfStreamChild {
+    pub child: tokio::process::Child,
+    pub exe: String,
+    home_dir: PathBuf,
+    argv: Vec<String>,
+    kind: AfCallKind,
+    human: bool,
+    publish_credential: Option<Arc<PublishCredentialHandle>>,
+    audit_recorded: bool,
+}
+
+impl AfStreamChild {
+    pub fn record_audit(&mut self, code: Option<i32>) -> Result<(), AfInvokeError> {
+        if self.audit_recorded {
+            return Ok(());
+        }
+        self.audit_recorded = true;
+        let opts = AfInvokeOptions {
+            home_dir: &self.home_dir,
+            cwd: &self.home_dir,
+            argv: &self.argv,
+            kind: self.kind,
+            human: self.human,
+            timeout_override: None,
+            kill_grace_override: None,
+            state_root_override: None,
+            publish_credential: self.publish_credential.as_deref(),
+        };
+        append_af_call_audit(&opts, &self.exe, code, "")
+    }
+}
+
+pub async fn spawn_af_streaming(
+    home_dir: &Path,
+    cwd: &Path,
+    argv: &[String],
+    kind: AfCallKind,
+    human: bool,
+    publish_credential: Option<Arc<PublishCredentialHandle>>,
+) -> Result<AfStreamChild, AfInvokeError> {
+    let (af_bin_env, effective_state_root_env) = read_effective_af_env(home_dir, None)?;
+    let launch = resolve_af_launch(
+        home_dir,
+        cwd,
+        None,
+        af_bin_env.as_deref(),
+        effective_state_root_env.as_deref(),
+        publish_credential.is_some(),
+    )
+    .await?;
+    let exe_str = launch.exe_path.display().to_string();
+    let mut cmd = Command::new(&launch.exe_path);
+    cmd.args(argv)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    strip_publish_credential_env_with_isolation(&mut cmd, publish_credential.is_some());
+    if let Some(ref root) = launch.state_root {
+        cmd.env("AGENT_FLOW_STATE_ROOT", root);
+    }
+    if human {
+        cmd.env("AF_HUMAN_SURFACE", "1");
+    } else {
+        cmd.env_remove("AF_HUMAN_SURFACE");
+    }
+    let child = cmd.spawn().map_err(|err| AfInvokeError {
+        code: "af_invoke_failed",
+        message: redact_error_message(
+            format!("Failed to invoke {exe_str}: {err}"),
+            publish_credential.as_deref(),
+        ),
+    })?;
+    Ok(AfStreamChild {
+        child,
+        exe: exe_str,
+        home_dir: home_dir.to_path_buf(),
+        argv: argv.to_vec(),
+        kind,
+        human,
+        publish_credential,
+        audit_recorded: false,
     })
 }
 
@@ -4322,5 +4480,87 @@ mod tests {
         assert!(au_payload["diagnostic"].get("expectedLockPath").is_none());
         assert!(au_payload["diagnostic"].get("remediationCommand").is_none());
         assert!(au_payload["diagnostic"].get("envVarHint").is_none());
+    }
+
+    #[test]
+    fn audit_log_caches_seq_and_rotates_preserving_monotonic_seq() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-audit-rot-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let argv = vec![
+            "status".to_string(),
+            "--all".to_string(),
+            "--board".to_string(),
+        ];
+        let opts = super::AfInvokeOptions {
+            home_dir: &dir,
+            cwd: &dir,
+            argv: &argv,
+            kind: super::AfCallKind::Read,
+            human: false,
+            timeout_override: None,
+            kill_grace_override: None,
+            state_root_override: None,
+            publish_credential: None,
+        };
+        for _ in 0..8 {
+            super::append_af_call_audit_with_limit(&opts, "/usr/bin/af", Some(0), "", 260)
+                .expect("append audit entry");
+        }
+        let rotated = dir.join("af-calls.jsonl.1");
+        let active = dir.join("af-calls.jsonl");
+        assert!(
+            rotated.is_file(),
+            "af-calls.jsonl.1 must exist after rotation"
+        );
+        assert!(active.is_file(), "active af-calls.jsonl must exist");
+
+        let mut all_seqs = Vec::new();
+        for path in [&rotated, &active] {
+            let raw = std::fs::read_to_string(path).expect("read audit");
+            for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+                let val: serde_json::Value = serde_json::from_str(line).expect("json");
+                all_seqs.push(val["seq"].as_u64().expect("seq"));
+            }
+        }
+        assert!(!all_seqs.is_empty());
+        assert_eq!(*all_seqs.last().expect("last seq"), 8);
+        for pair in all_seqs.windows(2) {
+            assert_eq!(
+                pair[1],
+                pair[0] + 1,
+                "seqs must remain strictly monotonic: {all_seqs:?}"
+            );
+        }
+
+        std::fs::remove_file(&active).expect("simulate crash right after rotation rename");
+        super::AF_CALLS_LOG_STATE
+            .get()
+            .expect("audit cache initialized")
+            .lock()
+            .expect("lock audit cache")
+            .remove(&active);
+        let backup_last_seq = std::fs::read_to_string(&rotated)
+            .expect("read rotated backup")
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter_map(|v| v.get("seq").and_then(serde_json::Value::as_u64))
+            .max()
+            .expect("backup last seq");
+        super::append_af_call_audit_with_limit(&opts, "/usr/bin/af", Some(0), "", 10_000)
+            .expect("append after crash recovery");
+        let recovered_raw = std::fs::read_to_string(&active).expect("read recovered active");
+        let recovered_val: serde_json::Value =
+            serde_json::from_str(recovered_raw.trim()).expect("parse recovered entry");
+        assert_eq!(
+            recovered_val["seq"].as_u64(),
+            Some(backup_last_seq + 1),
+            "seq must continue monotonically from af-calls.jsonl.1 after rotation crash"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

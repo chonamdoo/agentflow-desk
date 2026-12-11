@@ -628,7 +628,17 @@ async fn invoker_route_start_rejects_client_host_in_argv_before_any_af_call() {
         assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["error"]["code"], "invalid_request", "{body}");
     }
-    assert!(fx.af.calls().is_empty(), "{:?}", fx.af.calls());
+    let repo_real = fs::canonicalize(&repo)
+        .expect("canonical repo")
+        .display()
+        .to_string();
+    let route_calls: Vec<FakeCall> = fx
+        .af
+        .calls()
+        .into_iter()
+        .filter(|c| c.cwd == repo_real || matches!(c.verb(), ("start", _) | ("host", "id")))
+        .collect();
+    assert!(route_calls.is_empty(), "{route_calls:?}");
 }
 
 #[tokio::test]
@@ -639,6 +649,10 @@ async fn invoker_host_id_probes_run_in_the_start_cwd() {
         .expect("canonical repo")
         .display()
         .to_string();
+    let data_real = fs::canonicalize(&fx.data_dir)
+        .expect("canonical data")
+        .display()
+        .to_string();
     assert_eq!(fx.route_start(&repo, "c-cwd").await["code"], 0);
     let calls = fx.af.calls();
     for verb in [("state-root", ""), ("host", "id"), ("start", "")] {
@@ -646,7 +660,9 @@ async fn invoker_host_id_probes_run_in_the_start_cwd() {
             .iter()
             .filter(|c| {
                 let (a, b) = c.verb();
-                a == verb.0 && (verb.1.is_empty() || b == verb.1)
+                a == verb.0
+                    && (verb.1.is_empty() || b == verb.1)
+                    && !(verb.0 == "state-root" && c.cwd == data_real)
             })
             .collect();
         assert!(!of_verb.is_empty(), "no {verb:?} call");
@@ -4313,14 +4329,10 @@ async fn contract_s2_snapshot_af_attach_matches_state() {
     let attach = fx.server().af_attach().expect("attach supervisor");
     attach.tick_once().await;
 
-    let (st, snap) = fx.get("/api/snapshot").await;
-    assert_eq!(st, StatusCode::OK, "{snap}");
-    assert!(
-        snap.as_object().is_some_and(|o| !o.contains_key("af")),
-        "no projection db means no af: {snap}"
-    );
-
-    write_projection_db(&fx.data_dir);
+    wait_until_async("projector initializes projection.db", || {
+        fx.data_dir.join("projection.db").is_file()
+    })
+    .await;
     let (st, snap) = fx.get("/api/snapshot").await;
     assert_eq!(st, StatusCode::OK, "{snap}");
     let (_, state) = fx.get("/api/af/state").await;
@@ -4348,6 +4360,14 @@ async fn contract_s3_attach_absent_loop_reports_not_started() {
         "active_runs": [],
         "blocked": [],
     });
+    let (st, snap_before) = fx.get("/api/snapshot").await;
+    assert_eq!(st, StatusCode::OK, "{snap_before}");
+    assert!(
+        snap_before
+            .as_object()
+            .is_some_and(|o| !o.contains_key("af")),
+        "no projection db means no af: {snap_before}"
+    );
     let (st, state) = fx.get("/api/af/state").await;
     assert_eq!(st, StatusCode::OK, "{state}");
     assert_eq!(state["attach"], expected);

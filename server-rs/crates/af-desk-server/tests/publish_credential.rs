@@ -272,13 +272,17 @@ if [ "$VERB" = "--project" ]; then
   VERB="${{3:-unknown}}"
 fi
 if [ "$VERB" = "state-root" ]; then
-  env > "$CAPTURE_DIR/state-root-env.txt"
+  env > "$CAPTURE_DIR/state-root-env.$$" && mv -f "$CAPTURE_DIR/state-root-env.$$" "$CAPTURE_DIR/state-root-env.txt"
   printf '{{"resolved":"%s"}}\n' "{state_root}"
   exit 0
 fi
-env > "$CAPTURE_DIR/${{VERB}}-env.txt"
+env > "$CAPTURE_DIR/${{VERB}}-env.$$" && mv -f "$CAPTURE_DIR/${{VERB}}-env.$$" "$CAPTURE_DIR/${{VERB}}-env.txt"
 if [ "$VERB" = "host" ]; then
   printf '0190a1b2-c3d4-7e5f-8a9b-00000000f00d\n'
+  exit 0
+fi
+if [ "$VERB" = "status" ]; then
+  printf '{{"schema":"af-board/1","state_root":"%s","global":{{"hold":null,"roles":[]}},"self":{{"version":"0.1.0"}},"projects":[]}}\n' "{state_root}"
   exit 0
 fi
 if [ "$VERB" = "publish" ]; then
@@ -957,8 +961,9 @@ async fn blocks_publish_in_boot_hold_and_refuses_quarantine_with_valid_credentia
     let fake_af = write_executable(
         &root.join("bin").join("af"),
         &format!(
-            "#!/bin/sh\nif [ \"${{1:-}}\" = \"publish\" ]; then echo RAN > \"{}\"; fi\necho '{{\"ok\":true}}'\n",
-            publish_marker.display()
+            "#!/bin/sh\nif [ \"${{1:-}}\" = \"publish\" ]; then echo RAN > \"{}\"; fi\nif [ \"${{1:-}}\" = \"status\" ]; then printf '{{\"schema\":\"af-board/1\",\"state_root\":\"{}\",\"global\":{{\"hold\":null,\"roles\":[]}},\"self\":{{\"version\":\"0.1.0\"}},\"projects\":[]}}\\n'; exit 0; fi\necho '{{\"ok\":true}}'\n",
+            publish_marker.display(),
+            home_dir.display()
         ),
     );
     write_tools_lock(&home_dir, &fake_af);
@@ -969,6 +974,7 @@ async fn blocks_publish_in_boot_hold_and_refuses_quarantine_with_valid_credentia
         Some(PublishCredentialOptions {
             file: Some(cred_file),
             data_volume_root: Some(data_vol),
+            env_override: Some(BTreeMap::new()),
             ..PublishCredentialOptions::default()
         }),
     )
@@ -1048,13 +1054,17 @@ set -u
 CAPTURE_DIR="{capture_dir}"
 VERB="${{1:-unknown}}"
 if [ "$VERB" = "state-root" ]; then
-  env > "$CAPTURE_DIR/state-root-env.txt"
+  env > "$CAPTURE_DIR/state-root-env.$$" && mv -f "$CAPTURE_DIR/state-root-env.$$" "$CAPTURE_DIR/state-root-env.txt"
   printf '{{"resolved":"%s"}}\n' "{state_root}"
   exit 0
 fi
-env > "$CAPTURE_DIR/${{VERB}}-env.txt"
+env > "$CAPTURE_DIR/${{VERB}}-env.$$" && mv -f "$CAPTURE_DIR/${{VERB}}-env.$$" "$CAPTURE_DIR/${{VERB}}-env.txt"
 if [ "$VERB" = "host" ]; then
   printf '0190a1b2-c3d4-7e5f-8a9b-00000000f00d\n'
+  exit 0
+fi
+if [ "$VERB" = "status" ]; then
+  printf '{{"schema":"af-board/1","state_root":"%s","global":{{"hold":null,"roles":[]}},"self":{{"version":"0.1.0"}},"projects":[]}}\n' "{state_root}"
   exit 0
 fi
 if [ "$VERB" = "publish" ]; then
@@ -1274,6 +1284,7 @@ async fn refuses_startup_when_projection_db_is_corrupt_and_credential_is_configu
         Some(PublishCredentialOptions {
             file: Some(cred_file),
             data_volume_root: Some(data_vol),
+            env_override: Some(BTreeMap::new()),
             ..PublishCredentialOptions::default()
         }),
     )
@@ -1334,6 +1345,7 @@ conn.close()
         Some(PublishCredentialOptions {
             file: Some(cred_file),
             data_volume_root: Some(data_vol),
+            env_override: Some(BTreeMap::new()),
             ..PublishCredentialOptions::default()
         }),
     )
@@ -1379,11 +1391,15 @@ set -u
 CAPTURE_DIR="{capture_dir}"
 VERB="${{1:-unknown}}"
 if [ "$VERB" = "state-root" ]; then
-  env > "$CAPTURE_DIR/state-root-env.txt"
+  env > "$CAPTURE_DIR/state-root-env.$$" && mv -f "$CAPTURE_DIR/state-root-env.$$" "$CAPTURE_DIR/state-root-env.txt"
   printf '{{"resolved":"%s"}}\n' "{state_root}"
   exit 0
 fi
-env > "$CAPTURE_DIR/${{VERB}}-env.txt"
+env > "$CAPTURE_DIR/${{VERB}}-env.$$" && mv -f "$CAPTURE_DIR/${{VERB}}-env.$$" "$CAPTURE_DIR/${{VERB}}-env.txt"
+if [ "$VERB" = "status" ]; then
+  printf '{{"schema":"af-board/1","state_root":"%s","global":{{"hold":null,"roles":[]}},"self":{{"version":"0.1.0"}},"projects":[]}}\n' "{state_root}"
+  exit 0
+fi
 printf '{{"ok":true,"verb":"%s"}}\n' "$VERB"
 "#,
             capture_dir = capture_dir.display(),
@@ -1624,6 +1640,7 @@ printf '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}
         Some(PublishCredentialOptions {
             file: Some(cred_file),
             data_volume_root: Some(data_vol),
+            env_override: Some(BTreeMap::new()),
             ..PublishCredentialOptions::default()
         }),
     )
@@ -1712,6 +1729,7 @@ printf '%s %s\n' "${{1:-}}" "${{GH_TOKEN:-unset}}" >> "{capture}/gh-by-verb.txt"
 case "${{1:-}}" in
   state-root) printf '{{"resolved":"%s"}}\n' "{state_root}" ;;
   host) printf '0190a1b2-c3d4-7e5f-8a9b-00000000f00d\n' ;;
+  status) printf '{{"schema":"af-board/1","state_root":"%s","global":{{"hold":null,"roles":[]}},"self":{{"version":"0.1.0"}},"projects":[]}}\n' "{state_root}" ;;
   *) printf '{{"ok":true}}\n' ;;
 esac
 "#,

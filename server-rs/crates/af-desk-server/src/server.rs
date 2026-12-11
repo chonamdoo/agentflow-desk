@@ -50,6 +50,9 @@ use crate::factory::loop_task::{
 use crate::factory::ports::SystemClock;
 use crate::features::af_cli::attach::{AfAttachConfig, AfAttachSupervisor};
 use crate::features::af_cli::attach_inbox::{AfAttachRead, spawn_af_inbox_broadcaster};
+use crate::features::af_cli::projector::{
+    AfProjector, refresh_projection_once_for_publish_startup,
+};
 use crate::features::browser_live::LiveBrowserManager;
 use crate::hill_climb_runs::{HillClimbContext, try_handle_hill_climb_runs};
 use crate::http1::{
@@ -162,6 +165,7 @@ pub struct ServerState {
     #[cfg(feature = "skills-sync")]
     pub skills_sync: Option<Arc<af_skills_sync::SkillsSync>>,
     pub af_attach: Option<Arc<AfAttachSupervisor>>,
+    pub af_projector: Option<Arc<AfProjector>>,
     pub factory_supervisor: Option<Arc<FactorySupervisor>>,
     pub power_gate: Arc<crate::power_gate::PowerGate>,
     qa_browser: Option<Arc<QaBrowserManager>>,
@@ -483,6 +487,56 @@ impl ServerState {
             None => (None, None),
         };
         if let Some(ref cred) = publish_credential {
+            let pre_check = match &data_dir {
+                Some(dir) => collect_projection_forbidden_roots(dir),
+                None => Ok(Vec::new()),
+            };
+            if let Err(err) = pre_check {
+                if let Some(ref opened_db) = db {
+                    let _ = opened_db.close();
+                }
+                return Err(Box::new(err));
+            }
+            if config.legacy_upstream.is_none()
+                && let Some(ref dir) = data_dir
+            {
+                let refresh_res = refresh_projection_once_for_publish_startup(
+                    dir,
+                    None,
+                    Some(cred),
+                    cred_opts.env_override.as_ref(),
+                )
+                .await;
+                let refresh_err = match refresh_res {
+                    Ok(
+                        crate::features::af_cli::projector::ProjectionRefreshOutcome::AfUnavailable,
+                    ) => None,
+                    Ok(crate::features::af_cli::projector::ProjectionRefreshOutcome::Applied(
+                        report,
+                    )) if report.is_complete() => None,
+                    Ok(crate::features::af_cli::projector::ProjectionRefreshOutcome::Applied(
+                        report,
+                    )) => {
+                        let mut reasons = report.project_errors;
+                        reasons.extend(report.validation_errors);
+                        Some(format!(
+                            "Startup af projection snapshot was incomplete before publish credential validation: {}",
+                            reasons.join("; ")
+                        ))
+                    }
+                    Err(err) => Some(format!(
+                        "Startup af projection refresh failed before publish credential validation: {err}"
+                    )),
+                };
+                if let Some(msg) = refresh_err {
+                    if let Some(ref opened_db) = db {
+                        let _ = opened_db.close();
+                    }
+                    return Err(Box::new(
+                        crate::publish_credential::PublishCredentialError::unreadable(msg),
+                    ));
+                }
+            }
             let validation =
                 (|| -> Result<(), crate::publish_credential::PublishCredentialError> {
                     let mut runtime_roots = Vec::new();
@@ -779,6 +833,18 @@ impl ServerState {
         let vault = Arc::new(crate::vault::ServerVault::new_for_runtime(data_dir.clone()));
         let _ = vault.load_persisted();
         batch3_state.set_vault(Some(Arc::clone(&vault)));
+        let af_projector = if config.legacy_upstream.is_none()
+            && config.host_mode == HostMode::Normal
+            && let Some(ref dir) = data_dir
+        {
+            Some(AfProjector::new(
+                dir.clone(),
+                publish_credential.clone(),
+                shutdown_tx.subscribe(),
+            ))
+        } else {
+            None
+        };
         Ok(Self {
             config,
             auth,
@@ -803,6 +869,7 @@ impl ServerState {
             #[cfg(feature = "skills-sync")]
             skills_sync,
             af_attach: None,
+            af_projector,
             factory_supervisor: None,
             power_gate,
             qa_browser,
@@ -816,6 +883,9 @@ impl ServerState {
     pub async fn start_ingresses(state: &Arc<Self>) -> Result<(), std::io::Error> {
         Self::start_ssh_attach(state).await?;
         Self::spawn_tailscale_desired_restore(state);
+        if let Some(projector) = &state.af_projector {
+            projector.start();
+        }
         Ok(())
     }
 
@@ -1502,6 +1572,24 @@ pub async fn spawn_server_with_isolated_discovery(
         SpawnServerExtras {
             isolated_discovery: Some((home, bin_dir, disable_live_discovery)),
             af_attach_config: Some(AfAttachConfig::default()),
+            disable_af_projector: true,
+            ..SpawnServerExtras::default()
+        },
+    )
+    .await
+}
+
+pub async fn spawn_server_without_af_projector(
+    config: Config,
+    resume_handler: Option<ResumeHandler>,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    spawn_server_inner(
+        config,
+        resume_handler,
+        default_trust_anchors(),
+        SpawnServerExtras {
+            af_attach_config: Some(AfAttachConfig::default()),
+            disable_af_projector: true,
             ..SpawnServerExtras::default()
         },
     )
@@ -1515,6 +1603,7 @@ struct SpawnServerExtras {
     test_tailscale_bin: Option<PathBuf>,
     af_attach_config: Option<AfAttachConfig>,
     factory_override: Option<(FactoryPorts, FactoryLoopConfig, bool)>,
+    disable_af_projector: bool,
 }
 
 async fn spawn_server_inner(
@@ -1539,6 +1628,9 @@ async fn spawn_server_inner(
         extras.test_tailscale_bin,
     )
     .await?;
+    if extras.disable_af_projector {
+        inner_state.af_projector = None;
+    }
     inner_state.init_af_attach(extras.af_attach_config);
     inner_state.init_factory_supervisor(extras.factory_override);
     let state = Arc::new(inner_state);
@@ -1548,6 +1640,9 @@ async fn spawn_server_inner(
         }
         if let Some(attach) = &state.af_attach {
             attach.shutdown().await;
+        }
+        if let Some(projector) = &state.af_projector {
+            projector.shutdown().await;
         }
         state.ssh_attach.shutdown().await;
         state.tailscale_serve.shutdown().await;
@@ -1706,6 +1801,9 @@ where
     }
     if let Some(attach) = &state.af_attach {
         attach.shutdown().await;
+    }
+    if let Some(projector) = &state.af_projector {
+        projector.shutdown().await;
     }
     if let Some(manager) = &state.qa_browser {
         manager.shutdown().await;
@@ -3635,6 +3733,11 @@ async fn dispatch_authenticated(
             ) && resp.status().is_success()
             {
                 sync_db_events_and_notify(db, &state.batch4_state).await;
+                if decoded_path.starts_with("/api/af/")
+                    && let Some(projector) = &state.af_projector
+                {
+                    projector.notify_refresh();
+                }
             }
             return Ok(finalize_local_response(
                 attach_cookie(resp, set_cookie),
@@ -3674,6 +3777,11 @@ async fn dispatch_authenticated(
             ) && resp.status().is_success()
             {
                 sync_db_events_and_notify(db, &state.batch4_state).await;
+                if decoded_path.starts_with("/api/af/")
+                    && let Some(projector) = &state.af_projector
+                {
+                    projector.notify_refresh();
+                }
             }
             return Ok(finalize_local_response(
                 attach_cookie(resp, set_cookie),

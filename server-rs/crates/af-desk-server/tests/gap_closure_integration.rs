@@ -11,7 +11,7 @@ use af_desk_db::DeskDb;
 use af_desk_db::rusqlite::{Connection, params};
 use af_desk_db::write::sha256_lower_hex;
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::server::spawn_server;
+use af_desk_server::server::{spawn_server, spawn_server_without_af_projector};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -374,7 +374,7 @@ async fn gap_closure_bots_channels_usage_workbench_studios_qa_and_factory() {
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
-    let srv = spawn_server(config.clone(), None)
+    let srv = spawn_server_without_af_projector(config.clone(), None)
         .await
         .expect("spawn server");
     let fake_cli = data_dir.join("fake-bot-chat.sh");
