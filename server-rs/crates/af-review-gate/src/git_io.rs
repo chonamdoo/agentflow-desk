@@ -257,19 +257,20 @@ fn is_missing_tree_path_error(stderr: &str) -> bool {
         || stderr.contains("exists on disk, but not in")
 }
 
-fn git_command(repo_root: &Path) -> Command {
+pub(crate) fn git_command(repo_root: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(repo_root)
         .env("LC_ALL", "C")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_OBJECT_DIRECTORY")
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
     cmd
 }
 
-fn run_git(repo_root: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn run_git(repo_root: &Path, args: &[&str]) -> Result<String, String> {
     let output = git_command(repo_root)
         .args(args)
         .output()
