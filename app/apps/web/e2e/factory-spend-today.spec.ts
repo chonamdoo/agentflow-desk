@@ -27,6 +27,10 @@ if (command === "state-root") {
     ? JSON.parse(readFileSync(boardFile, "utf8"))
     : { schema: "af-board/1", host: "${CANONICAL_HOST_UUID}", projects: [] };
   process.stdout.write(JSON.stringify(payload) + "\\n");
+} else if (command === "cost") {
+  const costFile = join(stateRoot, "cost.json");
+  const summary = existsSync(costFile) ? JSON.parse(readFileSync(costFile, "utf8")) : { usd: 0 };
+  process.stdout.write(JSON.stringify({ format: "af-cost/1", by: "run", groups: [], summary }));
 } else if (command === "doctor") {
   process.stdout.write(JSON.stringify({ doctor: { kit_version: "0.2.0", installed: true, checks: [], warnings: [], limits: [] } }) + "\\n");
 } else {
@@ -204,6 +208,21 @@ test.describe("real isolated af-desk-server scalar spendToday E2E", () => {
       await expect(spendStat).toBeVisible();
       await expect(spendStat).toContainText("$0.00");
       await expect(spendStat).toContainText("of $25");
+
+      writeFileSync(
+        join(server.afStateDir, "cost.json"),
+        JSON.stringify({ usd: null, usd_missing: 1 }),
+      );
+      const tick = await page.request.post(`${baseUrl}/api/projects/${projectId}/factory/tick`, {
+        headers: authHeaders,
+        data: {},
+      });
+      expect(tick.ok(), await tick.text()).toBe(true);
+      await page.reload();
+      await expect(page.getByTestId("factory-view-start-throttle")).toContainText("cost_unknown");
+      await expect(spendStat).toContainText("비용 미확인");
+      await page.goto(`${baseUrl}/projects/${projectId}?tab=work`);
+      await expect(page.getByTestId("factory-start-throttle")).toContainText("usd_missing");
 
       expect(pageErrors).toEqual([]);
       expect(consoleErrors).toEqual([]);

@@ -3,6 +3,7 @@
 pub mod bots;
 pub mod capabilities;
 pub mod delegation;
+pub mod factory;
 pub mod host_mode;
 pub mod policy;
 pub mod settings;
@@ -13,6 +14,7 @@ pub use capabilities::{
     CapabilityUnavailableError, CapabilityUnavailableErrorBody, CapabilityUnavailableReason,
 };
 pub use delegation::{AF_DELEGATION_REQUEST_ID_NAMESPACE, af_delegation_request_id};
+pub use factory::{FactoryStartThrottle, FactoryThrottleReason};
 pub use host_mode::{
     HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse, ParseHostModeError,
 };

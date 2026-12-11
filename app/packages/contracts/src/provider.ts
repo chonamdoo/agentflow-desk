@@ -51,6 +51,8 @@ export const ProviderCapabilities = z.object({
    * own. False or absent: only the provider's own automatic compaction runs.
    */
   compact: z.boolean().optional(),
+  discoveryStatus: z.enum(["live", "pending", "failed"]).optional().catch(undefined),
+  discoveryError: z.string().nullable().optional().catch(undefined),
   /**
    * The provider reports each MCP server's live state while the session runs (connected,
    * starting, failed, needs sign-in, disabled) as `session.updated.mcpServers`. False or absent:

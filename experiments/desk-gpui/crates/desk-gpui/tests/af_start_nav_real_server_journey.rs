@@ -32,22 +32,24 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
     AfStartRefusalDiagnostic, AfStartRunOutcome, AfStartRunRequest, DeskClient, DeskConfig,
-    HostMode, ProviderCapabilitiesDto, ProviderDescriptorDto, ProviderRegistry,
+    HostMode,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, Bounds, Keystroke, WindowBounds, WindowOptions,
     point, px, size,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use desk_app_bin::backend::{BackendController, BackendMsg, ConnectionMode};
 use desk_app_bin::bench::BenchTracker;
 use desk_app_bin::bots_pane::LayoutProbe;
 use desk_app_bin::cli::Args;
-use desk_app_bin::features::workflows::af_start_modal::AfStartClickProbe;
+use desk_app_bin::features::workflows::af_start_modal::{AfStartClickProbe, AfStartProviderChoice};
 use desk_app_bin::features::workflows::af_workflow_codec::StartRefusalActionKind;
 use desk_app_bin::icons::DeskAssets;
 use desk_app_bin::{CenterMode, DeskApp, ProjectTab, build_app_keybindings};
+
+const DISCOVERED_MODEL: &str = "claude-fable-5-2";
 
 struct TempDirGuard(PathBuf);
 
@@ -106,8 +108,19 @@ if [ "$1" = "install" ]; then
   exit 78
 fi
 if [ "$1" = "start" ]; then
-  printf '%s\n' "$*" > "{start_marker_str}"
+  printf '%s\n' "$@" > "{start_marker_str}"
   case "$*" in
+    *journey-start-*)
+      while [ "$#" -gt 1 ]; do
+        case "$1" in
+          --request-id) request="$2" ;;
+          --origin) origin="$2" ;;
+        esac
+        shift
+      done
+      printf '{{"requested":"%s","origin":"%s","run":"run-%s"}}\n' "$request" "$origin" "$request"
+      exit 0
+      ;;
     *case-composition-invalid*)
       printf '{{"refused":"composition_invalid","message":"missing deliverable","errors":[{{"code":"missing_deliverable","stage":"implement","message":"missing deliverable"}}]}}\n'
       printf 'af: composition_invalid: missing deliverable\n' >&2
@@ -137,6 +150,17 @@ if [ "$1" = "start" ]; then
       ;;
   esac
 fi
+if [ "$1" = "cost" ]; then
+  cat "{data_dir_str}/cost.json"
+  exit $?
+fi
+if [ "$1" = "status" ]; then
+  case "$*" in
+    *--all*) printf '{{"schema":"af-board/1","projects":[{{"id":"proj-nav-1","path":"{repo_dir_str}","board":{{"cards":[],"runs":[],"requests":[]}}}}]}}\n' ;;
+    *) printf '{{"schema":"af-board/1","runs":[],"requests":[],"prs":[]}}\n' ;;
+  esac
+  exit 0
+fi
 if [ "$1" = "board" ]; then
   printf '{{"projects":[]}}\n'
   exit 0
@@ -146,7 +170,18 @@ exit 0
     );
     std::fs::write(&af_bin, script).expect("write synthetic af script");
     std::fs::set_permissions(&af_bin, std::fs::Permissions::from_mode(0o755)).expect("chmod af");
-    std::fs::write(&claude_bin, "#!/bin/sh\nexit 0\n").expect("write synthetic claude");
+    let discovery = json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success", "request_id": "req_1",
+            "response": { "models": [{ "value": DISCOVERED_MODEL, "displayName": "Journey Claude" }] }
+        }
+    });
+    std::fs::write(
+        &claude_bin,
+        format!("#!/bin/sh\nread -r line\nprintf '%s\\n' '{discovery}'\n"),
+    )
+    .expect("write synthetic claude");
     std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755))
         .expect("chmod claude");
     std::fs::write(
@@ -197,6 +232,12 @@ fn start_isolated_desk_server(
         .env("AFDESK_HOME", data_dir)
         .env("AF_DESK_HOME", data_dir)
         .env("AF_BIN", af_bin)
+        .env(
+            "AFDESK_TEST_DISCOVERY_BIN_CLAUDE",
+            af_bin.with_file_name("claude"),
+        )
+        .env("AFDESK_TEST_DISCOVERY_BIN_CODEX", root.join("absent"))
+        .env("AFDESK_TEST_DISCOVERY_BIN_AGY", root.join("absent"))
         .env("HOME", fake_host_home)
         .env_remove("AGY_HOME")
         .stdout(Stdio::piped())
@@ -352,6 +393,71 @@ fn seed_project_and_verify_server_refusal(
     })
 }
 
+async fn prepare_factory_throttle(client: &DeskClient, data_dir: &Path) {
+    let pid = "proj-nav-1";
+    let write_cost = |usd: Option<f64>, missing: u32| {
+        let cost = json!({
+            "format": "af-cost/1", "by": "run", "groups": [],
+            "summary": { "usd": usd, "usd_missing": missing }
+        });
+        let next = data_dir.join("next-cost.json");
+        std::fs::write(&next, cost.to_string()).expect("write fake af cost");
+        std::fs::rename(next, data_dir.join("cost.json")).expect("publish fake af cost");
+    };
+    write_cost(Some(12.5), 0);
+    client
+        .patch_settings(&json!({"factory": {"enabled": true}}))
+        .await
+        .expect("enable factory");
+    client
+        .update_project_vision(pid, "# Vision\nTrack daily spend")
+        .await
+        .expect("set vision");
+    client
+        .set_project_autonomy(
+            pid,
+            &json!({"mode":"software_factory","limits":{"dailyBudgetUsd":25}}),
+        )
+        .await
+        .expect("enable budgeted factory");
+    client
+        .trigger_factory_control(pid, "factory/tick", None)
+        .await
+        .expect("verified cost pass");
+    let state = client
+        .get_factory_state(pid)
+        .await
+        .expect("read verified factory cost");
+    assert_eq!(
+        state.loop_state.as_ref().and_then(|l| l.spend_today_usd()),
+        Some(12.5),
+        "{state:?}"
+    );
+    assert!(state.start_throttle.is_none());
+    write_cost(None, 1);
+    client
+        .trigger_factory_control(pid, "factory/tick", None)
+        .await
+        .expect("unknown cost pass");
+}
+
+async fn wait_for_ui(
+    cx: &mut gpui::AsyncApp,
+    description: &str,
+    mut ready: impl FnMut(&gpui::AsyncApp) -> bool,
+) {
+    let started = Instant::now();
+    while !ready(cx) {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "timed out waiting for {description}"
+        );
+        cx.background_executor()
+            .timer(Duration::from_millis(15))
+            .await;
+    }
+}
+
 fn trigger_rendered_click(
     win: AnyWindowHandle,
     layout_probe: &LayoutProbe,
@@ -383,29 +489,168 @@ fn trigger_rendered_click(
     .unwrap_or_else(|err| panic!("invoke on_click handler for {element_id}: {err:?}"));
 }
 
-fn sample_claude_registry() -> ProviderRegistry {
-    ProviderRegistry::new(vec![ProviderDescriptorDto {
-        id: "claude".to_string(),
-        display_name: "Claude".to_string(),
-        aliases: Vec::new(),
-        enabled: true,
-        setup_label: "Claude".to_string(),
-        setup_subtitle: String::new(),
-        login_command: None,
-        login_deferred_to_session: false,
-        manual_refresh_only: false,
-        model_refresh: desk_protocol::ModelRefreshDto::Background,
-        capabilities: ProviderCapabilitiesDto {
-            reasoning_effort: true,
-            routing_tools: false,
-            auto_fallback: true,
-            af_coding_delegation: true,
-            read_only: true,
-        },
-        cli_sync_supported: false,
-        cli_sync_path: None,
-        config_root: None,
-    }])
+async fn verify_start_modes(
+    cx: &mut gpui::AsyncApp,
+    app_entity: &gpui::Entity<DeskApp>,
+    ui_tx: &async_channel::Sender<BackendMsg>,
+    any_win: AnyWindowHandle,
+    probe: &LayoutProbe,
+    click_probe: &AfStartClickProbe,
+    marker_path: &Path,
+) {
+    for provider in ["claude", "codex"] {
+        ui_tx
+            .send(BackendMsg::OpenAfStartModal {
+                project_id: "proj-nav-1".into(),
+            })
+            .await
+            .expect("open start modal");
+        wait_for_ui(cx, "open start modal", |cx| {
+            app_entity
+                .read_with(cx, |app, _| app.show_af_start_modal)
+                .unwrap()
+        })
+        .await;
+        let title = format!("journey-start-{provider}");
+        let managed = provider == "claude";
+        app_entity
+            .update(cx, |app, cx| {
+                app.af_start_modal.update(cx, |modal, cx| {
+                    let state = &mut modal.state;
+                    let choice = AfStartProviderChoice::Provider(provider.into());
+                    assert!(state.available_provider_choices().contains(&choice));
+                    state.select_provider(choice);
+                    let models = state.available_models();
+                    if managed {
+                        let claude = state
+                            .picker_providers
+                            .iter()
+                            .find(|p| p.id == "claude")
+                            .expect("snapshot Claude");
+                        assert_eq!(claude.discovery_status.as_deref(), Some("live"));
+                        assert!(
+                            models.iter().any(|model| model.id == DISCOVERED_MODEL),
+                            "{models:?}"
+                        );
+                        state.select_model(Some(DISCOVERED_MODEL.into()));
+                    } else {
+                        assert!(models.is_empty(), "{models:?}");
+                    }
+                    state.title_composer.replace_text_in_range(None, &title);
+                    let request = state.build_request().expect("build modal request");
+                    assert_eq!(
+                        request.model.as_deref(),
+                        managed.then_some(DISCOVERED_MODEL)
+                    );
+                    assert_eq!(request.managed, managed.then_some(true));
+                    cx.notify();
+                })
+            })
+            .expect("select provider and model");
+        any_win
+            .update(cx, |_, window, cx| window.draw(cx).clear())
+            .expect("draw start modal");
+        cx.update(|cx| trigger_rendered_click(any_win, probe, click_probe, "af-start-submit", cx))
+            .expect("submit start modal");
+        wait_for_ui(cx, "successful start closes modal", |cx| {
+            app_entity
+                .read_with(cx, |app, _| !app.show_af_start_modal)
+                .unwrap()
+        })
+        .await;
+        let log = std::fs::read_to_string(marker_path).expect("read fake af arguments");
+        let argv: Vec<_> = log.lines().collect();
+        assert!(
+            argv.windows(2).any(|pair| pair == ["--title", &title]),
+            "{argv:?}"
+        );
+        assert!(
+            argv.windows(2).any(|pair| pair == ["--provider", provider]),
+            "{argv:?}"
+        );
+        assert_eq!(argv.contains(&"--managed"), managed, "{argv:?}");
+        if managed {
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair == ["--model", &format!("worker=claude:{DISCOVERED_MODEL}")]),
+                "{argv:?}"
+            );
+        } else {
+            assert!(!argv.contains(&"--model"), "{argv:?}");
+        }
+    }
+}
+
+async fn verify_factory_readouts(
+    cx: &mut gpui::AsyncApp,
+    runtime: Arc<tokio::runtime::Runtime>,
+    client: DeskClient,
+    bounds: Bounds<gpui::Pixels>,
+) {
+    let labels = ui_components::ChildLayoutProbe::default();
+    let factory_win = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                show: false,
+                focus: false,
+                ..Default::default()
+            },
+            |_, cx| {
+                let stop =
+                    cx.new(|_| ui_components::factory_stop::FactoryStopControl::new(|_| true));
+                cx.new(|cx| {
+                    let mut pane =
+                        factory_incidents_pane::FactoryIncidentsPane::new(cx, runtime, stop);
+                    pane.layout_probe = Some(labels.clone());
+                    pane.set_context(
+                        Some(client),
+                        Some("proj-nav-1".into()),
+                        None,
+                        Some("software_factory"),
+                        cx,
+                    );
+                    pane
+                })
+            },
+        )
+        .expect("open real-server factory pane");
+    wait_for_ui(cx, "factory state from DeskClient", |cx| {
+        factory_win
+            .read_with(cx, |pane, _| pane.factory_state().is_some())
+            .unwrap()
+    })
+    .await;
+    factory_win
+        .read_with(cx, |pane, _| {
+            let state = pane.factory_state().expect("decoded factory state");
+            let throttle = state.start_throttle.as_ref().expect("cost throttled");
+            assert_eq!(throttle.reason.as_str(), "cost_unknown");
+            assert_eq!(throttle.detail.as_deref(), Some("usd_missing"));
+            assert_eq!(
+                state.loop_state.as_ref().and_then(|l| l.spend_today_usd()),
+                Some(12.5)
+            );
+            assert_eq!(pane.spend_today_usd(), None);
+        })
+        .expect("check decoded throttle and stale spend");
+    labels.borrow_mut().clear();
+    let factory_handle: AnyWindowHandle = factory_win.into();
+    factory_handle
+        .update(cx, |_, window, cx| window.draw(cx).clear())
+        .expect("draw factory");
+    for expected in [
+        "fi-start-throttle:비용을 확인하지 못해 새 실행 시작을 멈춤 (cost_unknown) usd_missing",
+        "fi-spend-today-readout:오늘 사용 · 비용 미확인",
+    ] {
+        assert!(
+            labels.borrow().iter().any(|(text, bounds)| text == expected
+                && bounds.size.width > px(0.)
+                && bounds.size.height > px(0.)),
+            "missing rendered {expected}: {:?}",
+            labels.borrow()
+        );
+    }
 }
 
 fn main() {
@@ -453,7 +698,11 @@ fn main() {
 
     let (ui_tx, ui_rx) = async_channel::unbounded();
     let backend = Arc::new(BackendController::new(Arc::clone(&runtime), ui_tx.clone()));
-    backend.connect_client(client);
+    runtime
+        .block_on(client.refresh_provider_models("claude"))
+        .expect("discover Claude models");
+    runtime.block_on(prepare_factory_throttle(&client, &data_dir));
+    backend.connect_client(client.clone());
     let bench = Arc::new(Mutex::new(BenchTracker::start_from(
         Instant::now(),
         None,
@@ -636,10 +885,6 @@ fn main() {
                 app_entity
                     .update(cx, |app, cx| {
                         app.af_start_modal.update(cx, |modal, cx| {
-                            if modal.state.default_provider.trim().is_empty() {
-                                modal.state.set_registry(sample_claude_registry());
-                                modal.state.default_provider = "claude".to_string();
-                            }
                             modal
                                 .state
                                 .title_composer
@@ -819,6 +1064,8 @@ fn main() {
                     })
                     .expect("verify Escape preserves prior Qa tab");
 
+                verify_start_modes(cx, &app_entity, &ui_tx_flow, any_win, &probe, &click_probe, &marker_path).await;
+                verify_factory_readouts(cx, runtime, client, bounds).await;
                 backend.shutdown();
                 if let Ok(mut guard) = server_guard_exit.lock() {
                     drop(guard.take());
@@ -827,7 +1074,7 @@ fn main() {
                     drop(guard.take());
                 }
                 println!(
-                    "af_start_nav_real_server_journey: PASSED project=proj-nav-1 cta_clicked=true tasks_pr_active=true normal_close_preserved=true"
+                    "af_start_nav_real_server_journey: PASSED project=proj-nav-1 cta_clicked=true tasks_pr_active=true normal_close_preserved=true claude_managed=true codex_host=true startThrottle=cost_unknown spend_hidden=true"
                 );
                 std::process::exit(0);
             })

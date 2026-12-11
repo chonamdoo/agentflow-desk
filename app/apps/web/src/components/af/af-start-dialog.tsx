@@ -64,25 +64,6 @@ interface AfModelOption {
   readonly efforts: readonly ReasoningEffort[];
 }
 
-const FALLBACK_MODELS_BY_PROVIDER: Readonly<
-  Record<"claude" | "codex", ReadonlyArray<AfModelOption>>
-> = {
-  claude: [
-    { id: "opus", label: "Opus", efforts: ["low", "medium", "high", "xhigh", "max"] },
-    { id: "sonnet", label: "Sonnet", efforts: ["low", "medium", "high"] },
-    { id: "haiku", label: "Haiku", efforts: ["low", "medium", "high"] },
-  ],
-  codex: [
-    { id: "gpt-6.1-sol", label: "gpt-6.1-sol", efforts: ["low", "medium", "high", "xhigh", "max"] },
-    {
-      id: "gpt-6.1-sol-mini",
-      label: "gpt-6.1-sol-mini",
-      efforts: ["low", "medium", "high", "xhigh", "max"],
-    },
-    { id: "gpt-6-astra", label: "gpt-6-astra", efforts: ["low", "medium", "high", "xhigh", "max"] },
-  ],
-};
-
 export const EFFORT_LABELS: Readonly<Record<string, string>> = {
   minimal: "최소",
   low: "낮음",
@@ -92,52 +73,70 @@ export const EFFORT_LABELS: Readonly<Record<string, string>> = {
   max: "최대",
 };
 
+const CODEX_MODEL_HIDDEN_REASON = "codex 관리 모드 비용 미관측";
+
 const EMPTY_WORKFLOW_DEFAULTS: Readonly<Record<string, AfWorkflowModelDefault>> = {};
-
-const AF_START_ACCEPTED_MODELS: ReadonlySet<string> = new Set([
-  "claude-fable-5-1",
-  "claude-opus-5-5",
-  "claude-sonnet-5-5",
-  "fable",
-  "opus",
-  "sonnet",
-]);
-
-const AF_START_MODEL_ALIASES: ReadonlySet<string> = new Set(["fable", "opus", "sonnet"]);
-
-const AF_START_PROVIDER_FULL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$/;
-
-const AF_START_SECRET_TOKEN_RE =
-  /(?:^|[^A-Za-z0-9])(?:sk-ant-[A-Za-z0-9_-]{10}|sk-proj-[A-Za-z0-9_-]{20}|sk-[A-Za-z0-9]{20}|gh[pousr]_[A-Za-z0-9]{30}|github_pat_[A-Za-z0-9_-]{30}|glpat-[A-Za-z0-9_-]{20}|npm_[A-Za-z0-9]{36}|xox[bpa]-[A-Za-z0-9_-]{10}|(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[A-Za-z0-9_-]{35}|eyJ[A-Za-z0-9_-]{7,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/;
-
-export function isAfStartAcceptedModel(modelId: string): boolean {
-  const normalized = normalizeAfModelId(modelId);
-  if (!normalized) return false;
-  if (AF_START_ACCEPTED_MODELS.has(normalized)) return true;
-  const colonIdx = normalized.indexOf(":");
-  if (colonIdx > 0) {
-    const provider = normalized.slice(0, colonIdx);
-    const full = normalized.slice(colonIdx + 1);
-    return (
-      (provider === "claude" || provider === "codex") &&
-      AF_START_PROVIDER_FULL_RE.test(full) &&
-      full.includes("-") &&
-      /[0-9]/.test(full) &&
-      !AF_START_MODEL_ALIASES.has(full) &&
-      !AF_START_SECRET_TOKEN_RE.test(full)
-    );
-  }
-  return false;
-}
 
 function resolveStartWorkflowModel(
   model: string | null | undefined,
+  providerId: "claude" | "codex",
   unverifiedStartModelsAvailable: boolean,
+  runnerProviders: readonly ProviderInfo[],
 ): string {
-  const normalized = normalizeAfModelId(model);
-  if (!normalized) return "";
-  if (!unverifiedStartModelsAvailable && !isAfStartAcceptedModel(normalized)) return "";
-  return normalized;
+  if (providerId === "codex" && !unverifiedStartModelsAvailable) return "";
+  const id = normalizeAfModelId(model);
+  if (!id) return "";
+  return (
+    resolveAfProviderModels(runnerProviders, providerId).find(
+      (m) => m.id === id || m.resolvedId === id,
+    )?.id ?? ""
+  );
+}
+
+function workflowDefaultProvider(
+  saved: AfWorkflowModelDefault | undefined,
+  initialProvider: string,
+): "claude" | "codex" {
+  return saved?.provider ?? (initialProvider === "codex" ? "codex" : "claude");
+}
+
+function resolveWorkflowDefaultSelection(
+  saved: AfWorkflowModelDefault | undefined,
+  initialProvider: string,
+  runnerProviders: readonly ProviderInfo[],
+  unverifiedStartModelsAvailable: boolean,
+): { provider: string; model: string; effort: string; source: "none" | "workflow" } {
+  const providerId = workflowDefaultProvider(saved, initialProvider);
+  const model = resolveStartWorkflowModel(
+    saved?.model,
+    providerId,
+    unverifiedStartModelsAvailable,
+    runnerProviders,
+  );
+  if (!saved || (!saved.provider && !model)) {
+    return { provider: initialProvider, model: "", effort: "", source: "none" };
+  }
+  const models = resolveAfProviderModels(runnerProviders, providerId);
+  const effort = model ? clampAfEffortForModel(models, model, saved.effort) : "";
+  return { provider: providerId, model, effort, source: "workflow" };
+}
+
+export type AfModelListState =
+  | { readonly kind: "ready" }
+  | { readonly kind: "loading" }
+  | { readonly kind: "unavailable"; readonly detail: string | null };
+
+export function resolveAfModelListState(
+  runnerProviders: readonly ProviderInfo[],
+  providerId: "claude" | "codex",
+): AfModelListState {
+  const provider = runnerProviders.find((p) => p.id === providerId);
+  const status = provider?.capabilities.discoveryStatus;
+  const detail = provider?.capabilities.discoveryError?.trim() || null;
+  if (status === "failed") return { kind: "unavailable", detail };
+  if (status === "pending") return { kind: "loading" };
+  if (resolveAfProviderModels(runnerProviders, providerId).length > 0) return { kind: "ready" };
+  return { kind: "unavailable", detail: null };
 }
 
 export function normalizeAfModelId(model: string | null | undefined): string {
@@ -153,16 +152,13 @@ export function resolveAfProviderModels(
   const fromRunner = (runnerProviders.find((p) => p.id === providerId)?.models ?? []).filter(
     (m) => m.id.trim().toLowerCase() !== "default",
   );
-  if (fromRunner.length > 0) {
-    return fromRunner.map((m) => ({
-      id: m.id,
-      label: m.label,
-      resolvedId: m.resolvedId,
-      defaultEffort: m.defaultEffort,
-      efforts: m.efforts,
-    }));
-  }
-  return FALLBACK_MODELS_BY_PROVIDER[providerId];
+  return fromRunner.map((m) => ({
+    id: m.id,
+    label: m.label,
+    resolvedId: m.resolvedId,
+    defaultEffort: m.defaultEffort,
+    efforts: m.efforts,
+  }));
 }
 
 export function clampAfEffortForModel(
@@ -313,26 +309,12 @@ export function AfStartDialog({
         source: "none" as const,
       };
     }
-    const saved = lookupWorkflowDefault(workflowDefaults, "core-stage1");
-    const model = resolveStartWorkflowModel(saved?.model, unverifiedStartModelsAvailable);
-    if (!saved || (!saved.provider && !model)) {
-      return {
-        provider: initialProvider,
-        model: "",
-        effort: "",
-        source: "none" as const,
-      };
-    }
-    const providerId: "claude" | "codex" =
-      saved.provider ?? (initialProvider === "codex" ? "codex" : "claude");
-    const models = resolveAfProviderModels(runnerProviders, providerId);
-    const effort = model ? clampAfEffortForModel(models, model, saved.effort) : "";
-    return {
-      provider: providerId,
-      model,
-      effort,
-      source: "workflow" as const,
-    };
+    return resolveWorkflowDefaultSelection(
+      lookupWorkflowDefault(workflowDefaults, "core-stage1"),
+      initialProvider,
+      runnerProviders,
+      unverifiedStartModelsAvailable,
+    );
   }, [
     stageModelsAvailable,
     unverifiedStartModelsAvailable,
@@ -349,58 +331,34 @@ export function AfStartDialog({
   );
 
   const applyWorkflowDefaultForSelector = (selector: string) => {
-    if (!stageModelsAvailable) {
-      setStartProvider(initialProvider);
-      setSelectedModel("");
-      setSelectedEffort("");
-      setModelSource("none");
-      return;
-    }
-    const saved = lookupWorkflowDefault(workflowDefaults, selector);
-    const model = resolveStartWorkflowModel(saved?.model, unverifiedStartModelsAvailable);
-    if (!saved || (!saved.provider && !model)) {
-      setStartProvider(initialProvider);
-      setSelectedModel("");
-      setSelectedEffort("");
-      setModelSource("none");
-      return;
-    }
-    const providerId: "claude" | "codex" =
-      saved.provider ?? (initialProvider === "codex" ? "codex" : "claude");
-    const models = resolveAfProviderModels(runnerProviders, providerId);
-    const effort = model ? clampAfEffortForModel(models, model, saved.effort) : "";
-    setStartProvider(providerId);
-    setSelectedModel(model);
-    setSelectedEffort(effort);
-    setModelSource("workflow");
+    const next = stageModelsAvailable
+      ? resolveWorkflowDefaultSelection(
+          lookupWorkflowDefault(workflowDefaults, selector),
+          initialProvider,
+          runnerProviders,
+          unverifiedStartModelsAvailable,
+        )
+      : { provider: initialProvider, model: "", effort: "", source: "none" as const };
+    setStartProvider(next.provider);
+    setSelectedModel(next.model);
+    setSelectedEffort(next.effort);
+    setModelSource(next.source);
   };
 
   useEffect(() => {
     if (modelSource === "manual") return;
-    if (!stageModelsAvailable) {
-      setStartProvider(initialProvider);
-      setSelectedModel("");
-      setSelectedEffort("");
-      setModelSource("none");
-      return;
-    }
-    const saved = lookupWorkflowDefault(workflowDefaults, selectedComposition);
-    const model = resolveStartWorkflowModel(saved?.model, unverifiedStartModelsAvailable);
-    if (!saved || (!saved.provider && !model)) {
-      setStartProvider(initialProvider);
-      setSelectedModel("");
-      setSelectedEffort("");
-      setModelSource("none");
-      return;
-    }
-    const providerId: "claude" | "codex" =
-      saved.provider ?? (initialProvider === "codex" ? "codex" : "claude");
-    const models = resolveAfProviderModels(runnerProviders, providerId);
-    const effort = model ? clampAfEffortForModel(models, model, saved.effort) : "";
-    setStartProvider(providerId);
-    setSelectedModel(model);
-    setSelectedEffort(effort);
-    setModelSource("workflow");
+    const next = stageModelsAvailable
+      ? resolveWorkflowDefaultSelection(
+          lookupWorkflowDefault(workflowDefaults, selectedComposition),
+          initialProvider,
+          runnerProviders,
+          unverifiedStartModelsAvailable,
+        )
+      : { provider: initialProvider, model: "", effort: "", source: "none" as const };
+    setStartProvider(next.provider);
+    setSelectedModel(next.model);
+    setSelectedEffort(next.effort);
+    setModelSource(next.source);
   }, [
     stageModelsAvailable,
     unverifiedStartModelsAvailable,
@@ -426,42 +384,26 @@ export function AfStartDialog({
     return matchedPreset?.provider === "codex" ? "codex" : "claude";
   }, [startProvider, presets]);
 
-  const modelOptions = useMemo(() => {
-    const resolved = resolveAfProviderModels(runnerProviders, resolvedProviderId);
-    return unverifiedStartModelsAvailable
-      ? resolved
-      : resolved.filter((m) => isAfStartAcceptedModel(m.id));
-  }, [runnerProviders, resolvedProviderId, unverifiedStartModelsAvailable]);
+  const codexModelHidden = resolvedProviderId === "codex" && !unverifiedStartModelsAvailable;
 
-  const effectiveSelectedModel =
-    !unverifiedStartModelsAvailable && selectedModel && !isAfStartAcceptedModel(selectedModel)
-      ? ""
-      : selectedModel;
-
-  const hasCustomSelectedModel = useMemo(
-    () =>
-      Boolean(
-        effectiveSelectedModel &&
-          !modelOptions.some(
-            (m) => m.id === effectiveSelectedModel || m.resolvedId === effectiveSelectedModel,
-          ),
-      ),
-    [modelOptions, effectiveSelectedModel],
+  const modelOptions = useMemo(
+    () => resolveAfProviderModels(runnerProviders, resolvedProviderId),
+    [runnerProviders, resolvedProviderId],
   );
 
-  const effortOptions = useMemo(() => {
-    if (!effectiveSelectedModel) return [] as readonly ReasoningEffort[];
-    const matched = modelOptions.find(
-      (m) => m.id === effectiveSelectedModel || m.resolvedId === effectiveSelectedModel,
-    );
-    const raw = matched ? matched.efforts : (["low", "medium", "high", "xhigh", "max"] as const);
-    return effortMaxAvailable ? raw : raw.filter((level) => level !== "max");
-  }, [modelOptions, effectiveSelectedModel, effortMaxAvailable]);
+  const modelListState = useMemo(
+    () => resolveAfModelListState(runnerProviders, resolvedProviderId),
+    [runnerProviders, resolvedProviderId],
+  );
 
-  const effectiveSelectedEffort =
-    !effectiveSelectedModel || (!effortMaxAvailable && selectedEffort === "max")
-      ? ""
-      : selectedEffort;
+  const listedModel = codexModelHidden
+    ? undefined
+    : modelOptions.find((m) => m.id === selectedModel);
+  const effectiveSelectedModel = listedModel?.id ?? "";
+  const effortOptions = (listedModel?.efforts ?? []).filter(
+    (level) => effortMaxAvailable || level !== "max",
+  );
+  const effectiveSelectedEffort = effortOptions.find((level) => level === selectedEffort) ?? "";
 
   const upgradeKitMutation = useAfKitUpgrade(projectId);
 
@@ -500,13 +442,14 @@ export function AfStartDialog({
       card: cardKey,
       title: startTitle.trim(),
       task: startTask.trim(),
-      provider: startProvider,
+      provider: codexModelHidden ? resolvedProviderId : startProvider,
       composition: activeCompositionItem?.selector ?? selectedComposition,
     };
 
     const normalizedModel = normalizeAfModelId(effectiveSelectedModel);
     if (normalizedModel) {
-      payload.model = `worker=${normalizedModel}`;
+      payload.provider = resolvedProviderId;
+      payload.model = normalizedModel;
       payload.managed = true;
       if (effectiveSelectedEffort) {
         payload.effort = `worker=${effectiveSelectedEffort}`;
@@ -736,7 +679,12 @@ export function AfStartDialog({
                 const savedDefault = lookupWorkflowDefault(workflowDefaults, item.selector);
                 const badge = formatWorkflowDefaultBadge(
                   savedDefault &&
-                    !resolveStartWorkflowModel(savedDefault.model, unverifiedStartModelsAvailable)
+                    !resolveStartWorkflowModel(
+                      savedDefault.model,
+                      workflowDefaultProvider(savedDefault, initialProvider),
+                      unverifiedStartModelsAvailable,
+                      runnerProviders,
+                    )
                     ? { ...savedDefault, model: null }
                     : savedDefault,
                 );
@@ -824,70 +772,121 @@ export function AfStartDialog({
                   {presets.map((preset) => (
                     <option key={preset.name} value={preset.name}>
                       {preset.name} ({preset.provider}
-                      {preset.model ? ` · ${preset.model}` : ""}
-                      {preset.effort ? ` · ${preset.effort}` : ""})
+                      {(preset.provider !== "codex" || unverifiedStartModelsAvailable) &&
+                      preset.model
+                        ? ` · ${preset.model}`
+                        : ""}
+                      {(preset.provider !== "codex" || unverifiedStartModelsAvailable) &&
+                      preset.effort
+                        ? ` · ${preset.effort}`
+                        : ""}
+                      )
                     </option>
                   ))}
                 </optgroup>
               )}
             </select>
           </div>
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <div className="space-y-1">
-              <label htmlFor="af-task-model" className="text-xs font-medium text-[var(--fg2)]">
-                모델 (선택)
-              </label>
-              <select
-                id="af-task-model"
-                data-testid="af-task-model-select"
-                value={effectiveSelectedModel}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  setSelectedModel(next);
-                  setSelectedEffort(
-                    next ? clampAfEffortForModel(modelOptions, next, selectedEffort) : "",
-                  );
-                  setModelSource("manual");
-                }}
-                className="in w-full px-3 py-1.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
-              >
-                <option value="">기본값 사용</option>
-                {hasCustomSelectedModel && (
-                  <option value={effectiveSelectedModel}>{effectiveSelectedModel}</option>
-                )}
-                {modelOptions.map((model) => (
-                  <option key={model.id} value={model.id}>
-                    {model.label}
-                  </option>
-                ))}
-              </select>
+          {codexModelHidden ? (
+            <div
+              role="note"
+              data-testid="af-start-codex-model-hidden"
+              className="flex items-start gap-2 rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--sunk)] px-3 py-2 text-xs text-[var(--fg2)]"
+            >
+              <ShieldAlert className="mt-0.5 size-4 shrink-0 text-[var(--fg3)]" />
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <p className="font-medium text-[var(--fg)]">모델 선택 숨김</p>
+                <p data-testid="af-start-codex-model-hidden-reason">{CODEX_MODEL_HIDDEN_REASON}</p>
+                <p className="text-[var(--fg3)]">모델 없이 host 세션 워커로 시작합니다.</p>
+              </div>
             </div>
-            <div className="space-y-1">
-              <label htmlFor="af-task-effort" className="text-xs font-medium text-[var(--fg2)]">
-                추론 강도 (선택)
-              </label>
-              <select
-                id="af-task-effort"
-                data-testid="af-task-effort-select"
-                disabled={!effectiveSelectedModel || effortOptions.length === 0}
-                value={effectiveSelectedEffort}
-                onChange={(e) => {
-                  setSelectedEffort(e.target.value);
-                  setModelSource("manual");
-                }}
-                className="in w-full px-3 py-1.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)] disabled:opacity-50"
-              >
-                <option value="">
-                  {effectiveSelectedModel ? "기본값 사용" : "모델 선택 시 지정 가능"}
-                </option>
-                {effortOptions.map((effort) => (
-                  <option key={effort} value={effort}>
-                    {EFFORT_LABELS[effort] ?? effort}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <label htmlFor="af-task-model" className="text-xs font-medium text-[var(--fg2)]">
+                    모델 (선택)
+                  </label>
+                  <select
+                    id="af-task-model"
+                    data-testid="af-task-model-select"
+                    value={effectiveSelectedModel}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setSelectedModel(next);
+                      setSelectedEffort(
+                        next ? clampAfEffortForModel(modelOptions, next, selectedEffort) : "",
+                      );
+                      setModelSource("manual");
+                    }}
+                    className="in w-full px-3 py-1.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
+                  >
+                    <option value="">기본값 사용</option>
+                    {modelOptions.map((model) => (
+                      <option key={model.id} value={model.id}>
+                        {model.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="af-task-effort" className="text-xs font-medium text-[var(--fg2)]">
+                    추론 강도 (선택)
+                  </label>
+                  <select
+                    id="af-task-effort"
+                    data-testid="af-task-effort-select"
+                    disabled={!effectiveSelectedModel || effortOptions.length === 0}
+                    value={effectiveSelectedEffort}
+                    onChange={(e) => {
+                      setSelectedEffort(e.target.value);
+                      setModelSource("manual");
+                    }}
+                    className="in w-full px-3 py-1.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)] disabled:opacity-50"
+                  >
+                    <option value="">
+                      {effectiveSelectedModel ? "기본값 사용" : "모델 선택 시 지정 가능"}
+                    </option>
+                    {effortOptions.map((effort) => (
+                      <option key={effort} value={effort}>
+                        {EFFORT_LABELS[effort] ?? effort}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              {modelListState.kind !== "ready" && (
+                <p
+                  role="status"
+                  data-testid="af-start-model-list-state"
+                  data-state={modelListState.kind}
+                  className="text-2xs text-[var(--fg3)]"
+                >
+                  {modelListState.kind === "loading"
+                    ? "모델 목록을 불러오는 중"
+                    : modelOptions.length > 0
+                      ? "모델 목록 갱신 실패 · 마지막 조회 목록을 표시합니다."
+                      : "모델 목록을 받지 못함"}
+                  {modelListState.kind === "unavailable" && modelListState.detail && (
+                    <span className="ml-1 font-mono break-all">({modelListState.detail})</span>
+                  )}
+                </p>
+              )}
+              {effectiveSelectedModel && (
+                <div
+                  role="status"
+                  data-testid="af-start-managed-notice"
+                  className="flex items-start gap-2 rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--running)_40%,transparent)] bg-[color-mix(in_oklch,var(--running)_10%,var(--s1))] px-3 py-2 text-xs text-[var(--fg2)]"
+                >
+                  <ShieldAlert className="mt-0.5 size-4 shrink-0 text-[var(--running)]" />
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <p className="font-medium text-[var(--fg)]">관리 모드로 실행</p>
+                    <p>제어기가 선택한 모델로 워커를 시작합니다.</p>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
         </div>
         <DialogFooter>
           {reviewPreflightBanner && (

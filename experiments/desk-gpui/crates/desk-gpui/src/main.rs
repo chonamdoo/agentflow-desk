@@ -9582,7 +9582,6 @@ impl DeskApp {
                     })
                     .unwrap_or_default();
                 let cached = self.af_compositions_by_project.get(&project_id).cloned();
-                let picker_providers = self.enabled_picker_providers();
                 let af_wf_defaults = self.af_workflow_defaults.clone();
                 let af_registry = self.provider_registry.clone();
                 let caps = self.capabilities.clone();
@@ -9600,7 +9599,6 @@ impl DeskApp {
                         project_name,
                         default_provider,
                     );
-                    modal.state.set_picker_providers(picker_providers);
                     modal.state.sync_workflow_defaults(af_wf_defaults);
                     if let Some(list) = cached {
                         modal.state.apply_compositions(list);
@@ -12239,11 +12237,18 @@ impl DeskApp {
             modal.set_registry(snap_registry.clone(), cx);
             modal.set_providers(bot_picker_providers, cx);
         });
-        let af_start_picker_providers = self.enabled_picker_providers();
+        let af_start_picker_providers = state.snapshot.as_ref().map(|snap| {
+            model_picker::parse_picker_providers(&snap.runner.providers)
+                .into_iter()
+                .filter(|p| !self.is_provider_disabled(&p.id))
+                .collect()
+        });
         let af_start_wf_defaults = self.af_workflow_defaults.clone();
         self.af_start_modal.update(cx, |modal, cx| {
             modal.state.set_registry(snap_registry.clone());
-            modal.state.set_picker_providers(af_start_picker_providers);
+            if let Some(providers) = af_start_picker_providers {
+                modal.state.set_picker_providers(providers);
+            }
             modal.state.sync_workflow_defaults(af_start_wf_defaults);
             cx.notify();
         });

@@ -1956,11 +1956,17 @@ impl FactoryIncidentsPane {
     }
 
     pub fn spend_today_usd(&self) -> Option<f64> {
+        if self.factory_state.as_ref()?.start_throttle.is_some() {
+            return None;
+        }
         self.active_loop_record()
             .and_then(FactoryLoopRecord::spend_today_usd)
     }
 
     pub fn spend_today_summary_ko(&self) -> Option<String> {
+        if self.factory_state.as_ref()?.start_throttle.is_some() {
+            return Some("오늘 사용 · 비용 미확인".to_string());
+        }
         format_daily_spend_summary_ko(self.spend_today_usd(), self.saved_daily_budget_usd())
     }
 
@@ -3290,6 +3296,23 @@ impl FactoryIncidentsPane {
         self.probe_children("fi-autonomy-chips", autonomy_chips)
     }
 
+    fn cost_readout(&self, id: &'static str, label: String) -> gpui::Stateful<gpui::Div> {
+        let text = gpui::StyledText::new(label);
+        let layout = text.layout().clone();
+        div()
+            .child(text)
+            .when_some(self.layout_probe.clone(), |row, probe| {
+                row.on_children_prepainted(move |children, _, _| {
+                    if let Some(bounds) = children.first() {
+                        probe
+                            .borrow_mut()
+                            .push((format!("{id}:{}", layout.text()), *bounds));
+                    }
+                })
+            })
+            .id(id)
+    }
+
     pub(crate) fn render_daily_budget_header(&self, palette: &'static ThemePalette) -> gpui::Div {
         let spend_summary = self.spend_today_summary_ko();
         let over_budget = self.is_daily_budget_exceeded();
@@ -3312,8 +3335,7 @@ impl FactoryIncidentsPane {
             )
             .when_some(spend_summary, |d, summary| {
                 d.child(
-                    div()
-                        .id("fi-spend-today-readout")
+                    self.cost_readout("fi-spend-today-readout", summary)
                         .flex_shrink_0()
                         .whitespace_nowrap()
                         .font_family(MONO_FONT_FAMILY)
@@ -3324,8 +3346,7 @@ impl FactoryIncidentsPane {
                             palette.needs
                         } else {
                             palette.fg2
-                        }))
-                        .child(summary),
+                        })),
                 )
             })
     }
@@ -4132,6 +4153,13 @@ impl FactoryIncidentsPane {
                                 )),
                         ),
                 )
+                .when_some(self.factory_state().and_then(|s| s.start_throttle.as_ref()), |d, throttle| {
+                    let reason = throttle.reason.as_str();
+                    let detail = throttle.detail.as_deref().unwrap_or_default();
+                    let label = format!("비용을 확인하지 못해 새 실행 시작을 멈춤 ({reason}) {detail}");
+                    d.child(self.cost_readout("fi-start-throttle", label).w_full()
+                        .text_size(px(type_scale::XS2)).text_color(rgb(palette.needs)))
+                })
                 .when_some(self.render_factory_worker_status(palette), |d, line| {
                     d.child(line)
                 })

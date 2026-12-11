@@ -24,17 +24,18 @@ import { PullRequestsCard } from "./pull-requests-card";
 import { ScorecardCard } from "./scorecard-card";
 import { SPOT_CHECKS_ANCHOR } from "./spot-checks";
 import { SpotChecksCard } from "./spot-checks-card";
+import { SPEND_UNVERIFIED, StartThrottleNotice } from "./start-throttle-notice";
 import { WipChip } from "./wip-chip";
 
 function Meter(props: {
   label: string;
-  value: number;
+  value: number | null;
   max: number;
   display: string;
   warn?: boolean;
 }) {
   const { label, value, max, display, warn = true } = props;
-  const pct = max > 0 ? Math.min(100, (value / max) * 100) : 0;
+  const pct = value !== null && max > 0 ? Math.min(100, (value / max) * 100) : 0;
   const tone = !warn
     ? "var(--running)"
     : pct > 85
@@ -50,9 +51,11 @@ function Meter(props: {
           {display}
         </span>
       </div>
-      <div className="meter mt-2">
-        <i style={{ width: `${pct}%`, background: tone }} />
-      </div>
+      {value !== null && (
+        <div className="meter mt-2">
+          <i style={{ width: `${pct}%`, background: tone }} />
+        </div>
+      )}
     </div>
   );
 }
@@ -113,7 +116,8 @@ export function FactoryPanel({ project }: { project: Project }) {
     onError: fail("Couldn't build the digest"),
   });
 
-  if (statusError instanceof FactoryNotConnectedError) return <FactoryNotConnectedNotice />;
+  if (statusError instanceof FactoryNotConnectedError)
+    return <FactoryNotConnectedNotice startThrottle={statusError.startThrottle} />;
   if (!f) return <Skeleton className="h-72 w-full rounded-xl" />;
   const globalStopped = globalFactory?.killSwitch ?? f.globalKillSwitch;
   const stopped = f.killSwitch || globalStopped || f.loopState === "stopped";
@@ -125,6 +129,7 @@ export function FactoryPanel({ project }: { project: Project }) {
   const spendUsd = spendTodayUsd(f.spendToday);
   const spendTokens = spendTodayTokens(f.spendToday);
   const useTokenSpend = !budgetUsd && Boolean(budgetTokens) && spendTokens !== null;
+  const spendUnverified = Boolean(f.startThrottle);
 
   return (
     <section
@@ -204,6 +209,9 @@ export function FactoryPanel({ project }: { project: Project }) {
             )}
           </div>
         )}
+        {f.startThrottle && (
+          <StartThrottleNotice throttle={f.startThrottle} testId="factory-start-throttle" />
+        )}
         <div>
           <div className="mb-1 flex items-center gap-2">
             <span className="text-2xs font-medium text-muted-foreground">Pipelines</span>
@@ -224,14 +232,18 @@ export function FactoryPanel({ project }: { project: Project }) {
         <div className="flex flex-wrap gap-2">
           <Meter
             label="Spend today"
-            value={useTokenSpend ? (spendTokens ?? 0) : spendUsd}
+            value={spendUnverified ? null : useTokenSpend ? (spendTokens ?? 0) : spendUsd}
             max={budgetUsd ?? (useTokenSpend ? (budgetTokens ?? 0) : 0)}
             display={
-              budgetUsd
-                ? `${usd(spendUsd)} / ${usd(budgetUsd)}`
-                : useTokenSpend
-                  ? `${compact(spendTokens ?? 0)} / ${compact(budgetTokens ?? 0)}`
-                  : `${usd(spendUsd)}`
+              spendUnverified
+                ? budgetUsd
+                  ? `${SPEND_UNVERIFIED} / ${usd(budgetUsd)}`
+                  : SPEND_UNVERIFIED
+                : budgetUsd
+                  ? `${usd(spendUsd)} / ${usd(budgetUsd)}`
+                  : useTokenSpend
+                    ? `${compact(spendTokens ?? 0)} / ${compact(budgetTokens ?? 0)}`
+                    : `${usd(spendUsd)}`
             }
           />
           <Meter
@@ -301,9 +313,11 @@ export function FactoryPanel({ project }: { project: Project }) {
           </details>
         )}
         <p className="text-3xs text-muted-foreground/80">
-          {spendTokens !== null && spendUsd === 0 && spendTokens > 0
-            ? `${compact(spendTokens)} tokens today`
-            : `${usd(spendUsd)} spent today`}{" "}
+          {spendUnverified
+            ? `오늘 사용 · ${SPEND_UNVERIFIED}`
+            : spendTokens !== null && spendUsd === 0 && spendTokens > 0
+              ? `${compact(spendTokens)} tokens today`
+              : `${usd(spendUsd)} spent today`}{" "}
           · trusted:{" "}
           {[f.githubLogin, ...f.limits.trustedAuthors]
             .filter(Boolean)

@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfCardList } from "@/components/af/af-card-list";
 import {
   AfStartDialog,
-  isAfStartAcceptedModel,
+  resolveAfModelListState,
   resolveAfProviderModels,
 } from "@/components/af/af-start-dialog";
 import { createHttpClient } from "@/lib/api/http-client";
@@ -128,10 +128,13 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
     const effortSelect = screen.getByTestId<HTMLSelectElement>("af-task-effort-select");
     expect(effortSelect.disabled).toBe(true);
 
-    fireEvent.change(screen.getByTestId("af-task-model-select"), {
-      target: { value: "sonnet" },
+    const modelSelect = screen.getByTestId<HTMLSelectElement>("af-task-model-select");
+    await waitFor(() => {
+      expect(within(modelSelect).getByRole("option", { name: "Sonnet" })).toBeTruthy();
     });
+    fireEvent.change(modelSelect, { target: { value: "sonnet" } });
     expect(effortSelect.disabled).toBe(false);
+    expect(screen.getByTestId("af-start-managed-notice")).toBeTruthy();
     fireEvent.change(effortSelect, { target: { value: "high" } });
 
     fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
@@ -145,7 +148,7 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
           task: "Execute custom workflow",
           provider: "claude",
           composition: customSelector,
-          model: "worker=sonnet",
+          model: "sonnet",
           effort: "worker=high",
           managed: true,
         }),
@@ -361,10 +364,8 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
     });
 
     fireEvent.click(screen.getByTestId("af-start-flow-chip-refactor"));
-    expect(screen.getByTestId<HTMLSelectElement>("af-task-model-select").value).toBe(
-      "custom-model-v2",
-    );
-    expect(screen.getByTestId<HTMLSelectElement>("af-task-effort-select").value).toBe("medium");
+    expect(screen.getByTestId<HTMLSelectElement>("af-task-model-select").value).toBe("");
+    expect(screen.getByTestId<HTMLSelectElement>("af-task-effort-select").disabled).toBe(true);
 
     fireEvent.click(screen.getByTestId("af-start-flow-chip-bugfix"));
     expect(screen.getByTestId<HTMLSelectElement>("af-task-provider-select").value).toBe("claude");
@@ -389,8 +390,7 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
       ],
       "codex",
     );
-    expect(resolvedFallback.some((m) => m.id.toLowerCase() === "default")).toBe(false);
-    expect(resolvedFallback.map((m) => m.id)).toContain("gpt-6.1-sol");
+    expect(resolvedFallback).toEqual([]);
 
     const providers: ProviderInfo[] = [
       {
@@ -454,13 +454,20 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
     fireEvent.click(screen.getByTestId("af-start-flow-chip-bugfix"));
     expect(screen.getByTestId<HTMLSelectElement>("af-task-provider-select").value).toBe("codex");
     expect(modelSelect.value).toBe("");
-    expect([...modelSelect.options].some((o) => o.value.toLowerCase() === "default")).toBe(false);
-    expect([...modelSelect.options].some((o) => o.value === "gpt-6.1-sol")).toBe(true);
+    expect([...modelSelect.options].map((o) => o.value)).toEqual([""]);
+    const listState = screen.getByTestId("af-start-model-list-state");
+    expect(listState.getAttribute("data-state")).toBe("unavailable");
+    expect(listState.textContent).toBe("모델 목록을 받지 못함");
+    expect(screen.queryByTestId("af-start-managed-notice")).toBeNull();
 
-    fireEvent.change(modelSelect, { target: { value: "gpt-6-astra" } });
+    fireEvent.change(screen.getByTestId("af-task-provider-select"), {
+      target: { value: "claude" },
+    });
+    fireEvent.change(modelSelect, { target: { value: "opus" } });
     fireEvent.change(screen.getByTestId("af-task-effort-select"), {
       target: { value: "low" },
     });
+    expect(screen.getByTestId("af-start-managed-notice")).toBeTruthy();
     expect(screen.getByTestId("af-start-model-source-badge").textContent).toBe(
       "이 실행에서 직접 변경됨",
     );
@@ -478,9 +485,9 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
         "start",
         expect.objectContaining({
           project: "proj-1",
-          provider: "codex",
+          provider: "claude",
           composition: "bugfix",
-          model: "worker=gpt-6-astra",
+          model: "opus",
           effort: "worker=low",
           managed: true,
         }),
@@ -489,45 +496,52 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
     });
   });
 
-  it("validates provider: model ids with exact core af-cli start.rs constraints", () => {
-    expect(isAfStartAcceptedModel("opus")).toBe(true);
-    expect(isAfStartAcceptedModel("claude-sonnet-5-5")).toBe(true);
-    expect(isAfStartAcceptedModel("claude:a-1")).toBe(true);
-    expect(isAfStartAcceptedModel("claude:claude-opus-5-5")).toBe(true);
-    expect(isAfStartAcceptedModel("codex:gpt-5.4-mini")).toBe(true);
-    expect(isAfStartAcceptedModel("codex:gpt-5_1-mini")).toBe(true);
-    expect(isAfStartAcceptedModel(`claude:m-${"1".repeat(126)}`)).toBe(true);
+  it("reports the live model list state without any fallback list", async () => {
+    const baseCapabilities = (await createMockClient().getSnapshot()).runner.providers[0]
+      ?.capabilities;
+    if (!baseCapabilities) throw new Error("missing provider capabilities");
+    const claude = (
+      capabilities: ProviderInfo["capabilities"],
+      models: ProviderInfo["models"],
+    ): ProviderInfo[] => [{ id: "claude", displayName: "Claude", capabilities, models }];
+    const fable = { id: "claude-fable-5-2", label: "Claude Fable 5.2", efforts: [] };
 
-    expect(isAfStartAcceptedModel("")).toBe(false);
-    expect(isAfStartAcceptedModel("default")).toBe(false);
-    expect(isAfStartAcceptedModel("haiku")).toBe(false);
-    expect(isAfStartAcceptedModel("gpt-6.1-sol")).toBe(false);
-    expect(isAfStartAcceptedModel("other:gpt-5-1")).toBe(false);
-    expect(isAfStartAcceptedModel("claude:a-")).toBe(false);
-    expect(isAfStartAcceptedModel("claude:a1")).toBe(false);
-    expect(isAfStartAcceptedModel("claude:no-digits")).toBe(false);
-    expect(isAfStartAcceptedModel("claude:12345")).toBe(false);
-    expect(isAfStartAcceptedModel("claude:-bad-1")).toBe(false);
-    expect(isAfStartAcceptedModel("claude:.bad-1")).toBe(false);
-    expect(isAfStartAcceptedModel("claude:_bad-1")).toBe(false);
-    expect(isAfStartAcceptedModel("claude:bad id-1")).toBe(false);
-    expect(isAfStartAcceptedModel("claude:foo:bar-1")).toBe(false);
-    expect(isAfStartAcceptedModel("claude:bad/model-1")).toBe(false);
-    expect(isAfStartAcceptedModel("claude:bad-1!")).toBe(false);
-    expect(isAfStartAcceptedModel("codex:모델-1")).toBe(false);
-    expect(isAfStartAcceptedModel(`claude:m-${"1".repeat(127)}`)).toBe(false);
-    expect(isAfStartAcceptedModel("claude:opus")).toBe(false);
-    expect(isAfStartAcceptedModel(`claude:${["sk", "ant", "1234567890abcdef"].join("-")}`)).toBe(
-      false,
-    );
+    expect(resolveAfModelListState([], "claude")).toEqual({ kind: "unavailable", detail: null });
     expect(
-      isAfStartAcceptedModel(`codex:${["ghp", "1234567890abcdefghij1234567890"].join("_")}-1`),
-    ).toBe(false);
-    expect(isAfStartAcceptedModel(`claude:${["AKIA", "1234567890ABCDEF"].join("")}-1`)).toBe(false);
-    expect(
-      isAfStartAcceptedModel(
-        `codex:${["eyJ123456789", "abcdefghij12", "klmnopqrst34-1"].join(".")}`,
+      resolveAfModelListState(
+        claude({ ...baseCapabilities, discoveryStatus: "pending" }, []),
+        "claude",
       ),
-    ).toBe(false);
+    ).toEqual({ kind: "loading" });
+    expect(
+      resolveAfModelListState(
+        claude({ ...baseCapabilities, discoveryStatus: "failed", discoveryError: "timed out" }, []),
+        "claude",
+      ),
+    ).toEqual({ kind: "unavailable", detail: "timed out" });
+    expect(
+      resolveAfModelListState(
+        claude({ ...baseCapabilities, discoveryStatus: "live" }, [
+          { id: "default", label: "Default", efforts: [] },
+        ]),
+        "claude",
+      ),
+    ).toEqual({ kind: "unavailable", detail: null });
+    expect(
+      resolveAfModelListState(
+        claude({ ...baseCapabilities, discoveryStatus: "live" }, [fable]),
+        "claude",
+      ),
+    ).toEqual({ kind: "ready" });
+    expect(resolveAfProviderModels(claude(baseCapabilities, [fable]), "claude")).toEqual([
+      {
+        id: "claude-fable-5-2",
+        label: "Claude Fable 5.2",
+        resolvedId: undefined,
+        defaultEffort: undefined,
+        efforts: [],
+      },
+    ]);
+    expect(resolveAfProviderModels([], "codex")).toEqual([]);
   });
 });

@@ -524,7 +524,7 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     expect(await screen.findByTestId("af-run-reviewers")).toBeTruthy();
   });
 
-  it("hides stage model defaults/badges, unverified start models, review preflight, and max effort in AfStartDialog when disabled", async () => {
+  it("hides stage model defaults/badges, review preflight, and max effort in AfStartDialog when disabled while claude models follow the live list", async () => {
     const disabled = makeClientWithPr9Capabilities(false, {
       withMaxEffortProvider: true,
       workflowDefaults: {
@@ -550,8 +550,7 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     const modelSelect = await screen.findByTestId<HTMLSelectElement>("af-task-model-select");
     expect(modelSelect.value).toBe("");
     const modelValues = Array.from(modelSelect.options).map((o) => o.value);
-    expect(modelValues).toContain("opus");
-    expect(modelValues).not.toContain("haiku");
+    expect(modelValues).toEqual(["", "opus", "haiku"]);
     expect(screen.queryByTestId("af-start-flow-badge-core-stage1")).toBeNull();
     expect(screen.queryByTestId("af-start-model-source-badge")).toBeNull();
     expect(screen.queryByTestId("af-review-preflight-banner")).toBeNull();
@@ -597,65 +596,86 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     });
   });
 
-  it("rejects loose provider: model ids matching core start.rs rules when af.unverified_start_models is disabled", async () => {
-    const secretShapedModel = `claude:${["sk", "ant", "1234567890abcdef"].join("-")}`;
-    const jwtShapedModel = `codex:${["eyJ123456789", "abcdefghij12", "klmnopqrst34-1"].join(".")}`;
-    const validProviderModels = [
-      "claude:claude-opus-5-5",
-      "codex:gpt-5.4-mini",
-      "codex:gpt-5_1-mini",
+  it("shows claude live models as discovered and hides codex model selection with one reason when af.unverified_start_models is disabled", async () => {
+    const liveProviders = (baseCaps: ProviderInfo["capabilities"]): ProviderInfo[] => [
+      {
+        id: "claude",
+        displayName: "Claude",
+        capabilities: { ...baseCaps, discoveryStatus: "live" },
+        models: [
+          { id: "claude-fable-5-2", label: "Claude Fable 5.2", efforts: ["low", "high"] },
+          { id: "claude-opus-5-5", label: "Claude Opus 5.5", efforts: ["high"] },
+        ],
+      },
+      {
+        id: "codex",
+        displayName: "Codex",
+        capabilities: { ...baseCaps, discoveryStatus: "live" },
+        models: [{ id: "gpt-5.4", label: "GPT-5.4", efforts: ["high"] }],
+      },
     ];
-    const invalidProviderModels = [
-      "claude:-leading-1",
-      "claude:.leading-1",
-      "claude:_leading-1",
-      "claude:bad id-1",
-      "claude:foo:bar-1",
-      "claude:bad/model-1",
-      "claude:bad-1!",
-      "claude:모델-1",
-      "claude:a-",
-      `claude:m-${"1".repeat(127)}`,
-      "claude:opus",
-      "other:model-1",
-      secretShapedModel,
-      jwtShapedModel,
-    ];
-
-    const disabled = makeClientWithPr9Capabilities(false, {
-      providers: (baseCaps) => [
-        {
-          id: "claude",
-          displayName: "Claude",
-          capabilities: baseCaps,
-          models: [
-            ...validProviderModels
-              .filter((id) => id.startsWith("claude:"))
-              .map((id) => ({ id, label: id, efforts: ["high" as const] })),
-            ...invalidProviderModels
-              .filter((id) => !id.startsWith("codex:"))
-              .map((id) => ({ id, label: id, efforts: ["high" as const] })),
-          ],
-        },
-        {
-          id: "codex",
-          displayName: "Codex",
-          capabilities: baseCaps,
-          models: [
-            ...validProviderModels
-              .filter((id) => id.startsWith("codex:"))
-              .map((id) => ({ id, label: id, efforts: ["high" as const] })),
-            ...invalidProviderModels
-              .filter((id) => id.startsWith("codex:"))
-              .map((id) => ({ id, label: id, efforts: ["high" as const] })),
-          ],
-        },
-      ],
-    });
+    const disabled = makeClientWithPr9Capabilities(false, { providers: liveProviders });
     vi.spyOn(disabled.client, "listAfCompositions").mockResolvedValue(
       makeCompositionListResponse(),
     );
+    const executeAf = vi.fn(async () => true);
 
+    const { unmount } = renderWithClient(
+      <AfStartDialog
+        projectId="proj-1"
+        card={null}
+        busy={false}
+        onOpenChange={() => {}}
+        executeAf={executeAf}
+      />,
+      disabled.client,
+    );
+    await disabled.waitLoaded();
+
+    const modelSelect = await screen.findByTestId<HTMLSelectElement>("af-task-model-select");
+    await waitFor(() => {
+      const claudeValues = Array.from(modelSelect.options).map((o) => o.value);
+      expect(claudeValues).toEqual(["", "claude-fable-5-2", "claude-opus-5-5"]);
+    });
+    expect(screen.queryByTestId("af-start-managed-notice")).toBeNull();
+    fireEvent.change(modelSelect, { target: { value: "claude-fable-5-2" } });
+    expect(screen.getByTestId("af-start-managed-notice").textContent).toContain("제어기");
+
+    fireEvent.change(screen.getByTestId("af-task-provider-select"), {
+      target: { value: "codex" },
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("af-task-model-select")).toBeNull();
+    });
+    expect(screen.queryByTestId("af-task-effort-select")).toBeNull();
+    expect(screen.queryByTestId("af-start-managed-notice")).toBeNull();
+    expect(screen.getByTestId("af-start-codex-model-hidden-reason").textContent).toBe(
+      "codex 관리 모드 비용 미관측",
+    );
+
+    fireEvent.change(screen.getByTestId("af-task-title-input"), { target: { value: "Codex run" } });
+    fireEvent.change(screen.getByTestId("af-task-desc-input"), {
+      target: { value: "Host session worker" },
+    });
+    fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
+    await waitFor(() => {
+      expect(executeAf).toHaveBeenCalledWith(
+        "start",
+        expect.objectContaining({ provider: "codex" }),
+        "작업을 시작했습니다.",
+      );
+    });
+    const codexPayload = (executeAf.mock.calls[0] as unknown[] | undefined)?.[1] as Record<
+      string,
+      unknown
+    >;
+    expect(codexPayload).not.toHaveProperty("model");
+    expect(codexPayload).not.toHaveProperty("managed");
+    expect(codexPayload).not.toHaveProperty("effort");
+    unmount();
+
+    const enabled = makeClientWithPr9Capabilities(true, { providers: liveProviders });
+    vi.spyOn(enabled.client, "listAfCompositions").mockResolvedValue(makeCompositionListResponse());
     renderWithClient(
       <AfStartDialog
         projectId="proj-1"
@@ -664,29 +684,22 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
         onOpenChange={() => {}}
         executeAf={async () => true}
       />,
-      disabled.client,
+      enabled.client,
     );
-    await disabled.waitLoaded();
-
-    const modelSelect = await screen.findByTestId<HTMLSelectElement>("af-task-model-select");
-    const claudeValues = Array.from(modelSelect.options).map((o) => o.value);
-    expect(claudeValues).toContain("claude:claude-opus-5-5");
-    for (const invalid of invalidProviderModels.filter((id) => !id.startsWith("codex:"))) {
-      expect(claudeValues).not.toContain(invalid);
-    }
-
-    fireEvent.change(screen.getByTestId("af-task-provider-select"), {
+    await enabled.waitLoaded();
+    fireEvent.change(await screen.findByTestId("af-task-provider-select"), {
       target: { value: "codex" },
     });
     await waitFor(() => {
-      const codexValues = Array.from(modelSelect.options).map((o) => o.value);
-      expect(codexValues).toContain("codex:gpt-5.4-mini");
-      expect(codexValues).toContain("codex:gpt-5_1-mini");
-      expect(codexValues).not.toContain(jwtShapedModel);
+      const codexValues = Array.from(
+        screen.getByTestId<HTMLSelectElement>("af-task-model-select").options,
+      ).map((o) => o.value);
+      expect(codexValues).toEqual(["", "gpt-5.4"]);
     });
+    expect(screen.queryByTestId("af-start-codex-model-hidden")).toBeNull();
   });
 
-  it("does not pre-select or re-expose stored rejected workflow defaults when af.stage_models is enabled and af.unverified_start_models is disabled", async () => {
+  it("keeps stored claude workflow defaults from the live list and drops stored codex models when af.unverified_start_models is disabled", async () => {
     const mixed = makeClientWithPr9Capabilities(false, {
       withMaxEffortProvider: true,
       overrides: {
@@ -696,7 +709,6 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
       workflowDefaults: {
         "core-stage1": { provider: "claude", model: "haiku", effort: "high" },
         bugfix: { provider: "codex", model: "gpt-6.1-sol", effort: "medium" },
-        refactor: { provider: "claude", model: "claude:bad id-1", effort: "high" },
       },
     });
     vi.spyOn(mixed.client, "listAfCompositions").mockResolvedValue(makeCompositionListResponse());
@@ -717,19 +729,26 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
 
     const modelSelect = await screen.findByTestId<HTMLSelectElement>("af-task-model-select");
     await waitFor(() => {
-      expect(modelSelect.value).toBe("");
-      const options = Array.from(modelSelect.options).map((o) => o.value);
-      expect(options).not.toContain("haiku");
-      expect(options).toContain("opus");
+      expect(modelSelect.value).toBe("haiku");
     });
-    expect(screen.getByTestId<HTMLSelectElement>("af-task-effort-select").disabled).toBe(true);
-    expect(screen.getByTestId("af-start-flow-badge-core-stage1").textContent).toBe("Claude");
+    expect(screen.getByTestId("af-start-managed-notice")).toBeTruthy();
+    expect(screen.getByTestId("af-start-flow-badge-core-stage1").textContent).toBe(
+      "Claude · Haiku",
+    );
     expect(screen.getByTestId("af-start-flow-badge-bugfix").textContent).toBe("Codex");
-    expect(screen.getByTestId("af-start-flow-badge-refactor").textContent).toBe("Claude");
+
+    fireEvent.click(screen.getByTestId("af-start-flow-chip-bugfix"));
+    await waitFor(() => {
+      expect(screen.getByTestId<HTMLSelectElement>("af-task-provider-select").value).toBe("codex");
+    });
+    expect(screen.queryByTestId("af-task-model-select")).toBeNull();
+    expect(screen.getByTestId("af-start-codex-model-hidden-reason").textContent).toBe(
+      "codex 관리 모드 비용 미관측",
+    );
 
     fireEvent.change(screen.getByTestId("af-task-title-input"), { target: { value: "Safe run" } });
     fireEvent.change(screen.getByTestId("af-task-desc-input"), {
-      target: { value: "Do not submit rejected default" },
+      target: { value: "Do not submit stored codex model" },
     });
     fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
     await waitFor(() => {
@@ -739,22 +758,6 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
         "작업을 시작했습니다.",
       );
     });
-
-    fireEvent.click(screen.getByTestId("af-start-flow-chip-bugfix"));
-    await waitFor(() => {
-      expect(screen.getByTestId<HTMLSelectElement>("af-task-provider-select").value).toBe("codex");
-      expect(modelSelect.value).toBe("");
-      const options = Array.from(modelSelect.options).map((o) => o.value);
-      expect(options).not.toContain("gpt-6.1-sol");
-    });
-
-    fireEvent.click(screen.getByTestId("af-start-flow-chip-refactor"));
-    await waitFor(() => {
-      expect(modelSelect.value).toBe("");
-      const options = Array.from(modelSelect.options).map((o) => o.value);
-      expect(options).not.toContain("claude:bad id-1");
-    });
-
     expect(updateSettingsSpy).not.toHaveBeenCalled();
   });
 

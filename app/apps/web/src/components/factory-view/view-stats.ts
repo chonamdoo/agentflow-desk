@@ -1,4 +1,5 @@
 import { type FactoryStatus, spendTodayTokens, spendTodayUsd } from "@codeden/contracts";
+import { SPEND_UNVERIFIED, START_THROTTLE_TITLE } from "@/components/factory/start-throttle-notice";
 import { compact, plural, usd } from "@/lib/format";
 
 /**
@@ -57,21 +58,34 @@ export function viewStats(f: FactoryStatus): StatTile[] {
   const { stats } = f;
   const paths = mergePathNote(stats);
   return [
-    {
-      id: "spend",
-      label: "Spend today",
-      value: useTokenSpend ? compact(spendTokens) : usd(spendUsd),
-      detail: budgetUsd
-        ? `of ${usd(budgetUsd)}`
-        : useTokenSpend && budgetTokens
-          ? `of ${compact(budgetTokens)} tokens`
-          : "no budget set",
-      bar: {
-        value: useTokenSpend ? spendTokens : spendUsd,
-        max: budgetUsd ?? (useTokenSpend ? (budgetTokens ?? 0) : 0),
-        warn: true,
-      },
-    },
+    f.startThrottle
+      ? {
+          id: "spend",
+          label: "Spend today",
+          value: SPEND_UNVERIFIED,
+          detail: budgetUsd
+            ? `of ${usd(budgetUsd)}`
+            : budgetTokens
+              ? `of ${compact(budgetTokens)} tokens`
+              : "no budget set",
+          note: START_THROTTLE_TITLE,
+          alert: true,
+        }
+      : {
+          id: "spend",
+          label: "Spend today",
+          value: useTokenSpend ? compact(spendTokens) : usd(spendUsd),
+          detail: budgetUsd
+            ? `of ${usd(budgetUsd)}`
+            : useTokenSpend && budgetTokens
+              ? `of ${compact(budgetTokens)} tokens`
+              : "no budget set",
+          bar: {
+            value: useTokenSpend ? spendTokens : spendUsd,
+            max: budgetUsd ?? (useTokenSpend ? (budgetTokens ?? 0) : 0),
+            warn: true,
+          },
+        },
     f.limits.autoMerge
       ? {
           id: "merges",

@@ -65,6 +65,7 @@ export interface Scene {
 
 /** Spend today against the daily budget, as the figures measure it (USD first, else tokens). */
 export function budgetGauge(f: FactoryStatus): number | null {
+  if (f.startThrottle) return null;
   const { usd, tokens } = f.limits.dailyBudget;
   const spendUsd = spendTodayUsd(f.spendToday);
   const spendTokens = spendTodayTokens(f.spendToday);

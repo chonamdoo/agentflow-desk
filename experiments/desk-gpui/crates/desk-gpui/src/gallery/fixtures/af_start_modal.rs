@@ -20,7 +20,8 @@ const LONG_REFUSAL_ERR: &str = "https://ci.internal.example.com/projects/platfor
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(AfStartModal, SOURCES;
     "typical", Typical, typical, || sv(&["새 작업 시작", "기본 1단계", "Claude Sonnet 4.5", "시작하기"]), None;
-    "capability-hidden", Typical, capability_hidden, || sv(&["새 작업 시작", "기본 1단계", "Sonnet", "시작하기", "!id:af-review-preflight-banner", "!id:af-start-model-source-badge", "!text:최대", "!text:Haiku", "!text:기본 1단계 · Claude · Sonnet", "!text:1개 단계 개별 모델", "!text:이 실행에서 직접 변경됨"]), None;
+    "capability-hidden", Typical, capability_hidden, || sv(&["새 작업 시작", "기본 1단계", "Sonnet", "시작하기", "!id:af-review-preflight-banner", "!id:af-start-model-source-badge", "!text:최대", "Haiku", "id:af-start-managed-notice", "!text:기본 1단계 · Claude · Sonnet", "!text:1개 단계 개별 모델", "!text:이 실행에서 직접 변경됨"]), None;
+    "codex-host", Typical, codex_host, || sv(&["codex 관리 모드 비용 미관측 · 모델 없이 host 세션 워커로 시작합니다.", "!id:af-start-model-row", "!id:af-start-managed-notice"]), None;
     "review-enabled", Typical, review_enabled, || sv(&["새 작업 시작", "Sonnet", "최대", "Haiku", "시작하기", "id:af-review-preflight-banner", "id:af-start-model-source-badge", "기본 1단계 · Claude · Sonnet", "1개 단계 개별 모델", "흐름 기본값 적용됨"]), None;
     "loading", Empty, loading, || sv(&["새 작업 시작", "기본 개발 흐름", "버그 수정"]), None;
     "loading-model-badge", Empty, loading_model_badge, || sv(&["새 작업 시작", "기본 개발 흐름 · Claude · Claude Sonnet 4.5", "버그 수정"]), None;
@@ -190,6 +191,14 @@ fn capability_hidden(fx: &mut FixtureCx) -> GalleryView {
         m.state.select_model(Some("sonnet".into()));
         m.state.review_status = Some(super::sample_review_status());
         m.state.review_preflight = Some(super::sample_review_preflight());
+    })
+}
+
+fn codex_host(fx: &mut FixtureCx) -> GalleryView {
+    modal_view(fx, "데모 저장소", |m| {
+        m.state.set_capabilities(None);
+        m.state
+            .select_provider(AfStartProviderChoice::Provider("codex".into()));
     })
 }
 

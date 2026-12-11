@@ -59,7 +59,7 @@ export type AfProjectRegistration = z.infer<typeof AfProjectRegistration>;
 
 export const AfStartReceipt = z.object({
   requested: z.string().regex(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i),
-  origin: z.string().regex(/^card:[A-Za-z0-9_-]{1,64}$/),
+  origin: z.string().regex(/^(?:card|desk):[A-Za-z0-9_-]{1,64}$/),
   run: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/),
 });
 export type AfStartReceipt = z.infer<typeof AfStartReceipt>;

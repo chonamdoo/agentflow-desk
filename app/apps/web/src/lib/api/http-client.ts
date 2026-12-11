@@ -129,6 +129,17 @@ export interface HttpClientOptions {
   onUnauthorized?: (code: string) => void;
 }
 
+function readStartReceipt(result: AfOperationResult) {
+  if (result.requested !== undefined || result.origin !== undefined || result.run !== undefined) {
+    return AfStartReceipt.safeParse(result);
+  }
+  try {
+    return AfStartReceipt.safeParse(JSON.parse(result.stdout.trimStart().split("\n", 1)[0] ?? ""));
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Real client: fetch + WebSocket against the CodeDen server's `/api`, `/ws` and `/ws/pty`.
  * Request and response shapes come from `@codeden/contracts`; responses are validated.
@@ -385,14 +396,17 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         );
       }
       if (op === "start") {
-        const receipt = AfStartReceipt.safeParse(res);
+        const receipt = readStartReceipt(res);
         const card = (body as { card?: unknown } | null | undefined)?.card;
         if (
-          !receipt.success ||
+          !receipt?.success ||
+          (receipt.data.origin.startsWith("desk:") &&
+            receipt.data.origin !== `desk:${receipt.data.requested}`) ||
           (typeof card === "string" && receipt.data.origin !== `card:${card}`)
         ) {
           throw new Error("af start did not confirm the requested run");
         }
+        return { ...res, ...receipt.data };
       }
       return res;
     },
