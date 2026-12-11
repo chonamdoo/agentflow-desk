@@ -91,35 +91,6 @@ impl Render for JourneyRoot {
     }
 }
 
-fn resolve_desk_server_bin() -> PathBuf {
-    if let Some(bin) = std::env::var_os("AF_DESK_SERVER_BIN").filter(|v| !v.is_empty()) {
-        let path = PathBuf::from(bin);
-        assert!(
-            path.is_file(),
-            "AF_DESK_SERVER_BIN does not point to an existing file: {}",
-            path.display()
-        );
-        return path;
-    }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| manifest_dir.join("../../../../server-rs/target"));
-    let candidate = target_dir.join("debug/af-desk-server");
-    let server_manifest = manifest_dir.join("../../../../server-rs/Cargo.toml");
-    let status = Command::new("cargo")
-        .args(["build", "--locked", "--quiet", "--manifest-path"])
-        .arg(&server_manifest)
-        .args(["-p", "af-desk-server", "--bin", "af-desk-server"])
-        .env("CARGO_TARGET_DIR", &target_dir)
-        .status()
-        .expect("build af-desk-server");
-    assert!(status.success(), "cargo build af-desk-server failed");
-    assert!(candidate.is_file(), "missing {}", candidate.display());
-    candidate
-}
-
 fn start_hermetic_server(root: &Path) -> (String, ChildGuard) {
     let data_dir = root.join("data");
     let lock_dir = root.join("lock");
@@ -146,10 +117,9 @@ fn start_hermetic_server(root: &Path) -> (String, ChildGuard) {
         std::fs::set_permissions(&trap, std::fs::Permissions::from_mode(0o755))
             .expect("chmod trap");
     }
-    let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../../server-rs/crates/af-desk-db/migrations");
+    let migrations_dir = desk_app_bin::test_server_bin::migrations_dir();
     assert!(migrations_dir.is_dir(), "missing migrations dir");
-    let mut child = Command::new(resolve_desk_server_bin())
+    let mut child = Command::new(desk_app_bin::test_server_bin::af_desk_server_bin())
         .env("HOME", &home_dir)
         .env("PATH", &trap_bin)
         .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")

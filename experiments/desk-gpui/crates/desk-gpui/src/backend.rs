@@ -13486,7 +13486,6 @@ Idle: 2
         use std::os::unix::fs::PermissionsExt;
         use std::path::{Path, PathBuf};
         use std::process::{Child, Command, Stdio};
-        use std::sync::OnceLock;
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::{SystemTime, UNIX_EPOCH};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -13494,7 +13493,6 @@ Idle: 2
 
         const TEST_TOKEN: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
         static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
-        static SERVER_BIN: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
 
         struct TempDirGuard(PathBuf);
         impl Drop for TempDirGuard {
@@ -13515,71 +13513,8 @@ Idle: 2
             }
         }
 
-        let (server_bin, migrations_dir) = SERVER_BIN
-            .get_or_init(|| {
-                let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-                let repo_root = manifest_dir
-                    .ancestors()
-                    .find(|p| {
-                        p.join("server-rs/Cargo.toml").is_file()
-                            && p.join("server-rs/crates/af-desk-db/migrations").is_dir()
-                    })
-                    .expect("locate repo root")
-                    .to_path_buf();
-                let migrations = repo_root.join("server-rs/crates/af-desk-db/migrations");
-                if let Ok(raw) = std::env::var("AFDESK_SERVER_BIN") {
-                    let trimmed = raw.trim();
-                    if !trimmed.is_empty() {
-                        let p = PathBuf::from(trimmed);
-                        let resolved = if p.is_absolute() {
-                            p
-                        } else {
-                            repo_root.join(p)
-                        };
-                        assert!(resolved.is_file(), "missing AFDESK_SERVER_BIN");
-                        return (resolved, migrations);
-                    }
-                }
-                let target_dir = std::env::var("CARGO_TARGET_DIR")
-                    .ok()
-                    .map(|v| v.trim().to_string())
-                    .filter(|v| !v.is_empty())
-                    .map(|v| {
-                        let p = PathBuf::from(v);
-                        if p.is_absolute() {
-                            p
-                        } else {
-                            repo_root.join(p)
-                        }
-                    })
-                    .unwrap_or_else(|| repo_root.join("server-rs/target"));
-                let manifest = repo_root.join("server-rs/Cargo.toml");
-                let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-                let status = Command::new(cargo)
-                    .current_dir(&repo_root)
-                    .args([
-                        "build",
-                        "--locked",
-                        "--quiet",
-                        "--manifest-path",
-                        &manifest.display().to_string(),
-                        "--target-dir",
-                        &target_dir.display().to_string(),
-                        "-p",
-                        "af-desk-server",
-                        "--bin",
-                        "af-desk-server",
-                    ])
-                    .status()
-                    .expect("build af-desk-server");
-                assert!(status.success(), "cargo build af-desk-server failed");
-                let bin = target_dir
-                    .join("debug")
-                    .join(format!("af-desk-server{}", std::env::consts::EXE_SUFFIX));
-                assert!(bin.is_file(), "built af-desk-server missing");
-                (bin, migrations)
-            })
-            .clone();
+        let server_bin = crate::test_server_bin::af_desk_server_bin();
+        let migrations_dir = crate::test_server_bin::migrations_dir();
 
         let spawn_srv = |label: &str, af_bin: Option<&Path>| -> (PathBuf, ServerHandle) {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -14484,7 +14419,6 @@ Idle: 2
         use std::io::{BufRead, BufReader};
         use std::path::{Path, PathBuf};
         use std::process::{Child, Command, Stdio};
-        use std::sync::OnceLock;
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::{SystemTime, UNIX_EPOCH};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -14492,7 +14426,6 @@ Idle: 2
 
         const TEST_TOKEN: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
         static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
-        static QA_SERVER_BIN: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
 
         struct TempDirGuard(PathBuf);
         impl Drop for TempDirGuard {
@@ -14513,52 +14446,8 @@ Idle: 2
             }
         }
 
-        let (server_bin, migrations_dir) = QA_SERVER_BIN
-            .get_or_init(|| {
-                let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .ancestors()
-                    .find(|p| p.join("server-rs/Cargo.toml").is_file())
-                    .expect("locate repo root")
-                    .to_path_buf();
-                let migrations = repo_root.join("server-rs/crates/af-desk-db/migrations");
-                if let Some(raw) = std::env::var("AFDESK_SERVER_BIN")
-                    .or_else(|_| std::env::var("AF_DESK_SERVER_BIN"))
-                    .ok()
-                    .map(|v| v.trim().to_string())
-                    .filter(|v| !v.is_empty())
-                {
-                    let p = PathBuf::from(&raw);
-                    return (
-                        if p.is_absolute() {
-                            p
-                        } else {
-                            repo_root.join(p)
-                        },
-                        migrations,
-                    );
-                }
-                let target_dir = std::env::var("CARGO_TARGET_DIR")
-                    .ok()
-                    .map(|v| v.trim().to_string())
-                    .filter(|v| !v.is_empty())
-                    .map(|v| {
-                        let p = PathBuf::from(v);
-                        if p.is_absolute() {
-                            p
-                        } else {
-                            repo_root.join(p)
-                        }
-                    })
-                    .unwrap_or_else(|| repo_root.join("server-rs/target"));
-                let candidate = target_dir.join("debug/af-desk-server");
-                assert!(
-                    candidate.is_file(),
-                    "missing server bin at {}",
-                    candidate.display()
-                );
-                (candidate, migrations)
-            })
-            .clone();
+        let server_bin = crate::test_server_bin::af_desk_server_bin();
+        let migrations_dir = crate::test_server_bin::migrations_dir();
 
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()

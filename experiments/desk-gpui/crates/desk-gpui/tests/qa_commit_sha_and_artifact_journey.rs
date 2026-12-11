@@ -75,41 +75,6 @@ impl Drop for ChildGuard {
     }
 }
 
-fn resolve_server_binary() -> PathBuf {
-    if let Some(bin) = std::env::var_os("AFDESK_SERVER_BIN")
-        .or_else(|| std::env::var_os("AF_DESK_SERVER_BIN"))
-        .filter(|v| !v.is_empty())
-    {
-        let path = PathBuf::from(bin);
-        assert!(path.is_file(), "missing server bin: {}", path.display());
-        return path;
-    }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let server_manifest = manifest_dir.join("../../../../server-rs/Cargo.toml");
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| manifest_dir.join("../../../../server-rs/target"));
-    let candidate = target_dir.join("debug/af-desk-server");
-    if candidate.is_file() {
-        return candidate;
-    }
-
-    let status = Command::new("cargo")
-        .args(["build", "--locked", "--manifest-path"])
-        .arg(&server_manifest)
-        .args(["-p", "af-desk-server"])
-        .status()
-        .expect("build af-desk-server");
-    assert!(status.success(), "cargo build af-desk-server failed");
-    assert!(
-        candidate.is_file(),
-        "af-desk-server binary missing after build at {}",
-        candidate.display()
-    );
-    candidate
-}
-
 fn run_git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .arg("-C")
@@ -239,9 +204,8 @@ fn main() {
     let head_sha = run_git(&repo_dir, &["rev-parse", "HEAD"]);
     assert!(desk_protocol::qa::is_valid_qa_commit_sha(&head_sha));
 
-    let server_bin = resolve_server_binary();
-    let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../../server-rs/crates/af-desk-db/migrations");
+    let server_bin = desk_app_bin::test_server_bin::af_desk_server_bin();
+    let migrations_dir = desk_app_bin::test_server_bin::migrations_dir();
     let mut child = Command::new(&server_bin)
         .args([
             "--host",

@@ -74,44 +74,6 @@ impl Drop for ChildGuard {
     }
 }
 
-fn resolve_desk_server_bin() -> PathBuf {
-    if let Some(bin) = std::env::var_os("AF_DESK_SERVER_BIN").filter(|v| !v.is_empty()) {
-        let path = PathBuf::from(bin);
-        assert!(
-            path.is_file(),
-            "AF_DESK_SERVER_BIN does not point to an existing file: {}",
-            path.display()
-        );
-        return path;
-    }
-
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let server_manifest = manifest_dir.join("../../../../server-rs/Cargo.toml");
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| manifest_dir.join("../../../../server-rs/target"));
-    let candidate = target_dir.join("debug/af-desk-server");
-    if candidate.is_file() {
-        return candidate;
-    }
-
-    let status = Command::new("cargo")
-        .args(["build", "--locked", "--manifest-path"])
-        .arg(&server_manifest)
-        .args(["-p", "af-desk-server", "--bin", "af-desk-server"])
-        .env("CARGO_TARGET_DIR", &target_dir)
-        .status()
-        .expect("invoke cargo build for af-desk-server");
-    assert!(status.success(), "cargo build af-desk-server failed");
-    assert!(
-        candidate.is_file(),
-        "af-desk-server binary missing after build: {}",
-        candidate.display()
-    );
-    candidate
-}
-
 fn write_synthetic_af_cli(
     bin_dir: &Path,
     data_dir: &Path,
@@ -209,11 +171,10 @@ fn start_isolated_desk_server(
     af_bin: &Path,
     token: &str,
 ) -> (String, ChildGuard) {
-    let bin = resolve_desk_server_bin();
+    let bin = desk_app_bin::test_server_bin::af_desk_server_bin();
     let lock_dir = root.join("lock");
     std::fs::create_dir_all(&lock_dir).expect("create lock_dir");
-    let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../../server-rs/crates/af-desk-db/migrations");
+    let migrations_dir = desk_app_bin::test_server_bin::migrations_dir();
     assert!(
         migrations_dir.is_dir(),
         "migrations_dir missing: {}",
