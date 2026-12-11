@@ -9,10 +9,17 @@ use crate::lexer::{Language, LexedFile, lex_source};
 use crate::manifests::check_cargo_toml_diff;
 use crate::text::{first_added_in_span, is_word_end, is_word_start, split_top_level};
 
+mod doc_refs;
 mod g1_pending;
 mod gallery_pending;
 mod unrun_tests;
 
+pub use doc_refs::{
+    DOC_REFS_LIST, DOC_REFS_RULE, DOC_REFS_RULE_SOURCE, DocRefFinding, DocReference,
+    check_doc_refs_list_diff, check_doc_refs_repo, check_doc_refs_state, code_spans,
+    collect_doc_ref_findings, is_external_prefix, parse_doc_reference, render_doc_ref_pending,
+    tracked_files,
+};
 pub use g1_pending::check_g1_pending_list;
 pub use gallery_pending::check_gallery_pending_list;
 pub use unrun_tests::{check_unrun_tests_list_diff, check_unrun_tests_repo};

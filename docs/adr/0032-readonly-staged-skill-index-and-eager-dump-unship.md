@@ -6,7 +6,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, agent_instructions, sess
 
 # ADR-0032: 서명 검증 읽기 전용 스킬 스테이징과 1줄 목차 지연 로드 전환 (`방식 A`) 및 선제 덤프 축소
 
-`ADR-0023 §2.1(3)` 및 `§2.5`에서 Class B 축소(Unship) 검토 대상으로 지정한 세션 콜드 턴 `24 KiB` 선제 스킬 본문 덤프를 **Ed25519 서명 검증된 읽기 전용 디렉터리 스테이징(`<data_dir>/skills-readonly/`) + `extra_readable_dirs` + 1줄 목차 포인터 지연 로드 패턴(`방식 A`)**으로 전환한다. `ToolProfile::NoTools`와 `TurnPermissionPolicy::UnattendedReject`처럼 파일 읽기 도구가 없거나 차단된 턴만 `SkillDeliveryMode::InlineBody` 폴백(명시 핀 `owner_pin` 우선 예산 보호 포함)을 유지하고, `AFDESK_B_OFF=1` Class B 비활성화 계약을 보존한다.
+`ADR-0023 §2.1(3)` 및 `§2.5`에서 Class B 축소(Unship) 검토 대상으로 지정한 세션 콜드 턴 `24 KiB` 선제 스킬 본문 덤프를 **SHA-256 digest 검증된 읽기 전용 디렉터리 스테이징(Ed25519 서명 검증은 계획, 미구현 — §5) (`<data_dir>/skills-readonly/`) + `extra_readable_dirs` + 1줄 목차 포인터 지연 로드 패턴(`방식 A`)**으로 전환한다. `ToolProfile::NoTools`와 `TurnPermissionPolicy::UnattendedReject`처럼 파일 읽기 도구가 없거나 차단된 턴만 `SkillDeliveryMode::InlineBody` 폴백(명시 핀 `owner_pin` 우선 예산 보호 포함)을 유지하고, `AFDESK_B_OFF=1` Class B 비활성화 계약을 보존한다.
 
 ## 1. 배경 및 실측 근거 (`ADR-0023` Class B 재평가 트리거 충족)
 
@@ -48,6 +48,13 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, agent_instructions, sess
 
 ## 4. Class A / Class B 책임 경계 및 Unship Trigger (`ADR-0002 §2.3`)
 
-- **Class A 영구 코어**: Ed25519 서명 검증(`reviewed_releases()`), 심볼릭 링크 차단 및 `0o444` 스테이징 무결성·변조 복원, 3프로바이더 읽기 전용·쓰기 금지 경계, `afdesk_work_items` 외 세션 MCP 차단.
+- **Class A 영구 코어**: 내장 릴리스 SHA-256 digest 자가 검증(`reviewed_releases()`, `server-rs/crates/af-skill-bundle/src/registry.rs:181-194`; Ed25519 서명 검증은 계획, 미구현 — §5), 심볼릭 링크 차단 및 `0o444` 스테이징 무결성·변조 복원, 3프로바이더 읽기 전용·쓰기 금지 경계, `afdesk_work_items` 외 세션 MCP 차단.
 - **Class B 삭제 가능한 하네스 (`AFDESK_B_OFF=1` 게이트)**: `ensure_readonly_staged_skills_dir` 자동 주입, `format_auto_skills_index_section`, `SkillDeliveryMode::StagedIndex` 턴 프리픽스 주입.
 - **Unship Trigger**: 3프로바이더가 네이티브 서명 검증 온디맨드 스킬 인덱스를 비대화형 전 경로에서 호스트 보완 없이 동일하게 제공하고, 봉인 코퍼스(`S1`/`S2`) 평가에서 호스트 1줄 목차 제거 후에도 `100%` 규칙 준수율과 동등 지연 시간이 확인되면 Class B 목차 주입을 제거한다.
+
+## 5. 개정 기록
+
+- **2026-12-11 ([#669](https://github.com/chonamdoo/agentflow-desk/issues/669) Q5)**: 첫 단락과 §4의 "Ed25519 서명 검증"을 "계획, 미구현"으로 고쳤다.
+  - `reviewed_releases()`(`server-rs/crates/af-skill-bundle/src/registry.rs:181-194`)는 내장 락을 파싱하고 `verify_release_files`(`server-rs/crates/af-skill-bundle/src/lock.rs:312-318`)로 SHA-256 digest만 확인한다. `skills/skills.lock.json`에 `signature` 필드는 0건이다.
+  - 제목과 §2·§3의 "서명 검증"은 이 digest 검증을 뜻한다. 링크가 깨지지 않도록 제목은 그대로 둔다.
+  - Ed25519 서명 코드는 중앙 스킬 스토어(`server-rs/crates/af-skill-bundle/src/store/signing.rs:1-12`, `server-rs/crates/af-skills-mcp/src/admin.rs:6`)에만 있고, 스테이징 경로에는 연결되지 않았다. 문서는 지우지 않았다(#669 결정 3).

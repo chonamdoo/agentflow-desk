@@ -27,8 +27,9 @@ use crate::manifests::check_all_manifests;
 use crate::rejection_pairing::check_rejection_test_pairing;
 use crate::repo_guards::{RepoGuardConfig, check_repo_guards};
 use crate::rules::{
-    RuleContext, check_file_diff, check_g1_pending_list, check_gallery_pending_list,
-    check_unrun_tests_list_diff, check_unrun_tests_repo,
+    RuleContext, check_doc_refs_list_diff, check_doc_refs_repo, check_file_diff,
+    check_g1_pending_list, check_gallery_pending_list, check_unrun_tests_list_diff,
+    check_unrun_tests_repo,
 };
 use crate::token_baseline::check_design_tokens;
 use crate::w7b1_ratchets::{
@@ -85,6 +86,7 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
         allow_legacy_ts: config.allow_legacy_ts,
     };
     let mut unrun_tests_checked = false;
+    let mut doc_refs_checked = false;
 
     if let Some(source) = &config.diff_source {
         let diff_text = load_diff_text(&config.repo_root, source)?;
@@ -97,9 +99,12 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
         }
         check_gallery_pending_list(&file_diffs, &mut violations);
         check_unrun_tests_list_diff(&file_diffs, &mut violations);
+        check_doc_refs_list_diff(&file_diffs, &mut violations);
         if matches!(source, DiffSource::Staged | DiffSource::Base(_)) {
             check_unrun_tests_repo(&config.repo_root, &mut violations);
             unrun_tests_checked = true;
+            check_doc_refs_repo(&config.repo_root, &mut violations);
+            doc_refs_checked = true;
         }
         check_g1_pending_list(&file_diffs, &mut violations);
         check_g3_pending_diff(&file_diffs, &mut violations);
@@ -178,6 +183,9 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
         if !unrun_tests_checked {
             check_unrun_tests_repo(&config.repo_root, &mut violations);
         }
+        if !doc_refs_checked {
+            check_doc_refs_repo(&config.repo_root, &mut violations);
+        }
         let (base_ref, staged_only) = if let Some(base) = &config.repo_guards_base {
             (base.clone(), false)
         } else if matches!(config.diff_source, Some(DiffSource::Staged)) {
@@ -222,6 +230,7 @@ pub fn lint_diff_text_with_files(
     }
     check_gallery_pending_list(&file_diffs, &mut violations);
     check_unrun_tests_list_diff(&file_diffs, &mut violations);
+    check_doc_refs_list_diff(&file_diffs, &mut violations);
     check_g1_pending_list(&file_diffs, &mut violations);
     check_g3_pending_diff(&file_diffs, &mut violations);
     let loaded_files: Vec<(&crate::diff::FileDiff, Option<&str>)> = file_diffs

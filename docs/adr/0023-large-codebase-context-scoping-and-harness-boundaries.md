@@ -66,7 +66,7 @@
 
 1. **결정론적 CI·린트 게이트**: `tools/check-adr-ci.sh`(11단계), `tools/lint-diff.sh`, `af-arch-lint`(`ADR-0014`), `ADR-0001` 5단계 강제 계층(주석 금지·`#[allow(...)]` 금지·스킵 테스트 금지·외부 경쟁 제품명 0건).
 2. **리뷰 수렴 상한 및 듀얼 리뷰**: `REVIEW.md`(`MAX_REVIEW_ROUNDS = 3`)와 `AGENTS.md §9` 듀얼 병렬 리뷰 규율.
-3. **서명 불변 스킬 배포**: `skills.lock.json` 기반 Ed25519 서명·철회 검증(`ADR-0010`).
+3. **불변 스킬 배포**: `skills.lock.json` 기반 `desk-tree-v1` SHA-256 digest 자가 검증과 철회 판정(`server-rs/crates/af-skill-bundle/src/registry.rs:181-194`, `server-rs/crates/af-skill-bundle/src/lock.rs:312-318`). Ed25519 서명 검증은 **계획, 미구현**이다(`ADR-0010`, §5 개정 기록).
 4. **권한·세션 격리 경계**: `providers/mod.rs:931-955`의 `isolation_binding_args`(`providers/claude.rs:37-45` `--disable-slash-commands`, `providers/codex.rs:38-80` `mcp_servers={}`·`--disable skill_search`·`--enable skip_host_skill_discovery`·`skills.config`), `ADR-0012` 권한 상한, `ADR-0016` 봇 격리, `session_runner.rs:7895-7985`의 외부 `sess.mcp_servers` 유출 차단 부정 시험. 이 격리 인자들은 Class B 보완이 아니므로 Unship 대상에 넣지 않는다.
 5. **작업 원장 액터 분리**: `ADR-0022 §1.7`의 `WorkItemActor::UserHost`(완료 확정·원문 제약 수정·종결 재개방)와 `WorkItemActor::AgentMcp`(비종결 상태 전용, 교차 세션·`user_confirmed`·`verified_done`·원문 덮어쓰기 차단) 분리 및 로컬 스코프 MCP `afdesk_work_items` 경계.
 6. **Class A/B 격리 스위치**: `ADR-0002 §2.3` 및 `AFDESK_B_OFF=1` 패스스루 경계.
@@ -157,3 +157,11 @@
 2. **`sh tools/lint-diff.sh --staged`**: 종료 코드 `0`, 위반 `0건`.
 3. **외부 경쟁 제품명 0건 (`ADR-0008`)**: 본 ADR 문서와 변경 diff 전체에서 외부 경쟁 제품명 매칭 `0건`(지원 프로바이더 `Claude`·`Codex`·`Antigravity`/`agy` 및 `ADR-0002 C-2` 코드 식별자 `LegacySubagentHarness::Cursor`·`cursor`만 허용).
 4. **주기적 Unship 추적**: 메이저 모델·CLI 업그레이드 또는 3~6개월 점검 시 §2.5 표의 각 Class B 항목에 대해 실측 발동률·바이트 절감량을 기록하고, 트리거 충족 항목은 단일 diff로 삭제한다.
+
+## 5. 개정 기록
+
+- **2026-12-11 ([#669](https://github.com/chonamdoo/agentflow-desk/issues/669) Q5)**: §2.2 3항의 "`skills.lock.json` 기반 Ed25519 서명·철회 검증"을 "계획, 미구현"으로 고쳤다.
+  - `reviewed_releases()`(`server-rs/crates/af-skill-bundle/src/registry.rs:181-194`)는 내장 락을 파싱하고 `verify_release_files`(`server-rs/crates/af-skill-bundle/src/lock.rs:312-318`)로 SHA-256 digest만 확인한다.
+  - `skills/skills.lock.json`에 `signature` 필드는 0건이다.
+  - Ed25519 서명 코드는 중앙 스킬 스토어(`server-rs/crates/af-skill-bundle/src/store/signing.rs:1-12`, `server-rs/crates/af-skills-mcp/src/admin.rs:6`)에만 있고, 내장 락·스테이징 경로에는 연결되지 않았다.
+  - 서명 검증을 이 경로에 붙이기 전까지 이 항목은 digest 무결성만 Class A로 본다. 문서는 지우지 않았다(#669 결정 3).

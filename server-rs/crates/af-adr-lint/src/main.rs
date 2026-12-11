@@ -5,12 +5,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use af_adr_lint::diff::DiffSource;
+use af_adr_lint::rules::{collect_doc_ref_findings, render_doc_ref_pending, tracked_files};
 use af_adr_lint::token_baseline::{Snapshot, count_tree, nonzero_counts, render_baseline};
 use af_adr_lint::{LintConfig, run_lint};
 
 enum CliAction {
     Help,
     PrintDesignTokenBaseline(PathBuf),
+    PrintDocRefPending(PathBuf),
     Run(LintConfig),
 }
 
@@ -34,6 +36,19 @@ fn main() -> ExitCode {
             return match count_tree(&repo_root, Snapshot::WorkingTree) {
                 Ok(counts) => {
                     print!("{}", render_baseline(&nonzero_counts(&counts)));
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("af-adr-lint: {err}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+        CliAction::PrintDocRefPending(repo_root) => {
+            return match tracked_files(&repo_root) {
+                Ok(tracked) => {
+                    let findings = collect_doc_ref_findings(&repo_root, &tracked);
+                    print!("{}", render_doc_ref_pending(&findings));
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
@@ -69,6 +84,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut check_repo_guards = false;
     let mut repo_guards_base: Option<String> = None;
     let mut print_design_token_baseline = false;
+    let mut print_doc_ref_pending = false;
     let mut allow_legacy_ts = env::var("ADR_ALLOW_LEGACY_TS").as_deref() == Ok("1");
     let mut check_pending_zero = false;
     let mut check_vertical_slice = false;
@@ -112,6 +128,9 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             "--print-design-token-baseline" => {
                 print_design_token_baseline = true;
             }
+            "--print-doc-ref-pending" => {
+                print_doc_ref_pending = true;
+            }
             "--allow-legacy-ts" => {
                 allow_legacy_ts = true;
             }
@@ -134,6 +153,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         && !check_repo_guards
         && !check_pending_zero
         && !print_design_token_baseline
+        && !print_doc_ref_pending
     {
         return Err("missing mode flag".to_string());
     }
@@ -143,6 +163,21 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         None => env::current_dir()
             .map_err(|err| format!("failed to resolve current directory: {err}"))?,
     };
+
+    let other_modes = diff_source.is_some()
+        || check_manifests
+        || check_design_tokens
+        || check_repo_guards
+        || check_pending_zero
+        || check_vertical_slice
+        || repo_guards_base.is_some();
+
+    if print_doc_ref_pending {
+        if other_modes || print_design_token_baseline {
+            return Err("--print-doc-ref-pending cannot be combined with other modes".to_string());
+        }
+        return Ok(CliAction::PrintDocRefPending(resolved_root));
+    }
 
     if print_design_token_baseline {
         if diff_source.is_some()
@@ -193,5 +228,5 @@ fn take_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, 
 }
 
 fn usage() -> &'static str {
-    "Usage: af-adr-lint [--staged | --base <git-ref> | --diff <range> | --diff-file <path>] [--repo-root <dir>] [--check-manifests] [--check-design-tokens] [--check-repo-guards] [--repo-guards-base <git-ref>] [--check-pending-zero] [--check-vertical-slice] [--allow-legacy-ts]\n       af-adr-lint --print-design-token-baseline [--repo-root <dir>]"
+    "Usage: af-adr-lint [--staged | --base <git-ref> | --diff <range> | --diff-file <path>] [--repo-root <dir>] [--check-manifests] [--check-design-tokens] [--check-repo-guards] [--repo-guards-base <git-ref>] [--check-pending-zero] [--check-vertical-slice] [--allow-legacy-ts]\n       af-adr-lint --print-design-token-baseline [--repo-root <dir>]\n       af-adr-lint --print-doc-ref-pending [--repo-root <dir>]"
 }
