@@ -1310,3 +1310,92 @@ async fn publish_credential_fails_closed_when_only_cards_page_is_corrupt() {
         "corrupt projection.db must not be overwritten or rebuilt during fail-closed startup"
     );
 }
+
+#[tokio::test]
+async fn post_af_cost_does_not_trigger_projector_refresh() {
+    let root = TempGuard::new("af-cost-no-refresh");
+    let data_dir = root.path().join("data");
+    let lock_dir = root.path().join("lock");
+    let bin_dir = root.path().join("bin");
+    let state_root = root.path().join("state-root");
+    let repo_dir = root.path().join("repo");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(repo_dir.join(".git")).expect("mkdir repo");
+
+    let board_file = root.path().join("board.json");
+    let board_doc = json!({
+        "schema": "af-board/1",
+        "global": {},
+        "self": { "version": "2.6.0" },
+        "projects": [{
+            "project": { "id": "proj-cost", "root": repo_dir.display().to_string(), "state_root": state_root.display().to_string() },
+            "runs": [],
+            "cards": [],
+            "prs": []
+        }]
+    });
+    fs::write(&board_file, board_doc.to_string()).expect("write board");
+    install_fake_af(&bin_dir, &data_dir, &state_root, &board_file, None);
+
+    let srv = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server with projector");
+    let calls_path = data_dir.join("af-calls.jsonl");
+    let count_board_calls = || -> usize {
+        fs::read_to_string(&calls_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|v| {
+                v["argv"]
+                    .as_array()
+                    .is_some_and(|a| a.contains(&json!("--board")))
+            })
+            .count()
+    };
+
+    wait_until_async(
+        "initial projector board sync",
+        Duration::from_secs(5),
+        || async { count_board_calls() >= 1 },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let board_before = count_board_calls();
+
+    let (st, res) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/af/cost",
+        Some(json!({
+            "project": repo_dir.display().to_string(),
+            "run": "run-cost-e2e-700"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{res}");
+    assert_eq!(res["code"], 0, "{res}");
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let board_after = count_board_calls();
+    assert_eq!(
+        board_after, board_before,
+        "read-only POST /api/af/cost must not trigger AfProjector notify_refresh()"
+    );
+
+    let cost_logged = fs::read_to_string(&calls_path)
+        .expect("af-calls.jsonl")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .any(|v| {
+            v["kind"] == "read"
+                && v["human"] == false
+                && v["argv"] == json!(["cost", "--run", "run-cost-e2e-700", "--by", "task"])
+        });
+    assert!(
+        cost_logged,
+        "af-calls.jsonl must log read-only af cost call"
+    );
+    srv.shutdown().await;
+}
