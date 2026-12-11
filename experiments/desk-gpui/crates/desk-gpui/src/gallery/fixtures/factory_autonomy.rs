@@ -1,6 +1,8 @@
 use std::sync::{Arc, OnceLock};
 
-use desk_protocol::{FactoryLoopRecord, FactoryProjectState};
+use desk_protocol::{
+    FactoryLoopRecord, FactoryProjectState, FactoryStartThrottle, FactoryThrottleReason,
+};
 use gpui::{AppContext, IntoElement, ParentElement, Styled, div};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
@@ -18,6 +20,34 @@ use crate::ui_components::factory_stop::FactoryStopControl;
 const SOURCES: &[&str] = &["factory_incidents_pane.rs"];
 
 pub const ENTRIES: &[GalleryEntry] = &[
+    GalleryEntry {
+        screen: ScreenId::FactoryAutonomy,
+        state: "start-throttled",
+        class: StateClass::Blocked,
+        build: |fx| {
+            pane_view(
+                fx,
+                "assisted",
+                None,
+                Some(12.5),
+                Some(FactoryStartThrottle {
+                    reason: FactoryThrottleReason::CostUnknown,
+                    detail: Some("usd_missing".into()),
+                }),
+            )
+        },
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(|| {
+            vec![
+                "오늘 사용 · 비용 미확인".into(),
+                "비용을 확인하지 못해 새 실행 시작을 멈춤 (cost_unknown) usd_missing".into(),
+                "!text:오늘 사용 $12.50".into(),
+            ]
+        }),
+        min_nodes: None,
+    },
     GalleryEntry {
         screen: ScreenId::FactoryAutonomy,
         state: "budget-set",
@@ -76,11 +106,12 @@ fn budget_set(fx: &mut FixtureCx) -> GalleryView {
             "intakeBatchLimit": 3
         })),
         Some(12.5),
+        None,
     )
 }
 
 fn budget_missing(fx: &mut FixtureCx) -> GalleryView {
-    pane_view(fx, "manual", None, None)
+    pane_view(fx, "manual", None, None, None)
 }
 
 fn pane_view(
@@ -88,6 +119,7 @@ fn pane_view(
     mode: &'static str,
     limits: Option<Value>,
     spend_today: Option<f64>,
+    start_throttle: Option<FactoryStartThrottle>,
 ) -> GalleryView {
     let theme = fx.theme;
     let factory_stop = fx.app.new(|_| FactoryStopControl::new(|_| false));
@@ -108,6 +140,7 @@ fn pane_view(
         }
         pane.seed_fixtures(
             Some(FactoryProjectState {
+                start_throttle,
                 project_id: "proj-demo".to_string(),
                 loop_state: Some(FactoryLoopRecord {
                     project_id: "proj-demo".to_string(),

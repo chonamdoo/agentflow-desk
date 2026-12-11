@@ -338,10 +338,33 @@ pub struct FactoryLessonRecord {
     pub last_seen_at: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FactoryThrottleReason {
+    CostUnknown,
+    CostReadFailed,
+}
+
+impl FactoryThrottleReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CostUnknown => "cost_unknown",
+            Self::CostReadFailed => "cost_read_failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactoryStartThrottle {
+    pub reason: FactoryThrottleReason,
+    pub detail: Option<String>,
+}
+
 /// Combined Factory project state returned by `GET /api/projects/:id/factory`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FactoryProjectState {
+    pub start_throttle: Option<FactoryStartThrottle>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub project_id: String,
     #[serde(default, rename = "loop")]

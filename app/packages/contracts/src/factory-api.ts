@@ -950,6 +950,12 @@ export function spendTodayTokens(spendToday: FactorySpendToday | null | undefine
   return Object.is(spendToday.tokens, -0) ? 0 : spendToday.tokens;
 }
 
+export const FactoryStartThrottle = z.object({
+  reason: z.enum(["cost_unknown", "cost_read_failed"]),
+  detail: z.string().nullable(),
+});
+export type FactoryStartThrottle = z.infer<typeof FactoryStartThrottle>;
+
 /** `GET /api/projects/:id/factory`: everything the factory panel shows. */
 export const FactoryStatus = z.object({
   projectId: Id,
@@ -968,6 +974,7 @@ export const FactoryStatus = z.object({
   limits: FactoryLimits,
   tuning: FactoryTuning,
   spendToday: FactorySpendToday,
+  startThrottle: FactoryStartThrottle.nullable().optional(),
   mergesToday: z.int().nonnegative(),
   /** Today's merges, failures and reverts and the 7-day median time to merge. */
   stats: FactoryStats.prefault({}),

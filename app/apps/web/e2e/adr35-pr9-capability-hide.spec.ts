@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, type Page, test } from "@playwright/test";
+import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 const PR9_CAPABILITY_IDS = [
@@ -32,12 +33,13 @@ test("ADR-0035 PR9: real af-desk-server disables 11 capability flags and web hid
   page,
 }) => {
   test.setTimeout(120_000);
-  const server: E2eServer = await startE2eServer({ useAfStub: true });
+  const server: E2eServer = await startE2eServer({ useAfStub: true, env: withClaudeDiscovery });
   const screenshotDir = process.env.AF_PR9_SCREENSHOT_DIR ?? "";
   try {
     await page.goto(server.launchUrl);
     await api(server, page, "POST", "/setup/complete", {});
 
+    await api(server, page, "POST", "/providers/claude/refresh-models", {});
     const snap = await api<{
       capabilities?: { items?: Record<string, { state: string; reason?: string }> };
     }>(server, page, "GET", "/snapshot");
@@ -282,15 +284,12 @@ test("ADR-0035 PR9: real af-desk-server disables 11 capability flags and web hid
       await newTaskBtn.click();
       await expect(page.getByTestId("af-start-dialog")).toBeVisible();
       const modelSelect = page.getByTestId("af-task-model-select");
-      const modelValues = await modelSelect
-        .locator("option")
-        .evaluateAll((opts) => opts.map((o) => (o as HTMLOptionElement).value));
-      expect(modelValues).not.toContain("haiku");
-      expect(modelValues).not.toContain("gpt-6.1-sol");
-      expect(modelValues).not.toContain("gpt-6.1-sol-mini");
-      expect(modelValues).not.toContain("gpt-6-astra");
-      expect(modelValues).toContain("opus");
-      await modelSelect.selectOption("opus");
+      await page.getByTestId("af-task-provider-select").selectOption("codex");
+      await expect(modelSelect).toHaveCount(0);
+      await expect(page.getByTestId("af-start-codex-model-hidden")).toBeVisible();
+      await page.getByTestId("af-task-provider-select").selectOption("claude");
+      await expect(modelSelect).toBeVisible();
+      await modelSelect.selectOption(discoveredModel);
       const effortValues = await page
         .getByTestId("af-task-effort-select")
         .locator("option")

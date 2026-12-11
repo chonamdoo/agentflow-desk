@@ -19,6 +19,7 @@ import {
   FactorySpendToday,
   type FactorySpotCheckRequestInit,
   FactorySpotCheckResponse,
+  FactoryStartThrottle,
   FactoryStatus,
   FactoryTuning,
   FactoryWorkItem,
@@ -142,7 +143,10 @@ const enc = encodeURIComponent;
 
 export class FactoryNotConnectedError extends Error {
   readonly reason: string;
-  constructor(reason: string) {
+  constructor(
+    reason: string,
+    readonly startThrottle: FactoryStartThrottle | null = null,
+  ) {
     super(`Factory worker not attached: ${reason}`);
     this.name = "FactoryNotConnectedError";
     this.reason = reason;
@@ -295,6 +299,7 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
   const spendParsed = FactorySpendToday.safeParse(innerLoop?.spendToday);
   if (!spendParsed.success) return null;
   const spendToday = spendParsed.data;
+  const startThrottle = FactoryStartThrottle.nullable().parse(v.startThrottle ?? null);
   const consecutiveFailures =
     typeof innerLoop?.consecutiveFailures === "number" &&
     Number.isInteger(innerLoop.consecutiveFailures) &&
@@ -343,6 +348,7 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
     limits,
     tuning: FactoryTuning.parse({}),
     spendToday,
+    startThrottle,
     mergesToday,
     consecutiveFailures,
     activeSessions: inProgress.filter((w) => w.stage === "building").length,
@@ -363,7 +369,12 @@ function parseFactoryStatus(v: unknown): { status: FactoryStatus; adapted: boole
   const status = FactoryStatus.safeParse(v);
   if (status.success) return { status: status.data, adapted: false };
   const reason = detachedWorkerReason(v);
-  if (reason !== null) throw new FactoryNotConnectedError(reason);
+  if (reason !== null && isRecord(v)) {
+    throw new FactoryNotConnectedError(
+      reason,
+      FactoryStartThrottle.nullable().parse(v.startThrottle ?? null),
+    );
+  }
   const adapted = adaptAttachedFactoryProjectState(v);
   if (adapted) return { status: adapted, adapted: true };
   throw status.error;

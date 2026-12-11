@@ -239,6 +239,27 @@ describe("AgentFlow UI operations", () => {
     expect(screen.getByText(/dirty_leader/)).toBeTruthy();
   });
 
+  it("rejects a stdout receipt for a different card or desk request", async () => {
+    const requested = "00000000-0000-4000-8000-000000000001";
+    for (const [body, origin] of [
+      [{ card: "one" }, "card:two"],
+      [{}, "desk:00000000-0000-4000-8000-000000000002"],
+    ] as const) {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          Response.json({
+            ...cliSuccess,
+            stdout: JSON.stringify({ requested, origin, run }),
+          }),
+        ),
+      );
+      await expect(createHttpClient("http://desk").afOp("start", body)).rejects.toThrow(
+        missingReceipt,
+      );
+    }
+  });
+
   it.each([
     [
       "HTTP 502 missing receipt",

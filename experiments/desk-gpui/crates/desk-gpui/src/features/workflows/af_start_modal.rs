@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use desk_protocol::{
     AfCompositionItem, AfCompositionListResponse, AfCompositionSource, AfStartRunOutcome,
     AfStartRunRequest, Capabilities, CapabilityId, ProviderRegistry, filter_af_efforts,
-    is_af_start_accepted_model, is_capability_available,
+    is_capability_available,
 };
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
@@ -161,15 +161,7 @@ impl AfStartModalState {
         if self.model_source != AfStartModelSource::ManualOverride {
             self.apply_workflow_default_for_selected();
         }
-        if !self.unverified_start_models_available()
-            && self
-                .selected_model
-                .as_deref()
-                .is_some_and(|m| !is_af_start_accepted_model(m))
-        {
-            self.selected_model = None;
-            self.selected_effort = None;
-        }
+        self.reconcile_selected_model();
         if !self.effort_max_available() && self.selected_effort.as_deref() == Some("max") {
             self.selected_effort = None;
         }
@@ -225,6 +217,11 @@ impl AfStartModalState {
             return;
         }
         self.picker_providers = providers;
+        if self.model_source == AfStartModelSource::ManualOverride {
+            self.reconcile_selected_model();
+        } else {
+            self.apply_workflow_default_for_selected();
+        }
         let wire = self.provider_choice.resolve_wire_provider(
             &self.registry,
             &self.default_provider,
@@ -278,9 +275,7 @@ impl AfStartModalState {
                 .filter(|id| supports_af_coding_delegation(&self.registry, id))
                 .map(AfStartProviderChoice::Provider)
                 .unwrap_or(AfStartProviderChoice::FollowDefault);
-            self.selected_model = def.model.filter(|m| {
-                self.unverified_start_models_available() || is_af_start_accepted_model(m)
-            });
+            self.selected_model = def.model.as_deref().and_then(|id| self.listed_model_id(id));
             let wire = self.provider_choice.resolve_wire_provider(
                 &self.registry,
                 &self.default_provider,
@@ -354,20 +349,52 @@ impl AfStartModalState {
     }
 
     pub fn available_models(&self) -> Vec<PickerModelOption> {
-        let wire = self.provider_choice.resolve_wire_provider(
+        let provider = self.wire_provider();
+        if self.models_hidden_for(&provider) {
+            return Vec::new();
+        }
+        resolve_af_models_for_provider(&self.registry, &self.picker_providers, &provider)
+    }
+
+    fn wire_provider(&self) -> String {
+        self.provider_choice.resolve_wire_provider(
             &self.registry,
             &self.default_provider,
             &self.picker_providers,
-        );
-        let models = resolve_af_models_for_provider(&self.registry, &self.picker_providers, &wire);
-        if self.unverified_start_models_available() {
-            models
-        } else {
-            models
-                .into_iter()
-                .filter(|m| is_af_start_accepted_model(&m.id))
-                .collect()
+        )
+    }
+
+    fn models_hidden_for(&self, provider: &str) -> bool {
+        provider == "codex" && !self.unverified_start_models_available()
+    }
+
+    fn listed_model_id(&self, id: &str) -> Option<String> {
+        self.available_models()
+            .into_iter()
+            .find(|m| m.id == id || m.resolved_id.as_deref() == Some(id))
+            .map(|m| m.id)
+    }
+
+    fn reconcile_selected_model(&mut self) {
+        self.selected_model = self
+            .selected_model
+            .as_deref()
+            .and_then(|id| self.listed_model_id(id));
+        if self.selected_model.is_none() {
+            self.selected_effort = None;
         }
+    }
+
+    fn workflow_badge(&self, selector: &str) -> Option<String> {
+        let mut saved = lookup_workflow_default(&self.workflow_defaults, selector)?.clone();
+        let provider = normalize_af_provider_id(
+            &self.registry,
+            saved.provider.as_deref().unwrap_or(&self.default_provider),
+        )?;
+        if self.models_hidden_for(&provider) {
+            saved.model = None;
+        }
+        saved.badge_label_with_providers_ko(&self.registry, &self.picker_providers)
     }
 
     pub fn available_efforts(&self) -> Vec<String> {
@@ -402,14 +429,9 @@ impl AfStartModalState {
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
             .map(str::to_string);
-        if !self.unverified_start_models_available()
-            && normalized
-                .as_deref()
-                .is_some_and(|m| !is_af_start_accepted_model(m))
-        {
-            return;
-        }
-        self.selected_model = normalized;
+        self.selected_model = normalized
+            .as_deref()
+            .and_then(|id| self.listed_model_id(id));
         self.model_source = AfStartModelSource::ManualOverride;
         if self.selected_model.is_none() {
             self.selected_effort = None;
@@ -552,13 +574,7 @@ impl AfStartModalState {
         let model = self
             .selected_model
             .as_deref()
-            .map(str::trim)
-            .filter(|s| {
-                !s.is_empty()
-                    && !s.eq_ignore_ascii_case("default")
-                    && (self.unverified_start_models_available() || is_af_start_accepted_model(s))
-            })
-            .map(|m| format!("worker={m}"));
+            .and_then(|id| self.listed_model_id(id));
         let effort = model
             .as_ref()
             .and(
@@ -1431,14 +1447,7 @@ impl Render for AfStartTaskModal {
                 let active = self.state.selected_selector == *id;
                 let sel_val = (*id).to_string();
                 let model_badge = stage_models_available
-                    .then(|| {
-                        lookup_workflow_default(&self.state.workflow_defaults, id).and_then(|d| {
-                            d.badge_label_with_providers_ko(
-                                &self.state.registry,
-                                &self.state.picker_providers,
-                            )
-                        })
-                    })
+                    .then(|| self.state.workflow_badge(id))
                     .flatten();
                 let label = match model_badge {
                     Some(badge) => format!("{} · {badge}", builtin_flow_label_ko(id)),
@@ -1483,16 +1492,7 @@ impl Render for AfStartTaskModal {
                     item.label.clone()
                 };
                 let model_badge = stage_models_available
-                    .then(|| {
-                        lookup_workflow_default(&self.state.workflow_defaults, &selector).and_then(
-                            |d| {
-                                d.badge_label_with_providers_ko(
-                                    &self.state.registry,
-                                    &self.state.picker_providers,
-                                )
-                            },
-                        )
-                    })
+                    .then(|| self.state.workflow_badge(&selector))
                     .flatten();
                 let label = match model_badge {
                     Some(badge) => format!("{base_label} · {badge}"),
@@ -1671,19 +1671,20 @@ impl Render for AfStartTaskModal {
             .find(|p| p.id.eq_ignore_ascii_case(&active_provider_id));
         let discovery_status_ko =
             active_provider_info.and_then(|p| match p.discovery_status.as_deref() {
-                Some("failed") => Some(
-                    p.discovery_error
-                        .clone()
-                        .unwrap_or_else(|| "모델 목록 조회에 실패했습니다.".to_string()),
-                ),
+                Some("failed") => {
+                    let message = if models_empty {
+                        "모델 목록을 받지 못함"
+                    } else {
+                        "모델 목록 갱신 실패 · 마지막 조회 목록을 표시합니다."
+                    };
+                    Some(match &p.discovery_error {
+                        Some(error) => format!("{message} ({error})"),
+                        None => message.to_string(),
+                    })
+                }
                 Some("pending") => Some("CLI에서 모델 목록을 조회하는 중입니다...".to_string()),
                 _ => None,
             });
-        let has_custom_selected_model = self.state.selected_model.as_deref().is_some_and(|mid| {
-            !available_models
-                .iter()
-                .any(|m| m.id == mid || m.resolved_id.as_deref() == Some(mid))
-        });
         let mut model_row = div()
             .id("af-start-model-row")
             .w_full()
@@ -1720,22 +1721,6 @@ impl Render for AfStartTaskModal {
                     }))
                     .child("기본값 따름"),
             );
-        if has_custom_selected_model && let Some(custom_id) = self.state.selected_model.clone() {
-            model_row = model_row.child(
-                div()
-                    .id("af-start-model-custom")
-                    .px(px(space::S2_5U))
-                    .py(px(space::legacy::PX4_5))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.s3))
-                    .border_1()
-                    .border_color(palette.active_border())
-                    .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.fg))
-                    .child(custom_id),
-            );
-        }
         for (midx, model_opt) in available_models.into_iter().enumerate() {
             let active = self.state.selected_model.as_deref() == Some(model_opt.id.as_str());
             let model_id = model_opt.id.clone();
@@ -1772,62 +1757,78 @@ impl Render for AfStartTaskModal {
         }
         let on_refresh_models = self.callbacks.on_refresh_models.clone();
         let refresh_provider_id = active_provider_id.clone();
-        body_col = body_col.child(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .gap(px(space::legacy::PX5))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::S2U))
-                        .child(
-                            div()
-                                .text_size(px(type_scale::legacy::T11_5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.fg2))
-                                .child("모델 (선택)"),
-                        )
-                        .child(
-                            div()
-                                .id("af-start-refresh-models")
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .px(px(space::S2U))
-                                .py(px(space::legacy::PX3))
-                                .rounded(px(radius::SM))
-                                .bg(rgb(palette.s2))
-                                .hover(|s| s.bg(rgb(palette.s3)))
-                                .border_1()
-                                .border_color(rgba(palette.line))
-                                .text_size(px(type_scale::legacy::T10_5))
-                                .text_color(rgb(palette.fg2))
-                                .cursor_pointer()
-                                .on_click(move |_, _, _| {
-                                    on_refresh_models(refresh_provider_id.clone());
-                                })
-                                .child("모델 새로고침"),
-                        ),
-                )
-                .child(model_row)
-                .when(models_empty, |d| {
-                    let msg = discovery_status_ko.unwrap_or_else(|| {
-                        "CLI 모델 목록을 아직 불러오지 못했습니다. '모델 새로고침'을 눌러 주세요."
-                            .to_string()
-                    });
-                    d.child(
+        if self.state.models_hidden_for(&active_provider_id) {
+            body_col = body_col.child(
+                div()
+                    .id("af-start-codex-model-hidden")
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg2))
+                    .child("codex 관리 모드 비용 미관측 · 모델 없이 host 세션 워커로 시작합니다."),
+            );
+        } else {
+            body_col = body_col.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::legacy::PX5))
+                    .child(
                         div()
-                            .text_size(px(type_scale::legacy::T10_5))
-                            .text_color(rgb(palette.fg3))
-                            .child(msg),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::S2U))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::legacy::T11_5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg2))
+                                    .child("모델 (선택)"),
+                            )
+                            .child(
+                                div()
+                                    .id("af-start-refresh-models")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(px(space::S2U))
+                                    .py(px(space::legacy::PX3))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(type_scale::legacy::T10_5))
+                                    .text_color(rgb(palette.fg2))
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| {
+                                        on_refresh_models(refresh_provider_id.clone());
+                                    })
+                                    .child("모델 새로고침"),
+                            ),
                     )
-                }),
-        );
-
+                    .child(model_row)
+                    .when(self.state.selected_model.is_some(), |d| {
+                        d.child(
+                            div()
+                                .id("af-start-managed-notice")
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg2))
+                                .child("관리 모드로 실행 · 제어기가 워커를 시작합니다."),
+                        )
+                    })
+                    .when(models_empty || discovery_status_ko.is_some(), |d| {
+                        let msg = discovery_status_ko
+                            .unwrap_or_else(|| "모델 목록을 받지 못함".to_string());
+                        d.child(
+                            div()
+                                .text_size(px(type_scale::legacy::T10_5))
+                                .text_color(rgb(palette.fg3))
+                                .child(msg),
+                        )
+                    }),
+            );
+        }
         let available_efforts = self.state.available_efforts();
         if !available_efforts.is_empty() {
             let mut effort_row = div()
@@ -2322,7 +2323,7 @@ mod tests {
             .build_request()
             .expect("valid request with model+effort");
         assert_eq!(req.provider, "claude");
-        assert_eq!(req.model.as_deref(), Some("worker=opus"));
+        assert_eq!(req.model.as_deref(), Some("opus"));
         assert_eq!(req.effort.as_deref(), Some("worker=high"));
         assert_eq!(req.managed, Some(true));
 
@@ -2388,6 +2389,17 @@ mod tests {
             "Desk".to_string(),
             "claude".to_string(),
         );
+        state.set_picker_providers(crate::model_picker::parse_picker_providers(&[
+            desk_protocol::ProviderInfo {
+                id: "claude".into(),
+                display_name: "Claude".into(),
+                capabilities: serde_json::json!({"reasoningEffort":true}),
+                models: vec![
+                    serde_json::json!({"id":"opus","label":"Opus","efforts":["high"]}),
+                    serde_json::json!({"id":"sonnet","label":"Sonnet","efforts":["high"]}),
+                ],
+            },
+        ]));
         state.sync_workflow_defaults(defaults);
         state
             .title_composer
@@ -2405,7 +2417,7 @@ mod tests {
             .build_request()
             .expect("request with core-stage1 default");
         assert_eq!(req1.provider, "claude");
-        assert_eq!(req1.model.as_deref(), Some("worker=opus"));
+        assert_eq!(req1.model.as_deref(), Some("opus"));
         assert_eq!(req1.effort.as_deref(), Some("worker=high"));
         assert_eq!(req1.managed, Some(true));
 
@@ -2560,7 +2572,7 @@ mod tests {
         assert_eq!(state.model_source, AfStartModelSource::WorkflowDefault);
         let req_bugfix = state.build_request().expect("bugfix request");
         assert_eq!(req_bugfix.provider, "codex");
-        assert_eq!(req_bugfix.model.as_deref(), Some("worker=gpt-6.1-sol"));
+        assert_eq!(req_bugfix.model.as_deref(), Some("gpt-6.1-sol"));
         assert_eq!(req_bugfix.effort.as_deref(), Some("worker=medium"));
         assert_eq!(req_bugfix.managed, Some(true));
 
@@ -2711,7 +2723,7 @@ mod tests {
 
         let claude_models: Vec<String> =
             state.available_models().into_iter().map(|m| m.id).collect();
-        assert_eq!(claude_models, vec!["sonnet".to_string()]);
+        assert_eq!(claude_models, ["sonnet", "haiku"]);
 
         state.select_model(Some("sonnet".into()));
         let efforts_disabled = state.available_efforts();
@@ -2724,7 +2736,10 @@ mod tests {
         state.select_provider(AfStartProviderChoice::Provider("codex".into()));
         let codex_models: Vec<String> =
             state.available_models().into_iter().map(|m| m.id).collect();
-        assert_eq!(codex_models, vec!["codex:gpt-5.4-codex".to_string()]);
+        assert!(codex_models.is_empty());
+        state.select_model(Some("gpt-6.1-sol".into()));
+        let host = state.build_request().expect("host start");
+        assert_eq!((host.model, host.effort, host.managed), (None, None, None));
 
         let enabled_caps = Capabilities {
             schema: CAPABILITIES_SCHEMA,
@@ -2765,7 +2780,7 @@ mod tests {
     }
 
     #[test]
-    fn adr35_pr10_r1_unverified_model_blocked_without_clobbering_stored_workflow_default() {
+    fn discovered_claude_default_survives_capability_changes_and_removed_models_clear() {
         use desk_protocol::{
             CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState,
             CapabilityUnavailableReason,
@@ -2852,55 +2867,8 @@ mod tests {
                 ),
             ]),
         };
-        state.set_capabilities(Some(stage_only_caps.clone()));
-
-        assert_eq!(
-            state
-                .workflow_defaults
-                .get("core-stage1")
-                .and_then(|d| d.model.as_deref()),
-            Some("haiku")
-        );
-        assert_eq!(state.selected_model, None);
-        assert_eq!(state.selected_effort, None);
-
-        state.select_model(Some("haiku".into()));
-        assert_eq!(state.selected_model, None);
-        let req = state
-            .build_request()
-            .expect("request without rejected model");
-        assert_eq!(req.model, None);
-
-        state.selected_model = Some("haiku".into());
-        let req_direct = state
-            .build_request()
-            .expect("build_request filters rejected model");
-        assert_eq!(req_direct.model, None);
-
-        let unverified_on_caps = Capabilities {
-            schema: CAPABILITIES_SCHEMA,
-            items: BTreeMap::from([
-                (
-                    CapabilityId::AfStageModels.id().to_string(),
-                    CapabilityState::Available,
-                ),
-                (
-                    CapabilityId::AfUnverifiedStartModels.id().to_string(),
-                    CapabilityState::Available,
-                ),
-            ]),
-        };
-        state.set_capabilities(Some(unverified_on_caps));
-        state.select_model(Some("haiku".into()));
-        state.select_effort(Some("low".into()));
-        assert_eq!(state.model_source, AfStartModelSource::ManualOverride);
-        assert_eq!(state.selected_model.as_deref(), Some("haiku"));
-        assert_eq!(state.selected_effort.as_deref(), Some("low"));
-
         state.set_capabilities(Some(stage_only_caps));
-        assert_eq!(state.model_source, AfStartModelSource::ManualOverride);
-        assert_eq!(state.selected_model, None);
-        assert_eq!(state.selected_effort, None);
+
         assert_eq!(
             state
                 .workflow_defaults
@@ -2908,5 +2876,15 @@ mod tests {
                 .and_then(|d| d.model.as_deref()),
             Some("haiku")
         );
+        assert_eq!(state.selected_model.as_deref(), Some("haiku"));
+        state.select_model(Some("haiku".into()));
+        state.set_capabilities(None);
+        let req = state.build_request().expect("discovered claude model");
+        assert_eq!(req.model.as_deref(), Some("haiku"));
+        assert_eq!(req.managed, Some(true));
+        state.set_picker_providers(Vec::new());
+        let req = state.build_request().expect("empty list uses host worker");
+        assert_eq!((req.model, req.managed, req.effort), (None, None, None));
+        assert_eq!(state.workflow_defaults["core-stage1"], saved_default);
     }
 }

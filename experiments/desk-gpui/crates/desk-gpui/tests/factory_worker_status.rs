@@ -138,6 +138,19 @@ fn layout_checks(window: &mut Window, cx: &mut App, failures: &mut Vec<String>) 
         attached: false,
         reason: "no_autonomous_worker_attached".to_string(),
     };
+    for reason in ["cost_unknown", "cost_read_failed"] {
+        let state = serde_json::from_value(json!({
+            "projectId": "p1", "loop": { "projectId": "p1", "loop": { "spendToday": 22.5 } },
+            "startThrottle": { "reason": reason, "detail": null }
+        }))
+        .expect("factory response");
+        pane.update(cx, |p, _| p.seed_fixtures(Some(state), None, "", None));
+        assert_eq!(
+            pane.read(cx).spend_today_summary_ko().as_deref(),
+            Some("오늘 사용 · 비용 미확인")
+        );
+        assert_eq!(pane.read(cx).spend_today_usd(), None);
+    }
     let line_h = type_scale::LH_XS2;
     let card_gap = space::S3U;
 

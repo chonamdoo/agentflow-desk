@@ -251,13 +251,14 @@ pub use ops_studios::{
     AutomationExportBundle, AutomationRecord, AutomationRunRecord, CreateAutomationRequest,
     FactoryAdmitRequest, FactoryAutonomyMode, FactoryDigestRecord, FactoryItemRecord,
     FactoryLessonRecord, FactoryLoopRecord, FactoryProjectState, FactoryScorecard,
-    FactoryScorecardStageDuration, FactoryWorkerStatus, GitCommitRequest, GitCommitResponse,
-    GitPushRequest, GitPushResponse, GithubConnectionStatus, GithubIssueRecord,
-    GithubIssuesResponse, GithubPrRecord, GithubPrsResponse, GithubSyncStatusRecord,
-    IncidentActionResponse, IncidentRecordEntry, IncidentsStoreResponse, MergeGithubPrResponse,
-    ProjectAutomationSettings, ProjectVisionResponse, RunAutomationOutcome,
-    ScorecardParticipantRow, StartThinkSessionRequest, StudioDeliverableRecord, StudioRecipeRecord,
-    StudioRecord, UpdateAutomationRequest, UpsertGithubIssueRequest,
+    FactoryScorecardStageDuration, FactoryStartThrottle, FactoryThrottleReason,
+    FactoryWorkerStatus, GitCommitRequest, GitCommitResponse, GitPushRequest, GitPushResponse,
+    GithubConnectionStatus, GithubIssueRecord, GithubIssuesResponse, GithubPrRecord,
+    GithubPrsResponse, GithubSyncStatusRecord, IncidentActionResponse, IncidentRecordEntry,
+    IncidentsStoreResponse, MergeGithubPrResponse, ProjectAutomationSettings,
+    ProjectVisionResponse, RunAutomationOutcome, ScorecardParticipantRow, StartThinkSessionRequest,
+    StudioDeliverableRecord, StudioRecipeRecord, StudioRecord, UpdateAutomationRequest,
+    UpsertGithubIssueRequest,
 };
 pub use orchestration::{
     ConfirmHomeProjectRequestBody, HomeProjectCandidate, HomeProjectRequestBody,
@@ -366,8 +367,8 @@ pub use types::{
     ProviderInfo, ProviderRegistry, RawEventEnvelope, ResyncReason, RunnerConnectionStatus,
     RunnerRecord, RunnerState, ServerErrorInfo, Session, SessionScope, SessionStatus, SlashCommand,
     SlashCommandKind, Snapshot, SnapshotFeatures, StartSideChatRequest, StartSideChatResponse,
-    WsClientMessage, WsServerMessage, filter_af_efforts, is_af_start_accepted_model,
-    is_capability_available, resolve_capability_state,
+    WsClientMessage, WsServerMessage, filter_af_efforts, is_capability_available,
+    resolve_capability_state,
 };
 pub use usage::{
     ServerTranscriptSearchHit, ServerTranscriptSearchQuery, ServerTranscriptSearchResponse,

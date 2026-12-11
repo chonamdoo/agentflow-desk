@@ -13,7 +13,7 @@ const [, , fallbackRoot, command, ...args] = process.argv;
 const stateRoot = process.env.AGENT_FLOW_STATE_ROOT || fallbackRoot;
 const boardFile = join(stateRoot, "board.json");
 const eventsFile = join(stateRoot, "events.log");
-const hostId = "e2e-host-id";
+const hostId = process.env.AF_STUB_HOST_ID ?? "e2e-host-id";
 const kitVersion = "0.2.0";
 
 function flag(name) {
