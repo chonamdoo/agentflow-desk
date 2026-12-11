@@ -275,6 +275,12 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 
 Desk 소스가 요구하는 능력은 `afdesk/5`(`features/af_cli/compositions.rs:26`, 사용자 정의 작업 흐름), `afdesk/6`·`afdesk/8`(`features/af_cli/review.rs:25-26`, 리뷰)이다. 세 개 모두 실제 `af`가 주지 않는다. Desk의 단위 시험은 가짜 `kit.json`에 `["afdesk/1", "afdesk/5"]`를 적어 놓고 통과한다(`compositions.rs:1981`). 다른 보고서에 나온 고정 바이너리(sha256 `83802321…`)는 이 환경에 없어서 확인하지 못했다 `[미확인]`.
 
+현재 계약 시험은 macOS arm64용 `af 2.0.0-alpha.2`(SHA-256 `acb0c4f586e9a615ca030090017f3e39fdb041fa8f36c77109f6195984642a7f`)를 사용한다. 이 빌드는 `afdesk/1`부터 `afdesk/5`까지 제공한다. 고정 바이너리를 설치한 호스트에서 `bash tools/check-adr-ci.sh --stage pinned-af`를 실행한다. 시험은 `AGENT_FLOW_STATE_ROOT` 또는 기본 상태 디렉터리의 `tools.lock.json`을 읽는다. 파일이 없거나 버전 또는 SHA-256이 다르면 실패한다.
+
+이 빌드의 최상위 도움말은 일부 동사를 생략한다. 시험은 `reconcile`과 `status --board`의 실제 응답을 확인한다. Desk가 생성하는 `pm-start`, `unhold`, `approve`, `decide`, `act` 호출은 이 빌드에서 종료 코드 2와 `unknown or unsupported command`를 반환한다.
+
+GitHub의 `ubuntu-latest`는 고정 바이너리를 설치하지 않는다. 기본 Stage 8은 외부 저장소 자격 증명 없이 실행하는 시험만 맡는다. 고정 바이너리의 검증 결과는 전용 명령에서 확인한다.
+
 삭제 조건: 없다. 코어와의 계약이다.
 
 ### 6.4 변이 시험 — Class B

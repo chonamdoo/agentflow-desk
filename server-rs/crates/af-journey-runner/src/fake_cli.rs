@@ -1849,7 +1849,7 @@ pub fn run_fake_af_main(args: &[String]) -> i32 {
                 println!("{payload}");
                 Ok(0)
             }
-            "doctor" | "board" => {
+            "doctor" => {
                 println!(r#"{{"ok":true}}"#);
                 Ok(0)
             }

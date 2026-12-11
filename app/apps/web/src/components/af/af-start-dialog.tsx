@@ -281,8 +281,10 @@ export function AfStartDialog({
     ? formatAfReviewPreflightText(reviewPreflightQuery.data)
     : null;
 
-  const builtins = compositionsQuery.data?.builtins ?? FALLBACK_COMPOSITIONS;
-  const customs = compositionsQuery.data?.customs ?? [];
+  const list = compositionsQuery.data;
+  const canUpgradeKit = list?.kit.differsFromMachine === true && !list.hasLiveRuns;
+  const builtins = list?.builtins ?? FALLBACK_COMPOSITIONS;
+  const customs = list?.kit.supportsCustomWorkflows ? list.customs : [];
   const allCompositions = useMemo(() => [...builtins, ...customs], [builtins, customs]);
 
   const [startTitle, setStartTitle] = useState(
@@ -373,8 +375,8 @@ export function AfStartDialog({
     () =>
       allCompositions.find(
         (item) => item.selector === selectedComposition || item.id === selectedComposition,
-      ) ?? builtins[0],
-    [allCompositions, builtins, selectedComposition],
+      ),
+    [allCompositions, selectedComposition],
   );
 
   const resolvedProviderId = useMemo<"claude" | "codex">(() => {
@@ -425,6 +427,7 @@ export function AfStartDialog({
   );
 
   const onStartSubmit = async () => {
+    if (!activeCompositionItem) return;
     if (!startTitle.trim()) {
       toast.error("제목을 입력해주세요.");
       return;
@@ -443,7 +446,7 @@ export function AfStartDialog({
       title: startTitle.trim(),
       task: startTask.trim(),
       provider: codexModelHidden ? resolvedProviderId : startProvider,
-      composition: activeCompositionItem?.selector ?? selectedComposition,
+      composition: activeCompositionItem.selector,
     };
 
     const normalizedModel = normalizeAfModelId(effectiveSelectedModel);
@@ -535,7 +538,7 @@ export function AfStartDialog({
                     작업 흐름 편집
                   </Button>
                 )}
-                {formattedRefusal.actionKind === "upgrade_kit" && (
+                {formattedRefusal.actionKind === "upgrade_kit" && canUpgradeKit && (
                   <Button
                     type="button"
                     size="sm"
@@ -646,7 +649,7 @@ export function AfStartDialog({
             <select
               id="af-task-composition"
               data-testid="af-task-composition-select"
-              value={activeCompositionItem?.selector ?? selectedComposition}
+              value={activeCompositionItem?.selector ?? ""}
               onChange={(e) => {
                 const next = e.target.value;
                 setSelectedComposition(next);
@@ -654,6 +657,7 @@ export function AfStartDialog({
               }}
               className="in w-full px-3 py-1.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
             >
+              {!activeCompositionItem && <option value="">작업 흐름을 다시 선택하세요</option>}
               <optgroup label="내장 흐름">
                 {builtins.map((item) => (
                   <option key={item.selector} value={item.selector}>
@@ -672,6 +676,24 @@ export function AfStartDialog({
                 </optgroup>
               )}
             </select>
+            {list && !list.kit.supportsCustomWorkflows && list.customs.length > 0 && (
+              <div className="flex items-center gap-2">
+                <p role="status" className="text-2xs text-[var(--fg3)]">
+                  이 프로젝트 엔진 버전에서는 사용자 정의 작업 흐름을 시작할 수 없습니다.
+                </p>
+                {canUpgradeKit && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={upgradeKitMutation.isPending}
+                    onClick={() => upgradeKitMutation.mutate()}
+                  >
+                    프로젝트 엔진 업데이트
+                  </Button>
+                )}
+              </div>
+            )}
             <div className="flex flex-wrap gap-1.5" data-testid="af-start-flow-chips">
               {allCompositions.map((item) => {
                 const active =
@@ -904,7 +926,7 @@ export function AfStartDialog({
             data-testid="af-start-dialog-submit"
             className="bg-[var(--action)] text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
             onClick={onStartSubmit}
-            disabled={busy || startLocked}
+            disabled={busy || startLocked || !activeCompositionItem}
           >
             시작하기
           </Button>
