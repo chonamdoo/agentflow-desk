@@ -1145,3 +1145,168 @@ async fn watch_loop_records_af_calls_jsonl_via_single_spawner() {
     .await;
     srv.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn publish_credential_fails_closed_when_only_cards_page_is_corrupt() {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+
+    let guard = TempGuard::new("cards-page-corrupt");
+    let root = guard.path();
+    let etc_dir = root.join("etc-afdesk");
+    let data_vol = root.join("data-vol");
+    let data_dir = data_vol.join("desk-home");
+    let lock_dir = root.join("lock-home");
+    let state_root = data_vol.join("af-state");
+    let bin_dir = root.join("bin");
+    let repo_dir = data_vol.join("repos").join("demo");
+    let wt_dir = data_vol.join("repos").join("wt-1");
+    for d in [
+        &etc_dir,
+        &data_dir,
+        &lock_dir,
+        &state_root,
+        &bin_dir,
+        &repo_dir,
+        &wt_dir,
+    ] {
+        fs::create_dir_all(d).expect("mkdir");
+    }
+
+    let cred_file = etc_dir.join("git-credential");
+    fs::write(&cred_file, "ghp_SyntheticP1CardsCorruptToken0001\n").expect("write cred");
+    fs::set_permissions(&cred_file, fs::Permissions::from_mode(0o400)).expect("chmod cred");
+
+    let board_file = root.join("board.json");
+    let cards: Vec<Value> = (0..40)
+        .map(|i| {
+            json!({
+                "key": format!("card-{i:03}"),
+                "origin": format!("issue:{i}"),
+                "title": format!("Card title {i} {}", "x".repeat(120)),
+                "provider": "claude",
+                "host": "host-1",
+                "request_id": format!("req-{i}"),
+                "run": "run-1",
+                "card_state": "WORKING"
+            })
+        })
+        .collect();
+    let board_json = json!({
+        "schema": "af-board/1",
+        "state_root": state_root.display().to_string(),
+        "global": { "hold": null, "roles": [] },
+        "self": { "version": "0.1.0" },
+        "projects": [
+            {
+                "id": "proj-1",
+                "path": repo_dir.display().to_string(),
+                "board": {
+                    "runs": [
+                        {
+                            "run": "run-1",
+                            "origin": "issue:1",
+                            "card_state": "WORKING",
+                            "desired": "run",
+                            "worktree": wt_dir.display().to_string()
+                        }
+                    ],
+                    "cards": cards,
+                    "prs": []
+                }
+            }
+        ]
+    });
+    fs::write(&board_file, board_json.to_string()).expect("write board");
+    install_fake_af(&bin_dir, &data_dir, &state_root, &board_file, None);
+
+    let writer = af_desk_db::ProjectionWriter::for_data_dir(&data_dir);
+    let init_report = writer
+        .apply_snapshot_value(&board_json)
+        .expect("seed valid 4-table projection.db");
+    assert!(init_report.is_complete());
+
+    let db_path = data_dir.join("projection.db");
+    let (page_size, cards_rootpage) = {
+        let conn = af_desk_db::rusqlite::Connection::open(&db_path).expect("open seeded db");
+        let ps: i64 = conn
+            .query_row("PRAGMA page_size;", [], |r| r.get(0))
+            .expect("page_size");
+        let rp: i64 = conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = 'cards'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("cards rootpage");
+        (ps as usize, rp as usize)
+    };
+    assert!(
+        cards_rootpage > 1,
+        "cards rootpage must be separate from page 1"
+    );
+
+    let mut raw = fs::read(&db_path).expect("read db bytes");
+    let start = (cards_rootpage - 1) * page_size;
+    let end = start + page_size;
+    assert!(end <= raw.len(), "cards page must be within db file");
+    for byte in &mut raw[start..end] {
+        *byte = 0xFF;
+    }
+    fs::write(&db_path, &raw).expect("write cards-corrupted db");
+
+    {
+        let verify_conn = af_desk_db::rusqlite::Connection::open_with_flags(
+            &db_path,
+            af_desk_db::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open cards-corrupted db read-only");
+        let proj_count: i64 = verify_conn
+            .query_row("SELECT count(*) FROM projects", [], |r| r.get(0))
+            .expect("projects table must still be readable");
+        let run_count: i64 = verify_conn
+            .query_row("SELECT count(*) FROM runs", [], |r| r.get(0))
+            .expect("runs table must still be readable");
+        assert_eq!(proj_count, 1);
+        assert_eq!(run_count, 1);
+        let qc: String = verify_conn
+            .query_row("PRAGMA quick_check(1);", [], |r| r.get(0))
+            .unwrap_or_else(|e| e.to_string());
+        assert_ne!(
+            qc, "ok",
+            "precondition: quick_check must detect cards page corruption"
+        );
+    }
+
+    let opts = PublishCredentialOptions {
+        file: Some(cred_file),
+        data_volume_root: Some(data_vol),
+        env_override: Some(BTreeMap::new()),
+        ..PublishCredentialOptions::default()
+    };
+    let err = match spawn_server_with_publish_credential(
+        test_config(&data_dir, &lock_dir),
+        None,
+        Some(opts),
+    )
+    .await
+    {
+        Ok(srv) => {
+            srv.shutdown().await;
+            panic!(
+                "publish_credential startup must fail closed without rebuilding when cards page of projection.db is corrupt"
+            );
+        }
+        Err(err) => err,
+    };
+    let cred_err = err
+        .downcast_ref::<PublishCredentialError>()
+        .unwrap_or_else(|| panic!("expected PublishCredentialError, got {err}"));
+    assert_eq!(cred_err.code, PublishCredentialErrorCode::Unreadable);
+    assert_eq!(
+        fs::read(&db_path).expect("read db after refusal"),
+        raw,
+        "corrupt projection.db must not be overwritten or rebuilt during fail-closed startup"
+    );
+}
