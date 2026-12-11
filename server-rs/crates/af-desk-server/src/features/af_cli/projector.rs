@@ -252,17 +252,15 @@ impl AfProjector {
         match result {
             Ok(ProjectionRefreshOutcome::Applied(report)) => {
                 if !report.is_complete() {
-                    tracing::warn!(
-                        trigger,
-                        validation_errors = ?report.validation_errors,
-                        project_errors = ?report.project_errors,
-                        "af projection refresh completed with partial validation or project errors"
+                    eprintln!(
+                        "af projection refresh ({trigger}) partial errors: validation={:?} projects={:?}",
+                        report.validation_errors, report.project_errors
                     );
                 }
             }
             Ok(ProjectionRefreshOutcome::AfUnavailable) => {}
             Err(err) => {
-                tracing::warn!(trigger, error = %err, "af projection refresh failed");
+                eprintln!("af projection refresh ({trigger}) failed: {err}");
             }
         }
     }
