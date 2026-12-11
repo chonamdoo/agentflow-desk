@@ -82,6 +82,10 @@ if ! grep -q -- '--check-pending-zero' "$CI_SCRIPT"; then
   echo "FAIL: check-adr-ci.sh missing --check-pending-zero in Stage 2" >&2
   exit 1
 fi
+if ! grep -q -- '--check-dead-writes' "$CI_SCRIPT"; then
+  echo "FAIL: check-adr-ci.sh missing --check-dead-writes in Stage 2" >&2
+  exit 1
+fi
 
 if ! command -v node >/dev/null 2>&1; then
   echo "FAIL: node is required for live cargo metadata SSOT parity check" >&2
@@ -476,7 +480,7 @@ for shell_bin in bash /bin/bash; do
 
   for expected_call in \
     "cargo:test --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-adr-lint" \
-    "lint-diff-stage2:--base main --check-manifests --check-design-tokens --check-pending-zero" \
+    "lint-diff-stage2:--base main --check-manifests --check-design-tokens --check-pending-zero --check-dead-writes --dead-write-mode ratchet" \
     "rustfmt:--edition 2024 --check" \
     "cargo:clippy --manifest-path $POS_BOX/server-rs/Cargo.toml --workspace --tests -- -D warnings" \
     "cargo:clippy --manifest-path $POS_BOX/experiments/desk-gpui/Cargo.toml -p desk-protocol --tests -- -D warnings" \

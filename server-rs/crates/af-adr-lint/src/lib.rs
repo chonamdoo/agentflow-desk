@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod comments;
+pub mod dead_write;
 pub mod design_values;
 pub mod diff;
 pub mod lexer;
@@ -18,6 +19,10 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::comments::collect_comment_findings;
+use crate::dead_write::{
+    DEAD_WRITE_BASELINE_PATH, DeadWriteFormat, DeadWriteMode, check_dead_write_baseline_diff,
+    check_dead_write_baseline_shrink_only, check_dead_writes,
+};
 use crate::diff::{
     DiffSource, FileStatus, content_matches_added_lines, load_diff_text, load_file_content,
     parse_unified_diff,
@@ -69,6 +74,10 @@ pub struct LintConfig {
     pub allow_legacy_ts: bool,
     pub check_pending_zero: bool,
     pub check_vertical_slice: bool,
+    pub check_dead_writes: bool,
+    pub dead_write_mode: DeadWriteMode,
+    pub dead_write_format: DeadWriteFormat,
+    pub dead_write_baseline: Option<String>,
 }
 
 pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
@@ -77,8 +86,9 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
         && !config.check_design_tokens
         && !config.check_repo_guards
         && !config.check_pending_zero
+        && !config.check_dead_writes
     {
-        return Err("specify one of --staged, --base <ref>, --diff <range>, --diff-file <path>, --check-manifests, --check-design-tokens, --check-repo-guards, or --check-pending-zero".to_string());
+        return Err("specify one of --staged, --base <ref>, --diff <range>, --diff-file <path>, --check-manifests, --check-design-tokens, --check-repo-guards, --check-pending-zero, or --check-dead-writes".to_string());
     }
 
     let mut violations = Vec::new();
@@ -108,6 +118,12 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
         }
         check_g1_pending_list(&file_diffs, &mut violations);
         check_g3_pending_diff(&file_diffs, &mut violations);
+        check_dead_write_baseline_shrink_only(
+            &config.repo_root,
+            &file_diffs,
+            source,
+            &mut violations,
+        )?;
         let loaded_files: Vec<(&crate::diff::FileDiff, Option<&str>)> = file_diffs
             .iter()
             .zip(contents.iter())
@@ -199,6 +215,34 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
         check_repo_guards(&guard_cfg, &mut violations)?;
     }
 
+    if config.check_dead_writes {
+        let baseline_rel = config
+            .dead_write_baseline
+            .as_deref()
+            .unwrap_or(DEAD_WRITE_BASELINE_PATH);
+        let base_ref = match &config.diff_source {
+            Some(DiffSource::Base(base)) => Some(base.as_str()),
+            Some(DiffSource::Staged) => Some("HEAD"),
+            _ => None,
+        };
+        let report = check_dead_writes(
+            &config.repo_root,
+            config.dead_write_mode,
+            baseline_rel,
+            base_ref,
+        )?;
+        match config.dead_write_format {
+            DeadWriteFormat::Json => println!("{}", report.render_json()),
+            DeadWriteFormat::Text if config.dead_write_mode == DeadWriteMode::Count => {
+                print!("{}", report.render_text());
+            }
+            DeadWriteFormat::Text => {}
+        }
+        if config.dead_write_mode == DeadWriteMode::Ratchet {
+            violations.extend(report.violations);
+        }
+    }
+
     finalize_violations(&mut violations);
     Ok(violations)
 }
@@ -232,6 +276,7 @@ pub fn lint_diff_text_with_files(
     check_unrun_tests_list_diff(&file_diffs, &mut violations);
     check_doc_refs_list_diff(&file_diffs, &mut violations);
     check_g1_pending_list(&file_diffs, &mut violations);
+    check_dead_write_baseline_diff(&file_diffs, &mut violations);
     check_g3_pending_diff(&file_diffs, &mut violations);
     let loaded_files: Vec<(&crate::diff::FileDiff, Option<&str>)> = file_diffs
         .iter()

@@ -286,7 +286,7 @@ run_stage_2() {
     exit 1
   fi
   local -a lint_args
-  lint_args=(--base "$BASE_REF" --check-manifests --check-design-tokens --check-pending-zero)
+  lint_args=(--base "$BASE_REF" --check-manifests --check-design-tokens --check-pending-zero --check-dead-writes --dead-write-mode ratchet)
   if [ "$ALLOW_LEGACY_TS" -eq 1 ]; then
     lint_args+=(--allow-legacy-ts)
   fi

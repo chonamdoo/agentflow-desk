@@ -3801,7 +3801,10 @@ fn check_adr_ci_stage2_runs_design_token_baseline_check() {
             "main",
             "--check-manifests",
             "--check-design-tokens",
-            "--check-pending-zero"
+            "--check-pending-zero",
+            "--check-dead-writes",
+            "--dead-write-mode",
+            "ratchet"
         ]
     );
 }
