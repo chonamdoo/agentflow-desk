@@ -4035,15 +4035,7 @@ pub(crate) fn bundled_price_models_for_provider(provider: &str) -> Vec<String> {
         }
         let m = (*model).to_string();
         if !out.contains(&m) {
-            out.push(m.clone());
-        }
-        if norm == "agy" {
-            for suffix in ["low", "medium", "high", "xhigh"] {
-                let combined = format!("{m}-{suffix}");
-                if !out.contains(&combined) {
-                    out.push(combined);
-                }
-            }
+            out.push(m);
         }
     }
     out

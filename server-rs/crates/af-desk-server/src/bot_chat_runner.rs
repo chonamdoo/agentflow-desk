@@ -7493,7 +7493,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_resolution_keeps_explicit_enabled_preferences_and_skips_disabled_providers() {
+    fn provider_resolution_keeps_explicit_enabled_preferences_and_refuses_disabled_providers() {
         let dir = std::env::temp_dir().join(format!("bot-provider-{}", uuid::Uuid::new_v4()));
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("database");

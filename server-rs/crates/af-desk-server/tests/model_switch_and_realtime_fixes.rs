@@ -148,7 +148,7 @@ async fn wait_for_turn_count_idle(port: u16, sid: &str, expected_turns: usize) -
 }
 
 #[tokio::test]
-async fn stale_codex_model_sanitized_and_unsupported_model_retried_without_pin() {
+async fn stale_codex_model_pin_is_kept_and_unsupported_model_fails_without_fallback_retry() {
     let root = unique_temp_dir("stale-and-unsupported-model");
     let lock_home = root.join("lock");
     let data_dir = root.join("data");
@@ -1460,7 +1460,7 @@ printf '%s\n' '{"type":"result","subtype":"success","session_id":"claude-q-1","r
 }
 
 #[tokio::test]
-async fn codex_default_model_unsupported_error_retries_with_fallback_model() {
+async fn codex_default_model_unsupported_error_fails_without_fallback_retry() {
     let root = std::env::temp_dir().join(format!("af-codex-fb-{}", uuid::Uuid::new_v4()));
     let lock_home = root.join("home");
     let data_dir = root.join("data");

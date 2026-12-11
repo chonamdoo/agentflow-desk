@@ -2747,12 +2747,11 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
         let shadow_bid = bid.clone();
         let shadow_rid = resolved_rid.clone();
         crate::policy_shadow::spawn_shadow_task("routine_dispatch", move || {
-            let (pref_harness, pref_model, pref_account, bot_paused) =
-                crate::policy_shadow::bot_requested_harness_and_model(&shadow_db, &shadow_bid);
-            let req_provider = pref_harness
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("claude");
+            let Ok((req_provider, pref_model, pref_account, bot_paused)) =
+                crate::policy_shadow::bot_requested_provider_target(&shadow_db, Some(&shadow_bid))
+            else {
+                return;
+            };
             let _ = crate::policy_shadow::evaluate_provider_site_shadow(
                 crate::policy_shadow::ProviderShadowParams {
                     db: &shadow_db,
@@ -2767,7 +2766,7 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                     },
                     scope_paused: bot_paused,
                     project_paused: false,
-                    requested_provider: req_provider,
+                    requested_provider: &req_provider,
                     requested_model: pref_model.as_deref(),
                     requested_account: pref_account.as_deref(),
                     account_ready: true,
@@ -2782,7 +2781,7 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                     actual: crate::policy_shadow::ActualExecution {
                         will_start: true,
                         deny_reason: None,
-                        provider: Some(req_provider.to_string()),
+                        provider: Some(req_provider.clone()),
                         model: pref_model.clone(),
                         account: pref_account.clone(),
                         autonomy: Some(af_protocol::policy::AutonomyLevel::ReadOnly),

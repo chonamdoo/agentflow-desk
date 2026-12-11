@@ -313,8 +313,8 @@ pub async fn wake_role<P: RoleWakePort + Sync>(
             .data_dir()
             .map(std::path::Path::to_path_buf)
             .ok_or_else(|| af_desk_db::DbError::Conflict {
-                code: "provider_disabled",
-                message: "Policy evaluation requires data directory.".to_string(),
+                code: "data_dir_unavailable",
+                message: "Desk data directory unavailable".to_string(),
             })?;
         let session = db.get_session(&gate_sid)?;
         let wake_settings = af_desk_db::read_settings_json(&data_dir);

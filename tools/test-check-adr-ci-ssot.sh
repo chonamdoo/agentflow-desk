@@ -40,7 +40,7 @@ TEST|server-rs/Cargo.toml|af-desk-server|flags:--lib+--+resolve_bot_turn_permiss
 TEST|server-rs/Cargo.toml|af-desk-tools|flags:
 TEST|server-rs/Cargo.toml|af-journey-runner|flags:--lib+--bins
 TEST|server-rs/Cargo.toml|af-protocol|flags:
-TEST|server-rs/Cargo.toml|af-desk-db|flags:--test+pm_swarm_db+--test+af_delegate_tool_gate+--test+project_brief_read+--test+dc4_conversation_refs
+TEST|server-rs/Cargo.toml|af-desk-db|flags:--test+pm_swarm_db+--test+af_delegate_tool_gate+--test+project_brief_read+--test+dc4_conversation_refs+--test+provider_allowlist_seed
 TEST|server-rs/Cargo.toml|af-tamper-verdict|flags:
 TEST|server-rs/Cargo.toml|af-arch-lint|flags:--test+execution_sites_policy_matrix
 TEST|server-rs/Cargo.toml|af-desk-server|flags:--test+g1_wiring_gate
@@ -128,6 +128,7 @@ node -e '
     [hasTarget(serverMeta, "af-desk-db", "af_delegate_tool_gate", "test"), "af-desk-db::af_delegate_tool_gate test"],
     [hasTarget(serverMeta, "af-desk-db", "project_brief_read", "test"), "af-desk-db::project_brief_read test"],
     [hasTarget(serverMeta, "af-desk-db", "dc4_conversation_refs", "test"), "af-desk-db::dc4_conversation_refs test"],
+    [hasTarget(serverMeta, "af-desk-db", "provider_allowlist_seed", "test"), "af-desk-db::provider_allowlist_seed test"],
     [hasTarget(serverMeta, "af-desk-server", "fix_rust_sessions_audit", "test"), "af-desk-server::fix_rust_sessions_audit test"],
     [hasPkg(serverMeta, "af-protocol"), "server-rs package af-protocol"],
     [hasPkg(serverMeta, "af-tamper-verdict"), "server-rs package af-tamper-verdict"],
@@ -495,7 +496,7 @@ for shell_bin in bash /bin/bash; do
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-journey-runner --lib --bins" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-protocol" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-db --test pm_swarm_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-db --test pm_swarm_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs --test provider_allowlist_seed" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-tamper-verdict" \
     "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- contract-parity-gate --repo-root $POS_BOX --base main" \
     "cargo:run --locked --manifest-path $POS_BOX/design/model/Cargo.toml --bin check_model_drift -- --repo-root $POS_BOX --strict" \

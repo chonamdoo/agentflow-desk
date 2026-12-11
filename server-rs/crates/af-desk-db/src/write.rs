@@ -675,10 +675,16 @@ impl DeskDb {
         })
     }
 
-    pub fn ensure_initial_provider_policy_seeded(&self, data_dir: &Path) -> Result<Value, DbError> {
+    pub fn ensure_initial_provider_policy_seeded(
+        &self,
+        data_dir: &Path,
+    ) -> Result<crate::settings::ProviderPolicySeed, DbError> {
         let current = try_read_settings_json(data_dir)?;
         if crate::settings::read_provider_allowlist(&current).is_some() {
-            return Ok(current);
+            return Ok(crate::settings::ProviderPolicySeed {
+                settings: current,
+                truncated: Vec::new(),
+            });
         }
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -693,16 +699,18 @@ impl DeskDb {
         provider: &str,
         account_id: &str,
         default_model: Option<&str>,
-    ) -> Result<(), DbError> {
+    ) -> Result<Vec<crate::settings::ProviderAllowlistTruncation>, DbError> {
         let lower_prov = provider.trim().to_ascii_lowercase();
         let norm_prov = crate::settings::normalize_provider_id(&lower_prov);
         let acct = account_id.trim();
         if !crate::settings::TRANSIT_PROVIDER_IDS.contains(&norm_prov) || acct.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let mut base = ensure_initial_provider_policy_seeded_on_conn(tx, data_dir)?;
+                let seed = ensure_initial_provider_policy_seeded_on_conn(tx, data_dir)?;
+                let mut truncated = seed.truncated;
+                let mut base = seed.settings;
                 let mut entries =
                     crate::settings::read_provider_allowlist(&base).unwrap_or_default();
                 let mut models =
@@ -717,22 +725,32 @@ impl DeskDb {
                 {
                     models.insert(acc_dm.to_string());
                 }
-                let mut changed = false;
+                let mut kept = 0usize;
+                let mut dropped = 0usize;
                 for model in models {
-                    if entries.len() >= crate::settings::PROVIDER_ALLOWLIST_MAX_ENTRIES {
-                        break;
-                    }
                     let entry = crate::settings::ProviderAllowlistEntry {
                         provider: norm_prov.to_string(),
                         model,
                         account: acct.to_string(),
                     };
-                    if !entries.contains(&entry) {
-                        entries.push(entry);
-                        changed = true;
+                    if entries.contains(&entry) {
+                        continue;
                     }
+                    if entries.len() >= crate::settings::PROVIDER_ALLOWLIST_MAX_ENTRIES {
+                        dropped += 1;
+                        continue;
+                    }
+                    entries.push(entry);
+                    kept += 1;
                 }
-                if changed {
+                if dropped > 0 {
+                    truncated.push(crate::settings::ProviderAllowlistTruncation {
+                        provider: norm_prov.to_string(),
+                        kept,
+                        dropped,
+                    });
+                }
+                if kept > 0 {
                     if !base.get("providers").is_some_and(Value::is_object) {
                         base["providers"] = json!({});
                     }
@@ -743,9 +761,9 @@ impl DeskDb {
                         providers.insert("allowlist".to_string(), val);
                     }
                     crate::settings::normalize_provider_policy_in_place(&mut base);
-                    write_atomic_json_file(&data_dir.join("settings.json"), &base, true)?;
+                    persist_settings_on_conn(tx, data_dir, &base)?;
                 }
-                Ok(())
+                Ok(truncated)
             })
         })
     }
@@ -4130,6 +4148,20 @@ fn collect_seed_models_and_accounts_on_conn(
             }
         }
     }
+    if let Ok(mut stmt) =
+        tx.prepare("SELECT value FROM desk_flags WHERE key LIKE 'bot_subagent_config:%'")
+        && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+    {
+        for raw in rows.flatten() {
+            if let Some(cfg) = crate::read_bots::parse_bot_subagent_config_str(Some(&raw)) {
+                for spec in &cfg.sub_agents {
+                    if let Some(model) = spec.model.as_deref() {
+                        add_model(&spec.harness, model);
+                    }
+                }
+            }
+        }
+    }
     if let Ok(mut stmt) = tx.prepare("SELECT action FROM automations")
         && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
     {
@@ -4181,36 +4213,41 @@ fn collect_seed_models_and_accounts_on_conn(
 fn ensure_initial_provider_policy_seeded_on_conn(
     tx: &Connection,
     data_dir: &Path,
-) -> Result<Value, DbError> {
+) -> Result<crate::settings::ProviderPolicySeed, DbError> {
     let mut base = try_read_settings_json(data_dir)?;
     if crate::settings::read_provider_allowlist(&base).is_some() {
-        return Ok(base);
+        return Ok(crate::settings::ProviderPolicySeed {
+            settings: base,
+            truncated: Vec::new(),
+        });
     }
     let disabled = disabled_providers_from_settings(&base);
     let (models_by_provider, accounts_by_provider) =
         collect_seed_models_and_accounts_on_conn(tx, data_dir, &base);
-    let mut allowlist = Vec::new();
+    let mut groups = Vec::new();
     for p in crate::settings::TRANSIT_PROVIDER_IDS {
         if crate::settings::is_provider_disabled(p, &disabled) {
             continue;
         }
-        let models = models_by_provider.get(*p);
-        let accounts = accounts_by_provider.get(*p);
-        if let (Some(ms), Some(accs)) = (models, accounts) {
-            for m in ms {
-                for a in accs {
-                    if allowlist.len() >= crate::settings::PROVIDER_ALLOWLIST_MAX_ENTRIES {
-                        break;
-                    }
-                    allowlist.push(crate::settings::ProviderAllowlistEntry {
-                        provider: (*p).to_string(),
-                        model: m.clone(),
-                        account: a.clone(),
-                    });
-                }
-            }
+        if let (Some(ms), Some(accs)) = (models_by_provider.get(*p), accounts_by_provider.get(*p)) {
+            let entries = ms
+                .iter()
+                .flat_map(|m| {
+                    accs.iter()
+                        .map(move |a| crate::settings::ProviderAllowlistEntry {
+                            provider: (*p).to_string(),
+                            model: m.clone(),
+                            account: a.clone(),
+                        })
+                })
+                .collect();
+            groups.push(((*p).to_string(), entries));
         }
     }
+    let (allowlist, truncated) = crate::settings::fair_share_provider_allowlist(
+        groups,
+        crate::settings::PROVIDER_ALLOWLIST_MAX_ENTRIES,
+    );
     if !base.get("providers").is_some_and(Value::is_object) {
         base["providers"] = json!({});
     }
@@ -4220,8 +4257,11 @@ fn ensure_initial_provider_policy_seeded_on_conn(
         providers.insert("allowlist".to_string(), val);
     }
     crate::settings::normalize_provider_policy_in_place(&mut base);
-    write_atomic_json_file(&data_dir.join("settings.json"), &base, true)?;
-    Ok(base)
+    persist_settings_on_conn(tx, data_dir, &base)?;
+    Ok(crate::settings::ProviderPolicySeed {
+        settings: base,
+        truncated,
+    })
 }
 
 fn apply_settings_patch_on_conn(

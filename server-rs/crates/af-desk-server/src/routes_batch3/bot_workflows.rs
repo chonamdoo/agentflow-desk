@@ -198,12 +198,11 @@ pub async fn handle_bot_workflows_subroute(
         let shadow_data_dir = ctx.data_dir.to_path_buf();
         let shadow_host_mode = ctx.host_state.current_mode();
         crate::policy_shadow::spawn_shadow_task("workflow_step_start", move || {
-            let (pref_harness, pref_model, pref_account, bot_paused) =
-                crate::policy_shadow::bot_requested_harness_and_model(&shadow_db, &shadow_bid);
-            let req_provider = pref_harness
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("claude");
+            let Ok((req_provider, pref_model, pref_account, bot_paused)) =
+                crate::policy_shadow::bot_requested_provider_target(&shadow_db, Some(&shadow_bid))
+            else {
+                return;
+            };
             let actual_estop = shadow_db.is_estop_active().unwrap_or(false);
             let _ = crate::policy_shadow::evaluate_provider_site_shadow(
                 crate::policy_shadow::ProviderShadowParams {
@@ -219,7 +218,7 @@ pub async fn handle_bot_workflows_subroute(
                     },
                     scope_paused: bot_paused,
                     project_paused: false,
-                    requested_provider: req_provider,
+                    requested_provider: &req_provider,
                     requested_model: pref_model.as_deref(),
                     requested_account: pref_account.as_deref(),
                     account_ready: true,
@@ -234,7 +233,7 @@ pub async fn handle_bot_workflows_subroute(
                     actual: crate::policy_shadow::ActualExecution {
                         will_start: !actual_estop,
                         deny_reason: actual_estop.then(|| "estop_active".to_string()),
-                        provider: Some(req_provider.to_string()),
+                        provider: Some(req_provider.clone()),
                         model: pref_model.clone(),
                         account: pref_account.clone(),
                         autonomy: Some(af_protocol::policy::AutonomyLevel::ReadOnly),
@@ -327,19 +326,8 @@ pub async fn handle_workflow_handoff_complete(
     let stop_check = run_db(ctx.db, move |db| {
         let bot_id = db.get_workflow_run_bot_id(&rid_stop).ok().flatten();
         let settings_adv = af_desk_db::read_settings_json(&data_dir_adv);
-        let (req_provider, pref_model, pref_account, bot_paused) = match bot_id.as_deref() {
-            Some(bid) => {
-                let paused = crate::policy_shadow::is_bot_scope_paused(db, bid);
-                let (p, m, a) = crate::bot_chat_runner::resolve_bot_provider_target(db, bid)?;
-                (p, m, a, paused)
-            }
-            None => (
-                crate::policy_shadow::read_default_provider_from_settings(&settings_adv),
-                None,
-                None,
-                false,
-            ),
-        };
+        let (req_provider, pref_model, pref_account, bot_paused) =
+            crate::policy_shadow::bot_requested_provider_target(db, bot_id.as_deref())?;
         let wf_autonomy = crate::policy_shadow::autonomy_input_for_kind(
             crate::policy_shadow::ExecutionAutonomyKind::WorkflowStep,
             &settings_adv,
@@ -382,14 +370,11 @@ pub async fn handle_workflow_handoff_complete(
             .get_workflow_run_bot_id(&shadow_rid)
             .ok()
             .flatten();
-        let (pref_harness, pref_model, pref_account, bot_paused) = match bot_id.as_deref() {
-            Some(bid) => crate::policy_shadow::bot_requested_harness_and_model(&shadow_db, bid),
-            None => (None, None, None, false),
+        let Ok((req_provider, pref_model, pref_account, bot_paused)) =
+            crate::policy_shadow::bot_requested_provider_target(&shadow_db, bot_id.as_deref())
+        else {
+            return;
         };
-        let req_provider = pref_harness
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("claude");
         let actual_estop = shadow_db.is_estop_active().unwrap_or(false);
         let _ = crate::policy_shadow::evaluate_provider_site_shadow(
             crate::policy_shadow::ProviderShadowParams {
@@ -405,7 +390,7 @@ pub async fn handle_workflow_handoff_complete(
                 },
                 scope_paused: bot_paused,
                 project_paused: false,
-                requested_provider: req_provider,
+                requested_provider: &req_provider,
                 requested_model: pref_model.as_deref(),
                 requested_account: pref_account.as_deref(),
                 account_ready: true,
@@ -420,7 +405,7 @@ pub async fn handle_workflow_handoff_complete(
                 actual: crate::policy_shadow::ActualExecution {
                     will_start: !actual_estop,
                     deny_reason: actual_estop.then(|| "estop_active".to_string()),
-                    provider: Some(req_provider.to_string()),
+                    provider: Some(req_provider.clone()),
                     model: pref_model.clone(),
                     account: pref_account.clone(),
                     autonomy: Some(af_protocol::policy::AutonomyLevel::ReadOnly),

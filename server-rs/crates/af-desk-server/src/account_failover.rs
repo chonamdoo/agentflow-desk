@@ -413,7 +413,7 @@ fn active_model_limit_resets_at(
 
 pub fn select_next_fallback_model(req: &ModelDowngradeRequest<'_>) -> ModelDowngradeOutcome {
     let norm = norm_provider(req.provider);
-    if !req.settings.is_auto_downgrade_model_enabled(&norm) {
+    if !req.settings.is_auto_downgrade_model_enabled() {
         return ModelDowngradeOutcome::OptInDisabled;
     }
     let Some(policy) = req

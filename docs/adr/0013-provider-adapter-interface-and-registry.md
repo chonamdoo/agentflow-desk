@@ -129,7 +129,7 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 1. **`Box<dyn ProviderAdapter>` 런타임 동적 디스패치**: 연관 타입(`PermissionMapping::Plan`)을 직접 반환하기 어렵고, `ProviderAdapter::DESCRIPTOR`를 정적 상수로 컴파일 타임 검증하거나 `SupportedProvider::ALL`을 제로 코스트 배열로 순회하는 이점을 잃는다.
 2. **무작위 JS 플러그인 / 동적 매니페스트 로드**: 런타임에 임의 JS 모듈이나 JSON 플러그인을 읽어 프로바이더를 등록하면, 미검증 인자 조합·권한 승격(`--full-auto` 혼입)·PGID 회수 누락·ADR-0012 비대화식 거절 불변식을 컴파일러나 정적 적합성 테스트로 검증할 수 없어 보안·안정성 경계를 훼손한다. 따라서 서버 측 정적 레지스트리만 허용한다.
 3. **문자열 ID 유지 + 린트만 추가**: 오타와 누락을 빌드 타임에 막지 못하고, 호출부마다 정규화·표시명·기능 플래그 변환을 반복해야 한다.
-4. **`strum` 등 외부 파생 매크로 추가**: 약 67줄의 `supported_providers!` 매크로(`providers/mod.rs:29-95`)로 `SupportedProvider`, `ALL`, `ordinal`과 5종 어댑터 위임 메서드(`descriptor`, `launch`, `probe_setup`, `discover_models`, `probe_quota`)를 0 의존성으로 생성하고(`from_id`, `auto_fallback_ids`, `by_config_root`는 매크로 밖 `impl SupportedProvider`에 배치), 불필요한 외부 크레이트 의존성을 늘리지 않는다.
+4. **`strum` 등 외부 파생 매크로 추가**: 약 67줄의 `supported_providers!` 매크로(`providers/mod.rs:29-95`)로 `SupportedProvider`, `ALL`, `ordinal`과 5종 어댑터 위임 메서드(`descriptor`, `launch`, `probe_setup`, `discover_models`, `probe_quota`)를 0 의존성으로 생성하고(`from_id`, `by_config_root`는 매크로 밖 `impl SupportedProvider`에 배치), 불필요한 외부 크레이트 의존성을 늘리지 않는다.
 5. **`SupportedProvider`를 `desk-protocol` 공용 크레이트로 이동**: GPUI가 서버 내부 enum을 직접 의존하면 서버가 소유한 드라이버/실행 정책과 와이어 계약이 결합된다. GPUI는 `/api/snapshot`의 `ProviderDescriptorDto`만 소비하는 편이 결합도가 낮다.
 
 ## 부록 A. 4번째 프로바이더 추가 체크리스트

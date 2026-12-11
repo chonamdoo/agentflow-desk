@@ -181,7 +181,7 @@ STAGE10_CARGO_TEST_SPECS=(
   "$DESK_TOOLS_PKG|"
   "$JOURNEY_RUNNER_PKG|--lib --bins"
   "$PROTOCOL_PKG|"
-  "af-desk-db|--test pm_swarm_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs"
+  "af-desk-db|--test pm_swarm_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs --test provider_allowlist_seed"
   "af-tamper-verdict|"
   "af-arch-lint|--test execution_sites_policy_matrix"
 )

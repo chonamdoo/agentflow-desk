@@ -2845,7 +2845,7 @@ pub fn cancel_active_turn(state: &Batch3State, session_id: &str) {
 
 pub fn cancel_non_af_active_turns_on_estop(
     state: &Batch3State,
-) -> (Vec<String>, Vec<oneshot::Receiver<()>>) {
+) -> (Vec<String>, Vec<(String, oneshot::Receiver<()>)>) {
     let mut cancelled_ids = Vec::new();
     let mut af_bound_ids = std::collections::HashSet::new();
     let mut senders = Vec::new();
@@ -2865,7 +2865,7 @@ pub fn cancel_non_af_active_turns_on_estop(
                     if let Some(handle) = guard.remove(&sid) {
                         senders.push(handle.cancel_tx);
                         if let Some(done_rx) = handle.done_rx {
-                            done_waiters.push(done_rx);
+                            done_waiters.push((sid.clone(), done_rx));
                         }
                         cancelled_ids.push(sid);
                     }
@@ -6927,9 +6927,12 @@ pub fn spawn_session_turn_with_provenance(
         let policy_session = session.clone();
         let policy_provider = provider.id().to_string();
         let initial_policy = run_db(&db, move |d| {
-            let settings = d
-                .ensure_initial_provider_policy_seeded(&policy_data_dir)
-                .unwrap_or_else(|_| read_settings_json(&policy_data_dir));
+            let settings = crate::policy_shadow::seed_provider_policy_logged(
+                d,
+                &policy_data_dir,
+                "session_turn",
+            )
+            .unwrap_or_else(|| read_settings_json(&policy_data_dir));
             let raw = resolve_raw_session_autonomy_on_db(d, &settings, &policy_session);
             let autonomy_input = crate::policy_shadow::build_session_autonomy_input(
                 d,

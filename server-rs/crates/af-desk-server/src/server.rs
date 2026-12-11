@@ -463,7 +463,7 @@ impl ServerState {
                     let _ = opened.reconcile_orphaned_bot_messages_on_boot()?;
                     let _ = opened.reconcile_orphaned_rooms_on_boot()?;
                     let _ = opened.revoke_all_session_work_items_tokens()?;
-                    let _ = opened.ensure_initial_provider_policy_seeded(dir);
+                    crate::policy_shadow::seed_provider_policy_logged(&opened, dir, "boot");
                     crate::work_items::cleanup_stale_session_work_items_mcp_files(dir);
                     crate::mcp_marketplace_runtime::cleanup_stale_external_mcp_files(dir);
                     if config.host_mode == HostMode::Normal
