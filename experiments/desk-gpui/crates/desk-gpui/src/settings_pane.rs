@@ -5356,7 +5356,7 @@ impl SettingsPane {
                         .child(group.title_ko()),
                 );
             for entry in SHORTCUT_ENTRIES.iter().filter(|e| e.group == group) {
-                let formatted = if matches!(entry.key, "Enter" | "Shift+Enter" | "/" | "?") {
+                let formatted = if entry.binding_keystroke.is_none() {
                     entry.key.to_string()
                 } else {
                     format_shortcut_for_os(self.shortcuts_preview_mac, entry.mods, entry.key)

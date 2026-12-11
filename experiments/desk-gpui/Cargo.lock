@@ -1431,6 +1431,7 @@ dependencies = [
  "async-channel 2.5.0",
  "chrono",
  "clap",
+ "desk-gpui",
  "desk-protocol",
  "gpui",
  "image",

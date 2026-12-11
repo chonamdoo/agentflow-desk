@@ -1,16 +1,3 @@
-#![forbid(unsafe_code)]
-
-#[path = "../src/channels_ops_view.rs"]
-mod channels_ops_view;
-#[path = "../src/composer.rs"]
-mod composer;
-#[path = "../src/icons.rs"]
-mod icons;
-#[path = "../src/ime.rs"]
-mod ime;
-#[path = "../src/theme.rs"]
-mod theme;
-
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -399,7 +386,7 @@ impl Render for JourneyRoot {
     }
 }
 
-fn main() {
+pub fn run() {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

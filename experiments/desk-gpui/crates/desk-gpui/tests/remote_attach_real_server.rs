@@ -1,27 +1,3 @@
-#![forbid(unsafe_code)]
-
-#[path = "../src/main.rs"]
-mod desk_app_bin;
-
-pub(crate) use desk_app_bin::{
-    CenterMode, ConfirmedSessionModelPatch, EmptyProjectSessionFallback, PendingDeleteConfirm,
-    ProjectOverview, ProjectSelectionTarget, ProjectTaskItem, SessionModelMeta, add_account_modal,
-    add_bot_modal, add_project_modal, agent_config_pane, apply_session_model_patch_confirmed,
-    apply_session_model_patch_failed, automations_pane, backend, banners, bench, bot_avatars,
-    bot_genui_skills_view, bot_import_views, bots_pane, build_delete_confirm_copy,
-    build_sidebar_project_items, channels_ops_view, cli, composer, connect_wizard_modal,
-    connections_pane, diff_pane, evidence_decision_card, factory_incidents_pane, failover_toast,
-    features, genui_view, global_search_modal, health_studio, home_start_fresh_button_label, icons,
-    ime, inbox_pane, is_active_turn_status, mcp_install_modal, mcp_marketplace_pane, media_preview,
-    mobile_pairing_view, model_picker, new_session_modal, next_session_for_project,
-    normalize_session_provider_id, provider_accounts_view, remote_attach, reports_pane,
-    resolve_active_session_selection, resolve_empty_project_session_fallback,
-    resolve_project_selection_target, resolve_session_model_patch, routine_modal, schedule_pane,
-    selectable_text, server_host, settings_pane, setup_view,
-    should_enter_workspace_empty_on_project_remove, studios_think_pane, surface_state, task_pane,
-    theme, thread_pane, ui_components, workbench_git_pane, working_card, workspace_empty_subtitle,
-};
-
 use std::cell::RefCell;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -45,18 +21,18 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use desk_app_bin::backend::{BackendController, ConnectionMode};
-use desk_app_bin::banners::render_remote_attach_card;
-use desk_app_bin::bench::BenchTracker;
-use desk_app_bin::cli::Args;
-use desk_app_bin::icons::DeskAssets;
-use desk_app_bin::remote_attach::{
+use crate::backend::{BackendController, ConnectionMode};
+use crate::banners::render_remote_attach_card;
+use crate::bench::BenchTracker;
+use crate::cli::Args;
+use crate::icons::DeskAssets;
+use crate::remote_attach::{
     RemoteAttachFailureStage, RemoteAttachProgress, RemoteAttachStepState, StartupBootstrapOutcome,
     resolve_startup_with_autostart,
 };
-use desk_app_bin::theme::{ThemeMode, ThemePalette};
-use desk_app_bin::ui_components::render_modal_scrim;
-use desk_app_bin::{DeskApp, build_app_keybindings};
+use crate::theme::{ThemeMode, ThemePalette};
+use crate::ui_components::render_modal_scrim;
+use crate::{DeskApp, build_app_keybindings};
 
 const TOKEN: &str = "g64-g65-remote-attach-e2e-token-0123456789abcdef";
 const INSTANCE_ID: &str = "inst-real-remote-e2e";
@@ -397,8 +373,7 @@ async fn wait_for_progress_predicate(
     }
 }
 
-fn main() {
-    let _main_fn: fn() -> anyhow::Result<()> = desk_app_bin::main;
+pub fn run() {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -418,8 +393,8 @@ fn main() {
     let tmp_guard = Arc::new(Mutex::new(Some(TempDirGuard(root.clone()))));
 
     let attach_port = reserve_free_port();
-    let server_bin = desk_app_bin::test_server_bin::af_desk_server_bin();
-    let migrations_dir = desk_app_bin::test_server_bin::migrations_dir();
+    let server_bin = crate::test_server_bin::af_desk_server_bin();
+    let migrations_dir = crate::test_server_bin::migrations_dir();
     let mut child = Command::new(&server_bin)
         .args([
             "--host",
@@ -534,7 +509,7 @@ fn main() {
         &empty_dest_args,
         Some(ui_tx.clone()),
         |_| {},
-        move || -> anyhow::Result<desk_app_bin::backend::ResolvedConnection> {
+        move || -> anyhow::Result<crate::backend::ResolvedConnection> {
             calls_ref.fetch_add(1, Ordering::SeqCst);
             anyhow::bail!("unexpected local autostart");
         },

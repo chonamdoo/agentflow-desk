@@ -1,9 +1,5 @@
-#![forbid(unsafe_code)]
-
-#[path = "../src/features/workflows/review_slots_panel.rs"]
-mod review_slots_panel;
-#[path = "../src/theme.rs"]
-mod theme;
+use crate::features::workflows::review_slots_panel;
+use crate::theme;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -310,7 +306,7 @@ impl Render for ProbeRoot {
     }
 }
 
-fn main() {
+pub fn run() {
     run_state_unit_checks();
     Application::new().run(move |cx: &mut App| {
         let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));

@@ -1,29 +1,3 @@
-#![forbid(unsafe_code)]
-
-#[path = "../src/main.rs"]
-mod desk_app_bin;
-
-pub(crate) use desk_app_bin::bot_chat_msg_to_view;
-pub(crate) use desk_app_bin::{
-    CenterMode, ConfirmedSessionModelPatch, DeskApp, EmptyProjectSessionFallback,
-    PendingDeleteConfirm, ProjectOverview, ProjectSelectionTarget, ProjectTaskItem,
-    SessionModelMeta, add_account_modal, add_bot_modal, add_project_modal, agent_config_pane,
-    apply_session_model_patch_confirmed, apply_session_model_patch_failed, automations_pane,
-    backend, banners, bench, bot_avatars, bot_genui_skills_view, bot_import_views, bots_pane,
-    build_delete_confirm_copy, build_sidebar_project_items, channels_ops_view, cli, composer,
-    connect_wizard_modal, connections_pane, diff_pane, evidence_decision_card,
-    factory_incidents_pane, failover_toast, features, genui_view, global_search_modal,
-    health_studio, home_start_fresh_button_label, icons, ime, inbox_pane, is_active_turn_status,
-    mcp_install_modal, mcp_marketplace_pane, media_preview, mobile_pairing_view, model_picker,
-    new_session_modal, next_session_for_project, normalize_session_provider_id,
-    provider_accounts_view, remote_attach, reports_pane, resolve_active_session_selection,
-    resolve_empty_project_session_fallback, resolve_project_selection_target,
-    resolve_session_model_patch, routine_modal, schedule_pane, selectable_text, server_host,
-    settings_pane, setup_view, should_enter_workspace_empty_on_project_remove, studios_think_pane,
-    surface_state, task_pane, theme, thread_pane, ui_components, workbench_git_pane, working_card,
-    workspace_empty_subtitle,
-};
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
@@ -260,16 +234,25 @@ fn dc4_snapshot(probes: &Dc4Probes) -> Vec<(String, gpui::Bounds<gpui::Pixels>)>
         .collect()
 }
 
+struct ConversationPage<'a> {
+    bot_id: &'a str,
+    conversation_id: Option<String>,
+    messages: Vec<crate::bots_pane::BotChatMessageView>,
+    blocks: Vec<desk_protocol::GenUiBlock>,
+}
+
 fn dc4_render_conversation(
     any_win: AnyWindowHandle,
     cx: &mut App,
     pane: &Entity<BotsPane>,
     probes: &Dc4Probes,
     bots: &[BotListItemView],
-    bot_id: &str,
-    conversation_id: Option<String>,
-    messages: Vec<crate::bots_pane::BotChatMessageView>,
-    blocks: Vec<desk_protocol::GenUiBlock>,
+    ConversationPage {
+        bot_id,
+        conversation_id,
+        messages,
+        blocks,
+    }: ConversationPage<'_>,
 ) -> Vec<(String, gpui::Bounds<gpui::Pixels>)> {
     probes.0.lock().expect("layout probe").clear();
     probes.1.lock().expect("genui probe").clear();
@@ -311,10 +294,10 @@ fn start_isolated_server(
     af_bin: &Path,
     token: &str,
 ) -> (String, ChildGuard) {
-    let bin = desk_app_bin::test_server_bin::af_desk_server_bin();
+    let bin = crate::test_server_bin::af_desk_server_bin();
     let lock_dir = root.join("lock");
     std::fs::create_dir_all(&lock_dir).expect("lock_dir");
-    let migrations_dir = desk_app_bin::test_server_bin::migrations_dir();
+    let migrations_dir = crate::test_server_bin::migrations_dir();
     let path_env = format!(
         "{}:{}",
         bin_dir.display(),
@@ -461,7 +444,7 @@ fn test_callbacks(dispatched: Arc<Mutex<Vec<(String, String)>>>) -> BotsPaneCall
     }
 }
 
-fn main() {
+pub fn run() {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -757,10 +740,12 @@ fn main() {
                 &pane,
                 &probes,
                 &all_bot_views,
-                &conv.bot_id,
-                conv.conversation_id.clone(),
-                views,
-                conv.genui_blocks.clone(),
+                ConversationPage {
+                    bot_id: &conv.bot_id,
+                    conversation_id: conv.conversation_id.clone(),
+                    messages: views,
+                    blocks: conv.genui_blocks.clone(),
+                },
             );
             let key_names: Vec<&str> = keys.iter().map(|(k, _)| k.as_str()).collect();
             assert!(
@@ -814,10 +799,12 @@ fn main() {
             &pane,
             &probes,
             &all_bot_views,
-            &host_bot_id,
-            None,
-            Vec::new(),
-            host_blocks,
+            ConversationPage {
+                bot_id: &host_bot_id,
+                conversation_id: None,
+                messages: Vec::new(),
+                blocks: host_blocks,
+            },
         );
         let host_names: Vec<&str> = host_keys.iter().map(|(k, _)| k.as_str()).collect();
         let host_notice_key = crate::evidence_decision_card::evidence_notice_probe_key(

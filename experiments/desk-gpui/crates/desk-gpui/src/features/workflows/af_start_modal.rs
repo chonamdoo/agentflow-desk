@@ -1,7 +1,8 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use desk_protocol::{
     AfCompositionItem, AfCompositionListResponse, AfCompositionSource, AfStartRunOutcome,
@@ -33,7 +34,7 @@ use super::review_slots_panel::render_preflight_banner;
 actions!(desk_af_start_modal, [AfStartModalPaste]);
 
 pub type AfStartClickHandler = Rc<dyn Fn(&mut Window, &mut App)>;
-pub type AfStartClickProbe = Arc<Mutex<HashMap<&'static str, AfStartClickHandler>>>;
+pub type AfStartClickProbe = Rc<RefCell<HashMap<&'static str, AfStartClickHandler>>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum AfStartProviderChoice {
@@ -1219,10 +1220,10 @@ impl Render for AfStartTaskModal {
                     }
                     StartRefusalActionKind::None => {}
                 });
-                if let Some(probe) = &self.click_probe
-                    && let Ok(mut map) = probe.lock()
-                {
-                    map.insert("af-start-refusal-action", Rc::clone(&refusal_click));
+                if let Some(probe) = &self.click_probe {
+                    probe
+                        .borrow_mut()
+                        .insert("af-start-refusal-action", Rc::clone(&refusal_click));
                 }
                 box_el = box_el.child(
                     div()
@@ -2059,10 +2060,8 @@ impl Render for AfStartTaskModal {
                     .child({
                         let cancel_click: AfStartClickHandler =
                             Rc::new(move |_, _| on_close_footer());
-                        if let Some(probe) = &self.click_probe
-                            && let Ok(mut map) = probe.lock()
-                        {
-                            map.insert("af-start-cancel", Rc::clone(&cancel_click));
+                        if let Some(probe) = &self.click_probe {
+                            probe.borrow_mut().insert("af-start-cancel", Rc::clone(&cancel_click));
                         }
                         div()
                             .id("af-start-cancel")
@@ -2088,10 +2087,8 @@ impl Render for AfStartTaskModal {
                                 this.submit(cx);
                             });
                         });
-                        if let Some(probe) = &self.click_probe
-                            && let Ok(mut map) = probe.lock()
-                        {
-                            map.insert("af-start-submit", Rc::clone(&submit_click));
+                        if let Some(probe) = &self.click_probe {
+                            probe.borrow_mut().insert("af-start-submit", Rc::clone(&submit_click));
                         }
                         div()
                             .id("af-start-submit")

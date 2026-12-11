@@ -70,10 +70,9 @@ use crate::media_preview::{
     render_chat_image_gallery, render_chat_loopback_links,
 };
 use crate::model_picker::{
-    ModelSelection, PickerProvider, effort_label_ko, format_picker_trigger_label,
-    normalize_selection, render_model_picker_anchored_overlay,
-    render_model_picker_fallback_overlay, render_model_picker_popover_with_connect,
-    render_model_picker_trigger,
+    ModelPickerHandlers, ModelPickerPopover, ModelSelection, PickerProvider, effort_label_ko,
+    format_picker_trigger_label, normalize_selection, render_model_picker_anchored_overlay,
+    render_model_picker_fallback_overlay, render_model_picker_popover, render_model_picker_trigger,
 };
 use crate::selectable_text::{
     ChatTextSelection, ContextMenuTarget, SelectableLinkClickHandler, SelectableText,
@@ -2392,6 +2391,15 @@ pub fn remove_bot_from_roster(
     was_selected
 }
 
+type RunBotPromptHandler = Arc<dyn Fn(String, String, Option<bool>) + Send + Sync>;
+type RunBotPromptWithAttachmentsHandler =
+    Arc<dyn Fn(String, String, Option<bool>, Vec<ComposerAttachment>) + Send + Sync>;
+type StopBotConversationHandler = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
+type RoomSendWithAttachmentsHandler =
+    Arc<dyn Fn(String, SendRoomMessageRequest, Vec<ComposerAttachment>) + Send + Sync>;
+type UpgradeBotInstructionsHandler = Arc<dyn Fn(Vec<(String, String)>) + Send + Sync>;
+type BotFileUploadHandler = Arc<dyn Fn(String, String, String) + Send + Sync>;
+
 pub type RoomSendOptionsHandler = Arc<dyn Fn(String, SendRoomMessageRequest) + Send + Sync>;
 pub type RoomHaltBotHandler = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
 
@@ -2536,26 +2544,23 @@ pub struct BotsPane {
     pub on_computer_stop: Option<Arc<dyn Fn(String) + Send + Sync>>,
     computer_sessions_by_bot: HashMap<String, ActiveComputerSessionDto>,
     computer_action_in_flight: bool,
-    pub on_run_prompt_with_deep_drill:
-        Option<Arc<dyn Fn(String, String, Option<bool>) + Send + Sync>>,
-    pub on_run_prompt_with_attachments:
-        Option<Arc<dyn Fn(String, String, Option<bool>, Vec<ComposerAttachment>) + Send + Sync>>,
+    pub on_run_prompt_with_deep_drill: Option<RunBotPromptHandler>,
+    pub on_run_prompt_with_attachments: Option<RunBotPromptWithAttachmentsHandler>,
     pub on_set_write_mode: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
-    pub on_stop_bot_conversation: Option<Arc<dyn Fn(String, Option<String>) + Send + Sync>>,
+    pub on_stop_bot_conversation: Option<StopBotConversationHandler>,
     bot_deep_drill_overrides: HashMap<String, bool>,
     room_deep_drill_by_room: HashMap<String, bool>,
     pub on_send_room_message_options: Option<RoomSendOptionsHandler>,
-    pub on_send_room_message_with_attachments:
-        Option<Arc<dyn Fn(String, SendRoomMessageRequest, Vec<ComposerAttachment>) + Send + Sync>>,
+    pub on_send_room_message_with_attachments: Option<RoomSendWithAttachmentsHandler>,
     pub on_halt_room_bot: Option<RoomHaltBotHandler>,
     pub on_commit_room_card: Option<RoomActionProposalClickHandler>,
     pub on_load_bot_messages_page: Option<LoadBotMessagesPageHandler>,
     pub on_load_room_messages_page: Option<LoadRoomMessagesPageHandler>,
     pub on_load_tool_output_blob: Option<LoadToolOutputBlobHandler>,
-    pub on_upgrade_bot_instructions: Option<Arc<dyn Fn(Vec<(String, String)>) + Send + Sync>>,
-    pub on_import_bot_skill_zip: Option<Arc<dyn Fn(String, String, String) + Send + Sync>>,
+    pub on_upgrade_bot_instructions: Option<UpgradeBotInstructionsHandler>,
+    pub on_import_bot_skill_zip: Option<BotFileUploadHandler>,
     pub on_unpin_bot_skill: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
-    pub on_upload_bot_tone: Option<Arc<dyn Fn(String, String, String) + Send + Sync>>,
+    pub on_upload_bot_tone: Option<BotFileUploadHandler>,
     pub on_remove_bot_tone: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_open_room_workspace: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub workspace_root: Option<PathBuf>,
@@ -6007,34 +6012,38 @@ impl BotsPane {
                 Arc::new(move |pid, _, _| cb(pid));
             handler
         });
-        render_model_picker_popover_with_connect(
-            "bots-model-popover",
-            &self.picker_providers,
-            current_sel.as_ref(),
-            self.model_picker_tab_provider.as_deref(),
-            false,
-            false,
-            palette,
-            self.model_picker_trigger_bounds.clone(),
-            Arc::new(move |pid, _, app| {
-                pane_for_tab.update(app, |this, cx| {
-                    this.switch_model_picker_tab(pid, cx);
-                });
-            }),
-            Arc::new(move |sel, _, app| {
-                let bid = bid_pick.clone();
-                pane_for_pick.update(app, |this, cx| {
-                    this.select_bot_model(&bid, sel, cx);
-                });
-            }),
-            Arc::new(move |_, app| {
-                pane_for_close.update(app, |this, cx| {
-                    this.close_model_picker(cx);
-                });
-            }),
-            on_refresh,
-            on_connect,
-            Some(&self.auth_needed_providers),
+        render_model_picker_popover(
+            ModelPickerPopover {
+                id_prefix: "bots-model-popover",
+                providers: &self.picker_providers,
+                selection: current_sel.as_ref(),
+                active_tab_provider: self.model_picker_tab_provider.as_deref(),
+                lock_provider_for_session: false,
+                show_effort: false,
+                palette,
+                trigger_bounds: self.model_picker_trigger_bounds.clone(),
+                auth_needed_providers: Some(&self.auth_needed_providers),
+            },
+            ModelPickerHandlers {
+                on_switch_tab: Arc::new(move |pid, _, app| {
+                    pane_for_tab.update(app, |this, cx| {
+                        this.switch_model_picker_tab(pid, cx);
+                    });
+                }),
+                on_select: Arc::new(move |sel, _, app| {
+                    let bid = bid_pick.clone();
+                    pane_for_pick.update(app, |this, cx| {
+                        this.select_bot_model(&bid, sel, cx);
+                    });
+                }),
+                on_close: Arc::new(move |_, app| {
+                    pane_for_close.update(app, |this, cx| {
+                        this.close_model_picker(cx);
+                    });
+                }),
+                on_refresh,
+                on_connect,
+            },
         )
     }
 
@@ -11083,7 +11092,7 @@ impl BotsPane {
         }
 
         let quick_reply_bot_id = (!is_user)
-            .then(|| msg.sender_bot_id.as_deref())
+            .then_some(msg.sender_bot_id.as_deref())
             .flatten()
             .filter(|bid| room.member_bot_ids().iter().any(|m| m == bid))
             .map(str::to_string);
@@ -24156,8 +24165,11 @@ mod tests {
         assert!(should_replace_bot_view_message(&long_rev1, &short_rev2));
         assert!(!should_replace_bot_view_message(&short_rev2, &long_rev1));
 
-        let (merged_forward, _) =
-            merge_bot_view_messages_page(&[long_rev1.clone()], &[short_rev2.clone()], false);
+        let (merged_forward, _) = merge_bot_view_messages_page(
+            std::slice::from_ref(&long_rev1),
+            std::slice::from_ref(&short_rev2),
+            false,
+        );
         assert_eq!(merged_forward[0].content, "짧은 최종 요약");
         assert_eq!(merged_forward[0].content_revision, Some(2));
         assert_eq!(merged_forward[0].phase, BotMessagePhase::Done);
@@ -25099,8 +25111,10 @@ mod tests {
             vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
         );
         let mut kept_list = Vec::new();
-        let (added_kept, errs_kept) =
-            crate::composer::add_composer_clipboard_images(&mut kept_list, &[png.clone()]);
+        let (added_kept, errs_kept) = crate::composer::add_composer_clipboard_images(
+            &mut kept_list,
+            std::slice::from_ref(&png),
+        );
         assert_eq!(added_kept, 1);
         assert!(errs_kept.is_empty());
 

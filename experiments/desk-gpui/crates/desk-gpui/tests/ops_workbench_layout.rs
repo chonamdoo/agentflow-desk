@@ -1,26 +1,4 @@
-#![forbid(unsafe_code)]
-#![allow(dead_code, unused_imports)]
-
-#[path = "../src/automations_pane.rs"]
-mod automations_pane;
-#[path = "../src/bot_avatars.rs"]
-mod bot_avatars;
-#[path = "../src/composer.rs"]
-mod composer;
-#[path = "../src/factory_incidents_pane.rs"]
-mod factory_incidents_pane;
-#[path = "../src/icons.rs"]
-mod icons;
-#[path = "../src/ime.rs"]
-mod ime;
-#[path = "../src/studios_think_pane.rs"]
-mod studios_think_pane;
-#[path = "../src/theme.rs"]
-mod theme;
-#[path = "../src/ui_components.rs"]
-mod ui_components;
-#[path = "../src/workbench_git_pane.rs"]
-mod workbench_git_pane;
+use crate::ui_components;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -467,7 +445,7 @@ impl Render for ProbeRoot {
     }
 }
 
-fn main() {
+pub fn run() {
     Application::new().run(|cx: &mut App| {
         let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
         if let Err(err) = cx.open_window(

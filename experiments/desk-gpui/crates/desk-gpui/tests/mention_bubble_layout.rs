@@ -1,19 +1,3 @@
-#![forbid(unsafe_code)]
-#![allow(dead_code, unused_imports)]
-
-#[path = "../src/bot_avatars.rs"]
-mod bot_avatars;
-#[path = "../src/composer.rs"]
-mod composer;
-#[path = "../src/icons.rs"]
-mod icons;
-#[path = "../src/ime.rs"]
-mod ime;
-#[path = "../src/theme.rs"]
-mod theme;
-#[path = "../src/ui_components.rs"]
-mod ui_components;
-
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
@@ -35,8 +19,7 @@ const SHORT_PLAIN: &str = "하잉";
 const LONG_URL_MENTION: &str = "@deep-drill https://example.com/very/long/unspaced/path/that/must/not/overflow/the/rounded/bubble/border/ever";
 const MID_MENTION_WITH_ATTACHMENT: &str =
     "이미지 보냈고 @UI 디자인 좀더 직관적으로 수정해줘\n📎 스크린샷 2026-12-04 오후 10.16.03.png";
-const LONG_MID_MENTION_WITH_ATTACHMENT: &str =
-    "이미지 보냈고 @UI 디자인 지금 첨부한 화면을 보고 버튼 간격과 카드 배치를 훨씬 더 직관적으로 수정해줘\n📎 스크린샷 2026-12-04 오후 10.16.03.png";
+const LONG_MID_MENTION_WITH_ATTACHMENT: &str = "이미지 보냈고 @UI 디자인 지금 첨부한 화면을 보고 버튼 간격과 카드 배치를 훨씬 더 직관적으로 수정해줘\n📎 스크린샷 2026-12-04 오후 10.16.03.png";
 
 struct MeasuredCase {
     bubble: Bounds<Pixels>,
@@ -112,11 +95,15 @@ fn measure_thread_user_bubble(
         .flex()
         .justify_center()
         .child(
-            div()
-                .w_full()
-                .max_w(px(760.0))
-                .min_w_0()
-                .child(div().w_full().min_w_0().py_2().flex().justify_end().child(col)),
+            div().w_full().max_w(px(760.0)).min_w_0().child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .py_2()
+                    .flex()
+                    .justify_end()
+                    .child(col),
+            ),
         )
         .into_any_element();
 
@@ -210,11 +197,7 @@ struct VerificationSpec<'a> {
     expect_wrapped_min_h: Option<f32>,
 }
 
-fn verify_case(
-    spec: &VerificationSpec<'_>,
-    measured: &MeasuredCase,
-    failures: &mut Vec<String>,
-) {
+fn verify_case(spec: &VerificationSpec<'_>, measured: &MeasuredCase, failures: &mut Vec<String>) {
     let VerificationSpec {
         surface,
         theme_name,
@@ -316,7 +299,7 @@ fn verify_case(
                 && f32::from(right_seg.origin.y) < f32::from(left_seg.bottom());
             if same_visual_row {
                 let gap_x = f32::from(right_seg.origin.x) - f32::from(left_seg.right());
-                if gap_x < -0.5 || gap_x > 12.0 {
+                if !(-0.5..=12.0).contains(&gap_x) {
                     failures.push(format!(
                         "{surface}/{theme_name}/{case_name}@{pane_w}: line {line_ix} abnormal horizontal gap {gap_x:.1}px"
                     ));
@@ -369,7 +352,12 @@ fn run_all_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
         ("short_plain", SHORT_PLAIN, Some(120.0), None),
         ("long_url", LONG_URL_MENTION, None, Some(80.0)),
         ("mid_mention_att", MID_MENTION_WITH_ATTACHMENT, None, None),
-        ("long_mid_att", LONG_MID_MENTION_WITH_ATTACHMENT, None, Some(80.0)),
+        (
+            "long_mid_att",
+            LONG_MID_MENTION_WITH_ATTACHMENT,
+            None,
+            Some(80.0),
+        ),
     ];
     let themes = [
         ("dark", ThemePalette::for_mode(ThemeMode::Dark)),
@@ -448,7 +436,7 @@ impl Render for ProbeRoot {
     }
 }
 
-fn main() {
+pub fn run() {
     Application::new().run(|cx: &mut App| {
         let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1440.0), px(900.0)));
         if let Err(err) = cx.open_window(

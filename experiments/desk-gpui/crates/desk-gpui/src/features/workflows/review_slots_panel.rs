@@ -238,16 +238,12 @@ fn chip_button(
     let (fg, bg, border) = if active {
         palette.badge_colors(StatusTone::Running)
     } else if disabled {
-        (
-            rgb(palette.fg4).into(),
-            rgb(palette.s2).into(),
-            rgba(palette.line).into(),
-        )
+        (rgb(palette.fg4).into(), rgb(palette.s2), rgba(palette.line))
     } else {
         (
             rgb(palette.fg2).into(),
-            rgb(palette.s2).into(),
-            rgba(palette.line2).into(),
+            rgb(palette.s2),
+            rgba(palette.line2),
         )
     };
     let el = div()

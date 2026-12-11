@@ -529,7 +529,7 @@ pub fn set_form_draft_field(scope_key: &str, block_id: &str, field_id: &str, val
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn get_form_draft_values(scope_key: &str, block_id: &str) -> HashMap<String, String> {
     form_state_store()
         .lock()
@@ -750,22 +750,26 @@ fn format_first_form_validation_error(
     None
 }
 
+struct FormSubmitHandlers<'a> {
+    typed: Option<&'a GenUiTypedSubmitHandler>,
+    legacy: Option<&'a GenUiFormSubmitHandler>,
+    validation_error: Option<&'a GenUiValidationErrorHandler>,
+}
+
 fn try_submit_form_with_validation(
     scope_key: &str,
     block_id: &str,
     fields: &[GenUiField],
     rendered_values: &HashMap<String, String>,
     a2ui_data_model: Option<&serde_json::Value>,
-    typed_cb: Option<&GenUiTypedSubmitHandler>,
-    legacy_cb: Option<&GenUiFormSubmitHandler>,
-    validation_err_cb: Option<&GenUiValidationErrorHandler>,
+    handlers: FormSubmitHandlers<'_>,
 ) -> bool {
     let latest_values = resolve_form_submit_values(scope_key, block_id, rendered_values);
     let errors = evaluate_form_field_errors(fields, &latest_values, a2ui_data_model);
     if !errors.is_empty() {
         mark_form_submit_attempted(scope_key, block_id);
         if let (Some(cb), Some(msg)) = (
-            validation_err_cb,
+            handlers.validation_error,
             format_first_form_validation_error(fields, &errors),
         ) {
             cb(msg);
@@ -773,7 +777,13 @@ fn try_submit_form_with_validation(
         return false;
     }
     clear_form_submit_attempted(scope_key, block_id);
-    dispatch_form_submit(block_id, fields, &latest_values, typed_cb, legacy_cb);
+    dispatch_form_submit(
+        block_id,
+        fields,
+        &latest_values,
+        handlers.typed,
+        handlers.legacy,
+    );
     true
 }
 
@@ -1151,30 +1161,19 @@ pub fn render_genui_block(block: &GenUiBlock, ctx: &GenUiRenderContext<'_>) -> D
         evidence: &decision_evidence,
         block_claims: &block_claims,
     };
-    let is_open = is_open_choice_block(&block.status);
-    let a2ui_title_expr = effective.a2ui_title_expr();
-    let a2ui_data_model = effective.a2ui_data_model();
-    render_resolved_genui_view(
-        &block.block_id,
-        scope_key,
-        is_open,
-        resolved,
-        a2ui_title_expr,
-        a2ui_data_model,
-        evidence_ref,
-        effective.grounding_skipped(),
-        ctx,
+    render_resolved_genui_view(&effective, scope_key, resolved, evidence_ref, ctx).when_some(
+        ctx.layout_probe.clone(),
+        |el, probe| {
+            let block_key = format!("genui-block:{}", block.block_id);
+            el.on_children_prepainted(move |children, _, _| {
+                if let Some(bounds) = children.iter().copied().reduce(|a, b| a.union(&b))
+                    && let Ok(mut map) = probe.lock()
+                {
+                    map.insert(block_key.clone(), bounds);
+                }
+            })
+        },
     )
-    .when_some(ctx.layout_probe.clone(), |el, probe| {
-        let block_key = format!("genui-block:{}", block.block_id);
-        el.on_children_prepainted(move |children, _, _| {
-            if let Some(bounds) = children.iter().copied().reduce(|a, b| a.union(&b))
-                && let Ok(mut map) = probe.lock()
-            {
-                map.insert(block_key.clone(), bounds);
-            }
-        })
-    })
 }
 
 pub fn is_interactive_genui_view(resolved: &GenUiResolvedView) -> bool {
@@ -1202,16 +1201,17 @@ pub fn should_collapse_outer_frame(resolved: &GenUiResolvedView) -> bool {
 }
 
 fn render_resolved_genui_view(
-    block_id: &str,
+    block: &GenUiBlock,
     scope_key: &str,
-    is_open: bool,
     resolved: GenUiResolvedView,
-    a2ui_title_expr: Option<&serde_json::Value>,
-    a2ui_data_model: Option<&serde_json::Value>,
     evidence: GenUiDecisionEvidenceRef<'_>,
-    grounding_skipped: u32,
     ctx: &GenUiRenderContext<'_>,
 ) -> Div {
+    let block_id = block.block_id.as_str();
+    let is_open = is_open_choice_block(&block.status);
+    let a2ui_title_expr = block.a2ui_title_expr();
+    let a2ui_data_model = block.a2ui_data_model();
+    let grounding_skipped = block.grounding_skipped();
     if matches!(resolved, GenUiResolvedView::Suppressed { .. }) {
         return div();
     }
@@ -1261,13 +1261,15 @@ fn render_resolved_genui_view(
                 ctx,
             ),
             None => render_choice_list_body(
-                block_id,
-                &title,
-                subtitle.as_deref(),
-                &options,
-                is_open,
+                ChoiceListBodySpec {
+                    block_id,
+                    title: &title,
+                    subtitle: subtitle.as_deref(),
+                    options: &options,
+                    is_open,
+                    grounding_skipped,
+                },
                 evidence,
-                grounding_skipped,
                 ctx,
             ),
         },
@@ -2287,9 +2289,11 @@ fn render_form_body(
                 &fields_owned,
                 &values_to_send,
                 data_model_owned.as_ref(),
-                typed_cb.as_ref(),
-                legacy_cb.as_ref(),
-                validation_err_cb.as_ref(),
+                FormSubmitHandlers {
+                    typed: typed_cb.as_ref(),
+                    legacy: legacy_cb.as_ref(),
+                    validation_error: validation_err_cb.as_ref(),
+                },
             );
             window.refresh();
         });
@@ -2387,14 +2391,25 @@ fn apply_choice_option_col_min_width(col: Div) -> Div {
     col.min_w(px(space::S9U)).max_w_full()
 }
 
-fn render_choice_list_body(
-    block_id: &str,
-    title: &str,
-    subtitle: Option<&str>,
-    options: &[GenUiOption],
+struct ChoiceListBodySpec<'a> {
+    block_id: &'a str,
+    title: &'a str,
+    subtitle: Option<&'a str>,
+    options: &'a [GenUiOption],
     is_open: bool,
-    evidence: GenUiDecisionEvidenceRef<'_>,
     grounding_skipped: u32,
+}
+
+fn render_choice_list_body(
+    ChoiceListBodySpec {
+        block_id,
+        title,
+        subtitle,
+        options,
+        is_open,
+        grounding_skipped,
+    }: ChoiceListBodySpec<'_>,
+    evidence: GenUiDecisionEvidenceRef<'_>,
     ctx: &GenUiRenderContext<'_>,
 ) -> Div {
     let palette = ctx.palette;
@@ -4238,6 +4253,7 @@ pub fn render_room_action_proposal_card_with_triangulate(
     )
 }
 
+#[cfg(feature = "test-support")]
 pub fn render_room_action_proposal_card_observed(
     card: &RoomOwnerCard,
     ctx: &RoomActionProposalRenderCtx<'_>,
@@ -5996,8 +6012,10 @@ mod tests {
         assert!(layout_probe.lock().expect("lp").is_empty());
         assert!(click_probe.lock().expect("cp").is_empty());
 
-        let mut submit_cb = GenUiCallbacks::default();
-        submit_cb.on_submit_form = Some(Arc::new(|_, _| {}));
+        let submit_cb = GenUiCallbacks {
+            on_submit_form: Some(Arc::new(|_, _| {})),
+            ..Default::default()
+        };
         let mut rw_ctx = GenUiRenderContext::new("AgentFlow", palette, &submit_cb);
         rw_ctx.scope_key = Some("sess-ro");
         rw_ctx.banner_override = Some("스레드 인터랙티브 폼");
@@ -6116,9 +6134,11 @@ mod tests {
             &fields,
             &empty_values,
             block.a2ui_data_model(),
-            None,
-            Some(&legacy_cb),
-            Some(&err_cb),
+            FormSubmitHandlers {
+                typed: None,
+                legacy: Some(&legacy_cb),
+                validation_error: Some(&err_cb),
+            }
         ));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert!(is_form_submit_attempted(scope, bid));
@@ -6131,8 +6151,10 @@ mod tests {
         );
 
         let palette = ThemePalette::for_mode(ThemeMode::Dark);
-        let mut callbacks = GenUiCallbacks::default();
-        callbacks.on_submit_form = Some(Arc::clone(&legacy_cb));
+        let callbacks = GenUiCallbacks {
+            on_submit_form: Some(Arc::clone(&legacy_cb)),
+            ..Default::default()
+        };
         let mut ctx = GenUiRenderContext::new("AgentFlow", palette, &callbacks);
         ctx.scope_key = Some(scope);
         let _ = render_genui_block(&block, &ctx);
@@ -6145,9 +6167,11 @@ mod tests {
             &fields,
             &empty_values,
             block.a2ui_data_model(),
-            None,
-            Some(&legacy_cb),
-            None,
+            FormSubmitHandlers {
+                typed: None,
+                legacy: Some(&legacy_cb),
+                validation_error: None,
+            }
         ));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
 
@@ -6199,9 +6223,11 @@ mod tests {
             &fields,
             &empty_values,
             block.a2ui_data_model(),
-            None,
-            Some(&legacy_cb),
-            Some(&err_cb),
+            FormSubmitHandlers {
+                typed: None,
+                legacy: Some(&legacy_cb),
+                validation_error: Some(&err_cb),
+            }
         ));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(validation_errs.lock().expect("errs").len(), 1);

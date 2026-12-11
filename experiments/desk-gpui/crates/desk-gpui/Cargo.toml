@@ -4,12 +4,23 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+path = "src/main.rs"
+
+[[bin]]
+name = "desk-gpui"
+path = "src/bin/desk-gpui.rs"
+
 [lints.rust]
 unsafe_code = "forbid"
 
 [features]
+test-support = []
 gallery = []
 gallery-observe = ["gallery"]
+
+[dev-dependencies]
+desk-gpui = { path = ".", features = ["test-support"] }
 
 [dependencies]
 desk-protocol = { path = "../desk-protocol" }
@@ -29,116 +40,145 @@ signal-hook = "0.4"
 
 [[test]]
 name = "af_start_nav_real_server_journey"
+path = "tests/entrypoints/run_af_start_nav_real_server_journey.rs"
 harness = false
 
 [[test]]
 name = "qa_commit_sha_and_artifact_journey"
+path = "tests/entrypoints/run_qa_commit_sha_and_artifact_journey.rs"
 harness = false
 
 [[test]]
 name = "mention_bubble_layout"
+path = "tests/entrypoints/run_mention_bubble_layout.rs"
 harness = false
 
 [[test]]
 name = "media_preview_layout"
+path = "tests/entrypoints/run_media_preview_layout.rs"
 harness = false
 
 [[test]]
 name = "chat_scroll_reachability"
+path = "tests/entrypoints/run_chat_scroll_reachability.rs"
 harness = false
 
 [[test]]
 name = "mobile_pairing_layout"
+path = "tests/entrypoints/run_mobile_pairing_layout.rs"
 harness = false
 
 [[test]]
 name = "settings_pane_layout"
+path = "tests/entrypoints/run_settings_pane_layout.rs"
 harness = false
 
 [[test]]
 name = "search_reports_layout"
+path = "tests/entrypoints/run_search_reports_layout.rs"
 harness = false
 
 [[test]]
 name = "ops_workbench_layout"
+path = "tests/entrypoints/run_ops_workbench_layout.rs"
 harness = false
 
 [[test]]
 name = "channels_agents_layout"
+path = "tests/entrypoints/run_channels_agents_layout.rs"
 harness = false
 
 [[test]]
 name = "ui_layout_audit"
+path = "tests/entrypoints/run_ui_layout_audit.rs"
 harness = false
 
 [[test]]
 name = "pane_layout_audit"
+path = "tests/entrypoints/run_pane_layout_audit.rs"
 harness = false
 
 [[test]]
 name = "ux_reliability_layout"
+path = "tests/entrypoints/run_ux_reliability_layout.rs"
 harness = false
 
 [[test]]
 name = "setup_onboarding_layout"
+path = "tests/entrypoints/run_setup_onboarding_layout.rs"
 harness = false
 
 [[test]]
 name = "agent_config_scroll_layout"
+path = "tests/entrypoints/run_agent_config_scroll_layout.rs"
 harness = false
 
 [[test]]
 name = "factory_incidents_layout"
+path = "tests/entrypoints/run_factory_incidents_layout.rs"
 harness = false
 
 [[test]]
 name = "factory_worker_status"
+path = "tests/entrypoints/run_factory_worker_status.rs"
 harness = false
 
 [[test]]
 name = "project_header_layout"
+path = "tests/entrypoints/run_project_header_layout.rs"
 harness = false
 
 [[test]]
 name = "room_composer_layout"
+path = "tests/entrypoints/run_room_composer_layout.rs"
 harness = false
 
 [[test]]
 name = "evidence_decision_card_layout"
+path = "tests/entrypoints/run_evidence_decision_card_layout.rs"
 harness = false
 
 [[test]]
 name = "composer_real_server_journey"
+path = "tests/entrypoints/run_composer_real_server_journey.rs"
 harness = false
 
 [[test]]
 name = "channels_ops_real_server_journey"
+path = "tests/entrypoints/run_channels_ops_real_server_journey.rs"
 harness = false
 
 [[test]]
 name = "genui_thread_g57_real_server"
+path = "tests/entrypoints/run_genui_thread_g57_real_server.rs"
 harness = false
 
 [[test]]
 name = "remote_attach_real_server"
+path = "tests/entrypoints/run_remote_attach_real_server.rs"
 harness = false
 
 [[test]]
 name = "review_slots_layout"
+path = "tests/entrypoints/run_review_slots_layout.rs"
 harness = false
 
 [[test]]
 name = "bot_genui_skills_g66_g67_real_server"
+path = "tests/entrypoints/run_bot_genui_skills_g66_g67_real_server.rs"
 harness = false
 
 [[test]]
 name = "bot_write_scope_real_server_journey"
+path = "tests/entrypoints/run_bot_write_scope_real_server_journey.rs"
 harness = false
 
 [[test]]
 name = "auth_required_real_server_journey"
+path = "tests/entrypoints/run_auth_required_real_server_journey.rs"
 harness = false
 
 [[test]]
 name = "af_review_status_open_gate"
+path = "tests/entrypoints/run_af_review_status_open_gate.rs"
 harness = false

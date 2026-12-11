@@ -1,7 +1,7 @@
 {
   "files": {
     "experiments/desk-gpui/crates/desk-gpui/src/add_account_modal.rs": { "P1": 17, "P2": 0, "P3": 0, "P4": 0 },
-    "experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/mod.rs": { "P1": 29, "P2": 0, "P3": 0, "P4": 0 },
+    "experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/mod.rs": { "P1": 28, "P2": 0, "P3": 0, "P4": 0 },
     "experiments/desk-gpui/crates/desk-gpui/src/add_project_modal.rs": { "P1": 15, "P2": 0, "P3": 0, "P4": 0 },
     "experiments/desk-gpui/crates/desk-gpui/src/agent_config_pane.rs": { "P1": 55, "P2": 26, "P3": 0, "P4": 0 },
     "experiments/desk-gpui/crates/desk-gpui/src/automations_pane.rs": { "P1": 15, "P2": 0, "P3": 0, "P4": 0 },

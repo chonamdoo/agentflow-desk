@@ -1,28 +1,10 @@
-#![forbid(unsafe_code)]
-#![allow(dead_code, unused_imports)]
-
-#[path = "../src/agent_config_pane.rs"]
-mod agent_config_pane;
-#[path = "../src/bot_avatars.rs"]
-mod bot_avatars;
-#[path = "../src/composer.rs"]
-mod composer;
-#[path = "../src/icons.rs"]
-mod icons;
-#[path = "../src/ime.rs"]
-mod ime;
-#[path = "../src/theme.rs"]
-mod theme;
-#[path = "../src/ui_components.rs"]
-mod ui_components;
-
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
 use desk_protocol::{
-    AgentConfigDiffResponse, AgentConfigFileContent, AgentConfigFileDescriptor, AgentHookItem,
-    AgentMcpServerItem, AgentSkillItem, LoadedSessionAgentConfig,
+    AgentConfigFileContent, AgentConfigFileDescriptor, AgentHookItem, AgentMcpServerItem,
+    AgentSkillItem, LoadedSessionAgentConfig,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, AvailableSpace, Bounds, Context, Entity,
@@ -35,7 +17,7 @@ use crate::agent_config_pane::{
     AgentConfigLayoutProbe, AgentConfigPane, AgentConfigProjectRef, AgentConfigSessionRef,
     AgentConfigSnapshotData, AgentConfigTab, format_session_pill_labels, parse_loaded_mcp_entries,
 };
-use crate::theme::{MONO_FONT_FAMILY, ThemeMode, ThemePalette};
+use crate::theme::{ThemeMode, ThemePalette};
 
 const VIEWPORTS: [(&str, f32, f32); 2] = [("narrow", 650.0, 640.0), ("wide", 1030.0, 800.0)];
 
@@ -238,26 +220,22 @@ fn sample_loaded_populated() -> LoadedSessionAgentConfig {
                 "exists": true
             }),
         ],
-        hooks: vec![
-            serde_json::json!({
-                "event": "PreToolUse_long_unspaced_hook_identifier_0123456789",
-                "matcher": "Bash|Edit|Write",
-                "provider": "claude",
-                "scope": "project",
-                "command": "sh tools/lint-diff.sh --staged",
-                "enabled": true
-            }),
-        ],
-        skills: vec![
-            serde_json::json!({
-                "name": "write-for-work-extremely-long-unspaced-skill-name-0123456789",
-                "provider": "agentflow",
-                "visibility": "켜짐",
-                "scope": "project",
-                "path": "skills/write-for-work/SKILL.md",
-                "enabled": true
-            }),
-        ],
+        hooks: vec![serde_json::json!({
+            "event": "PreToolUse_long_unspaced_hook_identifier_0123456789",
+            "matcher": "Bash|Edit|Write",
+            "provider": "claude",
+            "scope": "project",
+            "command": "sh tools/lint-diff.sh --staged",
+            "enabled": true
+        })],
+        skills: vec![serde_json::json!({
+            "name": "write-for-work-extremely-long-unspaced-skill-name-0123456789",
+            "provider": "agentflow",
+            "visibility": "켜짐",
+            "scope": "project",
+            "path": "skills/write-for-work/SKILL.md",
+            "enabled": true
+        })],
     }
 }
 
@@ -693,7 +671,9 @@ fn verify_audit_matrix(
                                         path: "CLAUDE.md".to_string(),
                                         status: "synced".to_string(),
                                         reason: None,
-                                        backup_path: Some("/tmp/.claude/CLAUDE.md.bak-123".to_string()),
+                                        backup_path: Some(
+                                            "/tmp/.claude/CLAUDE.md.bak-123".to_string(),
+                                        ),
                                     },
                                     desk_protocol::CliSyncTargetOutcome {
                                         root: "codex".to_string(),
@@ -1051,8 +1031,14 @@ fn verify_audit_matrix(
                 continue;
             }
             let (bar_txt, bar_btn) = (bar_items[0], bar_items[1]);
-            let (bt_w, bt_h) = (f32::from(bar_txt.size.width), f32::from(bar_txt.size.height));
-            let (bb_w, bb_h) = (f32::from(bar_btn.size.width), f32::from(bar_btn.size.height));
+            let (bt_w, bt_h) = (
+                f32::from(bar_txt.size.width),
+                f32::from(bar_txt.size.height),
+            );
+            let (bb_w, bb_h) = (
+                f32::from(bar_btn.size.width),
+                f32::from(bar_btn.size.height),
+            );
             if bt_w < 200.0
                 || bt_h < 14.0
                 || bb_w < 54.0
@@ -1088,7 +1074,10 @@ fn verify_audit_matrix(
                 ));
                 continue;
             };
-            let (tbb_w, tbb_h) = (f32::from(tb_badge.size.width), f32::from(tb_badge.size.height));
+            let (tbb_w, tbb_h) = (
+                f32::from(tb_badge.size.width),
+                f32::from(tb_badge.size.height),
+            );
             if tbb_w < 44.0 || !(14.0..=32.0).contains(&tbb_h) {
                 failures.push(format!(
                     "agent_cfg_5vp[{win_w:.0}x{win_h:.0}][{theme_name}]: bad toolbar badge {tbb_w:.1}x{tbb_h:.1}"
@@ -1615,7 +1604,7 @@ fn verify_interactive_scroll_and_input(
     }
 }
 
-fn main() {
+pub fn run() {
     Application::new().run(|cx: &mut App| {
         let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
         let pane = cx.new(|cx| {

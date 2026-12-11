@@ -51,9 +51,9 @@ use crate::media_preview::{
     render_chat_image_gallery, render_chat_loopback_links,
 };
 use crate::model_picker::{
-    ModelSelection, PickerProvider, format_picker_trigger_label, normalize_selection,
-    render_model_picker_anchored_overlay, render_model_picker_fallback_overlay,
-    render_model_picker_popover_with_connect, render_model_picker_trigger,
+    ModelPickerHandlers, ModelPickerPopover, ModelSelection, PickerProvider,
+    format_picker_trigger_label, normalize_selection, render_model_picker_anchored_overlay,
+    render_model_picker_fallback_overlay, render_model_picker_popover, render_model_picker_trigger,
 };
 use crate::selectable_text::{
     ChatTextSelection, ContextMenuTarget, SelectableLinkClickHandler, SelectableText,
@@ -1384,7 +1384,7 @@ fn resolve_a2ui_submit(
     failed: bool,
     sent_text: &str,
 ) -> A2uiSubmitOutcome {
-    if !pending.as_ref().is_some_and(|p| p.sent_text == sent_text) {
+    if pending.as_ref().is_none_or(|p| p.sent_text != sent_text) {
         return A2uiSubmitOutcome::Unrelated;
     }
     let Some(done) = pending.take() else {
@@ -1424,6 +1424,13 @@ enum A2UiThreadAction {
         message: String,
     },
 }
+
+type MessageModelResolver = dyn Fn(
+    Option<&str>,
+    &str,
+    &ModelSelection,
+    &[PickerProvider],
+) -> Option<SendMessageModelSelection>;
 
 type ModelChangeHandler = Arc<dyn Fn(Option<String>, ModelSelection) + Send + Sync>;
 
@@ -1806,14 +1813,7 @@ pub struct ThreadPane {
     on_decide_approval: Option<ApproveHandler>,
     on_send: SendMessageHandler,
     capture_start: Box<dyn Fn() -> StartSessionRequest>,
-    resolve_message_model_selection: Box<
-        dyn Fn(
-            Option<&str>,
-            &str,
-            &ModelSelection,
-            &[PickerProvider],
-        ) -> Option<SendMessageModelSelection>,
-    >,
+    resolve_message_model_selection: Box<MessageModelResolver>,
     on_interrupt: InterruptHandler,
     on_stop_session: StopSessionHandler,
     on_open_new_session: ThreadContextActionHandler,
@@ -1879,7 +1879,7 @@ pub struct ThreadPane {
 }
 
 impl ThreadPane {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn offscreen_cache_counts(&self) -> (usize, usize, usize, usize) {
         let md_entries = self
             .streaming_md_cache
@@ -3031,33 +3031,37 @@ impl ThreadPane {
                 Arc::new(move |pid, _, _| cb(pid));
             handler
         });
-        render_model_picker_popover_with_connect(
-            "thread-model-popover",
-            &self.model_picker.picker_providers,
-            self.model_picker.model_selection.as_ref(),
-            self.model_picker.model_picker_tab_provider.as_deref(),
-            self.model_picker.lock_provider_for_session,
-            true,
-            palette,
-            self.model_picker_trigger_bounds.clone(),
-            Arc::new(move |pid, _, app| {
-                pane_for_tab.update(app, |this, cx| {
-                    this.switch_model_picker_tab(pid, cx);
-                });
-            }),
-            Arc::new(move |sel, _, app| {
-                pane_for_sel.update(app, |this, cx| {
-                    this.select_model_option(sel, cx);
-                });
-            }),
-            Arc::new(move |_, app| {
-                pane_for_close.update(app, |this, cx| {
-                    this.close_model_picker(cx);
-                });
-            }),
-            on_refresh,
-            on_connect,
-            Some(&self.model_picker.auth_needed_providers),
+        render_model_picker_popover(
+            ModelPickerPopover {
+                id_prefix: "thread-model-popover",
+                providers: &self.model_picker.picker_providers,
+                selection: self.model_picker.model_selection.as_ref(),
+                active_tab_provider: self.model_picker.model_picker_tab_provider.as_deref(),
+                lock_provider_for_session: self.model_picker.lock_provider_for_session,
+                show_effort: true,
+                palette,
+                trigger_bounds: self.model_picker_trigger_bounds.clone(),
+                auth_needed_providers: Some(&self.model_picker.auth_needed_providers),
+            },
+            ModelPickerHandlers {
+                on_switch_tab: Arc::new(move |pid, _, app| {
+                    pane_for_tab.update(app, |this, cx| {
+                        this.switch_model_picker_tab(pid, cx);
+                    });
+                }),
+                on_select: Arc::new(move |sel, _, app| {
+                    pane_for_sel.update(app, |this, cx| {
+                        this.select_model_option(sel, cx);
+                    });
+                }),
+                on_close: Arc::new(move |_, app| {
+                    pane_for_close.update(app, |this, cx| {
+                        this.close_model_picker(cx);
+                    });
+                }),
+                on_refresh,
+                on_connect,
+            },
         )
     }
 
@@ -3334,11 +3338,6 @@ impl ThreadPane {
         self.pending_stop_after_send = false;
         self.working_tick_gen = self.working_tick_gen.wrapping_add(1);
         self.working_tick_task = None;
-    }
-
-    /// Clears the live phase label when a turn errors or terminates.
-    pub fn clear_working_phase(&mut self) {
-        self.working_progress.finish_turn();
     }
 
     /// Applies an `agent.turn.progress` update to the active session without re-entering a finished turn.
@@ -3747,7 +3746,7 @@ impl ThreadPane {
         });
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn transcript_probe(&self) -> (&ListState, Option<&str>) {
         (self.active_list_state(), self.unread_message_id.as_deref())
     }
