@@ -2018,4 +2018,39 @@ mod cds_denied_path_tests {
             }
         }
     }
+
+    #[test]
+    fn issue_677_agent_config_denied_for_mobile_and_allowed_for_ssh_attach() {
+        let paths = [
+            "/api/agent-config",
+            "/api/agent-config/files",
+            "/api/agent-config/file",
+            "/api/agent-config/mcp",
+            "/api/agent-config/hooks",
+            "/api/agent-config/skills",
+            "/api/agent-config/diff",
+            "/api/agent-config/sync-cli",
+        ];
+        let methods = [Method::GET, Method::POST, Method::PUT, Method::DELETE];
+
+        for scope in ["mobile:standard", "mobile:readonly", "qa:node"] {
+            for method in &methods {
+                for path in paths {
+                    assert!(
+                        is_cds_denied_path(method, path, scope),
+                        "cds scope {scope} must deny {method} {path}"
+                    );
+                }
+            }
+        }
+
+        for method in &methods {
+            for path in paths {
+                assert!(
+                    !is_ssh_attach_denied_path(method, path),
+                    "ssh-attach must keep allowing {method} {path} for remote GPUI AgentConfigPane"
+                );
+            }
+        }
+    }
 }

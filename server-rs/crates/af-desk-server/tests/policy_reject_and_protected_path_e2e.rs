@@ -323,8 +323,12 @@ async fn p8_protected_paths_block_agent_config_write_and_execution_starts() {
     .await;
     assert_eq!(
         st,
-        StatusCode::OK,
-        "G3 GET /api/files .git/config: {read_files_git}"
+        StatusCode::FORBIDDEN,
+        "#677 R1 GET /api/files .git/config: {read_files_git}"
+    );
+    assert_eq!(
+        read_files_git["error"]["code"], "forbidden_file",
+        "#677 R1 GET /api/files .git/config: {read_files_git}"
     );
 
     let (st, read_cfg_git) = http_req(
@@ -336,8 +340,12 @@ async fn p8_protected_paths_block_agent_config_write_and_execution_starts() {
     .await;
     assert_eq!(
         st,
-        StatusCode::OK,
-        "G3 GET /api/agent-config/file .git/config: {read_cfg_git}"
+        StatusCode::FORBIDDEN,
+        "#677 R1 GET /api/agent-config/file .git/config: {read_cfg_git}"
+    );
+    assert_eq!(
+        read_cfg_git["error"]["code"], "forbidden_file",
+        "#677 R1 GET /api/agent-config/file .git/config: {read_cfg_git}"
     );
 
     for (method, path, body) in [
@@ -486,6 +494,190 @@ async fn p8_protected_paths_block_agent_config_write_and_execution_starts() {
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{auto_run}");
     assert_eq!(auto_run["error"]["code"], "protected_path", "{auto_run}");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn p8_issue_677_config_read_blocks_git_and_symlinks_and_keeps_normal_reads() {
+    let root = unique_temp_dir("p8-677-read");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let repo_dir = root.join("repo");
+    let other_repo_dir = root.join("other_repo");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(repo_dir.join(".git")).expect("mkdir .git");
+    fs::create_dir_all(repo_dir.join("sub")).expect("mkdir sub");
+    fs::create_dir_all(repo_dir.join(".agent-flow")).expect("mkdir .agent-flow");
+    fs::create_dir_all(other_repo_dir.join(".git")).expect("mkdir other .git");
+
+    fs::write(
+        repo_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://user:secret@example.test/repo.git\n",
+    )
+    .expect("write .git/config");
+    fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/main\n").expect("write .git/HEAD");
+    fs::write(
+        other_repo_dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://other:secret@example.test/other.git\n",
+    )
+    .expect("write other .git/config");
+    fs::write(repo_dir.join("README.md"), "# Safe Read\n").expect("write README.md");
+
+    #[cfg(unix)]
+    {
+        symlink(
+            repo_dir.join(".git/HEAD"),
+            repo_dir.join("link-git-head.md"),
+        )
+        .expect("symlink inside .git/HEAD");
+        symlink(
+            other_repo_dir.join(".git/config"),
+            repo_dir.join("link-outside-git.md"),
+        )
+        .expect("symlink outside .git/config");
+        symlink(
+            repo_dir.join(".git/config"),
+            repo_dir.join(".agent-flow/INSTRUCTIONS.md"),
+        )
+        .expect("symlink .agent-flow/INSTRUCTIONS.md -> .git/config");
+    }
+
+    let srv = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "Issue 677 Read Guard Project",
+            "path": repo_dir.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let pid = created["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st_ok_files, ok_files) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/files?root=project&projectId={pid}&path=README.md"),
+        None,
+    )
+    .await;
+    assert_eq!(st_ok_files, StatusCode::OK, "{ok_files}");
+    assert_eq!(ok_files["content"], "# Safe Read\n");
+
+    let (st_ok_ac, ok_ac) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/agent-config/file?root=project&projectId={pid}&path=README.md"),
+        None,
+    )
+    .await;
+    assert_eq!(st_ok_ac, StatusCode::OK, "{ok_ac}");
+    assert_eq!(ok_ac["content"], "# Safe Read\n");
+
+    let (st_trav_files, body_trav_files) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/files?root=project&projectId={pid}&path=../outside.txt"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_trav_files,
+        StatusCode::BAD_REQUEST,
+        "non-.git traversal keeps 400 invalid_path: {body_trav_files}"
+    );
+    assert_eq!(body_trav_files["error"]["code"], "invalid_path");
+
+    let (st_env_ac, body_env_ac) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/agent-config/file?root=project&projectId={pid}&path=.env"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_env_ac,
+        StatusCode::FORBIDDEN,
+        "R3 credential file read denied: {body_env_ac}"
+    );
+    assert_eq!(body_env_ac["error"]["code"], "forbidden_file");
+
+    let blocked_paths = [
+        ".git/config",
+        ".git/HEAD",
+        "sub/../.git/config",
+        #[cfg(unix)]
+        "link-git-head.md",
+        #[cfg(unix)]
+        "link-outside-git.md",
+    ];
+    for rel in blocked_paths {
+        let (st_files, body_files) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/files?root=project&projectId={pid}&path={rel}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_files,
+            StatusCode::FORBIDDEN,
+            "GET /api/files path={rel} body={body_files}"
+        );
+        assert_eq!(
+            body_files["error"]["code"], "forbidden_file",
+            "GET /api/files path={rel} body={body_files}"
+        );
+
+        let (st_ac, body_ac) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/agent-config/file?root=project&projectId={pid}&path={rel}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_ac,
+            StatusCode::FORBIDDEN,
+            "GET /api/agent-config/file path={rel} body={body_ac}"
+        );
+        assert_eq!(
+            body_ac["error"]["code"], "forbidden_file",
+            "GET /api/agent-config/file path={rel} body={body_ac}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let (st_af_sym, body_af_sym) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/agent-config/file?root=agentflow&projectId={pid}&path=INSTRUCTIONS.md"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_af_sym,
+            StatusCode::FORBIDDEN,
+            "agentflow symlink -> .git/config body={body_af_sym}"
+        );
+        assert_eq!(
+            body_af_sym["error"]["code"], "forbidden_file",
+            "agentflow symlink -> .git/config body={body_af_sym}"
+        );
+    }
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
