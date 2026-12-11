@@ -801,6 +801,7 @@ async fn manual_admit_wakes_background_supervisor_over_real_http() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut observed_building = false;
+    let mut observed_start_call = false;
     while tokio::time::Instant::now() < deadline {
         let (st, snap) = http_req(
             srv.port(),
@@ -817,6 +818,19 @@ async fn manual_admit_wakes_background_supervisor_over_real_http() {
             && found["stage"] == "building"
         {
             observed_building = true;
+        }
+        observed_start_call = af.calls().iter().any(|c| {
+            matches!(
+                c,
+                AfCallRecord::Start {
+                    project_id,
+                    request,
+                } if project_id == &pid
+                    && request.origin == "issue:55"
+                    && request.title == "Background wake test"
+            )
+        });
+        if observed_building && observed_start_call {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -826,15 +840,7 @@ async fn manual_admit_wakes_background_supervisor_over_real_http() {
         "background FactorySupervisor must wake on POST /factory/admit and start building"
     );
     assert!(
-        af.calls().iter().any(|c| matches!(
-            c,
-            AfCallRecord::Start {
-                project_id,
-                request,
-            } if project_id == &pid
-                && request.origin == "issue:55"
-                && request.title == "Background wake test"
-        )),
+        observed_start_call,
         "expected FakeAf::start for issue:55, calls={:?}",
         af.calls()
     );
