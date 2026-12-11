@@ -32,9 +32,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
-    AccountLoginCommandResponse, BrokenExecutable, ModelRefreshDto, ProviderCapabilitiesDto,
-    ProviderDescriptorDto, ProviderRegistry, SetupCheck, SetupCheckState, SetupCommand,
-    SetupStatusResponse,
+    AccountLoginCommandResponse, BrokenExecutable, BrokenExecutableCode, ModelRefreshDto,
+    ProviderCapabilitiesDto, ProviderDescriptorDto, ProviderRegistry, SetupCheck, SetupCheckState,
+    SetupCommand, SetupStatusResponse,
 };
 use gpui::{
     App, AppContext, Application, AvailableSpace, Bounds, Context, IntoElement, ParentElement,
@@ -69,7 +69,11 @@ fn check_no_vertical_crush(label: &str, bounds: Bounds<Pixels>) -> Result<(), St
     Ok(())
 }
 
-fn check_within(label: &str, child: Bounds<Pixels>, container: Bounds<Pixels>) -> Result<(), String> {
+fn check_within(
+    label: &str,
+    child: Bounds<Pixels>,
+    container: Bounds<Pixels>,
+) -> Result<(), String> {
     if child.left() < container.left() - px(1.0)
         || child.right() > container.right() + px(1.0)
         || child.top() < container.top() - px(1.0)
@@ -227,7 +231,7 @@ fn sample_setup_states() -> Vec<(&'static str, SetupViewState)> {
             SetupCheck {
                 id: "codex".to_string(),
                 label: "Codex".to_string(),
-                state: SetupCheckState::Missing,
+                state: SetupCheckState::Error,
                 installed: false,
                 version: None,
                 executable_path: None,
@@ -236,17 +240,18 @@ fn sample_setup_states() -> Vec<(&'static str, SetupViewState)> {
                 account: None,
                 login_expires_at: None,
                 login_deferred_to_session: false,
-                message: "CLI가 설치되어 있지 않습니다.".to_string(),
-                detail: Some("binary not found in PATH".to_string()),
+                message: "Codex가 설치되어 있지만 깨졌습니다: `/opt/homebrew/bin/codex` 없는 파일을 가리킵니다. 다시 설치하거나 남은 shim을 지우세요".to_string(),
+                detail: None,
                 broken: vec![BrokenExecutable {
                     path: "/opt/homebrew/bin/codex".to_string(),
-                    reason: "broken symlink".to_string(),
+                    code: Some(BrokenExecutableCode::DanglingLink),
+                    reason: "없는 파일을 가리킵니다".to_string(),
                     target: Some("/missing/codex".to_string()),
                 }],
                 fix: Some(SetupCommand {
-                    kind: "login".to_string(),
-                    command: "codex login".to_string(),
-                    args: vec!["login".to_string()],
+                    kind: "install".to_string(),
+                    command: "npm install -g @openai/codex".to_string(),
+                    args: Vec::new(),
                     hint: None,
                     url: None,
                 }),
@@ -362,6 +367,7 @@ fn sample_setup_states() -> Vec<(&'static str, SetupViewState)> {
                 detail: Some("agy --version failed with exit status 127: dynamic library missing".to_string()),
                 broken: vec![BrokenExecutable {
                     path: "/Users/example/bin/agy-broken-symlink-with-a-very-long-directory-name/agy".to_string(),
+                    code: Some(BrokenExecutableCode::DanglingLink),
                     reason: "broken symlink".to_string(),
                     target: Some("/opt/missing/antigravity/bin/agy".to_string()),
                 }],
@@ -463,9 +469,9 @@ fn measure_setup_scene(window: &mut Window, cx: &mut App) -> Result<usize, Strin
                     cx,
                 );
                 let map = probe.lock().expect("probe lock");
-                let card = *map
-                    .get("setup-card-outer")
-                    .ok_or_else(|| format!("{scenario}/{mode:?}@{width}: missing setup-card-outer"))?;
+                let card = *map.get("setup-card-outer").ok_or_else(|| {
+                    format!("{scenario}/{mode:?}@{width}: missing setup-card-outer")
+                })?;
                 let first = *map.get("setup-card-first-child").ok_or_else(|| {
                     format!("{scenario}/{mode:?}@{width}: missing setup-card-first-child")
                 })?;
@@ -575,7 +581,9 @@ fn measure_setup_scene(window: &mut Window, cx: &mut App) -> Result<usize, Strin
                         check_no_vertical_crush(mck, chip)?;
                         check_within(mck, chip, card)?;
                         if intersects(chip, badge) {
-                            return Err(format!("{scenario}/{mode:?}@{width}: {mck} overlaps {bk}"));
+                            return Err(format!(
+                                "{scenario}/{mode:?}@{width}: {mck} overlaps {bk}"
+                            ));
                         }
                         if scenario == "ok_warning_error_korean_wrap" {
                             let cw: f32 = chip.size.width.into();
@@ -606,11 +614,17 @@ fn measure_setup_scene(window: &mut Window, cx: &mut App) -> Result<usize, Strin
                             .and_then(|s| s.check_by_id(&spec.id))
                             .is_some_and(|c| c.detail.is_some() || !c.broken.is_empty());
                     if expects_details {
-                        let details = *map.get(dk).ok_or_else(|| format!("{scenario}/{mode:?}@{width}: missing {dk}"))?;
+                        let details = *map
+                            .get(dk)
+                            .ok_or_else(|| format!("{scenario}/{mode:?}@{width}: missing {dk}"))?;
                         check_no_vertical_crush(dk, details)?;
                         check_within(dk, details, card)?;
-                        let df = *map.get(dfk).ok_or_else(|| format!("{scenario}/{mode:?}@{width}: missing {dfk}"))?;
-                        let dl = *map.get(dlk).ok_or_else(|| format!("{scenario}/{mode:?}@{width}: missing {dlk}"))?;
+                        let df = *map
+                            .get(dfk)
+                            .ok_or_else(|| format!("{scenario}/{mode:?}@{width}: missing {dfk}"))?;
+                        let dl = *map
+                            .get(dlk)
+                            .ok_or_else(|| format!("{scenario}/{mode:?}@{width}: missing {dlk}"))?;
                         check_no_vertical_crush(dfk, df)?;
                         check_no_vertical_crush(dlk, dl)?;
                         check_within(dfk, df, details)?;
@@ -619,16 +633,16 @@ fn measure_setup_scene(window: &mut Window, cx: &mut App) -> Result<usize, Strin
                 }
 
                 if state.error_message.is_some() {
-                    let err_b = *map
-                        .get("setup-error-banner")
-                        .ok_or_else(|| format!("{scenario}/{mode:?}@{width}: missing setup-error-banner"))?;
+                    let err_b = *map.get("setup-error-banner").ok_or_else(|| {
+                        format!("{scenario}/{mode:?}@{width}: missing setup-error-banner")
+                    })?;
                     check_no_vertical_crush("setup-error-banner", err_b)?;
                     check_within("setup-error-banner", err_b, card)?;
                 }
                 if state.notice_message.is_some() {
-                    let notice_b = *map
-                        .get("setup-notice-banner")
-                        .ok_or_else(|| format!("{scenario}/{mode:?}@{width}: missing setup-notice-banner"))?;
+                    let notice_b = *map.get("setup-notice-banner").ok_or_else(|| {
+                        format!("{scenario}/{mode:?}@{width}: missing setup-notice-banner")
+                    })?;
                     check_no_vertical_crush("setup-notice-banner", notice_b)?;
                     check_within("setup-notice-banner", notice_b, card)?;
                 }
@@ -685,8 +699,14 @@ fn measure_setup_scene(window: &mut Window, cx: &mut App) -> Result<usize, Strin
 
 fn sample_login_box_states() -> Vec<(&'static str, ProviderAccountsViewState, bool, bool)> {
     let mut env = HashMap::new();
-    env.insert("CLAUDE_CONFIG_DIR".to_string(), "/tmp/profiles/claude-work".to_string());
-    env.insert("CODEX_HOME".to_string(), "/tmp/profiles/codex-work".to_string());
+    env.insert(
+        "CLAUDE_CONFIG_DIR".to_string(),
+        "/tmp/profiles/claude-work".to_string(),
+    );
+    env.insert(
+        "CODEX_HOME".to_string(),
+        "/tmp/profiles/codex-work".to_string(),
+    );
     env.insert("AGY_HOME".to_string(), "/tmp/profiles/agy-work".to_string());
     let env_keys = vec![
         "CLAUDE_CONFIG_DIR".to_string(),
@@ -826,7 +846,11 @@ fn measure_provider_login_box(window: &mut Window, cx: &mut App) -> Result<usize
                         .ok_or("missing acct-login-env-label")?;
                     check_no_vertical_crush("acct-login-env-label", env_label)?;
                     check_within("acct-login-env-label", env_label, outer)?;
-                    for key in ["acct-login-env-chip-0", "acct-login-env-chip-1", "acct-login-env-chip-2"] {
+                    for key in [
+                        "acct-login-env-chip-0",
+                        "acct-login-env-chip-1",
+                        "acct-login-env-chip-2",
+                    ] {
                         let chip = *map.get(key).ok_or_else(|| format!("missing {key}"))?;
                         check_no_vertical_crush(key, chip)?;
                         check_within(key, chip, outer)?;
@@ -859,11 +883,15 @@ fn measure_provider_login_box(window: &mut Window, cx: &mut App) -> Result<usize
                 let title_w: f32 = title.size.width.into();
                 let actions_w: f32 = actions.size.width.into();
                 let cmd_w: f32 = cmd_box.size.width.into();
-                let env_chip_max_w: f32 = ["acct-login-env-chip-0", "acct-login-env-chip-1", "acct-login-env-chip-2"]
-                    .iter()
-                    .filter_map(|k| map.get(k))
-                    .map(|b| f32::from(b.size.width))
-                    .fold(0.0_f32, f32::max);
+                let env_chip_max_w: f32 = [
+                    "acct-login-env-chip-0",
+                    "acct-login-env-chip-1",
+                    "acct-login-env-chip-2",
+                ]
+                .iter()
+                .filter_map(|k| map.get(k))
+                .map(|b| f32::from(b.size.width))
+                .fold(0.0_f32, f32::max);
                 let notice_w: f32 = map
                     .get("acct-login-notice")
                     .map(|b| f32::from(b.size.width))

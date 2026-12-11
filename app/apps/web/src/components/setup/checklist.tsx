@@ -1,4 +1,4 @@
-import type { SetupCheck, SetupStatus } from "@codeden/contracts";
+import type { BrokenExecutableCode, SetupCheck, SetupStatus } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   Check,
@@ -18,7 +18,7 @@ import { Badge, Button, Card, Chip, CommandPill, DsIcon } from "@/components/ui/
 import { PROVIDER_NAMES } from "@/components/usage/format";
 import { useClient } from "@/lib/api";
 import { copyWithFeedback } from "@/lib/copy";
-import { useI18n } from "@/lib/i18n";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { setupKey, useSetupStatus, useSnapshotData } from "@/lib/queries";
 import { isNeutralSetupCheck, SUBSCRIPTION_CLI_IDS } from "@/lib/setup-compat";
 import { cn } from "@/lib/utils";
@@ -76,26 +76,52 @@ function StateIcon({ state }: { state: RowState }) {
   );
 }
 
+const BROKEN_CODE_LABEL: Record<BrokenExecutableCode, MessageKey> = {
+  dangling_link: "setup.brokenCode.dangling_link",
+  not_executable: "setup.brokenCode.not_executable",
+  shim_target_missing: "setup.brokenCode.shim_target_missing",
+  unknown: "setup.brokenCode.unknown",
+};
+
+function brokenCopies(check: SetupCheck | undefined): NonNullable<SetupCheck["broken"]> {
+  return check?.broken ?? [];
+}
+
+function isBrokenInstall(check: SetupCheck | undefined): boolean {
+  return Boolean(check && !check.installed && brokenCopies(check).length > 0);
+}
+
 function CheckDetails({ check }: { check: SetupCheck }) {
   const { t } = useI18n();
-  const broken = check.broken ?? [];
+  const broken = brokenCopies(check);
   if (broken.length === 0 && !check.detail) return null;
   return (
     <details className="mt-1 text-2xs text-muted-foreground" data-testid="check-details">
       <summary className="cursor-pointer select-none">{t("setup.details")}</summary>
       {broken.length > 0 && (
-        <ul className="mt-1 space-y-1">
-          {broken.map((b) => (
-            <li key={b.path} className="break-all">
-              <code className="font-mono">{b.path}</code> {b.reason}
-              {b.target ? (
-                <>
-                  : <code className="font-mono">{b.target}</code>
-                </>
-              ) : null}
-            </li>
-          ))}
-        </ul>
+        <>
+          <p className="mt-1 break-words" data-testid="check-broken-guide">
+            {t(check.installed ? "setup.brokenShadowedGuide" : "setup.brokenGuide")}
+          </p>
+          <ul className="mt-1 space-y-1" data-testid="check-broken-list">
+            {broken.map((b) => {
+              const code = b.code ?? "unknown";
+              return (
+                <li key={b.path} className="break-all" data-code={code}>
+                  <Chip className="t-3xs mr-1 py-px px-2 font-normal">
+                    {t(BROKEN_CODE_LABEL[code])}
+                  </Chip>
+                  <code className="font-mono">{b.path}</code> {b.reason}
+                  {b.target ? (
+                    <>
+                      : <code className="font-mono">{b.target}</code>
+                    </>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+        </>
       )}
       {check.detail && (
         <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 p-2 font-mono">
@@ -181,6 +207,8 @@ export function SetupChecklist() {
     const neutral = !rechecking && isNeutralSetupCheck(c);
     const needsAttention = state !== "ok" && state !== "checking" && !neutral;
     const neutralBadgeText = t("setup.verifyOnSessionStart");
+    const brokenInstall = !rechecking && isBrokenInstall(c);
+    const shadowedBroken = !rechecking && c?.installed === true ? brokenCopies(c).length : 0;
     const subtitle =
       state === "checking"
         ? t("setup.checking")
@@ -213,6 +241,11 @@ export function SetupChecklist() {
                   {neutralBadgeText}
                 </Badge>
               ) : null}
+              {brokenInstall ? (
+                <Badge tone="failed" icon="warn" data-testid="setup-broken-badge">
+                  {t("setup.brokenBadge")}
+                </Badge>
+              ) : null}
             </div>
             <div
               className={cn(
@@ -224,7 +257,12 @@ export function SetupChecklist() {
             >
               {subtitle}
             </div>
-            {c && needsAttention && <CheckDetails check={c} />}
+            {c && shadowedBroken > 0 ? (
+              <div className="t-2xs ink3 mt-0.5" data-testid="setup-broken-shadowed">
+                {t("setup.brokenShadowed", { count: shadowedBroken })}
+              </div>
+            ) : null}
+            {c && (needsAttention || shadowedBroken > 0) && <CheckDetails check={c} />}
           </div>
           {c?.fix && (needsAttention || neutral) ? (
             <div className="flex min-w-0 basis-full items-center gap-2 pl-10 sm:basis-auto sm:pl-0">

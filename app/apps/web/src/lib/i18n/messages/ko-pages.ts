@@ -364,6 +364,16 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "setup.fix.upgrade": "업그레이드",
   "setup.fix.configure": "설정",
   "setup.details": "문제 해결 정보",
+  "setup.brokenBadge": "설치되어 있지만 깨짐",
+  "setup.brokenShadowed": "PATH 앞쪽에서 찾은 깨진 사본 {count}개를 건너뛰었습니다",
+  "setup.brokenGuide":
+    "다시 설치하면 설치 관리자가 이 파일을 덮어씁니다. 또는 아래 남은 shim을 직접 지우세요. AgentFlow는 이 파일을 바꾸지 않습니다.",
+  "setup.brokenShadowedGuide":
+    "실행 가능한 사본을 쓰고 있습니다. 나중에 가리지 않도록 아래 남은 파일을 지워도 됩니다.",
+  "setup.brokenCode.dangling_link": "끊긴 링크",
+  "setup.brokenCode.not_executable": "실행 권한 없음",
+  "setup.brokenCode.shim_target_missing": "shim 대상 없음",
+  "setup.brokenCode.unknown": "깨진 사본",
   "setup.readyToast": "{label} 준비 완료",
   "setup.recheckError": "다시 확인하지 못했습니다",
   "setup.loginCommandError": "로그인 명령을 가져오지 못했습니다",

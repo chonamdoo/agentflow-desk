@@ -120,7 +120,7 @@ ARCH_LINT_PKG="af-arch-lint"
 DESK_TOOLS_PKG="af-desk-tools"
 JOURNEY_RUNNER_PKG="af-journey-runner"
 PROTOCOL_PKG="af-protocol"
-DESK_PROTOCOL_E2E_TEST_TARGET="bots_write_scope_real_server_e2e"
+DESK_PROTOCOL_E2E_TEST_TARGETS=(bots_write_scope_real_server_e2e setup_broken_real_server_e2e)
 MODEL_MANIFEST_REL="design/model/Cargo.toml"
 MODEL_MANIFEST="$REPO_ROOT/$MODEL_MANIFEST_REL"
 
@@ -208,7 +208,10 @@ build_ci_test_args() {
   done
   SERVER_LIB_TEST_ARGS=(--lib -- "${SERVER_LIB_TEST_FILTERS[@]}")
   STAGE11_SERVER_TEST_ARGS=(--test "$G1_WIRING_TEST_TARGET")
-  STAGE11_GPUI_TEST_ARGS=(--test "$DESK_PROTOCOL_E2E_TEST_TARGET")
+  STAGE11_GPUI_TEST_ARGS=()
+  for target in "${DESK_PROTOCOL_E2E_TEST_TARGETS[@]}"; do
+    STAGE11_GPUI_TEST_ARGS+=(--test "$target")
+  done
 
   CI_TEST_RUNS=()
   ci_test_run "$SERVER_MANIFEST_REL" "$ADR_LINT_PKG"
@@ -235,7 +238,7 @@ CI_STAGE_INVENTORY=(
   "8|provider_conformance|run_stage_8|provider conformance + bot permission e2e suites|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${SERVER_TEST_TARGETS_SUMMARY}::${SERVER_LIB_TEST_FILTERS_SUMMARY}"
   "9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|${SERVER_MANIFEST_REL}:${ARCH_LINT_PKG},${ARCH_RULES_REL}"
   "10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,${SERVER_MANIFEST_REL}:${STAGE10_PKGS_SUMMARY},${GENERATED_CONTRACTS_REL},${MODEL_MANIFEST_REL}:check_model_drift"
-  "11|release_wiring_ratchet|run_stage_11|Release wiring & audit ratchet (G1/G3/G5 --release) + bots write-scope real-server e2e|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${G1_WIRING_TEST_TARGET}+${DESK_TOOLS_PKG},${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}::${DESK_PROTOCOL_E2E_TEST_TARGET}"
+  "11|release_wiring_ratchet|run_stage_11|Release wiring & audit ratchet (G1/G3/G5 --release) + desk-protocol real-server e2e|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${G1_WIRING_TEST_TARGET}+${DESK_TOOLS_PKG},${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}::$(join_by '+' "${DESK_PROTOCOL_E2E_TEST_TARGETS[@]}")"
   "12|journeys_and_redlist|run_stage_12|Journeys (report-only) & red-list --expect-fail gate|${SERVER_MANIFEST_REL}:${JOURNEY_RUNNER_PKG}+${DESK_SERVER_PKG},tests/journeys,tests/journeys-redlist"
 )
 

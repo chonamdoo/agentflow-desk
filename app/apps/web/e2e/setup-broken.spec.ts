@@ -1,21 +1,14 @@
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, test } from "@playwright/test";
+import type { SetupCheck } from "@codeden/contracts";
+import { expect, type Page, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
 
-/**
- * First-run setup with a broken Claude Code install (§14): the only `claude` on PATH is a
- * leftover npm shim whose package was removed (Windows: `claude.cmd` and `claude.ps1`;
- * elsewhere: a dangling link). The checklist says so, with the paths, instead of failing to
- * read a login state. PATH is limited to the fake bin folder and the OS's own folders, so
- * a real `claude` on this machine cannot answer instead.
- */
 const win = process.platform === "win32";
 let server: E2eServer;
 let fakeBin = "";
 
-/** The leftover shims npm leaves behind when a global package is removed. */
-function writeBrokenClaude(bin: string): void {
+function writeBrokenProviders(bin: string): void {
   mkdirSync(bin, { recursive: true });
   if (win) {
     writeFileSync(
@@ -29,9 +22,9 @@ function writeBrokenClaude(bin: string): void {
     return;
   }
   symlinkSync("../lib/node_modules/@anthropic-ai/claude-code/cli.js", join(bin, "claude"));
+  writeFileSync(join(bin, "codex"), "#!/bin/sh\necho codex-cli 0.160.0\n", { mode: 0o644 });
 }
 
-/** Only the fake bin and the system folders (cmd.exe, reg.exe, taskkill; sh). */
 function limitedPath(bin: string): string {
   if (!win) return [bin, "/usr/bin", "/bin"].join(":");
   const root = process.env.SystemRoot ?? "C:\\Windows";
@@ -43,19 +36,33 @@ function limitedPath(bin: string): string {
   ].join(";");
 }
 
-test.describe("setup with a broken Claude Code install", () => {
+async function setupStatus(page: Page): Promise<SetupCheck[]> {
+  const res = await page.request.get(`${server.url}/api/setup/status`, {
+    headers: { authorization: `Bearer ${server.token}` },
+  });
+  expect(res.status()).toBe(200);
+  return ((await res.json()) as { checks: SetupCheck[] }).checks;
+}
+
+test.describe("setup with a broken provider install (§31)", () => {
   test.beforeAll(async () => {
     test.setTimeout(120_000);
     server = await startE2eServer({
+      builtin: true,
       pinPath: true,
       env: (base, env) => {
         fakeBin = join(base, "fake-bin");
-        writeBrokenClaude(fakeBin);
+        writeBrokenProviders(fakeBin);
         const out: NodeJS.ProcessEnv = {};
         for (const [key, value] of Object.entries(env)) {
           if (key.toLowerCase() !== "path") out[key] = value;
         }
-        return { ...out, PATH: limitedPath(fakeBin) };
+        return {
+          ...out,
+          PATH: limitedPath(fakeBin),
+          AFDESK_ISOLATED_BIN_DIR: fakeBin,
+          AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: "1",
+        };
       },
     });
   });
@@ -64,27 +71,80 @@ test.describe("setup with a broken Claude Code install", () => {
     await server?.stop();
   });
 
-  test("names the broken copies instead of a login error", async ({ page }) => {
+  test("names the broken copies with reinstall guidance instead of a login error", async ({
+    page,
+  }) => {
+    const shim = join(fakeBin, win ? "claude.cmd" : "claude");
+    const reason = win ? "없는 패키지 파일을 가리킵니다" : "없는 파일을 가리킵니다";
+    const code = win ? "shim_target_missing" : "dangling_link";
+
+    const checks = await setupStatus(page);
+    const claudeBody = checks.find((c) => c.id === "claude");
+    expect(claudeBody).toMatchObject({
+      state: "error",
+      installed: false,
+      executablePath: null,
+      loggedIn: null,
+      version: null,
+      fix: { kind: "install" },
+    });
+    expect(claudeBody?.detail).toBeUndefined();
+    expect(claudeBody?.broken?.[0]).toMatchObject({ path: shim, code, reason });
+    expect(claudeBody?.broken?.[0]?.target).toContain(
+      join("@anthropic-ai", "claude-code", "cli.js"),
+    );
+    const agyBody = checks.find((c) => c.id === "agy");
+    expect(agyBody).toMatchObject({ state: "missing", installed: false });
+    expect(agyBody?.broken).toBeUndefined();
+
     await page.goto(server.launchUrl);
     await expect(page).toHaveURL(/\/setup$/);
     const checklist = page.getByTestId("setup-checklist");
-    await expect(checklist.getByText("Checking…")).toHaveCount(0, { timeout: 60_000 });
+    await expect(checklist.getByText("확인 중…")).toHaveCount(0, { timeout: 60_000 });
     const row = checklist.locator("[data-check=claude]");
-    const shim = join(fakeBin, win ? "claude.cmd" : "claude");
-    await expect(row).toContainText(`Claude Code is installed but broken: \`${shim}\``);
-    await expect(row).toContainText(
-      win ? "points at a missing package" : "points at a missing file",
-    );
-    await expect(row).toContainText("Reinstall it, or remove the leftover shim.");
-    await expect(row).not.toContainText("Could not read the Claude login state");
-    // The fix is a reinstall, not a sign-in.
-    await expect(row.getByRole("button", { name: "Install", exact: true })).toBeVisible();
-    await expect(row.getByRole("button", { name: "Sign in", exact: true })).toHaveCount(0);
+    await expect(row).toHaveAttribute("data-state", "error");
+    await expect(row.getByTestId("setup-broken-badge")).toHaveText("설치되어 있지만 깨짐");
+    await expect(row).toContainText(`Claude Code가 설치되어 있지만 깨졌습니다: \`${shim}\``);
+    await expect(row).toContainText(reason);
+    await expect(row).toContainText("다시 설치하거나 남은 shim을 지우세요");
+    await expect(row).not.toContainText(/login state|로그인 상태/i);
+    await expect(row.getByRole("button", { name: "설치", exact: true })).toBeVisible();
+    await expect(row.getByRole("button", { name: "로그인", exact: true })).toHaveCount(0);
 
-    await row.getByText("Details").click();
+    await row.getByText("문제 해결 정보").click();
     const details = row.getByTestId("check-details");
-    await expect(details).toContainText(shim);
-    await expect(details).toContainText(join("@anthropic-ai", "claude-code", "cli.js"));
+    await expect(details.getByTestId("check-broken-guide")).toContainText(
+      "남은 shim을 직접 지우세요",
+    );
+    const first = details.getByTestId("check-broken-list").locator("li").first();
+    await expect(first).toHaveAttribute("data-code", code);
+    await expect(first).toContainText(shim);
+    await expect(first).toContainText(reason);
+    await expect(first).toContainText(join("@anthropic-ai", "claude-code", "cli.js"));
     if (win) await expect(details).toContainText(join(fakeBin, "claude.ps1"));
+
+    const agyRow = checklist.locator("[data-check=agy]");
+    await expect(agyRow).toHaveAttribute("data-state", "missing");
+    await expect(agyRow.getByTestId("setup-broken-badge")).toHaveCount(0);
+
+    if (win) return;
+    const copy = join(fakeBin, "codex");
+    expect(checks.find((c) => c.id === "codex")).toMatchObject({
+      state: "error",
+      installed: false,
+      fix: { kind: "install" },
+      broken: [{ path: copy, code: "not_executable", reason: "실행 권한이 없습니다" }],
+    });
+    expect(checks.find((c) => c.id === "codex")?.broken?.[0]).not.toHaveProperty("target");
+    const codexRow = checklist.locator("[data-check=codex]");
+    await expect(codexRow.getByTestId("setup-broken-badge")).toBeVisible();
+    await expect(codexRow).toContainText(
+      `Codex가 설치되어 있지만 깨졌습니다: \`${copy}\` 실행 권한이 없습니다`,
+    );
+    await codexRow.getByText("문제 해결 정보").click();
+    const item = codexRow.getByTestId("check-broken-list").locator("li").first();
+    await expect(item).toHaveAttribute("data-code", "not_executable");
+    await expect(item).toContainText("실행 권한 없음");
+    await expect(item).toContainText(copy);
   });
 });

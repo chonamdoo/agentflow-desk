@@ -11,6 +11,7 @@ import { SetupChecklist } from "@/components/setup/checklist";
 import { PROVIDER_NAMES } from "@/components/usage/format";
 import { colorSlots } from "@/components/usage/palette";
 import { createMockClient } from "@/lib/api/mock";
+import { parseSetupStatus } from "@/lib/setup-compat";
 import { renderWithClient } from "./utils";
 
 function makeSetupStatus(
@@ -189,5 +190,92 @@ describe("SetupChecklist primary vs optional providers", () => {
     expect(mainList.querySelector('[data-check="claude"] .mk')?.getAttribute("data-r")).toBe("no");
     const notice = await screen.findByTestId("setup-no-providers-notice");
     expect(notice.textContent).toMatch(/Skip setup/i);
+  });
+});
+
+describe("SetupChecklist broken installs (§31)", () => {
+  it("shows a broken install apart from not installed, with paths, codes, and reinstall guidance", async () => {
+    const status = makeSetupStatus({ claude: "missing" });
+    const claude = status.checks.find((c) => c.id === "claude");
+    if (!claude) throw new Error("claude check missing");
+    Object.assign(claude, {
+      state: "error",
+      installed: false,
+      message:
+        "Claude Code가 설치되어 있지만 깨졌습니다: `/fake/bin/claude` 없는 파일을 가리킵니다. 다시 설치하거나 남은 shim을 지우세요",
+      broken: [
+        {
+          path: "/fake/bin/claude",
+          code: "dangling_link",
+          reason: "없는 파일을 가리킵니다",
+          target: "/fake/lib/cli.js",
+        },
+        { path: "/other/claude", code: "future_code", reason: "알 수 없음" },
+      ],
+      fix: { kind: "install", command: "npm install -g @anthropic-ai/claude-code" },
+    });
+    const client = createMockClient();
+    vi.spyOn(client, "getSetupStatus").mockResolvedValue(
+      parseSetupStatus(status),
+    );
+
+    renderWithClient(<SetupChecklist />, client);
+
+    const mainList = await screen.findByTestId("setup-checklist");
+    const row = (await within(mainList).findByText("Claude Code")).closest(
+      '[data-check="claude"]',
+    ) as HTMLElement;
+    expect(within(row).getByTestId("setup-broken-badge").textContent).toContain(
+      "Installed but broken",
+    );
+    expect(row.textContent).toContain("`/fake/bin/claude` 없는 파일을 가리킵니다");
+    expect(row.textContent).not.toMatch(/sign in|login state/i);
+    expect(within(row).getByRole("button", { name: "Install" })).toBeTruthy();
+    expect(within(row).queryByRole("button", { name: "Sign in" })).toBeNull();
+    const details = within(row).getByTestId("check-details");
+    expect(within(details).getByTestId("check-broken-guide").textContent).toContain(
+      "delete the leftover shims",
+    );
+    const items = within(details).getByTestId("check-broken-list").querySelectorAll("li");
+    expect([...items].map((li) => li.getAttribute("data-code"))).toEqual([
+      "dangling_link",
+      "unknown",
+    ]);
+    expect(items[0]?.textContent).toContain("Dangling link");
+    expect(items[0]?.textContent).toContain("/fake/bin/claude");
+    expect(items[0]?.textContent).toContain("/fake/lib/cli.js");
+    expect(items[1]?.textContent).toContain("Broken copy");
+
+    const missing = mainList.querySelector('[data-check="codex"]') as HTMLElement;
+    expect(within(missing).queryByTestId("setup-broken-badge")).toBeNull();
+  });
+
+  it("notes shadowed broken copies on a working install without flagging it", async () => {
+    const status = makeSetupStatus();
+    const claude = status.checks.find((c) => c.id === "claude");
+    if (!claude) throw new Error("claude check missing");
+    claude.broken = [
+      { path: "/early/bin/claude", code: "not_executable", reason: "실행 권한이 없습니다" },
+    ];
+    const client = createMockClient();
+    vi.spyOn(client, "getSetupStatus").mockResolvedValue(status);
+
+    renderWithClient(<SetupChecklist />, client);
+
+    const mainList = await screen.findByTestId("setup-checklist");
+    const row = (await within(mainList).findByText("Claude Code")).closest(
+      '[data-check="claude"]',
+    ) as HTMLElement;
+    expect(row.querySelector(".mk")?.getAttribute("data-r")).toBe("ok");
+    expect(within(row).queryByTestId("setup-broken-badge")).toBeNull();
+    expect(within(row).getByTestId("setup-broken-shadowed").textContent).toContain(
+      "Broken copies skipped earlier on PATH: 1",
+    );
+    const details = within(row).getByTestId("check-details");
+    expect(within(details).getByTestId("check-broken-guide").textContent).toContain(
+      "A working copy is in use",
+    );
+    expect(details.textContent).toContain("/early/bin/claude");
+    expect(details.textContent).toContain("Not executable");
   });
 });
