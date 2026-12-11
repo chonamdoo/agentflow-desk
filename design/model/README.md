@@ -367,6 +367,10 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin swarm_board_mo
 
 `a983c67de`에서 `failover_model`, `resume_reseed_model`, `stream_fanout_model`, `session_failover_model`, `swarm_board_model`, `policy_model`의 설계와 변이 검사를 통과했다. 재시드 모델은 임계 도달 여부를 입력으로 사용한다. 실제 기본 컨텍스트 창 200,000토큰의 재시드 경계는 150,000토큰이다.
 
+### #667 P6 프로바이더 CLI 수동 갱신(`CONTRACTS §32`) 검증
+
+`391a05a7e`에서 `CONTRACTS §32.8`(모델 전이 무변경)을 확인하고 `abort_model`, `gates_model`, `failover_model`, `resume_reseed_model`, `stream_fanout_model`, `session_failover_model`, `delegation_model`, `swarm_board_model`, `policy_model`의 설계와 변이 전수 검증을 통과했다.
+
 ## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)
 
 `design/model/coverage.tsv`가 저장소의 모든 12개 모델 바이너리(`design/model/src/bin/*_model.rs`)에 대한 `sync_commit`, 로컬 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트(있을 경우)를 단일 진실 원천으로 기록한다.
