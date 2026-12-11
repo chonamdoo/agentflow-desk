@@ -1,0 +1,138 @@
+{
+  "schemaVersion": 1,
+  "id": "R11-pinned-policy",
+  "title": "고정 af 실행의 모델과 프로바이더 정책을 검증한다.",
+  "category": "regression",
+  "ciBucket": "nightly",
+  "tiers": [
+    "T0_fake"
+  ],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "fakeProviders": {
+      "claude": {
+        "mode": "ok"
+      },
+      "codex": {
+        "mode": "ok"
+      },
+      "agy": {
+        "mode": "ok"
+      },
+      "cursor": {
+        "mode": "ok"
+      }
+    },
+    "gitRepos": [
+      {
+        "name": "main",
+        "initGit": true,
+        "initialFiles": {
+          "README.md": "R11 fixture"
+        }
+      }
+    ],
+    "fakeAf": true
+  },
+  "clients": [
+    "clientA"
+  ],
+  "steps": [
+    {
+      "id": "r11-pinned-allowlist",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "고정 실행용 모델 허용 목록에 한 모델만 등록한다.",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 200,
+        "body": {
+          "providers": {
+            "allowlist": [
+              {
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "account": "default"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "r11-pinned-model",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "허용 목록 밖의 고정 모델로 시작하면 실행을 거부한다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/af/start",
+        "expectStatus": 409,
+        "expectJson": {
+          "/error/code": "model_not_allowed"
+        },
+        "body": {
+          "project": "$REPO_MAIN",
+          "task": "R11_PINNED",
+          "cwd": "$REPO_MAIN",
+          "provider": "claude",
+          "model": "claude-haiku-4-5"
+        }
+      }
+    },
+    {
+      "id": "r11-pinned-disable",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "고정 실행에서 사용하는 프로바이더를 끈다.",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 200,
+        "body": {
+          "providers": {
+            "disabled": [
+              "claude"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "r11-provider-disabled-status",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "꺼진 프로바이더의 상태 조회가 disabled=true를 반환한다.",
+      "api": {
+        "method": "GET",
+        "path": "/api/providers/claude",
+        "expectStatus": 200,
+        "expectJson": {
+          "/disabled": true,
+          "/enabled": false
+        }
+      }
+    },
+    {
+      "id": "r11-pinned-disabled",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "모델을 생략해도 꺼진 프로바이더의 고정 실행을 거부한다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/af/start",
+        "expectStatus": 409,
+        "expectJson": {
+          "/error/code": "provider_disabled"
+        },
+        "body": {
+          "project": "$REPO_MAIN",
+          "task": "R11_PINNED",
+          "cwd": "$REPO_MAIN",
+          "provider": "claude"
+        }
+      }
+    }
+  ]
+}

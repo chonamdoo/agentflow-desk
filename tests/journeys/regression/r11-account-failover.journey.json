@@ -1,0 +1,180 @@
+{
+  "schemaVersion": 1,
+  "id": "R11-account-failover",
+  "title": "백업 계정의 모델 허용 목록을 확인한다.",
+  "category": "regression",
+  "ciBucket": "nightly",
+  "tiers": [
+    "T0_fake"
+  ],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "fakeProviders": {
+      "claude": {
+        "mode": "ok"
+      },
+      "codex": {
+        "mode": "ok"
+      },
+      "agy": {
+        "mode": "ok"
+      },
+      "cursor": {
+        "mode": "ok"
+      }
+    },
+    "seedProfileDirs": [
+      "acc-c1",
+      "acc-c2"
+    ],
+    "fakeScript": [
+      {
+        "provider": "claude",
+        "accountContains": "acc-c1",
+        "action": "fail_429_rate_limit"
+      }
+    ]
+  },
+  "clients": [
+    "clientA"
+  ],
+  "steps": [
+    {
+      "id": "r11-account-1",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "Claude 주 계정 acc-c1을 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/provider-accounts",
+        "expectStatus": 201,
+        "body": {
+          "id": "acc-c1",
+          "providerKind": "claude",
+          "label": "claude-1",
+          "authMode": "subscription_cli",
+          "profileIsolation": "isolated_dir",
+          "profileDir": "profiles/acc-c1"
+        }
+      }
+    },
+    {
+      "id": "r11-account-2",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "Claude 백업 계정 acc-c2를 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/provider-accounts",
+        "expectStatus": 201,
+        "body": {
+          "id": "acc-c2",
+          "providerKind": "claude",
+          "label": "claude-2",
+          "authMode": "subscription_cli",
+          "profileIsolation": "isolated_dir",
+          "profileDir": "profiles/acc-c2"
+        }
+      }
+    },
+    {
+      "id": "r11-backup-policy",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "첫 계정만 허용하고 두 번째 계정을 자동 전환 대상으로 지정한다.",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 200,
+        "body": {
+          "providers": {
+            "allowlist": [
+              {
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "account": "acc-c1"
+              }
+            ],
+            "accountFailover": {
+              "claude": {
+                "autoSwitchOnLimit": true,
+                "backupAccountIds": [
+                  "acc-c2"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "r11-account-denied",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "준비된 계정도 허용 목록에 없으면 거부한다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/policy/evaluate",
+        "expectStatus": 200,
+        "body": {
+          "provider": "claude",
+          "surface": "session",
+          "model": "claude-sonnet-4-6",
+          "accountId": "acc-c2"
+        },
+        "expectJson": {
+          "/allowed": false,
+          "/code": "model_not_allowed"
+        }
+      }
+    },
+    {
+      "id": "r11-backup-denied",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "첫 계정이 한도에 도달하면 허용 목록 밖의 백업 계정으로 턴을 재개할 수 없다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "expectStatus": 201,
+        "waitTerminal": "session",
+        "expectTerminalStatus": "failed",
+        "body": {
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "accountId": "acc-c1",
+          "text": "R11_BACKUP",
+          "cwd": "$REPO_MAIN"
+        }
+      },
+      "save": {
+        "sid": "/sessionId"
+      },
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 1,
+          "provider": "claude",
+          "promptContains": [
+            "R11_BACKUP"
+          ],
+          "accountEnvKeyPrefix": "data/profiles/acc-c1"
+        }
+      }
+    },
+    {
+      "id": "r11-primary-retained",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "실패한 세션은 처음 계정을 유지한다.",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID",
+        "expectStatus": 200,
+        "expectJson": {
+          "/turns/0/error/code": "account_unavailable",
+          "/session/accountId": "acc-c1"
+        }
+      }
+    }
+  ]
+}

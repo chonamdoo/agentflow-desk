@@ -1,0 +1,102 @@
+{
+  "schemaVersion": 1,
+  "id": "R11-room-estop",
+  "title": "전체 정지 중 그룹 방이 프로바이더 호출 없이 ESTOPPED로 끝난다.",
+  "category": "regression",
+  "ciBucket": "nightly",
+  "tiers": [
+    "T0_fake"
+  ],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "fakeProviders": {
+      "claude": {
+        "mode": "ok"
+      },
+      "codex": {
+        "mode": "ok"
+      },
+      "agy": {
+        "mode": "ok"
+      },
+      "cursor": {
+        "mode": "ok"
+      }
+    }
+  },
+  "clients": [
+    "clientA"
+  ],
+  "steps": [
+    {
+      "id": "r11-stop",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "소유자가 전체 정지를 켠다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/estop",
+        "expectStatus": 200,
+        "body": {
+          "active": true
+        },
+        "expectJson": {
+          "/active": true
+        }
+      }
+    },
+    {
+      "id": "r11-room-bot",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "정지 중 방의 멤버로 사용할 봇을 등록한다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "r11-room-bot",
+          "slug": "r11-room-bot",
+          "displayName": "R11 Bot",
+          "agentHarness": "claude"
+        }
+      }
+    },
+    {
+      "id": "r11-room-start",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "전체 정지 중 방 실행이 정지 상태로 끝나고 프로바이더 호출은 0건이다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms",
+        "expectStatus": 201,
+        "body": {
+          "roomId": "r11-room",
+          "name": "R11 Room",
+          "mode": "standup",
+          "members": [
+            "r11-room-bot"
+          ],
+          "autoRun": true,
+          "starterPrompt": "R11_STOPPED"
+        },
+        "waitTerminal": "room",
+        "expectTerminalStatus": "ESTOPPED"
+      },
+      "fakeAssert": {
+        "noInvocations": {}
+      },
+      "dbAssert": [
+        {
+          "table": "events",
+          "where": {
+            "type": "room.updated"
+          },
+          "minRows": 2,
+          "maxRows": 2
+        }
+      ]
+    }
+  ]
+}
