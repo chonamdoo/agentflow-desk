@@ -49,7 +49,7 @@ baseline: main@4dd916d2
 | 봇 사이 system 층 공유를 위한 순서 재배치(공통 지침 먼저, 정체성 나중) | 공유 경계에 breakpoint가 있어야 읽힌다. CLI가 append 텍스트를 어떻게 블록으로 나누는지는 Desk가 정하지 못한다 |
 | API 달러 기준 손익 계산, 가격표 갱신 | 사용자는 본인 구독만 쓴다. `reported_cost_usd`는 CLI의 추정값이지 청구액이 아니다 |
 | `usage_ledger` 기존 열의 뜻 변경, 사용량 화면(GPUI) 변경 | 기존 보고서·CSV의 바이트를 지킨다. 화면은 데이터가 쌓인 뒤 별도 이슈 |
-| 재시드 수치(`min(90K, 창의 50%)`)와 창 크기 추정표 변경 | 입력을 고치는 것과 수치를 고치는 것을 한 번에 하지 않는다. 계측 뒤 별도 결정 |
+| 창 크기 추정표 변경 | #754에서 기존 추정표를 유지하고 재시드 기준만 조정했다(§2.4.1) |
 | 프로바이더 CLI 설치·업그레이드·버전 강제 | 사용자의 구독 CLI다. 2.2에서 버전에 기대지 않는 설계를 택한다 |
 | `af` 코어, `.agent-flow/` 원장, `tools.lock.json` 변경 | 이 ADR은 Desk 호스트의 프롬프트 조립과 서버 DB만 다룬다. `af` 동사를 새로 부르지 않는다 |
 
@@ -224,7 +224,7 @@ CREATE TABLE usage_turn_detail (
 - 판정은 `consume_bot_conversation_resume_token`이 돌려준 값만 본다. `latest_bot_conversation_input_tokens`(최근 3행의 MAX)는 지운다.
 - **재시드 직후 재발이 구조적으로 없다.** 재시드 턴이 끝나면 새 세션의 작은 점유량이 새 토큰과 함께 저장된다. 다음 턴은 그 값을 본다.
 - `NULL`(모름)이면 **토큰 수로는 재시드하지 않는다.** 프로바이더가 컨텍스트 초과로 실패하면 기존 실패 경로가 slot을 비우고(`b01`/`b02`) 다음 턴이 재시드한다. 새 상한을 만들지 않는다.
-- 판정식 `min(90K, 창의 50%)`과 `>=`는 그대로다(`b06` 경계표 유지). 이 수치는 능력 보조(B 부류)다.
+- 재시드 기준은 #754부터 추정 컨텍스트 창의 75%를 올림한 값이다. 기본 창 200,000에서는 점유량 149,999까지 재개하고 150,000부터 재시드한다. `b06`이 두 경계를 확인한다. `AFDESK_B_OFF=1`이면 점유량에 따른 조기 재시드를 끄고 비밀 마스킹과 현재 승인·위임 목록을 유지한다.
 
 #### 2.4.2 결속 해시의 구성
 
@@ -372,7 +372,7 @@ CREATE TABLE usage_turn_detail (
 
 | id | 시험 | 지금 | 끄면 실패 |
 | --- | --- | --- | --- |
-| T-S1 | `b06` e2e에 4·5턴 추가(mock 점유 `[(1, 89_999), (2, 90_000), (3, 100), (4, 100)]`): `rpc-4`와 `rpc-5`에 `session/resume`이 있고 `sessionId`가 재시드 턴이 만든 세션이다 | **실패**(3행 MAX가 90,000) | 판정을 3행 MAX로 되돌리면 실패 |
+| T-S1 | `b06` e2e에 4·5턴 추가(mock 점유 `[(1, 149_999), (2, 150_000), (3, 100), (4, 100)]`): `rpc-4`와 `rpc-5`에 `session/resume`이 있고 `sessionId`가 재시드 턴이 만든 세션이다 | **실패**(3행 MAX가 150,000) | 판정을 3행 MAX로 되돌리면 실패 |
 | T-S2 | 판정 단위: 회전으로 저장된 점유가 95,000 → 재시드, 그 턴이 10,000으로 회전 → 다음은 resume. 점유가 `NULL` → resume | 실패 | — |
 | T-S3 | 점유의 출처: mock ACP가 한 턴에 usage 이벤트 셋(각 35,000)을 내면 저장 값이 35,000이다(합 105,000이 아니다) | 확인 필요 | 합산하면 실패 |
 | T-S4 | 결속: 날짜 둘, 한도 상태 둘에서 해시가 같다. 봇 지침·공통 지침·역할·구성 slot 정의를 각각 바꾸면 해시가 다르다 | 실패(날짜·한도로 달라짐) | 날짜·한도를 입력에 되돌리면 실패 |
@@ -531,7 +531,7 @@ PR-3·PR-5·PR-7은 캐시 측정 결과와 무관하게 진행한다(정합성 
 
 ### 10.4 오프라인 5축 루브릭과 끄면 실패 시험
 
-`evaluate_compaction_rubric`은 유료 모델 호출 없이 실제 컴팩션 산출물(`CompactionEvalArtifacts`: 렌더된 handoff, 저장 체크포인트, 관측된 system 프롬프트, 분할 후 유지된 최근 메시지)을 직접 검사해 아래 5개 축과 DC1·비밀 누출을 채점한다(`server-rs/crates/af-desk-server/tests/prompt_compaction_rubric.rs`).
+`evaluate_compaction_rubric`은 유료 모델 호출 없이 실제 컴팩션 산출물(`CompactionEvalArtifacts`: 렌더된 handoff, 저장 체크포인트, 관측된 system 프롬프트, 분할 후 유지된 최근 메시지)을 직접 검사해 아래 5개 축과 DC1·비밀 누출을 채점한다(`server-rs/crates/af-desk-server/src/prompt_compaction/tests.rs`).
 
 | 축 | 기준 | 통과 조건 | 끄면 실패 검증 |
 | --- | --- | --- | --- |
@@ -548,7 +548,7 @@ PR-3·PR-5·PR-7은 캐시 측정 결과와 무관하게 진행한다(정합성 
 | 구성 요소 | 분류 | `af` 코어 원장·DB 스키마 영향 | 제거 이음새 (Unship Seam) |
 | --- | --- | --- | --- |
 | 구조화 컴팩션 엔진 (`server-rs/crates/af-desk-server/src/prompt_compaction.rs`) | Class B 삭제 가능 하네스 | 없음(기존 `prompt_checkpoint` 행 재사용, 스키마 무변경) | `prompt_compaction.rs` 삭제 + `lib.rs` 모듈 선언 1줄 제거 + `bot_chat_runner.rs` 이음새 2곳 원복만으로 분리 가능 |
-| 오프라인 5축 루브릭 평가기 및 시험 (`prompt_compaction::evaluate_compaction_rubric`, `tests/prompt_compaction_rubric.rs`) | Class B 오프라인 검증 하네스 | 없음(런타임 비경로, 유료 호출 0건) | 시험 파일과 평가 함수 삭제만으로 분리 가능; 서버 실행 경로 무영향 |
+| 오프라인 5축 루브릭 평가기 및 시험 (`prompt_compaction::rubric::evaluate_compaction_rubric`, `src/prompt_compaction/tests.rs`) | Class B 오프라인 검증 하네스 | 없음(런타임 비경로, 유료 호출 0건) | 시험 파일과 평가 함수 삭제만으로 분리 가능; 서버 실행 경로 무영향 |
 | live `[Open Items]` 참조 렌더 (`load_live_open_item_refs`, `render_bot_checkpoint_handoff_prefix`) | Class B 읽기 전용 투영 | 없음(읽기 전용 조회, DB 쓰기 0건) | `build_bot_handoff_context`의 1줄 호출 제거로 분리 가능 |
 
 ### 제거(Unship) 발동 조건
@@ -558,5 +558,5 @@ PR-3·PR-5·PR-7은 캐시 측정 결과와 무관하게 진행한다(정합성 
 1. 지원하는 모든 1:1 봇 프로바이더(Claude, Codex, agy)가 네이티브 컴팩션에서 정적 system 프리픽스 바이트를 깨지 않고 `tool_use`/`tool_result` 쌍을 보존한다.
 2. 프로바이더 네이티브 컴팩션과 handoff가 DC1 경계(승인·실행 연결 메시지 본문 비복제, `run_done` 영수증 기반 완료 판정)를 깨지 않는다는 사실이 통합 시험으로 확인된다.
 3. 동일 합성 대화 코퍼스에서 네이티브 경로가 본 ADR §10.4의 5축 루브릭 기준(100% / ≥95% / 100% / 100% / 0%)을 연속으로 통과한다.
-4. 제거 전 임시 사본에서 `prompt_compaction.rs`와 `tests/prompt_compaction_rubric.rs`를 지우고 `bot_chat_runner.rs` 이음새를 되돌린 상태에서 `af-desk-server` 빌드·`history_paging`·`bot_resume_reseed_e2e`·`cache_prefix_hygiene` 시험이 전부 통과한다.
+4. 제거 전 임시 사본에서 `prompt_compaction.rs`와 `src/prompt_compaction/tests.rs`를 지우고 `bot_chat_runner.rs` 이음새를 되돌린 상태에서 `af-desk-server` 빌드·`history_paging`·`bot_resume_reseed_e2e`·`cache_prefix_hygiene` 시험이 전부 통과한다.
 

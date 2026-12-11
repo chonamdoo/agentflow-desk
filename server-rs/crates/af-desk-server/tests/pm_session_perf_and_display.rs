@@ -401,8 +401,8 @@ async fn get_session_detail_returns_position_33_assistant_message_with_file_evid
 }
 
 #[tokio::test]
-async fn pm_session_auto_reseeds_when_last_context_tokens_reaches_90k_and_resumes_after_fresh_turn()
-{
+async fn pm_session_auto_reseeds_when_last_context_tokens_reaches_150k_and_resumes_after_fresh_turn()
+ {
     let script = r#"#!/bin/sh
 set -eu
 LOG="__CALLS_LOG__"
@@ -422,7 +422,7 @@ else
   printf '%s\n' '{"type":"result","subtype":"success","result":"계속 이어서 진행할게요.","session_id":"fresh-claude-tok-2","usage":{"input_tokens":150,"output_tokens":90,"cache_read_input_tokens":12500,"cache_creation_input_tokens":200}}'
 fi
 "#;
-    let harness = TestHarness::start("reseed-90k", script).await;
+    let harness = TestHarness::start("reseed-150k", script).await;
 
     let (st, proj) = harness
         .req(
@@ -1093,8 +1093,8 @@ fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_providers_
     }
 
     let gpt4o_mid = SessionLatestUsage {
-        last_context_tokens: 64_000,
-        peak_context_tokens: 64_000,
+        last_context_tokens: 96_000,
+        peak_context_tokens: 96_000,
         input_tokens: 100,
         output_tokens: 100,
         cache_read_tokens: 0,
@@ -1115,8 +1115,8 @@ fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_providers_
     );
 
     let below_1m = SessionLatestUsage {
-        last_context_tokens: 449_999,
-        peak_context_tokens: 449_999,
+        last_context_tokens: 749_999,
+        peak_context_tokens: 749_999,
         ..below.clone()
     };
     let d_below_1m = evaluate_session_resume_policy(
@@ -1132,8 +1132,8 @@ fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_providers_
     assert!(!d_below_1m.use_structured_handoff);
 
     let at_1m = SessionLatestUsage {
-        last_context_tokens: 450_000,
-        peak_context_tokens: 450_000,
+        last_context_tokens: 750_000,
+        peak_context_tokens: 750_000,
         ..below.clone()
     };
     let d_at_1m = evaluate_session_resume_policy(

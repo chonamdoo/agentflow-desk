@@ -174,7 +174,18 @@
             "provider": "claude",
             "promptContains": "U3_ROOM_DELIVER",
             "action": "ok",
-            "responseText": "U3_PM_ROOM_POST: Daily briefing ready.\n<handoff to=\"u3-eng-lead\" brief=\"U3_HANDOFF_BRIEF: Review daily QA and AF run status\"/>"
+            "responseText": "U3_PM_ROOM_POST: Daily briefing ready.",
+            "mcpCalls": [
+              {
+                "server": "afdesk",
+                "tool": "room_route",
+                "arguments": {
+                  "action": "handoff",
+                  "to": "u3-eng-lead",
+                  "brief": "U3_HANDOFF_BRIEF: Review daily QA and AF run status"
+                }
+              }
+            ]
           },
           {
             "provider": "codex",

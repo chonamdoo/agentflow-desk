@@ -132,7 +132,6 @@ server-rs/crates/af-desk-server/tests/project_add_diagnostic.rs
 server-rs/crates/af-desk-server/tests/project_brief_mcp_e2e.rs
 server-rs/crates/af-desk-server/tests/project_settings_clone_e2e.rs
 server-rs/crates/af-desk-server/tests/projects_create_contract_e2e.rs
-server-rs/crates/af-desk-server/tests/prompt_compaction_rubric.rs
 server-rs/crates/af-desk-server/tests/provider_account_api_key.rs
 server-rs/crates/af-desk-server/tests/provider_account_probe_e2e.rs
 server-rs/crates/af-desk-server/tests/publish_credential.rs
@@ -144,7 +143,6 @@ server-rs/crates/af-desk-server/tests/qa_mobile_local_e2e.rs
 server-rs/crates/af-desk-server/tests/qa_node_lease_and_room_dedup.rs
 server-rs/crates/af-desk-server/tests/qa_node_security_and_artifacts.rs
 server-rs/crates/af-desk-server/tests/qa_summary_e2e.rs
-server-rs/crates/af-desk-server/tests/room_runner_e2e.rs
 server-rs/crates/af-desk-server/tests/room_summary_e2e.rs
 server-rs/crates/af-desk-server/tests/runtime_reliability_hardening.rs
 server-rs/crates/af-desk-server/tests/schedule_calendar.rs
@@ -164,7 +162,6 @@ server-rs/crates/af-desk-server/tests/ssh_attach_security.rs
 server-rs/crates/af-desk-server/tests/stream_drain_resilience.rs
 server-rs/crates/af-desk-server/tests/tailscale_desired.rs
 server-rs/crates/af-desk-server/tests/tailscale_serve_pairing.rs
-server-rs/crates/af-desk-server/tests/triangulation_e2e.rs
 server-rs/crates/af-desk-server/tests/ui_design_skill_e2e.rs
 server-rs/crates/af-desk-server/tests/usage_ledger_e2e.rs
 server-rs/crates/af-desk-server/tests/user_regression_cases.rs

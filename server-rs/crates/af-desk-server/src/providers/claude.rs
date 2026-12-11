@@ -822,6 +822,7 @@ impl ProviderAdapter for ClaudeAdapter {
             startup_timeout: StartupTimeout::Standard,
         },
         capabilities: Capabilities {
+            room_routing: BotRouting::DeskMcpTools,
             bot_routing: BotRouting::ResponseTags,
             auto_fallback: true,
             auto_fallback_priority: Some(2),
@@ -996,6 +997,25 @@ fn append_claude_allowed_tools(args: &mut Vec<String>, extra_tools: &[String]) {
 pub(crate) fn format_claude_mcp_allowed_tool(server_name: &str, tool_name: &str) -> String {
     let normalized_tool = tool_name.replace('.', "_");
     format!("mcp__{server_name}__{normalized_tool}")
+}
+
+pub(crate) fn attach_room_routing(
+    spawn: &mut ProcessSpec,
+    url: &str,
+    token_env: &str,
+    token: &str,
+    names: &[String],
+) {
+    let config = serde_json::json!({"mcpServers":{"afdesk":{"type":"http","url":url,"headers":{"Authorization":format!("Bearer ${{{token_env}}}")}}}});
+    spawn.env.insert(token_env.to_owned(), token.to_owned());
+    spawn
+        .args
+        .extend(["--mcp-config".to_owned(), config.to_string()]);
+    let tools = names
+        .iter()
+        .map(|name| format_claude_mcp_allowed_tool("afdesk", name))
+        .collect::<Vec<_>>();
+    append_claude_allowed_tools(&mut spawn.args, &tools);
 }
 
 pub(crate) fn append_claude_mcp_attachment(
@@ -1241,8 +1261,8 @@ impl ClaudeAdapter {
         match request.isolation {
             IsolationScope::AfWorker => {}
             IsolationScope::Session => {
-                if request.permission.allows_session_work_items_mcp()
-                    && let Some(wi) = &request.session_work_items_mcp
+                if let Some(wi) = &request.session_work_items_mcp
+                    && (wi.is_report_only() || request.permission.allows_session_work_items_mcp())
                     && let Some(config_path) = &wi.mcp_config_path
                 {
                     append_claude_mcp_attachment(

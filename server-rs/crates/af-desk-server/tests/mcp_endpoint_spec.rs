@@ -214,7 +214,14 @@ async fn mcp_tools_list_schemas_and_initialize_capabilities_conform() {
     let tools = tools_body["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 23, "expected all 23 desk MCP tools");
+    let reporter_enabled = !af_desk_server::mcp_schema_compat::is_class_b_off();
+    assert_eq!(tools.len(), 23 + usize::from(reporter_enabled));
+    assert_eq!(
+        tools
+            .iter()
+            .any(|tool| tool["name"] == "report_harness_issue"),
+        reporter_enabled
+    );
 
     for tool in tools {
         let name = tool["name"].as_str().expect("tool name");
@@ -883,7 +890,17 @@ async fn mcp_tools_list_filters_by_caller_scope() {
         .filter_map(|t| t["name"].as_str().map(ToString::to_string))
         .collect();
     assert!(!bot_names.contains(&"desk.snapshot".to_string()));
+    assert!(!bot_names.iter().any(|name| name == "report_harness_issue"));
     assert!(bot_names.contains(&"desk.bots.memory.pack".to_string()));
+    let denied = post_json(
+        port,
+        Some("spec-bot-tok"),
+        &json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"report_harness_issue","arguments":{"category":"environment","summary":"Probe","evidence":"Bot probe","tool_name":"provider_probe"}}}),
+    ).await.json();
+    assert_eq!(
+        denied["error"]["data"]["code"], "mcp_tool_not_allowed_for_scope",
+        "{denied}"
+    );
 
     let wi_names: Vec<String> = post_json(
         port,

@@ -986,6 +986,7 @@ pub enum UsageMode {
 #[derive(Debug, Clone, Copy)]
 pub struct Capabilities {
     pub bot_routing: BotRouting,
+    pub room_routing: BotRouting,
     pub auto_fallback: bool,
     pub auto_fallback_priority: Option<u8>,
     pub af_coding_delegation: bool,
@@ -1688,6 +1689,11 @@ impl std::fmt::Debug for SessionWorkItemsMcpAttachment {
 }
 
 impl SessionWorkItemsMcpAttachment {
+    pub(crate) fn is_report_only(&self) -> bool {
+        self.allowed_tool_names == [crate::self_improvement::REPORT_HARNESS_ISSUE]
+            && !crate::mcp_schema_compat::is_class_b_off()
+    }
+
     /// Returns the ACP `mcpServers` HTTP entry object for AGY sessions.
     pub fn acp_server_entry(&self) -> Value {
         json!({

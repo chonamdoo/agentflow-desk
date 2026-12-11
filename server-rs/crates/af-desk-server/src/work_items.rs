@@ -26,8 +26,9 @@ use crate::prompt_compaction::LiveOpenItemRef;
 use crate::providers::{SessionWorkItemsMcpAttachment, SupportedProvider};
 use crate::readonly_brief_mcp::TempMcpConfigFile;
 use crate::routes_batch1::{db_error_response, run_db};
-use crate::routes_batch3::Batch3Context;
+use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::json_response_opts;
+use crate::self_improvement::report_mcp::ReportMcpServer;
 use crate::session_runner::CliUsageSnapshot;
 
 /// Environment variable disabling Class B work-item auto-reinjection while keeping Class A API/DB/UI active.
@@ -76,6 +77,7 @@ pub struct ActiveSessionWorkItemsMcp {
     revoked: bool,
     pub attachment: SessionWorkItemsMcpAttachment,
     _claude_config_guard: Option<TempMcpConfigFile>,
+    _report_server: Option<ReportMcpServer>,
 }
 
 impl ActiveSessionWorkItemsMcp {
@@ -144,25 +146,89 @@ fn random_session_mcp_token() -> std::io::Result<String> {
     Ok(token)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionMcpScope {
+    WorkItems,
+    Report,
+    WorkItemsAndReport,
+}
+
+impl SessionMcpScope {
+    pub(crate) fn resolve(work_items: bool, unattended: bool) -> Option<Self> {
+        match (
+            work_items,
+            unattended && !crate::mcp_schema_compat::is_class_b_off(),
+        ) {
+            (true, true) => Some(Self::WorkItemsAndReport),
+            (true, false) => Some(Self::WorkItems),
+            (false, true) => Some(Self::Report),
+            (false, false) => None,
+        }
+    }
+
+    pub(crate) fn from_role(role: &str) -> Option<Self> {
+        [Self::WorkItems, Self::Report, Self::WorkItemsAndReport]
+            .into_iter()
+            .find(|scope| role.eq_ignore_ascii_case(scope.role()))
+    }
+
+    fn role(self) -> &'static str {
+        match self {
+            Self::WorkItems => MCP_ROLE_SESSION_WORK_ITEMS,
+            Self::Report => "session_harness_report",
+            Self::WorkItemsAndReport => "session_work_items_and_report",
+        }
+    }
+
+    pub(crate) fn tools(self) -> Vec<&'static str> {
+        let mut names = if self == Self::Report {
+            Vec::new()
+        } else {
+            SESSION_WORK_ITEMS_MCP_TOOLS.to_vec()
+        };
+        if self != Self::WorkItems && !crate::mcp_schema_compat::is_class_b_off() {
+            names.push(crate::self_improvement::REPORT_HARNESS_ISSUE);
+        }
+        names
+    }
+}
+
 /// Issues a per-turn session-scoped MCP token and provider attachment when the host `/mcp` listener is active.
-pub async fn maybe_prepare_session_work_items_mcp(
+pub(crate) async fn maybe_prepare_session_work_items_mcp(
     db: &Arc<DeskDb>,
     data_dir: &Path,
-    local_mcp_endpoint: Option<String>,
+    state: &Arc<Batch3State>,
     session_id: &str,
     project_id: Option<&str>,
     provider: SupportedProvider,
+    scope: SessionMcpScope,
 ) -> Option<ActiveSessionWorkItemsMcp> {
-    let url = local_mcp_endpoint
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_string();
     let sid = session_id.trim().to_string();
     if sid.is_empty() {
         return None;
     }
     let token = random_session_mcp_token().ok()?;
+    let (url, server_name, report_server) = match scope {
+        SessionMcpScope::Report => {
+            let server = ReportMcpServer::start(
+                Arc::clone(db),
+                Arc::clone(state),
+                Arc::clone(state.report_mcp_host.as_ref()?),
+                &token,
+            )
+            .await
+            .ok()?;
+            (server.url.clone(), "afdesk_harness", Some(server))
+        }
+        SessionMcpScope::WorkItems | SessionMcpScope::WorkItemsAndReport => {
+            let endpoint = state.local_mcp_endpoint()?;
+            let url = endpoint.trim();
+            if url.is_empty() {
+                return None;
+            }
+            (url.to_string(), SESSION_WORK_ITEMS_MCP_SERVER_NAME, None)
+        }
+    };
     let tok_issue = token.clone();
     let sid_issue = sid.clone();
     let pid_issue = project_id
@@ -170,12 +236,7 @@ pub async fn maybe_prepare_session_work_items_mcp(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
     run_db(db, move |d| {
-        d.issue_mcp_token(
-            &tok_issue,
-            MCP_ROLE_SESSION_WORK_ITEMS,
-            &sid_issue,
-            pid_issue.as_deref(),
-        )
+        d.issue_mcp_token(&tok_issue, scope.role(), &sid_issue, pid_issue.as_deref())
     })
     .await
     .ok()?;
@@ -186,7 +247,7 @@ pub async fn maybe_prepare_session_work_items_mcp(
             match TempMcpConfigFile::create_with_prefix(
                 &tmp_dir,
                 SESSION_WORK_ITEMS_MCP_FILE_PREFIX,
-                SESSION_WORK_ITEMS_MCP_SERVER_NAME,
+                server_name,
                 &url,
                 &token,
             ) {
@@ -206,9 +267,10 @@ pub async fn maybe_prepare_session_work_items_mcp(
     let attachment = SessionWorkItemsMcpAttachment {
         url,
         token: token.clone(),
-        server_name: SESSION_WORK_ITEMS_MCP_SERVER_NAME.to_string(),
+        server_name: server_name.to_owned(),
         token_env_var: SESSION_WORK_ITEMS_TOKEN_ENV_VAR.to_string(),
-        allowed_tool_names: SESSION_WORK_ITEMS_MCP_TOOLS
+        allowed_tool_names: scope
+            .tools()
             .iter()
             .map(|name| (*name).to_string())
             .collect(),
@@ -220,6 +282,7 @@ pub async fn maybe_prepare_session_work_items_mcp(
         revoked: false,
         attachment,
         _claude_config_guard: claude_config_guard,
+        _report_server: report_server,
     })
 }
 
@@ -2027,18 +2090,20 @@ mod tests {
             .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
             .expect("create session");
 
+        let state = std::sync::Arc::new(super::Batch3State::default());
         let none_when_no_listener = super::maybe_prepare_session_work_items_mcp(
             &db,
             &dir,
-            None,
+            &state,
             &sess.id,
             None,
             SupportedProvider::Claude,
+            super::SessionMcpScope::WorkItems,
         )
         .await;
         assert!(none_when_no_listener.is_none());
 
-        let endpoint = Some("http://127.0.0.1:45123/mcp".to_string());
+        state.set_local_mcp_endpoint(Some("http://127.0.0.1:45123/mcp".to_string()));
         let instructions = TurnInstructions::empty();
         let account_env = AccountRuntimeEnv::default();
         let permission = ResolvedPermission::from_parts(
@@ -2050,10 +2115,11 @@ mod tests {
         let claude_active = super::maybe_prepare_session_work_items_mcp(
             &db,
             &dir,
-            endpoint.clone(),
+            &state,
             &sess.id,
             None,
             SupportedProvider::Claude,
+            super::SessionMcpScope::WorkItems,
         )
         .await
         .expect("claude active mcp");
@@ -2171,10 +2237,11 @@ mod tests {
         let codex_active = super::maybe_prepare_session_work_items_mcp(
             &db,
             &dir,
-            endpoint.clone(),
+            &state,
             &sess.id,
             None,
             SupportedProvider::Codex,
+            super::SessionMcpScope::WorkItems,
         )
         .await
         .expect("codex active mcp");
@@ -2235,10 +2302,11 @@ mod tests {
         let agy_active = super::maybe_prepare_session_work_items_mcp(
             &db,
             &dir,
-            endpoint,
+            &state,
             &sess.id,
             None,
             SupportedProvider::Agy,
+            super::SessionMcpScope::WorkItems,
         )
         .await
         .expect("agy active mcp");

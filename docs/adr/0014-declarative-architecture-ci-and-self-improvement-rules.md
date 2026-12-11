@@ -71,6 +71,12 @@ scope: agentflow-desk (server-rs/crates/af-arch-lint, server-rs/crates/af-adr-li
 - `branch` 인자는 `-` 시작·`..`·공백·제어문자를 `400 invalid_branch`로 차단하고 `git rev-parse --verify --end-of-options <branch>^{commit}`로 확정된 40자리 SHA만 `git rev-list`에 전달한다.
 - 사용자 저장소에는 단 하나의 파일도 쓰지 않으며(0 disk writes), 결정론적 바이트 예산(`maxTotalDiffBytes`, `maxPerCommitDiffBytes`)으로 백테스트를 수행해 `Class J` (`deviceClass: "J"`, `applyCandidate: false`, `maxAllowedStage: "proposed"`, `provenance: "git_history"`, `llmCallsUsed: 0`)로만 DB에 영속화한다. 어댑터 규칙은 백테스트 요약에 `skippedReason: "adapter_rule_not_replayed"`를 명시한다.
 
+### 3.5 무인 실행의 하네스 오류 보고 (#754)
+
+- 무인 턴은 `report_harness_issue`로 `category`, `summary`, `evidence`, `tool_name`을 보낸다. 보고 전용 토큰은 해당 도구만 쓸 수 있고 턴이 끝나면 만료된다.
+- 호스트는 자격 증명을 가린 뒤 기존 이벤트 저장소에 `self_improvement.harness_issue`를 기록한다. 세션 토큰으로 보낸 보고에는 호스트가 정한 세션 ID를 붙인다.
+- 이 도구는 Class B다. `AFDESK_B_OFF=1`은 도구 등록과 호출을 끈다. 프로바이더가 같은 정보를 오류 이벤트로 제공하면 별도 보고 도구와 세션 토큰 역할을 제거할 수 있다.
+
 ## 4. 실측 검증 결과 (미지 외부 저장소 3종 + `agentflow-desk`)
 
 릴리스 바이너리(`server-rs/target/release/af-arch-lint`, 1.3 MB, `--offline --locked`)로 4개 실제 저장소를 측정했다.

@@ -1222,6 +1222,18 @@ pub(crate) fn build_structured_reseed_handoff_context(
         return None;
     }
 
+    let recent_handoff = format_conversation_handoff_with_limit(
+        prior_messages
+            .iter()
+            .rev()
+            .map(|(_, turn_id, speaker, text)| (*turn_id, *speaker, text.as_str())),
+        SESSION_RESEED_RECENT_TURNS,
+    );
+
+    if crate::mcp_schema_compat::is_class_b_off() {
+        return recent_handoff;
+    }
+
     let compaction_messages: Vec<CompactionMessage> = prior_messages
         .iter()
         .map(|(position, _, speaker, text)| CompactionMessage {
@@ -1244,14 +1256,6 @@ pub(crate) fn build_structured_reseed_handoff_context(
     let rendered_summary = checkpoint.render_bounded(SESSION_RESEED_SUMMARY_MAX_BYTES);
     let summary_block = (!rendered_summary.trim().is_empty())
         .then(|| render_handoff_summary_block(&[], &rendered_summary));
-    let recent_handoff = format_conversation_handoff_with_limit(
-        prior_messages
-            .iter()
-            .rev()
-            .map(|(_, turn_id, speaker, text)| (*turn_id, *speaker, text.as_str())),
-        SESSION_RESEED_RECENT_TURNS,
-    );
-
     match (summary_block, recent_handoff) {
         (Some(summary), Some(recent)) => Some(format!("{summary}\n\n{recent}")),
         (Some(summary), None) => Some(summary),
@@ -1381,6 +1385,7 @@ pub fn evaluate_session_resume_policy(
     }
 
     if is_pm_or_orchestrator_role(role)
+        && !crate::mcp_schema_compat::is_class_b_off()
         && let Some(usage) = latest_usage
     {
         let context_window = model_context_window_for_id(model);
@@ -3919,22 +3924,9 @@ pub fn infer_session_auto_skills_policy(
     }
 }
 
-mod turn_context_dedup {
+mod instruction_receipts {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-
-    /// Compact placeholder emitted when a resumed, non-compacted turn on the same UTC date has an identical `[Turn Context]` block.
-    pub const UNCHANGED_TURN_CONTEXT_MARKER: &str = "[Turn Context]\nunchanged";
-    const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
-    const MAX_ENTRIES: usize = 512;
-
-    fn class_b_off_from(value: Option<&str>) -> bool {
-        value.is_some_and(|v| v.trim() == "1")
-    }
-
-    fn class_b_is_off() -> bool {
-        class_b_off_from(std::env::var(CLASS_B_OFF_ENV).ok().as_deref())
-    }
 
     fn normalize_provider(provider: &str) -> String {
         provider.trim().to_ascii_lowercase()
@@ -3947,58 +3939,8 @@ mod turn_context_dedup {
             .map(ToOwned::to_owned)
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    struct Entry {
-        provider: String,
-        resume_token: String,
-        utc_date: chrono::NaiveDate,
-        content_sha256: String,
-        last_used_seq: u64,
-    }
-
-    /// Deferred Class B delivery receipt committed only after a session turn completes successfully.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct PendingTurnContextDelivery {
-        session_id: String,
-        provider: String,
-        utc_date: chrono::NaiveDate,
-        content_sha256: String,
-    }
-
-    impl PendingTurnContextDelivery {
-        /// Records the prepared `[Turn Context]` digest as delivered for `(session_id, provider, resume_token, utc_date)`.
-        pub fn commit_delivered(self, delivered_resume_token: Option<&str>) {
-            record_delivered_with_class_b_off(
-                &self.session_id,
-                &self.provider,
-                delivered_resume_token,
-                self.utc_date,
-                &self.content_sha256,
-                class_b_is_off(),
-            );
-        }
-
-        #[cfg(test)]
-        pub(super) fn commit_delivered_with_class_b_off(
-            self,
-            delivered_resume_token: Option<&str>,
-            class_b_off: bool,
-        ) {
-            record_delivered_with_class_b_off(
-                &self.session_id,
-                &self.provider,
-                delivered_resume_token,
-                self.utc_date,
-                &self.content_sha256,
-                class_b_off,
-            );
-        }
-    }
-
-    #[derive(Debug, Default)]
-    pub(super) struct TurnContextDeduplicator {
-        next_seq: u64,
-        entries: HashMap<String, Entry>,
+    #[derive(Default)]
+    struct InstructionReceipts {
         token_saver_entries:
             HashMap<String, (String, String, af_desk_db::settings::TokenSaverLevel)>,
         response_style_entries: HashMap<String, (String, String, Option<String>)>,
@@ -4013,7 +3955,7 @@ mod turn_context_dedup {
 
     impl PendingResponseStyleDelivery {
         pub fn commit_delivered(self, delivered_resume_token: Option<&str>) {
-            let Ok(mut guard) = global_dedup().lock() else {
+            let Ok(mut guard) = receipts().lock() else {
                 return;
             };
             match normalize_resume_token(delivered_resume_token) {
@@ -4053,7 +3995,7 @@ mod turn_context_dedup {
     ) -> Option<Option<String>> {
         let normalized_resume = normalize_resume_token(resume_token)?;
         let normalized_provider = normalize_provider(provider);
-        let guard = global_dedup().lock().ok()?;
+        let guard = receipts().lock().ok()?;
         let (prev_provider, prev_resume, style_sha256) =
             guard.response_style_entries.get(session_id)?;
         (prev_provider == &normalized_provider && prev_resume == &normalized_resume)
@@ -4070,12 +4012,12 @@ mod turn_context_dedup {
     impl PendingTokenSaverDelivery {
         pub fn commit_delivered(self, delivered_resume_token: Option<&str>) {
             let Some(normalized_resume) = normalize_resume_token(delivered_resume_token) else {
-                if let Ok(mut guard) = global_dedup().lock() {
+                if let Ok(mut guard) = receipts().lock() {
                     guard.token_saver_entries.remove(&self.session_id);
                 }
                 return;
             };
-            if let Ok(mut guard) = global_dedup().lock() {
+            if let Ok(mut guard) = receipts().lock() {
                 guard.token_saver_entries.insert(
                     self.session_id,
                     (
@@ -4107,179 +4049,27 @@ mod turn_context_dedup {
     ) -> Option<af_desk_db::settings::TokenSaverLevel> {
         let normalized_resume = normalize_resume_token(resume_token)?;
         let normalized_provider = normalize_provider(provider);
-        let guard = global_dedup().lock().ok()?;
+        let guard = receipts().lock().ok()?;
         let (prev_provider, prev_resume, level) = guard.token_saver_entries.get(session_id)?;
         (prev_provider == &normalized_provider && prev_resume == &normalized_resume)
             .then_some(*level)
     }
 
-    impl TurnContextDeduplicator {
-        pub(super) fn resolve_readonly(
-            &self,
-            session_id: &str,
-            provider: &str,
-            resume_token: Option<&str>,
-            is_compacted: bool,
-            utc_date: chrono::NaiveDate,
-            rendered_context: Option<String>,
-        ) -> Option<String> {
-            let rendered = rendered_context?;
-            if is_compacted {
-                return Some(rendered);
-            }
-            let Some(normalized_resume) = normalize_resume_token(resume_token) else {
-                return Some(rendered);
-            };
-            let normalized_provider = normalize_provider(provider);
-            let content_sha256 = af_desk_db::write::sha256_lower_hex(rendered.as_bytes());
-            if let Some(prev) = self.entries.get(session_id)
-                && prev.provider == normalized_provider
-                && prev.resume_token == normalized_resume
-                && prev.utc_date == utc_date
-                && prev.content_sha256 == content_sha256
-            {
-                return Some(UNCHANGED_TURN_CONTEXT_MARKER.to_string());
-            }
-            Some(rendered)
-        }
-
-        pub(super) fn record_delivered(
-            &mut self,
-            session_id: &str,
-            provider: &str,
-            resume_token: Option<&str>,
-            utc_date: chrono::NaiveDate,
-            content_sha256: &str,
-        ) {
-            let Some(normalized_resume) = normalize_resume_token(resume_token) else {
-                self.entries.remove(session_id);
-                return;
-            };
-            let normalized_provider = normalize_provider(provider);
-            self.next_seq = self.next_seq.saturating_add(1);
-            let seq = self.next_seq;
-            if self.entries.len() >= MAX_ENTRIES
-                && !self.entries.contains_key(session_id)
-                && let Some(oldest_key) = self
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.last_used_seq)
-                    .map(|(k, _)| k.clone())
-            {
-                self.entries.remove(&oldest_key);
-            }
-            self.entries.insert(
-                session_id.to_string(),
-                Entry {
-                    provider: normalized_provider,
-                    resume_token: normalized_resume,
-                    utc_date,
-                    content_sha256: content_sha256.to_string(),
-                    last_used_seq: seq,
-                },
-            );
-        }
-
-        pub(super) fn invalidate(&mut self, session_id: &str) {
-            self.entries.remove(session_id);
-            self.token_saver_entries.remove(session_id);
-            self.response_style_entries.remove(session_id);
-        }
+    fn receipts() -> &'static Mutex<InstructionReceipts> {
+        static RECEIPTS: OnceLock<Mutex<InstructionReceipts>> = OnceLock::new();
+        RECEIPTS.get_or_init(Mutex::default)
     }
 
-    static DEDUP: OnceLock<Mutex<TurnContextDeduplicator>> = OnceLock::new();
-
-    fn global_dedup() -> &'static Mutex<TurnContextDeduplicator> {
-        DEDUP.get_or_init(|| Mutex::new(TurnContextDeduplicator::default()))
-    }
-
-    pub(super) fn resolve_session_turn_context_with_class_b_off(
-        session_id: &str,
-        provider: &str,
-        resume_token: Option<&str>,
-        is_compacted: bool,
-        utc_date: chrono::NaiveDate,
-        rendered_context: Option<String>,
-        class_b_off: bool,
-    ) -> (Option<String>, Option<PendingTurnContextDelivery>) {
-        if class_b_off {
-            return (rendered_context, None);
-        }
-        let Some(rendered) = rendered_context else {
-            return (None, None);
-        };
-        let content_sha256 = af_desk_db::write::sha256_lower_hex(rendered.as_bytes());
-        let delivery = PendingTurnContextDelivery {
-            session_id: session_id.to_string(),
-            provider: normalize_provider(provider),
-            utc_date,
-            content_sha256,
-        };
-        let resolved = match global_dedup().lock() {
-            Ok(guard) => guard.resolve_readonly(
-                session_id,
-                provider,
-                resume_token,
-                is_compacted,
-                utc_date,
-                Some(rendered),
-            ),
-            Err(_) => Some(rendered),
-        };
-        (resolved, Some(delivery))
-    }
-
-    pub(super) fn resolve_session_turn_context(
-        session_id: &str,
-        provider: &str,
-        resume_token: Option<&str>,
-        is_compacted: bool,
-        utc_date: chrono::NaiveDate,
-        rendered_context: Option<String>,
-    ) -> (Option<String>, Option<PendingTurnContextDelivery>) {
-        resolve_session_turn_context_with_class_b_off(
-            session_id,
-            provider,
-            resume_token,
-            is_compacted,
-            utc_date,
-            rendered_context,
-            class_b_is_off(),
-        )
-    }
-
-    fn record_delivered_with_class_b_off(
-        session_id: &str,
-        provider: &str,
-        resume_token: Option<&str>,
-        utc_date: chrono::NaiveDate,
-        content_sha256: &str,
-        class_b_off: bool,
-    ) {
-        if class_b_off {
-            return;
-        }
-        if let Ok(mut guard) = global_dedup().lock() {
-            guard.record_delivered(session_id, provider, resume_token, utc_date, content_sha256);
-        }
-    }
-
-    /// Invalidates any cached `[Turn Context]` delivery digest for `session_id` so the next resumed turn emits the full block.
     pub fn invalidate_session_turn_context(session_id: &str) {
-        if let Ok(mut guard) = global_dedup().lock() {
-            guard.invalidate(session_id);
+        if let Ok(mut guard) = receipts().lock() {
+            guard.token_saver_entries.remove(session_id);
+            guard.response_style_entries.remove(session_id);
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn test_class_b_off_from(value: Option<&str>) -> bool {
-        class_b_off_from(value)
     }
 }
 
-pub use turn_context_dedup::{
-    PendingResponseStyleDelivery, PendingTokenSaverDelivery, PendingTurnContextDelivery,
-    UNCHANGED_TURN_CONTEXT_MARKER, invalidate_session_turn_context,
+pub use instruction_receipts::{
+    PendingResponseStyleDelivery, PendingTokenSaverDelivery, invalidate_session_turn_context,
 };
 
 fn is_compacted_turn(session: &SessionRecord, prompt: &str) -> bool {
@@ -4321,7 +4111,6 @@ pub struct PreparedSessionTurnContext {
     pub effective_prompt: String,
     pub loaded_receipt: Vec<LoadedSkillReceiptEntry>,
     pub persist_loaded_receipt: bool,
-    pub turn_context_delivery: Option<PendingTurnContextDelivery>,
     pub token_saver_delivery: Option<PendingTokenSaverDelivery>,
     pub response_style_delivery: Option<PendingResponseStyleDelivery>,
     pub project_path: Option<PathBuf>,
@@ -4330,11 +4119,7 @@ pub struct PreparedSessionTurnContext {
 }
 
 impl PreparedSessionTurnContext {
-    /// Commits the prepared `[Turn Context]` digest into the Class B dedup cache after a turn succeeds.
     pub fn commit_turn_context_delivered(self, delivered_resume_token: Option<&str>) {
-        if let Some(delivery) = self.turn_context_delivery {
-            delivery.commit_delivered(delivered_resume_token);
-        }
         if let Some(ts_delivery) = self.token_saver_delivery {
             ts_delivery.commit_delivered(delivered_resume_token);
         }
@@ -4359,7 +4144,6 @@ pub async fn prepare_session_turn_context(
         cwd,
         prompt,
         chrono::Utc::now().date_naive(),
-        true,
     )
     .await
 }
@@ -4382,7 +4166,6 @@ pub async fn prepare_session_turn_context_for_permission(
         prompt,
         chrono::Utc::now().date_naive(),
         TurnContextResolveOptions {
-            dedup_turn_context: true,
             auto_skills_class_b_off: is_class_b_auto_skills_disabled(),
             skill_mcp_permission: Some(permission),
             skill_mcp_af_bin_override: None,
@@ -4419,7 +4202,6 @@ pub async fn prepare_session_turn_context_with_skill_mcp_options(
         prompt,
         chrono::Utc::now().date_naive(),
         TurnContextResolveOptions {
-            dedup_turn_context: false,
             auto_skills_class_b_off: skill_mcp.afdesk_b_off,
             skill_mcp_permission: Some(skill_mcp.permission),
             skill_mcp_af_bin_override: skill_mcp.af_bin_override,
@@ -4432,7 +4214,6 @@ pub async fn prepare_session_turn_context_with_skill_mcp_options(
 
 #[derive(Clone)]
 struct TurnContextResolveOptions {
-    dedup_turn_context: bool,
     auto_skills_class_b_off: bool,
     skill_mcp_permission: Option<ResolvedPermission>,
     skill_mcp_af_bin_override: Option<PathBuf>,
@@ -4447,7 +4228,6 @@ async fn prepare_session_turn_context_inner(
     cwd: &str,
     prompt: &str,
     utc_date: chrono::NaiveDate,
-    dedup_turn_context: bool,
 ) -> PreparedSessionTurnContext {
     prepare_session_turn_context_with_options(
         db,
@@ -4457,7 +4237,6 @@ async fn prepare_session_turn_context_inner(
         prompt,
         utc_date,
         TurnContextResolveOptions {
-            dedup_turn_context,
             auto_skills_class_b_off: is_class_b_auto_skills_disabled(),
             skill_mcp_permission: None,
             skill_mcp_af_bin_override: None,
@@ -4483,7 +4262,6 @@ async fn prepare_session_turn_context_with_options(
             effective_prompt: prompt.to_string(),
             loaded_receipt: Vec::new(),
             persist_loaded_receipt: false,
-            turn_context_delivery: None,
             token_saver_delivery: None,
             response_style_delivery: None,
             project_path: None,
@@ -4593,25 +4371,12 @@ async fn prepare_session_turn_context_with_options(
     } else {
         Vec::new()
     };
-    let rendered_turn_context = format_session_turn_context_for_date(
+    let turn_context = format_session_turn_context_for_date(
         &role_lower,
         &orchestrator_projects,
         utc_date,
         options.fleet_counter.as_deref(),
     );
-    let (turn_context, turn_context_delivery) = if options.dedup_turn_context {
-        turn_context_dedup::resolve_session_turn_context(
-            &session.id,
-            &session.provider,
-            session.resume_token.as_deref(),
-            is_compacted_turn(session, prompt),
-            utc_date,
-            rendered_turn_context,
-        )
-    } else {
-        (rendered_turn_context, None)
-    };
-
     let turn_context = if !has_resume
         && let Some(pid) = session.project_id.as_deref()
         && let Some(block) = crate::self_improvement::project_learnings(db, data_dir, pid).await
@@ -4695,7 +4460,7 @@ async fn prepare_session_turn_context_with_options(
             &role_lower,
             session.project_id.as_deref(),
         );
-    let token_saver_delivery = Some(turn_context_dedup::pending_token_saver_delivery(
+    let token_saver_delivery = Some(instruction_receipts::pending_token_saver_delivery(
         &session.id,
         &session.provider,
         effective_ts_level,
@@ -4703,7 +4468,7 @@ async fn prepare_session_turn_context_with_options(
     let resumed_token_saver_prefix = if inst_policy.channel.needs_role_prompt(has_resume) {
         None
     } else {
-        let prev_ts = turn_context_dedup::delivered_token_saver_level(
+        let prev_ts = instruction_receipts::delivered_token_saver_level(
             &session.id,
             &session.provider,
             session.resume_token.as_deref(),
@@ -4735,7 +4500,7 @@ async fn prepare_session_turn_context_with_options(
         .filter(|body| !body.is_empty());
     let active_style_sha256 =
         active_style_body.map(|body| af_desk_db::write::sha256_lower_hex(body.as_bytes()));
-    let delivered_style = turn_context_dedup::delivered_response_style(
+    let delivered_style = instruction_receipts::delivered_response_style(
         &session.id,
         &session.provider,
         session.resume_token.as_deref(),
@@ -4751,7 +4516,7 @@ async fn prepare_session_turn_context_with_options(
             },
             current_sha256: active_style_sha256.as_deref(),
         });
-    let response_style_delivery = Some(turn_context_dedup::pending_response_style_delivery(
+    let response_style_delivery = Some(instruction_receipts::pending_response_style_delivery(
         &session.id,
         &session.provider,
         active_style_sha256,
@@ -4778,7 +4543,6 @@ async fn prepare_session_turn_context_with_options(
             ),
             loaded_receipt: Vec::new(),
             persist_loaded_receipt: false,
-            turn_context_delivery,
             token_saver_delivery,
             response_style_delivery,
             project_path,
@@ -4864,7 +4628,6 @@ async fn prepare_session_turn_context_with_options(
             ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
-            turn_context_delivery,
             token_saver_delivery,
             response_style_delivery,
             project_path,
@@ -4884,7 +4647,6 @@ async fn prepare_session_turn_context_with_options(
             ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
-            turn_context_delivery,
             token_saver_delivery,
             response_style_delivery,
             project_path,
@@ -4915,7 +4677,6 @@ async fn prepare_session_turn_context_with_options(
             ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
-            turn_context_delivery,
             token_saver_delivery,
             response_style_delivery,
             project_path,
@@ -4940,7 +4701,6 @@ pub async fn resolve_session_turn_instructions_with_receipts(
         cwd,
         turn_prompt.unwrap_or_default(),
         chrono::Utc::now().date_naive(),
-        false,
     )
     .await;
     (prepared.instructions, prepared.loaded_receipt)
@@ -7256,7 +7016,6 @@ pub fn spawn_session_turn_with_provenance(
         let mut loaded_receipt = prepared_turn.loaded_receipt;
         let instructions = prepared_turn.instructions;
         let mut prefix_sha256 = compute_static_prefix_sha256(instructions.as_deref());
-        let mut turn_context_delivery = prepared_turn.turn_context_delivery;
         let mut token_saver_delivery = prepared_turn.token_saver_delivery;
         let mut response_style_delivery = prepared_turn.response_style_delivery;
         let (work_items_block, mut work_items_delivery) =
@@ -7317,14 +7076,19 @@ pub fn spawn_session_turn_with_provenance(
             env: account_env,
             env_remove: account_env_remove,
         };
-        let session_work_items_mcp = if should_attach_session_work_items_mcp(&session, permission) {
+        let session_work_items_mcp = if let Some(scope) =
+            crate::work_items::SessionMcpScope::resolve(
+                should_attach_session_work_items_mcp(&session, permission),
+                !session_autonomy_input.attended,
+            ) {
             crate::work_items::maybe_prepare_session_work_items_mcp(
                 &db,
                 &data_dir,
-                state.local_mcp_endpoint(),
+                &state,
                 &session.id,
                 session.project_id.as_deref(),
                 provider,
+                scope,
             )
             .await
         } else {
@@ -8112,7 +7876,6 @@ pub fn spawn_session_turn_with_provenance(
                 anchor_seen_turn_ids = vec![turn_id.clone()];
                 prefix_sha256 =
                     compute_static_prefix_sha256(switched.prepared.instructions.as_deref());
-                turn_context_delivery = switched.prepared.turn_context_delivery;
                 token_saver_delivery = switched.prepared.token_saver_delivery;
                 response_style_delivery = switched.prepared.response_style_delivery;
                 loaded_receipt = switched.prepared.loaded_receipt;
@@ -8274,9 +8037,7 @@ pub fn spawn_session_turn_with_provenance(
                     .resume_token
                     .as_deref()
                     .or(session.resume_token.as_deref());
-                if let Some(delivery) = turn_context_delivery {
-                    delivery.commit_delivered(delivered_resume_token);
-                }
+
                 if let Some(ts_delivery) = token_saver_delivery {
                     ts_delivery.commit_delivered(delivered_resume_token);
                 }
@@ -8357,7 +8118,7 @@ pub fn spawn_session_turn_with_provenance(
                 if let Some(reason) =
                     auto_compacted.or_else(|| compact_boundary.then_some("compact_boundary"))
                 {
-                    turn_context_dedup::invalidate_session_turn_context(&session.id);
+                    instruction_receipts::invalidate_session_turn_context(&session.id);
                     reset_session_skill_receipts_async(&data_dir, &session.id, reason).await;
                 }
                 if output.machine_fallback || output.parsed.text.trim().is_empty() {
@@ -9233,14 +8994,18 @@ async fn execute_session_failover_attempt(
         env: account_env,
         env_remove: account_env_remove,
     };
-    let mcp = if should_attach_session_work_items_mcp(&attempt_session, attempt_permission) {
+    let mcp = if let Some(scope) = crate::work_items::SessionMcpScope::resolve(
+        should_attach_session_work_items_mcp(&attempt_session, attempt_permission),
+        !ctx.autonomy_input.attended,
+    ) {
         crate::work_items::maybe_prepare_session_work_items_mcp(
             ctx.db,
             ctx.data_dir,
-            ctx.state.local_mcp_endpoint(),
+            ctx.state,
             &attempt_session.id,
             attempt_session.project_id.as_deref(),
             ctx.provider,
+            scope,
         )
         .await
     } else {
@@ -9916,7 +9681,7 @@ async fn handle_non_success_compaction_boundary(
     if !usage.is_some_and(CliUsageSnapshot::compact_boundary_seen) {
         return;
     }
-    turn_context_dedup::invalidate_session_turn_context(session_id);
+    instruction_receipts::invalidate_session_turn_context(session_id);
     reset_session_skill_receipts_async(data_dir, session_id, "compact_boundary").await;
     if crate::work_items::is_class_b_work_items_disabled() {
         return;
@@ -14153,235 +13918,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn turn_context_deduplicator_is_readonly_on_resolve_and_keys_by_provider_resume_token_date_and_hash()
-     {
-        let mut dedup = super::turn_context_dedup::TurnContextDeduplicator::default();
-        let day1 = chrono::NaiveDate::from_ymd_opt(2026, 12, 3).expect("day1");
-        let day2 = chrono::NaiveDate::from_ymd_opt(2026, 12, 4).expect("day2");
-        let ctx_a = format_session_turn_context_for_date(
-            "orchestrator",
-            &["Alpha".to_string()],
-            day1,
-            None,
-        )
-        .expect("ctx_a");
-        let sha_a = af_desk_db::write::sha256_lower_hex(ctx_a.as_bytes());
-        let ctx_ab = format_session_turn_context_for_date(
-            "orchestrator",
-            &["Alpha".to_string(), "Beta".to_string()],
-            day1,
-            None,
-        )
-        .expect("ctx_ab");
-        let sha_ab = af_desk_db::write::sha256_lower_hex(ctx_ab.as_bytes());
-        let ctx_day2 = format_session_turn_context_for_date(
-            "orchestrator",
-            &["Alpha".to_string(), "Beta".to_string()],
-            day2,
-            None,
-        )
-        .expect("ctx_day2");
-        let sha_day2 = af_desk_db::write::sha256_lower_hex(ctx_day2.as_bytes());
-
-        assert!(super::turn_context_dedup::test_class_b_off_from(Some("1")));
-        assert!(super::turn_context_dedup::test_class_b_off_from(Some(
-            " 1 "
-        )));
-        for other in [None, Some("0"), Some(""), Some("true")] {
-            assert!(!super::turn_context_dedup::test_class_b_off_from(other));
-        }
-
-        assert_eq!(
-            dedup.resolve_readonly("s1", "claude", None, false, day1, Some(ctx_a.clone())),
-            Some(ctx_a.clone())
-        );
-        assert_eq!(
-            dedup.resolve_readonly(
-                "s1",
-                "claude",
-                Some("tok-1"),
-                false,
-                day1,
-                Some(ctx_a.clone())
-            ),
-            Some(ctx_a.clone()),
-            "read-only resolve before commit must not mark turn context delivered"
-        );
-
-        dedup.record_delivered("s1", "claude", Some("tok-1"), day1, &sha_a);
-        assert_eq!(
-            dedup.resolve_readonly(
-                "s1",
-                "claude",
-                Some("tok-1"),
-                false,
-                day1,
-                Some(ctx_a.clone())
-            ),
-            Some(super::UNCHANGED_TURN_CONTEXT_MARKER.to_string())
-        );
-        assert_eq!(
-            dedup.resolve_readonly(
-                "s1",
-                "claude",
-                Some("tok-2"),
-                false,
-                day1,
-                Some(ctx_a.clone())
-            ),
-            Some(ctx_a.clone()),
-            "resume_token change must emit full turn context"
-        );
-        assert_eq!(
-            dedup.resolve_readonly(
-                "s1",
-                "codex",
-                Some("tok-1"),
-                false,
-                day1,
-                Some(ctx_a.clone())
-            ),
-            Some(ctx_a.clone()),
-            "provider change must emit full turn context"
-        );
-        assert_eq!(
-            dedup.resolve_readonly(
-                "s1",
-                "claude",
-                Some("tok-1"),
-                false,
-                day1,
-                Some(ctx_ab.clone())
-            ),
-            Some(ctx_ab.clone())
-        );
-        dedup.record_delivered("s1", "claude", Some("tok-1"), day1, &sha_ab);
-        assert_eq!(
-            dedup.resolve_readonly(
-                "s1",
-                "claude",
-                Some("tok-1"),
-                false,
-                day1,
-                Some(ctx_ab.clone())
-            ),
-            Some(super::UNCHANGED_TURN_CONTEXT_MARKER.to_string())
-        );
-        assert_eq!(
-            dedup.resolve_readonly(
-                "s1",
-                "claude",
-                Some("tok-1"),
-                true,
-                day1,
-                Some(ctx_ab.clone())
-            ),
-            Some(ctx_ab.clone())
-        );
-        assert_eq!(
-            dedup.resolve_readonly(
-                "s1",
-                "claude",
-                Some("tok-1"),
-                false,
-                day2,
-                Some(ctx_day2.clone())
-            ),
-            Some(ctx_day2.clone())
-        );
-        dedup.record_delivered("s1", "claude", Some("tok-1"), day2, &sha_day2);
-        assert_eq!(
-            dedup.resolve_readonly("s1", "claude", None, false, day2, Some(ctx_day2.clone())),
-            Some(ctx_day2.clone())
-        );
-        assert_eq!(
-            dedup.resolve_readonly(
-                "s1",
-                "claude",
-                Some("tok-1"),
-                false,
-                day2,
-                Some(ctx_day2.clone())
-            ),
-            Some(super::UNCHANGED_TURN_CONTEXT_MARKER.to_string())
-        );
-        dedup.invalidate("s1");
-        assert_eq!(
-            dedup.resolve_readonly(
-                "s1",
-                "claude",
-                Some("tok-1"),
-                false,
-                day2,
-                Some(ctx_day2.clone())
-            ),
-            Some(ctx_day2)
-        );
-        assert_eq!(
-            dedup.resolve_readonly("s1", "claude", Some("tok-1"), false, day2, None),
-            None
-        );
-    }
-
-    #[test]
-    fn turn_context_dedup_is_disabled_when_class_b_off() {
-        let sid = format!("s-b-off-{}", uuid::Uuid::new_v4());
-        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 4).expect("day");
-        let ctx = format_session_turn_context_for_date("pm", &[], day, None).expect("ctx");
-
-        let (first, delivery) =
-            super::turn_context_dedup::resolve_session_turn_context_with_class_b_off(
-                &sid,
-                "claude",
-                None,
-                false,
-                day,
-                Some(ctx.clone()),
-                false,
-            );
-        assert_eq!(first, Some(ctx.clone()));
-        delivery
-            .expect("pending delivery when Class B enabled")
-            .commit_delivered_with_class_b_off(Some("tok-b-off"), false);
-
-        let (when_on, _) = super::turn_context_dedup::resolve_session_turn_context_with_class_b_off(
-            &sid,
-            "claude",
-            Some("tok-b-off"),
-            false,
-            day,
-            Some(ctx.clone()),
-            false,
-        );
-        assert_eq!(
-            when_on,
-            Some(super::UNCHANGED_TURN_CONTEXT_MARKER.to_string())
-        );
-
-        let (when_off, off_delivery) =
-            super::turn_context_dedup::resolve_session_turn_context_with_class_b_off(
-                &sid,
-                "claude",
-                Some("tok-b-off"),
-                false,
-                day,
-                Some(ctx.clone()),
-                true,
-            );
-        assert_eq!(
-            when_off,
-            Some(ctx),
-            "AFDESK_B_OFF=1 must pass full [Turn Context] through without dedup"
-        );
-        assert!(off_delivery.is_none());
-
-        super::invalidate_session_turn_context(&sid);
-    }
-
     #[tokio::test]
-    async fn prepare_session_turn_context_dedups_only_after_commit_and_resets_on_resume_token_change_or_early_failure()
-     {
+    async fn prepare_session_turn_context_keeps_full_date_prefix_across_resume_and_retry() {
         let root = std::env::temp_dir().join(format!("af-turn-ctx-dedup-{}", uuid::Uuid::new_v4()));
         let data_dir = root.join("data");
         let workspace = root.join("workspace");
@@ -14422,7 +13960,6 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             &session.cwd,
             "Plan the Kotlin coroutine state holder",
             day1,
-            true,
         )
         .await;
         assert!(
@@ -14442,7 +13979,6 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             &session.cwd,
             "Retry after early failure before CLI spawn",
             day1,
-            true,
         )
         .await;
         assert!(
@@ -14475,20 +14011,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             &session.cwd,
             "Continue implementing the ViewModel state flow",
             day1,
-            true,
         )
         .await;
         assert!(
             turn2_coding
                 .effective_prompt
-                .starts_with(super::UNCHANGED_TURN_CONTEXT_MARKER),
-            "{}",
-            turn2_coding.effective_prompt
-        );
-        assert!(
-            !turn2_coding
-                .effective_prompt
-                .contains("Current UTC date: 2026-12-03."),
+                .starts_with("[Turn Context]\nCurrent UTC date: 2026-12-03."),
             "{}",
             turn2_coding.effective_prompt
         );
@@ -14508,13 +14036,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             &session.cwd,
             "Please do a code review and review PR diff for regressions",
             day1,
-            true,
         )
         .await;
         assert!(
             turn3_review
                 .effective_prompt
-                .starts_with(super::UNCHANGED_TURN_CONTEXT_MARKER),
+                .starts_with("[Turn Context]\nCurrent UTC date: 2026-12-03."),
             "{}",
             turn3_review.effective_prompt
         );
@@ -14544,7 +14071,6 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             &session.cwd,
             "Continue on rotated resume token",
             day1,
-            true,
         )
         .await;
         assert!(
@@ -14563,7 +14089,6 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             &session.cwd,
             "Continue after /compact with next edit",
             day1,
-            true,
         )
         .await;
         assert!(
@@ -14589,7 +14114,6 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             &session.cwd,
             "Continue coding on the next day",
             day2,
-            true,
         )
         .await;
         assert!(
@@ -14843,7 +14367,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             "CLI binary upgrade must invalidate rejection cache and auto-recover --permission-mode auto"
         );
 
-        super::turn_context_dedup::invalidate_session_turn_context(&sess.id);
+        super::instruction_receipts::invalidate_session_turn_context(&sess.id);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -15610,7 +15134,6 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 "Implement helper function in Rust",
                 day,
                 super::TurnContextResolveOptions {
-                    dedup_turn_context: true,
                     auto_skills_class_b_off: false,
                     skill_mcp_permission: None,
                     skill_mcp_af_bin_override: None,
@@ -15642,7 +15165,6 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 "Implement helper function in Rust",
                 day,
                 super::TurnContextResolveOptions {
-                    dedup_turn_context: true,
                     auto_skills_class_b_off: true,
                     skill_mcp_permission: None,
                     skill_mcp_af_bin_override: None,

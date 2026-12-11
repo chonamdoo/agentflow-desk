@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "fixtures/room_proposal_provider.rs"]
+mod room_proposal_provider;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -271,7 +274,7 @@ async fn t8_session_bot_handoff_turn_grounds_against_session_read_root() {
 }
 
 #[tokio::test]
-async fn t8_room_action_proposal_tag_is_grounded_before_card_is_stored() {
+async fn t8_room_mcp_proposal_is_grounded_before_card_is_stored() {
     let fx = Fx::start(&[]).await;
     let project_id = fx
         .create_project_bound_bot("bot-dc3-room", "dc3-room")
@@ -287,8 +290,7 @@ async fn t8_room_action_proposal_tag_is_grounded_before_card_is_stored() {
             "pros": [{ "text": "ghost file", "evidence": [{ "kind": "file_line", "path": "src/ghost.rs", "line": 1 }] }]
         }]
     });
-    let reply = format!("제안합니다\n<action_proposal>{proposal}</action_proposal>");
-    fx.set_provider_lines(&codex_reply_lines(&reply));
+    room_proposal_provider::install(&fx.root, &proposal);
 
     let (st, created) = fx
         .request(
@@ -511,7 +513,7 @@ async fn t_ref_wiring_session_turn_fills_message_id_from_the_owner_message() {
 }
 
 #[tokio::test]
-async fn t_ref_wiring_room_tag_card_stores_filled_message_id_and_host_moved_forgery() {
+async fn t_ref_wiring_room_mcp_card_stores_filled_message_id_and_host_moved_forgery() {
     let fx = Fx::start(&[]).await;
     let project_id = fx
         .create_project_bound_bot("bot-ref-room", "ref-room")
@@ -527,8 +529,7 @@ async fn t_ref_wiring_room_tag_card_stores_filled_message_id_and_host_moved_forg
             "cons": [{ "text": "forged owner words", "evidence": [{ "kind": "conversation_ref", "quote": "웹은 다음 분기에 출시합니다" }] }]
         }]
     });
-    let reply = format!("제안합니다\n<action_proposal>{proposal}</action_proposal>");
-    fx.set_provider_lines(&codex_reply_lines(&reply));
+    room_proposal_provider::install(&fx.root, &proposal);
     let (st, created) = fx
         .request(
             Method::POST,

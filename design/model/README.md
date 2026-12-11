@@ -362,6 +362,10 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin swarm_board_mo
 
 `3fe2c8cd4`에서 슬라이스 작업 지시의 승인 해시 결속, 첫 시작 실패의 결과 반환, Home의 전역 보류 차단을 검증했다. `swarm_board_model`은 변이 47개를 모두 검출했다. 같은 구현을 덮는 `abort_model`, `gates_model`, `delegation_model`, `session_failover_model`, `policy_model`도 설계와 변이 검사를 통과했다.
 
+### #754 그룹 룸 MCP와 세션 재시드 검증
+
+`a983c67de`에서 `failover_model`, `resume_reseed_model`, `stream_fanout_model`, `session_failover_model`, `swarm_board_model`, `policy_model`의 설계와 변이 검사를 통과했다. 재시드 모델은 임계 도달 여부를 입력으로 사용한다. 실제 기본 컨텍스트 창 200,000토큰의 재시드 경계는 150,000토큰이다.
+
 ## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)
 
 `design/model/coverage.tsv`가 저장소의 모든 12개 모델 바이너리(`design/model/src/bin/*_model.rs`)에 대한 `sync_commit`, 로컬 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트(있을 경우)를 단일 진실 원천으로 기록한다.

@@ -74,19 +74,36 @@
         "provider": "claude",
         "promptContains": "R1_ROOM_PLAIN",
         "action": "ok",
-        "responseText": "일반 질문에 대한 답변입니다.\n<room_control action=\"complete\"/>"
+        "responseText": "일반 질문에 대한 답변입니다."
       },
       {
         "provider": "claude",
         "promptContains": "R1_ROOM_THANKS",
         "action": "ok",
-        "responseText": "감사합니다.\n<room_control action=\"complete\"/>"
+        "responseText": "감사합니다."
       },
       {
         "provider": "claude",
         "promptContains": "R1_ROOM_CARD",
         "action": "ok",
-        "responseText": "제안합니다.\n<action_proposal>{\"reason\": \"R1 positive control\", \"prompt\": \"Pick\", \"options\": [{\"optionId\": \"opt-1\", \"actionKind\": \"dismiss\", \"label\": \"OK\"}]}</action_proposal>\n<room_control action=\"complete\"/>"
+        "responseText": "제안합니다.",
+        "mcpCalls": [
+          {
+            "server": "afdesk",
+            "tool": "propose_next_actions",
+            "arguments": {
+              "reason": "R1 positive control",
+              "prompt": "Pick",
+              "options": [
+                {
+                  "optionId": "opt-1",
+                  "actionKind": "dismiss",
+                  "label": "OK"
+                }
+              ]
+            }
+          }
+        ]
       }
     ]
   },

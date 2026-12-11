@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "fixtures/room_proposal_provider.rs"]
+mod room_proposal_provider;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -363,11 +366,8 @@ async fn room_with_card(fx: &Fx, room_id: &str, bot_id: &str) -> String {
 
 #[tokio::test]
 async fn t_met_wiring_room_card_is_recorded_and_commit_selects_but_dismiss_does_not() {
-    let reply = format!(
-        "제안합니다\n<action_proposal>{}</action_proposal>",
-        room_proposal()
-    );
-    let fx = Fx::start(&codex_reply_lines(&reply)).await;
+    let fx = Fx::start(&[]).await;
+    room_proposal_provider::install(&fx.root, &room_proposal());
     fx.create_bot("bot-dc4m-room").await;
 
     let committed_card = room_with_card(&fx, "room-dc4m-1", "bot-dc4m-room").await;
@@ -431,8 +431,8 @@ async fn t_met_wiring_room_card_counts_normalization_and_grounding_codes() {
         ],
         "recommendation": { "optionId": "ghost", "reason": "unknown option", "evidence": [link("rec")] }
     });
-    let reply = format!("제안합니다\n<action_proposal>{proposal}</action_proposal>");
-    let fx = Fx::start(&codex_reply_lines(&reply)).await;
+    let fx = Fx::start(&[]).await;
+    room_proposal_provider::install(&fx.root, &proposal);
     fx.create_bot("bot-dc4m-codes").await;
     room_with_card(&fx, "room-dc4m-codes", "bot-dc4m-codes").await;
     let summary = fx

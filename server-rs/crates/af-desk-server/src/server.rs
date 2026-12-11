@@ -598,7 +598,18 @@ impl ServerState {
             None
         };
         let batch2_state = Arc::new(Batch2State::default());
-        let batch3_state = Arc::new(Batch3State::default());
+        let batch4_state = Arc::new(Batch4State::default());
+        let local_mcp_active = config.legacy_upstream.is_none() && db.is_some() && bound_port > 0;
+        let batch3_state = Arc::new(Batch3State {
+            report_mcp_host: local_mcp_active.then(|| {
+                Arc::new(crate::self_improvement::report_mcp::ReportMcpHost {
+                    realtime: Arc::clone(&batch4_state),
+                    install_token: auth.token.clone(),
+                    version: config.version.clone(),
+                })
+            }),
+            ..Default::default()
+        });
         batch3_state.set_host_mode(Some(host_state.mode_handle()));
         let power_gate = Arc::new(crate::power_gate::PowerGate::new());
         batch2_state.set_power_gate(Some(Arc::clone(&power_gate)));
@@ -619,14 +630,13 @@ impl ServerState {
                 attach_port: None,
             },
         );
-        if config.legacy_upstream.is_none() && db.is_some() && bound_port > 0 {
+        if local_mcp_active {
             batch3_state.set_local_mcp_endpoint(Some(resolve_local_mcp_endpoint(
                 bound_addr.ip,
                 &config.host,
                 bound_port,
             )));
         }
-        let batch4_state = Arc::new(Batch4State::default());
         batch4_state.set_host_mode(Some(host_state.mode_handle()));
         batch4_state.set_setup_status_cache(Some(Arc::clone(&batch2_state.setup_status_cache)));
         let computer_use = Arc::clone(&batch4_state.computer_use);

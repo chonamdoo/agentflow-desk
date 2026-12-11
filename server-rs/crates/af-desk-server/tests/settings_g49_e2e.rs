@@ -410,7 +410,7 @@ async fn g49_token_saver_injects_scoped_instructions_across_global_role_and_proj
     )
     .expect("lite instructions");
     assert!(agent_default.contains(TOKEN_SAVER_SECTION_HEADER));
-    assert!(agent_default.contains("Use terse answers, the least code needed"));
+    assert!(agent_default.contains("Use terse answers."));
 
     let pm_role = load_effective_instructions_for_session(
         &data_dir,
@@ -421,7 +421,7 @@ async fn g49_token_saver_injects_scoped_instructions_across_global_role_and_proj
         None,
     )
     .expect("full instructions");
-    assert!(pm_role.contains("drop filler words, allow sentence fragments"));
+    assert!(pm_role.contains("drop filler words, and allow sentence fragments"));
 
     let proj_override = load_effective_instructions_for_session(
         &data_dir,
@@ -1370,7 +1370,7 @@ async fn g49_resumed_codex_turn_reinjects_token_saver_when_project_override_clea
     let turn2_prompt = fs::read_to_string(prompts_dir.join("turn-1.txt")).expect("turn 2 prompt");
     assert!(
         turn2_prompt.contains(TOKEN_SAVER_SECTION_HEADER)
-            && turn2_prompt.contains("Use terse answers, the least code needed"),
+            && turn2_prompt.contains("Use terse answers."),
         "expected lite Token Saver note in resumed turn 2 prompt: {turn2_prompt}"
     );
 

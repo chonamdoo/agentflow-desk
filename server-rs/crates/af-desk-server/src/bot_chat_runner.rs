@@ -151,11 +151,11 @@ pub fn tool_profile_for_bot(bot: &Value) -> ToolProfile {
     }
 }
 
-pub const DEEP_DRILL_PASS1_PROMPT: &str = "I want a deeper version of this task, not a bigger one. Before rewriting it: (1) say what a top professional in this field would do here that I'm not asking for; (2) name the rawest material they would start from instead of what has already been digested for me; (3) name the specific methods and tools they would use; (4) say what, other than you or me, would show the result is right. Then rewrite my prompt to ask for exactly that.\n\nEmit the final rewritten prompt inside <rewritten_prompt>...</rewritten_prompt> tags. Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. For multi-agent or automation setups, recommend only AgentFlow's own capabilities (bots, workflows, and sessions), never invoke external browsers (ego-browser, etc.) or external orchestrators (Orca, OpenBot, CodeDen, Ego), and never mention or recommend external orchestrator or product names (Orca, OpenBot, CodeDen, Ego) unless the user explicitly asks about them.\n\nExecution boundary for Pass 2: Pass 2 executes directly as a single read-only expert analysis and design turn without invoking external browsers (ego-browser, etc.) or spawning external orchestrators (Orca, OpenBot, CodeDen, Ego), sub-agents, or requesting macOS Desktop/GUI automation permissions. The <rewritten_prompt> must therefore ask Pass 2 to produce a concrete, self-contained deliverable (architecture, AgentFlow bot/workflow/session specs, prompt templates, evaluation criteria, code/config blueprints, verification rubrics) completely in one read-only turn—never instruct Pass 2 to invoke external browsers (ego-browser, etc.), spawn external tools/orchestrators (Orca, OpenBot, CodeDen, Ego), or access Desktop GUI.";
+pub const DEEP_DRILL_PASS1_PROMPT: &str = "I want a deeper version of this task, not a bigger one. Before rewriting it: (1) say what a top professional in this field would do here that I'm not asking for; (2) name the rawest material they would start from instead of what has already been digested for me; (3) name the specific methods and tools they would use; (4) say what, other than you or me, would show the result is right. Then rewrite my prompt to ask for exactly that.\n\nEmit the final rewritten prompt inside <rewritten_prompt>...</rewritten_prompt> tags. Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. For multi-agent or automation setups, recommend only AgentFlow's own capabilities (bots, workflows, and sessions), never invoke external browsers or external orchestrators, and never mention or recommend external orchestrator or product names unless the user explicitly asks about them.\n\nExecution boundary for Pass 2: Pass 2 executes directly as a single read-only expert analysis and design turn without invoking external browsers or spawning external orchestrators, sub-agents, or requesting macOS Desktop/GUI automation permissions. The <rewritten_prompt> must therefore ask Pass 2 to produce a concrete, self-contained deliverable (architecture, AgentFlow bot/workflow/session specs, prompt templates, evaluation criteria, code/config blueprints, verification rubrics) completely in one read-only turn—never instruct Pass 2 to invoke external browsers, spawn external tools/orchestrators, or access Desktop GUI.";
 
-const RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. For multi-agent or automation setups, recommend only AgentFlow's own capabilities (bots, workflows, and sessions). Whenever the request involves market trends, competitors, pricing, recent releases, or verifiable external facts and WebSearch/WebFetch tools are available, call WebSearch and WebFetch first to gather real numbers, dates, and source URLs before answering instead of relying on memory. Never invoke external browsers (ego-browser, etc.) or external orchestrators (Orca, OpenBot, CodeDen, Ego). Never mention or recommend external orchestrator or product names (Orca, OpenBot, CodeDen, Ego) unless the user explicitly asks about them.";
-const DEEP_DRILL_PASS1_BOUNDARY: &str = "Execution boundary for Pass 2: Pass 2 executes directly as a single read-only expert analysis and design turn without invoking external browsers (ego-browser, etc.) or spawning external orchestrators (Orca, OpenBot, CodeDen, Ego), sub-agents, or requesting macOS Desktop/GUI automation permissions. Write <rewritten_prompt> so Pass 2 produces a concrete, self-contained deliverable (architecture, AgentFlow bot/workflow/session specs, prompt templates, evaluation criteria, code/config blueprints, verification rubrics) completely in one read-only turn—never instruct Pass 2 to invoke external browsers (ego-browser, etc.), spawn external tools/orchestrators (Orca, OpenBot, CodeDen, Ego), or access Desktop GUI. Recommend only AgentFlow's own capabilities (bots, workflows, and sessions), and never mention external orchestrator or product names (Orca, OpenBot, CodeDen, Ego) unless the user explicitly asks about them.";
-const DEEP_DRILL_PASS2_BOUNDARY: &str = "Execution boundary: execute this request directly in one read-only expert analysis and design turn. Never invoke external browsers (ego-browser, etc.) or external orchestrators (Orca, OpenBot, CodeDen, Ego), do not spawn sub-agents, and do not request macOS Desktop/GUI automation permissions; deliver the complete, self-contained architecture, workflow/prompt specification, code/config blueprint, or verification rubric directly.";
+const RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. For multi-agent or automation setups, recommend only AgentFlow's own capabilities (bots, workflows, and sessions). Whenever the request involves market trends, competitors, pricing, recent releases, or verifiable external facts and WebSearch/WebFetch tools are available, call WebSearch and WebFetch first to gather real numbers, dates, and source URLs before answering instead of relying on memory. Never invoke external browsers or external orchestrators. Never mention or recommend external orchestrator or product names unless the user explicitly asks about them.";
+const DEEP_DRILL_PASS1_BOUNDARY: &str = "Execution boundary for Pass 2: Pass 2 executes directly as a single read-only expert analysis and design turn without invoking external browsers or spawning external orchestrators, sub-agents, or requesting macOS Desktop/GUI automation permissions. Write <rewritten_prompt> so Pass 2 produces a concrete, self-contained deliverable (architecture, AgentFlow bot/workflow/session specs, prompt templates, evaluation criteria, code/config blueprints, verification rubrics) completely in one read-only turn—never instruct Pass 2 to invoke external browsers, spawn external tools/orchestrators, or access Desktop GUI. Recommend only AgentFlow's own capabilities (bots, workflows, and sessions), and never mention external orchestrator or product names unless the user explicitly asks about them.";
+const DEEP_DRILL_PASS2_BOUNDARY: &str = "Execution boundary: execute this request directly in one read-only expert analysis and design turn. Never invoke external browsers or external orchestrators, do not spawn sub-agents, and do not request macOS Desktop/GUI automation permissions; deliver the complete, self-contained architecture, workflow/prompt specification, code/config blueprint, or verification rubric directly.";
 const PASS1_PENDING: &str = "1단계 심화 프롬프트 재작성 중…";
 const SINGLE_PASS_PENDING: &str = "생각 중…";
 const ESTOP_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -1522,7 +1522,7 @@ async fn wait_for_bot_stop(runtime: &BotChatRuntime, turn: &BotChatTurn) -> CliT
     .await
 }
 
-pub const BOT_COMPACTION_TOKEN_THRESHOLD: i64 = 90_000;
+pub const BOT_COMPACTION_TOKEN_THRESHOLD: i64 = DEFAULT_MODEL_CONTEXT_WINDOW * 3 / 4;
 pub const BOT_COMPACTION_RECENT_MESSAGES: usize = 20;
 pub const DEFAULT_MODEL_CONTEXT_WINDOW: i64 = 200_000;
 
@@ -1667,21 +1667,13 @@ pub fn compaction_token_threshold_for_window(model_context_window: i64) -> i64 {
     if model_context_window <= 0 {
         return BOT_COMPACTION_TOKEN_THRESHOLD;
     }
-    if model_context_window > DEFAULT_MODEL_CONTEXT_WINDOW {
-        return (model_context_window / 100).saturating_mul(45);
-    }
-    let half_window = model_context_window / 2;
-    if half_window > 0 {
-        BOT_COMPACTION_TOKEN_THRESHOLD.min(half_window)
-    } else {
-        BOT_COMPACTION_TOKEN_THRESHOLD
-    }
+    model_context_window - model_context_window / 4
 }
 
 /// Returns `true` when context tokens reach the window-scaled compaction threshold and require checkpoint re-seeding.
 pub fn should_reseed_bot_resume(last_input_tokens: i64, model_context_window: i64) -> bool {
     let threshold = compaction_token_threshold_for_window(model_context_window);
-    threshold > 0 && last_input_tokens >= threshold
+    !crate::mcp_schema_compat::is_class_b_off() && last_input_tokens >= threshold
 }
 
 /// Persists a DC1-safe, `RedactedText`-enforced 1:1 conversation checkpoint covering messages older than the recent 20 turns.
@@ -1766,7 +1758,6 @@ pub struct BotResumeDecisionInput<'a> {
     pub estop_active: bool,
 }
 
-/// Evaluates the 1:1 `--resume` re-seed protocol against token threshold `min(90K, 50% window)`.
 /// When `incoming_resume_token` is present and threshold is met, drops `--resume`, compacts DC1-safe turns when `!estop_active`, and returns `[Conversation Summary] + last 20 messages`.
 /// When `incoming_resume_token` is absent and `before_seq > 20`, compacts older DC1-safe turns into `prompt_checkpoint` so older context is summarized rather than dropped.
 pub fn resolve_bot_resume_decision(

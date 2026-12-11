@@ -90,9 +90,59 @@
           },
           {
             "provider": "claude",
-            "promptContains": "R2_ROOM_TAG",
+            "promptContains": "R2_ROOM_MCP",
             "action": "ok",
-            "responseText": "Proposing.\n<action_proposal>{\"reason\":\"R2 proposal\",\"prompt\":\"Pick\",\"options\":[{\"optionId\":\"opt-1\",\"actionKind\":\"dismiss\",\"label\":\"Hold\",\"params\":{\"projectId\":\"$VAR_PROJ_ID\"},\"pros\":[{\"text\":\"Real line\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/target.rs\",\"line\":2}]},{\"text\":\"Ghost file\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/missing.rs\",\"line\":1}]}]},{\"optionId\":\"opt-2\",\"actionKind\":\"dismiss\",\"label\":\"Skip\",\"params\":{\"projectId\":\"$VAR_PROJ_ID\"}}]}</action_proposal>\n<room_control action=\"complete\"/>"
+            "responseText": "Proposing.",
+            "mcpCalls": [
+              {
+                "server": "afdesk",
+                "tool": "propose_next_actions",
+                "arguments": {
+                  "reason": "R2 proposal",
+                  "prompt": "Pick",
+                  "options": [
+                    {
+                      "optionId": "opt-1",
+                      "actionKind": "dismiss",
+                      "label": "Hold",
+                      "params": {
+                        "projectId": "$VAR_PROJ_ID"
+                      },
+                      "pros": [
+                        {
+                          "text": "Real line",
+                          "evidence": [
+                            {
+                              "kind": "file_line",
+                              "path": "src/target.rs",
+                              "line": 2
+                            }
+                          ]
+                        },
+                        {
+                          "text": "Ghost file",
+                          "evidence": [
+                            {
+                              "kind": "file_line",
+                              "path": "src/missing.rs",
+                              "line": 1
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "optionId": "opt-2",
+                      "actionKind": "dismiss",
+                      "label": "Skip",
+                      "params": {
+                        "projectId": "$VAR_PROJ_ID"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
           }
         ]
       }
@@ -323,7 +373,7 @@
         "expectStatus": 200,
         "waitTerminal": "room",
         "body": {
-          "content": "R2_ROOM_TAG 다음 행동을 제안해 주세요"
+          "content": "R2_ROOM_MCP 다음 행동을 제안해 주세요"
         }
       }
     },
