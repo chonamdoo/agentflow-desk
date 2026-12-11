@@ -452,6 +452,7 @@ fun BotThreadScreen(
     onSelectModel: (ChatModelOption?) -> Unit,
     canToggleMcp: Boolean = false,
     onToggleMcpInstall: (String, Boolean) -> Unit = { _, _ -> },
+    mcpToggleAvailable: Boolean = false,
     onOpenApproval: (String) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
@@ -597,6 +598,7 @@ fun BotThreadScreen(
             mcpError = live.mcpError,
             canToggleMcp = canToggleMcp,
             onToggleMcpInstall = onToggleMcpInstall,
+            mcpToggleAvailable = mcpToggleAvailable,
             scope = scope,
             estopActive = estopActive,
             hostMode = hostMode,
@@ -744,6 +746,7 @@ private fun BotThreadMessageList(
     mcpError: String?,
     canToggleMcp: Boolean,
     onToggleMcpInstall: (String, Boolean) -> Unit,
+    mcpToggleAvailable: Boolean,
     scope: String,
     estopActive: Boolean,
     hostMode: HostMode,
@@ -1062,9 +1065,10 @@ private fun BotThreadMessageList(
             item(key = "mcp-section", contentType = "section") { SectionLabel("연결된 MCP 도구") }
             if (mcpError != null) {
                 item(key = "mcp-error", contentType = "notice") {
-                    NoticeBox("MCP 연결 변경 실패", mcpError, tone = NoticeTone.DANGER)
+                    NoticeBox("MCP 목록 불러오기 실패", mcpError, tone = NoticeTone.DANGER)
                 }
             }
+            val showMcpToggle = mcpToggleAvailable && canToggleMcp
             items(
                 items = mcpInstalls,
                 key = { "mcp-" + it.installId },
@@ -1075,32 +1079,43 @@ private fun BotThreadMessageList(
                 DsCard {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
-                            Text(install.titleKo, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                             Text(
-                                "${install.transport} · ${install.healthLabelKo}",
+                                install.titleKo,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = if (attached) tokens.fg else tokens.fg2,
+                            )
+                            Text(
+                                install.botStatusDetailKo(bot.botId),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = tokens.fg3,
                             )
                         }
-                        DsSwitch(
-                            checked = attached,
-                            onCheckedChange = { next -> onToggleMcpInstall(install.installId, next) },
-                            enabled = canToggleMcp && !busy,
-                        )
+                        if (showMcpToggle) {
+                            DsSwitch(
+                                checked = attached,
+                                onCheckedChange = { next -> onToggleMcpInstall(install.installId, next) },
+                                enabled = !busy,
+                            )
+                        } else {
+                            StatusPill(
+                                text = install.attachmentLabelKo(bot.botId),
+                                tone = install.attachmentTone(bot.botId),
+                            )
+                        }
                     }
                 }
             }
-            if (!canToggleMcp) {
+            if (!showMcpToggle) {
                 item(key = "mcp-readonly-hint", contentType = "notice") {
                     Text(
-                        "읽기 전용 기기에서는 MCP 연결을 바꿀 수 없습니다.",
+                        "MCP 연결은 데스크톱에서 바꿀 수 있습니다.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = tokens.fg3,
                     )

@@ -551,9 +551,23 @@ class BotLiveViewModel @Inject constructor(
                 if (generation != botGeneration) return@launch
                 botChat.loadMcpInstalls()
                     .onSuccess { installs ->
+                        if (generation != botGeneration) return@onSuccess
                         mutableState.value = BotLiveReducer.reduce(
                             mutableState.value,
                             BotLiveUiIntent.McpInstallsLoaded(installs),
+                        ).state
+                    }
+                    .onFailure { error ->
+                        if (generation != botGeneration) return@onFailure
+                        val detail = error.message?.takeIf { it.isNotBlank() }
+                        val message = if (detail != null) {
+                            "MCP 연결 목록을 불러오지 못했습니다: $detail"
+                        } else {
+                            "MCP 연결 목록을 불러오지 못했습니다"
+                        }
+                        mutableState.value = BotLiveReducer.reduce(
+                            mutableState.value,
+                            BotLiveUiIntent.McpFailed(message),
                         ).state
                     }
                 botChat.loadMcpPreview(botId = bot.botId)

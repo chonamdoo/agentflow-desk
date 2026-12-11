@@ -572,6 +572,24 @@ public struct McpInstallSummary: Identifiable, Codable, Sendable, Equatable, Has
         enabled && targetBotIds.contains(botId)
     }
 
+    public func attachmentLabelKo(forBot botId: String) -> String {
+        isAttached(toBot: botId) ? "연결됨" : "연결 안 됨"
+    }
+
+    public func attachmentTone(forBot botId: String) -> StatusTone {
+        isAttached(toBot: botId) ? .done : .idle
+    }
+
+    public func botStatusDetailKo(forBot botId: String) -> String {
+        if isAttached(toBot: botId) {
+            return "\(transport) · \(healthLabelKo)"
+        }
+        if !enabled {
+            return "\(transport) · 비활성"
+        }
+        return "\(transport) · 이 봇에 연결 안 됨"
+    }
+
     public var healthLabelKo: String {
         if lastTestOk == true {
             return "정상 · \(lastToolCount ?? 0)도구"
