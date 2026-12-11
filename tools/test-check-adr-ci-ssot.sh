@@ -34,9 +34,11 @@ STAGE|9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-polic
 STAGE|10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,server-rs/Cargo.toml:af-desk-tools+af-journey-runner+af-policy+af-protocol+af-desk-db+af-tamper-verdict+af-arch-lint,app/apps/web/src/generated/contracts,design/model/Cargo.toml:check_model_drift
 STAGE|11|release_wiring_ratchet|run_stage_11|Release wiring & audit ratchet (G1/G3/G5 --release) + desk-protocol real-server e2e|server-rs/Cargo.toml:af-desk-server::g1_wiring_gate+af-desk-tools,experiments/desk-gpui/Cargo.toml:desk-protocol::bots_write_scope_real_server_e2e+setup_broken_real_server_e2e
 STAGE|12|journeys_and_redlist|run_stage_12|Journeys (report-only) & red-list --expect-fail gate|server-rs/Cargo.toml:af-journey-runner+af-desk-server,tests/journeys,tests/journeys-redlist
+EXPLICIT_STAGE|pinned-af|server-rs/Cargo.toml:af-desk-server::pinned_af_capability_contract
 TEST|server-rs/Cargo.toml|af-adr-lint|flags:
 TEST|server-rs/Cargo.toml|af-desk-server|flags:--test+provider_conformance+--test+agy_ro_failclosed_e2e+--test+bot_resume_reseed_e2e+--test+bot_write_scope_e2e+--test+af_delegation_and_room_reply_target_e2e+--test+af_delegation_completion_seal+--test+fix_rust_sessions_audit+--test+mcp_codemode_contract_e2e+--test+pm_swarm_home_routing_e2e+--test+pm_swarm_mcp_e2e+--test+room_skill_mcp_e2e+--test+agy_pm_sandbox_e2e+--test+dc3_grounding_wiring_e2e+--test+dc4_session_turn_origin+--test+dc4_decision_metrics_e2e+--test+policy_shadow_e2e+--test+policy_stop_enforce_e2e+--test+policy_provider_model_enforce_e2e+--test+policy_api_e2e+--test+policy_autonomy_enforce_e2e+--test+policy_reject_and_protected_path_e2e+--test+qa_lease_evidence_session_approver_e2e+--test+af_projection_recovery_e2e+--test+response_style_redelivery_e2e+--test+turn_error_retryable_e2e+--test+setup_status_auth_invalidation_e2e+--test+mcp_filesystem_risk_tier_e2e+--test+git_dir_isolation+--test+af_start_model_selection
 TEST|server-rs/Cargo.toml|af-desk-server|flags:--lib+--+resolve_bot_turn_permission+resolved_permission_for_bot_turn+classify_bot_cwd+classify_executed_cwd+repo_cwd+turn_failover_history+ensure_provider_supports_permission+bot_workspace_write+decision_grounding+session_genui+file_line_check+owner_input+decision_metrics+conversation_grounding+policy_shadow
+TEST|server-rs/Cargo.toml|af-desk-server|flags:--test+pinned_af_capability_contract
 TEST|server-rs/Cargo.toml|af-desk-tools|flags:
 TEST|server-rs/Cargo.toml|af-journey-runner|flags:--lib+--bins
 TEST|server-rs/Cargo.toml|af-policy|flags:
@@ -123,6 +125,7 @@ node -e '
     [hasTarget(serverMeta, "af-desk-server", "bot_write_scope_e2e", "test"), "af-desk-server::bot_write_scope_e2e test"],
     [hasTarget(serverMeta, "af-desk-server", "af_delegation_and_room_reply_target_e2e", "test"), "af-desk-server::af_delegation_and_room_reply_target_e2e test"],
     [hasTarget(serverMeta, "af-desk-server", "af_delegation_completion_seal", "test"), "af-desk-server::af_delegation_completion_seal test"],
+    [hasTarget(serverMeta, "af-desk-server", "pinned_af_capability_contract", "test"), "af-desk-server::pinned_af_capability_contract test"],
     [hasTarget(serverMeta, "af-desk-server", "mcp_codemode_contract_e2e", "test"), "af-desk-server::mcp_codemode_contract_e2e test"],
     [hasTarget(serverMeta, "af-desk-server", "pm_swarm_home_routing_e2e", "test"), "af-desk-server::pm_swarm_home_routing_e2e test"],
     [hasTarget(serverMeta, "af-desk-server", "pm_swarm_mcp_e2e", "test"), "af-desk-server::pm_swarm_mcp_e2e test"],
@@ -268,6 +271,9 @@ fi
 case "$cmd" in
   test)
     case " $* " in
+      *" --test pinned_af_capability_contract "*)
+        [ "${MOCK_FAIL_STAGE:-}" != "pinned-af" ] || exit 42
+        ;;
       *" --list "*)
         [ "${MOCK_FAIL_STAGE:-}" = "8_empty_list" ] || echo "mock::listed_test: test"
         exit 0
@@ -462,6 +468,15 @@ for shell_bin in bash /bin/bash; do
     env -u CARGO_TARGET_DIR \
     "$shell_bin" "$POS_BOX/tools/check-adr-ci.sh" --base main
   )"
+
+  if grep -q pinned_af_capability_contract "$POS_LOG"; then
+    echo "FAIL ($shell_bin): default stages invoked the pinned host binary test" >&2
+    exit 1
+  fi
+  PINNED_LOG="$TMP_DIR/pinned.log"
+  : > "$PINNED_LOG"
+  PATH="$POS_BOX/bin:/usr/bin:/bin" MOCK_LOG="$PINNED_LOG" "$shell_bin" "$POS_BOX/tools/check-adr-ci.sh" --stage pinned-af
+  grep -Fxq "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --test pinned_af_capability_contract" "$PINNED_LOG"
 
   for s in 1 2 3 4 5 6 7 8 9 10 11 12; do
     case "$POS_OUT" in
@@ -867,6 +882,7 @@ assert_fails "neg_stage_7_guards" "$MUT_BOX" "7_guards" "7" "8" "[stage 7/12]" -
 for t in provider_conformance agy_ro_failclosed_e2e bot_resume_reseed_e2e bot_write_scope_e2e af_delegation_and_room_reply_target_e2e af_delegation_completion_seal fix_rust_sessions_audit mcp_codemode_contract_e2e pm_swarm_home_routing_e2e pm_swarm_mcp_e2e room_skill_mcp_e2e agy_pm_sandbox_e2e dc3_grounding_wiring_e2e dc4_session_turn_origin dc4_decision_metrics_e2e policy_shadow_e2e policy_stop_enforce_e2e policy_provider_model_enforce_e2e policy_api_e2e policy_autonomy_enforce_e2e policy_reject_and_protected_path_e2e qa_lease_evidence_session_approver_e2e af_projection_recovery_e2e response_style_redelivery_e2e turn_error_retryable_e2e setup_status_auth_invalidation_e2e mcp_filesystem_risk_tier_e2e git_dir_isolation af_start_model_selection; do
   assert_fails "neg_stage_8_$t" "$MUT_BOX" "8_$t" "8" "9" "[stage 8/12]" --base main
 done
+assert_fails "neg_pinned_af" "$MUT_BOX" "pinned-af" "" "" "[pinned-af]" --stage pinned-af
 assert_fails "neg_stage_8_lib" "$MUT_BOX" "8_lib" "8" "9" "[stage 8/12]" --base main
 assert_fails "neg_stage_8_empty_list" "$MUT_BOX" "8_empty_list" "8" "9" "lib test filter matches no test" --base main
 assert_fails "neg_stage_9" "$MUT_BOX" "9" "9" "10" "[stage 9/12]" --base main

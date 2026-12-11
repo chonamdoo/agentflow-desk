@@ -228,7 +228,7 @@ pub async fn handle(
         let res = invoke_af_with_options(AfInvokeOptions {
             home_dir: ctx.data_dir,
             cwd: &cwd,
-            argv: &["board".to_string(), "--json".to_string()],
+            argv: &["status".to_string(), "--board".to_string()],
             kind: AfCallKind::Read,
             human: false,
             timeout_override: None,
@@ -929,7 +929,7 @@ pub(crate) fn build_af_op_argv(op: &str, body: &Value) -> AfOpArgvResult {
     build_af_op_argv_with_mode(op, body, StartModelMode::Passthrough)
 }
 
-pub(crate) fn build_screen_af_op_argv(
+pub fn build_screen_af_op_argv(
     op: &str,
     body: &Value,
     resolve: &dyn Fn(SupportedProvider, &str) -> Option<String>,
@@ -984,7 +984,8 @@ fn build_af_op_argv_with_mode(
                 vec!["install".to_string()]
             }
         }
-        "reconcile" | "doctor" | "board" => {
+        "board" => vec!["status".to_string(), "--board".to_string()],
+        "reconcile" | "doctor" => {
             needs_project = false;
             vec![op.to_string()]
         }

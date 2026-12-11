@@ -422,7 +422,10 @@ describe("AfWorkflowDialog and entry points", () => {
         id: "codex",
         displayName: "Codex",
         capabilities: baseCapabilities,
-        models: [{ id: "default", label: "Default", efforts: [] }],
+        models: [
+          { id: "default", label: "Default", efforts: [] },
+          { id: "gpt-6.1-sol", label: "gpt-6.1-sol", efforts: ["xhigh"] },
+        ],
       },
     ];
     const snapshot = {

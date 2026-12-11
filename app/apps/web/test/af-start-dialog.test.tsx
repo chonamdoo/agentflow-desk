@@ -157,6 +157,66 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
     });
   });
 
+  it.each([false, null, true])(
+    "hides unsupported workflows with differsFromMachine=%s",
+    async (differsFromMachine) => {
+      const client = createMockClient();
+      const list = makeListResponse();
+      const selector = ".agent-flow/compositions/team-flow.yaml";
+      const builtin = list.builtins[0];
+      if (!builtin) throw new Error("missing built-in workflow fixture");
+      list.customs = [
+        {
+          ...builtin,
+          id: "team-flow",
+          label: "Team flow",
+          selector,
+          source: "custom",
+          relPath: selector,
+          readOnly: false,
+        },
+      ];
+      const supported = { ...list, builtins: [...list.builtins] };
+      list.kit = {
+        ...list.kit,
+        capabilities: ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4"],
+        supportsCustomWorkflows: false,
+        differsFromMachine,
+      };
+      list.builtins[0] = { ...builtin, label: "Installed built-in" };
+      vi.spyOn(client, "listAfCompositions")
+        .mockResolvedValueOnce(supported)
+        .mockResolvedValue(list);
+      const { queryClient } = renderWithClient(
+        <AfStartDialog
+          projectId="proj-1"
+          card={null}
+          busy={false}
+          onOpenChange={() => {}}
+          executeAf={vi.fn()}
+        />,
+        client,
+      );
+      fireEvent.click(await screen.findByTestId("af-start-flow-chip-team-flow"));
+      const choices = screen.getByTestId<HTMLSelectElement>("af-task-composition-select");
+      expect(choices.value).toBe(selector);
+      await queryClient.invalidateQueries({ queryKey: ["af-compositions", "proj-1"] });
+      await screen.findByRole("option", { name: /Installed built-in/ });
+      expect(
+        screen.getByText("이 프로젝트 엔진 버전에서는 사용자 정의 작업 흐름을 시작할 수 없습니다."),
+      ).toBeTruthy();
+      expect(screen.queryAllByRole("button", { name: "프로젝트 엔진 업데이트" })).toHaveLength(
+        differsFromMachine === true ? 1 : 0,
+      );
+      expect(Array.from(choices.options, (option) => option.value)).not.toContain(selector);
+      expect(screen.queryByTestId("af-start-flow-chip-team-flow")).toBeNull();
+      const submit = screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit");
+      expect(submit.disabled).toBe(true);
+      fireEvent.change(choices, { target: { value: builtin.selector } });
+      expect(submit.disabled).toBe(false);
+    },
+  );
+
   it("renders structured 422 composition_invalid and 409 kit_too_old refusal banners with one-click actions", async () => {
     const projectState: AfProjectState = {
       id: "proj-1",
@@ -215,12 +275,14 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
         ),
       );
     const installCalls: unknown[] = [];
+    const list = makeListResponse();
+    list.kit.differsFromMachine = true;
 
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string, init: RequestInit) => {
         if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
-        if (url.includes("/api/af/compositions")) return Response.json(makeListResponse());
+        if (url.includes("/api/af/compositions")) return Response.json(list);
         if (url.endsWith("/api/af/install")) {
           installCalls.push(JSON.parse(String(init.body)));
           return Response.json({ code: 0, stdout: "", stderr: "", timedOut: false });

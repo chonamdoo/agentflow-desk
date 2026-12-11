@@ -22,8 +22,8 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 use super::cli::{AfCallKind, AfInvokeOptions, AfInvokeResult, invoke_af_with_options};
 
-const AFDESK_REVIEW_CAPABILITY: &str = "afdesk/6";
-const AFDESK_AGY_REVIEW_CAPABILITY: &str = "afdesk/8";
+pub const AFDESK_REVIEW_CAPABILITY: &str = "afdesk/6";
+pub const AFDESK_AGY_REVIEW_CAPABILITY: &str = "afdesk/8";
 const DEFAULT_POOL_PROVIDERS: [SupportedProvider; 2] =
     [SupportedProvider::Claude, SupportedProvider::Codex];
 

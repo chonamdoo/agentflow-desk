@@ -334,8 +334,9 @@ async fn bot_runtime_4axis_http_routes_enforced() {
 
 #[tokio::test]
 async fn af_cli_section_7_1_tools_lock_human_surface_redaction_and_timeouts() {
+    let board_args = ["status".to_string(), "--board".to_string()];
     assert_eq!(
-        default_af_timeout(AfCallKind::Read, &["board".to_string()]),
+        default_af_timeout(AfCallKind::Read, &board_args),
         Duration::from_secs(10)
     );
     assert_eq!(
@@ -403,7 +404,8 @@ async fn af_cli_section_7_1_tools_lock_human_surface_redaction_and_timeouts() {
     .expect("write valid tools.lock.json");
 
     let argv_bg = vec![
-        "board".to_string(),
+        "status".to_string(),
+        "--board".to_string(),
         "--token".to_string(),
         "super-secret-flag-token".to_string(),
         "--note=sk-proj-canarysecret1234567890".to_string(),
@@ -479,7 +481,7 @@ async fn af_cli_section_7_1_tools_lock_human_surface_redaction_and_timeouts() {
     let to_res = invoke_af_with_options(AfInvokeOptions {
         home_dir: &home,
         cwd: &cwd,
-        argv: &["board".to_string()],
+        argv: &board_args,
         kind: AfCallKind::Read,
         human: false,
         timeout_override: Some(Duration::from_millis(80)),
@@ -502,7 +504,7 @@ async fn af_cli_section_7_1_tools_lock_human_surface_redaction_and_timeouts() {
     let rel_override_err = invoke_af_with_options(AfInvokeOptions {
         home_dir: &home,
         cwd: &cwd,
-        argv: &["board".to_string()],
+        argv: &board_args,
         kind: AfCallKind::Read,
         human: false,
         timeout_override: None,
@@ -581,7 +583,7 @@ async fn af_cli_section_7_1_tools_lock_human_surface_redaction_and_timeouts() {
         AfInvokeOptions {
             home_dir: &empty_home,
             cwd: &cwd,
-            argv: &["board".to_string()],
+            argv: &board_args,
             kind: AfCallKind::Read,
             human: false,
             timeout_override: None,
@@ -600,7 +602,7 @@ async fn af_cli_section_7_1_tools_lock_human_surface_redaction_and_timeouts() {
         AfInvokeOptions {
             home_dir: &empty_home,
             cwd: &cwd,
-            argv: &["board".to_string()],
+            argv: &board_args,
             kind: AfCallKind::Read,
             human: false,
             timeout_override: None,
@@ -629,7 +631,7 @@ async fn af_cli_section_7_1_tools_lock_human_surface_redaction_and_timeouts() {
     let audit_err = invoke_af_with_options(AfInvokeOptions {
         home_dir: &broken_audit_home,
         cwd: &cwd,
-        argv: &["board".to_string()],
+        argv: &board_args,
         kind: AfCallKind::Read,
         human: false,
         timeout_override: None,
