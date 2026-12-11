@@ -63,13 +63,6 @@ fn write_executable(path: &Path, body: &str) {
     }
 }
 
-fn create_fake_af_skill_mcp_bin(dir: &Path) -> PathBuf {
-    let bin = dir.join("fake-af");
-    let script = include_str!("fixtures/fake_af_skill_mcp.py");
-    write_executable(&bin, script);
-    bin
-}
-
 fn create_old_af_bin(dir: &Path) -> PathBuf {
     let bin = dir.join("old-af");
     let script = "#!/bin/sh\necho 'error: unrecognized subcommand mcp' >&2\nexit 2\n";
@@ -124,7 +117,7 @@ async fn fake_af_stdio_mcp_e2e_serves_verified_pinned_skills_and_companions() {
     let data_dir = tmp.root.join("data");
     fs::create_dir_all(&data_dir).expect("data dir");
     let ws = create_rust_workspace(&tmp.root);
-    let fake_af = create_fake_af_skill_mcp_bin(&tmp.root);
+    let fake_af = PathBuf::from(env!("CARGO_BIN_EXE_fake_af_skill_mcp"));
     assert!(probe_af_supports_skill_mcp(&fake_af));
 
     let (db, session) = open_test_db_with_session(&data_dir, &ws, "claude");
@@ -289,7 +282,7 @@ async fn fail_closed_fallback_produces_byte_identical_full_injection_on_b_off_no
     let data_dir = tmp.root.join("data");
     fs::create_dir_all(&data_dir).expect("data dir");
     let ws = create_rust_workspace(&tmp.root);
-    let fake_af = create_fake_af_skill_mcp_bin(&tmp.root);
+    let fake_af = PathBuf::from(env!("CARGO_BIN_EXE_fake_af_skill_mcp"));
     let old_af = create_old_af_bin(&tmp.root);
     assert!(!probe_af_supports_skill_mcp(&old_af));
 
@@ -455,7 +448,7 @@ fn provider_adapters_attach_stdio_skill_mcp_for_session_and_bot_and_block_af_wor
     let data_dir = tmp.root.join("data");
     fs::create_dir_all(&data_dir).expect("data dir");
     let ws = create_rust_workspace(&tmp.root);
-    let fake_af = create_fake_af_skill_mcp_bin(&tmp.root);
+    let fake_af = PathBuf::from(env!("CARGO_BIN_EXE_fake_af_skill_mcp"));
 
     let res = resolve_auto_skills(
         &ws,
@@ -793,7 +786,7 @@ async fn bot_pinned_skills_attach_verified_skill_mcp_and_fail_closed_on_tamper()
     let tmp = TempDirGuard::new("af-skill-mcp-bot");
     let data_dir = tmp.root.join("data");
     fs::create_dir_all(&data_dir).expect("data dir");
-    let fake_af = create_fake_af_skill_mcp_bin(&tmp.root);
+    let fake_af = PathBuf::from(env!("CARGO_BIN_EXE_fake_af_skill_mcp"));
     let db = Arc::new(DeskDb::open(&data_dir.join("desk.db"), None).expect("open db"));
 
     let bot = db
@@ -888,7 +881,7 @@ async fn deterministic_20_turn_token_byte_comparison_across_providers() {
     let data_dir = tmp.root.join("data");
     fs::create_dir_all(&data_dir).expect("data dir");
     let ws = create_rust_workspace(&tmp.root);
-    let fake_af = create_fake_af_skill_mcp_bin(&tmp.root);
+    let fake_af = PathBuf::from(env!("CARGO_BIN_EXE_fake_af_skill_mcp"));
     let inline_perm =
         ResolvedPermission::from_parts(ToolProfile::NoTools, TurnPermissionPolicy::ReadOnly, false);
     let perm = ResolvedPermission::from_parts(
@@ -1170,49 +1163,12 @@ async fn spawn_real_desk_server(
 
 fn create_capturing_fake_claude(dir: &Path, capture_json: &Path) -> PathBuf {
     let bin = dir.join("claude");
-    let script = format!(
-        r#"#!/usr/bin/env python3
-import json
-import sys
-from pathlib import Path
-
-args = sys.argv[1:]
-instructions = ""
-mcp_servers = {{}}
-prompt = ""
-i = 0
-while i < len(args):
-    a = args[i]
-    if a == "--append-system-prompt" and i + 1 < len(args):
-        instructions = args[i + 1]
-        i += 2
-        continue
-    if a == "--mcp-config" and i + 1 < len(args):
-        cfg_path = Path(args[i + 1])
-        if cfg_path.is_file():
-            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-            mcp_servers = cfg.get("mcpServers", {{}})
-        i += 2
-        continue
-    if a == "-p" and i + 1 < len(args):
-        prompt = args[i + 1]
-        i += 2
-        continue
-    i += 1
-if not prompt and args and not args[-1].startswith("-"):
-    prompt = args[-1]
-
-Path({cap:?}).write_text(
-    json.dumps({{"prompt": prompt, "instructions": instructions, "mcpServers": mcp_servers}}),
-    encoding="utf-8",
-)
-print(json.dumps({{"type": "system", "subtype": "init", "session_id": "cl-e2e-1"}}))
-print(json.dumps({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "ok"}}]}}}}))
-print(json.dumps({{"type": "result", "subtype": "success", "result": "ok"}}))
-"#,
-        cap = capture_json.display().to_string()
-    );
-    write_executable(&bin, &script);
+    fs::copy(env!("CARGO_BIN_EXE_fake_provider"), &bin).unwrap();
+    fs::write(
+        bin.with_extension("json"),
+        json!({"provider":"capture","record":capture_json}).to_string(),
+    )
+    .unwrap();
     bin
 }
 
@@ -1220,7 +1176,7 @@ print(json.dumps({{"type": "result", "subtype": "success", "result": "ok"}}))
 async fn real_server_env_split_af_b_off_full_fallback_vs_afdesk_b_off_class_b_disable() {
     let tmp = TempDirGuard::new("af-skill-mcp-real-env");
     let ws = create_rust_workspace(&tmp.root);
-    let pin_af = create_fake_af_skill_mcp_bin(&tmp.root);
+    let pin_af = PathBuf::from(env!("CARGO_BIN_EXE_fake_af_skill_mcp"));
     let old_af = create_old_af_bin(&tmp.root);
     let task_prompt = "Implement a Rust state machine with tdd unit tests";
 
@@ -1387,5 +1343,97 @@ async fn real_server_env_split_af_b_off_full_fallback_vs_afdesk_b_off_class_b_di
             .expect("afdesk_b_off instructions"),
         ref_inst,
         "AFDESK_B_OFF=1 must preserve Class A instructions byte for byte"
+    );
+}
+
+#[test]
+fn rust_fixture_verifies_raw_body_and_resource_bytes_before_serving() {
+    let tmp = TempDirGuard::new("af-mcp-pin-bytes");
+    let path = tmp.root.join("pinned");
+    let manifest = tmp.root.join("manifest.json");
+    let text = "\u{feff}tdd 한글\n";
+    fs::write(&path, text).unwrap();
+    let pin = json!({"path":path,"bytes":text.len(),"sha256":sha256_lower_hex(text.as_bytes())});
+    let mut file = pin.clone();
+    file["rel"] = json!("nested/file");
+    let mut skill = pin;
+    skill["name"] = json!("tdd");
+    skill["files"] = json!([file]);
+    let mut doc = json!({"schema":1,"skills":[skill]});
+    let save = |doc: &Value| fs::write(&manifest, doc.to_string()).unwrap();
+    save(&doc);
+    let cmd = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_fake_af_skill_mcp"));
+        cmd.args(["skill", "mcp", "--pin-manifest"]).arg(&manifest);
+        cmd
+    };
+    let mut child = cmd()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for (method, params) in [
+        (
+            "tools/call",
+            json!({"name":"skills_get","arguments":{"name":"tdd"}}),
+        ),
+        ("resources/read", json!({"uri":"skill://tdd/nested/file"})),
+        (
+            "tools/call",
+            json!({"name":"search_skills","arguments":{"query":"tdd"}}),
+        ),
+        (
+            "tools/call",
+            json!({"name":"search_skills","arguments":{"limit":0}}),
+        ),
+        ("unknown", json!({})),
+        ("resources/read", json!({"uri":"skill://tdd/absent"})),
+        ("resources/read", json!({"uri":"skill://tdd"})),
+    ] {
+        writeln!(input, "{}", json!({"method":method,"params":params})).unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let replies: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(replies.iter().all(|r| r.get("id") == Some(&Value::Null)));
+    assert_eq!(replies[0]["result"]["content"][0]["text"], text);
+    assert_eq!(replies[1]["result"]["contents"][0]["text"], text);
+    assert_eq!(
+        replies[2]["result"]["structuredContent"]["skills"][0]["name"],
+        "tdd"
+    );
+    for (reply, code) in replies[3..].iter().zip([-32602, -32601, -32002, -32602]) {
+        assert_eq!(reply["error"]["code"], code);
+    }
+    for pointer in ["/skills/0", "/skills/0/files/0"] {
+        for (key, invalid) in [("bytes", json!(1)), ("sha256", json!("wrong"))] {
+            let mut bad = doc.clone();
+            bad.pointer_mut(pointer).unwrap()[key] = invalid;
+            save(&bad);
+            assert_eq!(cmd().output().unwrap().status.code(), Some(2));
+        }
+    }
+    let raw = [0xff; 3];
+    fs::write(&path, raw).unwrap();
+    for pointer in ["/skills/0", "/skills/0/files/0"] {
+        let entry = doc.pointer_mut(pointer).unwrap();
+        entry["bytes"] = json!(raw.len());
+        entry["sha256"] = json!(sha256_lower_hex(&raw));
+    }
+    save(&doc);
+    assert_eq!(cmd().output().unwrap().status.code(), Some(1));
+    assert_eq!(
+        Command::new(env!("CARGO_BIN_EXE_fake_af_skill_mcp"))
+            .arg("--bogus")
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
     );
 }

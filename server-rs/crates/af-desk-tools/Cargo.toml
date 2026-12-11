@@ -1,5 +1,6 @@
 [package]
 name = "af-desk-tools"
+default-run = "af-desk-tools"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
@@ -38,12 +39,18 @@ af-redact = { path = "../af-redact" }
 af-review-gate = { path = "../af-review-gate" }
 af-skill-bundle = { path = "../af-skill-bundle" }
 chrono = { version = "0.4", features = ["serde"] }
+getrandom = { version = "0.4", features = ["std"] }
+http = "1"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 icu_properties = { version = "2", default-features = false, features = ["compiled_data"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "signal", "time", "macros"] }
+url = "2"
 ts-rs = "12"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+nix = { version = "0.29", features = ["signal"] }

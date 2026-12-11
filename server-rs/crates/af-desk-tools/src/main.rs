@@ -4,7 +4,7 @@ use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-const SUBCOMMANDS: &str = "Subcommands: completion-report, contract-parity-gate, gen-third-party-notices, gen-ts-contracts, journey, release-audit-gate, run-outcomes, settings-effect-gate, size-speed-gate";
+const SUBCOMMANDS: &str = "Subcommands: completion-report, contract-parity-gate, gen-third-party-notices, gen-ts-contracts, journey, mobile-real-server-ui-e2e, release-audit-gate, run-outcomes, settings-effect-gate, size-speed-gate";
 
 fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let Some((command, rest)) = args.split_first() else {
@@ -22,6 +22,10 @@ fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
         }
         "gen-ts-contracts" => af_desk_tools::ts_contracts::run_cli(rest, stdout, stderr),
         "journey" => af_desk_tools::journey::run_cli(rest, stderr),
+        #[cfg(unix)]
+        "mobile-real-server-ui-e2e" => {
+            af_desk_tools::mobile_real_server_ui_e2e::run_cli(rest, stdout, stderr)
+        }
         "release-audit-gate" => af_desk_tools::release_audit_gate::run_cli(rest, stdout, stderr),
         "run-outcomes" => af_desk_tools::run_outcomes::run_cli(rest, stdout, stderr),
         "settings-effect-gate" => {
