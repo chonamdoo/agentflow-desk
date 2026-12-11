@@ -47,7 +47,7 @@ Phase 5(`design/SPEC/P5-DELETABLE-HARNESS-RUST.md`) 구현에 앞서 Fable 5.2 �
 - **`google/anneal` 결정 카드 실재 검증 스칼라 커널 (`dc3`, #616):** 같은 하네스(`tools/check-anneal.sh`)가 `design/anneal/decision_grounding_scalars/`로 Class A `server-rs/crates/af-desk-server/src/decision_grounding_scalars.rs`(줄 범위 판정, 펜스 닫힘, 턴당 검사 파일 32개 상한, 항목당 결정 블록 8개·256 KiB 상한)를 전체 `BitVec 64`/`Bool` 도메인에서 증명한다. 운영 호출부는 `file_line_check.rs`·`decision_grounding.rs`·`session_genui.rs`다. 켜고 끄는 방법과 배선 동결 규칙은 위 항목과 같다. **삭제 조건:** 이 판정이 `af` 코어 크레이트로 흡수되거나 CI가 같은 불변식을 검증하면 `design/anneal/decision_grounding_scalars/`만 한 커밋으로 지운다(`decision_grounding_scalars.rs`는 Class A로 남는다).
 - `design/anneal/policy_scalars/`는 Class B다. 상위 코어나 CI가 운영 코드의 중단·프로바이더·승인 규칙과 모든 자율성 상한을 동등하게 검증하면 이 패키지를 삭제한다.
 - `design/anneal/swarm_provenance_scalars/`는 Class B다. 상위 코어나 CI가 운영 코드의 세대·디스패치·상태 전이·부모 권한·턴 권한 축소 규칙을 동등하게 검증하면 이 패키지를 삭제한다.
-- `design/anneal/shared/`는 Class B다. 이 Lean 모듈을 쓰는 마지막 요청을 삭제하거나 이전하면 공유 모듈을 삭제한다. 마지막 증명 패키지를 삭제한 뒤에 `tools/check-anneal.sh`를 삭제한다. `af-protocol`의 스칼라 커널은 Class A 영구 코어로 유지한다.
+- `design/anneal/shared/`는 Class B다. 이 Lean 모듈을 쓰는 마지막 요청을 삭제하거나 이전하면 공유 모듈을 삭제한다. 마지막 증명 패키지를 삭제한 뒤에 `tools/check-anneal.sh`를 삭제한다. `af-policy`의 스칼라 커널은 Class A 영구 코어로 유지한다.
 
 ### 2.4 Anti-Slop Back Pressure 및 2-레인 품질 규율
 - `dmmulroy/anti-slop`(MIT)과 Dex Horthy 12 Rules를 클린룸 적용해 `app/scripts/lint-anti-slop.mjs`를 `pnpm --dir app lint`에 편입한다.

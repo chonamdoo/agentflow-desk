@@ -13,7 +13,7 @@ Each request captures the listed Rust source files directly. Lean checks `BodyVe
 | `policy_scalars` | `stop_decision`, `provider_decision`, `effective_autonomy`, and `step_approval_decision` in `af-policy/src/lib.rs` | A non-normal host, E-STOP, scope pause, project pause, or disabled provider denies access. Rejection prevents advancement. Tightening any cap or removing attendance or owner authority cannot raise the effective rank. Blackbox execution caps it at `WorkspaceAuto`. |
 | `swarm_provenance_scalars` | Slice transitions, claims, and plan consumption in `af-desk-db/src/pm_swarm.rs`, turn grants in `af-desk-server/src/policy_shadow.rs`, and parent authority in `effective_autonomy` | The transition gate accepts exactly seven edges. Dispatch requires approval, an inactive E-STOP, and a matching 64-bit epoch. A non-owner has at most `Supervised` authority. Queued and steered grants return the smaller authority rank in either order. |
 
-The policy request captures `af-policy/src/scalars.rs` and its two Rust modules. Lean checks the returned execution ceiling as the input to the final rank calculation. The swarm request captures `swarm_scalars.rs` directly. Both requests use the Lean modules in `shared/`.
+The policy request captures `af-policy/src/scalars.rs` and its two Rust modules. Lean checks the returned execution ceiling as the input to the final rank calculation. The swarm request captures `swarm_scalars.rs` directly. Both requests use the Lean modules in `shared/`. Stage-4 batch decisions in `decide_pm_batch` compare epochs in the database transaction, outside the captured kernels.
 
 The policy model numbers stop precedence P1, monotonicity P2, disabled providers P3, the non-owner ceiling P6, and rejection P7. `effective_policy` checks stops before providers. Stop reasons retain their priority in the Rust adapter. Non-owner grants share one authority rank. Equal ranks preserve the previous grant’s provenance label. Rust integration tests cover the enum adapters and SQLite transactions.
 
@@ -48,4 +48,4 @@ A single-package run skips when Class B is disabled. The required gate `AFDESK_B
 | `design/anneal/swarm_provenance_scalars/` | Remove this package when an upstream proof or CI model verifies the same production epoch, dispatch, transition, parent-authority, and grant-narrowing rules. |
 | `design/anneal/shared/` | Remove the shared Lean modules after the last request that imports them is retired or migrated. |
 
-Retire `tools/check-anneal.sh` after the last package is removed. The production scalar kernels in `af-desk-server` and `af-protocol` remain permanent Class A code.
+Retire `tools/check-anneal.sh` after the last package is removed. The production scalar kernels in `af-desk-server` and `af-policy` remain permanent Class A code.
