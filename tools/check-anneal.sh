@@ -28,8 +28,16 @@ if [ "$#" -gt 1 ]; then
   exit 2
 fi
 if [ "${1:-}" = "--all" ]; then
-  for package in hold_gate_scalars decision_grounding_scalars policy_scalars swarm_provenance_scalars; do
-    bash "$0" "$REPO_ROOT/design/anneal/$package/request.json"
+  export LC_ALL=C
+  shopt -s nullglob dotglob
+  requests=("$REPO_ROOT"/design/anneal/*/request.json)
+  if [ "${#requests[@]}" -eq 0 ]; then
+    echo "check-anneal FAIL: no package requests found" >&2
+    exit 2
+  fi
+  for request in "${requests[@]}"; do
+    package=$(basename "$(dirname "$request")")
+    bash "$0" "$request"
     echo "check-anneal: $package PASS (BodyVerified + Proof.verify)"
   done
   exit 0

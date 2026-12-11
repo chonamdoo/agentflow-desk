@@ -171,25 +171,105 @@ private theorem evalInput (k : InputKind) (env : SymEnv) (i : Nat) (v : Val)
     dsimp only
     rw [truncateBitsComp_eq, ht]
 
-theorem verifiedThree {p : Program} {i : DefId} {body : Body} (a b c : InputKind)
+noncomputable def template : List InputKind → Nat → List SymVal
+  | [], _ => []
+  | k :: ks, i => k.sym i :: template ks (i + 1)
+
+private theorem mapTemplate {args : List Val} {env : SymEnv} {i : Nat} {ks : List InputKind}
+    (valid : checkArgsMatch args (ks.map InputKind.ty) = true)
+    (lookup : ∀ n v, args[n]? = some v → env (i + n) = v) :
+    (template ks i).map (SymVal.eval env) = args := by
+  induction ks generalizing i args with
+  | nil => exact (checkArgsMatch_nil_iff.mp valid).symm
+  | cons k ks ih =>
+    let ⟨v, vs, eq, hv, hvs⟩ := checkArgsMatch_cons_iff.mp valid
+    subst args
+    have atHead : env i = v := lookup 0 v rfl
+    simp only [template, List.map_cons, evalInput k env i v atHead hv, List.cons.injEq, true_and]
+    apply ih hvs
+    intro n w h
+    simpa only [Nat.add_assoc, Nat.add_comm 1 n] using lookup (n + 1) w h
+
+def safeTree : SymPathTree → Bool
+  | .ret _ [] => true
+  | .splitBool _ l r => safeTree l && safeTree r
+  | _ => false
+
+private theorem safeTreeHolds {t : SymPathTree} {p : Program} {env : SymEnv}
+    (h : safeTree t = true) : SymTreeHolds p env (fun _ => True) t := by
+  induction t with
+  | ret v cs => cases cs <;> simp_all [safeTree, SymTreeHolds, condsHold]
+  | splitBool c l r il ir =>
+    have both : safeTree l = true ∧ safeTree r = true := by simpa [safeTree] using h
+    exact ⟨fun _ => il both.1, fun _ => ir both.2⟩
+  | _ => contradiction
+
+theorem verifiedInputs {p : Program} {i : DefId} {body : Body} (ks : List InputKind)
     (found : Trusted.MirSemantics.getElem? p.bodies i = some body)
-    (adm : BodyStaticAdmitted p body = true) (nocall : bodyHasAnyCall body = false)
-    (types : (body.locals.drop 1).take body.argumentCount = [a.ty, b.ty, c.ty])
-    (run : ∃ paths, symRunPaths body 40 (.lit true) (symEntry body [a.sym 0, b.sym 1, c.sym 2]) =
-        some paths) : BodyVerified p i body (fun _ => True) := by
-  let ⟨_, hr⟩ := run
-  apply bodyVerified_of_symRunPaths found adm hr _ nocall
+    (adm : BodyStaticAdmitted p body = true)
+    (types : (body.locals.drop 1).take body.argumentCount = ks.map InputKind.ty)
+    {t : SymPathTree}
+    (run : symProgExecTree (entryProgForBody p i) [] 160 (symProgEntry i body (template ks 0)) = some t)
+    (safe : safeTree t = true) : BodyVerified p i body (fun _ => True) := by
+  apply bodyVerified_of_symProgExecTree found adm run
   intro args valid _
+  let env : SymEnv := fun n => (args[n]?).getD (.bool false)
   unfold ValidEntryArgs at valid
   rw [types] at valid
-  let ⟨v, _, h1, hv, t1⟩ := checkArgsMatch_cons_iff.mp valid
-  let ⟨w, _, h2, hw, t2⟩ := checkArgsMatch_cons_iff.mp t1
-  let ⟨z, _, h3, hz, t3⟩ := checkArgsMatch_cons_iff.mp t2
-  let env : SymEnv := fun n => match n with | 0 => v | 1 => w | _ => z
-  refine ⟨env, ?_⟩
-  change [(a.sym 0).eval env, (b.sym 1).eval env, (c.sym 2).eval env] = _
-  rw [evalInput a env 0 v rfl hv, evalInput b env 1 w rfl hw, evalInput c env 2 z rfl hz,
-    h1, h2, h3, checkArgsMatch_nil_iff.mp t3]
+  refine ⟨env, mapTemplate valid ?_, safeTreeHolds safe⟩
+  intro n v h
+  simp [env, h]
+
+theorem returnsOfTree {p : Program} {i : DefId} {body : Body} {args : List Val}
+    {ks : List InputKind} {t : SymPathTree} {v : Val}
+    (found : Trusted.MirSemantics.getElem? p.bodies i = some body)
+    (adm : BodyStaticAdmitted p body = true) (env : SymEnv)
+    (mapped : (template ks 0).map (SymVal.eval env) = args) (valid : ValidEntryArgs body args)
+    (run : symProgExecTree (entryProgForBody p i) [] 160 (symProgEntry i body (template ks 0)) = some t)
+    (holds : SymTreeHolds (entryProgForBody p i) env (fun ret => ret = v) t) :
+    returnsVal p i args v := by
+  rw [← mapped] at valid ⊢
+  exact (symProgExecTree_entry_eq_behavior found adm env valid run holds).2.1
+
+theorem splitHolds {p : Program} {env : SymEnv} {post : Val → Prop} {c : SymBool} {l r : SymPathTree} :
+    SymTreeHolds p env post (.splitBool c l r) ↔
+      (c.eval env = false → SymTreeHolds p env post l) ∧
+      (c.eval env = true → SymTreeHolds p env post r) := Iff.rfl
+
+theorem retHolds {p : Program} {env : SymEnv} {post : Val → Prop} {v : SymVal} :
+    SymTreeHolds p env post (.ret v []) ↔ post (v.eval env) := ⟨And.right, fun h => ⟨rfl, h⟩⟩
+
+structure ByteTerm (env : SymEnv) where
+  sym : SymScalar
+  n : Nat
+  bound : n < 256
+  value : sym.eval env = ⟨.i8, false, BitVec.ofNat 128 n⟩
+
+namespace ByteTerm
+noncomputable def arg (env : SymEnv) (i : Nat) (x : BitVec 8) (h : env i = unsigned .i8 x.toNat) :
+    ByteTerm env := ⟨.var i .i8 false, x.toNat, x.isLt, varBits .i8 x h⟩
+
+noncomputable def lit (env : SymEnv) (x : BitVec 8) : ByteTerm env :=
+  ⟨.lit ⟨.i8, false, BitVec.ofNat 128 x.toNat⟩, x.toNat, x.isLt, by
+    dsimp only [SymScalar.eval]
+    rw [truncateBitsComp_bitVec_of_lt x (by decide)]⟩
+
+theorem ltEval {env : SymEnv} (a b : ByteTerm env) :
+    (SymBool.cmp .lt a.sym b.sym).eval env = decide (a.n < b.n) :=
+  (comparisons a.value b.value a.bound b.bound).2.1
+
+theorem gtEval {env : SymEnv} (a b : ByteTerm env) :
+    (SymBool.cmp .gt a.sym b.sym).eval env = decide (b.n < a.n) :=
+  (comparisons a.value b.value a.bound b.bound).2.2
+
+theorem eqEval {env : SymEnv} (a b : ByteTerm env) :
+    (SymBool.cmp .eq a.sym b.sym).eval env = decide (a.n = b.n) :=
+  (comparisons a.value b.value a.bound b.bound).1
+
+theorem scalarEval {env : SymEnv} (a : ByteTerm env) :
+    (SymVal.scalar a.sym).eval env = unsigned .i8 a.n := congrArg Val.scalar a.value
+
+end ByteTerm
 
 end ScalarProof
 end

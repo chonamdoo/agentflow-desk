@@ -27,3 +27,31 @@ pub fn narrow_provenance_autonomy(parent_level: u8, requested_level: u8, is_owne
         level
     }
 }
+
+pub const SLICE_DRAFT: u8 = 0;
+pub const SLICE_SCOPED: u8 = 1;
+pub const SLICE_APPROVED: u8 = 2;
+pub const SLICE_SUBMITTING: u8 = 3;
+pub const SLICE_SUBMITTED: u8 = 4;
+pub const SLICE_WITHDRAWN: u8 = 5;
+pub const SLICE_UNKNOWN: u8 = 6;
+
+pub fn slice_edge_allowed(from: u8, to: u8) -> bool {
+    if from == SLICE_DRAFT {
+        (to == SLICE_SCOPED) | (to == SLICE_WITHDRAWN)
+    } else if from == SLICE_SCOPED {
+        (to == SLICE_APPROVED) | (to == SLICE_WITHDRAWN)
+    } else if from == SLICE_APPROVED || from == SLICE_UNKNOWN {
+        to == SLICE_WITHDRAWN
+    } else {
+        (from == SLICE_SUBMITTING) & (to == SLICE_UNKNOWN)
+    }
+}
+
+pub const fn narrow_elevation_grant_rank(previous: u8, current: u8) -> u8 {
+    if previous < current {
+        previous
+    } else {
+        current
+    }
+}

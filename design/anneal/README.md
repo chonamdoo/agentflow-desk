@@ -10,12 +10,12 @@ Each request captures the listed Rust source files directly. Lean checks `BodyVe
 | --- | --- | --- |
 | `hold_gate_scalars` | `GlobalHoldGate` in `fleet_projector.rs` | Only newer, nonzero generations activate a hold. E-STOP observations preserve epoch order and the equal-epoch reapply rule. Pause release distinguishes inactive, cancel, stale epoch, and success. |
 | `decision_grounding_scalars` | Decision grounding in `af-desk-server` | Line ranges, Markdown fences, file admission, and retained block and byte budgets. [Package details](decision_grounding_scalars/README.md) |
-| `policy_scalars` | `stop_decision`, `provider_decision`, `effective_autonomy`, and `step_approval_decision` in `af-protocol/src/policy.rs` | A non-normal host, active E-STOP, or disabled provider denies access. Rejection prevents advancement. Reducing a parent or requested level or removing owner elevation preserves a denied authority threshold. |
-| `swarm_provenance_scalars` | Slice claims and plan consumption in `af-desk-db/src/pm_swarm.rs`, turn authority in `effective_autonomy` | A changed 64-bit epoch withdraws approval. Dispatch requires an approved state, an inactive E-STOP, and matching epochs. Authority stays within the parent and requested ranks and has a non-owner ceiling of `Supervised`. |
+| `policy_scalars` | `stop_decision`, `provider_decision`, `effective_autonomy`, and `step_approval_decision` in `af-protocol/src/policy.rs` | A non-normal host, E-STOP, scope pause, project pause, or disabled provider denies access. Rejection prevents advancement. Tightening any cap or removing attendance or owner authority cannot raise the effective rank. Blackbox execution caps it at `WorkspaceAuto`. |
+| `swarm_provenance_scalars` | Slice transitions, claims, and plan consumption in `af-desk-db/src/pm_swarm.rs`, turn grants in `af-desk-server/src/policy_shadow.rs`, and parent authority in `effective_autonomy` | The transition gate accepts exactly seven edges. Dispatch requires approval, an inactive E-STOP, and a matching 64-bit epoch. A non-owner has at most `Supervised` authority. Queued and steered grants return the smaller authority rank in either order. |
 
-The last two requests read `server-rs/crates/af-protocol/src/`. The policy request captures the production module root `scalars.rs` so its theorem covers both `policy_scalars.rs` and the authority calculation in `swarm_scalars.rs`. The swarm request captures `swarm_scalars.rs` alone. Both use the same Lean narrowing theorem in `shared/`.
+The policy request captures `af-protocol/src/scalars.rs` and its two Rust modules. Lean checks the returned execution ceiling as the input to the final rank calculation. The swarm request captures `swarm_scalars.rs` directly. Both requests use the Lean modules in `shared/`.
 
-The policy model numbers stop precedence P1, disabled providers P3, monotonicity P2, the non-owner ceiling P6, and rejection P7. `effective_policy` calls the stop check before the provider check. Each adapter fixes the unused gate inputs to their permissive values and maps a denial to its existing reason. The monotonicity theorem compares the exact ranks returned by the shared Rust calculation. SQLite state lookup, transaction ordering, and Rust enum adapters remain part of the Rust integration tests.
+The policy model numbers stop precedence P1, monotonicity P2, disabled providers P3, the non-owner ceiling P6, and rejection P7. `effective_policy` checks stops before providers. Stop reasons retain their priority in the Rust adapter. Non-owner grants share one authority rank. Equal ranks preserve the previous grant’s provenance label. Rust integration tests cover the enum adapters and SQLite transactions.
 
 ## Verification Policy & Scope
 
@@ -38,5 +38,14 @@ The two server-side Rust files are `server-rs/crates/af-desk-server/src/orchestr
 
 ## Class B Disable & Unship (`ADR-0002 §2.3`)
 
-- Disable at runtime / local gate skip: `AFDESK_B_OFF=1 bash tools/check-anneal.sh`
-- **Unship Trigger:** Remove `design/anneal/`, `tools/check-anneal.sh`, and the `google/anneal` bullet in `docs/adr/0002-deletable-harness-working-bots-and-rust-core.md` §2.3 in a single commit if either (a) `GlobalHoldGate` scalar rules are subsumed directly into the upstream `af` core CLI crate, or (b) another formal or model check guarantees the same invariants directly in CI (Class A `hold_gate_scalars.rs` itself stays in `af-desk-server`).
+A single-package run skips when Class B is disabled. The required gate `AFDESK_B_OFF=1 sh tools/check-anneal.sh --all` fails closed with exit 2.
+
+| Class B boundary | Unship trigger |
+| --- | --- |
+| `design/anneal/hold_gate_scalars/` | Remove this package when the upstream core owns the hold rules or a CI proof covers the same generation, E-STOP, and release invariants. |
+| `design/anneal/decision_grounding_scalars/` | Remove this package when the upstream core owns the grounding checks or a CI proof covers their range and budget invariants. |
+| `design/anneal/policy_scalars/` | Remove this package when an upstream proof or CI model verifies the same production stop, provider, approval, and full autonomy-cap rules. |
+| `design/anneal/swarm_provenance_scalars/` | Remove this package when an upstream proof or CI model verifies the same production epoch, dispatch, transition, parent-authority, and grant-narrowing rules. |
+| `design/anneal/shared/` | Remove the shared Lean modules after the last request that imports them is retired or migrated. |
+
+Retire `tools/check-anneal.sh` after the last package is removed. The production scalar kernels in `af-desk-server` and `af-protocol` remain permanent Class A code.

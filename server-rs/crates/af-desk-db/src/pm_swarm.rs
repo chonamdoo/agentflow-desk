@@ -1,5 +1,6 @@
 use af_protocol::swarm_scalars::{
     APPROVED, UNAPPROVED, WITHDRAWN, can_dispatch_slice, classify_slice_approval,
+    slice_edge_allowed,
 };
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -51,6 +52,21 @@ str_enum!(SliceState {
     Withdrawn => "withdrawn",
     Unknown => "unknown",
 });
+
+impl SliceState {
+    fn scalar_tag(self) -> u8 {
+        use af_protocol::swarm_scalars;
+        match self {
+            Self::Draft => swarm_scalars::SLICE_DRAFT,
+            Self::Scoped => swarm_scalars::SLICE_SCOPED,
+            Self::Approved => swarm_scalars::SLICE_APPROVED,
+            Self::Submitting => swarm_scalars::SLICE_SUBMITTING,
+            Self::Submitted => swarm_scalars::SLICE_SUBMITTED,
+            Self::Withdrawn => swarm_scalars::SLICE_WITHDRAWN,
+            Self::Unknown => swarm_scalars::SLICE_UNKNOWN,
+        }
+    }
+}
 
 str_enum!(SliceProvenance {
     User => "user",
@@ -512,18 +528,6 @@ fn claim_slot_on_conn(
         ));
     }
     Ok(Committed::Done(require_slice(conn, slice_id)?))
-}
-
-fn slice_edge_allowed(from: SliceState, to: SliceState) -> bool {
-    use SliceState::{Approved, Draft, Scoped, Submitting, Unknown, Withdrawn};
-    matches!(
-        (from, to),
-        (Draft, Scoped | Withdrawn)
-            | (Scoped, Approved | Withdrawn)
-            | (Approved, Withdrawn)
-            | (Submitting, Unknown)
-            | (Unknown, Withdrawn)
-    )
 }
 
 fn is_role_session(role: &str) -> bool {
@@ -1030,7 +1034,7 @@ impl DeskDb {
         from: SliceState,
         to: SliceState,
     ) -> Result<PmSwarmSlice, DbError> {
-        if !slice_edge_allowed(from, to) {
+        if !slice_edge_allowed(from.scalar_tag(), to.scalar_tag()) {
             return Err(conflict(
                 "invalid_slice_transition",
                 "slice transition is not allowed",

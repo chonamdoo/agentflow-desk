@@ -162,7 +162,7 @@ pub const fn step_approval_decision(approved: bool) -> StepApprovalDecision {
 pub enum AutonomyLevel {
     ReadOnly = 0,
     Supervised = swarm_scalars::SUPERVISED as isize,
-    WorkspaceAuto = 2,
+    WorkspaceAuto = policy_scalars::WORKSPACE_AUTO as isize,
     Full = 3,
 }
 
@@ -340,20 +340,25 @@ pub fn normalize_provider_key(raw: &str) -> String {
 
 pub fn stop_decision(input: &StopInput) -> Option<PolicyDenyReason> {
     let normal = input.host_mode == HostMode::Normal;
-    if policy_scalars::policy_access(normal, input.estop, false) == 0 {
-        return Some(if normal {
-            PolicyDenyReason::EstopActive
-        } else {
-            PolicyDenyReason::HostBootHold
-        });
+    if policy_scalars::policy_access(
+        normal,
+        input.estop,
+        input.scope_paused,
+        input.project_paused,
+        false,
+    ) != 0
+    {
+        return None;
     }
-    if input.scope_paused {
-        return Some(PolicyDenyReason::ScopePaused);
-    }
-    if input.project_paused {
-        return Some(PolicyDenyReason::ProjectPaused);
-    }
-    None
+    Some(if !normal {
+        PolicyDenyReason::HostBootHold
+    } else if input.estop {
+        PolicyDenyReason::EstopActive
+    } else if input.scope_paused {
+        PolicyDenyReason::ScopePaused
+    } else {
+        PolicyDenyReason::ProjectPaused
+    })
 }
 
 pub fn provider_decision(
@@ -365,7 +370,7 @@ pub fn provider_decision(
         || disabled_providers
             .iter()
             .any(|entry| normalize_provider_key(entry) == norm);
-    if policy_scalars::policy_access(true, false, disabled) == 0 {
+    if policy_scalars::policy_access(true, false, false, false, disabled) == 0 {
         return Err(PolicyDenyReason::ProviderDisabled);
     }
     Ok(norm)
@@ -810,17 +815,17 @@ pub fn has_protected_write_target(input: &ProtectedPathInput) -> bool {
 }
 
 pub fn effective_autonomy(input: &AutonomyInput) -> (AutonomyLevel, ApprovalAskPolicy) {
-    let mut level = input.requested.min(input.shape_cap);
-    level = level.min(input.owner_cap);
-    if !input.attended {
-        level = level.min(input.unattended_cap);
-    }
-    if input.is_blackbox {
-        level = level.min(AutonomyLevel::WorkspaceAuto);
-    }
-    let rank = swarm_scalars::narrow_provenance_autonomy(
+    let ceiling = policy_scalars::execution_ceiling(
+        input.owner_cap.rank(),
+        input.unattended_cap.rank(),
+        input.attended,
+        input.is_blackbox,
+    );
+    let rank = policy_scalars::effective_autonomy_rank(
+        input.requested.rank(),
+        input.shape_cap.rank(),
+        ceiling,
         input.parent_cap.rank(),
-        level.rank(),
         input.grant == ElevationGrant::Owner,
     );
     let level = match rank {

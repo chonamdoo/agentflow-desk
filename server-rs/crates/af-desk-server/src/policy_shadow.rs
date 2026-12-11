@@ -229,9 +229,12 @@ pub fn elevation_grant_from_str(raw: Option<&str>) -> Option<ElevationGrant> {
 }
 
 pub const fn narrow_elevation_grant(a: ElevationGrant, b: ElevationGrant) -> ElevationGrant {
-    match (a, b) {
-        (ElevationGrant::Owner, other) => other,
-        (other, _) => other,
+    let previous = matches!(a, ElevationGrant::Owner) as u8;
+    let current = matches!(b, ElevationGrant::Owner) as u8;
+    if af_protocol::swarm_scalars::narrow_elevation_grant_rank(previous, current) == previous {
+        a
+    } else {
+        b
     }
 }
 
@@ -2460,6 +2463,29 @@ mod tests {
             last_turn_provenance_key("s-1"),
             format!("{LAST_TURN_PROVENANCE_PREFIX}s-1")
         );
+    }
+
+    #[test]
+    fn narrowing_preserves_the_source_of_equal_non_owner_grants() {
+        let non_owners = [
+            ElevationGrant::Absent,
+            ElevationGrant::RequestBody,
+            ElevationGrant::MobileStandard,
+            ElevationGrant::BotOrSessionToken,
+        ];
+        for previous in non_owners {
+            for current in non_owners {
+                assert_eq!(narrow_elevation_grant(previous, current), previous);
+            }
+            assert_eq!(
+                narrow_elevation_grant(previous, ElevationGrant::Owner),
+                previous
+            );
+            assert_eq!(
+                narrow_elevation_grant(ElevationGrant::Owner, previous),
+                previous
+            );
+        }
     }
 
     #[tokio::test]
