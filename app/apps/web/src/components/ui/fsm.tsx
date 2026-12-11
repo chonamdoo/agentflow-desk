@@ -169,27 +169,10 @@ export const ACTION_CLASS_SPEC: Readonly<
 };
 
 export const ANTI_LOOP_CONDITIONS = [
-  { id: "max_hops", label: "max_hops", limit: "6", descriptionKo: "한 룸에서 턴이 넘어간 횟수" },
-  {
-    id: "duplicate_edge",
-    label: "중복 간선",
-    limit: "(from, to) 1회",
-    descriptionKo: "같은 두 봇 사이를 두 번 오가면 멈춥니다",
-  },
-  {
-    id: "bot_visits",
-    label: "봇 방문",
-    limit: "2회",
-    descriptionKo: "한 봇이 세 번째로 턴을 받을 수 없습니다",
-  },
-  {
-    id: "no_progress",
-    label: "무진전",
-    limit: "정규화 (to, brief_sha256)",
-    descriptionKo: "같은 상대에게 같은 내용을 다시 보내면 멈춥니다",
-  },
-  { id: "wall_clock", label: "최대 실행 시간", limit: "30분", descriptionKo: "WakeScheduler" },
-  { id: "call_rate", label: "호출 빈도", limit: "분당 12회", descriptionKo: "LoopGuard" },
+  { id: "max_hops", label: "턴 전달 횟수", limit: "한도 초과" },
+  { id: "duplicate_edge", label: "같은 봇에서 같은 상대로 전달", limit: "중복 시 중단" },
+  { id: "bot_visits", label: "같은 봇의 턴 수신 횟수", limit: "한도 초과" },
+  { id: "no_progress", label: "같은 상대에게 같은 내용 전달", limit: "중복 시 중단" },
 ] as const;
 
 export function ProvenancePill({

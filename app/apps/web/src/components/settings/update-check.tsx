@@ -45,10 +45,6 @@ function UpdateRollbackAction({ busy, rollbackLabel }: { busy: boolean; rollback
   );
 }
 
-/**
- * About (§16): the running version against the latest on npm with "Check now" and "Update
- * now", the side-by-side installed versions, and "Roll back to the previous version".
- */
 export function UpdateCheck() {
   const client = useClient();
   const queryClient = useQueryClient();
@@ -100,8 +96,7 @@ export function UpdateCheck() {
       </div>
       {data.source === "source" ? (
         <p className="text-muted-foreground">
-          You're running from source: pull and rebuild to update (
-          <code className="font-mono">git pull && pnpm install && pnpm build</code>).
+          Update this source build with <code className="font-mono">{data.command}</code>.
         </p>
       ) : (
         data.installed.length > 0 && (

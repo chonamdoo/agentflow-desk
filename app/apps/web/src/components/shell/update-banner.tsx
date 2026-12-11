@@ -295,7 +295,7 @@ export function UpdateBanner() {
             <span className="text-muted-foreground">
               {data.source === "source"
                 ? t("update.fromSource")
-                : t("update.onVersion", { current: data.current })}
+                : t("update.currentVersion", { current: data.current })}
             </span>
           </Bar>
           <WhatsNewDialog
@@ -325,7 +325,6 @@ export function UpdateBanner() {
   }
 }
 
-/** The server can install updates itself: an npm install or the desktop app (not a checkout). */
 export function canUpdate(data: UpdateStatus): boolean {
   return data.source !== "source";
 }

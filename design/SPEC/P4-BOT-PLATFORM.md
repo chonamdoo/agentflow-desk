@@ -54,7 +54,7 @@
 
 ### 1.2 Multi-Bot Room & 결정적 라우터 (`P4-3`, `F-17`)
 - **모드:** `pipeline`(owner `@slug` 순차), `coordinator`(비-coordinator는 coordinator에게만 `handoff`), `standup`(ordinal 순 1회, `handoff` 없음). 턴당 handoff 대상은 1개(순차).
-- **턴 소유권 CAS 및 Anti-Loop:** `rooms.turn_seq` CAS로 소유권을 획득하며, `max_hops(6)`, 중복 간선 `(from, to)` 1회, bot 방문 2회, 정규화 `(to, brief_sha256)` 무진전 금지, 벽시계 30분(`WakeScheduler`), 분당 12회(`LoopGuard`) 중 하나라도 걸리면 `HALTED_LOOP`로 전이하고 owner 카드 1장을 낸다.
+- **턴 소유권 CAS 및 Anti-Loop:** 서버는 파이프라인 전달 때 체인의 전달 횟수와 봇별 방문 횟수를 검사한다. 같은 방향으로 다시 전달하거나 같은 수신자에게 정규화한 동일 내용을 다시 보내도 `HALTED_LOOP`로 전이한다(`server-rs/crates/af-desk-db/src/rooms.rs:1349-1375`).
 - **권한 연쇄 차단:** 유효 권한은 `min(bot.autonomy_level, chain.authority_ceiling)`이며 수신 bot은 송신 bot의 capability를 상속하지 않는다. `taint = 1`은 단조 증가(1→0 전이 없음)하며 ceiling을 `<= 1`로 고정한다. owner 승인은 해당 `payload_sha256` 1건만 허용하며 taint를 해제하지 않는다.
 - **영속성 (`F-17`):** `rooms`, `room_members`, `room_chains`, `room_messages`, `room_handoffs`, `bot_memory_notes`는 휘발성 메모리 `Map`이 아니라 Drizzle 마이그레이션 테이블(`<home>/desk.db`)에 영속해 재기동 뒤에도 taint·ceiling·체인이 유지된다.
 

@@ -43,19 +43,11 @@ export type InboxItemKind = z.infer<typeof InboxItemKind>;
 export const InboxItemStatus = z.enum(["open", "resolved", "dismissed"]);
 export type InboxItemStatus = z.infer<typeof InboxItemStatus>;
 
-/**
- * Who an inbox item is for, set by the server when it raises the item (§11.1). Settings →
- * Notifications chooses which categories raise a toast and a desktop notification; every item
- * lands in the inbox either way.
- * - `needs_you`: the user should act: approvals and questions, a PR only a person merges, a
- *   factory decision flagged `needsHuman`, a start conflict, a budget alert.
- * - `failure`: something broke and needs a person: a failed run of a session the factory doesn't
- *   look after, a paused factory loop, a regression, a worktree that couldn't be removed.
- * - `factory`: the factory's own activity, which it handles itself: its decisions, PRs it
- *   reviews and merges, its sessions' failures, stopped items, the daily digest.
- * - `automation`: automation results and triage decisions.
- */
-export const InboxNotify = z.enum(["needs_you", "failure", "factory", "automation"]);
+export const InboxNotify = z.enum(["needs_you", "failure", "factory", "automation"]).describe(
+  "needs_you covers decisions and requests for help, including high-priority factory item-budget holds. " +
+    "failure covers failures that need a person. factory covers activity the factory handles itself. " +
+    "automation covers automation results and triage decisions. Daily-budget loop pauses and usage-report budgets do not create inbox items.",
+);
 export type InboxNotify = z.infer<typeof InboxNotify>;
 
 /** One thing waiting on the user. Links to its session, issue and PR and is answerable in place. */
@@ -118,14 +110,6 @@ const ANSWER_KINDS: ReadonlySet<InboxItemKind> = new Set(INBOX_ANSWER_KINDS);
 /** The `notify` of a high-priority item a person has to act on (see `inboxWaitsOnYou`). */
 export const INBOX_ACT_NOTIFY: readonly InboxNotify[] = ["needs_you", "failure"];
 
-/**
- * The item waits on the user, so the inbox's bulk dismiss (`POST /api/inbox/dismiss`) never
- * touches it; it can still be dismissed one at a time. True for the kinds that need an answer,
- * and for high-priority items a person has to act on (`notify` `needs_you` or `failure`): a
- * regression or a revert that can't merge, a paused factory loop, stuck work, a factory decision
- * flagged `needsHuman`, an escalated pull request, a budget or usage limit passed. Everything
- * else (ready-for-review notices, failed runs, factory decisions, digests, results) is a notice.
- */
 export function inboxWaitsOnYou(item: Pick<InboxItem, "kind" | "priority" | "notify">): boolean {
   if (ANSWER_KINDS.has(item.kind)) return true;
   return item.priority === "high" && INBOX_ACT_NOTIFY.includes(item.notify);

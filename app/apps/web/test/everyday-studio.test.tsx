@@ -1,6 +1,7 @@
 import type { Session } from "@codeden/contracts";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { SessionComposer } from "@/components/composer/composer";
 import { EverydayPromoteMenu } from "@/components/thread/promote-everyday";
 import { createMockClient } from "@/lib/api/mock";
 import { sessions as fixtureSessions } from "@/lib/api/mock/fixtures/sessions";
@@ -47,6 +48,7 @@ describe("Everyday / Think Studio UI", () => {
 
     renderWithClient(<ThinkPage />, client, { withRouter: true });
 
+    expect(await screen.findByText("Scratch workspace separate from your projects")).toBeTruthy();
     const lensChip = await screen.findByTestId("everyday-lens-devils_advocate");
     fireEvent.click(lensChip);
     expect(lensChip.getAttribute("aria-pressed")).toBe("true");
@@ -66,6 +68,15 @@ describe("Everyday / Think Studio UI", () => {
         input: { text: "Challenge our Q3 launch plan" },
       });
     });
+  });
+
+  it.each([
+    ["supervised", "Scratch workspace"],
+    ["read_only", "Scratch workspace · Read-only"],
+  ] as const)("labels the scratch workspace for %s autonomy", async (autonomy, label) => {
+    const session = { ...makeEverydaySession(), autonomy };
+    renderWithClient(<SessionComposer session={session} running={false} />);
+    expect((await screen.findByTestId("execution-location-bar")).textContent).toBe(label);
   });
 
   it("hides git/workbench panels and actions for everyday sessions and renders Promote controls", async () => {

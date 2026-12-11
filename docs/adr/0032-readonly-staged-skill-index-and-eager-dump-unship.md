@@ -4,7 +4,9 @@ date: 2026-12-08
 scope: agentflow-desk (server-rs/crates/af-desk-server, agent_instructions, session_runner, providers)
 ---
 
-# ADR-0032: 서명 검증 읽기 전용 스킬 스테이징과 1줄 목차 지연 로드 전환 (`방식 A`) 및 선제 덤프 축소
+<a id="adr-0032-서명-검증-읽기-전용-스킬-스테이징과-1줄-목차-지연-로드-전환-방식-a-및-선제-덤프-축소"></a>
+
+# ADR-0032: SHA-256 해시 검증 읽기 전용 스킬 스테이징과 1줄 목차 지연 로드 전환 (`방식 A`) 및 선제 덤프 축소
 
 `ADR-0023 §2.1(3)` 및 `§2.5`에서 Class B 축소(Unship) 검토 대상으로 지정한 세션 콜드 턴 `24 KiB` 선제 스킬 본문 덤프를 **SHA-256 digest 검증된 읽기 전용 디렉터리 스테이징(`<data_dir>/skills-readonly/`, Ed25519 서명 검증은 계획, 미구현 — §5) + `extra_readable_dirs` + 1줄 목차 포인터 지연 로드 패턴(`방식 A`)**으로 전환한다. `ToolProfile::NoTools`와 `TurnPermissionPolicy::UnattendedReject`처럼 파일 읽기 도구가 없거나 차단된 턴만 `SkillDeliveryMode::InlineBody` 폴백(명시 핀 `owner_pin` 우선 예산 보호 포함)을 유지하고, `AFDESK_B_OFF=1` Class B 비활성화 계약을 보존한다.
 
@@ -26,16 +28,16 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, agent_instructions, sess
 
 | 안 | 구조 | 장점 | 단점 및 기각/채택 판단 |
 |---|---|---|---|
-| **`방식 A` (채택)** | `<data_dir>/skills-readonly/<id>@<version>/`에 서명 검증된 내장 릴리스를 `0o444` 읽기 전용으로 스테이징하고, 3프로바이더 `extra_readable_dirs`로 읽기만 허용하며 프롬프트에는 `<= 4,096 B` 1줄 목차만 주입 | ① 외부 `af` 바이너리·별도 MCP 프로세스 불필요<br>② 필수 스킬 포함 본문 선제 덤프 `0 B`·절단 `0건`<br>③ 동반 `reference/*.md` 직접 읽기 가능<br>④ 고정 경로 `<data_dir>/skills-readonly`로 Codex `--resume` 호환 | `NoTools`·`UnattendedReject` 턴은 파일 읽기가 불가능하므로 `InlineBody` 폴백 유지 필요 |
+| **`방식 A` (채택)** | `<data_dir>/skills-readonly/<id>@<version>/`에 SHA-256 해시를 확인한 내장 릴리스를 `0o444` 읽기 전용으로 스테이징하고, 3프로바이더 `extra_readable_dirs`로 읽기만 허용하며 프롬프트에는 `<= 4,096 B` 1줄 목차만 주입 | ① 외부 `af` 바이너리·별도 MCP 프로세스 불필요<br>② 필수 스킬 포함 본문 선제 덤프 `0 B`·절단 `0건`<br>③ 동반 `reference/*.md` 직접 읽기 가능<br>④ 고정 경로 `<data_dir>/skills-readonly`로 Codex `--resume` 호환 | `NoTools`·`UnattendedReject` 턴은 파일 읽기가 불가능하므로 `InlineBody` 폴백 유지 필요 |
 | **`방식 B` (보류/범위 외)** | 세션에 스킬 MCP 서버를 상시 연결 | 온디맨드 본문 조회 가능 | `ADR-0022 §1.7`의 세션 닫힌 MCP 경계(`afdesk_work_items` 외 차단)와 충돌하고, 외부 `af` 바이너리 의존 및 매 턴 MCP 스키마 토큰·직렬 RPC 왕복 유발 (`ADR-0031` 경로는 `af` 프로브 성공 시에만 한정 존치) |
 | **`방식 C` (기각)** | 기존 `24 KiB` 선제 덤프 유지 + `owner_pin` 우선 배분만 보정 | 변경 폭 최소 | 매 콜드 턴 `~24 KiB` 고정비와 `24 KiB` 초과 다중 스킬·동반 파일 절단을 해결하지 못함 |
 
 ## 3. 세부 설계 결정
 
-1. **서명 검증 읽기 전용 스테이징 (`agent_instructions.rs::ensure_readonly_staged_skills_dir`)**:
+1. **SHA-256 해시 검증 읽기 전용 스테이징 (`agent_instructions.rs::ensure_readonly_staged_skills_dir`)**:
    - 루트 `<data_dir>/skills-readonly/`와 모든 상위 경로·하위 경로에 심볼릭 링크를 허용하지 않는다(macOS 루트 별칭 `/var`, `/tmp`, `/etc` 제외, 그 외 심볼릭 링크 감지 시 fail-closed 거부).
    - `af_skill_bundle::registry::reviewed_releases()`의 비철회(`!revoked && !purged`) 릴리스 전체 파일(`r.files`)을 `<data_dir>/skills-readonly/<id>@<version>/<rel_path>`에 임시 파일 생성 후 `0o444` 권한 설정 및 원자적 `rename`으로 배치한다.
-   - `<id>@<version>/.release-sha256` 마커(`0o444`)와 각 파일 내용·권한(`0o444`)을 검사해 정상 상태에서는 O(1) 멱등 재사용하고, 외부 변조가 감지되면 다음 턴 준비 시 원본 서명 바이트와 `0o444` 권한으로 즉시 복원한다.
+   - `<id>@<version>/.release-sha256` 마커(`0o444`)와 각 파일 내용·권한(`0o444`)을 검사해 일치하면 재사용하고, 외부 변조가 감지되면 다음 턴 준비 시 내장 릴리스의 원본 바이트와 `0o444` 권한으로 즉시 복원한다.
 2. **전달 모드 분리 (`SkillDeliveryMode`) 및 1줄 목차 포매터 (`format_auto_skills_index_section`)**:
    - `SkillDeliveryMode::StagedIndex { skills_root }`: 기본값(`profile != ToolProfile::NoTools` 및 `policy != TurnPermissionPolicy::UnattendedReject`). 기존 `[Auto-Loaded Stack Skills]`, `Detected stacks:`, `Task kind:`, `Loaded receipt (host-pinned slug@sha256):` 계약을 그대로 보존하고, 본문 덤프 대신 안내 1줄과 `- <id> (<pinned_ref>): <1줄 정규화 description, <= 320B> -> <canonical_staged_path>/SKILL.md` 목록만 방출한다(`MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES = 4,096`).
    - `SkillDeliveryMode::InlineBody`: `ToolProfile::NoTools` 또는 `TurnPermissionPolicy::UnattendedReject` 턴 폴백. `owner_pin` 스킬이 `fair_share`에 의해 `512 B`로 축소되지 않도록 `owner_pin` 우선 예산을 보호한다.
@@ -56,5 +58,4 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, agent_instructions, sess
 
 - **2026-12-11 ([#669](https://github.com/chonamdoo/agentflow-desk/issues/669) Q5)**: 첫 단락과 §4의 "Ed25519 서명 검증"을 "계획, 미구현"으로 고쳤다.
   - `reviewed_releases()`(`server-rs/crates/af-skill-bundle/src/registry.rs:181-194`)는 내장 락을 파싱하고 `verify_release_files`(`server-rs/crates/af-skill-bundle/src/lock.rs:312-318`)로 SHA-256 digest만 확인한다. `skills/skills.lock.json`에 `signature` 필드는 0건이다.
-  - 제목과 §2·§3의 "서명 검증"은 이 digest 검증을 뜻한다. 링크가 깨지지 않도록 제목은 그대로 둔다.
   - Ed25519 서명 코드는 중앙 스킬 스토어(`server-rs/crates/af-skill-bundle/src/store/signing.rs:1-12`, `server-rs/crates/af-skills-mcp/src/admin.rs:6`)에만 있고, 스테이징 경로에는 연결되지 않았다. 문서는 지우지 않았다(#669 결정 3).

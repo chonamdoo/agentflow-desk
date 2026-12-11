@@ -190,6 +190,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "update.later": "나중에",
   "update.available": "AgentFlow {version}을(를) 사용할 수 있습니다.",
   "update.fromSource": "소스 코드에서 실행 중입니다. 업데이트하려면 pull 후 다시 빌드하세요.",
+  "update.currentVersion": "현재 버전은 {current}입니다.",
   "update.onVersion":
     "현재 버전은 {current}입니다. 업데이트는 잠시 걸리며 AgentFlow가 재시작됩니다.",
 };

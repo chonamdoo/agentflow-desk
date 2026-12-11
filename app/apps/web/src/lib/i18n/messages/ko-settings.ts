@@ -118,17 +118,9 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.updates.label": "업데이트",
   "settings.updates.off": "끄기",
   "settings.updates.notify": "알림 받기",
-  "settings.updates.auto": "자동 설치",
-  "settings.updates.npmOff": "npm 레지스트리에서 새 버전을 확인하지 않습니다.",
-  "settings.updates.npmNotify":
-    "시작 시와 6시간마다 npm 레지스트리에서 최신 버전을 확인하고(다른 정보는 전송하지 않음) 원클릭 업데이트를 제공합니다.",
-  "settings.updates.npmAuto":
-    "백그라운드에서 새 버전을 미리 다운로드하며 다음에 AgentFlow를 열 때 적용됩니다.",
-  "settings.updates.desktopOff": "GitHub Releases에서 새 버전을 확인하지 않습니다.",
-  "settings.updates.desktopNotify":
-    "시작 시와 6시간마다 GitHub Releases에서 최신 버전을 확인하고(다른 정보는 전송하지 않음) 원클릭 업데이트를 제공합니다.",
-  "settings.updates.desktopAuto":
-    "백그라운드에서 새 버전을 미리 다운로드하며 AgentFlow를 종료할 때 설치됩니다.",
+  "settings.updates.auto": "버전 확인",
+  "settings.updates.offHelp": "업데이트 확인을 끕니다.",
+  "settings.updates.checkHelp": "업데이트를 확인하면 설정된 배포 주소에서 새 버전을 조회합니다.",
   "settings.notifications.title": "알림",
   "settings.notifications.desc": "확인이 필요한 항목이 생겼을 때 AgentFlow가 알리는 방식입니다.",
   "settings.notifications.toasts": "토스트 알림",
@@ -139,10 +131,10 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     "토스트와 데스크톱 알림에 적용됩니다. 승인과 질문은 항상 알림이 울리며, 모든 항목은 받은함에 기록됩니다.",
   "settings.notifications.catNeedsYou": "확인 필요",
   "settings.notifications.catNeedsYouHelp":
-    "사람만 병합할 수 있는 PR, 팩토리가 확인을 요청한 결정, 충돌, 예산 경고.",
+    "사람이 병합해야 하는 PR, 팩토리가 확인을 요청한 결정, 충돌, 항목별 예산 한도에 도달해 보류된 팩토리 작업.",
   "settings.notifications.catFailure": "실패",
   "settings.notifications.catFailureHelp":
-    "세션 실행 실패, 일시 중지된 팩토리 루프, 회귀, 제거하지 못한 워크트리.",
+    "내 세션의 실행 실패, 회귀, 제거하지 못한 워크트리.",
   "settings.notifications.catFactory": "팩토리 활동",
   "settings.notifications.catFactoryHelp":
     "팩토리가 스스로 처리하는 항목: 자체 결정, 리뷰·병합한 PR, 팩토리 세션 실패, 일일 요약.",

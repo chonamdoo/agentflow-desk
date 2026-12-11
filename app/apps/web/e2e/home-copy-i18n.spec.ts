@@ -19,13 +19,14 @@ test("G-29 & G-58: Home empty-state copy and Composer i18n on real af-desk-serve
   try {
     await page.goto(server.launchUrl);
     await api(server, page, "POST", "/setup/complete", {});
+    await api(server, page, "PATCH", "/settings", { appearance: { language: "en" } });
 
     const snap = await api<{
       projects: unknown[];
       capabilities?: { items?: Record<string, { state: string }> };
     }>(server, page, "GET", "/snapshot");
     expect(snap.projects).toHaveLength(0);
-    expect(snap.capabilities?.items?.["github.sync"]?.state).toBe("unavailable");
+    expect(snap.capabilities?.items?.["github.sync"]?.state).toBe("available");
 
     await test.step("0 projects in English shows honest onboarding copy and non-project suggestions", async () => {
       await page.goto(`${server.url}/`);
@@ -90,7 +91,7 @@ test("G-29 & G-58: Home empty-state copy and Composer i18n on real af-desk-serve
       ).toBeVisible();
     });
 
-    await test.step("adding a project updates Home cards and keeps unavailable GitHub PR card hidden", async () => {
+    await test.step("adding a project shows the read-only Home copy and the available GitHub PR suggestion", async () => {
       await api(server, page, "POST", "/projects", {
         path: server.repo,
       });
@@ -98,9 +99,7 @@ test("G-29 & G-58: Home empty-state copy and Composer i18n on real af-desk-serve
       await page.reload();
       await expect(page.getByText("무엇을 만들어 볼까요?")).toBeVisible();
       await expect(
-        page.getByText(
-          "한곳에서 여러 프로젝트의 일을 맡기고 진행 상황을 확인하세요. 요청한 작업은 이곳에서 바로 답을 받고 각 프로젝트의 작업 · PR 탭에서도 이어서 볼 수 있습니다.",
-        ),
+        page.getByText("프로젝트 진행 상황, 미완료 작업, 최근 실행 결과를 물어보세요."),
       ).toBeVisible();
       await expect(
         page.getByRole("button", { name: "내 프로젝트들에서 지금 어떤 작업이 진행 중인가요?" }),
@@ -110,7 +109,9 @@ test("G-29 & G-58: Home empty-state copy and Composer i18n on real af-desk-serve
           name: "최근 실행 기록과 QA 상태, 검증 결과를 요약해 주세요",
         }),
       ).toBeVisible();
-      await expect(page.getByText(/풀 리퀘스트/)).toHaveCount(0);
+      await expect(
+        page.getByRole("button", { name: "내 확인을 기다리는 풀 리퀘스트가 어떤 것인가요?" }),
+      ).toBeVisible();
       await expect(page.getByText(/보안 감사/)).toHaveCount(0);
       await expect(page.getByLabel("메시지", { exact: true })).toHaveAttribute(
         "placeholder",
@@ -123,7 +124,9 @@ test("G-29 & G-58: Home empty-state copy and Composer i18n on real af-desk-serve
         "placeholder",
         "Ask Home to check project progress, review status, or plan work…",
       );
-      await expect(page.getByText(/Which pull requests are waiting on me/)).toHaveCount(0);
+      await expect(
+        page.getByRole("button", { name: "Which pull requests are waiting on me?" }),
+      ).toBeVisible();
     });
   } finally {
     await server.stop();

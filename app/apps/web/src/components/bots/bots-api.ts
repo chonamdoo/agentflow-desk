@@ -1624,6 +1624,13 @@ export function normalizeRoomSummary(raw: unknown): BotRoomSummary {
     ...(readOptionalTrimmedString(obj.state)
       ? { state: readOptionalTrimmedString(obj.state) ?? undefined }
       : {}),
+    ...(obj.mode === "pipeline" &&
+    typeof obj.maxHops === "number" &&
+    Number.isSafeInteger(obj.maxHops) &&
+    obj.maxHops > 0
+      ? { pipelineMaxHops: obj.maxHops }
+      : {}),
+    ...(obj.taint === 0 || obj.taint === 1 ? { taint: obj.taint } : {}),
     ...(typeof obj.activeChainTokensUsed === "number"
       ? { activeChainTokensUsed: obj.activeChainTokensUsed }
       : {}),

@@ -1,20 +1,9 @@
 import { z } from "zod";
 import { Timestamp } from "./common";
 
-/**
- * `settings.updates.mode` (§16): `off` never asks the registry; `notify` checks and offers a
- * one-click update; `auto` also downloads a new version in the background so it starts on the
- * next launch (or right away with "Restart now").
- */
 export const UpdateMode = z.enum(["off", "notify", "auto"]);
 export type UpdateMode = z.infer<typeof UpdateMode>;
 
-/**
- * Where the running CodeDen came from. `packaged`: an npm install (`npx`, global or a
- * side-by-side version in `<home>/app`), which can update itself. `source`: the repository or
- * a workspace build, which never switches versions (pull and rebuild instead). `desktop`: the
- * desktop app, which updates itself from GitHub Releases (the npm path is off; §17).
- */
 export const InstallSource = z.enum(["packaged", "source", "desktop"]);
 export type InstallSource = z.infer<typeof InstallSource>;
 
@@ -36,11 +25,6 @@ export const InstalledVersion = z.object({
 });
 export type InstalledVersion = z.infer<typeof InstalledVersion>;
 
-/**
- * `GET /api/updates` (§16) and the `update` WebSocket message: the npm registry check plus the
- * one-click self-update state. The registry is asked on start and every 6 hours while the
- * mode is not `off`; `?refresh=1` checks again now. Nothing but the package name is sent.
- */
 export const UpdateStatus = z.object({
   /** The running version. */
   current: z.string(),
@@ -54,7 +38,6 @@ export const UpdateStatus = z.object({
   checkedAt: Timestamp.nullable(),
   /** Why the last check failed (offline, registry error), else null. */
   error: z.string().nullable(),
-  /** The manual way to update, e.g. `npm i -g codeden@latest`. */
   command: z.string(),
   source: InstallSource,
   state: UpdateState,

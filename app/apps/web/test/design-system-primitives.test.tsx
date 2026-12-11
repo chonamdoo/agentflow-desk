@@ -514,7 +514,12 @@ describe("FSM, Halt, Empty, and Ambient primitives", () => {
     expect(Object.keys(BOT_COMPUTER_STATES)).toHaveLength(6);
     expect(Object.keys(ROOM_STATES)).toHaveLength(7);
     expect(Object.keys(ACTION_CLASS_SPEC)).toHaveLength(12);
-    expect(ANTI_LOOP_CONDITIONS).toHaveLength(6);
+    expect(ANTI_LOOP_CONDITIONS.map((condition) => condition.id)).toEqual([
+      "max_hops",
+      "duplicate_edge",
+      "bot_visits",
+      "no_progress",
+    ]);
 
     const { container } = render(
       <div>

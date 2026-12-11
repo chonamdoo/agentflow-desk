@@ -186,5 +186,6 @@ export const enShell = {
   "update.later": "Later",
   "update.available": "AgentFlow {version} is available.",
   "update.fromSource": "You're running from source: pull and rebuild to update.",
+  "update.currentVersion": "You're on {current}.",
   "update.onVersion": "You're on {current}. Updating takes a moment and restarts AgentFlow.",
 } as const;

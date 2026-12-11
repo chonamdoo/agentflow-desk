@@ -9,6 +9,8 @@ import { LiveEffects } from "@/components/shell/live-effects";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
 import { SideChatPanel } from "@/components/workbench/side-chat-panel";
 import { createMockClient } from "@/lib/api/mock";
+import { NotificationSettings } from "@/components/settings/sections-media";
+import { UpdateModeSetting } from "@/components/settings/update-mode";
 import { MESSAGES, type MessageKey, t, translate } from "@/lib/i18n";
 import { HomePage } from "@/routes/home";
 import { InboxPage } from "@/routes/inbox";
@@ -34,6 +36,38 @@ describe("EN/KO i18n catalog and helpers", () => {
       expect(extractPlaceholders(MESSAGES.ko[key])).toEqual(extractPlaceholders(MESSAGES.en[key]));
     }
   });
+
+  it.each([
+    [
+      "en",
+      "Check for updates",
+      "Use Check now to look for a new version in the configured update feed.",
+      "PRs that need a human merge, factory decisions that need review, conflicts, and factory items held at their budget limit.",
+    ],
+    [
+      "ko",
+      "버전 확인",
+      "업데이트를 확인하면 설정된 배포 주소에서 새 버전을 조회합니다.",
+      "사람이 병합해야 하는 PR, 팩토리가 확인을 요청한 결정, 충돌, 항목별 예산 한도에 도달해 보류된 팩토리 작업.",
+    ],
+  ] as const)(
+    "shows the saved auto mode and supported inbox categories in %s",
+    async (lang, mode, help, categories) => {
+      const client = createMockClient();
+      await client.updateSettings({ updates: { mode: "auto" } });
+      act(() => useLocaleStore.getState().setLanguage(lang));
+      renderWithClient(
+        <>
+          <UpdateModeSetting />
+          <NotificationSettings />
+        </>,
+        client,
+      );
+      await waitFor(() => expect(screen.getByTestId("update-mode").textContent).toBe(mode));
+      expect(screen.getByText(help)).toBeTruthy();
+      expect(screen.getByText(categories)).toBeTruthy();
+    },
+  );
 
   it("interpolates named parameters in both English and Korean", () => {
     expect(translate("en", "ambient.workingCount", { count: 3 })).toBe("3 working");

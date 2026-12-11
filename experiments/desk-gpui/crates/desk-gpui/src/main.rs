@@ -12988,7 +12988,7 @@ impl DeskApp {
                     .whitespace_nowrap()
                     .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.text_disabled))
-                    .child("바로 말하기 · 필요한 프로젝트에 작업 맡기기"),
+                    .child("프로젝트 진행 상황과 최근 실행 결과 물어보기"),
             );
         } else if in_project && let Some(branch) = project_branch {
             left = left.child(

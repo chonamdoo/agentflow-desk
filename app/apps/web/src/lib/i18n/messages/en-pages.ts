@@ -1,8 +1,7 @@
 export const enPages = {
   "home.readonlyBadge": "Read-only home",
   "home.heading": "What should we build?",
-  "home.subtitle":
-    "Ask across all your projects in one place. Requests show live progress cards here and stay tracked in each project's Tasks · PR tab.",
+  "home.subtitle": "Ask about project progress, unfinished work, and recent run results.",
   "home.subtitleEmpty":
     "No projects are registered yet. Add a project folder below, or start a read-only chat here to plan your next task or ask how AgentFlow works.",
   "home.suggestion1": "What's going on across my projects?",
@@ -37,6 +36,7 @@ export const enPages = {
   "role.orchestratorLower": "home chat",
   "role.readonlyNoWorktree": "Read-only · No worktree",
   "role.readonlyProjectScope": "Read-only · Project scope",
+  "role.scratchWorkspace": "Scratch workspace",
   "role.readonlyScratch": "Scratch workspace · Read-only",
   "role.readonlyProject": "Read-only · {project}",
   "role.startingChat": "Starting conversation",
@@ -162,7 +162,7 @@ export const enPages = {
   "think.modeAria": "Session mode",
   "think.lensAria": "Thinking lens",
   "think.placeholder": "What are you thinking through?",
-  "think.workspaceNote": "Isolated scratch workspace · Read-only default",
+  "think.workspaceNote": "Scratch workspace separate from your projects",
   "think.start": "Start",
   "think.startError": "Couldn't start thinking session",
   "think.recentAria": "Recent thinking threads",
