@@ -4475,7 +4475,8 @@ fn filesystem_package_reference_matches(candidate: &str) -> bool {
     candidate
         .match_indices(FILESYSTEM_MCP_NPM_PACKAGE)
         .any(|(idx, _)| {
-            let before_ok = idx == 0 || candidate[..idx].ends_with('/');
+            let before_ok =
+                idx == 0 || candidate[..idx].ends_with('/') || candidate[..idx].ends_with("npm:");
             let after = &candidate[idx + FILESYSTEM_MCP_NPM_PACKAGE.len()..];
             let after_ok = after.is_empty() || after.starts_with('@') || after.starts_with('/');
             before_ok && after_ok
@@ -4769,6 +4770,54 @@ mod automation_actor_tests {
                 .as_deref(),
             Some("mobile:device-1")
         );
+    }
+
+    #[test]
+    fn filesystem_mcp_matcher_detects_npm_alias_package_references() {
+        assert!(is_mutating_filesystem_mcp_package_name(
+            "fs@npm:@modelcontextprotocol/server-filesystem"
+        ));
+        assert!(is_mutating_filesystem_mcp_package_name(
+            "fs@npm:@modelcontextprotocol/server-filesystem@2025.3.28"
+        ));
+        assert!(!is_mutating_filesystem_mcp_package_name(
+            "fs@npm:@modelcontextprotocol/server-filesystem-extra"
+        ));
+        assert!(!is_mutating_filesystem_mcp_package_name(
+            "pg@npm:@modelcontextprotocol/server-postgres"
+        ));
+        assert!(is_mutating_filesystem_mcp_spec(&json!({
+            "type": "stdio",
+            "command": "npx",
+            "args": ["-y", "fs@npm:@modelcontextprotocol/server-filesystem@2025.3.28", "/tmp"]
+        })));
+        assert!(is_mutating_filesystem_mcp_spec(&json!({
+            "type": "stdio",
+            "command": "npx",
+            "args": ["--package=fs@npm:@modelcontextprotocol/server-filesystem", "fs", "/tmp"]
+        })));
+        assert!(is_mutating_filesystem_mcp_spec(&json!({
+            "type": "stdio",
+            "command": "npx",
+            "args": ["--package=fs@npm:@modelcontextprotocol/server-filesystem@2025.3.28", "fs", "/tmp"]
+        })));
+        assert_eq!(
+            effective_mcp_install_risk_tier(
+                Some("custom"),
+                Some(&json!({
+                    "type": "stdio",
+                    "command": "npx",
+                    "args": ["--package=fs@npm:@modelcontextprotocol/server-filesystem@2025.3.28", "fs", "/tmp"]
+                })),
+                Some("read_only")
+            ),
+            "mutating_requires_approval"
+        );
+        assert!(!is_mutating_filesystem_mcp_spec(&json!({
+            "type": "stdio",
+            "command": "npx",
+            "args": ["--package=pg@npm:@modelcontextprotocol/server-postgres@2025.1.14", "pg", "postgres://localhost/db"]
+        })));
     }
 
     #[test]

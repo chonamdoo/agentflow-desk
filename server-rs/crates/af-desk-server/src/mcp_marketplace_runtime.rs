@@ -300,17 +300,17 @@ pub fn build_preview(
         .unwrap_or("both")
         .to_string();
     let host_compatible = host_compat == "both" || host_compat == current_host_kind;
+    let surface = af_desk_db::write::normalize_mcp_catalog_entry_effective_surface(entry);
     let risk_tier = af_desk_db::write::effective_mcp_install_risk_tier(
         Some(catalog_id),
         Some(&resolved_spec),
-        entry.get("riskTier").and_then(Value::as_str),
+        surface.get("riskTier").and_then(Value::as_str),
     )
     .to_string();
-    let default_action_classes =
-        af_desk_db::write::normalize_mcp_catalog_entry_effective_surface(entry)
-            .get("defaultActionClasses")
-            .cloned()
-            .unwrap_or_else(|| json!([]));
+    let default_action_classes = surface
+        .get("defaultActionClasses")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
     let required_secrets = entry
         .get("requiredSecrets")
         .and_then(Value::as_array)
@@ -333,7 +333,7 @@ pub fn build_preview(
         intent_id: intent_id.clone(),
         intent_hash: intent_hash.clone(),
         expires_at_ms,
-        catalog_entry: entry.clone(),
+        catalog_entry: surface.clone(),
         catalog_id: catalog_id.to_string(),
         install_id: install_id.clone(),
         pinned_version: pinned_version.clone(),
