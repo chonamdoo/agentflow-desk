@@ -1,3 +1,5 @@
+mod template;
+
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -55,9 +57,14 @@ impl DeskDb {
         {
             fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(db_path)?;
+        let (conn, seeded) = template::open(db_path, migrations_dir)?;
         let data_dir = db_path.parent().filter(|p| !p.as_os_str().is_empty());
-        init_connection(&conn, migrations_dir, data_dir)?;
+        if seeded {
+            configure_connection(&conn)?;
+            finish_connection(&conn, data_dir)?;
+        } else {
+            init_connection(&conn, migrations_dir, data_dir)?;
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: Some(db_path.to_path_buf()),
@@ -167,21 +174,7 @@ pub(crate) fn apply_migrations_to_staging_conn(
         "PRAGMA foreign_keys = OFF;
          PRAGMA busy_timeout = 5000;",
     )?;
-    let dir = find_migrations_dir(migrations_dir)?;
-    reconcile_pre_applied_af_delegation_approval_columns(conn, &dir)?;
-    apply_drizzle_migrations(conn, &dir)?;
-    ensure_qa_and_room_schema(conn)?;
-    ensure_usage_ledger_schema(conn)?;
-    crate::self_improvement::ensure_self_improvement_schema(conn)?;
-    crate::work_items::ensure_work_items_schema(conn)?;
-    let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check;")?;
-    let mut fk_rows = fk_stmt.query([])?;
-    if let Some(first) = fk_rows.next()? {
-        let table: String = first.get(0).unwrap_or_default();
-        return Err(DbError::ForeignKeyCheck(format!("table={table}")));
-    }
-    drop(fk_rows);
-    drop(fk_stmt);
+    migrate_directory(conn, migrations_dir)?;
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
          PRAGMA wal_checkpoint(TRUNCATE);
@@ -195,6 +188,12 @@ pub(crate) fn init_connection(
     migrations_dir: Option<&Path>,
     data_dir: Option<&Path>,
 ) -> Result<(), DbError> {
+    configure_connection(conn)?;
+    migrate_directory(conn, migrations_dir)?;
+    finish_connection(conn, data_dir)
+}
+
+fn configure_connection(conn: &Connection) -> Result<(), DbError> {
     let page_count: i64 = conn
         .query_row("PRAGMA page_count;", [], |r| r.get(0))
         .unwrap_or(1);
@@ -213,9 +212,16 @@ pub(crate) fn init_connection(
          PRAGMA temp_store = FILE;",
     )?;
 
+    Ok(())
+}
+
+fn migrate_directory(conn: &Connection, migrations_dir: Option<&Path>) -> Result<(), DbError> {
     let dir = find_migrations_dir(migrations_dir)?;
     reconcile_pre_applied_af_delegation_approval_columns(conn, &dir)?;
-    apply_drizzle_migrations(conn, &dir)?;
+    migrate_schema(conn, || read_migrations(&dir))
+}
+
+fn finish_schema(conn: &Connection) -> Result<(), DbError> {
     ensure_qa_and_room_schema(conn)?;
     ensure_usage_ledger_schema(conn)?;
     crate::self_improvement::ensure_self_improvement_schema(conn)?;
@@ -227,9 +233,10 @@ pub(crate) fn init_connection(
         let table: String = first.get(0).unwrap_or_default();
         return Err(DbError::ForeignKeyCheck(format!("table={table}")));
     }
-    drop(fk_rows);
-    drop(fk_stmt);
+    Ok(())
+}
 
+fn finish_connection(conn: &Connection, data_dir: Option<&Path>) -> Result<(), DbError> {
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     crate::write_sessions::repair_empty_waiting_sessions_on_conn(conn)?;
     crate::write_sessions::repair_orphaned_running_turns_on_conn(conn)?;
@@ -330,7 +337,49 @@ fn reconcile_pre_applied_af_delegation_approval_columns(
     Ok(())
 }
 
-fn apply_drizzle_migrations(conn: &Connection, migrations_dir: &Path) -> Result<(), DbError> {
+struct Migration {
+    name: String,
+    sql: String,
+}
+
+fn read_migrations(
+    dir: &Path,
+) -> Result<impl Iterator<Item = Result<Migration, DbError>>, DbError> {
+    let mut folders = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name == "meta" {
+            continue;
+        }
+        let sql_path = path.join("migration.sql");
+        if sql_path.is_file() {
+            folders.push((name.to_string(), sql_path));
+        }
+    }
+    folders.sort_by(|a, b| a.0.cmp(&b.0));
+
+    Ok(folders.into_iter().map(|(name, path)| {
+        Ok(Migration {
+            name,
+            sql: fs::read_to_string(path)?,
+        })
+    }))
+}
+
+fn migrate_schema<I>(
+    conn: &Connection,
+    migrations: impl FnOnce() -> Result<I, DbError>,
+) -> Result<(), DbError>
+where
+    I: IntoIterator<Item = Result<Migration, DbError>>,
+{
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS __drizzle_migrations (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -361,28 +410,11 @@ fn apply_drizzle_migrations(conn: &Connection, migrations_dir: &Path) -> Result<
         }
     }
 
-    let mut folders = Vec::new();
-    for entry in fs::read_dir(migrations_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if name == "meta" {
-            continue;
-        }
-        let sql_path = path.join("migration.sql");
-        if sql_path.is_file() {
-            folders.push((name.to_string(), sql_path));
-        }
-    }
-    folders.sort_by(|a, b| a.0.cmp(&b.0));
-
-    for (idx, (name, sql_path)) in folders.into_iter().enumerate() {
-        let sql_text = fs::read_to_string(&sql_path)?;
+    for (idx, migration) in migrations()?.into_iter().enumerate() {
+        let Migration {
+            name,
+            sql: sql_text,
+        } = migration?;
         let hash = sha256_hex(sql_text.as_bytes());
         if applied_hashes.contains(&hash) || applied_names.contains(&name) {
             continue;
@@ -418,7 +450,7 @@ fn apply_drizzle_migrations(conn: &Connection, migrations_dir: &Path) -> Result<
             }
         }
     }
-    Ok(())
+    finish_schema(conn)
 }
 
 fn parse_alter_table_add_column(stmt: &str) -> Option<(String, String)> {
