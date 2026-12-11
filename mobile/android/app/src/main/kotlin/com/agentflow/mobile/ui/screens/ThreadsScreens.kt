@@ -1061,16 +1061,31 @@ private fun BotThreadMessageList(
                 key = { "mcp-" + it.installId },
                 contentType = { "mcp-row" },
             ) { install ->
+                val attached = install.isAttached(bot.botId)
                 DsCard {
-                    Column(
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(install.titleKo, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                        Text(
-                            "${install.transport} · ${install.healthLabelKo}",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.fg3,
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                install.titleKo,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = if (attached) tokens.fg else tokens.fg2,
+                            )
+                            Text(
+                                install.botStatusDetailKo(bot.botId),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = tokens.fg3,
+                            )
+                        }
+                        StatusPill(
+                            text = install.attachmentLabelKo(bot.botId),
+                            tone = install.attachmentTone(bot.botId),
                         )
                     }
                 }

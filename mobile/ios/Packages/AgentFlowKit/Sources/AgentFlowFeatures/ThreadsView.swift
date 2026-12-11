@@ -300,7 +300,35 @@ public struct ThreadsView: View {
     }
 }
 
+public struct ReadOnlyMcpRowPresentation: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let title: String
+    public let authKindLabel: String?
+    public let detailText: String
+    public let attachmentLabel: String
+    public let attachmentTone: StatusTone
+    public let isAttached: Bool
+
+    public init(install: McpInstallSummary, botId: String) {
+        self.id = install.installId
+        self.title = install.titleKo
+        self.authKindLabel = install.authKind?.labelKo
+        self.detailText = install.botStatusDetailKo(forBot: botId)
+        self.attachmentLabel = install.attachmentLabelKo(forBot: botId)
+        self.attachmentTone = install.attachmentTone(forBot: botId)
+        self.isAttached = install.isAttached(toBot: botId)
+    }
+}
+
 public struct BotLiveRunView: View {
+    public static let mcpReadOnlyNoticeText = "MCP 연결은 데스크톱에서 바꿀 수 있습니다."
+
+    public static func readOnlyMcpRows(
+        installs: [McpInstallSummary],
+        botId: String
+    ) -> [ReadOnlyMcpRowPresentation] {
+        installs.map { ReadOnlyMcpRowPresentation(install: $0, botId: botId) }
+    }
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     private let botId: String
@@ -787,28 +815,30 @@ public struct BotLiveRunView: View {
                     if let mcpError {
                         RefusalNoticeBanner(title: "MCP 목록 불러오기 실패", detail: mcpError)
                     }
+                    let mcpRows = Self.readOnlyMcpRows(installs: mcpInstalls, botId: botId)
                     VStack(spacing: AgentFlowSpace.u2) {
-                        ForEach(mcpInstalls) { install in
+                        ForEach(mcpRows) { row in
                             HStack(spacing: AgentFlowSpace.u2) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
-                                        Text(install.titleKo)
+                                        Text(row.title)
                                             .font(AgentFlowFont.ui.weight(.semibold))
-                                            .foregroundStyle(palette.fg)
-                                        if let authKind = install.authKind {
-                                            KindTag(authKind.labelKo)
+                                            .foregroundStyle(row.isAttached ? palette.fg : palette.fg2)
+                                        if let authKindLabel = row.authKindLabel {
+                                            KindTag(authKindLabel)
                                         }
                                     }
-                                    Text("\(install.transport) · \(install.healthLabelKo)")
+                                    Text(row.detailText)
                                         .font(AgentFlowFont.xxs)
                                         .foregroundStyle(palette.fg3)
                                 }
                                 Spacer(minLength: 0)
+                                StatusPill(text: row.attachmentLabel, tone: row.attachmentTone)
                             }
                             .padding(AgentFlowSpace.u3)
                             .agentFlowCard()
                         }
-                        Text("MCP 연결은 데스크톱에서 바꿀 수 있습니다.")
+                        Text(Self.mcpReadOnlyNoticeText)
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg3)
                     }

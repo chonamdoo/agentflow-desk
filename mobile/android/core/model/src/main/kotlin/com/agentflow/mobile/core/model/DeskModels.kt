@@ -90,6 +90,18 @@ data class McpInstallSummary(
 ) {
     fun isAttached(botId: String): Boolean = enabled && botId in targetBotIds
 
+    fun attachmentLabelKo(botId: String): String =
+        if (isAttached(botId)) "연결됨" else "연결 안 됨"
+
+    fun attachmentTone(botId: String): StatusTone =
+        if (isAttached(botId)) StatusTone.DONE else StatusTone.IDLE
+
+    fun botStatusDetailKo(botId: String): String = when {
+        isAttached(botId) -> "$transport · $healthLabelKo"
+        !enabled -> "$transport · 비활성"
+        else -> "$transport · 이 봇에 연결 안 됨"
+    }
+
     val healthLabelKo: String
         get() = when (lastTestOk) {
             true -> "정상 · ${lastToolCount ?: 0}도구"
