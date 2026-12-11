@@ -356,6 +356,10 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin swarm_board_mo
 - 17b의 `last_seq`는 세 프로젝트의 최근 입장 순서(순열 하나)로 줄였다. WP-S3 구현은 프로젝트별 단조 `last_admitted_seq[p]`를 쓴다. 동률 경합이 셋을 넘는 경우는 WP-S3 시험이 본다.
 - 17a의 AGY 읽기 잠금 판정은 턴이 돌지 않을 때만 바뀐다. 턴 도중 잠금을 잃는 경우는 WP-S5 시험이 본다.
 
+### #754 단계 ④ 승인과 홈 도구 검증
+
+`aee1ff13b`에서 `swarm_board_model`의 승인·출처·경로 임대 불변식을 검증했다. 설계에서 반례 0건, 변이 47개 중 47개를 검출했다. `decide_pm_batch`가 승인과 계획 소비를 한 트랜잭션에 기록한다. `dispatch_batch_slice`는 슬롯을 확보한 뒤 기존 `af start` 경로를 호출한다. `relay_to_existing_pm`은 원문과 대상 PM을 턴 기록에 결속한다. 같은 커밋에서 `session_failover_model`과 `policy_model`도 설계 반례 0건을 확인했다.
+
 ## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)
 
 `design/model/coverage.tsv`가 저장소의 모든 12개 모델 바이너리(`design/model/src/bin/*_model.rs`)에 대한 `sync_commit`, 로컬 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트(있을 경우)를 단일 진실 원천으로 기록한다.
