@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::server::spawn_server;
+use af_desk_server::server::spawn_server_with_isolated_discovery;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -159,7 +159,14 @@ async fn create_session_validates_effort_against_cached_model_capabilities() {
         resume_cmd: None,
     };
 
-    let srv = spawn_server(config, None).await.expect("spawn server");
+    let srv = spawn_server_with_isolated_discovery(
+        config,
+        temp.join("discovery-home"),
+        temp.join("bin"),
+        true,
+    )
+    .await
+    .expect("spawn server");
     let port = srv.port();
     let cwd = repo_dir.display().to_string();
 
@@ -313,7 +320,14 @@ async fn unlisted_and_cold_cache_models_reject_non_canonical_effort_on_post_and_
         resume_cmd: None,
     };
 
-    let srv = spawn_server(config, None).await.expect("spawn server");
+    let srv = spawn_server_with_isolated_discovery(
+        config,
+        temp.join("discovery-home"),
+        temp.join("bin"),
+        true,
+    )
+    .await
+    .expect("spawn server");
     let port = srv.port();
     let cwd = repo_dir.display().to_string();
 

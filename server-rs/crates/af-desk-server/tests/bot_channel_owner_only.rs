@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use af_desk_db::DeskDb;
 use af_desk_server::bot_chat_runner::resolve_bot_provider;
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::server::spawn_server;
+use af_desk_server::server::spawn_server_with_isolated_discovery;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
@@ -105,7 +105,9 @@ async fn bot_channel_binding_enforces_owner_only_for_subscription_bots_and_defau
         resume_cmd: None,
     };
 
-    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    let srv = spawn_server_with_isolated_discovery(cfg, root.join("home"), root.join("bin"), true)
+        .await
+        .expect("spawn server");
     let port = srv.port();
 
     let (st, _) = http_req(
@@ -230,6 +232,7 @@ async fn bot_channel_binding_enforces_owner_only_for_subscription_bots_and_defau
             "botId": "bot-auto-pool-sub",
             "slug": "bot-auto-pool-sub",
             "displayName": "bot-auto-pool-sub",
+            "subagentConfig": { "mode": "auto" },
             "bindingId": "bind-api-key",
             "agentHarness": "codex",
             "accountId": "acc-api-key"

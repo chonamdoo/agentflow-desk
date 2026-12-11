@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "common/provider_models.rs"]
+mod provider_models;
+
 use std::{
     collections::BTreeMap,
     fs,
@@ -102,6 +105,14 @@ impl Fx {
             .map(String::from)
             .to_vec(),
         }));
+        provider_models::seed(
+            &root.join("data"),
+            &[
+                ("claude", "offline-model"),
+                ("codex", "offline-model"),
+                ("agy", "offline-model"),
+            ],
+        );
         Self { srv, root }
     }
 
@@ -267,7 +278,7 @@ if [ "${{1:-}}" = "acp" ]; then
     id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
     case "$line" in
       *'"method":"initialize"'*)
-        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id"
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"mcpCapabilities":{{"http":true}}}}}}}}\n' "$id"
         ;;
       *'"method":"session/new"'*)
         CWD=$(printf '%s' "$line" | sed -n 's/.*"cwd":"\([^"]*\)".*/\1/p')
@@ -750,9 +761,10 @@ async fn session_at_bot_turn_in_a_repository_runs_read_only_and_in_a_plain_folde
         .await;
     assert_eq!(st, StatusCode::CREATED, "{created}");
 
-    for (project, dir, writable) in [
-        ("proj-session-repo", &repo, false),
-        ("proj-session-plain", &plain, true),
+    for (project, dir, autonomy, writable) in [
+        ("proj-session-repo", &repo, "auto", false),
+        ("proj-session-plain", &plain, "auto", true),
+        ("proj-session-plain", &plain, "supervised", false),
     ] {
         fx.reset_calls();
         let (st, session) = fx
@@ -763,7 +775,7 @@ async fn session_at_bot_turn_in_a_repository_runs_read_only_and_in_a_plain_folde
                     "projectId": project,
                     "provider": "claude",
                     "role": "worker",
-                    "autonomy": "supervised",
+                    "autonomy": autonomy,
                     "cwd": dir.display().to_string()
                 })),
             )

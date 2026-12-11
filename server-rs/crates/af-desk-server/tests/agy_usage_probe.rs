@@ -899,13 +899,13 @@ async fn dedicated_agy_timeout_is_independent_of_command_timeout_and_reaps_child
 read -r mode < '{}'\n\
 if [ \"$1\" = \"--version\" ]; then\n\
   if [ \"$mode\" = \"slow_version\" ]; then\n\
-    /bin/sleep 0.9\n\
+    /bin/sleep 3\n\
   fi\n\
   echo '1.5.25'\n\
   exit 0\n\
 fi\n\
 if [ \"$mode\" = \"slow_ok\" ]; then\n\
-  /bin/sleep 0.7\n\
+  /bin/sleep 2.5\n\
   echo '{{\"status\":\"SUCCESS\",\"command\":{{\"name\":\"usage\",\"data\":{{\"groups\":[]}}}}}}'\n\
   exit 0\n\
 fi\n\
@@ -921,18 +921,15 @@ wait \"$gc_pid\"\n",
     );
 
     let node_bin = bin_dir.join("node");
-    fs::write(&node_bin, "#!/bin/sh\n/bin/sleep 0.9\necho 'v24.1.0'\n").expect("write fake node");
+    fs::write(&node_bin, "#!/bin/sh\n/bin/sleep 3\necho 'v24.1.0'\n").expect("write fake node");
     fs::set_permissions(&node_bin, fs::Permissions::from_mode(0o755)).expect("chmod node");
 
     fs::write(&mode_file, "slow_ok").expect("slow ok");
-    let env_longer_agy = SetupProbeEnv::for_isolated_path(
-        bin_dir.clone(),
-        home_dir.clone(),
-        Duration::from_millis(450),
-    )
-    .with_agy_usage_probe(true)
-    .with_agy_usage_probe_timeout(Duration::from_millis(3000))
-    .with_class_b_off(false);
+    let env_longer_agy =
+        SetupProbeEnv::for_isolated_path(bin_dir.clone(), home_dir.clone(), Duration::from_secs(2))
+            .with_agy_usage_probe(true)
+            .with_agy_usage_probe_timeout(Duration::from_secs(8))
+            .with_class_b_off(false);
     let status_cache = SetupStatusCache::default();
     status_cache.configure_for_test(Some(env_longer_agy), Some(Duration::from_secs(300)));
     let combined = status_cache.get_status(&root, false, true).await;

@@ -17,7 +17,7 @@ use af_desk_server::{
     model_discovery::ModelDiscoveryCache,
     routes_batch3::Batch3Context,
     routes_wave0::HostRuntimeState,
-    server::{RunningServer, spawn_server},
+    server::{RunningServer, spawn_server_with_isolated_discovery},
     triangulation::{handle_bot_genui_triangulate, handle_room_card_triangulate},
 };
 use bytes::Bytes;
@@ -92,7 +92,10 @@ impl Fx {
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };
-        let srv = spawn_server(cfg, None).await.expect("spawn");
+        let srv =
+            spawn_server_with_isolated_discovery(cfg, root.join("home"), root.join("bin"), true)
+                .await
+                .expect("spawn");
         let cli = root.join("fake-tri-cli.sh");
         write_fake_cli(&cli);
         srv.set_test_provider_bin(Some(cli));

@@ -9,6 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 
+use af_desk_server::git_env::command_std_without_git_env;
 use af_desk_server::mcp_contract::{
     validate_codemode_tool_descriptor, validate_dual_payload_tool_call_result,
 };
@@ -72,7 +73,7 @@ impl Drop for Client {
 
 impl Client {
     fn new(config: &Value) -> Self {
-        let mut command = Command::new(config["command"].as_str().unwrap());
+        let mut command = command_std_without_git_env(config["command"].as_str().unwrap());
         command
             .env_remove("AFDESK_QA_SERVER_URL")
             .env_remove("AFDESK_QA_SESSION_ID")
@@ -674,7 +675,7 @@ fn composite_secure_value_is_absent_from_snapshot_logs_and_evidence() {
 #[test]
 fn disabled_stdio_hides_catalog_and_rejects_direct_calls() {
     for toggle in ["AFDESK_B_OFF", "AFDESK_QA_MCP_OFF"] {
-        let mut process = Command::new(env!("CARGO_BIN_EXE_af-desk-server"))
+        let mut process = command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"))
             .arg("qa-mcp")
             .env_remove("AF_B_OFF")
             .env_remove("AFDESK_B_OFF")

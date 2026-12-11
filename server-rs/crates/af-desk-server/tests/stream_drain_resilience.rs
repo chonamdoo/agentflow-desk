@@ -16,7 +16,7 @@ use af_desk_server::config::{Config, HostMode};
 use af_desk_server::event_hub::{Batch4State, sync_db_events_and_notify};
 use af_desk_server::routes_batch4::{ReadyzContext, handle_readyz};
 use af_desk_server::routes_wave0::HostRuntimeState;
-use af_desk_server::server::spawn_server;
+use af_desk_server::server::{spawn_server, spawn_server_with_isolated_discovery};
 use futures_util::{SinkExt, StreamExt};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -210,9 +210,11 @@ async fn ws_subscribe_and_single_wake_drain_over_500_events_without_drops() {
     fs::create_dir_all(&data_dir).expect("data dir");
 
     let token = "ws-drain-token-0123456789abcdef";
-    let srv = spawn_server(
+    let srv = spawn_server_with_isolated_discovery(
         make_config(lock_home, Some(data_dir.clone()), token, HostMode::Normal),
-        None,
+        temp.join("discovery-home"),
+        temp.join("discovery-bin"),
+        true,
     )
     .await
     .expect("spawn server");
@@ -310,9 +312,11 @@ async fn ws_retention_gap_emits_explicit_resync_required_frame() {
     fs::create_dir_all(&data_dir).expect("data dir");
 
     let token = "ws-resync-token-0123456789abcdef";
-    let srv = spawn_server(
+    let srv = spawn_server_with_isolated_discovery(
         make_config(lock_home, Some(data_dir.clone()), token, HostMode::Normal),
-        None,
+        temp.join("discovery-home"),
+        temp.join("discovery-bin"),
+        true,
     )
     .await
     .expect("spawn server");

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http::{Method, Request, StatusCode};
@@ -70,7 +70,7 @@ impl Fixture {
         let root = std::env::temp_dir().join(format!("room-runner-e2e-{}", uuid::Uuid::new_v4()));
         let lock_home = root.join("lock");
         fs::create_dir_all(&lock_home).expect("create server lock directory");
-        let server = spawn_server(
+        let server = spawn_server_with_isolated_discovery(
             Config {
                 port: 0,
                 host: "127.0.0.1".to_string(),
@@ -89,7 +89,9 @@ impl Fixture {
                 host_mode: HostMode::Normal,
                 resume_cmd: None,
             },
-            None,
+            root.join("home"),
+            root.join("bin"),
+            true,
         )
         .await
         .expect("start server");
@@ -97,20 +99,32 @@ impl Fixture {
         write_fake_room_provider(&cli);
         server.set_test_provider_bin(Some(cli));
         let fixture = Self { server, root };
+        let allowlist = json!([
+            {"provider":"claude","account":"default","model":"claude-test-model"},
+            {"provider":"codex","account":"default","model":"codex-test-model"},
+            {"provider":"claude","account":"default","model":"claude-sonnet-5-5"},
+            {"provider":"codex","account":"default","model":"gpt-6.2"},
+            {"provider":"agy","account":"default","model":"gemini-4-neon"}
+        ]);
         let (status, response) = fixture
             .request(
                 Method::PATCH,
                 "/api/settings",
-                json!({"providers":{"allowlist":[
-                    {"provider":"claude","account":"default","model":"claude-test-model"},
-                    {"provider":"codex","account":"default","model":"codex-test-model"},
-                    {"provider":"claude","account":"default","model":"claude-sonnet-5-5"},
-                    {"provider":"codex","account":"default","model":"gpt-6.2"},
-                    {"provider":"agy","account":"default","model":"gemini-4-neon"}
-                ]}}),
+                json!({"providers":{"allowlist":allowlist}}),
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{response}");
+        let settings = af_desk_db::settings::try_read_settings_json(&fixture.root.join("data"))
+            .expect("read provider settings");
+        let entries = settings["providers"]["allowlist"]
+            .as_array()
+            .expect("provider allowlist");
+        for expected in allowlist.as_array().expect("fixture allowlist") {
+            assert!(
+                entries.contains(expected),
+                "missing provider entry: {expected}"
+            );
+        }
         fixture
     }
 

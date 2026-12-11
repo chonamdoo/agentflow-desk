@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use af_desk_server::bot_chat_runner::DEEP_DRILL_PASS1_PROMPT;
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http::{Method, Request, StatusCode};
@@ -37,7 +37,7 @@ impl Fixture {
         let root = std::env::temp_dir().join(format!("deep-drill-{}", uuid::Uuid::new_v4()));
         let lock_home = root.join("lock");
         fs::create_dir_all(&lock_home).expect("create server lock directory");
-        let server = spawn_server(
+        let server = spawn_server_with_isolated_discovery(
             Config {
                 port: 0,
                 host: "127.0.0.1".to_string(),
@@ -56,7 +56,9 @@ impl Fixture {
                 host_mode: HostMode::Normal,
                 resume_cmd: None,
             },
-            None,
+            root.join("home"),
+            root.join("bin"),
+            true,
         )
         .await
         .expect("start server");
@@ -551,39 +553,28 @@ async fn emergency_stop_blocks_bot_messages_and_session_mentions() {
         .await;
     assert_eq!(status, StatusCode::CREATED);
     let session_id = session["sessionId"].as_str().expect("session ID");
-    let mut ws = fixture.ws().await;
-    let (status, _) = fixture
+    let (status, failure) = fixture
         .request(
             Method::POST,
             &format!("/api/sessions/{session_id}/messages"),
             json!({"text":"@deep-drill Stopped task"}),
         )
         .await;
-    assert_eq!(status, StatusCode::OK);
-    let failure = tokio::time::timeout(TIMEOUT, async {
-        while let Some(frame) = ws.next().await {
-            let Message::Text(text) = frame.expect("WS frame") else {
-                continue;
-            };
-            let body: Value = serde_json::from_str(&text).expect("WS event JSON");
-            for event in body["events"].as_array().into_iter().flatten() {
-                if event["type"] == "agent.turn.failed"
-                    && event["payload"]["sessionId"] == session_id
-                {
-                    return event["payload"]["error"].clone();
-                }
-            }
-        }
-        panic!("WS closed before E-Stop rejected the turn");
-    })
-    .await
-    .expect("session turn failed");
-    assert_eq!(failure["code"], "estop_active");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{failure}");
+    assert_eq!(failure["error"]["code"], "estop_active");
+    let (status, detail) = fixture
+        .request(
+            Method::GET,
+            &format!("/api/sessions/{session_id}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["turns"], json!([]));
     assert!(
         !fixture.root.join("count").exists(),
         "the test CLI must not run"
     );
-    drop(ws);
     fixture.finish().await;
 }
 

@@ -127,7 +127,14 @@ async fn batch4_standalone_ws_sse_mcp_runner_and_exclusive_lock() {
         resume_cmd: None,
     };
 
-    let srv = spawn_server(cfg.clone(), None).await.expect("spawn server");
+    let srv = af_desk_server::server::spawn_server_with_isolated_discovery(
+        cfg.clone(),
+        temp.join("home"),
+        temp.join("bin"),
+        true,
+    )
+    .await
+    .expect("spawn server");
     let port = srv.port();
 
     assert!(lock_home.join("desk.server.lock").exists());

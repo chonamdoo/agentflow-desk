@@ -122,7 +122,6 @@ mod unix_pty_registry {
 
     pub(crate) struct ManagedPtyEntry {
         pub(crate) pid: u32,
-        pub(crate) tty: Option<String>,
         pub(crate) session_id: Option<String>,
         pub(crate) cmd_tx: mpsc::Sender<PtySessionCommand>,
         pub(crate) state: Arc<Mutex<PtySessionSharedState>>,
@@ -412,9 +411,7 @@ mod unix_pty_registry {
                 };
                 if !finished_cleanly {
                     entry.task.abort();
-                    if entry.pid > 1 {
-                        terminate_pty_tree_async(entry.pid, entry.tty.as_deref(), &[], &[]).await;
-                    }
+                    let _ = entry.task.await;
                 } else {
                     let _ = tokio::time::timeout(Duration::from_millis(200), entry.task).await;
                 }
@@ -462,9 +459,6 @@ mod unix_pty_registry {
             };
             for entry in entries {
                 entry.task.abort();
-                if entry.pid > 1 {
-                    terminate_pty_tree_blocking(entry.pid, entry.tty.as_deref());
-                }
             }
         }
     }
