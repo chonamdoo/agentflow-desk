@@ -82,9 +82,9 @@ mutation() {
     cp "$tmp/original" "$file"
 }
 
-mutation M01 "server-rs/crates/af-policy/src/lib.rs" \
-    '        level = level.min(AutonomyLevel::WorkspaceAuto);' \
-    '        level = level.min(AutonomyLevel::Supervised);' \
+mutation M01 "server-rs/crates/af-policy/src/policy_scalars.rs" \
+    '        WORKSPACE_AUTO' \
+    '        super::swarm_scalars::SUPERVISED' \
     "$server" af-desk-server property_suite policy::property_p01_policy_matrix
 mutation M02 "$protocol/policy.rs" \
     '    ".pypirc",' \
