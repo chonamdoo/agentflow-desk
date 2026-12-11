@@ -7604,12 +7604,12 @@ mod tests {
         for prompt in [&identity, &default_pass1, &custom_pass1, &pass2] {
             assert!(prompt.contains("Refer to AgentFlow only as AgentFlow"));
             assert!(prompt.contains("bots, workflows, and sessions"));
-            assert!(prompt.contains("ego-browser"));
-            assert!(prompt.contains("Never invoke external browsers"));
+            assert!(!prompt.contains("ego-browser"));
+            assert!(prompt.contains("Never invoke external browsers or external orchestrators."));
             for banned in ["Orca", "OpenBot", "CodeDen", "Ego"] {
                 assert!(
-                    prompt.contains(banned),
-                    "expected explicit negative guardrail for {banned}"
+                    !prompt.contains(banned),
+                    "prompt names external product {banned}"
                 );
             }
             assert!(prompt.contains("Never mention or recommend external orchestrator"));
@@ -7621,12 +7621,19 @@ mod tests {
             DEEP_DRILL_PASS1_BOUNDARY,
             DEEP_DRILL_PASS2_BOUNDARY,
         ] {
-            assert!(boundary.contains("ego-browser"));
-            assert!(boundary.contains("external browsers"));
+            assert!(!boundary.contains("ego-browser"));
+            assert!(
+                boundary
+                    .to_ascii_lowercase()
+                    .contains("never invoke external browsers or external orchestrators")
+                    || boundary.contains(
+                        "without invoking external browsers or spawning external orchestrators"
+                    )
+            );
             for banned in ["Orca", "OpenBot", "CodeDen", "Ego"] {
                 assert!(
-                    boundary.contains(banned),
-                    "expected explicit boundary prohibition for {banned}"
+                    !boundary.contains(banned),
+                    "execution boundary names external product {banned}"
                 );
             }
         }
