@@ -595,6 +595,10 @@ pub fn collect_protected_login_dirs_with_env(
             &mut dirs,
             join_normalized_path(&resolved_home, ".gemini/antigravity-cli"),
         );
+        push_unique_dir(
+            &mut dirs,
+            resolve_path_for_policy(&home_path.join(".gemini/antigravity-cli")),
+        );
     }
     for (raw_val, probe_fs) in provider_home_env_values {
         let trimmed = raw_val.trim();

@@ -272,6 +272,9 @@ async fn config_file_endpoints_block_credentials_env_and_agent_flow_in_project_r
     )
     .expect("write .agent-flow state");
     fs::write(proj_dir.join("certs/server.key"), "PRIVATE KEY").expect("write key");
+    fs::create_dir_all(proj_dir.join(".git")).expect("mkdir .git");
+    fs::write(proj_dir.join(".git/config"), "[core]\n").expect("write .git/config");
+    fs::write(outside_dir.join("keep.txt"), "KEEP\n").expect("write outside keep");
     fs::write(
         data_dir.join("remote-access.json"),
         r#"{"enabled":false,"devices":[]}"#,
@@ -292,6 +295,7 @@ async fn config_file_endpoints_block_credentials_env_and_agent_flow_in_project_r
         )
         .expect("symlink data_dir");
         symlink(&outside_dir, proj_dir.join("outside_link")).expect("symlink outside_dir");
+        symlink(proj_dir.join(".git"), proj_dir.join("git_link")).expect("symlink .git");
     }
 
     let srv: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
@@ -425,6 +429,39 @@ async fn config_file_endpoints_block_credentials_env_and_agent_flow_in_project_r
     assert_eq!(st_del, StatusCode::FORBIDDEN);
     assert_eq!(body_del["error"]["code"], "forbidden_file");
     assert!(proj_dir.join(".agent-flow/runtime/state.json").exists());
+
+    let mut protected_deletes = vec![
+        (".git/config", StatusCode::FORBIDDEN, "forbidden_file"),
+        (
+            "../outside/keep.txt",
+            StatusCode::FORBIDDEN,
+            "forbidden_file",
+        ),
+    ];
+    #[cfg(unix)]
+    protected_deletes.push(("git_link/config", StatusCode::FORBIDDEN, "forbidden_file"));
+    for (rel, want_status, want_code) in &protected_deletes {
+        let enc = encode_query_val(rel);
+        let (st, _, body) = send_http(
+            port,
+            "DELETE",
+            &format!("/api/agent-config/file?root=project&projectId={pid}&path={enc}"),
+            Some(TEST_TOKEN),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, *want_status, "DELETE {rel}: {body}");
+        assert_eq!(body["error"]["code"], *want_code, "DELETE {rel}: {body}");
+    }
+    assert_eq!(
+        fs::read_to_string(proj_dir.join(".git/config")).expect("read .git/config"),
+        "[core]\n"
+    );
+    assert_eq!(
+        fs::read_to_string(outside_dir.join("keep.txt")).expect("read outside keep"),
+        "KEEP\n"
+    );
 
     #[cfg(unix)]
     {

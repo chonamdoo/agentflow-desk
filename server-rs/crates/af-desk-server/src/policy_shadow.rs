@@ -1261,7 +1261,10 @@ impl WriteTargetsInput {
     pub fn from_db_result(res: Result<Vec<PathBuf>, DbError>) -> Self {
         match res {
             Ok(paths) => Self::Targets(paths),
-            Err(_) => Self::FailClosed,
+            Err(err) => {
+                eprintln!("policy_shadow: write target resolution failed, failing closed: {err}");
+                Self::FailClosed
+            }
         }
     }
 

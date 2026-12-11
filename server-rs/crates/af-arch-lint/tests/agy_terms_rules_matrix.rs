@@ -358,6 +358,7 @@ fn t2_launch_site_subcommand_and_flags_each_vector_is_individually_detected() {
     #[rustfmt::skip]
     let flag_cases: &[(&str, &str, &str, usize, &str)] = &[
         ("flag-danger-outside-claude", AGY, r#"pub fn f() -> &'static str { "--dangerously-skip-permissions" }"#, 1, "--dangerously-skip-permissions"),
+        ("flag-danger-in-journey-runner-outside-fake-cli", "server-rs/crates/af-journey-runner/src/runner.rs", r#"pub fn f() -> &'static str { "--dangerously-skip-permissions" }"#, 1, "--dangerously-skip-permissions"),
         ("flag-override-ua", AGY, r#"pub fn f() -> &'static str { "--override_user_agent_name" }"#, 1, "forbidden agy flag"),
         ("flag-single-dash-endpoint", AGY, r#"pub fn f() -> &'static str { "-cloud_code_endpoint" }"#, 1, "forbidden agy flag"),
         ("flag-multiline-raw-string", AGY, "pub fn f() -> &'static str { r#\"hello\n--worker\nworld\"# }\n", 2, "forbidden agy flag"),
@@ -418,6 +419,16 @@ fn t2_launch_site_subcommand_and_flags_each_vector_is_individually_detected() {
                 "fn default_api_base() -> &'static str { \"https://gmail.googleapis.com\" }\nfn oauth_provider_defaults() -> (&'static str, [&'static str; 2]) {\n    (\"https://oauth2.googleapis.com/token\", [\"https://www.googleapis.com/auth/gmail.readonly\", \"https://www.googleapis.com/auth/gmail.send\"])\n}\n",
             ),
         ],
+    );
+    assert_clean(
+        "flags-danger-allowed-only-in-journey-fake-cli",
+        "agy-forbidden-flags",
+        ARGV_SH,
+        "forbidden-flags",
+        &[(
+            "server-rs/crates/af-journey-runner/src/fake_cli.rs",
+            "pub fn accepts(f: &str) -> bool { matches!(f, \"--dangerously-skip-permissions\") }\n",
+        )],
     );
     assert_clean(
         "flags-cfg-all-test-unix-excluded",
