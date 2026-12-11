@@ -397,6 +397,7 @@ impl MonotonicRevisionGuard {
     }
 
     /// Returns the most recently accepted revision coordinate.
+    #[cfg(test)]
     pub fn last_applied(&self) -> Option<RevisionStamp> {
         self.last_applied
     }

@@ -15,8 +15,7 @@ use crate::model_picker::{
     resolve_selected_model,
 };
 use crate::theme::{
-    ThemePalette, danger_pill_colors, modal_layout, primary_action_style, radius, space,
-    type_scale,
+    ThemePalette, danger_pill_colors, modal_layout, primary_action_style, radius, space, type_scale,
 };
 use crate::ui_components::{render_block_scroll_viewport, render_modal_scrim};
 use crate::{
@@ -201,12 +200,21 @@ enum LimitSwitchReply {
 }
 
 impl LimitSwitchInbox {
-    fn receive(&mut self, notice: ProviderLimitReachedNotice) -> Option<ProviderLimitReachedNotice> {
-        if let Some(queued) = self.pending.iter_mut().find(|queued| queued.session_id == notice.session_id) {
+    fn receive(
+        &mut self,
+        notice: ProviderLimitReachedNotice,
+    ) -> Option<ProviderLimitReachedNotice> {
+        if let Some(queued) = self
+            .pending
+            .iter_mut()
+            .find(|queued| queued.session_id == notice.session_id)
+        {
             *queued = notice;
             return None;
         }
-        let Some(active) = &self.active else { return Some(notice) };
+        let Some(active) = &self.active else {
+            return Some(notice);
+        };
         if active.notice == notice {
             return None;
         }
@@ -231,7 +239,9 @@ impl LimitSwitchInbox {
     }
 
     fn editable(&mut self, revision: u64) -> Option<&mut LimitSwitchModalState> {
-        self.active.as_mut().filter(|state| self.revision == revision && state.patch_gen.is_none())
+        self.active
+            .as_mut()
+            .filter(|state| self.revision == revision && state.patch_gen.is_none())
     }
 
     fn dismiss(&mut self, revision: u64) -> bool {
@@ -243,10 +253,18 @@ impl LimitSwitchInbox {
     }
 
     fn fail_patch(&mut self, session_id: &str, patch_gen: u64, message: &str) -> bool {
-        let Some(active) = self.active.as_mut().filter(|state| state.matches_patch(session_id, patch_gen)) else {
+        let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|state| state.matches_patch(session_id, patch_gen))
+        else {
             return false;
         };
-        if self.pending.iter().any(|notice| notice.session_id == session_id) {
+        if self
+            .pending
+            .iter()
+            .any(|notice| notice.session_id == session_id)
+        {
             self.active = None;
         } else {
             active.patch_gen = None;
@@ -255,8 +273,16 @@ impl LimitSwitchInbox {
         true
     }
 
-    fn resolve_patch(&mut self, patch: &crate::ConfirmedSessionModelPatch<'_>, matched: bool) -> LimitSwitchReply {
-        let Some(state) = self.active.as_ref().filter(|state| state.matches_patch(patch.session_id, patch.patch_gen)) else {
+    fn resolve_patch(
+        &mut self,
+        patch: &crate::ConfirmedSessionModelPatch<'_>,
+        matched: bool,
+    ) -> LimitSwitchReply {
+        let Some(state) = self
+            .active
+            .as_ref()
+            .filter(|state| state.matches_patch(patch.session_id, patch.patch_gen))
+        else {
             return LimitSwitchReply::Ignored;
         };
         if !matched
@@ -264,11 +290,19 @@ impl LimitSwitchInbox {
             || patch.model != state.selection.model
             || patch.effort != state.selection.effort
         {
-            self.fail_patch(patch.session_id, patch.patch_gen, "선택한 모델로 전환을 확인할 수 없습니다.");
+            self.fail_patch(
+                patch.session_id,
+                patch.patch_gen,
+                "선택한 모델로 전환을 확인할 수 없습니다.",
+            );
             return LimitSwitchReply::Failed;
         }
         let state = self.active.take().expect("matching switch");
-        if self.pending.iter().any(|notice| notice.session_id == patch.session_id) {
+        if self
+            .pending
+            .iter()
+            .any(|notice| notice.session_id == patch.session_id)
+        {
             LimitSwitchReply::Superseded
         } else {
             LimitSwitchReply::Confirmed(state.notice)
@@ -355,7 +389,9 @@ impl DeskApp {
     }
 
     fn close_limit_switch(&mut self, connection: u64, revision: u64, cx: &mut Context<Self>) {
-        if self.limit_switch_modal.connection != connection || !self.limit_switch_modal.inbox.dismiss(revision) {
+        if self.limit_switch_modal.connection != connection
+            || !self.limit_switch_modal.inbox.dismiss(revision)
+        {
             return;
         }
         self.show_next_limit_switch(cx);
@@ -447,13 +483,26 @@ impl DeskApp {
             LimitSwitchReply::Ignored => return false,
             LimitSwitchReply::Failed => {}
             LimitSwitchReply::Superseded => {
-                self.action_notice = Some(("새 한도 알림이 도착해 이전 요청은 다시 보내지 않았습니다.".into(), true));
+                self.action_notice = Some((
+                    "새 한도 알림이 도착해 이전 요청은 다시 보내지 않았습니다.".into(),
+                    true,
+                ));
             }
             LimitSwitchReply::Confirmed(notice) => {
-                if idle && !self.sessions_meta.get(patch.session_id).is_some_and(|session| is_active_turn_status(&session.status)) {
+                if idle
+                    && !self
+                        .sessions_meta
+                        .get(patch.session_id)
+                        .is_some_and(|session| is_active_turn_status(&session.status))
+                {
                     let connection = self.limit_switch_modal.connection;
                     let retried = self.thread_pane.update(cx, |pane, cx| {
-                        pane.retry_session_prompt(connection, &notice.session_id, notice.last_prompt, cx)
+                        pane.retry_session_prompt(
+                            connection,
+                            &notice.session_id,
+                            notice.last_prompt,
+                            cx,
+                        )
                     });
                     if !retried {
                         self.action_notice = Some((
@@ -481,7 +530,11 @@ impl DeskApp {
         message: &str,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.limit_switch_modal.inbox.fail_patch(session_id, patch_gen, message) {
+        if !self
+            .limit_switch_modal
+            .inbox
+            .fail_patch(session_id, patch_gen, message)
+        {
             return false;
         }
         self.show_next_limit_switch(cx);
@@ -534,11 +587,14 @@ impl DeskApp {
     }
 }
 
+type DialogAction = Rc<dyn Fn(&mut Window, &mut App)>;
+type SelectChoiceHandler = Rc<dyn Fn(LimitSwitchChoice, &mut Window, &mut App)>;
+
 #[derive(Clone, Default)]
 pub(crate) struct LimitSwitchDialogHandlers {
-    pub on_close: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
-    pub on_confirm: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
-    pub on_select: Option<Rc<dyn Fn(LimitSwitchChoice, &mut Window, &mut App)>>,
+    pub on_close: Option<DialogAction>,
+    pub on_confirm: Option<DialogAction>,
+    pub on_select: Option<SelectChoiceHandler>,
 }
 
 pub(crate) fn render_limit_switch_dialog(
@@ -649,7 +705,7 @@ impl LimitSwitchModal {
         state: &LimitSwitchModalState,
         scroll: &ScrollHandle,
         palette: &'static ThemePalette,
-        on_select: Option<&Rc<dyn Fn(LimitSwitchChoice, &mut Window, &mut App)>>,
+        on_select: Option<&SelectChoiceHandler>,
     ) -> impl IntoElement {
         let body = div()
             .w_full()
@@ -664,13 +720,11 @@ impl LimitSwitchModal {
                     .flex()
                     .items_start()
                     .gap(px(space::S2U))
-                    .child(
-                        div().flex_shrink_0().child(icon_svg(
-                            IconName::Alert,
-                            type_scale::H2,
-                            rgb(palette.ember).into(),
-                        )),
-                    )
+                    .child(div().flex_shrink_0().child(icon_svg(
+                        IconName::Alert,
+                        type_scale::H2,
+                        rgb(palette.ember).into(),
+                    )))
                     .child(
                         div()
                             .flex_1()
@@ -740,7 +794,7 @@ impl LimitSwitchModal {
     fn render_limit_switch_providers(
         state: &LimitSwitchModalState,
         palette: &'static ThemePalette,
-        on_select: Option<&Rc<dyn Fn(LimitSwitchChoice, &mut Window, &mut App)>>,
+        on_select: Option<&SelectChoiceHandler>,
     ) -> Div {
         div()
             .w_full()
@@ -763,7 +817,7 @@ impl LimitSwitchModal {
         state: &LimitSwitchModalState,
         provider: &PickerProvider,
         palette: &'static ThemePalette,
-        on_select: Option<&Rc<dyn Fn(LimitSwitchChoice, &mut Window, &mut App)>>,
+        on_select: Option<&SelectChoiceHandler>,
     ) -> Div {
         div()
             .w_full()
@@ -804,7 +858,7 @@ impl LimitSwitchModal {
         state: &LimitSwitchModalState,
         provider: &PickerProvider,
         palette: &'static ThemePalette,
-        on_select: Option<&Rc<dyn Fn(LimitSwitchChoice, &mut Window, &mut App)>>,
+        on_select: Option<&SelectChoiceHandler>,
     ) -> Option<Div> {
         let model = resolve_selected_model(provider, state.selection.model.as_deref())?;
         if !provider.supports_effort || model.efforts.is_empty() {
@@ -841,7 +895,7 @@ impl LimitSwitchModal {
         choice: LimitSwitchChoice,
         label: String,
         palette: &'static ThemePalette,
-        on_select: Option<&Rc<dyn Fn(LimitSwitchChoice, &mut Window, &mut App)>>,
+        on_select: Option<&SelectChoiceHandler>,
     ) -> Stateful<Div> {
         let selected = choice.is_selected(&state.selection);
         let enabled = state.patch_gen.is_none();
@@ -1002,9 +1056,13 @@ mod tests {
                 current.patch_gen = Some(2);
             }
             assert!(!inbox.fail_patch("session-1", 1, "late failure"));
-            assert!(matches!(inbox.resolve_patch(&patch(1), true), LimitSwitchReply::Ignored));
+            assert!(matches!(
+                inbox.resolve_patch(&patch(1), true),
+                LimitSwitchReply::Ignored
+            ));
             if confirm {
-                let LimitSwitchReply::Confirmed(retry) = inbox.resolve_patch(&patch(2), true) else {
+                let LimitSwitchReply::Confirmed(retry) = inbox.resolve_patch(&patch(2), true)
+                else {
                     panic!("latest switch did not confirm");
                 };
                 assert_eq!(retry, third);
@@ -1026,11 +1084,19 @@ mod tests {
             let b = prompt("b", "b");
             let c = prompt("c", "c");
             let latest = prompt("session-1", "latest");
-            for queued in [b.clone(), prompt("session-1", "older"), c.clone(), latest.clone()] {
+            for queued in [
+                b.clone(),
+                prompt("session-1", "older"),
+                c.clone(),
+                latest.clone(),
+            ] {
                 assert!(inbox.receive(queued).is_none());
             }
             let reply = inbox.resolve_patch(&patch(1), matched);
-            assert!(matches!((matched, reply), (true, LimitSwitchReply::Superseded) | (false, LimitSwitchReply::Failed)));
+            assert!(matches!(
+                (matched, reply),
+                (true, LimitSwitchReply::Superseded) | (false, LimitSwitchReply::Failed)
+            ));
             assert_eq!(inbox.next(), Some(b));
             assert_eq!(inbox.next(), Some(latest));
             assert_eq!(inbox.next(), Some(c));
@@ -1050,7 +1116,8 @@ mod tests {
             provider("alternative", "live"),
             provider("another", "live"),
         ];
-        let state = LimitSwitchModalState::new(ProviderRegistry::default(), notice(), &providers).unwrap();
+        let state =
+            LimitSwitchModalState::new(ProviderRegistry::default(), notice(), &providers).unwrap();
         assert_eq!(state.limited_provider_name, "Provider primary");
         assert_eq!(state.alternatives, providers[3..]);
         assert_eq!(
@@ -1105,12 +1172,9 @@ mod tests {
         let mut alternative = provider("alternative", "live");
         alternative.models[0].efforts = vec!["low".into(), "medium".into()];
         alternative.models[0].default_effort = Some("medium".into());
-        let mut state = LimitSwitchModalState::new(
-            ProviderRegistry::default(),
-            notice(),
-            &[alternative],
-        )
-        .unwrap();
+        let mut state =
+            LimitSwitchModalState::new(ProviderRegistry::default(), notice(), &[alternative])
+                .unwrap();
 
         assert!(state.select(&LimitSwitchChoice::Model("first".into())));
         assert_eq!(state.selection.model.as_deref(), Some("first"));

@@ -1,89 +1,19 @@
-#![forbid(unsafe_code)]
-#![allow(dead_code, unused_imports)]
-
-#[path = "../src/features"]
-mod features {
-    pub mod workflows {
-        pub mod af_start_modal;
-        pub mod af_workflow_codec;
-        pub mod af_workflow_modal;
-        pub mod review_slots_panel;
-        pub mod workflow_modal;
-    }
-}
-#[path = "../src/add_account_modal.rs"]
-mod add_account_modal;
-#[path = "../src/add_bot_modal/mod.rs"]
-mod add_bot_modal;
-#[path = "../src/add_project_modal.rs"]
-mod add_project_modal;
-#[path = "../src/bot_avatars.rs"]
-mod bot_avatars;
-#[path = "../src/bot_import_views.rs"]
-mod bot_import_views;
-#[path = "../src/channels_ops_view.rs"]
-mod channels_ops_view;
-#[path = "../src/composer.rs"]
-mod composer;
-#[path = "../src/connect_wizard_modal.rs"]
-mod connect_wizard_modal;
-
-#[path = "../src/connections_pane.rs"]
-mod connections_pane;
-#[path = "../src/icons.rs"]
-mod icons;
-#[path = "../src/ime.rs"]
-mod ime;
-#[path = "../src/mcp_install_modal.rs"]
-mod mcp_install_modal;
-#[path = "../src/mcp_marketplace_pane.rs"]
-mod mcp_marketplace_pane;
-#[path = "../src/model_picker.rs"]
-mod model_picker;
-#[path = "../src/new_session_modal.rs"]
-mod new_session_modal;
-#[path = "../src/provider_accounts_view.rs"]
-mod provider_accounts_view;
-#[path = "../src/routine_modal.rs"]
-mod routine_modal;
-#[path = "../src/selectable_text.rs"]
-mod selectable_text;
-#[path = "../src/theme.rs"]
-mod theme;
-#[path = "../src/ui_components.rs"]
-mod ui_components;
-
-mod backend {
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum AddProjectSource {
-        LocalFolder(String),
-        GitClone(String),
-        CleanupV1AndAdd(String),
-    }
-}
-
-mod bots_pane {
-    pub type LayoutProbe = std::sync::Arc<
-        std::sync::Mutex<std::collections::BTreeMap<&'static str, gpui::Bounds<gpui::Pixels>>>,
-    >;
-}
-
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use desk_protocol::{
-    BotTemplateCategory, BotTemplateListing, HostDeploymentKind, McpCatalogEntry,
-    McpMarketplaceCategory, McpMarketplaceConfigField, McpMarketplaceHostCompat,
-    McpMarketplaceHostKind, McpMarketplacePreviewResponse, McpMarketplaceRequiredSecret,
-    McpMarketplaceRiskTier, McpMarketplaceTransport, McpMarketplaceTrustTier, McpServerSpec,
-    ProjectRemoveBlocker, ProjectRemoveErrorCode, WorkflowStepKind,
+    BotTemplateListing, HostDeploymentKind, McpCatalogEntry, McpMarketplaceCategory,
+    McpMarketplaceConfigField, McpMarketplaceHostCompat, McpMarketplaceHostKind,
+    McpMarketplacePreviewResponse, McpMarketplaceRequiredSecret, McpMarketplaceRiskTier,
+    McpMarketplaceTransport, McpMarketplaceTrustTier, McpServerSpec, ProjectRemoveBlocker,
+    ProjectRemoveErrorCode, WorkflowStepKind,
 };
 use gpui::{
     App, AppContext, Application, AvailableSpace, Bounds, Context, IntoElement, ParentElement,
     Pixels, Render, ScrollHandle, Styled, Window, WindowBounds, WindowOptions, canvas, div, point,
-    px, rgb, size,
+    px, size,
 };
 
 use crate::add_account_modal::AddAccountModal;
@@ -102,7 +32,8 @@ use crate::features::workflows::af_workflow_modal::{
 use crate::features::workflows::workflow_modal::{WorkflowModal, WorkflowTriggerChoice};
 use crate::mcp_install_modal::{McpInstallCallbacks, McpInstallModal, McpInstallStep};
 use crate::model_picker::{
-    ModelSelection, PickerModelOption, PickerProvider, render_model_picker_popover,
+    ModelPickerHandlers, ModelPickerPopover, ModelSelection, PickerModelOption, PickerProvider,
+    render_model_picker_popover,
 };
 use crate::new_session_modal::{NewSessionModal, ProjectOption};
 use crate::routine_modal::RoutineModal;
@@ -110,10 +41,9 @@ use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, dashed_unfilled_pill, kbd_chip, status_pill,
 };
 use crate::ui_components::{
-    BotCallDisplayKind, BotExecutionMode, BotMentionCandidate, UserMessageBubbleStyle,
-    render_block_scroll_viewport, render_bot_call_row, render_bot_mention_popup,
+    BotMentionCandidate, UserMessageBubbleStyle, render_block_scroll_viewport,
     render_bot_model_badge, render_centered_block_scroll_viewport, render_delete_blocker_banner,
-    render_modal_scrim, render_restart_recovery_card, render_user_message_bubble,
+    render_modal_scrim, render_user_message_bubble,
 };
 
 const WINDOW_SIZES: [(f32, f32); 4] = [
@@ -729,18 +659,24 @@ fn audit_model_picker(
         let card_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
         let cap = Rc::clone(&card_slot);
         let popover = render_model_picker_popover(
-            "audit-mp",
-            &providers,
-            Some(&sel),
-            Some("claude"),
-            false,
-            true,
-            palette,
-            trigger_bounds,
-            Arc::new(|_, _, _| {}),
-            Arc::new(|_, _, _| {}),
-            Arc::new(|_, _| {}),
-            Some(Arc::new(|_, _, _| {})),
+            ModelPickerPopover {
+                id_prefix: "audit-mp",
+                providers: &providers,
+                selection: Some(&sel),
+                active_tab_provider: Some("claude"),
+                lock_provider_for_session: false,
+                show_effort: true,
+                palette,
+                trigger_bounds,
+                auth_needed_providers: None,
+            },
+            ModelPickerHandlers {
+                on_switch_tab: Arc::new(|_, _, _| {}),
+                on_select: Arc::new(|_, _, _| {}),
+                on_close: Arc::new(|_, _| {}),
+                on_refresh: Some(Arc::new(|_, _, _| {})),
+                on_connect: None,
+            },
         );
         let mut root = div()
             .w(px(win_w))
@@ -1903,7 +1839,7 @@ impl Render for AuditRoot {
     }
 }
 
-fn main() {
+pub fn run() {
     Application::new().run(move |cx: &mut App| {
         let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(900.0), px(640.0)));
         if let Err(err) = cx.open_window(

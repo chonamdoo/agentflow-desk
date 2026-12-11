@@ -1,21 +1,3 @@
-#![forbid(unsafe_code)]
-#![allow(dead_code, unused_imports)]
-
-#[path = "../src/bot_avatars.rs"]
-mod bot_avatars;
-#[path = "../src/composer.rs"]
-mod composer;
-#[path = "../src/icons.rs"]
-mod icons;
-#[path = "../src/ime.rs"]
-mod ime;
-#[path = "../src/mobile_pairing_view.rs"]
-mod mobile_pairing_view;
-#[path = "../src/theme.rs"]
-mod theme;
-#[path = "../src/ui_components.rs"]
-mod ui_components;
-
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
@@ -32,8 +14,8 @@ use desk_protocol::{
     TailscaleServeState, TailscaleStatus, TailscaleVpnProbe,
 };
 use gpui::{
-    App, AppContext, Application, AvailableSpace, Bounds, Context, IntoElement, ParentElement,
-    Pixels, Render, Styled, Window, WindowBounds, WindowOptions, canvas, div, point, px, size,
+    App, AppContext, Application, AvailableSpace, Bounds, Context, IntoElement, Pixels, Render,
+    Styled, Window, WindowBounds, WindowOptions, canvas, point, px, size,
 };
 
 use crate::mobile_pairing_view::{
@@ -1358,7 +1340,7 @@ impl Render for ClickProbeRoot {
     }
 }
 
-fn main() {
+pub fn run() {
     Application::new().run(|cx: &mut App| {
         let remaining_windows = Rc::new(RefCell::new(VIEWPORTS.len() + 2));
         let all_failures = Rc::new(RefCell::new(Vec::new()));

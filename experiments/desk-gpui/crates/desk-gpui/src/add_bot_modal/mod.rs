@@ -611,12 +611,10 @@ impl ApprovalTier {
     }
 
     pub fn from_level(level: u8) -> Self {
-        match level {
-            0 => Self::AskEveryTime,
-            1 => Self::DraftOnly,
-            2 => Self::AllowListed,
-            _ => Self::AskDangerousOnly,
-        }
+        Self::ALL
+            .get(usize::from(level))
+            .copied()
+            .unwrap_or(Self::AskDangerousOnly)
     }
 }
 
@@ -10238,9 +10236,11 @@ mod tests {
 
     #[test]
     fn edit_instructions_state_applies_latest_template_prompt_when_outdated() {
-        let mut state = AddBotModalState::default();
-        state.mode = AddBotModalMode::EditInstructions;
-        state.editing_bot_id = Some("bot-redteam".to_string());
+        let mut state = AddBotModalState {
+            mode: AddBotModalMode::EditInstructions,
+            editing_bot_id: Some("bot-redteam".to_string()),
+            ..Default::default()
+        };
         state.set_editing_bot_identity(
             Some("redteam-verifier-2".to_string()),
             None,

@@ -1,157 +1,8 @@
-#![forbid(unsafe_code)]
-#![allow(dead_code, unused_imports)]
-
-#[path = "../src/agent_config_pane.rs"]
-mod agent_config_pane;
-#[path = "../src/automations_pane.rs"]
-mod automations_pane;
-#[path = "../src/banners.rs"]
-mod banners;
-#[path = "../src/bot_avatars.rs"]
-mod bot_avatars;
-#[path = "../src/bot_genui_skills_view.rs"]
-mod bot_genui_skills_view;
-#[path = "../src/bots_pane.rs"]
-mod bots_pane;
-#[path = "../src/channels_ops_view.rs"]
-mod channels_ops_view;
-#[path = "../src/cli.rs"]
-mod cli;
-#[path = "../src/composer.rs"]
-mod composer;
-#[path = "../src/connections_pane.rs"]
-mod connections_pane;
-#[path = "../src/diff_pane.rs"]
-mod diff_pane;
-#[path = "../src/evidence_decision_card.rs"]
-mod evidence_decision_card;
-#[path = "../src/factory_incidents_pane.rs"]
-mod factory_incidents_pane;
-#[path = "../src/genui_view.rs"]
-mod genui_view;
-#[path = "../src/health_studio.rs"]
-mod health_studio;
-#[path = "../src/icons.rs"]
-mod icons;
-#[path = "../src/ime.rs"]
-mod ime;
-#[path = "../src/inbox_pane.rs"]
-mod inbox_pane;
-#[path = "../src/mcp_marketplace_pane.rs"]
-mod mcp_marketplace_pane;
-#[path = "../src/media_preview.rs"]
-mod media_preview;
-#[path = "../src/mobile_pairing_view.rs"]
-mod mobile_pairing_view;
-#[path = "../src/model_picker.rs"]
-mod model_picker;
-#[path = "../src/provider_accounts_view.rs"]
-mod provider_accounts_view;
-#[path = "../src/features"]
-mod features {
-    pub mod qa;
-    pub mod workflows {
-        pub mod review_slots_panel;
-        pub mod workflow_progress;
-    }
-}
-#[path = "../src/remote_attach.rs"]
-mod remote_attach;
-#[path = "../src/reports_pane.rs"]
-mod reports_pane;
-#[path = "../src/schedule_pane.rs"]
-mod schedule_pane;
-#[path = "../src/selectable_text.rs"]
-mod selectable_text;
+use crate::bots_pane;
 #[path = "support/send_recovery_layout.rs"]
 mod send_recovery_layout;
-#[path = "../src/settings_pane.rs"]
-mod settings_pane;
-#[path = "../src/setup_view.rs"]
-mod setup_view;
-#[path = "../src/slash_commands.rs"]
-mod slash_commands;
-#[path = "../src/studios_think_pane.rs"]
-mod studios_think_pane;
-#[path = "../src/surface_state.rs"]
-mod surface_state;
-#[path = "../src/task_pane.rs"]
-mod task_pane;
-#[path = "../src/theme.rs"]
-mod theme;
-#[path = "../src/thread_pane.rs"]
-mod thread_pane;
-#[path = "../src/ui_components.rs"]
-mod ui_components;
-#[path = "../src/workbench_git_pane.rs"]
-mod workbench_git_pane;
 #[path = "support/workflow_progress_layout.rs"]
 mod workflow_progress_layout;
-#[path = "../src/working_card.rs"]
-mod working_card;
-
-mod backend {
-    #[derive(Debug, Clone)]
-    pub enum BackendMsg {
-        RemoteTunnelExited { reason: String },
-    }
-
-    #[derive(Debug, Default)]
-    pub struct BotChatSettings {
-        pub execution_mode: Option<String>,
-        pub instructions_md: Option<String>,
-    }
-
-    pub fn is_allowed_local_browser_url(raw: &str) -> bool {
-        let trimmed = raw.trim();
-        !trimmed.is_empty()
-            && (trimmed.starts_with("http://127.0.0.1:")
-                || trimmed.starts_with("http://localhost:"))
-    }
-}
-
-mod add_bot_modal {
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct PickerBotRunEntry {
-        pub title: String,
-        pub state_label: String,
-        pub running: bool,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct PickerBotMessageEntry {
-        pub preview: String,
-        pub timestamp_label: String,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct PickerBotEntry {
-        pub bot_id: String,
-        pub slug: String,
-        pub name: String,
-        pub role: String,
-        pub avatar_seed: Option<String>,
-        pub origin_template_id: Option<String>,
-        pub state: String,
-        pub autonomy_level: u8,
-        pub exec_host_id: Option<String>,
-        pub provider_badge: Option<String>,
-        pub active_runs: Vec<PickerBotRunEntry>,
-        pub last_message: Option<PickerBotMessageEntry>,
-    }
-
-    pub fn resolve_latest_template_instructions(
-        _slug: &str,
-        _origin_template_id: Option<&str>,
-        _display_name: &str,
-    ) -> Option<&'static str> {
-        None
-    }
-
-    pub fn is_legacy_or_empty_bot_instructions(_current: Option<&str>) -> bool {
-        false
-    }
-}
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -7102,7 +6953,7 @@ impl Render for AuditRoot {
     }
 }
 
-fn main() {
+pub fn run() {
     Application::new().run(|cx: &mut App| {
         let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
         if let Err(err) = cx.open_window(

@@ -13,10 +13,10 @@ use gpui::{
 
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::model_picker::{
-    ModelSelection, PickerProvider, READ_ONLY_UNSUPPORTED_BADGE_KO, READ_ONLY_UNSUPPORTED_INFO_KO,
-    format_picker_trigger_label, normalize_selection, render_model_picker_anchored_overlay,
-    render_model_picker_fallback_overlay, render_model_picker_popover_with_connect,
-    render_model_picker_trigger,
+    ModelPickerHandlers, ModelPickerPopover, ModelSelection, PickerProvider,
+    READ_ONLY_UNSUPPORTED_BADGE_KO, READ_ONLY_UNSUPPORTED_INFO_KO, format_picker_trigger_label,
+    normalize_selection, render_model_picker_anchored_overlay,
+    render_model_picker_fallback_overlay, render_model_picker_popover, render_model_picker_trigger,
 };
 use crate::provider_accounts_view::is_provider_in_disabled_list;
 use crate::theme::{
@@ -511,33 +511,37 @@ impl NewSessionModal {
                 Arc::new(move |pid, _, _| cb(pid));
             handler
         });
-        render_model_picker_popover_with_connect(
-            "new-session-model-popover",
-            &self.state.picker_providers,
-            current_sel.as_ref(),
-            self.model_picker_tab_provider.as_deref(),
-            false,
-            true,
-            palette,
-            self.model_picker_trigger_bounds.clone(),
-            Arc::new(move |pid, _, app| {
-                modal_for_tab.update(app, |this, cx| {
-                    this.switch_model_picker_tab(pid, cx);
-                });
-            }),
-            Arc::new(move |sel, _, app| {
-                modal_for_sel.update(app, |this, cx| {
-                    this.select_model_option(sel, cx);
-                });
-            }),
-            Arc::new(move |_, app| {
-                modal_for_close.update(app, |this, cx| {
-                    this.close_model_picker(cx);
-                });
-            }),
-            on_refresh,
-            on_connect,
-            Some(&self.auth_needed_providers),
+        render_model_picker_popover(
+            ModelPickerPopover {
+                id_prefix: "new-session-model-popover",
+                providers: &self.state.picker_providers,
+                selection: current_sel.as_ref(),
+                active_tab_provider: self.model_picker_tab_provider.as_deref(),
+                lock_provider_for_session: false,
+                show_effort: true,
+                palette,
+                trigger_bounds: self.model_picker_trigger_bounds.clone(),
+                auth_needed_providers: Some(&self.auth_needed_providers),
+            },
+            ModelPickerHandlers {
+                on_switch_tab: Arc::new(move |pid, _, app| {
+                    modal_for_tab.update(app, |this, cx| {
+                        this.switch_model_picker_tab(pid, cx);
+                    });
+                }),
+                on_select: Arc::new(move |sel, _, app| {
+                    modal_for_sel.update(app, |this, cx| {
+                        this.select_model_option(sel, cx);
+                    });
+                }),
+                on_close: Arc::new(move |_, app| {
+                    modal_for_close.update(app, |this, cx| {
+                        this.close_model_picker(cx);
+                    });
+                }),
+                on_refresh,
+                on_connect,
+            },
         )
     }
 

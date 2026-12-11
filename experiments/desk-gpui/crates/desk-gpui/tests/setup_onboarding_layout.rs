@@ -1,35 +1,6 @@
-#![forbid(unsafe_code)]
-#![allow(dead_code, unused_imports)]
-
-mod bots_pane {
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
-
-    use gpui::{Bounds, Pixels};
-
-    pub type LayoutProbe = Arc<Mutex<HashMap<&'static str, Bounds<Pixels>>>>;
-}
-
-#[path = "../src/bot_avatars.rs"]
-mod bot_avatars;
-#[path = "../src/composer.rs"]
-mod composer;
-#[path = "../src/icons.rs"]
-mod icons;
-#[path = "../src/ime.rs"]
-mod ime;
-#[path = "../src/provider_accounts_view.rs"]
-mod provider_accounts_view;
-#[path = "../src/setup_view.rs"]
-mod setup_view;
-#[path = "../src/theme.rs"]
-mod theme;
-#[path = "../src/ui_components.rs"]
-mod ui_components;
-
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use desk_protocol::{
     AccountLoginCommandResponse, BrokenExecutable, BrokenExecutableCode, ModelRefreshDto,
@@ -443,7 +414,7 @@ fn measure_setup_scene(window: &mut Window, cx: &mut App) -> Result<usize, Strin
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let palette = ThemePalette::for_mode(mode);
             for width in [420.0_f32, 520.0, 720.0, 1080.0, 1280.0] {
-                let probe: LayoutProbe = Arc::new(Mutex::new(HashMap::new()));
+                let probe: LayoutProbe = Arc::default();
                 let scroll = ScrollHandle::new();
                 let body = render_setup_body_observed(
                     &state,
@@ -772,7 +743,7 @@ fn measure_provider_login_box(window: &mut Window, cx: &mut App) -> Result<usize
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let palette = ThemePalette::for_mode(mode);
             for width in [360.0_f32, 420.0, 520.0, 1080.0] {
-                let probe: LayoutProbe = Arc::new(Mutex::new(HashMap::new()));
+                let probe: LayoutProbe = Arc::default();
                 let view = render_provider_accounts_settings_observed(
                     &state,
                     palette,
@@ -945,7 +916,7 @@ impl Render for ProbeRoot {
     }
 }
 
-fn main() {
+pub fn run() {
     Application::new().run(move |cx: &mut App| {
         let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(860.0)));
         if let Err(err) = cx.open_window(

@@ -11,10 +11,10 @@ pub(crate) enum FactoryCommand {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FactoryRequest {
+pub struct FactoryRequest {
     pub connection: u64,
     pub sequence: u64,
-    pub command: FactoryCommand,
+    pub(crate) command: FactoryCommand,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,7 +73,11 @@ impl StopSession {
             FactoryCommand::Stop => StopState::Stopping,
             FactoryCommand::Resume(_) => StopState::Resuming,
         };
-        Some(FactoryRequest { connection, sequence: self.sequence, command })
+        Some(FactoryRequest {
+            connection,
+            sequence: self.sequence,
+            command,
+        })
     }
 
     fn finish(&mut self, request: FactoryRequest, response: Option<KillSwitchResponse>) -> bool {
@@ -97,7 +101,11 @@ pub(crate) struct FactoryStopControl {
 
 impl FactoryStopControl {
     pub(crate) fn new(dispatch: impl Fn(FactoryRequest) -> bool + 'static) -> Self {
-        Self { session: StopSession::default(), dispatch: Box::new(dispatch), theme_mode: ThemeMode::Dark }
+        Self {
+            session: StopSession::default(),
+            dispatch: Box::new(dispatch),
+            theme_mode: ThemeMode::Dark,
+        }
     }
 
     pub(crate) fn bind(&mut self, connection: Option<u64>, cx: &mut Context<Self>) {
@@ -119,15 +127,27 @@ impl FactoryStopControl {
         }
     }
 
-    pub(crate) fn issue(&mut self, connection: u64, command: FactoryCommand, cx: &mut Context<Self>) {
-        let Some(request) = self.session.begin(connection, command) else { return };
+    pub(crate) fn issue(
+        &mut self,
+        connection: u64,
+        command: FactoryCommand,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(request) = self.session.begin(connection, command) else {
+            return;
+        };
         if !(self.dispatch)(request) {
             self.session.reset(None);
         }
         cx.notify();
     }
 
-    pub(crate) fn apply(&mut self, request: FactoryRequest, response: Option<KillSwitchResponse>, cx: &mut Context<Self>) {
+    pub(crate) fn apply(
+        &mut self,
+        request: FactoryRequest,
+        response: Option<KillSwitchResponse>,
+        cx: &mut Context<Self>,
+    ) {
         if self.session.finish(request, response) {
             cx.notify();
         }
@@ -145,26 +165,75 @@ impl FactoryStopControl {
             let (fg, bg, border) = if command == FactoryCommand::Stop {
                 danger_pill_colors(palette)
             } else {
-                (rgb(palette.fg), rgb(palette.surface_elevated), rgba(palette.line))
+                (
+                    rgb(palette.fg),
+                    rgb(palette.surface_elevated),
+                    rgba(palette.line),
+                )
             };
             let target = connection.filter(|_| state.allows(command));
-            div().id(id).flex_shrink_0().whitespace_nowrap().px(px(space::S2U)).py(px(space::S1U))
-                .rounded(px(radius::MD)).border_1().border_color(border).bg(bg).text_color(fg)
-                .font_weight(FontWeight::SEMIBOLD).text_size(px(type_scale::UI))
+            div()
+                .id(id)
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .px(px(space::S2U))
+                .py(px(space::S1U))
+                .rounded(px(radius::MD))
+                .border_1()
+                .border_color(border)
+                .bg(bg)
+                .text_color(fg)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(type_scale::UI))
                 .when(target.is_none(), |d| d.opacity(0.6))
-                .when_some(target, |d, generation| d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                    this.issue(generation, command, cx);
-                })))
+                .when_some(target, |d, generation| {
+                    d.cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.issue(generation, command, cx);
+                        }))
+                })
                 .child(label)
         };
-        div().max_w_full().min_w_0().flex().flex_wrap().items_center().gap(px(space::S2U))
-            .child(div().flex_shrink_0().whitespace_nowrap().text_size(px(type_scale::UI))
-                .text_color(rgb(palette.text_primary)).child(state.label()))
-            .child(button("factory-global-stop", "전체 정지", FactoryCommand::Stop))
-            .when(state == StopState::Unknown, |d| d.child(button("factory-global-read", "상태 확인", FactoryCommand::Read)))
-            .when_some(match state { StopState::On(revision) => Some(revision), _ => None }, |d, revision| {
-                d.child(button("factory-global-resume", "전체 정지 해제", FactoryCommand::Resume(revision)))
+        div()
+            .max_w_full()
+            .min_w(px(space::S8U))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_size(px(type_scale::UI))
+                    .text_color(rgb(palette.text_primary))
+                    .child(state.label()),
+            )
+            .child(button(
+                "factory-global-stop",
+                "전체 정지",
+                FactoryCommand::Stop,
+            ))
+            .when(state == StopState::Unknown, |d| {
+                d.child(button(
+                    "factory-global-read",
+                    "상태 확인",
+                    FactoryCommand::Read,
+                ))
             })
+            .when_some(
+                match state {
+                    StopState::On(revision) => Some(revision),
+                    _ => None,
+                },
+                |d, revision| {
+                    d.child(button(
+                        "factory-global-resume",
+                        "전체 정지 해제",
+                        FactoryCommand::Resume(revision),
+                    ))
+                },
+            )
     }
 }
 
@@ -179,7 +248,11 @@ mod tests {
     #[test]
     fn factory_stop_requires_current_confirmation_to_resume() {
         let on = |revision: u64| {
-            Some(super::KillSwitchResponse { ok: true, kill_switch: true, revision })
+            Some(super::KillSwitchResponse {
+                ok: true,
+                kill_switch: true,
+                revision,
+            })
         };
         let mut session = super::StopSession::default();
         session.reset(Some(4));
@@ -214,7 +287,11 @@ mod tests {
     #[test]
     fn factory_stop_invalidates_old_controls_and_replies_on_reconnect() {
         let on = |revision: u64| {
-            Some(super::KillSwitchResponse { ok: true, kill_switch: true, revision })
+            Some(super::KillSwitchResponse {
+                ok: true,
+                kill_switch: true,
+                revision,
+            })
         };
         let mut session = super::StopSession::default();
         session.reset(Some(9));
@@ -226,11 +303,19 @@ mod tests {
         session.reset(Some(10));
         assert!(!session.finish(read, on(8)));
         assert!(session.begin(9, super::FactoryCommand::Stop).is_none());
-        assert!(session.begin(10, super::FactoryCommand::Resume(8)).is_none());
+        assert!(
+            session
+                .begin(10, super::FactoryCommand::Resume(8))
+                .is_none()
+        );
         let new_read = session.begin(10, super::FactoryCommand::Read).unwrap();
         assert!(session.finish(
             new_read,
-            Some(super::KillSwitchResponse { ok: true, kill_switch: false, revision: 2 })
+            Some(super::KillSwitchResponse {
+                ok: true,
+                kill_switch: false,
+                revision: 2
+            })
         ));
         assert_eq!(session.state, super::StopState::Off);
     }

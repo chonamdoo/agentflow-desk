@@ -105,22 +105,22 @@ pub enum QaArtifactPreviewState {
     Error(String),
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use gpui::{Bounds, Pixels};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use std::cell::RefCell;
 
 pub(crate) type QaClickHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
 #[derive(Clone, Default)]
 struct RenderedClickRecorder {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     clicks: Rc<RefCell<HashMap<String, QaClickHandler>>>,
 }
 
 impl RenderedClickRecorder {
     fn clear(&self) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.clicks.borrow_mut().clear();
     }
 }
@@ -131,7 +131,7 @@ fn attach_rendered_click(
     _recorder: &RenderedClickRecorder,
     handler: QaClickHandler,
 ) -> Stateful<Div> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     _recorder
         .clicks
         .borrow_mut()
@@ -141,47 +141,47 @@ fn attach_rendered_click(
 
 #[derive(Clone, Default)]
 struct RenderedBoundsRecorder {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     bounds: Arc<Mutex<HashMap<String, Bounds<Pixels>>>>,
 }
 
 impl RenderedBoundsRecorder {
     fn clear(&self) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Ok(mut map) = self.bounds.lock() {
             map.clear();
         }
     }
 
     fn record_children(&self, _ids: Vec<String>, el: Div) -> Div {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             let map = Arc::clone(&self.bounds);
-            return el.on_children_prepainted(move |children, _, _| {
+            el.on_children_prepainted(move |children, _, _| {
                 if let Ok(mut guard) = map.lock() {
                     for (id, bounds) in _ids.iter().zip(children.iter().skip(1)) {
                         guard.insert(id.clone(), *bounds);
                     }
                 }
-            });
+            })
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         el
     }
 
     fn record_child_at(&self, _id: &'static str, _idx: usize, el: Div) -> Div {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             let map = Arc::clone(&self.bounds);
-            return el.on_children_prepainted(move |children, _, _| {
+            el.on_children_prepainted(move |children, _, _| {
                 if let Ok(mut guard) = map.lock()
                     && let Some(bounds) = children.get(_idx).copied()
                 {
                     guard.insert(_id.to_string(), bounds);
                 }
-            });
+            })
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         el
     }
 }
@@ -245,7 +245,7 @@ impl QaPane {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn rendered_bounds_snapshot(&self) -> HashMap<String, Bounds<Pixels>> {
         self.rendered_bounds
             .bounds
@@ -254,7 +254,7 @@ impl QaPane {
             .unwrap_or_default()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn rendered_click_if_in_bounds(
         &self,
         id: &str,
@@ -270,7 +270,7 @@ impl QaPane {
         self.rendered_clicks.clicks.borrow().get(id).cloned()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn artifact_preview_summary(&self) -> Option<String> {
         match self.artifact_preview.as_ref()? {
             QaArtifactPreviewState::Loading => Some("loading".to_string()),

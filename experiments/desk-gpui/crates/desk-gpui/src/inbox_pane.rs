@@ -2389,7 +2389,7 @@ mod tests {
         assert!(!busy_submit);
 
         selected.insert("needs_you:gone".to_string(), "오후 2시".to_string());
-        prune_selected_bot_question_options(&mut selected, &[card.clone()]);
+        prune_selected_bot_question_options(&mut selected, std::slice::from_ref(&card));
         assert_eq!(
             selected.get("needs_you:run_q1").map(String::as_str),
             Some("오전 9시")

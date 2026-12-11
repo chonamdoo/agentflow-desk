@@ -1,124 +1,4 @@
-#![forbid(unsafe_code)]
-
-#[path = "../src/banners.rs"]
-mod banners;
-#[path = "../src/bot_avatars.rs"]
-mod bot_avatars;
-#[path = "../src/bot_genui_skills_view.rs"]
-mod bot_genui_skills_view;
-#[path = "../src/bots_pane.rs"]
-mod bots_pane;
-#[path = "../src/channels_ops_view.rs"]
-mod channels_ops_view;
-#[path = "../src/cli.rs"]
-mod cli;
-#[path = "../src/composer.rs"]
-mod composer;
-#[path = "../src/connections_pane.rs"]
-mod connections_pane;
-#[path = "../src/evidence_decision_card.rs"]
-mod evidence_decision_card;
-#[path = "../src/genui_view.rs"]
-mod genui_view;
-#[path = "../src/icons.rs"]
-mod icons;
-#[path = "../src/ime.rs"]
-mod ime;
-#[path = "../src/inbox_pane.rs"]
-mod inbox_pane;
-#[path = "../src/media_preview.rs"]
-mod media_preview;
-#[path = "../src/model_picker.rs"]
-mod model_picker;
-#[path = "../src/features"]
-mod features {
-    pub mod qa;
-    pub mod workflows {
-        pub mod review_slots_panel;
-        pub mod workflow_progress;
-    }
-}
-#[path = "../src/remote_attach.rs"]
-mod remote_attach;
-#[path = "../src/selectable_text.rs"]
-mod selectable_text;
-#[path = "../src/slash_commands.rs"]
-mod slash_commands;
-#[path = "../src/surface_state.rs"]
-mod surface_state;
-#[path = "../src/task_pane.rs"]
-mod task_pane;
-#[path = "../src/theme.rs"]
-mod theme;
-#[path = "../src/thread_pane.rs"]
-mod thread_pane;
-#[path = "../src/ui_components.rs"]
-mod ui_components;
-#[path = "../src/working_card.rs"]
-mod working_card;
-
-mod backend {
-    #[derive(Debug, Clone)]
-    pub enum BackendMsg {
-        RemoteTunnelExited { reason: String },
-    }
-
-    #[derive(Debug, Default)]
-    pub struct BotChatSettings {
-        pub execution_mode: Option<String>,
-        pub instructions_md: Option<String>,
-    }
-
-    pub fn is_allowed_local_browser_url(raw: &str) -> bool {
-        let trimmed = raw.trim();
-        !trimmed.is_empty()
-            && (trimmed.starts_with("http://127.0.0.1:")
-                || trimmed.starts_with("http://localhost:"))
-    }
-}
-
-mod add_bot_modal {
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct PickerBotRunEntry {
-        pub title: String,
-        pub state_label: String,
-        pub running: bool,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct PickerBotMessageEntry {
-        pub preview: String,
-        pub timestamp_label: String,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct PickerBotEntry {
-        pub bot_id: String,
-        pub slug: String,
-        pub name: String,
-        pub role: String,
-        pub avatar_seed: Option<String>,
-        pub origin_template_id: Option<String>,
-        pub state: String,
-        pub autonomy_level: u8,
-        pub exec_host_id: Option<String>,
-        pub provider_badge: Option<String>,
-        pub active_runs: Vec<PickerBotRunEntry>,
-        pub last_message: Option<PickerBotMessageEntry>,
-    }
-
-    pub fn resolve_latest_template_instructions(
-        _slug: &str,
-        _origin_template_id: Option<&str>,
-        _display_name: &str,
-    ) -> Option<&'static str> {
-        None
-    }
-
-    pub fn is_legacy_or_empty_bot_instructions(_current: Option<&str>) -> bool {
-        false
-    }
-}
+use crate::bots_pane;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -682,7 +562,6 @@ fn verify_bots_composer_surface(
     let expected_input_left = px_f(card.origin.x) + 1.0 + space::S3_5U;
     let expected_input_right = right_of(card) - 1.0 - space::S3_5U;
     let empty_x = px_f(empty_caret.origin.x);
-    let baseline_y = px_f(empty_caret.origin.y);
     if (empty_x - expected_input_left).abs() > EPS {
         failures.push(format!(
             "{tag}/empty: wrapper inset mismatch empty_caret_x={empty_x:.2} expected={expected_input_left:.2} (card_left={:.2}, S3_5U={:.1}, PAD_X=0.0)",
@@ -927,7 +806,6 @@ fn verify_thread_composer_surface(
 
     let empty_caret = caret_bounds_thread(any_win, pane, cx);
     let empty_x = px_f(empty_caret.origin.x);
-    let baseline_y = px_f(empty_caret.origin.y);
     if (empty_x - input_left).abs() > EPS {
         failures.push(format!(
             "{tag}/empty: empty_caret_x={empty_x:.2} != input_left={input_left:.2} (THREAD_COMPOSER_PAD_X_PX=0.0)"
@@ -1345,7 +1223,7 @@ fn verify_thread_recovery_dismiss_persistence(
     );
 }
 
-fn main() {
+pub fn run() {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

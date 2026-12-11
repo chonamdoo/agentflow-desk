@@ -1,5 +1,5 @@
-use crate::ui_components::{BotExecutionMode, DEEP_DRILL_SLUG};
 pub use super::deep_drill_prompts::*;
+use crate::ui_components::{BotExecutionMode, DEEP_DRILL_SLUG};
 
 pub const DEEP_DRILL_DEFAULT_INSTRUCTIONS: &str = "주제와 무관하게 깊은 탐구와 자동 실행을 수행할 때 아래 4단계 분석 후 프롬프트를 재작성해 즉시 실행하세요.\n\nI want a deeper version of this task, not a bigger one. Before rewriting it: (1) say what a top professional in this field would do here that I'm not asking for; (2) name the rawest material they would start from instead of what has already been digested for me; (3) name the specific methods and tools they would use; (4) say what, other than you or me, would show the result is right. Then rewrite my prompt to ask for exactly that.\n\n반드시 <rewritten_prompt>...</rewritten_prompt> 태그 안에 실행 가능한 최종 프롬프트를 작성하세요.";
 
@@ -18,6 +18,7 @@ pub const MARKET_RESEARCH_PRESET_INDEX: usize = 10;
 
 pub const CODEBASE_GARDENER_SLUG: &str = "codebase-gardener";
 
+#[cfg(test)]
 pub const CODEBASE_GARDENER_PRESET_INDEX: usize = 18;
 
 pub const CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS: &str = concat!(
@@ -1120,7 +1121,11 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 35] = [
     },
     BotTemplateItem {
         id: "competitor_repo_watch",
-        aliases: &["competitor-repo-watch", "경쟁 레포 감시", "릴리스 diff 감시"],
+        aliases: &[
+            "competitor-repo-watch",
+            "경쟁 레포 감시",
+            "릴리스 diff 감시",
+        ],
         category: PickerCategory::PlanningDocs,
         title: "경쟁 레포 감시",
         role: "공개 저장소의 원시 릴리스·커밋 diff에서 도입 가치가 높은 패턴만 추출합니다.",
@@ -1161,7 +1166,11 @@ const ROOM_PRESET_TEMPLATE_INSTRUCTIONS: [(&str, &str, &str); 18] = [
         "UI 디자인 봇",
         UI_DESIGN_DEFAULT_INSTRUCTIONS,
     ),
-    ("spec-drafter", "스펙 초안 봇", ROOM_SPEC_DRAFTER_INSTRUCTIONS),
+    (
+        "spec-drafter",
+        "스펙 초안 봇",
+        ROOM_SPEC_DRAFTER_INSTRUCTIONS,
+    ),
     (
         "arch-security-critic",
         "아키텍처·보안 비평 봇",
@@ -1192,7 +1201,11 @@ const ROOM_PRESET_TEMPLATE_INSTRUCTIONS: [(&str, &str, &str); 18] = [
         "제품 전략(PM) 봇",
         ROOM_PRODUCT_STRATEGY_PM_INSTRUCTIONS,
     ),
-    ("qa-verifier", "QA 검증 봇", QA_VERIFIER_DEFAULT_INSTRUCTIONS),
+    (
+        "qa-verifier",
+        "QA 검증 봇",
+        QA_VERIFIER_DEFAULT_INSTRUCTIONS,
+    ),
     (
         "sec-ops-risk",
         "보안·운영 리스크 봇",
@@ -1271,10 +1284,7 @@ const LEGACY_ROOM_PRESET_DEFAULT_INSTRUCTIONS: [&str; 15] = [
 fn normalize_slug_token(raw: &str) -> String {
     let mut normalized = raw.trim().to_ascii_lowercase().replace('_', "-");
     while let Some((prefix, suffix)) = normalized.rsplit_once('-') {
-        if !prefix.is_empty()
-            && !suffix.is_empty()
-            && suffix.bytes().all(|b| b.is_ascii_digit())
-        {
+        if !prefix.is_empty() && !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
             normalized = prefix.to_string();
         } else {
             break;
@@ -1313,10 +1323,11 @@ fn match_template_by_slug_key(key: &str) -> Option<&'static str> {
     {
         return Some(tpl.default_instructions);
     }
-    if let Some(tpl) = BOT_TEMPLATES
-        .iter()
-        .find(|tpl| tpl.aliases.iter().any(|alias| normalize_slug_token(alias) == key))
-    {
+    if let Some(tpl) = BOT_TEMPLATES.iter().find(|tpl| {
+        tpl.aliases
+            .iter()
+            .any(|alias| normalize_slug_token(alias) == key)
+    }) {
         return Some(tpl.default_instructions);
     }
     None
@@ -1420,7 +1431,5 @@ pub fn is_legacy_or_empty_bot_instructions(current: Option<&str>) -> bool {
         || (trimmed.starts_with(
             "시니어 접근성·UX 비평가 기준으로 감상평 대신 측정 가능한 시각·조작·반응형 결함만 구체적으로 지적하세요.",
         ) && trimmed.contains("360px/768px/1280px"))
-        || LEGACY_ROOM_PRESET_DEFAULT_INSTRUCTIONS
-            .iter()
-            .any(|legacy| *legacy == trimmed)
+        || LEGACY_ROOM_PRESET_DEFAULT_INSTRUCTIONS.contains(&trimmed)
 }

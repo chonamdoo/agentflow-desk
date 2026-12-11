@@ -35,7 +35,7 @@ use crate::ui_components::{
 actions!(desk_reports, [ReportsPaste]);
 
 const REPORTS_MAX_WIDTH_PX: f32 = 1040.0;
-const DAILY_BAR_MAX_WIDTH_PX: f32 = 48.0;
+const DAILY_BAR_MAX_WIDTH_PX: f32 = space::S8U;
 const MS_PER_SECOND: i64 = 1_000;
 const TZ_OFFSET_CACHE_TTL: Duration = Duration::from_secs(60);
 
@@ -1597,7 +1597,7 @@ fn render_daily_bar_chart(
             .child(
                 div()
                     .w_full()
-                    .max_w(px(space::S8U))
+                    .max_w(px(DAILY_BAR_MAX_WIDTH_PX))
                     .h(px(h_px))
                     .rounded_t(px(space::legacy::PX3))
                     .bg(rgb(bar_color)),

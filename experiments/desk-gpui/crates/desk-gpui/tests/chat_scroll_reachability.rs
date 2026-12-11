@@ -1,23 +1,3 @@
-#![forbid(unsafe_code)]
-#![allow(dead_code, unused_imports)]
-
-#[path = "../src/bot_avatars.rs"]
-mod bot_avatars;
-#[path = "../src/composer.rs"]
-mod composer;
-#[path = "../src/icons.rs"]
-mod icons;
-#[path = "../src/ime.rs"]
-mod ime;
-#[path = "../src/media_preview.rs"]
-mod media_preview;
-#[path = "../src/selectable_text.rs"]
-mod selectable_text;
-#[path = "../src/theme.rs"]
-mod theme;
-#[path = "../src/ui_components.rs"]
-mod ui_components;
-
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -59,7 +39,11 @@ impl TempFixture {
         std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
 
         let specs = [
-            ("가상 기준안 (데스크톱)", "shot1-desktop.png", (640u32, 400u32)),
+            (
+                "가상 기준안 (데스크톱)",
+                "shot1-desktop.png",
+                (640u32, 400u32),
+            ),
             ("모바일 세로 시안", "shot2-mobile.png", (240u32, 480u32)),
             ("컴포넌트 정사각 카드", "shot3-square.png", (320u32, 320u32)),
             ("상단 헤더 와이드 배너", "shot4-wide.png", (720u32, 200u32)),
@@ -119,7 +103,6 @@ struct ScrollMeasured {
     cards: Vec<Bounds<Pixels>>,
     footer: Option<Bounds<Pixels>>,
     max_offset: gpui::Size<Pixels>,
-    offset_after: gpui::Point<Pixels>,
 }
 
 fn render_bots_runs_pass(
@@ -148,15 +131,14 @@ fn render_bots_runs_pass(
 
     let mut prose_container = div().w_full().min_w_0().flex().flex_col().gap(px(8.0));
     for (b_ix, para) in paragraphs.iter().enumerate() {
-        prose_container = prose_container.child(div().w_full().min_w_0().child(
-            SelectableText::new(
+        prose_container =
+            prose_container.child(div().w_full().min_w_0().child(SelectableText::new(
                 make_block_id(1, 1, b_ix),
                 StyledText::new(para.clone()),
                 selection.clone(),
                 focus_handle.clone(),
                 palette.mode,
-            ),
-        ));
+            )));
     }
 
     let footer = div()
@@ -199,17 +181,13 @@ fn render_bots_runs_pass(
         .flex_col()
         .gap(px(6.0))
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg))
-                        .child("딥 드릴"),
-                ),
+            div().flex().items_center().gap(px(8.0)).child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child("딥 드릴"),
+            ),
         )
         .child(
             div()
@@ -322,7 +300,13 @@ fn render_bots_runs_pass(
         .child(div().flex_shrink_0().w_full().h(px(60.0)).child("hero"))
         .child(div().flex_shrink_0().w_full().h(px(38.0)).child("safety"))
         .child(section)
-        .child(div().flex_shrink_0().w_full().h(px(140.0)).child("composer"))
+        .child(
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .h(px(140.0))
+                .child("composer"),
+        )
         .into_any_element();
 
     let available = size(
@@ -339,7 +323,6 @@ fn render_bots_runs_pass(
         cards: cards_slot.borrow().clone(),
         footer: *footer_slot.borrow(),
         max_offset: scroll_handle.max_offset(),
-        offset_after: scroll_handle.offset(),
     }
 }
 
@@ -460,9 +443,21 @@ fn render_room_feed_pass(
                 *viewport_cap.borrow_mut() = Some(mid);
             }
         })
-        .child(div().flex_shrink_0().w_full().h(px(60.0)).child("room-header"))
+        .child(
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .h(px(60.0))
+                .child("room-header"),
+        )
         .child(feed)
-        .child(div().flex_shrink_0().w_full().h(px(140.0)).child("room-composer"))
+        .child(
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .h(px(140.0))
+                .child("room-composer"),
+        )
         .into_any_element();
 
     let available = size(
@@ -479,7 +474,6 @@ fn render_room_feed_pass(
         cards: cards_slot.borrow().clone(),
         footer: *footer_slot.borrow(),
         max_offset: scroll_handle.max_offset(),
-        offset_after: scroll_handle.offset(),
     }
 }
 
@@ -598,26 +592,17 @@ fn render_thread_list_pass(
                 .child(footer),
         );
 
-        let row_el = div()
-            .w_full()
-            .px_6()
-            .flex()
-            .justify_center()
-            .child(
+        let row_el = div().w_full().px_6().flex().justify_center().child(
+            div().w_full().max_w(px(READING_MAX_W)).min_w_0().child(
                 div()
+                    .id(("thread-assistant", 1usize))
                     .w_full()
-                    .max_w(px(READING_MAX_W))
                     .min_w_0()
-                    .child(
-                        div()
-                            .id(("thread-assistant", 1usize))
-                            .w_full()
-                            .min_w_0()
-                            .max_w_full()
-                            .py_2p5()
-                            .child(content),
-                    ),
-            );
+                    .max_w_full()
+                    .py_2p5()
+                    .child(content),
+            ),
+        );
         div()
             .w_full()
             .pb(px(spacing::CHAT_TAIL_BREATHING_PX))
@@ -640,9 +625,21 @@ fn render_thread_list_pass(
                 *vp_cap.borrow_mut() = Some(mid);
             }
         })
-        .child(div().flex_shrink_0().w_full().h(px(56.0)).child("thread-header"))
+        .child(
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .h(px(56.0))
+                .child("thread-header"),
+        )
         .child(div().flex_1().w_full().min_h_0().child(list_el))
-        .child(div().flex_shrink_0().w_full().h(px(140.0)).child("thread-composer"))
+        .child(
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .h(px(140.0))
+                .child("thread-composer"),
+        )
         .into_any_element();
 
     let available = size(
@@ -727,7 +724,9 @@ fn verify_scroll_surface(
     );
 
     if max_off <= 0.0 {
-        failures.push(format!("{label}/{theme_name}@{win_w}x{win_h}: max_offset <= 0"));
+        failures.push(format!(
+            "{label}/{theme_name}@{win_w}x{win_h}: max_offset <= 0"
+        ));
     }
     if p2.cards.len() != 5 {
         failures.push(format!(
@@ -907,7 +906,9 @@ fn run_all_checks(window: &mut Window, cx: &mut App, fixture: &TempFixture) -> V
                 tp2.cards.len()
             );
             if tmax <= 0.0 {
-                failures.push(format!("THRD/{theme_name}@{win_w}x{win_h}: max_offset <= 0"));
+                failures.push(format!(
+                    "THRD/{theme_name}@{win_w}x{win_h}: max_offset <= 0"
+                ));
             }
             if tp2.cards.len() != 5 {
                 failures.push(format!(
@@ -971,7 +972,7 @@ impl Render for ProbeRoot {
     }
 }
 
-fn main() {
+pub fn run() {
     let fixture = match TempFixture::create() {
         Ok(f) => f,
         Err(err) => {

@@ -50,7 +50,7 @@ impl BenchTracker {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(output_path: Option<PathBuf>, marker_needle: Option<String>) -> Self {
         Self::start_from(Instant::now(), output_path, marker_needle)
     }
@@ -139,8 +139,7 @@ impl BenchTracker {
         let found = if text.contains(&self.marker_needle) {
             true
         } else if !self.marker_tail.is_empty() {
-            let mut joined =
-                String::with_capacity(self.marker_tail.len() + text.len());
+            let mut joined = String::with_capacity(self.marker_tail.len() + text.len());
             joined.push_str(&self.marker_tail);
             joined.push_str(text);
             joined.contains(&self.marker_needle)
@@ -152,8 +151,7 @@ impl BenchTracker {
         if keep == 0 || found {
             self.marker_tail.clear();
         } else {
-            let mut combined =
-                String::with_capacity(self.marker_tail.len() + text.len());
+            let mut combined = String::with_capacity(self.marker_tail.len() + text.len());
             combined.push_str(&self.marker_tail);
             combined.push_str(text);
             let tail_start = combined
@@ -236,10 +234,8 @@ mod tests {
 
     #[test]
     fn flushes_marker_when_seen_on_later_or_split_output_chunk() {
-        let dir = std::env::temp_dir().join(format!(
-            "desk-gpui-bench-split-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("desk-gpui-bench-split-{}", std::process::id()));
         let path = dir.join("report.json");
         let mut tracker = BenchTracker::new(Some(path.clone()), None);
 

@@ -5,8 +5,8 @@ use gpui::{Bounds, IntoElement, ParentElement, Pixels, Styled, div, px, rgb};
 use super::{gallery_entries, sv};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::model_picker::{
-    ModelSelection, PickerModelOption, PickerProvider, format_picker_trigger_label,
-    render_model_picker_popover_with_connect, render_model_picker_trigger,
+    ModelPickerHandlers, ModelPickerPopover, ModelSelection, PickerModelOption, PickerProvider,
+    format_picker_trigger_label, render_model_picker_popover, render_model_picker_trigger,
 };
 use crate::theme::{ThemePalette, space};
 
@@ -71,21 +71,25 @@ fn render_picker(
                 trigger_bounds.clone(),
                 |_, _, _| {},
             ))
-            .child(render_model_picker_popover_with_connect(
-                "gallery-model-popover",
-                &providers,
-                selection.as_ref(),
-                active_tab.as_deref(),
-                locked,
-                true,
-                palette,
-                trigger_bounds.clone(),
-                Arc::new(|_, _, _| {}),
-                Arc::new(|_, _, _| {}),
-                Arc::new(|_, _| {}),
-                on_refresh,
-                Some(Arc::new(|_, _, _| {})),
-                None,
+            .child(render_model_picker_popover(
+                ModelPickerPopover {
+                    id_prefix: "gallery-model-popover",
+                    providers: &providers,
+                    selection: selection.as_ref(),
+                    active_tab_provider: active_tab.as_deref(),
+                    lock_provider_for_session: locked,
+                    show_effort: true,
+                    palette,
+                    trigger_bounds: trigger_bounds.clone(),
+                    auth_needed_providers: None,
+                },
+                ModelPickerHandlers {
+                    on_switch_tab: Arc::new(|_, _, _| {}),
+                    on_select: Arc::new(|_, _, _| {}),
+                    on_close: Arc::new(|_, _| {}),
+                    on_refresh,
+                    on_connect: Some(Arc::new(|_, _, _| {})),
+                },
             ))
             .into_any_element()
     })

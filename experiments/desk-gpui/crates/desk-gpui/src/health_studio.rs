@@ -431,23 +431,28 @@ pub fn filter_bots(bots: &[BotHealthEntryDto], filter: BotHealthFilter) -> Vec<&
         .collect()
 }
 
-pub fn build_hill_climb_request(
-    skill_id_raw: &str,
-    skill_path_raw: &str,
-    benchmark_path_raw: &str,
-    seal_path_raw: &str,
-    traces_path_raw: &str,
-    candidates_raw: &str,
+struct HillClimbInputs<'a> {
+    skill_id: &'a str,
+    skill_path: &'a str,
+    benchmark_path: &'a str,
+    seal_path: &'a str,
+    traces_path: &'a str,
+    candidates: &'a str,
+}
+
+fn build_hill_climb_request(
+    inputs: HillClimbInputs<'_>,
     max_rounds: u32,
     hard_cap: u32,
 ) -> Result<StartHillClimbRequest, &'static str> {
     let cap = hard_cap.clamp(1, HEALTH_STUDIO_MAX_HILL_ROUNDS);
-    let skill_id = skill_id_raw.trim();
-    let skill_path = skill_path_raw.trim();
-    let benchmark_path = benchmark_path_raw.trim();
-    let seal_path = seal_path_raw.trim();
-    let traces_path = traces_path_raw.trim();
-    let candidate_paths: Vec<String> = candidates_raw
+    let skill_id = inputs.skill_id.trim();
+    let skill_path = inputs.skill_path.trim();
+    let benchmark_path = inputs.benchmark_path.trim();
+    let seal_path = inputs.seal_path.trim();
+    let traces_path = inputs.traces_path.trim();
+    let candidate_paths: Vec<String> = inputs
+        .candidates
         .split(['\n', '\r', ','])
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -766,12 +771,14 @@ impl HealthStudioPane {
         }
         let cap = self.effective_hill_cap();
         let req = match build_hill_climb_request(
-            self.hill_skill_id.read(cx).text(),
-            self.hill_skill_path.read(cx).text(),
-            self.hill_benchmark_path.read(cx).text(),
-            self.hill_seal_path.read(cx).text(),
-            self.hill_traces_path.read(cx).text(),
-            self.hill_candidates.read(cx).text(),
+            HillClimbInputs {
+                skill_id: self.hill_skill_id.read(cx).text(),
+                skill_path: self.hill_skill_path.read(cx).text(),
+                benchmark_path: self.hill_benchmark_path.read(cx).text(),
+                seal_path: self.hill_seal_path.read(cx).text(),
+                traces_path: self.hill_traces_path.read(cx).text(),
+                candidates: self.hill_candidates.read(cx).text(),
+            },
             self.hill_max_rounds,
             cap,
         ) {
@@ -2647,20 +2654,20 @@ impl Render for HealthStudioPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.is_capability_available(CapabilityId::OncallRepro) {
             let req_gen = self.latest_request_gen;
-            if self.repro_loaded_for_gen != Some(req_gen) {
-                if let Some((client, _)) = self.backend_client_and_runtime() {
-                    self.repro_loaded_for_gen = Some(req_gen);
-                    self.spawn_repro_task(
-                        cx,
-                        async move {
-                            client
-                                .get_oncall_repro_runs(50)
-                                .await
-                                .map_err(|e| e.to_string())
-                        },
-                        move |view, result, cx| view.apply_repro_runs(req_gen, result, cx),
-                    );
-                }
+            if self.repro_loaded_for_gen != Some(req_gen)
+                && let Some((client, _)) = self.backend_client_and_runtime()
+            {
+                self.repro_loaded_for_gen = Some(req_gen);
+                self.spawn_repro_task(
+                    cx,
+                    async move {
+                        client
+                            .get_oncall_repro_runs(50)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    move |view, result, cx| view.apply_repro_runs(req_gen, result, cx),
+                );
             }
         }
         let palette = ThemePalette::for_mode(self.theme_mode);
@@ -3219,27 +3226,65 @@ mod tests {
 
     #[test]
     fn build_hill_climb_request_validates_inputs_and_clamps_rounds() {
-        assert!(build_hill_climb_request("   ", "", "", "", "", "", 3, 3).is_err());
         assert!(
             build_hill_climb_request(
-                "",
-                "skill-eval-loop/inputs/base/SKILL.md",
-                "   ",
-                "",
-                "",
-                "",
+                HillClimbInputs {
+                    skill_id: "   ",
+                    skill_path: "",
+                    benchmark_path: "",
+                    seal_path: "",
+                    traces_path: "",
+                    candidates: "",
+                },
+                3,
+                3
+            )
+            .is_err()
+        );
+        assert!(
+            build_hill_climb_request(
+                HillClimbInputs {
+                    skill_id: "",
+                    skill_path: "skill-eval-loop/inputs/base/SKILL.md",
+                    benchmark_path: "   ",
+                    seal_path: "",
+                    traces_path: "",
+                    candidates: "",
+                },
                 2,
                 3
             )
             .is_err()
         );
         assert!(
-            build_hill_climb_request("ops-audit", "", "", "", "", "a.md, b.md, c.md, d.md", 3, 3)
-                .is_err()
+            build_hill_climb_request(
+                HillClimbInputs {
+                    skill_id: "ops-audit",
+                    skill_path: "",
+                    benchmark_path: "",
+                    seal_path: "",
+                    traces_path: "",
+                    candidates: "a.md, b.md, c.md, d.md",
+                },
+                3,
+                3
+            )
+            .is_err()
         );
 
-        let id_only = build_hill_climb_request(" ops-audit ", "", "", "", "", "", 9, 3)
-            .expect("skill_id only should succeed");
+        let id_only = build_hill_climb_request(
+            HillClimbInputs {
+                skill_id: " ops-audit ",
+                skill_path: "",
+                benchmark_path: "",
+                seal_path: "",
+                traces_path: "",
+                candidates: "",
+            },
+            9,
+            3,
+        )
+        .expect("skill_id only should succeed");
         assert_eq!(id_only.skill_id.as_deref(), Some("ops-audit"));
         assert_eq!(id_only.skill_path, None);
         assert_eq!(id_only.benchmark_path, None);
@@ -3247,12 +3292,14 @@ mod tests {
         assert!(id_only.candidate_paths.is_empty());
 
         let full = build_hill_climb_request(
-            "",
-            " base/SKILL.md ",
-            " bench.json ",
-            " bench.seal.json ",
-            " traces.json ",
-            "c1/SKILL.md, c2/SKILL.md\n",
+            HillClimbInputs {
+                skill_id: "",
+                skill_path: " base/SKILL.md ",
+                benchmark_path: " bench.json ",
+                seal_path: " bench.seal.json ",
+                traces_path: " traces.json ",
+                candidates: "c1/SKILL.md, c2/SKILL.md\n",
+            },
             0,
             2,
         )

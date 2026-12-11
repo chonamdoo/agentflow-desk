@@ -96,10 +96,14 @@ if [ -z "$BASE_GPUI_TREE_HASH" ]; then
   exit 1
 fi
 BASE_PROTOCOL_TREE_HASH="none"
+BASE_POLICY_TREE_HASH=none
 if [ "$(git -C "$ROOT" cat-file -t "${BASE_SHA}:server-rs/crates/af-protocol" 2>/dev/null || true)" = "tree" ]; then
   BASE_PROTOCOL_TREE_HASH=$(git -C "$ROOT" rev-parse --verify "${BASE_SHA}:server-rs/crates/af-protocol")
 fi
-BASE_TREE_HASH="${BASE_GPUI_TREE_HASH}-${BASE_PROTOCOL_TREE_HASH}"
+if [ "$(git -C "$ROOT" cat-file -t "${BASE_SHA}:server-rs/crates/af-policy" 2>/dev/null || true)" = "tree" ]; then
+  BASE_POLICY_TREE_HASH=$(git -C "$ROOT" rev-parse --verify "${BASE_SHA}:server-rs/crates/af-policy")
+fi
+BASE_TREE_HASH="${BASE_GPUI_TREE_HASH}-${BASE_PROTOCOL_TREE_HASH}-${BASE_POLICY_TREE_HASH}"
 BASE_PATCH_BLOB=$(git -C "$ROOT" rev-parse --verify "${BASE_SHA}:tools/gallery/gpui-observe.patch" 2>/dev/null || true)
 if [ -z "$BASE_PATCH_BLOB" ]; then
   echo "gallery-gate: FAIL baseline commit $BASE_SHA predates tools/gallery/gpui-observe.patch" >&2
@@ -112,12 +116,12 @@ if [ -z "$BASE_APPLY_BLOB" ]; then
 fi
 
 HEAD_DIRTY=0
-if [ -n "$(git -C "$ROOT" status --porcelain -- experiments/desk-gpui server-rs/crates/af-protocol tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh 2>/dev/null)" ]; then
+if [ -n "$(git -C "$ROOT" status --porcelain -- experiments/desk-gpui server-rs/crates/af-protocol server-rs/crates/af-policy tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh 2>/dev/null)" ]; then
   HEAD_DIRTY=1
 fi
 BASE_EQUALS_WORKTREE=0
-if git -C "$ROOT" diff --quiet "$BASE_SHA" -- experiments/desk-gpui server-rs/crates/af-protocol tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh 2>/dev/null \
-  && [ -z "$(git -C "$ROOT" ls-files --others --exclude-standard -- experiments/desk-gpui server-rs/crates/af-protocol tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh 2>/dev/null)" ]; then
+if git -C "$ROOT" diff --quiet "$BASE_SHA" -- experiments/desk-gpui server-rs/crates/af-protocol server-rs/crates/af-policy tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh 2>/dev/null \
+  && [ -z "$(git -C "$ROOT" ls-files --others --exclude-standard -- experiments/desk-gpui server-rs/crates/af-protocol server-rs/crates/af-policy tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh 2>/dev/null)" ]; then
   BASE_EQUALS_WORKTREE=1
 fi
 
@@ -186,8 +190,9 @@ clean_structured_copy_root() {
       if [ -e "$_root/server-rs/crates" ] && [ ! -d "$_root/server-rs/crates" ]; then
         rm -rf "$_root/server-rs/crates"
       elif [ -d "$_root/server-rs/crates" ]; then
-        find "$_root/server-rs/crates" -mindepth 1 -maxdepth 1 ! -name af-protocol -exec rm -rf {} +
+        find "$_root/server-rs/crates" -mindepth 1 -maxdepth 1 ! -name af-protocol ! -name af-policy -exec rm -rf {} +
         [ -e "$_root/server-rs/crates/af-protocol" ] && [ ! -d "$_root/server-rs/crates/af-protocol" ] && rm -rf "$_root/server-rs/crates/af-protocol"
+        [ -e "$_root/server-rs/crates/af-policy" ] && [ ! -d "$_root/server-rs/crates/af-policy" ] && rm -rf "$_root/server-rs/crates/af-policy"
       fi
     fi
   fi
@@ -200,19 +205,27 @@ sync_structured_copy() {
   _dst_gpui="$_dst_root/experiments/desk-gpui"
   _src_protocol="$_src_root/server-rs/crates/af-protocol"
   _dst_protocol="$_dst_root/server-rs/crates/af-protocol"
+  _src_policy="$_src_root/server-rs/crates/af-policy"
+  _dst_policy="$_dst_root/server-rs/crates/af-policy"
   clean_structured_copy_root "$_dst_root"
   mkdir -p "$_dst_gpui"
   rsync -rlpc --delete --exclude 'target/' "$_src_root/experiments/desk-gpui/" "$_dst_gpui/" >> "$_log_file" 2>&1 || return 1
   if [ -d "$_src_protocol" ]; then
     mkdir -p "$_dst_protocol"
     rsync -rlpc --delete --exclude 'target/' "$_src_protocol/" "$_dst_protocol/" >> "$_log_file" 2>&1 || return 1
+    if [ -d "$_src_policy" ]; then
+      mkdir -p "$_dst_policy"
+      rsync -rlpc --delete --exclude 'target/' "$_src_policy/" "$_dst_policy/" >> "$_log_file" 2>&1 || return 1
+    fi
   else
     rm -rf "$_dst_root/server-rs"
   fi
 }
 
 extract_baseline_copy() {
-  if [ "$BASE_PROTOCOL_TREE_HASH" != "none" ]; then
+  if [ "$BASE_PROTOCOL_TREE_HASH" != "none" ] && [ "$BASE_POLICY_TREE_HASH" != "none" ]; then
+    git -C "$ROOT" archive --format=tar "$BASE_SHA" experiments/desk-gpui server-rs/crates/af-protocol server-rs/crates/af-policy > "$OUT/base.tar" 2>> "$OUT/base-archive.log" || return 1
+  elif [ "$BASE_PROTOCOL_TREE_HASH" != "none" ]; then
     git -C "$ROOT" archive --format=tar "$BASE_SHA" experiments/desk-gpui server-rs/crates/af-protocol > "$OUT/base.tar" 2>> "$OUT/base-archive.log" || return 1
   else
     git -C "$ROOT" archive --format=tar "$BASE_SHA" experiments/desk-gpui > "$OUT/base.tar" 2>> "$OUT/base-archive.log" || return 1

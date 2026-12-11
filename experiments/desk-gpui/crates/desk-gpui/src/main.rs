@@ -5,10 +5,7 @@ pub(crate) mod add_bot_modal;
 pub(crate) mod add_project_modal;
 pub(crate) mod agent_config_pane;
 pub(crate) mod automations_pane;
-#[cfg(not(test))]
 mod backend;
-#[cfg(test)]
-pub(crate) mod backend;
 pub(crate) mod banners;
 #[allow(dead_code)]
 pub(crate) mod bench;
@@ -52,6 +49,9 @@ mod realtime_sync_regressions;
 pub(crate) mod remote_attach;
 pub(crate) mod reports_pane;
 pub(crate) mod routine_modal;
+#[cfg(feature = "test-support")]
+#[path = "../tests/scenarios/mod.rs"]
+pub mod scenarios;
 pub(crate) mod schedule_pane;
 pub(crate) mod selectable_text;
 pub(crate) mod server_host;
@@ -60,14 +60,11 @@ pub(crate) mod setup_view;
 pub(crate) mod studios_think_pane;
 pub(crate) mod surface_state;
 pub(crate) mod task_pane;
-#[cfg(test)]
-pub(crate) mod test_server_bin;
+#[cfg(any(test, feature = "test-support"))]
+mod test_server_bin;
 pub(crate) mod theme;
 pub(crate) mod thread_pane;
-#[cfg(not(test))]
 mod ui_components;
-#[cfg(test)]
-pub(crate) mod ui_components;
 pub(crate) mod workbench_git_pane;
 pub(crate) mod working_card;
 
@@ -2147,7 +2144,7 @@ pub struct DeskApp {
     is_standalone_server: bool,
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-support")]
 pub(crate) struct QaPaneObservation {
     pub(crate) selected_request_id: Option<String>,
     pub(crate) selected_commit_sha: Option<String>,
@@ -2351,7 +2348,7 @@ impl DeskApp {
         cx.notify();
     }
 
-    #[cfg(test)]
+    #[cfg(feature = "test-support")]
     pub(crate) fn qa_pane_observation(&self, cx: &App) -> QaPaneObservation {
         let pane = self.qa_pane.read(cx);
         let selected_req = pane
@@ -2367,7 +2364,7 @@ impl DeskApp {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(feature = "test-support")]
     pub(crate) fn trigger_rendered_qa_click(
         app: &Entity<Self>,
         id: &str,
@@ -5945,7 +5942,7 @@ impl DeskApp {
                 .update(cx, |m, _| m.state.set_registry(Default::default()));
             cx.notify();
         }
-        if msg.from_previous_quota_connection(generation)
+        if msg.is_from_previous_quota_connection(generation)
             || self.backend.superseded_quota_request(&msg)
         {
             return;
@@ -16383,11 +16380,13 @@ pub(crate) fn workspace_empty_shortcut_rows(
     rows
 }
 
+type WorkspaceAction = Arc<dyn Fn(&mut Window, &mut App)>;
+
 pub(crate) fn render_workspace_empty_surface(
     has_projects: bool,
     palette: &'static ThemePalette,
-    on_add_project: Option<Arc<dyn Fn(&mut Window, &mut App)>>,
-    on_new_task: Option<Arc<dyn Fn(&mut Window, &mut App)>>,
+    on_add_project: Option<WorkspaceAction>,
+    on_new_task: Option<WorkspaceAction>,
 ) -> gpui::Div {
     let subtitle = workspace_empty_subtitle(has_projects);
 
@@ -17321,7 +17320,7 @@ fn current_hms() -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
-pub fn main() -> Result<()> {
+pub fn run() -> Result<()> {
     #[cfg(feature = "gallery")]
     if let Some(code) = gallery::dispatch(&std::env::args().skip(1).collect::<Vec<_>>()) {
         std::process::exit(code);

@@ -1,13 +1,3 @@
-#![forbid(unsafe_code)]
-#![allow(dead_code, unused_imports)]
-
-#[path = "../src/icons.rs"]
-mod icons;
-#[path = "../src/media_preview.rs"]
-mod media_preview;
-#[path = "../src/theme.rs"]
-mod theme;
-
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -55,10 +45,26 @@ impl TempFixture {
         std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
 
         let specs = [
-            ("가상 기준안 (데스크톱)", "shot1-desktop.png", Some((640u32, 400u32))),
-            ("모바일 세로 시안", "shot2-mobile.png", Some((240u32, 480u32))),
-            ("컴포넌트 정사각 카드", "shot3-square.png", Some((320u32, 320u32))),
-            ("상단 헤더 와이드 배너", "shot4-wide.png", Some((720u32, 200u32))),
+            (
+                "가상 기준안 (데스크톱)",
+                "shot1-desktop.png",
+                Some((640u32, 400u32)),
+            ),
+            (
+                "모바일 세로 시안",
+                "shot2-mobile.png",
+                Some((240u32, 480u32)),
+            ),
+            (
+                "컴포넌트 정사각 카드",
+                "shot3-square.png",
+                Some((320u32, 320u32)),
+            ),
+            (
+                "상단 헤더 와이드 배너",
+                "shot4-wide.png",
+                Some((720u32, 200u32)),
+            ),
             ("누락된 시안 폴백 확인", "shot5-missing.png", None),
         ];
 
@@ -520,7 +526,7 @@ impl Render for ProbeRoot {
     }
 }
 
-fn main() {
+pub fn run() {
     let fixture = match TempFixture::create() {
         Ok(f) => f,
         Err(err) => {
