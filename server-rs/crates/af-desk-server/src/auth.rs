@@ -1023,6 +1023,8 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         || matches_path_prefix(path, "/api/secrets")
         || matches_path_prefix(path, "/api/shutdown")
         || matches_path_prefix(path, "/api/files")
+        || matches_path_prefix(path, "/api/agent-config")
+        || (path.starts_with("/api/sessions/") && path.ends_with("/agent-config/loaded"))
         || matches_path_prefix(path, "/api/directories")
         || matches_path_prefix(path, "/api/fs")
         || matches_path_prefix(path, "/api/skills/sync/trust-key")
@@ -2014,6 +2016,42 @@ mod cds_denied_path_tests {
                 assert!(
                     is_cds_denied_path(&method, path, scope),
                     "cds scope {scope} must deny {method} {path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn issue_677_agent_config_denied_for_mobile_and_allowed_for_ssh_attach() {
+        let paths = [
+            "/api/agent-config",
+            "/api/agent-config/files",
+            "/api/agent-config/file",
+            "/api/agent-config/mcp",
+            "/api/agent-config/hooks",
+            "/api/agent-config/skills",
+            "/api/agent-config/diff",
+            "/api/agent-config/sync-cli",
+            "/api/sessions/sess-1/agent-config/loaded",
+        ];
+        let methods = [Method::GET, Method::POST, Method::PUT, Method::DELETE];
+
+        for scope in ["mobile:standard", "mobile:readonly", "qa:node"] {
+            for method in &methods {
+                for path in paths {
+                    assert!(
+                        is_cds_denied_path(method, path, scope),
+                        "cds scope {scope} must deny {method} {path}"
+                    );
+                }
+            }
+        }
+
+        for method in &methods {
+            for path in paths {
+                assert!(
+                    !is_ssh_attach_denied_path(method, path),
+                    "ssh-attach must keep allowing {method} {path} for remote GPUI AgentConfigPane"
                 );
             }
         }

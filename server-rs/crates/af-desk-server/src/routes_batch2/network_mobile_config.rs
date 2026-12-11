@@ -1453,6 +1453,26 @@ async fn resolve_agentflow_config_target(
             ctx.skip_csp,
         ));
     }
+    if !is_write
+        && resolved_target.components().any(|comp| {
+            matches!(
+                comp,
+                Component::Normal(seg)
+                    if matches!(
+                        seg.to_string_lossy().to_lowercase().as_str(),
+                        ".git" | ".ssh" | ".aws"
+                    )
+            )
+        })
+    {
+        return Err(json_error_opts(
+            StatusCode::FORBIDDEN,
+            "forbidden_file",
+            forbidden_msg,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
 
     Ok(ResolvedAgentConfigTarget {
         root_name: "agentflow".to_string(),
@@ -1721,9 +1741,7 @@ fn is_forbidden_read_resolved_target(resolved: &Path, data_dir: &Path) -> bool {
     {
         return true;
     }
-    resolved
-        .file_name()
-        .is_some_and(|name| is_forbidden_config_relative_path(Path::new(name)))
+    is_forbidden_config_relative_path(resolved)
 }
 
 fn ensure_non_symlink_dir(dir: &Path) -> Result<(), String> {

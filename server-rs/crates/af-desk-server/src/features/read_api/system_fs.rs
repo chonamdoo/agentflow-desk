@@ -30,7 +30,7 @@ use crate::setup_status::{SetupProbeEnv, find_executable};
 
 const MAX_DIR_ENTRIES: usize = 2_000;
 const MAX_CONFIG_READ_BYTES: u64 = 2 * 1024 * 1024;
-const FORBIDDEN_READ_CONFIG_DIR_SEGMENTS: &[&str] = &[".agent-flow", ".ssh", ".aws"];
+const FORBIDDEN_READ_CONFIG_DIR_SEGMENTS: &[&str] = &[".git", ".agent-flow", ".ssh", ".aws"];
 
 pub(crate) fn resolve_path_for_guard(path: &Path) -> Option<PathBuf> {
     let abs = if path.is_absolute() {
@@ -92,15 +92,7 @@ pub(crate) fn is_forbidden_read_config_target(
     if is_daemon_state_path(&resolved_target, data_dir, home) {
         return true;
     }
-    let Some(canon_base) = resolve_path_for_guard(base_dir) else {
-        return true;
-    };
-    if let Ok(canon_rel) = resolved_target.strip_prefix(&canon_base) {
-        return is_forbidden_config_relative_path(canon_rel);
-    }
-    resolved_target
-        .file_name()
-        .is_some_and(|name| is_forbidden_config_relative_path(Path::new(name)))
+    is_forbidden_config_relative_path(&resolved_target)
 }
 
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
@@ -810,14 +802,15 @@ async fn read_config_file(
         );
     };
     let canon_data_dir = resolve_path_for_guard(ctx.data_dir);
-    if is_daemon_state_path(&resolved, ctx.data_dir, &home)
-        && !canon_data_dir
-            .as_ref()
-            .is_some_and(|cd| canon_base.starts_with(cd))
-        && resolved
-            .strip_prefix(&canon_base)
-            .ok()
-            .is_none_or(is_forbidden_config_relative_path)
+    if is_forbidden_config_relative_path(&resolved)
+        || (is_daemon_state_path(&resolved, ctx.data_dir, &home)
+            && !canon_data_dir
+                .as_ref()
+                .is_some_and(|cd| canon_base.starts_with(cd))
+            && resolved
+                .strip_prefix(&canon_base)
+                .ok()
+                .is_none_or(is_forbidden_config_relative_path))
     {
         return json_error_opts(
             StatusCode::FORBIDDEN,
@@ -1091,8 +1084,17 @@ mod tests {
         assert!(!super::is_forbidden_config_relative_path(Path::new(
             "../secret.txt"
         )));
-        assert!(!super::is_forbidden_config_relative_path(Path::new(
+        assert!(super::is_forbidden_config_relative_path(Path::new(
             ".git/config"
+        )));
+        assert!(super::is_forbidden_config_relative_path(Path::new(
+            ".GIT/config"
+        )));
+        assert!(!super::is_forbidden_config_relative_path(Path::new(
+            ".gitignore"
+        )));
+        assert!(!super::is_forbidden_config_relative_path(Path::new(
+            ".github/workflows/ci.yml"
         )));
         assert!(super::is_forbidden_config_relative_path(Path::new(
             ".agent-flow/state.json"
