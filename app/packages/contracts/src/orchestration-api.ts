@@ -19,6 +19,7 @@ export const ProposedSwarmBatches = z.object({
       slices: z.array(
         z.object({
           ref: z.string(),
+          task: z.string().min(1).optional(),
           ownedPaths: z.array(z.string()),
           provider: z.string(),
           model: z.string(),

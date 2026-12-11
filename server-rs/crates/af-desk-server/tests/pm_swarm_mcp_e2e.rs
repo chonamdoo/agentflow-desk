@@ -107,14 +107,14 @@ if "afdesk_pm" in servers:
         pm.append(["status_unknown_key", pm_tool("get_project_status", {"bogus": 1})])
         pm.append(["digest", pm_tool("read_worker_digest", {"cardId": "card-1"})])
         pm.append(["digest_cross_project", pm_tool("read_worker_digest", {"cardId": "card-x"})])
-        pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": [{"ref": "s1", "ownedPaths": ["src/**"], "acceptanceCommand": "cargo test", "provider": "claude", "model": "claude-sonnet-4-5"}]})])
-        pm.append(["start", pm_tool("start_session", start_args("req-full-1"))])
+        pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": [{"ref": "s1", "task": "Update the module", "ownedPaths": ["src/**"], "acceptanceCommand": "cargo test", "provider": "claude", "model": "claude-sonnet-4-5"}]})])
+        pm.append(["start", pm_tool("start_session", start_args("0190A1B2-C3D4-7E5F-8A9B-000000001234"))])
         pm.append(["start_unknown_key", pm_tool("start_session", dict(start_args("req-full-2"), bogus=True))])
         pm.append(["message_session", pm_tool("message_session", {"sessionId": ctx["sameSession"], "message": "hello from the PM"})])
         pm.append(["message_cross_project", pm_tool("message_session", {"sessionId": ctx["otherSession"], "message": "hello"})])
         pm.append(["message_card", pm_tool("message_session", {"cardId": "card-1", "message": "hello"})])
     elif scenario == "stage4":
-        slices = [{"ref": name, "ownedPaths": ["src/" + name + ".rs"], "acceptanceCommand": "cargo test", "provider": "claude", "model": "claude-sonnet-4-5"} for name in ("a", "b")]
+        slices = [{"ref": name, "task": "  Update module " + name + " reporting  ", "ownedPaths": ["src/" + name + ".rs"], "acceptanceCommand": "cargo test", "provider": "claude", "model": "claude-sonnet-4-5"} for name in ("a", "b")]
         pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": slices})])
     elif scenario == "concurrent":
         barrier = threading.Barrier(2)
@@ -210,11 +210,17 @@ case "$cmd" in
     exit 1
     ;;
   start)
+    if [ "$2" != "--request-id" ] || [ "${{#3}}" != 36 ] || ! printf '%s' "$3" | grep -Eq '^[[:xdigit:]]{{8}}(-[[:xdigit:]]{{4}}){{3}}-[[:xdigit:]]{{12}}$'; then
+      printf '%s\n' 'invalid_request_id' >&2
+      exit 2
+    fi
+    for task do :; done
+    printf '%s\n' "$task" >> "{root}/af-tasks.log"
     printf '%s\n' "$*" >> "{root}/af-start.log"
     printf '%s\n' "${{AF_HUMAN_SURFACE-unset}}" >> "{root}/af-start-env.log"
     sleep 0.3
     n=$(wc -l < "{root}/af-start.log" | tr -d ' ')
-    if [ "$n" = 2 ] && [ -f "{root}/fail-second-start" ]; then exit 1; fi
+    if [ -f "{root}/fail-start-$n" ]; then exit 1; fi
     printf '{{"run":"af-run-pm-%s","branch":"af/pm-%s","worktree":"{root}/wt"}}\n' "$n" "$n"
     exit 0
     ;;
@@ -765,7 +771,7 @@ async fn pm_turn_serves_five_tools_with_real_effects_and_strict_arguments() {
     assert_eq!(starts.len(), 1, "{starts:?}");
     let slice_id = start["slice_id"].as_str().expect("slice id");
     assert!(
-        starts[0].contains("--request-id req-full-1"),
+        starts[0].contains("--request-id 0190A1B2-C3D4-7E5F-8A9B-000000001234"),
         "{}",
         starts[0]
     );
@@ -1098,7 +1104,19 @@ async fn proposed_batch(fx: &Fx, seeded: &Seeded) -> (String, Value) {
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0]["state"], "proposed");
     assert_eq!(batches[0]["planSha"], plan["plan_sha"]);
-    assert_eq!(batches[0]["slices"].as_array().unwrap().len(), 2);
+    let displayed_plan = json!({"baseOid": batches[0]["baseOid"], "slices": batches[0]["slices"]});
+    assert_eq!(
+        af_redact::sha256_hex(displayed_plan.to_string().as_bytes()),
+        plan["plan_sha"]
+    );
+    let slices = batches[0]["slices"].as_array().unwrap();
+    assert_eq!(slices.len(), 2);
+    for slice in slices {
+        assert_eq!(
+            slice["task"],
+            format!("Update module {} reporting", slice["ref"].as_str().unwrap())
+        );
+    }
     (path, json!({"planSha": plan["plan_sha"]}))
 }
 
@@ -1176,6 +1194,18 @@ async fn check_stage4_approval(provider: &str) {
     let starts = fx.af_start_lines();
     assert_eq!(starts.len(), 2);
     assert_ne!(starts[0], starts[1]);
+    let log = fs::read_to_string(fx.sub("af-tasks.log")).unwrap();
+    let tasks: Vec<_> = log.lines().collect();
+    let stored = fx.db().list_pm_swarm_slices(&seeded.project_id).unwrap();
+    for slice in stored {
+        let index = starts
+            .iter()
+            .position(|args| args.contains(&format!("--origin card:{}", slice.slice_id)))
+            .unwrap();
+        assert!(starts[index].contains(&format!("--request-id {} ", slice.slice_id)));
+        let (_, name) = slice.request_id.rsplit_once(':').unwrap();
+        assert_eq!(tasks[index], format!("Update module {name} reporting"));
+    }
     assert!(
         fx.db()
             .list_pm_swarm_slices(&seeded.project_id)
@@ -1190,7 +1220,7 @@ async fn partial_batch_dispatch_returns_receipts_and_refuses_replay() {
     let fx = Fx::start("batch-partial", &[]).await;
     let seeded = fx.seed().await;
     let (path, body) = proposed_batch(&fx, &seeded).await;
-    fs::write(fx.sub("fail-second-start"), "").unwrap();
+    fs::write(fx.sub("fail-start-2"), "").unwrap();
     let path = format!("{path}/approve");
     let (status, result) = fx.api(Method::POST, &path, Some(body.clone())).await;
     assert_eq!(status, StatusCode::OK, "{result}");
@@ -1204,6 +1234,28 @@ async fn partial_batch_dispatch_returns_receipts_and_refuses_replay() {
         StatusCode::CONFLICT
     );
     assert_eq!(fx.af_start_lines().len(), 2);
+}
+
+#[tokio::test]
+async fn first_dispatch_failure_returns_every_consumed_slice() {
+    let fx = Fx::start("batch-first-failure", &[]).await;
+    let seeded = fx.seed().await;
+    let (path, body) = proposed_batch(&fx, &seeded).await;
+    fs::write(fx.sub("fail-start-1"), "").unwrap();
+    let path = format!("{path}/approve");
+    let (status, result) = fx.api(Method::POST, &path, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["dispatchError"]["code"], "af_start_declined");
+    let slices = result["slices"].as_array().unwrap();
+    assert_eq!(slices.len(), 2);
+    assert_eq!(slices[0]["state"], "unknown");
+    assert_eq!(slices[1]["state"], "withdrawn");
+    assert!(slices.iter().all(|s| s["afRunId"].is_null()));
+    assert_eq!(
+        fx.api(Method::POST, &path, Some(body)).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(fx.af_start_lines().len(), 1);
 }
 
 #[tokio::test]
@@ -1311,6 +1363,7 @@ async fn rejected_stage4_batch_can_never_start() {
     let fx = Fx::start("batch-reject", &[]).await;
     let seeded = fx.seed_provider("codex").await;
     let (path, body) = proposed_batch(&fx, &seeded).await;
+    fs::rename(fx.sub("alpha"), fx.sub("moved-alpha")).unwrap();
     let (status, result) = fx
         .api(Method::POST, &format!("{path}/reject"), Some(body.clone()))
         .await;

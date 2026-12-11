@@ -30,9 +30,10 @@ use crate::features::af_cli::attach_plan::{
 };
 use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, ScopeExecRole, WorkerAutonomyPreset, apply_af_start_worker_pin,
-    build_af_op_argv, desk_host_id, invoke_af_with_options, resolve_af_executable_with_default_xdg,
-    resolve_af_project_cwd, resolve_project_autonomy_for_af_start, role_scope_exec_argv,
-    start_provider_from_argv, with_exec_args, with_host_arg, worker_pin_from_start_body,
+    build_af_op_argv, desk_host_id, invoke_af_with_options, is_canonical_uuid,
+    resolve_af_executable_with_default_xdg, resolve_af_project_cwd,
+    resolve_project_autonomy_for_af_start, role_scope_exec_argv, start_provider_from_argv,
+    with_exec_args, with_host_arg, worker_pin_from_start_body,
 };
 use crate::features::af_cli::delegation::parse_af_start_output;
 use crate::features::af_cli::grade_d_model_preset::is_class_b_off;
@@ -523,6 +524,15 @@ impl DeskPmBackend {
         if sha != plan.plan_sha || af_redact::sha256_hex(plan.body_json.as_bytes()) != sha {
             return Err(PmToolError::new("plan_sha_mismatch", "Plan hash differs"));
         }
+        let project_id = self.project_id.clone();
+        if !approve {
+            let slices = run_db(&self.db, move |db| {
+                db.decide_pm_batch(&project_id, &plan_id, &sha, false, |_, _| Ok(()))
+            })
+            .await
+            .map_err(db_error)?;
+            return Ok(json!({"slices": slices}));
+        }
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct PlanBody {
@@ -531,23 +541,16 @@ impl DeskPmBackend {
         }
         let body: PlanBody = serde_json::from_str(&plan.body_json)
             .map_err(|_| PmToolError::new("invalid_plan", "Stored plan is invalid"))?;
-        let project_id = self.project_id.clone();
         let state = Arc::clone(&self.state);
         let root = self.project_root().await?;
-        let commands: BTreeMap<_, _> = body
+        let tasks: BTreeMap<_, _> = body
             .slices
             .iter()
-            .map(|s| {
-                (
-                    format!("{plan_id}:{}", s.slice_ref),
-                    s.acceptance_command.clone(),
-                )
-            })
+            .map(|s| (format!("{plan_id}:{}", s.slice_ref), s.task.clone()))
             .collect();
         let slices = run_db(&self.db, move |db| {
-            let tracked = approve
-                .then(|| crate::swarm_scope_core::list_tracked_files_at_oid(&root, &body.base_oid));
-            db.decide_pm_batch(&project_id, &plan_id, &sha, approve, |project, estop| {
+            let tracked = crate::swarm_scope_core::list_tracked_files_at_oid(&root, &body.base_oid);
+            db.decide_pm_batch(&project_id, &plan_id, &sha, true, |project, estop| {
                 crate::policy_shadow::enforce_stop_with_input(af_protocol::policy::StopInput {
                     host_mode: state.current_host_mode(),
                     estop,
@@ -565,12 +568,10 @@ impl DeskPmBackend {
                         message: "Global hold is active".into(),
                     });
                 }
-                let tracked = tracked
-                    .and_then(Result::ok)
-                    .ok_or_else(|| DbError::Conflict {
-                        code: "invalid_base_oid",
-                        message: "Cannot resolve the plan base".into(),
-                    })?;
+                let tracked = tracked.map_err(|_| DbError::Conflict {
+                    code: "invalid_base_oid",
+                    message: "Cannot resolve the plan base".into(),
+                })?;
                 let batch: BTreeMap<_, _> = project
                     .iter()
                     .filter(|s| s.plan_id.as_deref() == Some(&plan_id))
@@ -627,17 +628,11 @@ impl DeskPmBackend {
         })
         .await
         .map_err(db_error)?;
-        if !approve {
-            return Ok(json!({"slices": slices}));
-        }
         let mut submitted = Vec::new();
         for (index, slice) in slices.iter().enumerate() {
-            let result = match commands.get(&slice.request_id) {
-                Some(command) => self.dispatch_batch_slice(slice, command).await,
-                None => Err(PmToolError::new(
-                    "invalid_plan",
-                    "Missing slice acceptance command",
-                )),
+            let result = match tasks.get(&slice.request_id) {
+                Some(task) => self.dispatch_batch_slice(slice, task).await,
+                None => Err(PmToolError::new("invalid_plan", "Missing slice task")),
             };
             match result {
                 Ok(slice) => submitted.push(slice),
@@ -660,23 +655,20 @@ impl DeskPmBackend {
                     })
                     .await
                     .map_err(db_error)?;
-                    if !submitted.is_empty() {
-                        let ids = slices
-                            .iter()
-                            .map(|s| s.slice_id.clone())
-                            .collect::<Vec<_>>();
-                        let outcomes = run_db(&self.db, move |db| {
-                            ids.into_iter()
-                                .map(|id| db.get_pm_swarm_slice(&id))
-                                .collect::<Result<Vec<_>, _>>()
-                        })
-                        .await
-                        .map_err(db_error)?;
-                        return Ok(
-                            json!({"slices":outcomes,"dispatchError":{"code":err.code,"message":err.message}}),
-                        );
-                    }
-                    return Err(err);
+                    let ids = slices
+                        .iter()
+                        .map(|s| s.slice_id.clone())
+                        .collect::<Vec<_>>();
+                    let outcomes = run_db(&self.db, move |db| {
+                        ids.into_iter()
+                            .map(|id| db.get_pm_swarm_slice(&id))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .await
+                    .map_err(db_error)?;
+                    return Ok(
+                        json!({"slices":outcomes,"dispatchError":{"code":err.code,"message":err.message}}),
+                    );
                 }
             }
         }
@@ -686,7 +678,7 @@ impl DeskPmBackend {
     async fn dispatch_batch_slice(
         &self,
         slice: &PmSwarmSlice,
-        command: &str,
+        task: &str,
     ) -> Result<PmSwarmSlice, PmToolError> {
         match self
             .admit(PmAdmission {
@@ -709,12 +701,8 @@ impl DeskPmBackend {
         run_db(&self.db, move |db| db.claim_pm_swarm_slice_slot(&id))
             .await
             .map_err(db_error)?;
-        let prompt = format!(
-            "Implement slice {} within {}. Acceptance command: {}",
-            slice.request_id, slice.declared_owned_paths_json, command
-        );
         let id = slice.slice_id.clone();
-        match self.start_pinned_slice(slice, &prompt).await {
+        match self.start_pinned_slice(slice, task).await {
             Ok(run) => run_db(&self.db, move |db| {
                 db.record_pm_swarm_slice_run(&id, &run.run_id)
             })
@@ -739,7 +727,7 @@ impl DeskPmBackend {
         let project_root = self.project_root().await?;
         let cwd = resolve_af_project_cwd(&self.data_dir, &slice.project_id).unwrap_or(project_root);
         let body = json!({
-            "requestId": slice.request_id,
+            "requestId": if is_canonical_uuid(&slice.request_id) { &slice.request_id } else { &slice.slice_id },
             "origin": format!("card:{}", slice.slice_id),
             "provider": slice.pinned_provider,
             "task": prompt,
@@ -949,6 +937,7 @@ impl DeskPmBackend {
                 base_oid: head,
                 slices: vec![PmPlanSlice {
                     slice_ref: "start".to_string(),
+                    task: String::new(),
                     owned_paths,
                     acceptance_command: String::new(),
                     provider: String::new(),

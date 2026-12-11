@@ -938,3 +938,20 @@ fn plan_with_scoped_slices_is_all_or_nothing() {
     );
     assert!(db.get_pm_plan("plan-1").unwrap().is_some());
 }
+
+#[test]
+fn home_relay_count_uses_numeric_turns_and_an_exact_turn_id() {
+    let db = open_memory();
+    db.with_conn(|conn| {
+        for (turn_id, turn_no) in [("home_%", 2), ("home_%", 9), ("home_%", 10), ("home_%", 11), ("home_%:2", 2), ("home_X", 2)] {
+            conn.execute(
+                "INSERT INTO pm_swarm_notes (note_id, project_id, kind, body_json, created_at, updated_at) VALUES (?1, 'project', 'note', ?2, 'now', 'now')",
+                rusqlite::params![format!("home-relay:{turn_id}:{turn_no}"), json!({"turnNo": turn_no}).to_string()],
+            )?;
+        }
+        Ok(())
+    }).unwrap();
+    assert_eq!(db.home_relay_count("home_%", 1).unwrap(), 0);
+    assert_eq!(db.home_relay_count("home_%", 10).unwrap(), 3);
+    assert_eq!(db.home_relay_count("home_%", 11).unwrap(), 4);
+}

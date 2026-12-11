@@ -82,6 +82,10 @@ function start(board) {
   if (board.global?.hold || project.board.control?.hold)
     throw new Error("start: project is on hold");
   const requestId = flag("--request-id") ?? null;
+  if (requestId !== null && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requestId)) {
+    process.stderr.write("invalid_request_id\n");
+    process.exit(2);
+  }
   const origin = flag("--origin") ?? null;
   const previous = requestId && project.board.runs.find((row) => row.request_id === requestId);
   if (previous) {

@@ -866,11 +866,11 @@ impl DeskDb {
     pub fn home_relay_count(&self, turn_id: &str, max_turns: i64) -> Result<i64, DbError> {
         self.with_conn(|conn| {
             Ok(conn.query_row(
-                "SELECT COUNT(*) FROM pm_swarm_notes WHERE note_id BETWEEN ?1 AND ?2",
-                params![
-                    format!("home-relay:{turn_id}:2"),
-                    format!("home-relay:{turn_id}:{max_turns}")
-                ],
+                "SELECT COUNT(*) FROM pm_swarm_notes WHERE
+                 note_id >= ?1 || '0' AND note_id < ?1 || ':'
+                 AND note_id = ?1 || json_extract(body_json, '$.turnNo')
+                 AND json_extract(body_json, '$.turnNo') BETWEEN 2 AND ?2",
+                params![format!("home-relay:{turn_id}:"), max_turns],
                 |r| r.get(0),
             )?)
         })

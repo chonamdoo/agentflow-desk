@@ -51,7 +51,7 @@ if codex:
 for cfg in configs:
     pm = cfg.get("mcpServers",{}).get("afdesk_pm")
     if pm and os.path.exists(os.path.join(log_dir,"home-targets.json")):
-        for name, args in (("start_session",{"requestId":"relay-start","provider":"claude","model":"default","ownedPaths":["a.rs"],"prompt":"work"}),("plan_slices",{"baseOid":"0"*40,"slices":[{"ref":"s","ownedPaths":["a.rs"],"acceptanceCommand":"test","provider":"claude","model":"default"}]})):
+        for name, args in (("start_session",{"requestId":"relay-start","provider":"claude","model":"default","ownedPaths":["a.rs"],"prompt":"work"}),("plan_slices",{"baseOid":"0"*40,"slices":[{"ref":"s","task":"Update the module","ownedPaths":["a.rs"],"acceptanceCommand":"test","provider":"claude","model":"default"}]})):
             data = json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}).encode()
             req = urllib.request.Request(pm["url"],data=data,headers=dict(pm["headers"], **{"Content-Type":"application/json"}))
             record[name] = json.load(urllib.request.urlopen(req,timeout=5))["result"]["structuredContent"]["error"]["code"]
@@ -66,7 +66,7 @@ for cfg in configs:
         record["tools"] = home_rpc("tools/list", {})["tools"]
         record["status"] = home_rpc("tools/call", {"name":"get_all_status","arguments":{}})
         for label, target in json.load(open(targets)).items():
-            record[label] = home_rpc("tools/call", {"name":"message_pm","arguments":{"projectId":target, "message":"Review the current status"}})
+            record[label] = home_rpc("tools/call", {"name":"message_pm","arguments":{"projectId":target, "message":"  Review the current status\n"}})
     server = cfg.get("mcpServers", {}).get("afdesk_ro")
     if not server:
         continue
@@ -1139,7 +1139,7 @@ async fn check_home_contracts(provider: &str) {
         .req(
             Method::POST,
             "/api/orchestration/orchestrator/messages",
-            Some(json!({"text":"Review the current status"})),
+            Some(json!({"text":"  Review the current status\n"})),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{home}");
@@ -1204,5 +1204,41 @@ async fn check_home_contracts(provider: &str) {
             .unwrap()
             .is_none()
     );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn cancel_hold_blocks_home_relay_to_existing_pm() {
+    use af_desk_server::orchestration::fleet_projector::HoldMode;
+    let h = Harness::start("home-cancel-hold").await;
+    let (project, _) = h.project("Alpha").await;
+    let pm = pm_session(&h, &project).await;
+    fs::write(
+        h.log_dir.join("home-targets.json"),
+        json!({"held": project}).to_string(),
+    )
+    .unwrap();
+    h.server
+        .orchestration()
+        .fleet
+        .with_projector(|p| p.activate_global_hold(1, HoldMode::Cancel))
+        .unwrap();
+    let (status, home) = h
+        .req(
+            Method::POST,
+            "/api/orchestration/orchestrator/messages",
+            Some(json!({"text":"  Review the current status\n"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{home}");
+    h.wait_idle(home["sessionId"].as_str().unwrap(), 1).await;
+    assert_eq!(
+        h.call(1)["held"]["structuredContent"]["error"]["code"],
+        "global_hold_active"
+    );
+    let (_, detail) = h
+        .req(Method::GET, &format!("/api/sessions/{pm}"), None)
+        .await;
+    assert!(detail["turns"].as_array().unwrap().is_empty(), "{detail}");
     h.finish().await;
 }

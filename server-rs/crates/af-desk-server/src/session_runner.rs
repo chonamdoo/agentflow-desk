@@ -540,7 +540,7 @@ fn build_pm_role_prompt(project_name: Option<&str>, clean_cwd: &str) -> String {
          Always respond concisely in the user's language (respond in Korean when addressed in Korean). \
          Use get_project_brief when attached for a project overview. Avoid exploratory file-read loops for simple questions. Answer directly when possible. Use get_project_status for project status and read_worker_digest for worker evidence when attached. \
          For read-only investigation across four or more files or about 15,000 tokens, use a read-only task only when that tool is attached. \
-         For one code change on a user turn, use start_session once. For two or more independent changes, use plan_slices with disjoint paths and an acceptance command per slice. Wait for human approval. \
+         For one code change on a user turn, use start_session once. For two or more independent changes, use plan_slices with disjoint paths and an acceptance command per slice. Write each task as self-contained worker instructions including its paths and acceptance command. Wait for human approval. \
          Use message_session for an existing worker. Use only tools attached to this turn. \
          {AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION} \
          {AGENTFLOW_NAMING_INSTRUCTION} \

@@ -269,6 +269,7 @@ pub struct PmMessageReceipt {
 pub struct PmPlanSlice {
     #[serde(rename = "ref")]
     pub slice_ref: String,
+    pub task: String,
     pub owned_paths: Vec<String>,
     pub acceptance_command: String,
     pub provider: String,
@@ -679,12 +680,13 @@ pub fn pm_tool_definitions() -> Vec<Value> {
                         json!({
                             "ref": string_schema("Caller-chosen slice reference.", 64),
                             "ownedPaths": string_array_schema("Paths the slice owns.", MAX_OWNED_PATHS, 512),
+                            "task": string_schema("Self-contained instructions delivered verbatim to the worker. Include its path scope and acceptance command.", MAX_PROMPT_LEN),
                             "acceptanceCommand": string_schema("Acceptance command for the slice.", 512),
                             "provider": string_schema("Worker provider: claude or codex.", 32),
                             "model": string_schema("Pinned worker model.", MAX_ID_LEN),
                             "effort": string_schema("Optional pinned reasoning effort.", 32),
                         }),
-                        &["ref", "ownedPaths", "acceptanceCommand", "provider", "model"],
+                        &["ref", "task", "ownedPaths", "acceptanceCommand", "provider", "model"],
                     ),
                     "minItems": 1,
                     "maxItems": MAX_PLAN_SLICES,
@@ -1572,6 +1574,7 @@ impl PmShared {
                 slice,
                 &[
                     "ref",
+                    "task",
                     "ownedPaths",
                     "acceptanceCommand",
                     "provider",
@@ -1583,8 +1586,15 @@ impl PmShared {
             if slices.iter().any(|seen| seen.slice_ref == slice_ref) {
                 return Err(PmToolError::invalid("slice `ref` values must be unique"));
             }
+            let task = req_str(slice, "task", MAX_PROMPT_LEN)?;
+            if task.starts_with('-') || task.contains('\0') {
+                return Err(PmToolError::invalid(
+                    "`task` cannot start with a dash or contain NUL",
+                ));
+            }
             slices.push(PmPlanSlice {
                 slice_ref,
+                task,
                 owned_paths: str_array(slice, "ownedPaths", MAX_OWNED_PATHS, 512)?,
                 acceptance_command: req_str(slice, "acceptanceCommand", 512)?,
                 provider: require_supported_provider(&req_str(slice, "provider", 32)?)?,
@@ -1708,6 +1718,7 @@ impl PmShared {
             "baseOid": base_oid,
             "slices": accepted.iter().map(|slice| json!({
                 "ref": slice.slice_ref,
+                "task": slice.task,
                 "ownedPaths": normalized_paths(&verdicts, slice),
                 "acceptanceCommand": slice.acceptance_command,
                 "provider": slice.provider,
@@ -2261,7 +2272,7 @@ mod tests {
             json!({
                 "baseOid": "abc1234",
                 "slices": [{
-                    "ref": "a", "ownedPaths": ["x"], "acceptanceCommand": "t",
+                    "ref": "a", "ownedPaths": ["x"], "task": "Update the module", "acceptanceCommand": "t",
                     "provider": "claude", "model": "m", "bogus": true
                 }]
             }),
@@ -2369,6 +2380,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plan_slices_requires_a_nonblank_task() {
+        let f = fixture().await;
+        let mut slice = json!({"ref": "one", "ownedPaths": ["a/"], "acceptanceCommand": "test", "provider": "claude", "model": "m"});
+        for task in [None, Some("  \t\n "), Some("--managed"), Some("fix\0this")] {
+            if let Some(task) = task {
+                slice["task"] = json!(task);
+            }
+            let result = call(
+                &f.server,
+                PM_TOOL_PLAN_SLICES,
+                json!({"baseOid": "abc1234", "slices": [slice]}),
+            )
+            .await;
+            assert_eq!(error_code(&result), "invalid_params");
+        }
+        assert!(f.db.list_pm_swarm_slices(PROJECT).unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn plan_slices_stores_accepted_slices_as_scoped_plan_without_starting() {
         let f = fixture().await;
         let result = call(
@@ -2377,9 +2407,9 @@ mod tests {
             json!({
                 "baseOid": "abc1234",
                 "slices": [
-                    { "ref": "one", "ownedPaths": ["a/"], "acceptanceCommand": "t1", "provider": "claude", "model": "m" },
-                    { "ref": "two", "ownedPaths": ["b/"], "acceptanceCommand": "t2", "provider": "codex", "model": "m", "effort": "low" },
-                    { "ref": "bad-three", "ownedPaths": [".git/"], "acceptanceCommand": "t3", "provider": "claude", "model": "m" }
+                    { "ref": "one", "ownedPaths": ["a/"], "task": "Update the module", "acceptanceCommand": "t1", "provider": "claude", "model": "m" },
+                    { "ref": "two", "ownedPaths": ["b/"], "task": "Update the module", "acceptanceCommand": "t2", "provider": "codex", "model": "m", "effort": "low" },
+                    { "ref": "bad-three", "ownedPaths": [".git/"], "task": "Update the module", "acceptanceCommand": "t3", "provider": "claude", "model": "m" }
                 ]
             }),
         )
@@ -2414,7 +2444,7 @@ mod tests {
             PM_TOOL_PLAN_SLICES,
             json!({
                 "baseOid": "abc1234",
-                "slices": [{ "ref": "bad", "ownedPaths": ["x"], "acceptanceCommand": "t", "provider": "claude", "model": "m" }]
+                "slices": [{ "ref": "bad", "ownedPaths": ["x"], "task": "Update the module", "acceptanceCommand": "t", "provider": "claude", "model": "m" }]
             }),
         )
         .await;

@@ -72,20 +72,39 @@ pub(super) async fn call(
     }
     reject_unknown_keys(args, &["projectId", "message"])?;
     let project_id = req_str(args, "projectId", MAX_ID_LEN)?;
-    let message = req_str(args, "message", MAX_MESSAGE_LEN)?;
+    let message = args
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty() && text.len() <= MAX_MESSAGE_LEN)
+        .ok_or_else(|| {
+            PmToolError::invalid(format!(
+                "`message` must contain text and be at most {MAX_MESSAGE_LEN} bytes"
+            ))
+        })?;
     let parent = crate::orchestration::role_wake::TurnWake {
         grant: shared.turn.grant.clone(),
         user_turn_id: shared.turn.user_turn_id.clone(),
     };
     let lock = port.state.session_lock(&shared.turn.session_id);
     let _guard = lock.lock().await;
+    if port
+        .state
+        .orchestration()
+        .fleet
+        .with_projector(|p| p.hold_gate().is_active())
+    {
+        return Err(PmToolError::new(
+            "global_hold_active",
+            "Global hold is active",
+        ));
+    }
     let wake = crate::orchestration::role_wake::relay_to_existing_pm(
         port,
         &port.db,
         &parent,
         shared.turn.session_id.clone(),
         project_id,
-        message,
+        message.to_owned(),
     )
     .await
     .map_err(|err| {

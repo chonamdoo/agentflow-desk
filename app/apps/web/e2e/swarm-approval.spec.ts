@@ -22,7 +22,7 @@ function planningProvider(base: string, env: NodeJS.ProcessEnv) {
       "  const server = JSON.parse(readFileSync(args[index+1])).mcpServers.afdesk_pm;",
       "  if (!server) continue;",
       `  const baseOid = execFileSync("git", ["-C",${repo},"rev-parse","HEAD"],{encoding:"utf8"}).trim();`,
-      '  const slices = ["alpha","beta"].map(ref => ({ref,ownedPaths:[ref+".ts"],acceptanceCommand:"pnpm test",provider:"claude",model:"claude-sonnet-4-5"}));',
+      '  const slices = ["alpha","beta"].map(ref => ({ref,task:"Update "+ref+" reporting",ownedPaths:[ref+".ts"],acceptanceCommand:"pnpm test",provider:"claude",model:"claude-sonnet-4-5"}));',
       '  const response = await fetch(server.url,{method:"POST",headers:{...server.headers,"Content-Type":"application/json"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"plan_slices",arguments:{baseOid,slices}}})});',
       '  if (!(await response.json()).result.structuredContent.ok) throw Error("plan_slices failed");',
       "}",
@@ -79,6 +79,8 @@ test("owner approves the displayed swarm plan and starts both workers", async ({
     await expect(approve).toBeVisible();
     await expect(page.getByText("alpha.ts", { exact: true })).toBeVisible();
     await expect(page.getByText("beta.ts", { exact: true })).toBeVisible();
+    await expect(page.getByText("Update alpha reporting", { exact: true })).toBeVisible();
+    await expect(page.getByText("Update beta reporting", { exact: true })).toBeVisible();
     const starts = () =>
       readFileSync(join(server.afStateDir, "af-calls.jsonl"), "utf8")
         .split("\n")

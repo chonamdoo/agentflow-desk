@@ -60,6 +60,7 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
             {batch.slices.map((slice) => (
               <li key={slice.ref} className="break-words">
                 <strong>{slice.ref}</strong> · {slice.provider} / {slice.model} {slice.effort}
+                <p className="whitespace-pre-wrap">{slice.task ?? t("role.swarmMissingTask")}</p>
                 <div className="font-mono text-xs">{slice.ownedPaths.join(", ")}</div>
                 <code>{slice.acceptanceCommand}</code>
               </li>
@@ -71,7 +72,9 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
                 key={action}
                 size="sm"
                 variant={action === "approve" ? "default" : "outline"}
-                disabled={decide.isPending}
+                disabled={
+                  decide.isPending || (action === "approve" && batch.slices.some((s) => !s.task))
+                }
                 onClick={() =>
                   decide.mutate({ batchId: batch.batchId, planSha: batch.planSha, action })
                 }

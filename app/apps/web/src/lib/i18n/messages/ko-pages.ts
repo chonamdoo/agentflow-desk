@@ -42,6 +42,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "role.readonlyScratch": "임시 작업 공간 · 읽기 전용",
   "role.readonlyProject": "읽기 전용 · {project}",
   "role.startingChat": "대화 시작하는 중",
+  "role.swarmMissingTask": "이전 계획에 작업 지시가 없습니다. 거절한 뒤 새 계획을 요청하세요.",
   "role.swarmReview": "워커 계획 검토",
   "role.swarmApprove": "승인하고 시작",
   "role.swarmReject": "거절",

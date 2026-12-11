@@ -40,6 +40,8 @@ export const enPages = {
   "role.readonlyScratch": "Scratch workspace · Read-only",
   "role.readonlyProject": "Read-only · {project}",
   "role.startingChat": "Starting conversation",
+  "role.swarmMissingTask":
+    "This older plan has no task description. Reject it and request a new plan.",
   "role.swarmReview": "Review proposed workers",
   "role.swarmApprove": "Approve and start",
   "role.swarmReject": "Reject",
