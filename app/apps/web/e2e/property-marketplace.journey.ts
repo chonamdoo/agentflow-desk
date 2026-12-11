@@ -1,0 +1,81 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { Capabilities, CapabilityId } from "@codeden/contracts";
+import { createFetcher } from "../src/lib/api/http";
+import { httpMcpMarketplaceApi } from "../src/lib/api/http-features";
+import { isCapabilityAvailable } from "../src/lib/capabilities";
+import { startE2eServer } from "./support/server";
+
+const actions = ["read_local", "write_scoped"];
+const entries = actions.map((action, index) => ({
+  id: `sample-${index}`,
+  name: `sample-${index}`,
+  titleKo: "테스트",
+  summaryKo: "외부 카탈로그 시험",
+  publisher: "Test",
+  trustTier: "community_pinned",
+  category: "dev_code",
+  transport: "stdio",
+  hostCompat: "both",
+  riskTier: "read_only",
+  defaultActionClasses: [action],
+  commandTemplate: { command: "npx", args: ["fixture-sample"] },
+  pinnedPackage: { registry: "npm", name: "fixture-sample", exactVersion: "1.0.0" },
+  requiredSecrets: [],
+  configFields: [],
+  expectedToolsPreview: ["sample"],
+  tags: [],
+}));
+const body = JSON.stringify({ schemaVersion: 1, entries });
+const remote = createServer((_req, res) => {
+  res.writeHead(200, {
+    "Content-Type": "application/json",
+    "Content-Length": Buffer.byteLength(body),
+  });
+  res.end(body);
+});
+const server = await startE2eServer();
+const transport = globalThis.fetch;
+try {
+  remote.listen(0, "127.0.0.1");
+  await once(remote, "listening");
+  const address = remote.address();
+  assert(address && typeof address !== "string");
+  globalThis.fetch = (input, init) => {
+    const url = input instanceof Request ? input.url : String(input);
+    assert.equal(new URL(url).origin, server.url);
+    const headers = new Headers(init?.headers);
+    headers.set("Authorization", `Bearer ${server.token}`);
+    return transport(input, { ...init, headers, redirect: "error" });
+  };
+  const marketplace = httpMcpMarketplaceApi(createFetcher(server.url, () => {}));
+  const refresh = await marketplace.refreshRemote({
+    url: `http://127.0.0.1:${address.port}/catalog`,
+    expectedSha256: createHash("sha256").update(body).digest("hex"),
+  });
+  assert.equal(refresh.count, entries.length);
+  const catalog = await marketplace.catalog();
+  assert.deepEqual(
+    catalog.entries.map((entry) => [entry.id, entry.riskTier]),
+    [
+      ["sample-0", "read_only"],
+      ["sample-1", "mutating_requires_approval"],
+    ],
+  );
+  console.log("P-03 real Web marketplace: 2/2 remote risk tiers");
+  const response = await fetch(`${server.url}/api/snapshot`);
+  assert.equal(response.status, 200);
+  const caps = Capabilities.parse((await response.json()).capabilities);
+  assert.deepEqual(Object.keys(caps.items).sort(), [...CapabilityId.options].sort());
+  for (const id of CapabilityId.options) {
+    assert.equal(isCapabilityAvailable(caps, id), caps.items[id]?.state === "available");
+  }
+  console.log(`P-08 real Web snapshot: ${CapabilityId.options.length} capability states`);
+} finally {
+  globalThis.fetch = transport;
+  remote.closeAllConnections();
+  await new Promise<void>((resolve) => remote.close(() => resolve()));
+  await server.stop();
+}

@@ -1945,12 +1945,10 @@ impl ExternalMcpAttachment {
             if srv.discovered_tool_names.is_empty() {
                 out.push(format!("mcp__{}", srv.server_name));
             } else {
-                for tool in &srv.discovered_tool_names {
-                    out.push(claude::format_claude_mcp_allowed_tool(
-                        &srv.server_name,
-                        tool,
-                    ));
-                }
+                out.extend(claude::claude_mcp_allowed_tools(
+                    &srv.server_name,
+                    &srv.discovered_tool_names,
+                ));
             }
         }
         out
