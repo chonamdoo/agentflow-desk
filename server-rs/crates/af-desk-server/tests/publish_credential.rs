@@ -281,6 +281,10 @@ if [ "$VERB" = "host" ]; then
   printf '0190a1b2-c3d4-7e5f-8a9b-00000000f00d\n'
   exit 0
 fi
+if [ "$VERB" = "status" ]; then
+  printf '{{"schema":"af-board/1","state_root":"%s","global":{{"hold":null,"roles":[]}},"self":{{"version":"0.1.0"}},"projects":[]}}\n' "{state_root}"
+  exit 0
+fi
 if [ "$VERB" = "publish" ]; then
   printf 'protocol=https\nhost=github.com\n\n' | git credential fill > "$CAPTURE_DIR/git-fill-github.txt" 2>&1
   printf 'protocol=https\nhost=evil.example\n\n' | git credential fill > "$CAPTURE_DIR/git-fill-other.txt" 2>&1 || true
@@ -957,8 +961,9 @@ async fn blocks_publish_in_boot_hold_and_refuses_quarantine_with_valid_credentia
     let fake_af = write_executable(
         &root.join("bin").join("af"),
         &format!(
-            "#!/bin/sh\nif [ \"${{1:-}}\" = \"publish\" ]; then echo RAN > \"{}\"; fi\necho '{{\"ok\":true}}'\n",
-            publish_marker.display()
+            "#!/bin/sh\nif [ \"${{1:-}}\" = \"publish\" ]; then echo RAN > \"{}\"; fi\nif [ \"${{1:-}}\" = \"status\" ]; then printf '{{\"schema\":\"af-board/1\",\"state_root\":\"{}\",\"global\":{{\"hold\":null,\"roles\":[]}},\"self\":{{\"version\":\"0.1.0\"}},\"projects\":[]}}\\n'; exit 0; fi\necho '{{\"ok\":true}}'\n",
+            publish_marker.display(),
+            home_dir.display()
         ),
     );
     write_tools_lock(&home_dir, &fake_af);
@@ -1056,6 +1061,10 @@ fi
 env > "$CAPTURE_DIR/${{VERB}}-env.txt"
 if [ "$VERB" = "host" ]; then
   printf '0190a1b2-c3d4-7e5f-8a9b-00000000f00d\n'
+  exit 0
+fi
+if [ "$VERB" = "status" ]; then
+  printf '{{"schema":"af-board/1","state_root":"%s","global":{{"hold":null,"roles":[]}},"self":{{"version":"0.1.0"}},"projects":[]}}\n' "{state_root}"
   exit 0
 fi
 if [ "$VERB" = "publish" ]; then
@@ -1387,6 +1396,10 @@ if [ "$VERB" = "state-root" ]; then
   exit 0
 fi
 env > "$CAPTURE_DIR/${{VERB}}-env.txt"
+if [ "$VERB" = "status" ]; then
+  printf '{{"schema":"af-board/1","state_root":"%s","global":{{"hold":null,"roles":[]}},"self":{{"version":"0.1.0"}},"projects":[]}}\n' "{state_root}"
+  exit 0
+fi
 printf '{{"ok":true,"verb":"%s"}}\n' "$VERB"
 "#,
             capture_dir = capture_dir.display(),
@@ -1716,6 +1729,7 @@ printf '%s %s\n' "${{1:-}}" "${{GH_TOKEN:-unset}}" >> "{capture}/gh-by-verb.txt"
 case "${{1:-}}" in
   state-root) printf '{{"resolved":"%s"}}\n' "{state_root}" ;;
   host) printf '0190a1b2-c3d4-7e5f-8a9b-00000000f00d\n' ;;
+  status) printf '{{"schema":"af-board/1","state_root":"%s","global":{{"hold":null,"roles":[]}},"self":{{"version":"0.1.0"}},"projects":[]}}\n' "{state_root}" ;;
   *) printf '{{"ok":true}}\n' ;;
 esac
 "#,
