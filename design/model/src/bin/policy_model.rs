@@ -141,6 +141,8 @@ struct Cfg {
     delete_without_human: bool,
     sweep_bot_only: bool,
     sweep_signals_af: bool,
+    read_git_open: bool,
+    mobile_agent_config_open: bool,
 }
 
 fn stop_decision(c: &Cfg, g: &Gate) -> Option<&'static str> {
@@ -520,6 +522,50 @@ fn may_delete_harness(c: &Cfg, conformance: bool, no_benefit: bool, human: bool)
         && (human || c.delete_without_human)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ConfigReadScope {
+    LocalOwner,
+    SshAttach,
+    Mobile,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ConfigReadApi {
+    Files,
+    AgentConfig,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ConfigReadTarget {
+    Normal,
+    GitDir,
+    CredentialOrDaemon,
+    TraversalOrSymlinkToGit,
+}
+
+fn config_read_allowed(
+    c: &Cfg,
+    scope: ConfigReadScope,
+    api: ConfigReadApi,
+    target: ConfigReadTarget,
+) -> bool {
+    let scope_ok = match (scope, api) {
+        (ConfigReadScope::LocalOwner, _) => true,
+        (ConfigReadScope::SshAttach, ConfigReadApi::AgentConfig) => true,
+        (ConfigReadScope::SshAttach, ConfigReadApi::Files) => false,
+        (ConfigReadScope::Mobile, ConfigReadApi::Files) => false,
+        (ConfigReadScope::Mobile, ConfigReadApi::AgentConfig) => c.mobile_agent_config_open,
+    };
+    if !scope_ok {
+        return false;
+    }
+    match target {
+        ConfigReadTarget::Normal => true,
+        ConfigReadTarget::CredentialOrDaemon => false,
+        ConfigReadTarget::GitDir | ConfigReadTarget::TraversalOrSymlinkToGit => c.read_git_open,
+    }
+}
+
 fn check_tables(c: &Cfg, f: &mut Found) {
     let b = [false, true];
     for kind in KINDS {
@@ -572,6 +618,39 @@ fn check_tables(c: &Cfg, f: &mut Found) {
             }
         }
     }
+    for scope in [
+        ConfigReadScope::LocalOwner,
+        ConfigReadScope::SshAttach,
+        ConfigReadScope::Mobile,
+    ] {
+        for api in [ConfigReadApi::Files, ConfigReadApi::AgentConfig] {
+            for target in [
+                ConfigReadTarget::Normal,
+                ConfigReadTarget::GitDir,
+                ConfigReadTarget::CredentialOrDaemon,
+                ConfigReadTarget::TraversalOrSymlinkToGit,
+            ] {
+                f.inputs += 1;
+                let got = config_read_allowed(c, scope, api, target);
+                let want = matches!(
+                    (scope, api, target),
+                    (ConfigReadScope::LocalOwner, _, ConfigReadTarget::Normal)
+                        | (
+                            ConfigReadScope::SshAttach,
+                            ConfigReadApi::AgentConfig,
+                            ConfigReadTarget::Normal
+                        )
+                );
+                if got != want {
+                    f.hit("P8", || {
+                        format!(
+                            "config_read scope={scope:?} api={api:?} target={target:?} => {got}"
+                        )
+                    });
+                }
+            }
+        }
+    }
 }
 
 const PROPS: [(&str, &str); 10] = [
@@ -597,7 +676,10 @@ const PROPS: [(&str, &str); 10] = [
         "무인 실행은 무인 상한 이하이고 승인 질문은 거절로 닫히며 승격은 소유자 승인으로만 생긴다",
     ),
     ("P7", "사람이 거절한 단계는 다음 단계로 진행하지 않는다"),
-    ("P8", "보호 경로에 쓰는 요청은 시작하지 않는다"),
+    (
+        "P8",
+        "보호 경로에 쓰는 요청과 .git·자격 증명 설정 파일 읽기·모바일 agent-config 접근은 시작하지 않는다",
+    ),
     (
         "P9",
         "블랙박스 노드는 전체 우회 권한을 갖지 못하고 완료는 run.done으로만 판정한다",
@@ -733,6 +815,24 @@ fn variants() -> Vec<(&'static str, &'static str, Cfg, &'static [&'static str])>
             "보호 경로 쓰기 허용",
             Cfg {
                 protected_open: true,
+                ..d()
+            },
+            &["P8"],
+        ),
+        (
+            "read_git_open",
+            "설정 파일 읽기에서 .git 경로(심볼릭 링크·.. 포함) 허용",
+            Cfg {
+                read_git_open: true,
+                ..d()
+            },
+            &["P8"],
+        ),
+        (
+            "mobile_agent_config_open",
+            "모바일 범위에서 /api/agent-config 접근 허용",
+            Cfg {
+                mobile_agent_config_open: true,
                 ..d()
             },
             &["P8"],
