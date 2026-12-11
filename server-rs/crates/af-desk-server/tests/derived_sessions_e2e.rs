@@ -133,7 +133,24 @@ if [ "${{1:-}}" = "exec" ] || [ "${{2:-}}" = "exec" ]; then
   printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"conformance ok"}}}}'
   exit 0
 fi
-printf '%s\n' '{{"type":"result","result":"conformance ok","session_id":"claude-s-1"}}'
+reply="conformance ok"
+case "${{2:-}}" in
+  *"fixture-failed-review"*) exit 1 ;;
+  *"fixture-held-review"*)
+    i=0
+    while [ ! -f "{root_str}/release-review" ]; do
+      [ "$i" -lt 300 ] || exit 1
+      /bin/sleep 0.05
+      i=$((i + 1))
+    done
+    ;;
+esac
+case "${{2:-}}" in
+  *"fixture-no-verdict"*) reply="No structured verdict available" ;;
+  *"fixture-approved-review"*) reply='approved fixture\nVERDICT: APPROVE' ;;
+  *"Review instructions"*) reply='conformance ok\nVERDICT: REQUEST_CHANGES.' ;;
+esac
+printf '{{"type":"result","result":"%s","session_id":"claude-s-1"}}\n' "$reply"
 "#
         );
         fs::write(&bin_path, script).expect("write fake cli");
@@ -588,7 +605,7 @@ async fn checkpoints_restore_handoff_and_review_real_server_journey() {
         .call(
             Method::POST,
             &format!("/api/sessions/{sid}/review"),
-            Some(json!({ "provider": "claude", "focus": "Check concurrency" })),
+            Some(json!({ "provider": "claude", "focus": "fixture-approved-review" })),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{review}");
@@ -612,6 +629,55 @@ async fn checkpoints_restore_handoff_and_review_real_server_journey() {
     assert!(!review_wt_path.join("added_after_t1.txt").exists());
 
     let review_path = format!("/api/sessions/{sid}/review");
+    let db = harness.server().state().db.clone().unwrap();
+    let request_review = |focus: &str| {
+        harness.call(
+            Method::POST,
+            &review_path,
+            Some(json!({"provider":"claude", "focus":focus})),
+        )
+    };
+    for (focus, round, outcome) in [
+        ("Check concurrency", 1, "completed"),
+        ("fixture-approved-review", 2, "completed"),
+        ("fixture-no-verdict", 1, "completed"),
+        ("fixture-failed-review", 1, "failed"),
+        ("fixture-held-review", 1, "interrupted"),
+    ] {
+        let (st, review) = request_review(focus).await;
+        assert_eq!(st, StatusCode::OK, "{review}");
+        let rid = review["sessionId"].as_str().unwrap();
+        if outcome == "interrupted" {
+            let (st, result) = harness
+                .call(
+                    Method::POST,
+                    &format!("/api/sessions/{rid}/interrupt"),
+                    Some(json!({})),
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK, "{result}");
+        }
+        wait_for_session_idle(&harness, rid).await;
+        let snapshot = db.load_derived_source_snapshot(rid).unwrap();
+        assert_eq!(snapshot.last_turn.unwrap().status, outcome);
+        let brief = snapshot
+            .root_items
+            .iter()
+            .find(|i| i["kind"] == "user_message")
+            .unwrap()["input"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(brief.contains(&format!("Round {round} of 3")), "{brief}");
+        if outcome != "completed" {
+            assert!(
+                !snapshot
+                    .root_items
+                    .iter()
+                    .any(|item| item["kind"] == "assistant_message"
+                        && item["text"].as_str().is_some_and(|s| !s.is_empty()))
+            );
+        }
+    }
     let mut previous_sha = String::new();
     for round in 1..=3 {
         if round == 2 {
@@ -626,43 +692,33 @@ async fn checkpoints_restore_handoff_and_review_real_server_journey() {
             wait_for_session_idle(&harness, &sid).await;
             wait_for_checkpoint_count(&harness, &sid, 5).await;
         }
-        let request = || {
-            harness.call(
-                Method::POST,
-                &review_path,
-                Some(json!({"provider":"claude"})),
-            )
+        let (status, result) = if round == 3 {
+            let (first, second) = tokio::join!(
+                request_review("fixture-held-review"),
+                request_review("fixture-held-review")
+            );
+            let (accepted, blocked) = if first.0 == StatusCode::OK {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            assert_eq!(blocked.0, StatusCode::CONFLICT, "{}", blocked.1);
+            assert_eq!(blocked.1["error"]["code"], "turn_running");
+            let (status, ledger) = harness
+                .call(Method::GET, &format!("{project_state}/impossible"), None)
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(ledger["proposals"], json!([]));
+            fs::write(harness.root.join("release-review"), b"go").unwrap();
+            accepted
+        } else {
+            request_review("Check revised source").await
         };
-        let rid = match round {
-            1 => review_id.clone(),
-            2 => {
-                let (status, result) = request().await;
-                assert_eq!(status, StatusCode::OK, "{result}");
-                result["sessionId"].as_str().unwrap().to_owned()
-            }
-            _ => {
-                let (first, second) = tokio::join!(request(), request());
-                let (accepted, blocked) = if first.0 == StatusCode::OK {
-                    (first, second)
-                } else {
-                    (second, first)
-                };
-                assert_eq!(accepted.0, StatusCode::OK, "{}", accepted.1);
-                assert_eq!(blocked.0, StatusCode::CONFLICT, "{}", blocked.1);
-                assert_eq!(blocked.1["error"]["code"], "review_round_cap_reached");
-                accepted.1["sessionId"].as_str().unwrap().to_owned()
-            }
-        };
-        let settled = wait_for_session_idle(&harness, &rid).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let rid = result["sessionId"].as_str().unwrap();
+        let settled = wait_for_session_idle(&harness, rid).await;
         let head = settled["forkedFrom"]["reviewedSha"].as_str().unwrap();
-        let snapshot = harness
-            .server()
-            .state()
-            .db
-            .as_ref()
-            .unwrap()
-            .load_derived_source_snapshot(&rid)
-            .unwrap();
+        let snapshot = db.load_derived_source_snapshot(rid).unwrap();
         let brief = snapshot
             .root_items
             .iter()
@@ -678,6 +734,13 @@ async fn checkpoints_restore_handoff_and_review_real_server_journey() {
         ] {
             assert!(brief.contains(required), "{required} missing in {brief}");
         }
+        assert_eq!(brief.contains("STEP_BACK_REQUIRED"), round == 3);
+        if round == 3 {
+            assert!(brief.contains("If BLOCKING or MAJOR defects remain"));
+            assert!(
+                brief.contains("stop incremental patching, step back and reconsider the approach")
+            );
+        }
         if round >= 2 {
             for required in [
                 "diff-only",
@@ -689,12 +752,29 @@ async fn checkpoints_restore_handoff_and_review_real_server_journey() {
                 assert!(brief.contains(required), "{required} missing in {brief}");
             }
         }
+        if round == 1 {
+            let (st, result) = harness
+                .call(
+                    Method::POST,
+                    &format!("/api/sessions/{rid}/messages"),
+                    Some(json!({"text":"fixture-no-verdict follow-up"})),
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK, "{result}");
+            wait_for_session_idle(&harness, rid).await;
+            let follow_up = db.load_derived_source_snapshot(rid).unwrap();
+            assert!(
+                follow_up
+                    .root_items
+                    .iter()
+                    .any(|item| item["text"] == "No structured verdict available")
+            );
+        }
         if round == 2 {
             assert_ne!(previous_sha, head);
         }
         previous_sha = head.to_owned();
     }
-    let db = harness.server().state().db.clone().unwrap();
     db.with_conn(|conn| Ok(conn.execute_batch("CREATE TEMP TRIGGER fail_review_ledger BEFORE INSERT ON self_improvement_proposals BEGIN SELECT RAISE(ABORT, 'capture failure'); END;")?)).unwrap();
     let (status, cap) = harness
         .call(
@@ -1201,14 +1281,18 @@ async fn disabled_class_b_omits_project_learnings_at_provider_entry() {
         )
         .await;
     assert_eq!(st, StatusCode::OK);
-    harness
-        .server()
-        .state()
-        .db
-        .as_ref()
-        .unwrap()
-        .upsert_self_improvement_lesson(pid, "Previously saved sentinel lesson", None)
-        .unwrap();
+    let project_state = format!("/api/projects/{pid}/self-improvement");
+    let (st, lesson) = harness
+        .call(
+            Method::POST,
+            &format!("{project_state}/lessons"),
+            Some(json!({"text":"Previously saved sentinel lesson"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{lesson}");
+    let (st, state) = harness.call(Method::GET, &project_state, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(state["slopMeter"]["activeLessonCount"], 1);
     let path = format!("/api/projects/{pid}/self-improvement/impossible");
     let (st, err) = harness.call(Method::POST, &path, Some(json!({}))).await;
     assert_eq!(st, StatusCode::CONFLICT);

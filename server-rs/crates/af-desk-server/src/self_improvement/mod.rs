@@ -373,9 +373,6 @@ fn mask_install_token(text: &str, token: &str) -> String {
 fn loop_settings(
     data_dir: &Path,
 ) -> Result<SelfImprovementSettingsData, (&'static str, &'static str)> {
-    if class_b_off() {
-        return Err(("class_b_disabled", "Class B is disabled"));
-    }
     let settings = read_self_improvement_settings(&read_settings_json(data_dir));
     if !settings.enabled {
         return Err((
@@ -391,6 +388,9 @@ pub(crate) async fn project_learnings(
     data_dir: &Path,
     project_id: &str,
 ) -> Option<String> {
+    if class_b_off() {
+        return None;
+    }
     loop_settings(data_dir).ok()?;
     let pid = project_id.to_owned();
     let lessons = run_db(db, move |db| db.list_self_improvement_lessons(&pid))
@@ -409,10 +409,11 @@ pub(crate) async fn project_learnings(
             lesson.split_whitespace().collect::<Vec<_>>().join(" ")
         );
         let remaining = 1500 - block.len();
-        if remaining <= 3 {
+        let cut = line.floor_char_boundary(remaining.min(line.len()));
+        if cut <= 3 {
             break;
         }
-        block.push_str(&line[..line.floor_char_boundary(remaining.min(line.len()))]);
+        block.push_str(&line[..cut]);
     }
     (!lessons.is_empty()).then_some(block)
 }
@@ -427,7 +428,8 @@ pub(crate) async fn capture_rollback(
     let Some(pid) = session.project_id.clone() else {
         return Ok(());
     };
-    if changed.is_empty() && deleted.is_empty()
+    if class_b_off()
+        || changed.is_empty() && deleted.is_empty()
         || !loop_settings(ctx.data_dir).is_ok_and(|s| s.capture_review_lessons)
     {
         return Ok(());
@@ -554,7 +556,8 @@ async fn impossible_route(
             .filter(|p| p["kind"] == "impossible_task")
             .map(|mut p| {
                 let failed = field(&p["payload"], "failedModel");
-                p["replayCandidate"] = json!(models.iter().any(|m| Some(*m) != failed));
+                p["replayCandidate"] =
+                    json!(p["status"] != "dismissed" && models.iter().any(|m| Some(*m) != failed));
                 p
             })
             .collect();
@@ -751,9 +754,7 @@ pub async fn handle_project_route(
         let (lessons, slop_meter) = match run_db(ctx.db, move |db| {
             Ok((
                 db.list_self_improvement_lessons(&pid_l)?,
-                (!class_b_off())
-                    .then(|| db.self_improvement_slop_meter(&pid_l))
-                    .transpose()?,
+                db.self_improvement_slop_meter(&pid_l)?,
             ))
         })
         .await

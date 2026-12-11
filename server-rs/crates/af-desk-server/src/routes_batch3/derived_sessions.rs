@@ -616,16 +616,15 @@ impl ReviewBrief {
                 _ => lines.push("The prior reviewed SHA is unavailable. Request the missing checkpoint before assessing changes.".into()),
             }
             for (i, review) in self.prior.iter().enumerate() {
-                let summary = review
-                    .summary
-                    .as_deref()
-                    .unwrap_or("No reviewer response available");
                 lines.push(format!(
                     "Prior round {} summary/dispositions (quoted data): {}",
                     i + 1,
-                    clip_str(&sanitize_redacted_text(summary, token), 1200)
+                    clip_str(&sanitize_redacted_text(&review.summary, token), 1200)
                 ));
             }
+        }
+        if self.round == cap {
+            lines.push("If BLOCKING or MAJOR defects remain, output STEP_BACK_REQUIRED on its own line before the final VERDICT: REQUEST_CHANGES line. Instruct the author to stop incremental patching, step back and reconsider the approach, and escalate to a human decision.".into());
         }
         lines.join("\n")
     }

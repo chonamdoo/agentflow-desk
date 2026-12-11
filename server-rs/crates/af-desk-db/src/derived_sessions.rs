@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use af_protocol::review_verdict::ReviewVerdict;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -55,7 +56,7 @@ fn collect_edited_paths_from_item(item: &Value, seen: &mut HashSet<String>, out:
 
 pub struct PriorSessionReview {
     pub reviewed_sha: Option<String>,
-    pub summary: Option<String>,
+    pub summary: String,
 }
 
 impl DeskDb {
@@ -65,25 +66,63 @@ impl DeskDb {
     ) -> Result<Vec<PriorSessionReview>, DbError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT COALESCE(json_extract(s.forked_from, '$.reviewedSha'), c.commit_sha),
-                    (SELECT json_extract(i.data, '$.text') FROM items i
-                     WHERE i.session_id = s.id AND i.thread_id = s.root_thread_id
-                       AND json_extract(i.data, '$.kind') = 'assistant_message'
-                     ORDER BY i.position DESC LIMIT 1)
-                 FROM sessions s LEFT JOIN checkpoints c ON c.session_id = ?1
+                "SELECT t.status, s.id, s.root_thread_id,
+                        COALESCE(json_extract(s.forked_from, '$.reviewedSha'), c.commit_sha)
+                 FROM sessions s JOIN turns t ON t.rowid = (
+                     SELECT latest.rowid FROM turns latest
+                     WHERE latest.session_id = s.id AND latest.thread_id = s.root_thread_id
+                     ORDER BY latest.started_at DESC, latest.rowid DESC LIMIT 1)
+                 LEFT JOIN checkpoints c ON c.session_id = ?1
                     AND c.idx = json_extract(s.forked_from, '$.checkpoint')
                  WHERE json_valid(s.forked_from) AND json_extract(s.forked_from, '$.sessionId') = ?1
                     AND json_extract(s.forked_from, '$.kind') = 'review'
-                 ORDER BY s.created_at, s.rowid LIMIT ?2",
+                    AND s.status NOT IN ('failed', 'cancelled', 'interrupted')
+                 ORDER BY s.created_at DESC, s.rowid DESC",
             )?;
-            Ok(stmt
-                .query_map(params![source_id, af_protocol::MAX_REVIEW_ROUNDS], |row| {
-                    Ok(PriorSessionReview {
-                        reviewed_sha: row.get(0)?,
-                        summary: row.get(1)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?)
+            let mut summaries = conn.prepare(
+                "SELECT json_extract(i.data, '$.text') FROM items i
+                 JOIN turns t ON t.session_id = i.session_id AND t.id = i.turn_id
+                 WHERE i.session_id = ?1 AND i.thread_id = ?2 AND t.status = 'completed'
+                   AND i.kind = 'assistant_message' AND i.status = 'completed'
+                 ORDER BY i.position DESC",
+            )?;
+            let mut rows = stmt.query([source_id])?;
+            let mut prior = Vec::new();
+            'sessions: while let Some(row) = rows.next()? {
+                match row.get::<_, String>(0)?.as_str() {
+                    "completed" => {}
+                    "queued" | "starting" | "running" | "waiting" => {
+                        return Err(DbError::Conflict {
+                            code: "turn_running",
+                            message: "Wait for the current review to finish first".into(),
+                        });
+                    }
+                    _ => continue,
+                }
+                let mut responses =
+                    summaries.query(params![row.get::<_, String>(1)?, row.get::<_, String>(2)?])?;
+                while let Some(response) = responses.next()? {
+                    let Some(summary) = response.get::<_, Option<String>>(0)? else {
+                        continue;
+                    };
+                    match summary.lines().rev().find_map(ReviewVerdict::from_line) {
+                        Some(ReviewVerdict::Approve) => break 'sessions,
+                        Some(ReviewVerdict::RequestChanges) => {
+                            prior.push(PriorSessionReview {
+                                reviewed_sha: row.get(3)?,
+                                summary,
+                            });
+                            break;
+                        }
+                        None => continue,
+                    }
+                }
+                if prior.len() == usize::from(af_protocol::MAX_REVIEW_ROUNDS) {
+                    break;
+                }
+            }
+            prior.reverse();
+            Ok(prior)
         })
     }
 

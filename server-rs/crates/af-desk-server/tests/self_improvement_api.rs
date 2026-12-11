@@ -1733,6 +1733,31 @@ async fn impossible_ledger_and_strengthened_replay_real_server() {
     let entries = list["proposals"].as_array().unwrap();
     assert_eq!(entries.len(), 3);
     assert!(entries.iter().all(|entry| entry["replayCandidate"] == true));
+    let dismissed = entries[1]["id"].as_str().unwrap();
+    let proposals = path.strip_suffix("/impossible").unwrap();
+    let (st, result) = http_req(
+        port,
+        Method::PATCH,
+        &format!("{proposals}/proposals/{dismissed}"),
+        Some(json!({"status":"dismissed"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{result}");
+    let (st, list) = http_req(
+        port,
+        Method::GET,
+        &format!("{path}?candidateModel=new"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let entry = list["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == dismissed)
+        .unwrap();
+    assert_eq!(entry["replayCandidate"], false);
     let replay = format!("{path}/{}/replay", entries[0]["id"].as_str().unwrap());
     let (st, err) = http_req(port, Method::POST, &replay, Some(json!({}))).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);

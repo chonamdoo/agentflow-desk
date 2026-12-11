@@ -818,16 +818,6 @@ impl DeskDb {
         })
     }
 
-    /// Enables or disables a known provider atomically under the database write transaction.
-    pub fn toggle_provider_disabled(
-        &self,
-        data_dir: &Path,
-        provider_id: &str,
-        enabled: bool,
-    ) -> Result<Value, DbError> {
-        self.toggle_provider_disabled_for_actor(data_dir, provider_id, enabled, false)
-    }
-
     pub fn toggle_provider_disabled_for_actor(
         &self,
         data_dir: &Path,

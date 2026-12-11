@@ -4612,6 +4612,18 @@ async fn prepare_session_turn_context_with_options(
         (rendered_turn_context, None)
     };
 
+    let turn_context = if !has_resume
+        && let Some(pid) = session.project_id.as_deref()
+        && let Some(block) = crate::self_improvement::project_learnings(db, data_dir, pid).await
+    {
+        Some(match turn_context {
+            Some(context) => format!("{context}\n\n{block}"),
+            None => block,
+        })
+    } else {
+        turn_context
+    };
+
     let everyday_context = parse_session_mode_and_lens_from_record(session)
         .ok()
         .and_then(|(mode, lens)| {
@@ -4675,15 +4687,6 @@ async fn prepare_session_turn_context_with_options(
         TurnInstructions::compose(role_prompt, shared_instructions)
     } else {
         TurnInstructions::empty()
-    };
-
-    let base_instructions = if !has_resume
-        && let Some(pid) = session.project_id.as_deref()
-        && let Some(block) = crate::self_improvement::project_learnings(db, data_dir, pid).await
-    {
-        base_instructions.with_section(&block)
-    } else {
-        base_instructions
     };
 
     let (effective_ts_level, effective_ts_note) =
@@ -11935,16 +11938,22 @@ done
         let proj_b_dir = dir.join("proj-b");
         std::fs::create_dir_all(&proj_a_dir).expect("proj a dir");
         std::fs::create_dir_all(&proj_b_dir).expect("proj b dir");
-        db.create_project(&json!({
-            "name": "Alpha",
-            "path": proj_a_dir.display().to_string()
-        }))
-        .expect("create alpha");
+        let (alpha, _) = db
+            .create_project(&json!({
+                "name": "Alpha",
+                "path": proj_a_dir.display().to_string()
+            }))
+            .expect("create alpha");
 
+        db.patch_settings_json(&dir, &json!({"selfImprovement":{"enabled":true}}))
+            .unwrap();
+        db.upsert_self_improvement_lesson(&alpha.id, "Verify the checkpoint", None)
+            .unwrap();
         let (mut orch_session, _) = db
             .create_session(&json!({
                 "provider": "claude",
                 "role": "orchestrator",
+                "projectId": alpha.id,
                 "cwd": dir.display().to_string()
             }))
             .expect("create orchestrator session");
@@ -11977,6 +11986,10 @@ done
         let sys1 = turn1.instructions.as_deref().expect("turn1 system");
         let sys2 = turn2.instructions.as_deref().expect("turn2 system");
         assert_eq!(sys1.as_bytes(), sys2.as_bytes());
+        assert!(!sys1.contains("[Project Learnings]"));
+        assert!(turn1.effective_prompt.contains("[Project Learnings]"));
+        assert!(turn1.effective_prompt.contains("Verify the checkpoint"));
+        assert!(!turn2.effective_prompt.contains("[Project Learnings]"));
         assert_eq!(
             compute_static_prefix_sha256(Some(sys1)),
             compute_static_prefix_sha256(Some(sys2))
