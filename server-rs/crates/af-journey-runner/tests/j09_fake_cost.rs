@@ -46,6 +46,7 @@ fn ensure_paths() -> RunnerPaths {
         server_bin,
         runner_bin,
         migrations_dir,
+        ui_cache_dir: None,
         fixtures_dir: None,
     }
 }

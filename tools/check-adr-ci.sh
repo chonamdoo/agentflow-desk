@@ -190,6 +190,7 @@ STAGE10_CARGO_TEST_SPECS=(
   "af-desk-db|--test pm_swarm_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs --test provider_allowlist_seed"
   "af-tamper-verdict|"
   "af-arch-lint|--test execution_sites_policy_matrix"
+  "$DESK_SERVER_PKG|--test qa_codemode_mcp_e2e"
 )
 
 G1_SERVER_PKGS_SUMMARY="$(join_by '+' ${G1_SERVER_PKGS[@]+"${G1_SERVER_PKGS[@]}"})"

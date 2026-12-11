@@ -293,6 +293,17 @@ pub struct FileAssert {
     pub not_contains: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum UiStep {
+    Cached(crate::ui_core::replay::CachedUiStep),
+    Description {
+        surface: String,
+        action: String,
+        args: Option<Value>,
+    },
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct StepSpec {
@@ -301,7 +312,7 @@ pub struct StepSpec {
     pub actor: String,
     pub intent: String,
     pub api: Option<ApiStep>,
-    pub ui: Option<Value>,
+    pub ui: Option<UiStep>,
     pub ws_assert: Vec<WsAssert>,
     pub ws_action: Option<WsAction>,
     pub fake_control: Option<FakeControl>,
@@ -578,6 +589,12 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
             || !ids.insert(st.id.as_str())
         {
             return Err(format!("invalid or duplicate step id '{}'", st.id));
+        }
+        if st.tier != StepTier::T1
+            && matches!(st.ui, Some(UiStep::Description { .. }))
+            && st.api.is_none()
+        {
+            return Err("descriptive T0 UI steps require an API action".into());
         }
         if st.actor.starts_with("mobile:") && actor_mobile_scope(&st.actor).is_none() {
             return Err(format!(

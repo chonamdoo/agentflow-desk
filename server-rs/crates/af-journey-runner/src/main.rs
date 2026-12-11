@@ -27,6 +27,8 @@ struct CliOpts {
     dir: Option<PathBuf>,
     srv: Option<PathBuf>,
     mig: Option<PathBuf>,
+    strict_ui: bool,
+    cache_dir: Option<PathBuf>,
     serve_l2: bool,
     exit_stdin: bool,
     expect_fail: bool,
@@ -63,6 +65,13 @@ fn parse_cli(cmd: &str, args: &[String]) -> Result<CliOpts, String> {
             "--dir" if cmd != "self-test" => o.dir = Some(flag_val(args, &mut i, "--dir")?.into()),
             "--tier" if cmd == "run" => o.tier = flag_val(args, &mut i, "--tier")?.into(),
             "--only" if cmd == "run" => o.only = Some(flag_val(args, &mut i, "--only")?.into()),
+            "--strict-replay" | "--strict-cache" if cmd == "run" => {
+                o.strict_ui = true;
+                i += 1;
+            }
+            "--cache-dir" if cmd == "run" => {
+                o.cache_dir = Some(flag_val(args, &mut i, "--cache-dir")?.into())
+            }
             "--serve-for-l2" if cmd == "run" => {
                 o.serve_l2 = true;
                 i += 1;
@@ -99,6 +108,11 @@ fn parse_cli(cmd: &str, args: &[String]) -> Result<CliOpts, String> {
     }
     if o.expect_fail && o.serve_l2 {
         return Err("--expect-fail cannot be combined with --serve-for-l2".into());
+    }
+    if o.strict_ui && (o.expect_fail || o.serve_l2 || o.exit_stdin)
+        || o.cache_dir.is_some() && o.serve_l2
+    {
+        return Err("incompatible UI replay flags".into());
     }
     if cmd == "validate" {
         o.dir = pos.into_iter().next().or(o.dir);
@@ -183,6 +197,36 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<ExitCode, String> {
             if o.tier != "fake" {
                 return Err(format!("unsupported tier '{}'", o.tier));
             }
+            let cache_for = |file: &Path| {
+                o.cache_dir
+                    .clone()
+                    .unwrap_or_else(|| file.parent().unwrap_or(Path::new(".")).join(".e2e/cache"))
+            };
+            if o.strict_ui {
+                let files = match o.only {
+                    Some(ref name) if Path::new(name).is_file() => vec![PathBuf::from(name)],
+                    _ => collect_journeys(&default_dir(o.dir)?)?,
+                };
+                let mut operations = 0;
+                for file in files {
+                    let spec = load_spec(&file).map_err(|_| "invalid strict UI journey")?;
+                    if o.only
+                        .as_deref()
+                        .is_some_and(|name| !Path::new(name).is_file() && name != spec.id)
+                    {
+                        continue;
+                    }
+                    operations += af_journey_runner::ui_core::replay::strict_journey(
+                        &spec,
+                        &cache_for(&file),
+                    )?;
+                }
+                if operations == 0 {
+                    return Err("no matching UI steps".into());
+                }
+                println!("{}", json!({"operations":operations}));
+                return Ok(ExitCode::SUCCESS);
+            }
             let mut paths = resolve_default_paths(o.srv.as_deref(), o.mig.as_deref())?;
             run_class_a_self_tests(&paths).await?;
             if o.serve_l2 {
@@ -227,6 +271,7 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<ExitCode, String> {
                         continue;
                     }
                     matched += 1;
+                    paths.ui_cache_dir = Some(cache_for(&f));
                     let res = run_journey_t0_classified(&spec, &paths).await;
                     let outcome = evaluate_expect_fail(&spec.id, &f, res);
                     match &outcome {
@@ -263,6 +308,7 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<ExitCode, String> {
                 {
                     continue;
                 }
+                paths.ui_cache_dir = Some(cache_for(&f));
                 reports.push(run_journey_t0(&spec, &paths).await?);
             }
             if reports.is_empty() {

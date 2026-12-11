@@ -1,0 +1,277 @@
+use af_redact::RedactedText;
+use serde::{Deserialize, Serialize};
+
+use super::{
+    Action, CompactSnapshot, DeltaAnchors, LogRing, RedactedNode, SemanticNode,
+    SnapshotFixtureDriver, TraceTargetDescriptor, UiAssertion, UiSurfaceDriver, compact_snapshot,
+    compute_delta_anchors, nodes_from_dom, relocate_target,
+};
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Operation {
+    Act {
+        target: TraceTargetDescriptor,
+        action: Action,
+        anchors: DeltaAnchors,
+    },
+    Assert {
+        assertion: UiAssertion,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Entry {
+    pub operation: Operation,
+    pub sha256: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Evidence {
+    pub lease_id: String,
+    pub commit_sha: String,
+    pub nodes: Vec<SemanticNode>,
+    pub logs: Vec<String>,
+    pub entries: Vec<Entry>,
+}
+
+impl Evidence {
+    pub(super) fn seed(&self) -> String {
+        digest(&(
+            "afdesk.qa.v1",
+            &self.lease_id,
+            &self.commit_sha,
+            &self.nodes,
+            &self.logs,
+        ))
+    }
+}
+
+pub(super) fn digest(value: &impl Serialize) -> String {
+    af_redact::sha256_hex(serde_json::json!(value).to_string().as_bytes())
+}
+
+fn mask(text: &str, secrets: &[String]) -> String {
+    if secrets.iter().any(|secret| text.contains(secret)) {
+        return "[REDACTED]".into();
+    }
+    RedactedText::redact(text).into_inner()
+}
+
+pub(super) fn secure_values(nodes: &[SemanticNode]) -> Vec<String> {
+    let mut secrets: Vec<_> = nodes
+        .iter()
+        .filter(|n| n.secure)
+        .flat_map(|n| [&n.value, &n.text])
+        .filter(|v| !v.is_empty() && *v != "[REDACTED]")
+        .cloned()
+        .collect();
+    secrets.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    secrets.dedup();
+    secrets
+}
+
+pub(super) fn sanitize_nodes(nodes: &mut [SemanticNode], secrets: &[String]) {
+    let identifiers: Vec<_> = secrets
+        .iter()
+        .filter(|s| s.chars().count() >= 4)
+        .cloned()
+        .collect();
+    for n in nodes {
+        for field in [&mut n.kind, &mut n.test_id]
+            .into_iter()
+            .chain(n.container.iter_mut())
+        {
+            *field = mask(field, &identifiers);
+        }
+        for field in [&mut n.label, &mut n.value, &mut n.placeholder, &mut n.text] {
+            *field = mask(field, secrets);
+        }
+        if n.secure {
+            n.value = "[REDACTED]".into();
+            n.text = "[REDACTED]".into();
+        }
+    }
+}
+
+fn sanitize_logs(logs: &str, secrets: &[String]) -> Vec<String> {
+    let mut ring = LogRing::default();
+    let mut input = logs.to_owned();
+    for secret in secrets.iter().filter(|s| s.contains('\n')) {
+        input = input.replace(secret, "[REDACTED]");
+    }
+    let redacted = RedactedText::redact(&input);
+    for line in redacted.as_str().lines() {
+        ring.append(&format!("{}\n", mask(line, secrets)));
+    }
+    ring.select(0, None, usize::MAX)
+        .lines
+        .into_iter()
+        .map(|line| line.text.clone())
+        .collect()
+}
+
+pub struct UiRecording {
+    driver: SnapshotFixtureDriver,
+    evidence: Evidence,
+    secrets: Vec<String>,
+    bundle_bytes: usize,
+}
+
+impl UiRecording {
+    pub fn start(
+        lease_id: String,
+        commit_sha: String,
+        mut nodes: Vec<SemanticNode>,
+        logs: &str,
+    ) -> Result<Self, String> {
+        if lease_id.is_empty()
+            || lease_id.len() > 128
+            || !lease_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || RedactedText::try_from_clean(&lease_id).is_err()
+            || !matches!(commit_sha.len(), 40 | 64)
+            || !commit_sha.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err("invalid lease_id or commit_sha".into());
+        }
+        let secrets = secure_values(&nodes);
+        if secrets.iter().any(|s| {
+            lease_id == *s
+                || commit_sha == *s
+                || (s.chars().count() >= 4 && (lease_id.contains(s) || commit_sha.contains(s)))
+        }) {
+            return Err("sensitive evidence binding".into());
+        }
+        sanitize_nodes(&mut nodes, &secrets);
+        let logs = sanitize_logs(logs, &secrets);
+        let driver = SnapshotFixtureDriver::new(nodes.clone());
+        let evidence = Evidence {
+            lease_id,
+            commit_sha,
+            nodes,
+            logs,
+            entries: Vec::new(),
+        };
+        let bundle_bytes = serde_json::to_vec(&evidence)
+            .expect("serializable evidence")
+            .len();
+        if bundle_bytes > super::replay::MAX_BUNDLE_BYTES {
+            return Err("evidence size limit".into());
+        }
+        Ok(Self {
+            driver,
+            evidence,
+            secrets,
+            bundle_bytes,
+        })
+    }
+
+    pub fn from_dom(
+        lease_id: String,
+        commit_sha: String,
+        dom: &serde_json::Value,
+        logs: &str,
+    ) -> Result<Self, String> {
+        Self::start(
+            lease_id,
+            commit_sha,
+            nodes_from_dom(dom).map_err(|_| "invalid DOM snapshot")?,
+            logs,
+        )
+    }
+
+    pub fn snapshot(&self) -> Result<CompactSnapshot, String> {
+        Self::snapshot_of(self.driver.nodes())
+    }
+
+    fn snapshot_of(nodes: &[SemanticNode]) -> Result<CompactSnapshot, String> {
+        let nodes = nodes
+            .iter()
+            .cloned()
+            .map(RedactedNode::from_safe)
+            .collect::<Vec<_>>();
+        compact_snapshot(&nodes).map_err(str::to_owned)
+    }
+
+    fn target(&self, reference: &str) -> Result<TraceTargetDescriptor, String> {
+        self.snapshot()?
+            .refs
+            .remove(reference)
+            .ok_or_else(|| "unknown snapshot reference".into())
+    }
+
+    fn append(&mut self, operation: Operation) -> Result<(), String> {
+        let previous = self
+            .evidence
+            .entries
+            .last()
+            .map(|e| e.sha256.clone())
+            .unwrap_or_else(|| self.evidence.seed());
+        let entry = Entry {
+            sha256: digest(&(&previous, &operation)),
+            operation,
+        };
+        let bytes = serde_json::to_vec(&entry)
+            .expect("serializable evidence entry")
+            .len()
+            + usize::from(!self.evidence.entries.is_empty());
+        if self.bundle_bytes + bytes > super::replay::MAX_BUNDLE_BYTES {
+            return Err("evidence size limit".into());
+        }
+        self.bundle_bytes += bytes;
+        self.evidence.entries.push(entry);
+        Ok(())
+    }
+
+    pub fn act(&mut self, reference: &str, action: Action) -> Result<CompactSnapshot, String> {
+        let target = self.target(reference)?;
+        let before = self.driver.nodes();
+        let (index, _) = relocate_target(&target, before).map_err(|e| format!("{e:?}"))?;
+        match &action {
+            Action::Fill { value } | Action::Select { value } | Action::Press { key: value }
+                if before[index].secure
+                    || self.secrets.iter().any(|secret| value.contains(secret))
+                    || RedactedText::try_from_clean(value).is_err() =>
+            {
+                return Err("sensitive input cannot be recorded".into());
+            }
+            _ => {}
+        }
+        let mut next = SnapshotFixtureDriver::new(before.to_vec());
+        next.act(index, &action)?;
+        let anchors = compute_delta_anchors(before, next.nodes()).map_err(|e| format!("{e:?}"))?;
+        let snapshot = Self::snapshot_of(next.nodes())?;
+        self.append(Operation::Act {
+            target,
+            action,
+            anchors,
+        })?;
+        self.driver = next;
+        Ok(snapshot)
+    }
+
+    pub fn assert_ref(
+        &mut self,
+        reference: &str,
+        expected_text: Option<String>,
+    ) -> Result<(), String> {
+        let target = self.target(reference)?;
+        let assertion = match expected_text {
+            Some(text) => UiAssertion::TextEquals { target, text },
+            None => UiAssertion::Exists { target },
+        };
+        assertion.verify(self.driver.nodes())?;
+        self.append(Operation::Assert { assertion })
+    }
+
+    pub fn bundle(&self) -> Result<String, String> {
+        if self.evidence.entries.is_empty() {
+            return Err("empty recording".into());
+        }
+        serde_json::to_string(&self.evidence).map_err(|_| "invalid recording".into())
+    }
+}

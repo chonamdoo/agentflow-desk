@@ -86,6 +86,7 @@ dependencies = [
  "af-desk-db",
  "af-desk-server",
  "af-factory-core",
+ "af-journey-runner",
  "af-policy",
  "af-protocol",
  "af-redact",
@@ -165,6 +166,7 @@ dependencies = [
 name = "af-journey-runner"
 version = "0.1.0"
 dependencies = [
+ "af-redact",
  "bytes",
  "futures-util",
  "http",

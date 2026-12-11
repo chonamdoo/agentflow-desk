@@ -1241,6 +1241,16 @@ pub async fn run_journey_t0_classified(
                 message,
             };
             executed += 1;
+            if let Some(crate::schema::UiStep::Cached(cached)) = &step.ui {
+                cached
+                    .run(
+                        paths
+                            .ui_cache_dir
+                            .as_deref()
+                            .unwrap_or(Path::new(".e2e/cache")),
+                    )
+                    .map_err(step_assert)?;
+            }
             if let Some(fc) = &step.fake_control {
                 apply_fake_control(&step.id, &sb, fc, &mut vars, &jvars)
                     .map_err(JourneyError::Harness)?;

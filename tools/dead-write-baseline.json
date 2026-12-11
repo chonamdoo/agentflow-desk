@@ -53,7 +53,6 @@
     "db_column:decision_card_metrics.unverified_overflow",
     "db_column:github_sync_state.updated_at",
     "db_column:history_purge.finished_ms",
-    "db_column:items.status",
     "db_column:mcp_tokens.created_at",
     "db_column:mcp_tokens.id",
     "db_column:mcp_tokens.project_id",
