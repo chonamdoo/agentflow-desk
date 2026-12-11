@@ -102,10 +102,24 @@ impl GateHarness {
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };
-        let server =
-            spawn_server_with_isolated_discovery(config, discovery_home, discovery_bin, true)
-                .await
-                .expect("spawn server");
+        let server = spawn_server_with_isolated_discovery(
+            config,
+            discovery_home.clone(),
+            discovery_bin.clone(),
+            true,
+        )
+        .await
+        .expect("spawn server");
+        server.set_test_setup_probe_env(
+            Some(
+                af_desk_server::setup_status::SetupProbeEnv::for_isolated_path(
+                    discovery_bin,
+                    discovery_home,
+                    PROBE_TIMEOUT,
+                ),
+            ),
+            None,
+        );
         server.computer_use().set_dry_run_os_commands(true);
         server
             .computer_use()
@@ -1463,7 +1477,22 @@ async fn verify_home_project_request_wiring(
 #[tokio::test]
 async fn g1_client_server_wiring_and_capability_gate() {
     let root = repo_root();
-    let calls = collect_all_repo_calls(&root).expect("collect repo HTTP calls");
+    let calls: Vec<_> = collect_all_repo_calls(&root)
+        .expect("collect repo HTTP calls")
+        .into_iter()
+        .flat_map(|call| {
+            let batch_path = "/api/projects/{param}/swarm/batches/{param}";
+            if call.method == "POST" && call.path.strip_suffix("/{param}") == Some(batch_path) {
+                return ["approve", "reject"]
+                    .map(|action| ClientHttpCall {
+                        path: format!("{batch_path}/{action}"),
+                        ..call.clone()
+                    })
+                    .to_vec();
+            }
+            vec![call]
+        })
+        .collect();
     assert!(
         !calls.is_empty(),
         "extractor returned zero client HTTP calls"
@@ -1500,6 +1529,11 @@ async fn g1_client_server_wiring_and_capability_gate() {
     }
     for required in [
         ("GET", "/api/snapshot"),
+        (
+            "POST",
+            "/api/projects/{param}/swarm/batches/{param}/approve",
+        ),
+        ("POST", "/api/projects/{param}/swarm/batches/{param}/reject"),
         ("GET", "/api/bots/packs"),
         ("GET", "/api/studios"),
         ("GET", "/api/bots/health-summary"),

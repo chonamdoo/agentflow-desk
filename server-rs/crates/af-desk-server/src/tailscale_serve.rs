@@ -2654,22 +2654,26 @@ mod tests {
         }
     }
 
-    async fn bind_v4_without_v6() -> (TcpListener, u16) {
+    fn reserve_loopback_sockets() -> (tokio::net::TcpSocket, tokio::net::TcpSocket, u16) {
         for _ in 0..16 {
-            let listener = TcpListener::bind(("127.0.0.1", 0))
-                .await
-                .expect("bind IPv4 loopback listener");
-            let port = listener.local_addr().expect("v4 local addr").port();
-            if TcpStream::connect(("::1", port)).await.is_err() {
-                return (listener, port);
+            let v4 = tokio::net::TcpSocket::new_v4().expect("create IPv4 socket");
+            v4.bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .expect("reserve IPv4 port");
+            let port = v4.local_addr().expect("v4 local addr").port();
+            let v6 = tokio::net::TcpSocket::new_v6().expect("create IPv6 socket");
+            match v6.bind(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))) {
+                Ok(()) => return (v4, v6, port),
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(error) => panic!("reserve IPv6 port: {error}"),
             }
         }
-        panic!("could not find an IPv4 loopback port unbound on ::1");
+        panic!("could not reserve the same loopback port on IPv4 and IPv6");
     }
 
     #[tokio::test]
     async fn parse_serve_path_holder_detects_top_level_and_foreground_allow_funnel() {
-        let (_v4_listener, ingress_port) = bind_v4_without_v6().await;
+        let (v4, _v6, ingress_port) = reserve_loopback_sockets();
+        let _v4_listener = v4.listen(16).expect("listen on IPv4 loopback");
         let host = "desk-mac.tailnet.ts.net";
 
         let top_host_port = format!(
@@ -2762,7 +2766,19 @@ mod tests {
         );
         drop(v6_listener);
 
-        let (v4_listener, v4_port) = bind_v4_without_v6().await;
+        let (v4, _v6, v4_port) = reserve_loopback_sockets();
+        let localhost_v4_json = format!(
+            r#"{{"Web":{{"desk-mac.tailnet.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://localhost:{v4_port}"}}}}}}}}}}"#
+        );
+        assert_eq!(
+            parse_serve_path_holder(&localhost_v4_json, host, 443, "/", Some(v4_port)).await,
+            ServeRootHolder::Dead
+        );
+        assert_eq!(
+            parse_serve_path_holder(&localhost_v4_json, host, 443, "/", None).await,
+            ServeRootHolder::Dead
+        );
+        let _v4_listener = v4.listen(16).expect("listen on IPv4 loopback");
         let dead_v6_json = format!(
             r#"{{"Web":{{"desk-mac.tailnet.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://[::1]:{v4_port}"}}}}}}}}}}"#
         );
@@ -2783,9 +2799,6 @@ mod tests {
             ServeRootHolder::Other
         );
 
-        let localhost_v4_json = format!(
-            r#"{{"Web":{{"desk-mac.tailnet.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://localhost:{v4_port}"}}}}}}}}}}"#
-        );
         assert_eq!(
             parse_serve_path_holder(&localhost_v4_json, host, 443, "/", Some(v4_port)).await,
             ServeRootHolder::Other
@@ -2793,16 +2806,6 @@ mod tests {
         assert_eq!(
             parse_serve_path_holder(&localhost_v4_json, host, 443, "/", None).await,
             ServeRootHolder::Other
-        );
-        drop(v4_listener);
-
-        assert_eq!(
-            parse_serve_path_holder(&localhost_v4_json, host, 443, "/", Some(v4_port)).await,
-            ServeRootHolder::Dead
-        );
-        assert_eq!(
-            parse_serve_path_holder(&localhost_v4_json, host, 443, "/", None).await,
-            ServeRootHolder::Dead
         );
     }
 

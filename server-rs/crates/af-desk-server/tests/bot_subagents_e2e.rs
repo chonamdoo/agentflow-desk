@@ -1100,7 +1100,9 @@ async fn claude_cursor_subagents_preserve_readonly_handback_apikey_env_and_estop
     let argv_text = fs::read_to_string(&argv_log).expect("argv log");
     assert!(
         argv_text.contains("claude:")
-            && argv_text.contains("--tools  --setting-sources  --no-session-persistence")
+            && argv_text.contains(
+                "--tools  --permission-mode dontAsk --setting-sources  --no-session-persistence"
+            )
             && !argv_text.contains("--dangerously-skip-permissions")
             && argv_text.contains("<subagent_handback>"),
         "{argv_text}"

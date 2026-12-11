@@ -206,7 +206,7 @@ impl Harness {
             .req(
                 Method::POST,
                 "/api/projects",
-                Some(json!({ "name": name, "path": path.display().to_string() })),
+                Some(json!({ "id": format!("p-{seq}"), "name": name, "path": path.display().to_string() })),
             )
             .await;
         assert_eq!(st, StatusCode::CREATED, "{resp}");

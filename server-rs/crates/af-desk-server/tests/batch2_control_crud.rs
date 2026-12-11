@@ -90,13 +90,9 @@ async fn batch2_control_crud_af_compositions_secrets_ssrf_and_qa() {
     fs::create_dir_all(&data_dir).expect("mkdir data");
     fs::create_dir_all(repo_dir.join(".git")).expect("mkdir git");
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    let port = listener.local_addr().expect("addr").port();
     let cfg = Config {
         host: "127.0.0.1".to_string(),
-        port,
+        port: 0,
         token: TEST_TOKEN.to_string(),
         version: "0.7.10-b2".to_string(),
         host_mode: HostMode::Normal,
@@ -112,16 +108,15 @@ async fn batch2_control_crud_af_compositions_secrets_ssrf_and_qa() {
         web_dir: None,
         migrations_dir: Some(migrations_dir()),
     };
-    let state = Arc::new(
-        ServerState::from_config(cfg, port, None)
-            .await
-            .expect("from_config"),
-    );
-    let signals = ShutdownSignals::register().expect("signals");
-    let srv_state = Arc::clone(&state);
-    let srv_task = tokio::spawn(async move {
-        let _ = serve_with_signals(listener, srv_state, signals).await;
-    });
+    let server = af_desk_server::server::spawn_server_with_isolated_discovery(
+        cfg,
+        root.join("discovery-home"),
+        root.join("bin"),
+        true,
+    )
+    .await
+    .expect("spawn server");
+    let port = server.port();
 
     let (st, created_proj) = send_req(
         port,
@@ -435,7 +430,8 @@ async fn batch2_control_crud_af_compositions_secrets_ssrf_and_qa() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let run_id = run["id"].as_str().expect("run_id").to_string();
+    assert_eq!(run["status"], "started");
+    let run_id = run["run"]["id"].as_str().expect("run_id").to_string();
     let (st, cancelled) = send_req(
         port,
         "POST",
@@ -475,8 +471,7 @@ async fn batch2_control_crud_af_compositions_secrets_ssrf_and_qa() {
     let (st, _) = send_req(port, "POST", "/api/af/unknown-bad-op", Some(&json!({}))).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    srv_task.abort();
-    state.release_lock();
+    server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -754,13 +749,9 @@ async fn batch2_af_project_remove_reconciles_pending_cleanup_and_archives_by_pat
     )
     .expect("write tools.lock.json");
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    let port = listener.local_addr().expect("addr").port();
     let cfg = Config {
         host: "127.0.0.1".to_string(),
-        port,
+        port: 0,
         token: TEST_TOKEN.to_string(),
         version: "0.7.10-b2".to_string(),
         host_mode: HostMode::Normal,
@@ -776,11 +767,16 @@ async fn batch2_af_project_remove_reconciles_pending_cleanup_and_archives_by_pat
         web_dir: None,
         migrations_dir: Some(migrations_dir()),
     };
-    let state = Arc::new(
-        ServerState::from_config(cfg, port, None)
-            .await
-            .expect("from_config"),
-    );
+    let server = af_desk_server::server::spawn_server_with_isolated_discovery(
+        cfg,
+        root.join("discovery-home"),
+        root.join("bin"),
+        true,
+    )
+    .await
+    .expect("spawn server");
+    let port = server.port();
+    let state = server.state();
     let db = state.db.as_ref().expect("db");
     db.create_project(&json!({
         "id": "proj-cleanup",
@@ -794,12 +790,6 @@ async fn batch2_af_project_remove_reconciles_pending_cleanup_and_archives_by_pat
         "path": repo_unfinished.display().to_string(),
     }))
     .expect("seed proj-unfinished");
-
-    let signals = ShutdownSignals::register().expect("signals");
-    let srv_state = Arc::clone(&state);
-    let srv_task = tokio::spawn(async move {
-        let _ = serve_with_signals(listener, srv_state, signals).await;
-    });
 
     let (st, rem_cleanup) = send_req(
         port,
@@ -834,7 +824,16 @@ async fn batch2_af_project_remove_reconciles_pending_cleanup_and_archives_by_pat
     );
 
     let logged = fs::read_to_string(&args_log).expect("read args log");
-    let lines: Vec<&str> = logged.lines().collect();
+    let lines: Vec<&str> = logged
+        .lines()
+        .filter(|line| {
+            !matches!(
+                *line,
+                "status --project proj-unfinished --board"
+                    | "status --project proj-cleanup --board"
+            )
+        })
+        .collect();
     assert_eq!(
         lines,
         vec![
@@ -845,8 +844,7 @@ async fn batch2_af_project_remove_reconciles_pending_cleanup_and_archives_by_pat
         ]
     );
 
-    srv_task.abort();
-    state.release_lock();
+    server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -859,13 +857,9 @@ async fn patch_project_autonomy_validates_and_drives_session_creation_inheritanc
     fs::create_dir_all(&data_dir).expect("mkdir data");
     fs::create_dir_all(repo_dir.join(".git")).expect("mkdir git");
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    let port = listener.local_addr().expect("addr").port();
     let cfg = Config {
         host: "127.0.0.1".to_string(),
-        port,
+        port: 0,
         token: TEST_TOKEN.to_string(),
         version: "0.7.10-b2-autonomy".to_string(),
         host_mode: HostMode::Normal,
@@ -881,16 +875,15 @@ async fn patch_project_autonomy_validates_and_drives_session_creation_inheritanc
         web_dir: None,
         migrations_dir: Some(migrations_dir()),
     };
-    let state = Arc::new(
-        ServerState::from_config(cfg, port, None)
-            .await
-            .expect("from_config"),
-    );
-    let signals = ShutdownSignals::register().expect("signals");
-    let srv_state = Arc::clone(&state);
-    let srv_task = tokio::spawn(async move {
-        let _ = serve_with_signals(listener, srv_state, signals).await;
-    });
+    let server = af_desk_server::server::spawn_server_with_isolated_discovery(
+        cfg,
+        root.join("discovery-home"),
+        root.join("bin"),
+        true,
+    )
+    .await
+    .expect("spawn server");
+    let port = server.port();
 
     let (st, created_proj) = send_req(
         port,
@@ -921,7 +914,7 @@ async fn patch_project_autonomy_validates_and_drives_session_creation_inheritanc
         port,
         "POST",
         "/api/sessions",
-        Some(&json!({ "projectId": pid, "provider": "codex" })),
+        Some(&json!({ "projectId": pid, "role": "worker", "provider": "codex" })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
@@ -941,7 +934,7 @@ async fn patch_project_autonomy_validates_and_drives_session_creation_inheritanc
         port,
         "POST",
         "/api/sessions",
-        Some(&json!({ "projectId": pid, "provider": "codex" })),
+        Some(&json!({ "projectId": pid, "role": "worker", "provider": "codex" })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
@@ -961,7 +954,7 @@ async fn patch_project_autonomy_validates_and_drives_session_creation_inheritanc
         port,
         "POST",
         "/api/sessions",
-        Some(&json!({ "projectId": pid, "provider": "claude" })),
+        Some(&json!({ "projectId": pid, "role": "worker", "provider": "claude" })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
@@ -981,7 +974,7 @@ async fn patch_project_autonomy_validates_and_drives_session_creation_inheritanc
         port,
         "POST",
         "/api/sessions",
-        Some(&json!({ "projectId": pid, "provider": "codex" })),
+        Some(&json!({ "projectId": pid, "role": "worker", "provider": "codex" })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
@@ -1001,14 +994,13 @@ async fn patch_project_autonomy_validates_and_drives_session_creation_inheritanc
         port,
         "POST",
         "/api/sessions",
-        Some(&json!({ "projectId": pid, "provider": "claude" })),
+        Some(&json!({ "projectId": pid, "role": "worker", "provider": "claude" })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
     assert_eq!(sess_reset["session"]["autonomy"], "auto");
 
-    srv_task.abort();
-    state.release_lock();
+    server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
 

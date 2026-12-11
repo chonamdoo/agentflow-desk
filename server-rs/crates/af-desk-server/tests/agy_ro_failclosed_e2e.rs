@@ -312,11 +312,11 @@ async fn agy_read_only_and_unattended_paths_fail_closed_with_zero_spawn_and_zero
             json!({ "role": "worker", "provider": "agy", "planMode": true }),
         ),
         (
-            "unattended scheduled non-full",
+            "unattended scheduled read-only",
             json!({
                 "role": "worker",
                 "provider": "agy",
-                "autonomy": "supervised",
+                "autonomy": "read_only",
                 "startedBy": { "kind": "schedule" }
             }),
         ),
@@ -431,6 +431,18 @@ async fn agy_read_only_and_unattended_paths_fail_closed_with_zero_spawn_and_zero
         )
         .await;
     assert_eq!(st, StatusCode::CREATED, "{writable_sess}");
+    let (status, scheduled) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "role": "worker", "provider": "agy", "autonomy": "supervised",
+                "startedBy": { "kind": "schedule" }
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{scheduled}");
+    assert_eq!(scheduled["session"]["autonomy"], "supervised");
     let writable_sid = writable_sess["session"]["id"].as_str().expect("sid");
     for (label, patch) in [
         (

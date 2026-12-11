@@ -325,11 +325,25 @@ fn main() -> Result<()> {
             .rfind(|p| p[0] == flag)
             .map(|p| p[1].as_str())
     };
-    if provider == "capture" {
-        let servers = match value_after("--mcp-config").filter(|p| Path::new(p).is_file()) {
-            Some(path) => serde_json::from_slice::<Value>(&fs::read(path)?)?["mcpServers"].clone(),
-            None => json!({}),
+    for pair in argv.windows(2).filter(|p| p[0] == "--mcp-config") {
+        let content = if pair[1].starts_with('{') {
+            pair[1].clone()
+        } else {
+            fs::read_to_string(&pair[1])?
         };
+        record["mcpConfigs"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"path":pair[1],"content":content}));
+    }
+    if provider == "capture" {
+        let mut servers = serde_json::Map::new();
+        for item in record["mcpConfigs"].as_array().unwrap() {
+            let config: Value = serde_json::from_str(item["content"].as_str().unwrap())?;
+            if let Some(entries) = config["mcpServers"].as_object() {
+                servers.extend(entries.clone());
+            }
+        }
         let prompt = value_after("-p")
             .filter(|s| !s.is_empty())
             .or_else(|| {
@@ -349,17 +363,6 @@ fn main() -> Result<()> {
         && let Some(line) = io::stdin().lock().lines().next()
     {
         record["stdin"] = json!([line?]);
-    }
-    for pair in argv.windows(2).filter(|p| p[0] == "--mcp-config") {
-        let content = if pair[1].starts_with('{') {
-            pair[1].clone()
-        } else {
-            fs::read_to_string(&pair[1])?
-        };
-        record["mcpConfigs"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"path":pair[1],"content":content}));
     }
     let reply = provider_reply(&config, provider, &mut record, &argv.join(" "))?;
     if provider == "claude" {

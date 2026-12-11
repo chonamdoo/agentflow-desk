@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::server::spawn_server;
+use af_desk_server::server::spawn_server_with_isolated_discovery;
 use futures_util::StreamExt;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -166,7 +166,9 @@ async fn o1_project_remove_force_cleanup_and_structured_error_codes() {
     .expect("write fake cli");
     fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).expect("chmod");
 
-    let srv = spawn_server(cfg, None).await.expect("spawn");
+    let srv = spawn_server_with_isolated_discovery(cfg, root.join("home"), root.join("bin"), true)
+        .await
+        .expect("spawn");
     srv.set_test_provider_bin(Some(fake_cli));
     let port = srv.port();
 
@@ -286,7 +288,9 @@ async fn o2_o3_o4_o7_o8_o9_http_contracts() {
     .expect("write fake cli");
     fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).expect("chmod");
 
-    let srv = spawn_server(cfg, None).await.expect("spawn");
+    let srv = spawn_server_with_isolated_discovery(cfg, root.join("home"), root.join("bin"), true)
+        .await
+        .expect("spawn");
     srv.set_test_provider_bin(Some(fake_cli));
     let port = srv.port();
 
@@ -617,7 +621,9 @@ async fn o10_agy_accounts_login_command_reorder_active_env_sessions_and_pty() {
     .expect("write fake cli");
     fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).expect("chmod");
 
-    let srv = spawn_server(cfg, None).await.expect("spawn");
+    let srv = spawn_server_with_isolated_discovery(cfg, root.join("home"), root.join("bin"), true)
+        .await
+        .expect("spawn");
     srv.set_test_provider_bin(Some(fake_cli));
     let port = srv.port();
 
@@ -778,7 +784,9 @@ async fn g17_isolated_cli_accounts_create_profile_dir_and_login_command_for_all_
         resume_cmd: None,
     };
 
-    let srv = spawn_server(cfg, None).await.expect("spawn");
+    let srv = spawn_server_with_isolated_discovery(cfg, root.join("home"), root.join("bin"), true)
+        .await
+        .expect("spawn");
     let port = srv.port();
 
     for (provider, env_key, expected_cmd) in [
@@ -903,7 +911,9 @@ async fn g17_isolated_cli_rejects_traversal_symlink_mkdir_fail_and_recovers_on_l
         resume_cmd: None,
     };
 
-    let srv = spawn_server(cfg, None).await.expect("spawn");
+    let srv = spawn_server_with_isolated_discovery(cfg, root.join("home"), root.join("bin"), true)
+        .await
+        .expect("spawn");
     let port = srv.port();
 
     let abs_traversal = format!("{}/../../outside-target", data_dir.display());

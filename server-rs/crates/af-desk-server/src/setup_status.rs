@@ -1582,8 +1582,8 @@ mod tests {
         fs::create_dir_all(&bin_dir).expect("bin");
         fs::create_dir_all(&home_dir).expect("home");
 
-        let env =
-            SetupProbeEnv::for_isolated_path(bin_dir.clone(), home_dir, Duration::from_millis(400));
+        let mut env =
+            SetupProbeEnv::for_isolated_path(bin_dir.clone(), home_dir, Duration::from_secs(5));
 
         let missing = check_node(&env).await;
         assert_eq!(missing.state, "missing");
@@ -1617,6 +1617,7 @@ mod tests {
         );
 
         write_fake_bin(&bin_dir, "node", "#!/bin/sh\nexec /bin/sleep 5\n");
+        env.command_timeout = Duration::from_millis(400);
         let timed_out = check_node(&env).await;
         assert_eq!(timed_out.state, "warning");
         assert!(timed_out.installed);

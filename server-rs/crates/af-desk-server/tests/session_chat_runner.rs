@@ -2407,7 +2407,14 @@ async fn pm_and_orchestrator_codex_turns_inject_role_prompt_and_skip_git_check_w
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
-    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    let srv = af_desk_server::server::spawn_server_with_isolated_discovery(
+        cfg,
+        root.join("home"),
+        root.join("bin"),
+        true,
+    )
+    .await
+    .expect("spawn server");
     srv.set_test_provider_bin(Some(fake_cli));
     let port = srv.port();
 
@@ -2415,7 +2422,7 @@ async fn pm_and_orchestrator_codex_turns_inject_role_prompt_and_skip_git_check_w
         port,
         Method::POST,
         "/api/projects",
-        Some(json!({ "name": "TradingBot", "path": repo_dir.display().to_string() })),
+        Some(json!({ "id": "trading", "name": "TradingBot", "path": repo_dir.display().to_string() })),
     )
     .await
     .expect("create project");
@@ -2520,8 +2527,10 @@ async fn pm_and_orchestrator_codex_turns_inject_role_prompt_and_skip_git_check_w
     assert!(call3.contains("ARG:--skip-git-repo-check\n"));
     assert!(call3.contains("[Role & Workspace Context]"));
     assert!(call3.contains("Home Orchestrator"));
-    assert!(call3.contains("Registered projects: 1 (TradingBot)."));
-    assert!(call3.contains("Use get_project_brief for details."));
+    assert!(
+        call3.contains("Registered projects: 1 (TradingBot). Use get_project_brief for details.")
+    );
+    assert!(!call3.contains(repo_dir.to_str().expect("repo path")));
     assert!(call3.contains("[User Message]\n전체 프로젝트 현황 보여줘"));
 
     srv.shutdown().await;

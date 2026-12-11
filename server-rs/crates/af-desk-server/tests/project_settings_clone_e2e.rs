@@ -424,7 +424,7 @@ async fn subprocess_server_expands_owner_repo_and_injects_ci_non_interactive_env
     let env_log = root.join("git-env.log");
     let git_shim = bin_dir.join("git");
     let shim_body = format!(
-        "#!/bin/sh\n{{ printf 'CI=%s\\nGIT_TERMINAL_PROMPT=%s\\nGCM_INTERACTIVE=%s\\nSSH_ASKPASS_REQUIRE=%s\\nGIT_ASKPASS=%s\\nSSH_ASKPASS=%s\\nAF_PUBLISH_GIT_USERNAME=%s\\nAF_PUBLISH_GIT_PASSWORD=%s\\nAFDESK_TOKEN=%s\\nARGS=%s\\n' \"${{CI:-}}\" \"${{GIT_TERMINAL_PROMPT:-}}\" \"${{GCM_INTERACTIVE:-}}\" \"${{SSH_ASKPASS_REQUIRE:-}}\" \"${{GIT_ASKPASS:-}}\" \"${{SSH_ASKPASS:-}}\" \"${{AF_PUBLISH_GIT_USERNAME:-}}\" \"${{AF_PUBLISH_GIT_PASSWORD:-}}\" \"${{AFDESK_TOKEN:-}}\" \"$*\"; }} >> \"{}\"\nexec \"{}\" \"$@\"\n",
+        "#!/bin/sh\nif [ \"$1\" = clone ]; then printf 'CI=%s\\nGIT_TERMINAL_PROMPT=%s\\nGCM_INTERACTIVE=%s\\nSSH_ASKPASS_REQUIRE=%s\\nGIT_ASKPASS=%s\\nSSH_ASKPASS=%s\\nAF_PUBLISH_GIT_USERNAME=%s\\nAF_PUBLISH_GIT_PASSWORD=%s\\nAFDESK_TOKEN=%s\\nARGS=%s\\n' \"${{CI:-}}\" \"${{GIT_TERMINAL_PROMPT:-}}\" \"${{GCM_INTERACTIVE:-}}\" \"${{SSH_ASKPASS_REQUIRE:-}}\" \"${{GIT_ASKPASS:-}}\" \"${{SSH_ASKPASS:-}}\" \"${{AF_PUBLISH_GIT_USERNAME:-}}\" \"${{AF_PUBLISH_GIT_PASSWORD:-}}\" \"${{AFDESK_TOKEN:-}}\" \"$*\" > \"{}\"; fi\nexec \"{}\" \"$@\"\n",
         env_log.display(),
         real_git.display()
     );
@@ -506,13 +506,8 @@ async fn subprocess_server_expands_owner_repo_and_injects_ci_non_interactive_env
         "fixture-content\n"
     );
 
-    let logged = fs::read_to_string(&env_log).expect("read git env log");
-    let clone_stanza = logged
-        .split("CI=")
-        .skip(1)
-        .map(|part| format!("CI={part}"))
-        .find(|stanza| stanza.contains("ARGS=clone -- "))
-        .unwrap_or_else(|| panic!("missing git clone stanza in log: {logged}"));
+    let clone_stanza = fs::read_to_string(&env_log).expect("read clone environment");
+    assert!(clone_stanza.contains("ARGS=clone -- "), "{clone_stanza}");
     assert!(clone_stanza.contains("CI=true\n"), "logged: {clone_stanza}");
     assert!(
         clone_stanza.contains("GIT_TERMINAL_PROMPT=0\n"),
