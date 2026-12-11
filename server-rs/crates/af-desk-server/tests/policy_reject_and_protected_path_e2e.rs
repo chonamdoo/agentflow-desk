@@ -509,6 +509,7 @@ async fn p8_issue_677_config_read_blocks_git_and_symlinks_and_keeps_normal_reads
     fs::create_dir_all(&data_dir).expect("mkdir data");
     fs::create_dir_all(&lock_dir).expect("mkdir lock");
     fs::create_dir_all(repo_dir.join(".git")).expect("mkdir .git");
+    fs::create_dir_all(repo_dir.join(".github/workflows")).expect("mkdir .github/workflows");
     fs::create_dir_all(repo_dir.join("sub")).expect("mkdir sub");
     fs::create_dir_all(repo_dir.join(".agent-flow")).expect("mkdir .agent-flow");
     fs::create_dir_all(other_repo_dir.join(".git")).expect("mkdir other .git");
@@ -525,6 +526,9 @@ async fn p8_issue_677_config_read_blocks_git_and_symlinks_and_keeps_normal_reads
     )
     .expect("write other .git/config");
     fs::write(repo_dir.join("README.md"), "# Safe Read\n").expect("write README.md");
+    fs::write(repo_dir.join(".gitignore"), "target/\n").expect("write .gitignore");
+    fs::write(repo_dir.join(".gitattributes"), "* text=auto\n").expect("write .gitattributes");
+    fs::write(repo_dir.join(".github/workflows/ci.yml"), "name: ci\n").expect("write ci.yml");
 
     #[cfg(unix)]
     {
@@ -538,6 +542,12 @@ async fn p8_issue_677_config_read_blocks_git_and_symlinks_and_keeps_normal_reads
             repo_dir.join("link-outside-git.md"),
         )
         .expect("symlink outside .git/config");
+        symlink(repo_dir.join(".git"), repo_dir.join("symdir-git")).expect("symlink dir -> .git");
+        symlink(
+            repo_dir.join(".git/missing"),
+            repo_dir.join("broken-git-link.md"),
+        )
+        .expect("broken symlink -> .git/missing");
         symlink(
             repo_dir.join(".git/config"),
             repo_dir.join(".agent-flow/INSTRUCTIONS.md"),
@@ -616,13 +626,45 @@ async fn p8_issue_677_config_read_blocks_git_and_symlinks_and_keeps_normal_reads
 
     let blocked_paths = [
         ".git/config",
+        ".GIT/config",
+        ".git%5Cconfig",
         ".git/HEAD",
         "sub/../.git/config",
         #[cfg(unix)]
         "link-git-head.md",
         #[cfg(unix)]
         "link-outside-git.md",
+        #[cfg(unix)]
+        "symdir-git/config",
+        #[cfg(unix)]
+        "broken-git-link.md",
     ];
+    for safe_rel in [".gitignore", ".gitattributes", ".github/workflows/ci.yml"] {
+        let (st_safe_files, body_safe_files) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/files?root=project&projectId={pid}&path={safe_rel}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_safe_files,
+            StatusCode::OK,
+            "safe file must remain readable via /api/files path={safe_rel} body={body_safe_files}"
+        );
+        let (st_safe_ac, body_safe_ac) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/agent-config/file?root=project&projectId={pid}&path={safe_rel}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_safe_ac,
+            StatusCode::OK,
+            "safe file must remain readable via /api/agent-config/file path={safe_rel} body={body_safe_ac}"
+        );
+    }
     for rel in blocked_paths {
         let (st_files, body_files) = http_req(
             port,
@@ -678,6 +720,88 @@ async fn p8_issue_677_config_read_blocks_git_and_symlinks_and_keeps_normal_reads
             "agentflow symlink -> .git/config body={body_af_sym}"
         );
     }
+
+    let (st_diff_git, body_diff_git) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/diff",
+        Some(json!({
+            "root": "project",
+            "projectId": pid,
+            "path": ".git/config",
+            "content": "nope\n"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_diff_git,
+        StatusCode::FORBIDDEN,
+        "POST /api/agent-config/diff .git/config body={body_diff_git}"
+    );
+    assert_eq!(body_diff_git["error"]["code"], "forbidden_file");
+
+    let (st_gp, git_proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "Direct Git Dir Read Guard Project",
+            "path": repo_dir.join(".git").display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st_gp, StatusCode::CREATED, "{git_proj}");
+    let git_pid = git_proj["project"]["id"]
+        .as_str()
+        .expect("git project id")
+        .to_string();
+
+    let (st_gp_files, body_gp_files) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/files?root=project&projectId={git_pid}&path=config"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_gp_files,
+        StatusCode::FORBIDDEN,
+        "project rooted at .git must deny GET /api/files path=config: {body_gp_files}"
+    );
+    assert_eq!(body_gp_files["error"]["code"], "forbidden_file");
+
+    let (st_gp_ac, body_gp_ac) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/agent-config/file?root=project&projectId={git_pid}&path=config"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_gp_ac,
+        StatusCode::FORBIDDEN,
+        "project rooted at .git must deny GET /api/agent-config/file path=config: {body_gp_ac}"
+    );
+    assert_eq!(body_gp_ac["error"]["code"], "forbidden_file");
+
+    let (st_gp_diff, body_gp_diff) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/diff",
+        Some(json!({
+            "root": "project",
+            "projectId": git_pid,
+            "path": "config",
+            "content": "nope\n"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_gp_diff,
+        StatusCode::FORBIDDEN,
+        "project rooted at .git must deny POST /api/agent-config/diff path=config: {body_gp_diff}"
+    );
+    assert_eq!(body_gp_diff["error"]["code"], "forbidden_file");
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);

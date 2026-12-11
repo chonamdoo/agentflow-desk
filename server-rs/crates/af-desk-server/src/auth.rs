@@ -1024,6 +1024,7 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         || matches_path_prefix(path, "/api/shutdown")
         || matches_path_prefix(path, "/api/files")
         || matches_path_prefix(path, "/api/agent-config")
+        || (path.starts_with("/api/sessions/") && path.ends_with("/agent-config/loaded"))
         || matches_path_prefix(path, "/api/directories")
         || matches_path_prefix(path, "/api/fs")
         || matches_path_prefix(path, "/api/skills/sync/trust-key")
@@ -2031,6 +2032,7 @@ mod cds_denied_path_tests {
             "/api/agent-config/skills",
             "/api/agent-config/diff",
             "/api/agent-config/sync-cli",
+            "/api/sessions/sess-1/agent-config/loaded",
         ];
         let methods = [Method::GET, Method::POST, Method::PUT, Method::DELETE];
 

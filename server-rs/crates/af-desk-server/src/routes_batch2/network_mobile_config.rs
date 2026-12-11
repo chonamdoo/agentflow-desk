@@ -1453,6 +1453,26 @@ async fn resolve_agentflow_config_target(
             ctx.skip_csp,
         ));
     }
+    if !is_write
+        && resolved_target.components().any(|comp| {
+            matches!(
+                comp,
+                Component::Normal(seg)
+                    if matches!(
+                        seg.to_string_lossy().to_lowercase().as_str(),
+                        ".git" | ".ssh" | ".aws"
+                    )
+            )
+        })
+    {
+        return Err(json_error_opts(
+            StatusCode::FORBIDDEN,
+            "forbidden_file",
+            forbidden_msg,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
 
     Ok(ResolvedAgentConfigTarget {
         root_name: "agentflow".to_string(),
