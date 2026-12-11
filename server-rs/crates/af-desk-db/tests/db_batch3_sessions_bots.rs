@@ -691,3 +691,257 @@ fn prior_flag_narrowing_commits_only_when_the_append_adds_a_turn() {
     append(json!({ "text": "accepted" })).expect("accepted turn");
     assert_eq!(flag().as_deref(), Some("owner:1+narrowed"));
 }
+
+#[test]
+fn prior_flag_narrowing_is_left_unchanged_by_invalid_when_busy_and_rolled_back_with_a_failed_append()
+ {
+    use af_desk_db::write_sessions::{PriorFlagNarrow, TurnEffortPatch};
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+    let (session, _) = db
+        .create_session(&json!({ "role": "worker", "cwd": "/tmp/ws" }))
+        .expect("create session");
+    let key = format!("last_turn_prov:{}", session.id);
+    let narrow = |previous: &str| Some(format!("{previous}+narrowed"));
+    let prior = PriorFlagNarrow {
+        key: &key,
+        narrow: &narrow,
+    };
+    let append = |body: serde_json::Value| {
+        db.append_session_turn_narrowing_prior(
+            &session.id,
+            "messages",
+            &body,
+            (None, &TurnEffortPatch::Unchanged),
+            (None, &prior),
+            TurnOrigin::Owner,
+        )
+    };
+    let flag = || db.get_policy_flag(&key).expect("read flag");
+    db.set_policy_flag(&key, "owner:1").expect("seed flag");
+
+    let invalid = append(json!({ "text": "bad mode", "whenBusy": "sideways" }))
+        .expect_err("invalid whenBusy");
+    assert!(matches!(
+        invalid,
+        DbError::InvalidInput {
+            code: "invalid_when_busy",
+            ..
+        }
+    ));
+    assert_eq!(flag().as_deref(), Some("owner:1"));
+
+    db.with_write_tx(|tx| {
+        tx.execute_batch(
+            "CREATE TRIGGER block_turn_insert BEFORE INSERT ON turns \
+             BEGIN SELECT RAISE(ABORT, 'turn insert blocked'); END;",
+        )?;
+        Ok(())
+    })
+    .expect("install trigger");
+    let failed = append(json!({ "text": "blocked turn" })).expect_err("turn insert fails");
+    assert!(matches!(failed, DbError::Sqlite(_)), "{failed:?}");
+    assert_eq!(flag().as_deref(), Some("owner:1"));
+
+    db.with_write_tx(|tx| {
+        tx.execute_batch("DROP TRIGGER block_turn_insert;")?;
+        Ok(())
+    })
+    .expect("drop trigger");
+    append(json!({ "text": "accepted" })).expect("accepted turn");
+    assert_eq!(flag().as_deref(), Some("owner:1+narrowed"));
+}
+
+const ROOM_QUEUE_PREFIX: &str = "test_room_queue:r1:";
+const ROOM_STEER_KEY: &str = "test_room_steer:r1";
+
+fn room_grant_active_room_db() -> DeskDb {
+    let migrations = migrations_dir();
+    let db = DeskDb::open_in_memory(Some(&migrations)).expect("open in-memory db");
+    db.create_or_upsert_p4_room(&json!({
+        "roomId": "r1",
+        "name": "Grant Room",
+        "mode": "coordinator",
+        "memberBotIds": ["bot-a"]
+    }))
+    .expect("create room");
+    let started = db
+        .send_p4_room_message("r1", &json!({ "content": "start the round" }))
+        .expect("owner starts a round");
+    assert_eq!(started["state"], "TURN_ACTIVE");
+    db
+}
+
+fn room_grant_flags(value: &str) -> af_desk_db::room_summary::RoomGrantFlags {
+    let current = value.to_string();
+    af_desk_db::room_summary::RoomGrantFlags {
+        queue_key_prefix: ROOM_QUEUE_PREFIX.to_string(),
+        queue_value: value.to_string(),
+        steer_key: ROOM_STEER_KEY.to_string(),
+        steer_value: Box::new(move |previous| match previous {
+            Some(prev) => format!("{prev}>{current}"),
+            None => current.clone(),
+        }),
+    }
+}
+
+fn room_queue_id(out: &serde_json::Value) -> String {
+    out.pointer("/queueItem/queueId")
+        .and_then(serde_json::Value::as_str)
+        .expect("queue id")
+        .to_string()
+}
+
+fn room_flag(db: &DeskDb, key: &str) -> Option<String> {
+    db.get_policy_flag(key).expect("read flag")
+}
+
+fn room_test_flag_count(db: &DeskDb) -> i64 {
+    db.with_write_tx(|tx| {
+        Ok(tx.query_row(
+            "SELECT COUNT(*) FROM desk_flags WHERE key LIKE 'test_room_%'",
+            [],
+            |r| r.get(0),
+        )?)
+    })
+    .expect("count flags")
+}
+
+fn block_flag_writes(db: &DeskDb) {
+    db.with_write_tx(|tx| {
+        tx.execute_batch(
+            "CREATE TRIGGER block_test_room_flags BEFORE INSERT ON desk_flags \
+             WHEN NEW.key LIKE 'test_room_%' \
+             BEGIN SELECT RAISE(ABORT, 'flag write blocked'); END;",
+        )?;
+        Ok(())
+    })
+    .expect("install trigger");
+}
+
+#[test]
+fn owner_queue_and_room_queue_endpoint_record_the_grant_with_the_queued_item() {
+    let db = room_grant_active_room_db();
+
+    let queued = db
+        .send_p4_room_message_recording(
+            "r1",
+            &json!({ "content": "owner queued", "sendMode": "queue" }),
+            &room_grant_flags("owner"),
+        )
+        .expect("owner queue while in flight");
+    assert_eq!(queued["queued"], true);
+    let first = room_queue_id(&queued);
+    assert_eq!(
+        room_flag(&db, &format!("{ROOM_QUEUE_PREFIX}{first}")).as_deref(),
+        Some("owner")
+    );
+
+    let enqueued = db
+        .enqueue_p4_room_queue_recording(
+            "r1",
+            &json!({ "content": "mobile queued" }),
+            &room_grant_flags("mobile_standard"),
+        )
+        .expect("queue endpoint");
+    let second = room_queue_id(&enqueued);
+    assert_ne!(first, second);
+    assert_eq!(
+        room_flag(&db, &format!("{ROOM_QUEUE_PREFIX}{second}")).as_deref(),
+        Some("mobile_standard")
+    );
+    assert_eq!(room_flag(&db, ROOM_STEER_KEY), None);
+    assert_eq!(db.list_p4_room_queue("r1").expect("queue").len(), 2);
+}
+
+#[test]
+fn steer_records_and_narrows_the_room_grant_but_a_plain_message_records_nothing() {
+    let db = room_grant_active_room_db();
+
+    let steered = db
+        .send_p4_room_message_recording(
+            "r1",
+            &json!({ "content": "owner steer", "sendMode": "steer" }),
+            &room_grant_flags("owner"),
+        )
+        .expect("owner steer");
+    assert_eq!(steered["steered"], true);
+    assert_eq!(room_flag(&db, ROOM_STEER_KEY).as_deref(), Some("owner"));
+
+    let steered_again = db
+        .send_p4_room_message_recording(
+            "r1",
+            &json!({ "content": "mobile steer", "sendMode": "steer" }),
+            &room_grant_flags("mobile_standard"),
+        )
+        .expect("mobile steer");
+    assert_eq!(steered_again["steered"], true);
+    assert_eq!(
+        room_flag(&db, ROOM_STEER_KEY).as_deref(),
+        Some("owner>mobile_standard")
+    );
+
+    let idle_db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open idle db");
+    idle_db
+        .create_or_upsert_p4_room(&json!({
+            "roomId": "r1",
+            "name": "Idle Room",
+            "mode": "coordinator",
+            "memberBotIds": ["bot-a"]
+        }))
+        .expect("create idle room");
+    let plain = idle_db
+        .send_p4_room_message_recording(
+            "r1",
+            &json!({ "content": "plain", "sendMode": "queue" }),
+            &room_grant_flags("owner"),
+        )
+        .expect("queue mode on an idle room sends immediately");
+    assert_eq!(plain["queued"], false);
+    assert_eq!(plain["steered"], false);
+    assert_eq!(room_flag(&idle_db, ROOM_STEER_KEY), None);
+    assert_eq!(room_test_flag_count(&idle_db), 0);
+}
+
+#[test]
+fn a_failed_grant_write_rolls_back_the_queued_item_and_the_steer_message() {
+    let db = room_grant_active_room_db();
+    let before = db.get_p4_room("r1").expect("room before");
+    block_flag_writes(&db);
+
+    let queue_err = db
+        .send_p4_room_message_recording(
+            "r1",
+            &json!({ "content": "queued then blocked", "sendMode": "queue" }),
+            &room_grant_flags("owner"),
+        )
+        .expect_err("queue must fail with its grant");
+    assert!(matches!(queue_err, DbError::Sqlite(_)), "{queue_err:?}");
+    let endpoint_err = db
+        .enqueue_p4_room_queue_recording(
+            "r1",
+            &json!({ "content": "endpoint then blocked" }),
+            &room_grant_flags("owner"),
+        )
+        .expect_err("queue endpoint must fail with its grant");
+    assert!(
+        matches!(endpoint_err, DbError::Sqlite(_)),
+        "{endpoint_err:?}"
+    );
+    assert!(db.list_p4_room_queue("r1").expect("queue").is_empty());
+    assert_eq!(room_test_flag_count(&db), 0);
+
+    let steer_err = db
+        .send_p4_room_message_recording(
+            "r1",
+            &json!({ "content": "steer then blocked", "sendMode": "steer" }),
+            &room_grant_flags("owner"),
+        )
+        .expect_err("steer must fail with its grant");
+    assert!(matches!(steer_err, DbError::Sqlite(_)), "{steer_err:?}");
+    let after = db.get_p4_room("r1").expect("room after");
+    assert_eq!(after["turnSeq"], before["turnSeq"]);
+    assert_eq!(
+        after["messages"].as_array().map(Vec::len),
+        before["messages"].as_array().map(Vec::len)
+    );
+}

@@ -347,11 +347,11 @@ async fn handle_room_queue(
             let rid = room_id.to_string();
             let queue_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
-                let out = db.enqueue_p4_room_queue(&rid, &body)?;
-                if let Some(qid) = out.pointer("/queueItem/queueId").and_then(Value::as_str) {
-                    crate::policy_shadow::record_room_queue_grant_db(db, &rid, qid, queue_grant)?;
-                }
-                Ok(out)
+                db.enqueue_p4_room_queue_recording(
+                    &rid,
+                    &body,
+                    &crate::policy_shadow::room_turn_grant_flags(&rid, queue_grant),
+                )
             })
             .await;
             Some(match res {

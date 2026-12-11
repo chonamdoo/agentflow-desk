@@ -141,9 +141,10 @@ impl AutonomyPolicyFx {
     }
 
     fn invocation_lines(&self) -> Vec<String> {
-        fs::read_to_string(&self.invoke_log)
-            .map(|s| {
-                s.lines()
+        fs::read(&self.invoke_log)
+            .map(|bytes| {
+                String::from_utf8_lossy(&bytes)
+                    .lines()
                     .filter(|l| !l.trim().is_empty())
                     .map(ToString::to_string)
                     .collect()
@@ -2583,6 +2584,282 @@ async fn mobile_binding_switch_route_narrows_the_bot_like_the_patch_route() {
             && !after_line.contains("sandbox_mode=\"workspace-write\"")
             && !after_line.contains("--dangerously-bypass-approvals-and-sandbox"),
         "a mobile binding switch must narrow later owner turns to read-only like a mobile PATCH: {after_line}"
+    );
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn room_queue_endpoint_owner_queue_and_steer_record_their_grants_with_the_write() {
+    let fx = AutonomyPolicyFx::start().await;
+    let mobile_token = fx.pair_mobile_standard().await;
+
+    let gate_file = fx.root.join("c3-room-gate");
+    let room_cli = fx.root.join("fake-c3-room-provider.sh");
+    let room_script = format!(
+        r#"#!/bin/sh
+ARGS_FLAT=$(printf '%s' "$*" | tr '\n' ' ')
+printf 'ARGS=%s\n' "$ARGS_FLAT" >> '{log}'
+case "$*" in
+  *C3_ROOM_HOLD*)
+    i=0
+    while [ ! -f '{gate}' ] && [ $i -lt 400 ]; do
+      sleep 0.02
+      i=$((i+1))
+    done
+    ;;
+esac
+printf '{{"type":"thread.started","thread_id":"codex-c3-tid"}}\n'
+printf '{{"type":"item.completed","item":{{"id":"item-1","type":"agent_message","text":"ok"}}}}\n'
+printf '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tokens":5}}}}\n'
+"#,
+        log = fx.invoke_log.display(),
+        gate = gate_file.display(),
+    );
+    write_executable(&room_cli, &room_script);
+    fx.srv
+        .as_ref()
+        .expect("srv")
+        .set_test_provider_bin(Some(room_cli));
+
+    let (st, bot_ok) = fx
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "bot-c3-room",
+                "slug": "bot-c3-room",
+                "displayName": "C3 Room Bot",
+                "role": "developer",
+                "agentHarness": "codex",
+                "writeMode": "workspace_write",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot_ok}");
+    for room_id in ["room-c3-queue", "room-c3-steer"] {
+        let (st, room_ok) = fx
+            .req(
+                Method::POST,
+                "/api/rooms",
+                Some(json!({
+                    "roomId": room_id,
+                    "title": room_id,
+                    "mode": "coordinator",
+                    "members": ["bot-c3-room"],
+                    "coordinatorBotId": "bot-c3-room",
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{room_ok}");
+        let (st, hold) = fx
+            .req(
+                Method::POST,
+                &format!("/api/rooms/{room_id}/messages"),
+                Some(json!({ "content": "@bot-c3-room C3_ROOM_HOLD" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{hold}");
+    }
+    let db = fx.db();
+    let flag = |key: &str| db.get_policy_flag(key).expect("read flag");
+
+    let (st, owner_q) = fx
+        .req(
+            Method::POST,
+            "/api/rooms/room-c3-queue/messages",
+            Some(json!({
+                "content": "@bot-c3-room C3_ROOM_OWNER_QUEUED",
+                "sendMode": "queue",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{owner_q}");
+    assert_eq!(owner_q["queued"], json!(true), "{owner_q}");
+    let owner_qid = owner_q["queueItem"]["queueId"]
+        .as_str()
+        .expect("owner qid")
+        .to_string();
+    let owner_key = format!("room_queue_grant:room-c3-queue:{owner_qid}");
+    assert_eq!(flag(&owner_key).as_deref(), Some("owner"));
+
+    let (st, mobile_q) = fx
+        .req_with_token(
+            Method::POST,
+            "/api/bots/rooms/room-c3-queue/queue",
+            Some(json!({ "content": "@bot-c3-room C3_ROOM_MOBILE_QUEUED" })),
+            &mobile_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{mobile_q}");
+    let mobile_qid = mobile_q["queueItem"]["queueId"]
+        .as_str()
+        .expect("mobile qid")
+        .to_string();
+    let mobile_key = format!("room_queue_grant:room-c3-queue:{mobile_qid}");
+    assert_eq!(flag(&mobile_key).as_deref(), Some("mobile_standard"));
+
+    let steer_key = "room_steer_grant:room-c3-steer";
+    let (st, owner_steer) = fx
+        .req(
+            Method::POST,
+            "/api/rooms/room-c3-steer/messages",
+            Some(json!({ "content": "C3_ROOM_OWNER_STEER", "sendMode": "steer" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{owner_steer}");
+    assert_eq!(owner_steer["steered"], json!(true), "{owner_steer}");
+    assert_eq!(flag(steer_key).as_deref(), Some("owner"));
+    let (st, mobile_steer) = fx
+        .req_with_token(
+            Method::POST,
+            "/api/rooms/room-c3-steer/messages",
+            Some(json!({ "content": "C3_ROOM_MOBILE_STEER", "sendMode": "steer" })),
+            &mobile_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{mobile_steer}");
+    assert_eq!(mobile_steer["steered"], json!(true), "{mobile_steer}");
+    assert_eq!(flag(steer_key).as_deref(), Some("mobile_standard"));
+
+    fs::write(&gate_file, "go").expect("release gate");
+    let deadline = Instant::now() + POLL_TIMEOUT;
+    let (owner_line, mobile_line) = loop {
+        let lines = fx.invocation_lines();
+        let find = |marker: &str| lines.iter().find(|l| l.contains(marker)).cloned();
+        if let (Some(owner), Some(mobile)) =
+            (find("C3_ROOM_OWNER_QUEUED"), find("C3_ROOM_MOBILE_QUEUED"))
+        {
+            break (owner, mobile);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "queued room turns did not run: {lines:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+    assert!(
+        owner_line.contains("sandbox_mode=\"workspace-write\""),
+        "an owner queued room turn keeps the owner grant: {owner_line}"
+    );
+    assert!(
+        mobile_line.contains("--sandbox read-only")
+            && !mobile_line.contains("sandbox_mode=\"workspace-write\""),
+        "a mobile queue-endpoint room turn runs read-only: {mobile_line}"
+    );
+    assert_eq!(flag(&owner_key), None, "the owner queue grant is consumed");
+    assert_eq!(
+        flag(&mobile_key),
+        None,
+        "the mobile queue grant is consumed"
+    );
+
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mobile_provider_binding_update_narrows_bound_bots_like_the_switch_route() {
+    let fx = AutonomyPolicyFx::start().await;
+    let mobile_token = fx.pair_mobile_standard().await;
+
+    let (st, res) = fx
+        .req(
+            Method::PUT,
+            "/api/bots/provider-bindings/bind-c3-put",
+            Some(json!({ "harness": "codex", "model": "gpt-5", "authMode": "host_cli_login" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{res}");
+    let (st, created) = fx
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "bot-c3-put",
+                "slug": "bot-c3-put",
+                "displayName": "C3 Binding PUT Bot",
+                "role": "developer",
+                "agentHarness": "codex",
+                "bindingId": "bind-c3-put",
+                "writeMode": "workspace_write",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+
+    let actor_key = "bot_write_mode_actor:bot-c3-put";
+    let created_actor = fx.db().get_policy_flag(actor_key).expect("read actor");
+    let (st, owner_put) = fx
+        .req(
+            Method::PUT,
+            "/api/bots/provider-bindings/bind-c3-put",
+            Some(
+                json!({ "harness": "codex", "model": "gpt-5-codex", "authMode": "host_cli_login" }),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{owner_put}");
+    assert_eq!(owner_put["affectedBots"], json!(["bot-c3-put"]));
+    assert_eq!(
+        fx.db().get_policy_flag(actor_key).expect("read actor"),
+        created_actor,
+        "an owner binding update records no narrowing actor"
+    );
+
+    let (st, owner_before) = fx
+        .req(
+            Method::POST,
+            "/api/bots/bot-c3-put/messages",
+            Some(json!({ "content": "C3_BINDING_PUT_OWNER_BEFORE" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{owner_before}");
+    let mid = owner_before["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("owner before mid");
+    fx.wait_bot_message("bot-c3-put", mid).await;
+    let before_line = fx.invocation_lines().pop().expect("owner before line");
+    assert!(
+        before_line.contains("sandbox_mode=\"workspace-write\""),
+        "baseline: owner bot turn keeps workspace-write: {before_line}"
+    );
+
+    let (st, mobile_put) = fx
+        .req_with_token(
+            Method::PUT,
+            "/api/bots/provider-bindings/bind-c3-put",
+            Some(json!({ "harness": "codex", "model": "gpt-5", "authMode": "host_cli_login" })),
+            &mobile_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{mobile_put}");
+    assert_eq!(mobile_put["affectedBots"], json!(["bot-c3-put"]));
+    assert_eq!(
+        fx.db()
+            .get_policy_flag(actor_key)
+            .expect("read actor")
+            .as_deref(),
+        Some("mobile:standard")
+    );
+
+    let (st, owner_after) = fx
+        .req(
+            Method::POST,
+            "/api/bots/bot-c3-put/messages",
+            Some(json!({ "content": "C3_BINDING_PUT_OWNER_AFTER" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{owner_after}");
+    let mid = owner_after["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("owner after mid");
+    fx.wait_bot_message("bot-c3-put", mid).await;
+    let after_line = fx.invocation_lines().pop().expect("owner after line");
+    assert!(
+        after_line.contains("--sandbox read-only")
+            && !after_line.contains("sandbox_mode=\"workspace-write\"")
+            && !after_line.contains("--dangerously-bypass-approvals-and-sandbox"),
+        "a mobile binding update must narrow later owner turns to read-only like a binding switch: {after_line}"
     );
 
     fx.shutdown().await;

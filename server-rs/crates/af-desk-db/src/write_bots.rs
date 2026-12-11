@@ -4488,6 +4488,15 @@ impl DeskDb {
         binding_id: &str,
         body: &Value,
     ) -> Result<Value, DbError> {
+        self.upsert_provider_binding_as(binding_id, body, None)
+    }
+
+    pub fn upsert_provider_binding_as(
+        &self,
+        binding_id: &str,
+        body: &Value,
+        write_mode_actor: Option<&str>,
+    ) -> Result<Value, DbError> {
         let bid = binding_id.trim();
         if bid.is_empty() {
             return Err(DbError::InvalidInput {
@@ -4752,6 +4761,14 @@ impl DeskDb {
                              WHERE bot_id = ?1 AND status IN ('pending', 'approved')",
                             [&affected_bot_id],
                         )?;
+                        if let Some(actor) = write_mode_actor {
+                            crate::write::set_policy_flag_on_tx(
+                                tx,
+                                &format!("bot_write_mode_actor:{affected_bot_id}"),
+                                actor,
+                                now,
+                            )?;
+                        }
                         append_event_on_conn(
                             tx,
                             None,
