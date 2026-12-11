@@ -880,6 +880,16 @@ async fn d1_d2_owner_decisions_delegate_boot_hold_disabled_automation_and_dry_ru
     assert_eq!(st, StatusCode::CONFLICT, "{proj_paused_run}");
     assert_eq!(proj_paused_run["error"]["code"], "project_paused");
     assert_eq!(fx.invocation_count(), 3);
+    let (st, forced_paused_run) = fx
+        .req(
+            Method::POST,
+            &format!("/api/automations/{paused_auto_id}/run"),
+            Some(json!({ "projectId": "proj-d2", "force": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{forced_paused_run}");
+    assert_eq!(forced_paused_run["error"]["code"], "project_paused");
+    assert_eq!(fx.invocation_count(), 3);
 
     let (st, bot_res) = fx
         .req(

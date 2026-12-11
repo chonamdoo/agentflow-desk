@@ -2575,6 +2575,29 @@ async fn refused_start_fails_the_delegation_and_a_refused_resubmit_reports_unkno
 }
 
 #[tokio::test]
+async fn active_estop_refuses_a_new_delegation_with_the_korean_reason_and_no_af_start() {
+    let rig = SubmitRig::new();
+    rig.db.set_estop(true).expect("estop on");
+
+    let outcome = rig.submit(rig.bot_params()).await;
+
+    let AfDelegationOutcome::FallbackPrefill {
+        fallback_reason_code,
+        reason,
+        ..
+    } = outcome
+    else {
+        panic!("an active estop must not delegate");
+    };
+    assert_eq!(fallback_reason_code, "estop_active");
+    assert_eq!(
+        reason,
+        "긴급 중지(E-STOP)가 활성화되어 코딩 위임을 시작할 수 없습니다."
+    );
+    assert!(read_lines(&rig.start_log).is_empty());
+}
+
+#[tokio::test]
 async fn missing_host_id_never_calls_af_start() {
     let rig = SubmitRig::new();
     fs::write(rig.flag("host-unavailable"), "").expect("write flag");
