@@ -43,11 +43,11 @@ killed=0
 survived=0
 
 run_case() {
-    cargo test --offline --locked --manifest-path "$manifest" -p "$package" --test "$target" -- "$test_name" --exact --nocapture
+    cargo test --offline --locked --manifest-path "$manifest" -p "$package" --test "$test_target" -- "$test_name" --exact --nocapture
 }
 
 mutation() {
-    id=$1 file=$2 anchor=$3 replacement=$4 manifest=$5 package=$6 target=$7 test_name=$8
+    id=$1 file=$2 anchor=$3 replacement=$4 manifest=$5 package=$6 test_target=$7 test_name=$8
     property=P-${id#M}
     log=$tmp/$id.log
     if ! run_case > "$log" 2>&1 || ! grep -Fqx "test $test_name ... ok" "$log"; then
