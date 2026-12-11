@@ -1267,6 +1267,150 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let total_reads = reader_thread.join().expect("reader thread");
         assert!(total_reads >= 50);
+        assert!(
+            !dir.join("projection.db-wal").exists() && !dir.join("projection.db-shm").exists(),
+            "steady-state and rebuilt projection.db must not leave WAL/SHM sidecars"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebuild_clears_active_wal_with_open_reader_and_stale_journal_without_replay() {
+        let dir = temp_dir("wal-sidecar-recovery");
+        let db_path = dir.join("projection.db");
+        let wal_path = dir.join("projection.db-wal");
+        let shm_path = dir.join("projection.db-shm");
+        let journal_path = dir.join("projection.db-journal");
+
+        {
+            let legacy_conn = Connection::open(&db_path).expect("open legacy db");
+            legacy_conn
+                .execute_batch(
+                    "PRAGMA journal_mode = WAL;
+                     PRAGMA wal_autocheckpoint = 0;
+                     CREATE TABLE projects (id TEXT PRIMARY KEY, path TEXT, kit_json TEXT);
+                     CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+                     INSERT INTO projects (id, path, kit_json) VALUES ('proj-legacy', '/tmp/legacy', NULL);
+                     INSERT INTO meta (k, v) VALUES ('board_schema', 'af-board/1');",
+                )
+                .expect("seed legacy WAL db");
+
+            let old_reader =
+                Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .expect("open legacy reader");
+            old_reader
+                .execute_batch("BEGIN;")
+                .expect("begin reader snapshot");
+            let legacy_count: i64 = old_reader
+                .query_row("SELECT count(*) FROM projects", [], |r| r.get(0))
+                .expect("legacy reader select");
+            assert_eq!(legacy_count, 1);
+
+            legacy_conn
+                .execute(
+                    "INSERT INTO projects (id, path, kit_json) VALUES ('proj-stale-wal', '/tmp/stale', NULL)",
+                    [],
+                )
+                .expect("write uncheckpointed WAL frame");
+            drop(legacy_conn);
+
+            assert!(
+                wal_path.exists() && fs::metadata(&wal_path).expect("wal meta").len() > 0,
+                "precondition: non-empty projection.db-wal must exist before rebuild"
+            );
+
+            let writer = ProjectionWriter::for_data_dir(&dir);
+            let fresh_sha = "1234567890abcdef1234567890abcdef12345678";
+            let fresh_snap =
+                sample_snapshot("proj-fresh", "/tmp/repo-fresh", "/tmp/wt-fresh", fresh_sha);
+            let report = writer
+                .apply_snapshot_value(&fresh_snap)
+                .expect("rebuild over legacy WAL DB");
+            assert!(report.rebuilt);
+            assert!(report.is_complete());
+
+            assert!(
+                !wal_path.exists(),
+                "stale projection.db-wal must be removed"
+            );
+            assert!(
+                !shm_path.exists(),
+                "stale projection.db-shm must be removed"
+            );
+            assert!(
+                !journal_path.exists(),
+                "stale projection.db-journal must be removed"
+            );
+
+            let reader = ProjectionReader::for_data_dir(&dir);
+            assert!(reader.is_initialized());
+            assert_eq!(
+                reader
+                    .lookup_pr_commit_sha("proj-fresh", Some("/tmp/repo-fresh"), Some("run-1"))
+                    .expect("new reader must not fail or replay stale WAL"),
+                ProjectionPrShaLookup::Found(fresh_sha.to_string())
+            );
+            let state = reader.build_af_state_json(None);
+            let projects = state["projects"].as_array().expect("projects array");
+            assert_eq!(projects.len(), 1);
+            assert_eq!(projects[0]["id"], "proj-fresh");
+
+            let old_still_ok: i64 = old_reader
+                .query_row("SELECT count(*) FROM projects", [], |r| r.get(0))
+                .expect("open POSIX reader FD on old inode remains valid");
+            assert_eq!(old_still_ok, 1);
+
+            let fresh_sha_2 = "abcdef1234567890abcdef1234567890abcdef12";
+            let fresh_snap_2 = sample_snapshot(
+                "proj-fresh",
+                "/tmp/repo-fresh",
+                "/tmp/wt-fresh",
+                fresh_sha_2,
+            );
+            let steady_report = writer
+                .apply_snapshot_value(&fresh_snap_2)
+                .expect("steady-state update");
+            assert!(!steady_report.rebuilt);
+            assert!(
+                !wal_path.exists() && !shm_path.exists(),
+                "steady-state update must stay in DELETE mode with no WAL/SHM sidecars"
+            );
+            assert_eq!(
+                reader
+                    .lookup_pr_commit_sha("proj-fresh", Some("/tmp/repo-fresh"), Some("run-1"))
+                    .expect("reader after steady update"),
+                ProjectionPrShaLookup::Found(fresh_sha_2.to_string())
+            );
+            drop(old_reader);
+        }
+
+        fs::write(&db_path, b"corrupt-db-bytes").expect("corrupt main db");
+        let mut fake_journal = vec![0u8; 512];
+        fake_journal[..8].copy_from_slice(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
+        fs::write(&journal_path, &fake_journal).expect("seed stale hot journal");
+
+        let writer = ProjectionWriter::for_data_dir(&dir);
+        let recovered_sha = "9999999999abcdef9999999999abcdef99999999";
+        let recovered_snap = sample_snapshot(
+            "proj-recovered",
+            "/tmp/repo-recovered",
+            "/tmp/wt-recovered",
+            recovered_sha,
+        );
+        let rec_report = writer
+            .apply_snapshot_value(&recovered_snap)
+            .expect("rebuild over corrupt db with stale journal");
+        assert!(rec_report.rebuilt);
+        assert!(!journal_path.exists(), "stale hot journal must be removed");
+
+        let reader = ProjectionReader::for_data_dir(&dir);
+        assert_eq!(
+            reader
+                .lookup_pr_commit_sha("proj-recovered", Some("/tmp/repo-recovered"), Some("run-1"))
+                .expect("read-only reader must not hit readonly-database error from stale journal"),
+            ProjectionPrShaLookup::Found(recovered_sha.to_string())
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

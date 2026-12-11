@@ -4528,6 +4528,32 @@ mod tests {
                 "seqs must remain strictly monotonic: {all_seqs:?}"
             );
         }
+
+        std::fs::remove_file(&active).expect("simulate crash right after rotation rename");
+        super::AF_CALLS_LOG_STATE
+            .get()
+            .expect("audit cache initialized")
+            .lock()
+            .expect("lock audit cache")
+            .remove(&active);
+        let backup_last_seq = std::fs::read_to_string(&rotated)
+            .expect("read rotated backup")
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter_map(|v| v.get("seq").and_then(serde_json::Value::as_u64))
+            .max()
+            .expect("backup last seq");
+        super::append_af_call_audit_with_limit(&opts, "/usr/bin/af", Some(0), "", 10_000)
+            .expect("append after crash recovery");
+        let recovered_raw = std::fs::read_to_string(&active).expect("read recovered active");
+        let recovered_val: serde_json::Value =
+            serde_json::from_str(recovered_raw.trim()).expect("parse recovered entry");
+        assert_eq!(
+            recovered_val["seq"].as_u64(),
+            Some(backup_last_seq + 1),
+            "seq must continue monotonically from af-calls.jsonl.1 after rotation crash"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
