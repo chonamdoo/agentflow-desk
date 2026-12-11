@@ -49,21 +49,55 @@ const DEFAULT_GROWTH_BASE = "origin/main";
 const SCRIPT_REL = "scripts/lint-e2e-route-mocking.mjs";
 
 const CHECKED_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
-const SKIP_DIRS = new Set([
-  "node_modules",
-  "dist",
-  ".git",
-  ".turbo",
-  "test-results",
-  "playwright-report",
-]);
+const SKIP_DIRS = new Set(["node_modules", ".git", "test-results", "playwright-report"]);
 const ROUTE_METHODS = new Set(["route", "routeWebSocket"]);
 const HAR_METHODS = new Set(["routeFromHAR"]);
-const PROBE_URLS = Object.freeze([
-  "http://127.0.0.1:4318/api/af-route-probe",
-  "http://127.0.0.1:4318/api/af/incidents?probe=1",
-  "ws://127.0.0.1:4318/api/ws",
+const INTERCEPT_MEMBERS = new Set([...ROUTE_METHODS, ...HAR_METHODS]);
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "0.0.0.0", "[::1]", "::1"]);
+const STATIC_EXTENSIONS = new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "svg",
+  "webp",
+  "avif",
+  "ico",
+  "bmp",
+  "woff",
+  "woff2",
+  "ttf",
+  "otf",
+  "eot",
+  "css",
+  "map",
+  "mp3",
+  "mp4",
+  "webm",
+  "wav",
+  "ogg",
 ]);
+const CDP_INTERCEPT_METHODS = new Set([
+  "Fetch.enable",
+  "Fetch.fulfillRequest",
+  "Fetch.continueRequest",
+  "Fetch.failRequest",
+  "Network.setRequestInterception",
+]);
+const OVERRIDDEN_GLOBALS = new Set(["fetch", "XMLHttpRequest"]);
+const EXPR_WRAPPERS = new Set([
+  "ParenthesizedExpression",
+  "TSNonNullExpression",
+  "TSAsExpression",
+  "TSSatisfiesExpression",
+  "TSTypeAssertion",
+]);
+const API_SEGMENT_IN_GLOB = /\/api(?:[/*?{]|$)/i;
+const API_WORD_IN_REGEX = /(?:^|[^a-z])api(?:[^a-z]|$)/i;
+const STATIC_EXT_IN_REGEX = new RegExp(
+  `\\\\\\.(?:${[...STATIC_EXTENSIONS].join("|")})(?![a-z0-9])`,
+  "i",
+);
 const KEY_MAX_CHARS = 160;
 
 function parserFilenameFor(relPosix) {
@@ -204,55 +238,28 @@ function staticStringOf(rawNode, constStrings) {
   return null;
 }
 
-export function globToRegExp(glob) {
-  let out = "^";
-  let inGroup = false;
-  for (let i = 0; i < glob.length; i += 1) {
-    const ch = glob[i];
-    if (ch === "*") {
-      if (glob[i + 1] === "*") {
-        out += ".*";
-        i += 1;
-      } else {
-        out += "[^/]*";
-      }
-    } else if (ch === "?") {
-      out += ".";
-    } else if (ch === "{") {
-      inGroup = true;
-      out += "(";
-    } else if (ch === "}" && inGroup) {
-      inGroup = false;
-      out += ")";
-    } else if (ch === "," && inGroup) {
-      out += "|";
-    } else {
-      out += ch.replace(/[\\^$.+()|[\]{}]/g, "\\$&");
-    }
-  }
-  return new RegExp(`${out}$`);
+function externalHostOf(glob) {
+  const match = /^(?:https?|wss?):\/\/([^/]+)(?:\/|$)/i.exec(glob);
+  if (!match || /[*?{}[\]]/.test(match[1])) return null;
+  const host = match[1].replace(/:\d+$/, "").toLowerCase();
+  return LOCAL_HOSTS.has(host) ? null : host;
+}
+
+function isStaticAssetGlob(glob) {
+  if (API_SEGMENT_IN_GLOB.test(glob)) return false;
+  const lastSegment = glob.slice(glob.lastIndexOf("/") + 1);
+  const ext = /\.(\{[a-z0-9,]+\}|[a-z0-9]+)$/i.exec(lastSegment)?.[1];
+  if (!ext) return false;
+  const options = ext.startsWith("{") ? ext.slice(1, -1).split(",") : [ext];
+  return options.every((option) => STATIC_EXTENSIONS.has(option.toLowerCase()));
 }
 
 function globTargetsApi(glob) {
-  if (glob.includes("/api")) return true;
-  let re;
-  try {
-    re = globToRegExp(glob);
-  } catch {
-    return true;
-  }
-  return PROBE_URLS.some((url) => re.test(url));
+  return externalHostOf(glob) === null && !isStaticAssetGlob(glob);
 }
 
-function regexTargetsApi(pattern, flags) {
-  if (pattern.includes("api")) return true;
-  let re;
-  try {
-    re = new RegExp(pattern, (flags ?? "").replace(/[gy]/g, ""));
-  } catch {
-    return true;
-  }
-  return PROBE_URLS.some((url) => re.test(url));
+function regexTargetsApi(pattern) {
+  return API_WORD_IN_REGEX.test(pattern) || !STATIC_EXT_IN_REGEX.test(pattern);
 }
 
 function classifyRouteCall(node, constStrings) {
@@ -263,11 +270,54 @@ function classifyRouteCall(node, constStrings) {
   const arg = unwrapExpr(node.arguments?.[0]);
   if (!arg) return { method, targetsApi: true };
   if (arg.type === "Literal" && arg.regex) {
-    return { method, targetsApi: regexTargetsApi(arg.regex.pattern, arg.regex.flags) };
+    return { method, targetsApi: regexTargetsApi(arg.regex.pattern) };
   }
   const glob = staticStringOf(arg, constStrings);
   if (glob === null) return { method, targetsApi: true };
   return { method, targetsApi: globTargetsApi(glob) };
+}
+
+function isDirectCallee(node, ancestors) {
+  let child = node;
+  for (let i = ancestors.length - 1; i >= 0; i -= 1) {
+    const parent = ancestors[i];
+    if (EXPR_WRAPPERS.has(parent.type) && parent.expression === child) {
+      child = parent;
+      continue;
+    }
+    return parent.type === "CallExpression" && parent.callee === child;
+  }
+  return false;
+}
+
+function looksLikeRouteFulfill(node, source) {
+  const member = unwrapExpr(node.callee);
+  if (/route/i.test(sliceOf(source, member.object))) return true;
+  return unwrapExpr(node.arguments?.[0])?.type === "ObjectExpression";
+}
+
+function overrideTarget(node, source, constStrings) {
+  if (node.type === "AssignmentExpression") {
+    const left = unwrapExpr(node.left);
+    const name =
+      left?.type === "Identifier"
+        ? left.name
+        : left?.type === "MemberExpression"
+          ? memberMethodName(left)
+          : null;
+    const leftText = sliceOf(source, node.left);
+    if (OVERRIDDEN_GLOBALS.has(name) || leftText.includes("XMLHttpRequest")) {
+      return `override ${normalizeText(leftText)} =`;
+    }
+    return null;
+  }
+  if (node.type === "CallExpression" && memberMethodName(node.callee) === "defineProperty") {
+    const prop = staticStringOf(node.arguments?.[1], constStrings);
+    if (OVERRIDDEN_GLOBALS.has(prop)) {
+      return `override ${normalizeText(sliceOf(source, node.callee))}(${JSON.stringify(prop)})`;
+    }
+  }
+  return null;
 }
 
 function routeCallKey(source, node) {
@@ -293,13 +343,13 @@ function functionLabel(node, parent) {
 function fulfillScope(ancestors, routeInfo) {
   for (let i = ancestors.length - 1; i >= 0; i -= 1) {
     const info = routeInfo.get(ancestors[i]);
-    if (info) return info.targetsApi ? { scope: info.key } : null;
+    if (info) return info.targetsApi ? { scope: info.key, inRoute: true } : null;
   }
   for (let i = ancestors.length - 1; i >= 0; i -= 1) {
     const label = functionLabel(ancestors[i], ancestors[i - 1]);
-    if (label) return { scope: `${label}()` };
+    if (label) return { scope: `${label}()`, inRoute: false };
   }
-  return { scope: "<module>" };
+  return { scope: "<module>", inRoute: false };
 }
 
 export function scanSourceForRouteMocking(source, relPosix) {
@@ -335,31 +385,53 @@ export function scanSourceForRouteMocking(source, relPosix) {
   });
 
   const occurrences = [];
+  const record = (ruleId, node, key) => {
+    const pos = positionAt(source, node.start);
+    occurrences.push({ ruleId, file, line: pos.line, column: pos.column, key });
+  };
+  const INTERCEPT = ROUTE_MOCKING_RULES.API_ROUTE_INTERCEPT;
   walkWithAncestors(program, (node, ancestors) => {
+    if (node.type === "MemberExpression") {
+      const name = memberMethodName(node);
+      if (INTERCEPT_MEMBERS.has(name) && !isDirectCallee(node, ancestors)) {
+        record(INTERCEPT, node, `${normalizeText(sliceOf(source, node))} (indirect)`);
+      }
+      return;
+    }
+    if (node.type === "ObjectPattern") {
+      for (const prop of node.properties ?? []) {
+        const keyName = prop.type === "Property" && !prop.computed ? prop.key?.name : null;
+        if (INTERCEPT_MEMBERS.has(keyName)) {
+          record(INTERCEPT, prop, `{ ${keyName} } (destructured)`);
+        }
+      }
+      return;
+    }
+    if (node.type === "Literal" && CDP_INTERCEPT_METHODS.has(node.value)) {
+      record(INTERCEPT, node, `cdp ${node.value}`);
+      return;
+    }
+    if (node.type !== "CallExpression" && node.type !== "AssignmentExpression") return;
+    const override = overrideTarget(node, source, constStrings);
+    if (override) {
+      record(INTERCEPT, node, override);
+      return;
+    }
     if (node.type !== "CallExpression") return;
     const info = routeInfo.get(node);
     if (info?.targetsApi) {
-      const pos = positionAt(source, node.start);
-      occurrences.push({
-        ruleId: ROUTE_MOCKING_RULES.API_ROUTE_INTERCEPT,
-        file,
-        line: pos.line,
-        column: pos.column,
-        key: info.key,
-      });
+      record(INTERCEPT, node, info.key);
       return;
     }
     if (memberMethodName(node.callee) !== "fulfill") return;
     const scoped = fulfillScope(ancestors, routeInfo);
     if (!scoped) return;
-    const pos = positionAt(source, node.start);
-    occurrences.push({
-      ruleId: ROUTE_MOCKING_RULES.API_ROUTE_FULFILL,
-      file,
-      line: pos.line,
-      column: pos.column,
-      key: `${normalizeText(sliceOf(source, node.callee))} @ ${scoped.scope}`,
-    });
+    if (!scoped.inRoute && !looksLikeRouteFulfill(node, source)) return;
+    record(
+      ROUTE_MOCKING_RULES.API_ROUTE_FULFILL,
+      node,
+      `${normalizeText(sliceOf(source, node.callee))} @ ${scoped.scope}`,
+    );
   });
 
   return { occurrences: sortByPosition(occurrences), parseErrors: [] };
@@ -418,22 +490,40 @@ function countBy(items) {
   return counts;
 }
 
-function walkDirectory(rootDir, currentDir, out) {
+function entryKind(entry, fullPath) {
+  if (entry.isDirectory()) return "dir";
+  if (entry.isFile()) return "file";
+  if (!entry.isSymbolicLink()) return null;
+  try {
+    const stats = statSync(fullPath);
+    if (stats.isDirectory()) return "dir";
+    return stats.isFile() ? "file" : null;
+  } catch {
+    return null;
+  }
+}
+
+function walkDirectory(rootDir, currentDir, out, visited = new Set()) {
+  let realDir;
   let entries;
   try {
+    realDir = realpathSync(currentDir);
     entries = readdirSync(currentDir, { withFileTypes: true });
   } catch (error) {
     if (error?.code === "ENOENT") return;
     throw error;
   }
+  if (visited.has(realDir)) return;
+  visited.add(realDir);
   entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   for (const entry of entries) {
     const fullPath = join(currentDir, entry.name);
-    if (entry.isDirectory()) {
-      if (!SKIP_DIRS.has(entry.name)) walkDirectory(rootDir, fullPath, out);
+    const kind = entryKind(entry, fullPath);
+    if (kind === "dir") {
+      if (!SKIP_DIRS.has(entry.name)) walkDirectory(rootDir, fullPath, out, visited);
       continue;
     }
-    if (!entry.isFile()) continue;
+    if (kind !== "file") continue;
     const relPosix = relative(rootDir, fullPath).replaceAll("\\", "/");
     if (isScannedFile(relPosix)) out.push({ fullPath, relPosix });
   }
@@ -464,33 +554,57 @@ function validateRef(ref) {
   }
 }
 
-function resolveGrowthBases(rootDir, explicitBase) {
+function resolveGrowthBase(rootDir, explicitBase) {
   const topRaw = tryGit(rootDir, ["rev-parse", "--show-toplevel"]);
   if (topRaw === null) {
     if (explicitBase) throw new Error(`--base ${explicitBase} requires a git repository`);
-    return { topLevel: null, bases: [] };
+    return { topLevel: null, base: null };
   }
   const topLevel = realpathSync(topRaw.replace(/[\r\n]+$/, ""));
-  const candidates = [explicitBase ?? DEFAULT_GROWTH_BASE, "HEAD"];
-  const bases = [];
-  for (const ref of candidates) {
-    validateRef(ref);
-    const commit = tryGit(rootDir, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
-    const mergeBase =
-      commit === null
-        ? ""
-        : ref === "HEAD"
-          ? commit.trim()
-          : (tryGit(rootDir, ["merge-base", "HEAD", commit.trim()]) ?? "").trim();
-    if (mergeBase.length === 0) {
-      if (ref === explicitBase) throw new Error(`Unknown --base ref: ${explicitBase}`);
-      continue;
-    }
-    if (!bases.some((b) => b.baseCommit === mergeBase)) {
-      bases.push({ baseRef: ref, baseCommit: mergeBase });
-    }
+  const ref = explicitBase ?? DEFAULT_GROWTH_BASE;
+  validateRef(ref);
+  const commit = (
+    tryGit(rootDir, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]) ?? ""
+  ).trim();
+  const mergeBase =
+    commit.length === 0
+      ? ""
+      : ref === "HEAD"
+        ? commit
+        : (tryGit(rootDir, ["merge-base", "HEAD", commit]) ?? "").trim();
+  if (mergeBase.length === 0) {
+    if (explicitBase) throw new Error(`Unknown --base ref: ${explicitBase}`);
+    return { topLevel, base: null, ref };
   }
-  return { topLevel, bases };
+  return { topLevel, base: { baseRef: ref, baseCommit: mergeBase } };
+}
+
+function scanAtCommit(topLevel, rootDir, commit) {
+  const rootRel = relative(topLevel, rootDir).replaceAll("\\", "/");
+  const prefix = rootRel.length > 0 ? `${rootRel}/` : "";
+  const listing =
+    tryGit(topLevel, [
+      "ls-tree",
+      "-r",
+      "-z",
+      commit,
+      "--",
+      ...SCAN_ROOTS.map((root) => `${prefix}${root}`),
+    ]) ?? "";
+  const occurrences = [];
+  for (const record of listing.split("\0")) {
+    const tab = record.indexOf("\t");
+    if (tab < 0) continue;
+    const [mode, type] = record.slice(0, tab).split(" ");
+    const path = record.slice(tab + 1);
+    if (type !== "blob" || mode === "120000" || !path.startsWith(prefix)) continue;
+    const relPosix = path.slice(prefix.length);
+    if (!isScannedFile(relPosix)) continue;
+    const content = tryGit(topLevel, ["show", `${commit}:${path}`]);
+    if (content === null) continue;
+    occurrences.push(...scanSourceForRouteMocking(content, relPosix).occurrences);
+  }
+  return occurrences;
 }
 
 function readAtCommit(rootDir, topLevel, commit, absPath) {
@@ -499,39 +613,65 @@ function readAtCommit(rootDir, topLevel, commit, absPath) {
   return tryGit(rootDir, ["show", `${commit}:${rel}`]);
 }
 
-function checkGrowth(rootDir, baselineAbs, entries, growthBase, violations) {
-  const { topLevel, bases } = resolveGrowthBases(rootDir, growthBase);
-  if (bases.length === 0) {
-    return { mode: "unavailable", baseRef: null, baseCommit: null, baseEntries: null };
-  }
-  for (const base of bases) {
-    const baseText = readAtCommit(rootDir, topLevel, base.baseCommit, baselineAbs);
-    if (baseText !== null) {
-      return compareWithBase(rootDir, baselineAbs, entries, base, baseText, violations);
-    }
-    const scriptAtBase = readAtCommit(
-      rootDir,
-      topLevel,
-      base.baseCommit,
-      join(rootDir, SCRIPT_REL),
-    );
-    if (scriptAtBase !== null) {
-      violations.push({
-        ruleId: ROUTE_MOCKING_RULES.BASELINE_GREW,
-        file: relative(rootDir, baselineAbs).replaceAll("\\", "/"),
-        line: 1,
-        column: 1,
-        key: "baseline-recreated",
-        message: `The shrink-only baseline is missing at ${base.baseRef} (${base.baseCommit.slice(0, 12)}) while the lint already existed there; recreating it would let it grow`,
-        remediation: REMEDIATION[ROUTE_MOCKING_RULES.BASELINE_GREW],
-      });
-      return { mode: "git", ...base, baseEntries: null };
-    }
-  }
-  return { mode: "introduced", ...bases[bases.length - 1], baseEntries: null };
+function growthViolation(rootDir, baselineAbs, line, key, message) {
+  return {
+    ruleId: ROUTE_MOCKING_RULES.BASELINE_GREW,
+    file: relative(rootDir, baselineAbs).replaceAll("\\", "/"),
+    line,
+    column: 1,
+    key,
+    message,
+    remediation: REMEDIATION[ROUTE_MOCKING_RULES.BASELINE_GREW],
+  };
 }
 
-function compareWithBase(rootDir, baselineAbs, entries, growth, baseText, violations) {
+function checkGrowth(rootDir, baselineAbs, entries, growthBase, violations) {
+  const { topLevel, base, ref } = resolveGrowthBase(rootDir, growthBase);
+  if (topLevel === null) {
+    return { mode: "unavailable", baseRef: null, baseCommit: null, baseEntries: null };
+  }
+  if (base === null) {
+    violations.push(
+      growthViolation(
+        rootDir,
+        baselineAbs,
+        1,
+        "growth-base-unresolved",
+        `Cannot resolve ${ref} to measure baseline growth; fetch it or pass --base <ref>`,
+      ),
+    );
+    return { mode: "unresolved", baseRef: ref, baseCommit: null, baseEntries: null };
+  }
+  const baseText = readAtCommit(rootDir, topLevel, base.baseCommit, baselineAbs);
+  if (baseText !== null) {
+    return compareWithBase(rootDir, baselineAbs, entries, base, baseText, violations, "git");
+  }
+  const scriptAtBase = readAtCommit(rootDir, topLevel, base.baseCommit, join(rootDir, SCRIPT_REL));
+  if (scriptAtBase !== null) {
+    violations.push(
+      growthViolation(
+        rootDir,
+        baselineAbs,
+        1,
+        "baseline-recreated",
+        `The shrink-only baseline is missing at ${base.baseRef} (${base.baseCommit.slice(0, 12)}) while the lint already existed there; recreating it would let it grow`,
+      ),
+    );
+    return { mode: "git", ...base, baseEntries: null };
+  }
+  const occurrencesAtBase = scanAtCommit(topLevel, rootDir, base.baseCommit);
+  return compareWithBase(
+    rootDir,
+    baselineAbs,
+    entries,
+    base,
+    formatBaseline(occurrencesAtBase),
+    violations,
+    "introduced",
+  );
+}
+
+function compareWithBase(rootDir, baselineAbs, entries, growth, baseText, violations, mode) {
   const baseParsed = parseBaseline(baseText);
   const baseCounts = countBy(baseParsed.entries);
   const used = new Map();
@@ -551,7 +691,7 @@ function compareWithBase(rootDir, baselineAbs, entries, growth, baseText, violat
       });
     }
   }
-  return { mode: "git", ...growth, baseEntries: baseParsed.entries.length };
+  return { mode, ...growth, baseEntries: baseParsed.entries.length };
 }
 
 export function scanRouteMocking(options = {}) {

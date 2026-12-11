@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   DEFAULT_BASELINE_REL,
   formatBaseline,
-  globToRegExp,
   parseBaseline,
   ROUTE_MOCKING_RULES,
   scanRouteMocking,
@@ -132,6 +131,73 @@ describe("lint-e2e-route-mocking analyzer", () => {
     );
   });
 
+  it("closes bypasses: non-/api globs, unknown prefixes, indirect calls, CDP and fetch overrides", () => {
+    const source = [
+      'import { API } from "./support/urls";',
+      "export async function bypass(page, context, client) {",
+      '  await page.route("**/snapshot", (r) => r.continue());',
+      "  await page.route(/\\/snapshot$/, (r) => r.continue());",
+      `  await page.route(\`${"$"}{API}/snapshot\`, (r) => r.continue());`,
+      '  await page.route.call(page, "**/api/snapshot", (r) => r.continue());',
+      "  const bound = context.route.bind(context);",
+      "  await Reflect.apply(page.route, page, []);",
+      "  const { route: hook } = page;",
+      '  await client.send("Fetch.enable", {});',
+      "  await page.addInitScript(() => {",
+      "    window.fetch = async () => new Response('{}');",
+      "  });",
+      '  Object.defineProperty(globalThis, "fetch", { value: null });',
+      "  return [bound, hook];",
+      "}",
+      "",
+    ].join("\n");
+    const { occurrences } = scanSourceForRouteMocking(source, SPEC_REL);
+    assert.deepEqual(
+      occurrences.map((o) => [o.line, o.key]),
+      [
+        [3, 'page.route("**/snapshot")'],
+        [4, "page.route(/\\/snapshot$/)"],
+        [5, `page.route(\`${"$"}{API}/snapshot\`)`],
+        [6, "page.route (indirect)"],
+        [7, "context.route (indirect)"],
+        [8, "page.route (indirect)"],
+        [9, "{ route } (destructured)"],
+        [10, "cdp Fetch.enable"],
+        [12, "override window.fetch ="],
+        [14, 'override Object.defineProperty("fetch")'],
+      ],
+    );
+    assert.ok(occurrences.every((o) => o.ruleId === ROUTE_MOCKING_RULES.API_ROUTE_INTERCEPT));
+  });
+
+  it("allows external hosts, static assets and non-route fulfill calls", () => {
+    const source = [
+      "export async function assets(page, deferred) {",
+      '  await page.route("https://api.github.com/**", (r) => r.fulfill({ body: "{}" }));',
+      "  await page.route(/rapid-cdn\\.png/, (r) => r.abort());",
+      '  await page.route("**/apidocs/logo.png", (r) => r.abort());',
+      '  await page.route("**/*.{woff2,svg}", (r) => r.abort());',
+      "  deferred.fulfill(1);",
+      "}",
+      "",
+    ].join("\n");
+    assert.deepEqual(scanSourceForRouteMocking(source, SPEC_REL).occurrences, []);
+  });
+
+  it("scans symlinked specs and dist folders under e2e", () => {
+    const root = createTempTree({
+      "outside/linked.ts": 'page.route("**/api/linked", (r) => r.continue());\n',
+      "apps/web/e2e/dist/built.ts": 'page.route("**/api/built", (r) => r.continue());\n',
+      [DEFAULT_BASELINE_REL]: "",
+    });
+    symlinkSync(join(root, "outside/linked.ts"), join(root, "apps/web/e2e/linked.spec.ts"));
+    const report = scanRouteMocking({ rootDir: root });
+    assert.deepEqual(
+      report.occurrences.map((o) => o.file),
+      ["apps/web/e2e/dist/built.ts", "apps/web/e2e/linked.spec.ts"],
+    );
+  });
+
   it("reports parse errors instead of silently passing", () => {
     const { occurrences, parseErrors } = scanSourceForRouteMocking(
       'page.route("**/api/x", (r) => {',
@@ -140,12 +206,6 @@ describe("lint-e2e-route-mocking analyzer", () => {
     assert.deepEqual(occurrences, []);
     assert.equal(parseErrors.length, 1);
     assert.equal(parseErrors[0].ruleId, ROUTE_MOCKING_RULES.PARSE_ERROR);
-  });
-
-  it("converts globs the way the probe check expects", () => {
-    assert.equal(globToRegExp("**/api/**").test("http://h/api/x/y"), true);
-    assert.equal(globToRegExp("**/*.{png,jpg}").test("http://h/a/b.jpg"), true);
-    assert.equal(globToRegExp("**/*.{png,jpg}").test("http://h/api/x"), false);
   });
 
   it("rejects malformed baseline lines", () => {
@@ -258,9 +318,9 @@ describe("lint-e2e-route-mocking shrink-only baseline", () => {
       ROUTE_MOCKING_RULES.BASELINE_GREW,
     ]);
 
-    const fallback = scanRouteMocking({ rootDir: appDir });
-    assert.equal(fallback.growth.baseRef, "HEAD");
-    assert.equal(fallback.ok, false);
+    const unresolved = scanRouteMocking({ rootDir: appDir });
+    assert.equal(unresolved.growth.mode, "unresolved");
+    assert.ok(unresolved.violations.some((v) => v.key === "growth-base-unresolved"));
 
     const cli = runCli(["--root", appDir, "--base", "main"]);
     assert.equal(cli.status, 1);
@@ -270,35 +330,40 @@ describe("lint-e2e-route-mocking shrink-only baseline", () => {
     assert.equal(runCli(["--root", appDir, "--base", "--exec=evil"]).status, 2);
   });
 
-  it("growth check: while the lint is being introduced, growth is measured against HEAD", () => {
+  it("growth check: while the lint is introduced, the list must equal the base commit's own occurrences", () => {
     const repo = createTempTree({});
     const appDir = join(repo, "app");
-    writeTree(appDir, { [SPEC_REL]: CLEAN_SPEC });
+    writeTree(appDir, { [SPEC_REL]: MOCKED_SPEC });
     gitIn(repo, ["init", "-q", "-b", "main"]);
     gitIn(repo, ["add", "."]);
-    gitIn(repo, ["commit", "-q", "-m", "before lint"]);
+    gitIn(repo, ["commit", "-q", "-m", "legacy mock before lint"]);
     gitIn(repo, ["checkout", "-q", "-b", "feature"]);
     writeTree(appDir, {
       [DEFAULT_BASELINE_REL]: "",
       "scripts/lint-e2e-route-mocking.mjs": readFileSync(SCRIPT_PATH, "utf8"),
     });
-    const introduced = scanRouteMocking({ rootDir: appDir, growthBase: "main" });
-    assert.equal(introduced.ok, true);
-    assert.equal(introduced.growth.mode, "introduced");
-
-    gitIn(repo, ["add", "."]);
-    gitIn(repo, ["commit", "-q", "-m", "add lint"]);
-    writeTree(appDir, { [SPEC_REL]: MOCKED_SPEC });
     writeTree(appDir, {
       [DEFAULT_BASELINE_REL]: formatBaseline(scanRouteMocking({ rootDir: appDir }).occurrences),
     });
-    const grew = scanRouteMocking({ rootDir: appDir, growthBase: "main" });
-    assert.equal(grew.growth.mode, "git");
-    assert.equal(grew.growth.baseRef, "HEAD");
-    assert.deepEqual(rulesOf(grew), [
-      ROUTE_MOCKING_RULES.BASELINE_GREW,
+    const introduced = scanRouteMocking({ rootDir: appDir, growthBase: "main" });
+    assert.equal(introduced.growth.mode, "introduced");
+    assert.equal(introduced.growth.baseEntries, 2);
+    assert.equal(introduced.ok, true);
+
+    writeTree(appDir, {
+      "apps/web/e2e/second.spec.ts": 'page.route("**/api/second", (r) => r.continue());\n',
+    });
+    writeTree(appDir, {
+      [DEFAULT_BASELINE_REL]: formatBaseline(scanRouteMocking({ rootDir: appDir }).occurrences),
+    });
+    assert.deepEqual(rulesOf(scanRouteMocking({ rootDir: appDir, growthBase: "main" })), [
       ROUTE_MOCKING_RULES.BASELINE_GREW,
     ]);
+    gitIn(repo, ["add", "."]);
+    gitIn(repo, ["commit", "-q", "-m", "grow while introducing"]);
+    const committed = scanRouteMocking({ rootDir: appDir, growthBase: "main" });
+    assert.equal(committed.growth.mode, "introduced");
+    assert.deepEqual(rulesOf(committed), [ROUTE_MOCKING_RULES.BASELINE_GREW]);
   });
 
   it("growth check: recreating a deleted baseline after the lint exists fails", () => {
