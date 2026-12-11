@@ -191,7 +191,8 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
       client,
     );
     await screen.findByRole("option", { name: /Installed built-in/ });
-    expect(screen.queryByRole("option", { name: "Team flow" })).toBeNull();
+    const choices = screen.getByTestId<HTMLSelectElement>("af-task-composition-select").options;
+    expect(Array.from(choices, (option) => option.value)).not.toContain(selector);
     expect(screen.queryByTestId("af-start-flow-chip-team-flow")).toBeNull();
   });
 
