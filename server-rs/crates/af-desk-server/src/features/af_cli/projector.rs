@@ -386,7 +386,7 @@ impl AfProjector {
                                         continue;
                                     }
                                     if let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
-                                        && parsed.is_object()
+                                        && is_watch_event_object(&parsed)
                                     {
                                         valid_lines += 1;
                                         if let Some(seq) = extract_watch_seq(&parsed)
@@ -605,7 +605,7 @@ fn decide_watch_restart(
         );
     }
 
-    let progressed = cursor_advanced || valid_lines > 0 || seq_advanced;
+    let progressed = cursor_advanced || seq_advanced;
     if exit_code == Some(1) {
         if progressed || elapsed >= timeout_window {
             state.error_streak = 0;
@@ -624,7 +624,7 @@ fn decide_watch_restart(
     }
 
     if exit_code == Some(0) {
-        if progressed {
+        if progressed && valid_lines > 0 {
             state.error_streak = 0;
             state.no_progress_streak = 0;
             return Duration::ZERO;
@@ -639,6 +639,33 @@ fn decide_watch_restart(
 
     state.error_streak = state.error_streak.saturating_add(1);
     exp_backoff(WATCH_BACKOFF_BASE, WATCH_BACKOFF_MAX, state.error_streak)
+}
+
+fn is_watch_event_object(parsed: &Value) -> bool {
+    let Some(obj) = parsed.as_object() else {
+        return false;
+    };
+    if obj.is_empty() {
+        return false;
+    }
+    const WATCH_KEYS: &[&str] = &[
+        "watch_seq",
+        "global_seq",
+        "seq",
+        "sequence",
+        "event",
+        "kind",
+        "type",
+        "run",
+        "project",
+        "ts",
+        "at",
+        "card_state",
+        "state",
+        "action",
+        "payload",
+    ];
+    WATCH_KEYS.iter().any(|k| obj.contains_key(*k))
 }
 
 fn extract_watch_seq(parsed: &Value) -> Option<u64> {
@@ -835,6 +862,40 @@ mod tests {
         assert_eq!(state.watch_cursor, None);
         assert_eq!(state.watch_since_seq, Some(2000));
         assert_eq!(state.no_progress_streak, 0);
+
+        let d6 = decide_watch_restart(
+            &mut state,
+            Some(0),
+            "",
+            0,
+            None,
+            Duration::from_millis(5),
+            WATCH_TIMEOUT_WINDOW,
+        );
+        assert_eq!(d6, Duration::from_millis(1000));
+        let d7 = decide_watch_restart(
+            &mut state,
+            Some(0),
+            "",
+            1,
+            None,
+            Duration::from_millis(5),
+            WATCH_TIMEOUT_WINDOW,
+        );
+        assert_eq!(d7, Duration::from_millis(2000));
+    }
+
+    #[test]
+    fn is_watch_event_object_rejects_empty_and_stub_objects() {
+        assert!(!is_watch_event_object(&json!({})));
+        assert!(!is_watch_event_object(&json!({"ok": true})));
+        assert!(!is_watch_event_object(&json!(42)));
+        assert!(is_watch_event_object(
+            &json!({"watch_seq": 1, "event": "run.started"})
+        ));
+        assert!(is_watch_event_object(
+            &json!({"event": "run.updated", "run": "r1"})
+        ));
     }
 
     #[tokio::test]
