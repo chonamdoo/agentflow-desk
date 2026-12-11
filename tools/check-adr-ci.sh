@@ -152,6 +152,7 @@ SERVER_TEST_TARGETS=(
   "setup_status_auth_invalidation_e2e"
   "mcp_filesystem_risk_tier_e2e"
   "git_dir_isolation"
+  "af_start_model_selection"
 )
 
 SERVER_LIB_TEST_FILTERS=(

@@ -25,6 +25,9 @@ use super::grade_d_model_preset::{
     GradeDExecResolution, GradeDModelSpec, GradeDPresetError,
     build_grade_d_exec_args_with_passthrough, is_class_b_off,
 };
+use super::start_model::{
+    StartModelArgs, codex_managed_start_refusal, requested_start_model, select_start_model,
+};
 use crate::providers::SupportedProvider;
 use crate::publish_credential::{
     PublishCredentialHandle, strip_publish_credential_env_with_isolation,
@@ -315,7 +318,13 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let (mut argv, needs_project) = match build_af_op_argv(op, &body) {
+        let discovery = ctx.model_discovery.cloned();
+        let resolve = move |provider: SupportedProvider, id: &str| {
+            discovery
+                .as_ref()
+                .and_then(|cache| cache.cached_resolved_model_id(provider, id))
+        };
+        let (mut argv, needs_project) = match build_screen_af_op_argv(op, &body, &resolve) {
             Ok(Some(v)) => v,
             Ok(None) => {
                 return Some(json_error_opts(
@@ -381,7 +390,7 @@ pub async fn handle(
             let provider = start_provider_from_argv(&argv);
             argv = with_exec_args(argv, preset.exec_args(provider));
             let pin = worker_pin_from_start_body(&body, &argv);
-            let managed = body.get("managed").and_then(Value::as_bool) == Some(true);
+            let managed = argv.iter().any(|a| a == "--managed");
             argv = match apply_af_start_worker_pin(argv, pin.as_ref(), managed, is_class_b_off()) {
                 Ok(v) => v,
                 Err((code, message)) => {
@@ -423,7 +432,12 @@ pub async fn handle(
             let start_explicit_provider =
                 crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
                     .map(ToString::to_string);
-            let start_explicit_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
+            let requested_explicit_model = op
+                .eq("start")
+                .then(|| requested_start_model(&body))
+                .flatten()
+                .or_else(|| crate::policy_shadow::extract_explicit_worker_model(&argv));
+            let start_explicit_model = requested_explicit_model.clone();
             let policy_check = run_db(ctx.db, move |db| {
                 Ok(crate::policy_shadow::enforce_af_start_policy(
                     crate::policy_shadow::AfStartPolicyParams {
@@ -443,6 +457,17 @@ pub async fn handle(
             if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(policy_check) {
                 return Some(stop_err.http_response(ctx.csp_host, ctx.skip_csp));
             }
+            if op == "start"
+                && let Some((code, message)) = codex_managed_start_refusal(&argv)
+            {
+                return Some(json_error_opts(
+                    StatusCode::CONFLICT,
+                    code,
+                    &message,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
             let shadow_db = Arc::clone(ctx.db);
             let shadow_data_dir = ctx.data_dir.to_path_buf();
             let shadow_host_mode = ctx.host_state.current_mode();
@@ -450,7 +475,7 @@ pub async fn handle(
             let shadow_explicit_provider =
                 crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
                     .map(ToString::to_string);
-            let shadow_explicit_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
+            let shadow_explicit_model = requested_explicit_model;
             let shadow_project = body
                 .get("project")
                 .and_then(Value::as_str)
@@ -895,7 +920,33 @@ fn pinned_target_argv(op: &str, body: &Value) -> AfOpArgvResult {
 
 pub(crate) type AfOpArgvResult = Result<Option<(Vec<String>, bool)>, (&'static str, String)>;
 
+enum StartModelMode {
+    Passthrough,
+    Screen(Option<StartModelArgs>),
+}
+
 pub(crate) fn build_af_op_argv(op: &str, body: &Value) -> AfOpArgvResult {
+    build_af_op_argv_with_mode(op, body, StartModelMode::Passthrough)
+}
+
+pub(crate) fn build_screen_af_op_argv(
+    op: &str,
+    body: &Value,
+    resolve: &dyn Fn(SupportedProvider, &str) -> Option<String>,
+) -> AfOpArgvResult {
+    let mode = if op == "start" {
+        StartModelMode::Screen(select_start_model(body, resolve)?)
+    } else {
+        StartModelMode::Passthrough
+    };
+    build_af_op_argv_with_mode(op, body, mode)
+}
+
+fn build_af_op_argv_with_mode(
+    op: &str,
+    body: &Value,
+    start_model: StartModelMode,
+) -> AfOpArgvResult {
     let mut needs_project = true;
     let mut args = match op {
         "hold-global" => {
@@ -1008,16 +1059,26 @@ pub(crate) fn build_af_op_argv(op: &str, body: &Value) -> AfOpArgvResult {
                 out.push("--profile".to_string());
                 out.push(profile.to_string());
             }
-            if let Some(model) = non_empty_body_str(body, &["model"])
-                && !model.eq_ignore_ascii_case("default")
-            {
-                let spec = if model.contains('=') {
-                    model.to_string()
-                } else {
-                    format!("worker={model}")
-                };
-                out.push("--model".to_string());
-                out.push(spec);
+            match &start_model {
+                StartModelMode::Screen(selected) => {
+                    if let Some(args) = selected {
+                        out.push("--model".to_string());
+                        out.push(args.worker_model.clone());
+                    }
+                }
+                StartModelMode::Passthrough => {
+                    if let Some(model) = non_empty_body_str(body, &["model"])
+                        && !model.eq_ignore_ascii_case("default")
+                    {
+                        let spec = if model.contains('=') {
+                            model.to_string()
+                        } else {
+                            format!("worker={model}")
+                        };
+                        out.push("--model".to_string());
+                        out.push(spec);
+                    }
+                }
             }
             if let Some(effort) = non_empty_body_str(body, &["effort"]) {
                 let spec = if effort.contains('=') {
@@ -1028,7 +1089,9 @@ pub(crate) fn build_af_op_argv(op: &str, body: &Value) -> AfOpArgvResult {
                 out.push("--effort".to_string());
                 out.push(spec);
             }
-            if body.get("managed").and_then(Value::as_bool) == Some(true) {
+            if body.get("managed").and_then(Value::as_bool) == Some(true)
+                || matches!(start_model, StartModelMode::Screen(Some(_)))
+            {
                 out.push("--managed".to_string());
             }
             if body.get("allowDirty").and_then(Value::as_bool) == Some(true) {
@@ -3195,11 +3258,88 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        ScopeExecRole, apply_af_start_worker_pin_for_host, build_af_op_argv, is_scope_exec_argv,
-        parse_host_id, role_scope_exec_argv, scope_exec_argv, with_host_arg,
-        worker_pin_from_start_body,
+        ScopeExecRole, apply_af_start_worker_pin_for_host, build_af_op_argv,
+        build_screen_af_op_argv, is_scope_exec_argv, parse_host_id, role_scope_exec_argv,
+        scope_exec_argv, with_host_arg, worker_pin_from_start_body,
     };
     use crate::features::af_cli::grade_d_model_preset::GradeDModelSpec;
+    use crate::providers::SupportedProvider;
+
+    fn screen_start_argv(body: serde_json::Value) -> Vec<String> {
+        build_screen_af_op_argv("start", &body, &|_: SupportedProvider, _: &str| None)
+            .expect("build argv")
+            .expect("some argv")
+            .0
+    }
+
+    #[test]
+    fn screen_start_claude_model_becomes_managed_provider_qualified_worker_model() {
+        for provider in ["claude", "claude-code"] {
+            let argv = screen_start_argv(json!({
+                "requestId": "req-1",
+                "origin": "card:c1",
+                "provider": provider,
+                "model": "claude-fable-5-2",
+                "task": "t"
+            }));
+            assert_eq!(
+                argv,
+                vec![
+                    "start",
+                    "--request-id",
+                    "req-1",
+                    "--origin",
+                    "card:c1",
+                    "--provider",
+                    "claude",
+                    "--model",
+                    "worker=claude:claude-fable-5-2",
+                    "--managed",
+                    "t"
+                ],
+                "{provider}"
+            );
+        }
+    }
+
+    #[test]
+    fn screen_start_uses_discovered_resolved_id_and_keeps_no_model_start_unmanaged() {
+        let resolve = |provider: SupportedProvider, id: &str| {
+            (provider == SupportedProvider::Claude && id == "opus")
+                .then(|| "claude-opus-5-5".to_string())
+        };
+        let (argv, _) = build_screen_af_op_argv(
+            "start",
+            &json!({"provider": "claude", "model": "worker=opus", "effort": "high", "task": "t"}),
+            &resolve,
+        )
+        .expect("build argv")
+        .expect("some argv");
+        let model_at = argv.iter().position(|a| a == "--model").expect("--model");
+        assert_eq!(argv[model_at + 1], "worker=claude:claude-opus-5-5");
+        assert!(argv.iter().any(|a| a == "--managed"));
+        assert!(argv.windows(2).any(|w| w == ["--effort", "worker=high"]));
+
+        let plain =
+            screen_start_argv(json!({"provider": "codex", "model": "default", "task": "t"}));
+        assert!(!plain.iter().any(|a| a == "--model" || a == "--managed"));
+    }
+
+    #[test]
+    fn screen_start_rejects_bad_model_before_provider_checks() {
+        for body in [
+            json!({"provider": "claude", "model": "reviewer=claude-fable-5-2", "task": "t"}),
+            json!({"provider": "claude", "model": "claude:claude-fable-5-2", "task": "t"}),
+            json!({"provider": "claude", "model": "opus", "task": "t"}),
+            json!({"model": "claude-fable-5-2", "task": "t"}),
+            json!({"provider": "nope", "model": "claude-fable-5-2", "task": "t"}),
+        ] {
+            let err =
+                build_screen_af_op_argv("start", &body, &|_: SupportedProvider, _: &str| None)
+                    .expect_err("must reject");
+            assert_eq!(err.0, "invalid_request", "{body}");
+        }
+    }
 
     #[test]
     fn build_af_op_argv_start_passes_flags_and_worker_model_effort() {

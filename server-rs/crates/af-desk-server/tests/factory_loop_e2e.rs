@@ -5177,3 +5177,82 @@ async fn g72_spec_approval_producer_and_consumer_gate_builds_and_reconcile_inbox
 
     env.finish().await;
 }
+
+async fn factory_status(env: &BuildEnv) -> Value {
+    let (st, body) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::GET,
+        &format!("/api/projects/{}/factory", env.pid),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "GET factory -> {body}");
+    body
+}
+
+#[tokio::test]
+async fn start_throttle_reports_unverified_cost_only_and_clears_otherwise() {
+    let env = BuildEnv::new("start-throttle", json!({ "dailyBudgetUsd": 20.0 })).await;
+    env.gh.upsert_issue(
+        &env.repo,
+        issue(731, "maintainer", "Throttle", 1_764_892_810),
+    );
+
+    env.af.set_cost(
+        &env.pid,
+        Ok(CostSnapshot::unknown(1_764_892_800, "usd_missing")),
+    );
+    assert_eq!(env.pass().await.builds_started, 0);
+    assert!(env.starts().is_empty());
+    let unknown = factory_status(&env).await;
+    assert_eq!(
+        unknown["startThrottle"],
+        json!({ "reason": "cost_unknown", "detail": "usd_missing" })
+    );
+    assert_eq!(
+        unknown["loop"]["loop"]["startThrottle"],
+        unknown["startThrottle"]
+    );
+
+    env.af.set_cost(
+        &env.pid,
+        Err(PortError::CommandFailed {
+            code: Some(1),
+            message: "cost ledger unreadable".to_string(),
+        }),
+    );
+    assert_eq!(env.pass().await.builds_started, 0);
+    assert!(env.starts().is_empty());
+    let failed = factory_status(&env).await;
+    assert_eq!(failed["startThrottle"]["reason"], "cost_read_failed");
+    assert!(
+        failed["startThrottle"]["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("cost ledger unreadable")),
+        "{}",
+        failed["startThrottle"]
+    );
+
+    env.af.set_cost(
+        &env.pid,
+        Ok(CostSnapshot::known(
+            1_764_892_800,
+            1.0,
+            std::collections::BTreeMap::new(),
+        )),
+    );
+    env.set_cap(1, 1);
+    assert_eq!(env.pass().await.builds_started, 0);
+    assert!(env.starts().is_empty());
+    assert_eq!(env.item(731).state.stage(), ItemStage::Queued);
+    let capped = factory_status(&env).await;
+    assert_eq!(capped["startThrottle"], Value::Null);
+    assert_eq!(capped["loop"]["loop"]["startThrottle"], Value::Null);
+
+    env.set_cap(0, 5);
+    assert_eq!(env.pass().await.builds_started, 1);
+    assert_eq!(env.starts().len(), 1);
+    assert_eq!(factory_status(&env).await["startThrottle"], Value::Null);
+    env.finish().await;
+}

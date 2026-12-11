@@ -744,6 +744,23 @@ impl ModelDiscoveryCache {
             .collect()
     }
 
+    pub(crate) fn cached_resolved_model_id(
+        &self,
+        provider: SupportedProvider,
+        model_id: &str,
+    ) -> Option<String> {
+        let entry = self.get_cached(provider.id())?;
+        if entry.status != "live" {
+            return None;
+        }
+        entry
+            .models
+            .iter()
+            .find(|m| m["id"].as_str() == Some(model_id))
+            .and_then(|m| non_empty_str(m.get("resolvedId")))
+            .map(ToString::to_string)
+    }
+
     pub(crate) fn cached_model_efforts(
         &self,
         provider: SupportedProvider,

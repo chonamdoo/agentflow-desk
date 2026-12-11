@@ -8,10 +8,12 @@ use http::HeaderMap;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+pub mod core_token;
 pub mod png;
 pub mod spans;
 pub mod unicode;
 
+pub use core_token::core_token_pattern;
 pub use png::{
     INVALID_IMAGE_MARKER, MAX_PNG_BYTES, MAX_PNG_DIMENSION, PngImageBlock, PngRejection,
     PngVerifyError, VerifiedPngBytes, crc32, decode_strict_base64_bytes, encode_base64,

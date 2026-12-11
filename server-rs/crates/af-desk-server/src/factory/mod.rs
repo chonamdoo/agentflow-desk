@@ -166,7 +166,12 @@ pub async fn handle(
             let res = run_db(ctx.db, move |db| db.get_factory_project_state(&pid_read)).await;
             Some(match res {
                 Ok(mut v) => {
+                    let start_throttle = v
+                        .pointer("/loop/loop/startThrottle")
+                        .cloned()
+                        .unwrap_or(Value::Null);
                     if let Some(obj) = v.as_object_mut() {
+                        obj.insert("startThrottle".to_string(), start_throttle);
                         match ctx.state.factory_supervisor() {
                             Some(sup) => {
                                 if let Some(live) = sup.live_worker_status_for_project(&project_id)
