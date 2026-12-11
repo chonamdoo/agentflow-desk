@@ -722,18 +722,20 @@ async fn wait_for_stop(
     local_stop_rx: &mut watch::Receiver<bool>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
-    if *local_stop_rx.borrow() || *shutdown_rx.borrow() {
-        return;
-    }
-    tokio::select! {
-        res = local_stop_rx.changed() => {
-            if res.is_err() || *local_stop_rx.borrow() {
-                return;
-            }
+    loop {
+        if *local_stop_rx.borrow() || *shutdown_rx.borrow() {
+            return;
         }
-        res = shutdown_rx.changed() => {
-            if res.is_err() || *shutdown_rx.borrow() {
-                return;
+        tokio::select! {
+            res = local_stop_rx.changed() => {
+                if res.is_err() || *local_stop_rx.borrow() {
+                    return;
+                }
+            }
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    return;
+                }
             }
         }
     }
