@@ -451,3 +451,123 @@ async fn setup_status_reports_not_ready_when_no_provider_is_installed_and_ready_
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+fn find_check<'a>(status: &'a Value, id: &str) -> &'a Value {
+    status["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|c| c["id"] == id)
+        .expect("check present")
+}
+
+#[tokio::test]
+async fn setup_status_reports_broken_installs_without_running_cli_and_omits_broken_when_healthy() {
+    let root = unique_temp_dir("broken-install");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let bin_dir = root.join("bin");
+    let home_dir = root.join("home");
+    for dir in [&data_dir, &lock_dir, &bin_dir, &home_dir] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    disable_live_discovery_in_settings(&data_dir);
+
+    let marker = root.join("cli-called");
+    let claude = bin_dir.join("claude");
+    let codex = bin_dir.join("codex");
+    let agy = bin_dir.join("agy");
+    std::os::unix::fs::symlink("gone/cli.js", &claude).expect("dangling claude");
+    fs::write(
+        &codex,
+        format!("#!/bin/sh\necho codex >> '{}'\n", marker.display()),
+    )
+    .expect("write codex");
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o644)).expect("chmod codex");
+    let agy_partner = bin_dir.join("agy-loop");
+    std::os::unix::fs::symlink(&agy_partner, &agy).expect("agy loop");
+    std::os::unix::fs::symlink(&agy, &agy_partner).expect("agy loop back");
+
+    let srv = spawn_server(test_config(data_dir, lock_dir), None)
+        .await
+        .expect("spawn server");
+    srv.set_test_setup_probe_env(
+        Some(
+            SetupProbeEnv::for_isolated_path(
+                bin_dir.clone(),
+                home_dir.clone(),
+                Duration::from_secs(2),
+            )
+            .with_class_b_off(true),
+        ),
+        Some(Duration::from_secs(60)),
+    );
+    let port = srv.port();
+
+    let (st, status) = http_req(port, Method::GET, "/api/setup/status", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(status["ready"], json!(false));
+    let expected = [
+        (
+            "claude",
+            &claude,
+            "dangling_link",
+            "없는 파일을 가리킵니다",
+            Some(bin_dir.join("gone/cli.js").display().to_string()),
+        ),
+        (
+            "codex",
+            &codex,
+            "not_executable",
+            "실행 권한이 없습니다",
+            None,
+        ),
+        (
+            "agy",
+            &agy,
+            "dangling_link",
+            "없는 파일을 가리킵니다",
+            Some(agy_partner.display().to_string()),
+        ),
+    ];
+    for (id, path, code, reason, target) in expected {
+        let check = find_check(&status, id);
+        let mut entry = json!({"path": path.display().to_string(), "code": code, "reason": reason});
+        if let Some(target) = target {
+            entry["target"] = json!(target);
+        }
+        assert_eq!(check["broken"], json!([entry]), "{id}: {check}");
+        assert_eq!(check["installed"], json!(false), "{id}");
+        assert_eq!(check["state"], "error", "{id}");
+        assert_eq!(check["executablePath"], Value::Null, "{id}");
+        assert_eq!(check["version"], Value::Null, "{id}");
+        assert_eq!(check["loggedIn"], Value::Null, "{id}");
+        assert!(check.get("detail").is_none(), "{id}: {check}");
+        assert_eq!(check["fix"]["kind"], "install", "{id}");
+        let message = check["message"].as_str().expect("message");
+        assert!(
+            message.contains("설치되어 있지만 깨졌습니다")
+                && message.contains(&format!("`{}` {reason}", path.display()))
+                && message.ends_with("다시 설치하거나 남은 shim을 지우세요"),
+            "{id}: {message}"
+        );
+        assert!(fs::symlink_metadata(path).is_ok(), "{id} copy kept");
+    }
+    assert!(!marker.exists(), "broken installs must not run the CLI");
+
+    fs::remove_file(&claude).expect("remove dangling claude");
+    write_fake_bin(
+        &bin_dir,
+        "claude",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.300 (Claude Code)'; exit 0; fi\necho '{\"loggedIn\":true,\"authMethod\":\"oauth\"}'\n",
+    );
+    let (st, healed) = http_req(port, Method::GET, "/api/setup/status?refresh=1", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let claude_check = find_check(&healed, "claude");
+    assert_eq!(claude_check["installed"], json!(true));
+    assert!(claude_check.get("broken").is_none(), "{claude_check}");
+    assert_eq!(find_check(&healed, "codex")["state"], "error");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

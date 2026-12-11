@@ -52,6 +52,55 @@ pub struct SetupCheck {
     pub detail: Option<String>,
     pub fix: Option<SetupCommand>,
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub broken: Vec<BrokenExecutable>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BrokenCode {
+    DanglingLink,
+    NotExecutable,
+    ShimTargetMissing,
+}
+
+impl BrokenCode {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::DanglingLink => "없는 파일을 가리킵니다",
+            Self::NotExecutable => "실행 권한이 없습니다",
+            Self::ShimTargetMissing => "없는 패키지 파일을 가리킵니다",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrokenExecutable {
+    pub path: String,
+    pub code: BrokenCode,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeRules {
+    Unix,
+    Windows,
+}
+
+impl ProbeRules {
+    pub(crate) const HOST: Self = if cfg!(windows) {
+        Self::Windows
+    } else {
+        Self::Unix
+    };
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExecutableProbe {
+    pub(crate) executable: Option<PathBuf>,
+    pub(crate) broken: Vec<BrokenExecutable>,
 }
 
 /// Warning entry included in `/api/setup/status`.
@@ -85,6 +134,7 @@ pub struct SetupProbeEnv {
     pub agy_usage_probe_timeout: Duration,
     pub class_b_off_override: Option<bool>,
     pub agy_home_override: Option<PathBuf>,
+    pub(crate) probe_rules: ProbeRules,
 }
 
 impl SetupProbeEnv {
@@ -107,6 +157,7 @@ impl SetupProbeEnv {
             agy_usage_probe_timeout: crate::providers::agy_usage_probe::AGY_USAGE_PROBE_TIMEOUT,
             class_b_off_override: None,
             agy_home_override: None,
+            probe_rules: ProbeRules::HOST,
         }
     }
 
@@ -121,6 +172,7 @@ impl SetupProbeEnv {
             agy_usage_probe_timeout: command_timeout,
             class_b_off_override: None,
             agy_home_override: None,
+            probe_rules: ProbeRules::HOST,
         }
     }
 
@@ -141,6 +193,12 @@ impl SetupProbeEnv {
 
     pub fn with_agy_home(mut self, agy_home: PathBuf) -> Self {
         self.agy_home_override = Some(agy_home);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_probe_rules(mut self, rules: ProbeRules) -> Self {
+        self.probe_rules = rules;
         self
     }
 
@@ -385,7 +443,8 @@ fn build_warnings(checks: &[SetupCheck], previous: Option<&SetupStatus>) -> Vec<
         .iter()
         .filter(|check| {
             check.state == "warning"
-                || (check.state == "missing"
+                || ((check.state == "missing"
+                    || (check.state == "error" && !check.broken.is_empty()))
                     && previous.is_some_and(|prev| {
                         prev.checks
                             .iter()
@@ -425,6 +484,7 @@ fn base_check(id: &str, label: &str) -> SetupCheck {
         detail: None,
         fix: None,
         duration_ms: 0,
+        broken: Vec::new(),
     }
 }
 
@@ -625,35 +685,242 @@ fn git_install_command(os: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn find_executable(bin_name: &str, env: &SetupProbeEnv) -> Option<PathBuf> {
-    let search_path = env.effective_search_path();
-    for dir in std::env::split_paths(&search_path) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let candidate = dir.join(bin_name);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
+    probe_search_path(bin_name, env).executable
+}
+
+fn probe_search_path(bin_name: &str, env: &SetupProbeEnv) -> ExecutableProbe {
+    probe_executable(
+        bin_name,
+        std::env::split_paths(&env.effective_search_path()),
+        env.probe_rules,
+    )
+}
+
+pub(crate) fn locate_provider_binary(
+    desc: &ProviderDescriptor,
+    env: &SetupProbeEnv,
+    check: &mut SetupCheck,
+    started: Instant,
+) -> Option<PathBuf> {
+    let probe = probe_search_path(desc.binary_name, env);
+    check.broken = probe.broken;
+    if probe.executable.is_some() {
+        return probe.executable;
     }
+    check.fix = Some(fix_cmd(
+        "install",
+        desc.setup.install.command,
+        desc.setup.install.docs_url,
+    ));
+    check.message = match check.broken.first() {
+        Some(first) => {
+            check.state = "error".to_string();
+            format!(
+                "{}가 설치되어 있지만 깨졌습니다: `{}` {}. 다시 설치하거나 남은 shim을 지우세요",
+                desc.setup.label, first.path, first.reason
+            )
+        }
+        None => format!("{}가 설치되지 않았습니다", desc.setup.label),
+    };
+    check.duration_ms = elapsed_ms(started);
     None
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
+const MAX_BROKEN_COPIES: usize = 8;
+const SHIM_READ_LIMIT: u64 = 64 * 1024;
+const CMD_SHIM_PREFIXES: &[&str] = &["%dp0%\\", "%~dp0\\"];
+const SH_SHIM_PREFIXES: &[&str] = &["$basedir/", "$basedir\\"];
+
+#[derive(Debug, Clone, Copy)]
+enum Candidate {
+    UnixBin,
+    WindowsBin,
+    WindowsCmd,
+    WindowsPs1,
+}
+
+enum Verdict {
+    Executable,
+    Broken(BrokenCode, Option<String>),
+    Skip,
+}
+
+impl ProbeRules {
+    fn candidates(self, bin_name: &str) -> Vec<(String, Candidate)> {
+        match self {
+            Self::Unix => vec![(bin_name.to_string(), Candidate::UnixBin)],
+            Self::Windows => vec![
+                (bin_name.to_string(), Candidate::WindowsBin),
+                (format!("{bin_name}.cmd"), Candidate::WindowsCmd),
+                (format!("{bin_name}.ps1"), Candidate::WindowsPs1),
+            ],
+        }
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+
+    fn dir_identity(self, dir: &Path) -> Vec<String> {
+        dir.components()
+            .map(|part| {
+                let text = part.as_os_str().to_string_lossy();
+                match self {
+                    Self::Unix => text.into_owned(),
+                    Self::Windows => text.to_ascii_lowercase(),
+                }
+            })
+            .collect()
     }
-    #[cfg(not(unix))]
-    {
-        true
+}
+
+impl ExecutableProbe {
+    fn record(&mut self, path: &Path, code: BrokenCode, target: Option<String>) {
+        let path = path.display().to_string();
+        if self.broken.len() >= MAX_BROKEN_COPIES || self.broken.iter().any(|b| b.path == path) {
+            return;
+        }
+        self.broken.push(BrokenExecutable {
+            path,
+            code,
+            reason: code.reason().to_string(),
+            target,
+        });
     }
+}
+
+pub(crate) fn probe_executable<I>(bin_name: &str, dirs: I, rules: ProbeRules) -> ExecutableProbe
+where
+    I: IntoIterator<Item = PathBuf>,
+{
+    let mut probe = ExecutableProbe::default();
+    let mut seen: Vec<Vec<String>> = Vec::new();
+    for dir in dirs {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let identity = rules.dir_identity(&dir);
+        if seen.contains(&identity) {
+            continue;
+        }
+        seen.push(identity);
+        for (name, candidate) in rules.candidates(bin_name) {
+            let path = dir.join(name);
+            match judge_candidate(&dir, &path, candidate) {
+                Verdict::Executable => {
+                    probe.executable = Some(path);
+                    return probe;
+                }
+                Verdict::Broken(code, target) => probe.record(&path, code, target),
+                Verdict::Skip => {}
+            }
+        }
+    }
+    probe
+}
+
+fn judge_candidate(dir: &Path, path: &Path, candidate: Candidate) -> Verdict {
+    match candidate {
+        Candidate::UnixBin => judge_unix_copy(dir, path),
+        Candidate::WindowsBin => judge_windows_copy(dir, path, SH_SHIM_PREFIXES, true),
+        Candidate::WindowsCmd => judge_windows_copy(dir, path, CMD_SHIM_PREFIXES, false),
+        Candidate::WindowsPs1 => judge_windows_copy(dir, path, SH_SHIM_PREFIXES, false),
+    }
+}
+
+fn judge_unix_copy(dir: &Path, path: &Path) -> Verdict {
+    if fs::symlink_metadata(path).is_err() {
+        return Verdict::Skip;
+    }
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() && has_exec_bit(&meta) => Verdict::Executable,
+        Ok(meta) if meta.is_file() => Verdict::Broken(BrokenCode::NotExecutable, None),
+        Ok(_) => Verdict::Skip,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound || is_link_loop(&err) => {
+            let target = fs::read_link(path)
+                .ok()
+                .map(|link| dir.join(link).display().to_string());
+            Verdict::Broken(BrokenCode::DanglingLink, target)
+        }
+        Err(_) => Verdict::Skip,
+    }
+}
+
+fn judge_windows_copy(dir: &Path, path: &Path, prefixes: &[&str], runnable: bool) -> Verdict {
+    if !fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return Verdict::Skip;
+    }
+    let missing_target = shim_target(dir, path, prefixes)
+        .filter(|target| matches!(Path::new(target).try_exists(), Ok(false)));
+    match missing_target {
+        Some(target) => Verdict::Broken(BrokenCode::ShimTargetMissing, Some(target)),
+        None if runnable => Verdict::Executable,
+        None => Verdict::Skip,
+    }
+}
+
+fn shim_target(dir: &Path, path: &Path, prefixes: &[&str]) -> Option<String> {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(SHIM_READ_LIMIT)
+        .read_to_end(&mut raw)
+        .ok()?;
+    let text = String::from_utf8_lossy(&raw);
+    let rest = text
+        .lines()
+        .flat_map(quoted_tokens)
+        .filter_map(|token| strip_prefix_ascii_ci(token, prefixes))
+        .last()?;
+    let relative: String = rest
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' => std::path::MAIN_SEPARATOR,
+            other => other,
+        })
+        .collect();
+    Some(format!(
+        "{}{}{relative}",
+        dir.display(),
+        std::path::MAIN_SEPARATOR
+    ))
+}
+
+fn quoted_tokens(line: &str) -> impl Iterator<Item = &str> {
+    let pieces: Vec<&str> = line.split('"').collect();
+    let closed = pieces.len().saturating_sub(1);
+    pieces
+        .into_iter()
+        .enumerate()
+        .filter(move |(index, _)| index % 2 == 1 && *index < closed)
+        .map(|(_, piece)| piece)
+}
+
+fn strip_prefix_ascii_ci<'a>(token: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+    prefixes.iter().find_map(|prefix| {
+        token
+            .get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .and_then(|_| token.get(prefix.len()..))
+    })
+}
+
+#[cfg(unix)]
+fn has_exec_bit(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn has_exec_bit(_meta: &fs::Metadata) -> bool {
+    true
+}
+
+#[cfg(unix)]
+fn is_link_loop(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(libc::ELOOP)
+}
+
+#[cfg(not(unix))]
+fn is_link_loop(_err: &std::io::Error) -> bool {
+    false
 }
 
 pub(crate) struct CommandRun {
@@ -957,6 +1224,10 @@ fn parse_gh_auth_text(code: Option<i32>, output: &str) -> GhAuth {
         account,
     }
 }
+
+#[cfg(test)]
+#[path = "setup_status_broken_tests.rs"]
+mod broken_tests;
 
 #[cfg(test)]
 mod tests {

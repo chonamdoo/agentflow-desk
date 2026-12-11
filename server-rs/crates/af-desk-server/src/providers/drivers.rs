@@ -42,6 +42,7 @@ use crate::session_runner::{
     collect_rate_limits_from_value, inactivity_timeout_duration, pgid_reap_grace_duration,
     turn_timeout_duration,
 };
+use crate::setup_status::{ProbeRules, probe_executable};
 use crate::turn_files::FileEvidence;
 
 const PGID_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -1396,20 +1397,6 @@ fn newest_nvm_node_bin(home_dir: &Path) -> Option<PathBuf> {
     candidates.into_iter().next().map(|(_, dir)| dir)
 }
 
-#[cfg(unix)]
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
-}
-
-#[cfg(not(unix))]
-fn is_executable_file(path: &Path) -> bool {
-    path.is_file()
-}
-
 /// Builds an enriched `PATH` including standard Homebrew, local, nvm node, npm-global, and cargo bin directories.
 pub fn build_enriched_path(home_dir: Option<&Path>, env_path: Option<&str>) -> String {
     build_enriched_path_with_system_dirs(
@@ -1469,18 +1456,11 @@ pub(crate) fn resolve_binary_for_name(
     system_dirs: &[&Path],
 ) -> Option<PathBuf> {
     let enriched = build_enriched_path_with_system_dirs(home_dir, env_path, system_dirs);
-    for dir in std::env::split_paths(&enriched) {
-        let candidate = dir.join(bin_name);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
+    probe_executable(bin_name, std::env::split_paths(&enriched), ProbeRules::HOST).executable
 }
 
 fn resolve_in_exclusive_dir(dir: &Path, bin_name: &str) -> Option<PathBuf> {
-    let candidate = dir.join(bin_name);
-    is_executable_file(&candidate).then_some(candidate)
+    probe_executable(bin_name, [dir.to_path_buf()], ProbeRules::HOST).executable
 }
 
 pub(crate) fn resolve_test_or_system_binary(
