@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
@@ -40,6 +40,9 @@ test("a discovered Claude model starts a managed worker and Codex keeps its host
         ],
       }),
     );
+    const compositions = join(server.repo, ".agent-flow", "compositions");
+    mkdirSync(compositions, { recursive: true });
+    writeFileSync(join(compositions, "team-flow.yaml"), "id: team-flow\nversion: 1\n");
     const refreshed = await page.request.post(`${server.url}/api/providers/claude/refresh-models`, {
       headers,
       data: {},
@@ -48,6 +51,9 @@ test("a discovered Claude model starts a managed worker and Codex keeps its host
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/projects/${projectId}?tab=work`);
     await page.getByTestId("af-action-new-task").click();
+    await expect(page.getByText(/afdesk\/5를 지원하는 프로젝트 엔진/)).toBeVisible();
+    await expect(page.getByRole("option", { name: /team-flow/ })).toHaveCount(0);
+    await expect(page.getByTestId("af-start-flow-chip-team-flow")).toHaveCount(0);
     const provider = page.getByTestId("af-task-provider-select");
     const models = page.getByTestId("af-task-model-select");
     await provider.selectOption("codex");

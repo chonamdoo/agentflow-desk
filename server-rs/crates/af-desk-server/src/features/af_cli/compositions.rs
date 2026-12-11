@@ -2019,8 +2019,12 @@ mod tests {
 
         let link_path = af_bin.join("af");
         symlink(&kit_af, &link_path).expect("symlink contained kit af");
-        let resolved = super::resolve_project_af_executable(&repo).expect("contained symlink resolves");
-        assert_eq!(resolved, fs::canonicalize(&kit_af).expect("canonical kit af"));
+        let resolved =
+            super::resolve_project_af_executable(&repo).expect("contained symlink resolves");
+        assert_eq!(
+            resolved,
+            fs::canonicalize(&kit_af).expect("canonical kit af")
+        );
 
         fs::remove_file(&link_path).expect("remove first symlink");
         symlink(&outside, &link_path).expect("symlink outside af");

@@ -358,12 +358,8 @@ async fn desk_diagnostics_argv_reads_pinned_board() {
     assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(response["code"], 0, "{response}");
     let argv: Vec<_> = response["stdout"].as_str().unwrap().lines().collect();
-    assert!(
-        matches!(argv.as_slice(), ["board", "--json"] | ["status", "--board"]),
-        "expected a board read, got {argv:?}"
-    );
-    let stdout = run(&h, af, &argv, 0);
     assert_eq!(argv, ["status", "--board"]);
+    let stdout = run(&h, af, &argv, 0);
     let board: Value = serde_json::from_str(&stdout).unwrap();
     assert!(board["cards"].is_array(), "{board}");
     h.shutdown().await;

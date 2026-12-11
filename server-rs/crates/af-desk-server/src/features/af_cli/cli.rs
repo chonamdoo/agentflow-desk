@@ -228,7 +228,7 @@ pub async fn handle(
         let res = invoke_af_with_options(AfInvokeOptions {
             home_dir: ctx.data_dir,
             cwd: &cwd,
-            argv: &["board".to_string(), "--json".to_string()],
+            argv: &["status".to_string(), "--board".to_string()],
             kind: AfCallKind::Read,
             human: false,
             timeout_override: None,
