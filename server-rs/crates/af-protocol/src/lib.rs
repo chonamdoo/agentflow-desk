@@ -9,6 +9,7 @@ pub mod policy;
 pub mod review_verdict;
 pub use af_policy::{policy_scalars, swarm_scalars};
 pub mod settings;
+pub mod usage;
 
 pub use bots::{BotDirectWriteScope, BotEffectiveWriteScope, BotWriteScopeReason};
 pub use capabilities::{
@@ -36,3 +37,4 @@ pub use settings::{
     RESPONSE_STYLE_DEFAULT_PRESET, RESPONSE_STYLE_MAX_CUSTOM_CHARS, RESPONSE_STYLE_PRESETS,
     ReadAloudContent, ResponseStylePreset, UiLanguage,
 };
+pub use usage::{AfRunUsageBreakdown, AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow};

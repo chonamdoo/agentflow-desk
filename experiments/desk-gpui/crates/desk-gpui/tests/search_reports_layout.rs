@@ -177,6 +177,7 @@ fn make_reports_fixture(
                 total_tokens: 56_500 * d,
                 cost_usd: 1.35 * (d as f64),
                 turns: 3 * d,
+                ..Default::default()
             },
         })
         .collect();
@@ -216,6 +217,7 @@ fn make_reports_fixture(
             total_tokens: 5_932_500,
             cost_usd: 141.75,
             turns: 315,
+            ..Default::default()
         },
         by_day,
         by_provider,
@@ -454,6 +456,9 @@ fn measure_reports_pane(
         selected_day: if populated { Some("2026-11-30") } else { None },
         report: &report,
         buckets: &report.by_provider,
+        af_runs: &[],
+        af_tasks: &[],
+        af_run_summary: None,
         limits: &limits,
         quota_accounts: if populated { &accounts } else { &[] },
         budgets: &budgets,

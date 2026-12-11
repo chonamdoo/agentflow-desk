@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{
-    ActivitySummary, ArchivedSessionsPage, ArtifactRecord, AutomationRecord, AutomationRunRecord,
+    ActivitySummary, AfRunUsageBreakdown, AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow,
+    ArchivedSessionsPage, ArtifactRecord, AutomationRecord, AutomationRunRecord,
     AutomationSpendRecord, EventRecord, InboxCounts, InboxItemRecord, ItemRecord, ProjectExecution,
     ProjectRecord, QueuedMessageRecord, RateLimitWindowRecord, RateLimitsResponse,
     ResumableSessionItem, RunnerRecord, SessionRecord, SessionSnapshotResponse, ThreadItemsPage,
@@ -1765,6 +1766,332 @@ impl DeskDb {
                 by_provider,
                 by_model,
                 by_project,
+            })
+        })
+    }
+
+    pub fn usage_af_run_breakdown(
+        &self,
+        from: &str,
+        to: &str,
+        project_id: Option<&str>,
+    ) -> Result<AfRunUsageBreakdown, DbError> {
+        self.usage_af_run_breakdown_with_tz(from, to, project_id, 0)
+    }
+
+    pub fn usage_af_run_breakdown_with_tz(
+        &self,
+        from: &str,
+        to: &str,
+        project_id: Option<&str>,
+        tz_offset_minutes: i32,
+    ) -> Result<AfRunUsageBreakdown, DbError> {
+        struct AfRunLedgerRow {
+            session_id: String,
+            provider: String,
+            model: String,
+            project_id: Option<String>,
+            input_tokens: i64,
+            output_tokens: i64,
+            cache_read_tokens: i64,
+            cache_write_tokens: i64,
+            reasoning_tokens: i64,
+            reported_cost_usd: Option<f64>,
+            ts: String,
+            cache_write_5m_tokens: i64,
+            cache_write_1h_tokens: i64,
+            af_run: String,
+            af_task: Option<String>,
+        }
+        struct AfRunAcc {
+            totals: TokenCountsSummary,
+            sessions: HashSet<String>,
+            tasks: BTreeSet<String>,
+            project_id: Option<String>,
+        }
+        struct AfTaskAcc {
+            totals: TokenCountsSummary,
+            sessions: HashSet<String>,
+            runs: BTreeSet<String>,
+            project_id: Option<String>,
+        }
+
+        let range = resolve_usage_date_range(from, to, tz_offset_minutes)?;
+        let overrides = load_price_overrides(self.data_dir());
+        let projection_map = self
+            .data_dir()
+            .map(|dir| {
+                crate::projection::ProjectionReader::for_data_dir(dir).read_run_completion_map()
+            })
+            .unwrap_or_default();
+
+        self.with_conn(|conn| {
+            let mut project_names = HashMap::new();
+            {
+                let mut pstmt = conn.prepare("SELECT id, name FROM projects")?;
+                let prows = pstmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                for pr in prows {
+                    let (id, name) = pr?;
+                    project_names.insert(id, name);
+                }
+            }
+
+            let (where_sql, args) = build_af_run_usage_where(&range, project_id);
+            let sql = format!(
+                "SELECT u.session_id, u.provider, u.model, COALESCE(NULLIF(TRIM(u.project_id), ''), NULLIF(TRIM(s.project_id), '')), u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens, u.reasoning_tokens, u.reported_cost_usd, u.ts, u.cache_write_5m_tokens, u.cache_write_1h_tokens, TRIM(s.af_run), NULLIF(TRIM(COALESCE(s.af_task, '')), '')
+                 FROM usage_ledger u
+                 INNER JOIN sessions s ON s.id = u.session_id
+                 {where_sql}
+                 ORDER BY u.ts ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(args), |r| {
+                Ok(AfRunLedgerRow {
+                    session_id: r.get(0)?,
+                    provider: r.get(1)?,
+                    model: r.get(2)?,
+                    project_id: r.get(3)?,
+                    input_tokens: r.get(4)?,
+                    output_tokens: r.get(5)?,
+                    cache_read_tokens: r.get(6)?,
+                    cache_write_tokens: r.get(7)?,
+                    reasoning_tokens: r.get(8)?,
+                    reported_cost_usd: r.get(9)?,
+                    ts: r.get(10)?,
+                    cache_write_5m_tokens: r.get(11)?,
+                    cache_write_1h_tokens: r.get(12)?,
+                    af_run: r.get(13)?,
+                    af_task: r.get(14)?,
+                })
+            })?;
+
+            let mut run_map: BTreeMap<String, AfRunAcc> = BTreeMap::new();
+            let mut task_map: BTreeMap<String, AfTaskAcc> = BTreeMap::new();
+            let mut summary_totals = empty_totals();
+            let mut summary_sessions: HashSet<String> = HashSet::new();
+
+            for row in rows {
+                let row = row?;
+                let Some(dt_utc) = parse_ledger_ts_utc(&row.ts) else {
+                    continue;
+                };
+                if !range.contains(dt_utc) {
+                    continue;
+                }
+                let inp =
+                    uncached_ledger_input(&row.provider, row.input_tokens, row.cache_write_tokens);
+                let (turn_cost, cost_source) = resolve_turn_cost_details(
+                    &TurnCostInput {
+                        provider: &row.provider,
+                        model: &row.model,
+                        input_tokens: inp,
+                        output_tokens: row.output_tokens,
+                        cache_read_tokens: row.cache_read_tokens,
+                        cache_write_tokens: row.cache_write_tokens,
+                        cache_write_5m_tokens: row.cache_write_5m_tokens,
+                        cache_write_1h_tokens: row.cache_write_1h_tokens,
+                        reasoning_tokens: row.reasoning_tokens,
+                        reported_cost_usd: row.reported_cost_usd,
+                    },
+                    &overrides,
+                );
+                let sample = UsageSample {
+                    provider: &row.provider,
+                    inp,
+                    outp: row.output_tokens,
+                    cr: row.cache_read_tokens,
+                    cw: row.cache_write_tokens,
+                    reas: row.reasoning_tokens,
+                    cost: turn_cost,
+                    cost_source,
+                };
+
+                add_usage(&mut summary_totals, &sample);
+                summary_sessions.insert(row.session_id.clone());
+
+                let run_entry = run_map.entry(row.af_run.clone()).or_insert_with(|| AfRunAcc {
+                    totals: empty_totals(),
+                    sessions: HashSet::new(),
+                    tasks: BTreeSet::new(),
+                    project_id: None,
+                });
+                add_usage(&mut run_entry.totals, &sample);
+                run_entry.sessions.insert(row.session_id.clone());
+                if run_entry.project_id.is_none() {
+                    run_entry.project_id = row.project_id.clone();
+                }
+                if let Some(task) = &row.af_task {
+                    run_entry.tasks.insert(task.clone());
+                    let task_entry =
+                        task_map.entry(task.clone()).or_insert_with(|| AfTaskAcc {
+                            totals: empty_totals(),
+                            sessions: HashSet::new(),
+                            runs: BTreeSet::new(),
+                            project_id: None,
+                        });
+                    add_usage(&mut task_entry.totals, &sample);
+                    task_entry.sessions.insert(row.session_id.clone());
+                    task_entry.runs.insert(row.af_run.clone());
+                    if task_entry.project_id.is_none() {
+                        task_entry.project_id = row.project_id.clone();
+                    }
+                }
+            }
+
+            let mut runs: Vec<AfRunUsageRow> = run_map
+                .into_iter()
+                .map(|(af_run, mut acc)| {
+                    finalize_summary(&mut acc.totals, acc.sessions.len());
+                    let proj = projection_map.lookup(acc.project_id.as_deref(), &af_run);
+                    let completed = proj.is_some_and(|p| p.completed);
+                    let run_state = proj.and_then(|p| p.state.clone());
+                    let known_cost_usd = acc.totals.cost_usd;
+                    let cost_usd = if acc.totals.unpriced_turns > 0 {
+                        None
+                    } else {
+                        Some(known_cost_usd)
+                    };
+                    let af_task = if acc.tasks.len() == 1 {
+                        acc.tasks.iter().next().cloned()
+                    } else {
+                        None
+                    };
+                    let project_name = acc
+                        .project_id
+                        .as_deref()
+                        .and_then(|pid| project_names.get(pid).cloned());
+                    AfRunUsageRow {
+                        af_run,
+                        af_task,
+                        project_id: acc.project_id,
+                        project_name,
+                        completed,
+                        run_state,
+                        input_tokens: acc.totals.input_tokens,
+                        output_tokens: acc.totals.output_tokens,
+                        cache_read_tokens: acc.totals.cache_read_tokens,
+                        cache_write_tokens: acc.totals.cache_write_tokens,
+                        reasoning_tokens: acc.totals.reasoning_tokens,
+                        total_tokens: acc.totals.total_tokens,
+                        cost_usd,
+                        known_cost_usd,
+                        estimated_cost_usd: acc.totals.estimated_cost_usd,
+                        unpriced_turns: acc.totals.unpriced_turns,
+                        turns: acc.totals.turns,
+                        sessions: acc.totals.sessions,
+                        cache_hit_rate: acc.totals.cache_hit_rate,
+                    }
+                })
+                .collect();
+            runs.sort_by(|a, b| {
+                b.total_tokens
+                    .cmp(&a.total_tokens)
+                    .then_with(|| a.af_run.cmp(&b.af_run))
+            });
+
+            let run_completed_map: HashMap<&str, bool> = runs
+                .iter()
+                .map(|r| (r.af_run.as_str(), r.completed))
+                .collect();
+
+            let mut tasks: Vec<AfTaskUsageRow> = task_map
+                .into_iter()
+                .map(|(af_task, mut acc)| {
+                    finalize_summary(&mut acc.totals, acc.sessions.len());
+                    let af_runs: Vec<String> = acc.runs.into_iter().collect();
+                    let runs_count = af_runs.len() as i64;
+                    let completed_runs_count = af_runs
+                        .iter()
+                        .filter(|r| run_completed_map.get(r.as_str()).copied().unwrap_or(false))
+                        .count() as i64;
+                    let completed = completed_runs_count > 0;
+                    let known_cost_usd = acc.totals.cost_usd;
+                    let cost_usd = if acc.totals.unpriced_turns > 0 {
+                        None
+                    } else {
+                        Some(known_cost_usd)
+                    };
+                    let project_name = acc
+                        .project_id
+                        .as_deref()
+                        .and_then(|pid| project_names.get(pid).cloned());
+                    AfTaskUsageRow {
+                        af_task,
+                        af_runs,
+                        project_id: acc.project_id,
+                        project_name,
+                        completed,
+                        runs: runs_count,
+                        completed_runs: completed_runs_count,
+                        input_tokens: acc.totals.input_tokens,
+                        output_tokens: acc.totals.output_tokens,
+                        cache_read_tokens: acc.totals.cache_read_tokens,
+                        cache_write_tokens: acc.totals.cache_write_tokens,
+                        reasoning_tokens: acc.totals.reasoning_tokens,
+                        total_tokens: acc.totals.total_tokens,
+                        cost_usd,
+                        known_cost_usd,
+                        estimated_cost_usd: acc.totals.estimated_cost_usd,
+                        unpriced_turns: acc.totals.unpriced_turns,
+                        turns: acc.totals.turns,
+                        sessions: acc.totals.sessions,
+                        cache_hit_rate: acc.totals.cache_hit_rate,
+                    }
+                })
+                .collect();
+            tasks.sort_by(|a, b| {
+                b.total_tokens
+                    .cmp(&a.total_tokens)
+                    .then_with(|| a.af_task.cmp(&b.af_task))
+            });
+
+            finalize_summary(&mut summary_totals, summary_sessions.len());
+            let total_runs = runs.len() as i64;
+            let completed_runs = runs.iter().filter(|r| r.completed).count() as i64;
+            let completed_run_tokens: i64 = runs
+                .iter()
+                .filter(|r| r.completed)
+                .map(|r| r.total_tokens)
+                .sum();
+            let total_tasks = tasks.len() as i64;
+            let completed_tasks = tasks.iter().filter(|t| t.completed).count() as i64;
+            let completed_task_tokens: i64 = tasks
+                .iter()
+                .filter(|t| t.completed)
+                .map(|t| t.total_tokens)
+                .sum();
+            let tokens_per_completed_run = (completed_runs > 0)
+                .then(|| round_two_decimals(completed_run_tokens as f64 / completed_runs as f64));
+            let tokens_per_completed_task = (completed_tasks > 0)
+                .then(|| round_two_decimals(completed_task_tokens as f64 / completed_tasks as f64));
+            let known_cost_usd = summary_totals.cost_usd;
+            let cost_usd = if summary_totals.unpriced_turns > 0 {
+                None
+            } else {
+                Some(known_cost_usd)
+            };
+
+            Ok(AfRunUsageBreakdown {
+                runs,
+                tasks,
+                summary: AfRunUsageSummary {
+                    total_runs,
+                    completed_runs,
+                    total_tasks,
+                    completed_tasks,
+                    total_tokens: summary_totals.total_tokens,
+                    completed_run_tokens,
+                    completed_task_tokens,
+                    tokens_per_completed_run,
+                    tokens_per_completed_task,
+                    cost_usd,
+                    known_cost_usd,
+                    estimated_cost_usd: summary_totals.estimated_cost_usd,
+                    unpriced_turns: summary_totals.unpriced_turns,
+                    turns: summary_totals.turns,
+                    sessions: summary_totals.sessions,
+                },
             })
         })
     }
@@ -3620,6 +3947,47 @@ fn build_usage_where(range: &UsageDateRange, project_id: Option<&str>) -> (Strin
     (where_sql, args)
 }
 
+fn build_af_run_usage_where(
+    range: &UsageDateRange,
+    project_id: Option<&str>,
+) -> (String, Vec<SqlValue>) {
+    let mut clauses = vec!["s.af_run IS NOT NULL AND TRIM(s.af_run) != ''".to_string()];
+    let mut args: Vec<SqlValue> = Vec::new();
+    if let Some(start) = range.start_utc {
+        let pre = (start - Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        args.push(SqlValue::Text(pre));
+        clauses.push(format!("u.ts >= ?{}", args.len()));
+    }
+    if let Some((end, _)) = range.end_utc {
+        let pre = (end + Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        args.push(SqlValue::Text(pre));
+        clauses.push(format!("u.ts <= ?{}", args.len()));
+    }
+    if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if pid == "unassigned" {
+            clauses.push(
+                "((u.project_id IS NULL OR TRIM(u.project_id) = '' OR u.project_id = 'unassigned') AND (s.project_id IS NULL OR TRIM(s.project_id) = '' OR s.project_id = 'unassigned'))"
+                    .to_string(),
+            );
+        } else {
+            args.push(SqlValue::Text(pid.to_string()));
+            clauses.push(format!(
+                "COALESCE(NULLIF(TRIM(u.project_id), ''), NULLIF(TRIM(s.project_id), '')) = ?{}",
+                args.len()
+            ));
+        }
+    }
+    (format!("WHERE {}", clauses.join(" AND ")), args)
+}
+
+fn round_two_decimals(value: f64) -> f64 {
+    if !value.is_finite() || value <= 0.0 {
+        0.0
+    } else {
+        (value * 100.0).round() / 100.0
+    }
+}
+
 fn csv_cell(raw: &str) -> String {
     if raw.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", raw.replace('"', "\"\""))
@@ -4884,5 +5252,169 @@ mod tests {
                 "{tid}"
             );
         }
+    }
+
+    fn seed_af_session(
+        conn: &Connection,
+        session_id: &str,
+        project_id: Option<&str>,
+        status: &str,
+        af_run: Option<&str>,
+        af_task: Option<&str>,
+    ) {
+        conn.execute(
+            "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, model, autonomy, status, cwd, created_at, updated_at, af_run, af_task)
+             VALUES (?1, ?2, 'agent', 'user', 'af run usage test', ?1, 'write', 'codex', 'gpt-5.4', 'standard', ?3, '/tmp', '2026-12-10T09:00:00Z', '2026-12-10T09:00:00Z', ?4, ?5)",
+            params![session_id, project_id, status, af_run, af_task],
+        )
+        .expect("insert session");
+    }
+
+    #[test]
+    fn af_run_breakdown_sums_sessions_uses_projection_done_and_nulls_unpriced_cost() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("af-run-usage-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("mkdir");
+        let db =
+            DeskDb::open(&temp_dir.join("desk.db"), Some(&migrations_dir())).expect("open desk db");
+
+        let proj_conn =
+            Connection::open(temp_dir.join("projection.db")).expect("open projection.db");
+        proj_conn
+            .execute_batch(
+                "CREATE TABLE projects (id TEXT PRIMARY KEY, path TEXT, kit_json TEXT);
+                 CREATE TABLE runs (project TEXT, run TEXT, origin TEXT, card_state TEXT, desired TEXT, row_json TEXT, PRIMARY KEY (project, run));
+                 CREATE TABLE cards (project TEXT, key TEXT, origin TEXT, title TEXT, provider TEXT, host TEXT, request_id TEXT, run TEXT, card_state TEXT, exec_args_json TEXT, PRIMARY KEY (project, key));
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+                 INSERT INTO runs (project, run, origin, card_state, desired, row_json) VALUES
+                   ('proj-1', 'run-done', 'issue:1', 'DONE', 'done', '{\"run\":\"run-done\",\"desired\":\"done\",\"card_state\":\"DONE\"}'),
+                   ('proj-1', 'run-unpriced', 'issue:2', 'PR_OPEN', 'done', '{\"run\":\"run-unpriced\",\"desired\":\"done\",\"card_state\":\"PR_OPEN\"}'),
+                   ('proj-1', 'run-live', 'issue:3', 'DONE', 'live', '{\"run\":\"run-live\",\"desired\":\"live\",\"card_state\":\"DONE\"}');",
+            )
+            .expect("seed projection.db");
+        drop(proj_conn);
+
+        db.with_conn(|conn| {
+            seed_af_session(
+                conn,
+                "s-1",
+                Some("proj-1"),
+                "done",
+                Some("run-done"),
+                Some("task-a"),
+            );
+            seed_af_session(
+                conn,
+                "s-2",
+                Some("proj-1"),
+                "done",
+                Some("run-done"),
+                Some("task-a"),
+            );
+            seed_af_session(
+                conn,
+                "s-3",
+                Some("proj-1"),
+                "done",
+                Some("run-unpriced"),
+                Some("task-b"),
+            );
+            seed_af_session(
+                conn,
+                "s-4",
+                Some("proj-1"),
+                "done",
+                Some("run-live"),
+                Some("task-c"),
+            );
+            seed_af_session(conn, "s-plain", Some("proj-1"), "done", None, None);
+            Ok(())
+        })
+        .expect("seed sessions");
+
+        record_cost_probe_turn(&db, "s-1", "t-1", "codex", "gpt-5.4");
+        record_cost_probe_turn(&db, "s-2", "t-2", "codex", "gpt-5.4");
+        record_cost_probe_turn(&db, "s-3", "t-3", "codex", "gpt-5.4");
+        record_cost_probe_turn(&db, "s-3", "t-4", "agy", "mystery-model-9");
+        record_cost_probe_turn(&db, "s-4", "t-5", "codex", "gpt-5.4");
+        record_cost_probe_turn(&db, "s-plain", "t-6", "codex", "gpt-5.4");
+
+        let bd = db
+            .usage_af_run_breakdown_with_tz("2026-12-10", "2026-12-10", None, 0)
+            .expect("breakdown");
+
+        assert_eq!(bd.runs.len(), 3);
+        let r_done = bd
+            .runs
+            .iter()
+            .find(|r| r.af_run == "run-done")
+            .expect("run-done");
+        assert!(r_done.completed);
+        assert_eq!(r_done.sessions, 2);
+        assert_eq!(r_done.turns, 2);
+        assert_eq!(r_done.total_tokens, 220_000);
+        assert_eq!(r_done.cost_usd, Some(0.8));
+        assert_eq!(r_done.known_cost_usd, 0.8);
+        assert_eq!(r_done.unpriced_turns, 0);
+
+        let r_unpriced = bd
+            .runs
+            .iter()
+            .find(|r| r.af_run == "run-unpriced")
+            .expect("run-unpriced");
+        assert!(r_unpriced.completed);
+        assert_eq!(r_unpriced.total_tokens, 220_000);
+        assert_eq!(r_unpriced.cost_usd, None);
+        assert_eq!(r_unpriced.known_cost_usd, 0.4);
+        assert_eq!(r_unpriced.unpriced_turns, 1);
+
+        let r_live = bd
+            .runs
+            .iter()
+            .find(|r| r.af_run == "run-live")
+            .expect("run-live");
+        assert!(!r_live.completed);
+        assert_eq!(r_live.total_tokens, 110_000);
+        assert_eq!(r_live.cost_usd, Some(0.4));
+
+        assert_eq!(bd.tasks.len(), 3);
+        let t_b = bd
+            .tasks
+            .iter()
+            .find(|t| t.af_task == "task-b")
+            .expect("task-b");
+        assert!(t_b.completed);
+        assert_eq!(t_b.cost_usd, None);
+        assert_eq!(t_b.known_cost_usd, 0.4);
+        assert_eq!(t_b.unpriced_turns, 1);
+
+        let t_c = bd
+            .tasks
+            .iter()
+            .find(|t| t.af_task == "task-c")
+            .expect("task-c");
+        assert!(!t_c.completed);
+
+        assert_eq!(bd.summary.total_runs, 3);
+        assert_eq!(bd.summary.completed_runs, 2);
+        assert_eq!(bd.summary.total_tasks, 3);
+        assert_eq!(bd.summary.completed_tasks, 2);
+        assert_eq!(bd.summary.total_tokens, 550_000);
+        assert_eq!(bd.summary.completed_run_tokens, 440_000);
+        assert_eq!(bd.summary.completed_task_tokens, 440_000);
+        assert_eq!(bd.summary.tokens_per_completed_run, Some(220_000.0));
+        assert_eq!(bd.summary.tokens_per_completed_task, Some(220_000.0));
+        assert_eq!(bd.summary.cost_usd, None);
+        assert_eq!(bd.summary.known_cost_usd, 1.6);
+        assert_eq!(bd.summary.unpriced_turns, 1);
+
+        let empty_bd = db
+            .usage_af_run_breakdown_with_tz("2026-12-11", "2026-12-11", None, 0)
+            .expect("empty breakdown");
+        assert_eq!(empty_bd.summary.completed_runs, 0);
+        assert_eq!(empty_bd.summary.tokens_per_completed_run, None);
+        assert_eq!(empty_bd.summary.tokens_per_completed_task, None);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

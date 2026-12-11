@@ -316,3 +316,97 @@ export const ProjectSpend = z.object({
   billing: z.record(ProviderId, BillingMode),
 });
 export type ProjectSpend = z.infer<typeof ProjectSpend>;
+
+export const AfRunUsageRow = z.object({
+  afRun: z.string(),
+  afTask: z.string().nullable().optional(),
+  projectId: z.string().nullable().optional(),
+  projectName: z.string().nullable().optional(),
+  completed: z.boolean(),
+  runState: z.string().nullable().optional(),
+  inputTokens: z.int().nonnegative(),
+  outputTokens: z.int().nonnegative(),
+  cacheReadTokens: z.int().nonnegative(),
+  cacheWriteTokens: z.int().nonnegative(),
+  reasoningTokens: z.int().nonnegative(),
+  totalTokens: z.int().nonnegative(),
+  costUsd: z.number().nonnegative().nullable(),
+  knownCostUsd: z.number().nonnegative(),
+  estimatedCostUsd: z.number().nonnegative(),
+  unpricedTurns: z.int().nonnegative(),
+  turns: z.int().nonnegative(),
+  sessions: z.int().nonnegative(),
+  cacheHitRate: z.number().min(0).max(1).nullable().optional(),
+});
+export type AfRunUsageRow = z.infer<typeof AfRunUsageRow>;
+
+export const AfTaskUsageRow = z.object({
+  afTask: z.string(),
+  afRuns: z.array(z.string()),
+  projectId: z.string().nullable().optional(),
+  projectName: z.string().nullable().optional(),
+  completed: z.boolean(),
+  runs: z.int().nonnegative(),
+  completedRuns: z.int().nonnegative(),
+  inputTokens: z.int().nonnegative(),
+  outputTokens: z.int().nonnegative(),
+  cacheReadTokens: z.int().nonnegative(),
+  cacheWriteTokens: z.int().nonnegative(),
+  reasoningTokens: z.int().nonnegative(),
+  totalTokens: z.int().nonnegative(),
+  costUsd: z.number().nonnegative().nullable(),
+  knownCostUsd: z.number().nonnegative(),
+  estimatedCostUsd: z.number().nonnegative(),
+  unpricedTurns: z.int().nonnegative(),
+  turns: z.int().nonnegative(),
+  sessions: z.int().nonnegative(),
+  cacheHitRate: z.number().min(0).max(1).nullable().optional(),
+});
+export type AfTaskUsageRow = z.infer<typeof AfTaskUsageRow>;
+
+export const AfRunUsageSummary = z.object({
+  totalRuns: z.int().nonnegative(),
+  completedRuns: z.int().nonnegative(),
+  totalTasks: z.int().nonnegative(),
+  completedTasks: z.int().nonnegative(),
+  totalTokens: z.int().nonnegative(),
+  completedRunTokens: z.int().nonnegative(),
+  completedTaskTokens: z.int().nonnegative(),
+  tokensPerCompletedRun: z.number().nonnegative().nullable(),
+  tokensPerCompletedTask: z.number().nonnegative().nullable(),
+  costUsd: z.number().nonnegative().nullable(),
+  knownCostUsd: z.number().nonnegative(),
+  estimatedCostUsd: z.number().nonnegative(),
+  unpricedTurns: z.int().nonnegative(),
+  turns: z.int().nonnegative(),
+  sessions: z.int().nonnegative(),
+});
+export type AfRunUsageSummary = z.infer<typeof AfRunUsageSummary>;
+
+export const UsageBreakdownGroupBy = z.enum([
+  "provider",
+  "model",
+  "project",
+  "day",
+  "af_run",
+  "af_task",
+]);
+export type UsageBreakdownGroupBy = z.infer<typeof UsageBreakdownGroupBy>;
+
+export const UsageBreakdownQuery = z.object({
+  groupBy: UsageBreakdownGroupBy.optional(),
+  from: z.iso.date(),
+  to: z.iso.date(),
+  projectId: Id.optional(),
+});
+export type UsageBreakdownQuery = z.infer<typeof UsageBreakdownQuery>;
+
+export const UsageBreakdownResponse = z.object({
+  groupBy: z.string(),
+  from: z.string(),
+  to: z.string(),
+  afRuns: z.array(AfRunUsageRow).default([]),
+  afTasks: z.array(AfTaskUsageRow).default([]),
+  afRunSummary: AfRunUsageSummary.optional(),
+});
+export type UsageBreakdownResponse = z.infer<typeof UsageBreakdownResponse>;

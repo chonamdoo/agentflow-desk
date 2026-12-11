@@ -371,12 +371,12 @@ pub use types::{
     resolve_capability_state,
 };
 pub use usage::{
-    ServerTranscriptSearchHit, ServerTranscriptSearchQuery, ServerTranscriptSearchResponse,
-    TokenCountsSummary, UsageBreakdownDimension, UsageBreakdownRequest, UsageBreakdownResponse,
-    UsageBucket, UsageBudget, UsageBudgetEntry, UsageBudgetsResponse, UsageLimitsResponse,
-    UsageModelPrice, UsageProjectSummary, UsageRateLimitWindowRecord, UsageReportQuery,
-    UsageReportResponse, UsageSessionSummary, UsageSettings, UsageSettingsResponse,
-    highlight_snippet_parts,
+    AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow, ServerTranscriptSearchHit,
+    ServerTranscriptSearchQuery, ServerTranscriptSearchResponse, TokenCountsSummary,
+    UsageBreakdownDimension, UsageBreakdownRequest, UsageBreakdownResponse, UsageBucket,
+    UsageBudget, UsageBudgetEntry, UsageBudgetsResponse, UsageLimitsResponse, UsageModelPrice,
+    UsageProjectSummary, UsageRateLimitWindowRecord, UsageReportQuery, UsageReportResponse,
+    UsageSessionSummary, UsageSettings, UsageSettingsResponse, highlight_snippet_parts,
 };
 pub use workflows::{
     CreateBotWorkflowRequest, PatchBotWorkflowRequest, WorkflowDefinitionBody,

@@ -5,7 +5,13 @@ import { EmptyState } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
 import { DsIcon } from "@/components/ui/design-system";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useRateLimits, useUsageApi, useUsageReport } from "@/components/usage/api";
+import { AfRunBreakdownCard, type AfRunGroupBy } from "@/components/usage/af-run-breakdown";
+import {
+  useRateLimits,
+  useUsageApi,
+  useUsageBreakdown,
+  useUsageReport,
+} from "@/components/usage/api";
 import { AutomationSpend } from "@/components/usage/automation-spend";
 import { BudgetsPanel } from "@/components/usage/budgets";
 import type { ChartMetric, DrillTarget } from "@/components/usage/daily-chart";
@@ -76,8 +82,15 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
   const [dimension, setDimension] = useState<UsageDimension>("model");
   const [metric, setMetric] = useState<ChartMetric>("cost");
   const [drill, setDrill] = useState<DrillTarget | null>(null);
+  const [runGroup, setRunGroup] = useState<AfRunGroupBy>("af_run");
   const query = toQuery(range, filters);
   const report = useUsageReport(query);
+  const breakdown = useUsageBreakdown({
+    from: range.from,
+    to: range.to,
+    projectId: query.projectId,
+    groupBy: runGroup,
+  });
   const drillQuery = drill
     ? {
         ...query,
@@ -195,6 +208,11 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
                 onMetric={setMetric}
                 onDrill={setDrill}
                 onPick={pick}
+              />
+              <AfRunBreakdownCard
+                breakdown={breakdown.data}
+                groupBy={runGroup}
+                onGroupBy={setRunGroup}
               />
               {drill && (
                 <section className="card overflow-hidden border-[color-mix(in_oklch,var(--running)_40%,var(--line))]">

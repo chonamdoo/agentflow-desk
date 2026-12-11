@@ -609,34 +609,12 @@ pub async fn handle(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        let res = run_db(ctx.db, move |db| {
-            db.usage_report_with_tz(&from, &to, project_id.as_deref(), tz_offset)
-        })
-        .await;
-        return Some(match res {
-            Ok(report) => {
-                let buckets = match group_by.as_str() {
-                    "provider" | "by_provider" => report.by_provider.clone(),
-                    "model" | "by_model" => report.by_model.clone(),
-                    "project" | "by_project" => report.by_project.clone(),
-                    "day" | "by_day" => report.by_day.clone(),
-                    _ => Vec::new(),
-                };
-                json_response_opts(
-                    StatusCode::OK,
-                    &json!({
-                        "groupBy": group_by,
-                        "from": report.from,
-                        "to": report.to,
-                        "totals": report.totals,
-                        "buckets": buckets
-                    }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                )
-            }
-            Err(err) => db_error_response(err, &b1),
-        });
+        return Some(
+            crate::routes_batch1::usage::handle_usage_breakdown(
+                &b1, group_by, from, to, project_id, tz_offset,
+            )
+            .await,
+        );
     }
     if path == "/usage/settings" && *method == Method::PUT {
         let body = match parse_json_body(ctx.body, ctx) {

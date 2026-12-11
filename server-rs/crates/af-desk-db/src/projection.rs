@@ -17,6 +17,39 @@ pub enum ProjectionPrShaLookup {
     NoPrForRun,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedRunCompletion {
+    pub completed: bool,
+    pub state: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProjectedRunCompletionMap {
+    by_project_and_run: HashMap<(String, String), ProjectedRunCompletion>,
+    by_run: HashMap<String, ProjectedRunCompletion>,
+}
+
+impl ProjectedRunCompletionMap {
+    pub fn lookup(
+        &self,
+        project_id: Option<&str>,
+        af_run: &str,
+    ) -> Option<&ProjectedRunCompletion> {
+        let run_key = af_run.trim();
+        if run_key.is_empty() {
+            return None;
+        }
+        if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(entry) = self
+                .by_project_and_run
+                .get(&(pid.to_string(), run_key.to_string()))
+        {
+            return Some(entry);
+        }
+        self.by_run.get(run_key)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProjectionReader {
     db_path: std::path::PathBuf,
@@ -44,6 +77,58 @@ impl ProjectionReader {
             return false;
         };
         has_projection_tables(&conn)
+    }
+
+    pub fn read_run_completion_map(&self) -> ProjectedRunCompletionMap {
+        let Some(conn) = self.open_readonly() else {
+            return ProjectedRunCompletionMap::default();
+        };
+        let mut map = ProjectedRunCompletionMap::default();
+        if has_table(&conn, "runs") {
+            for (_, project, run, card_state, desired, row_json) in read_projection_runs(&conn) {
+                let proj_key = project.trim().to_string();
+                let run_key = run.trim().to_string();
+                if run_key.is_empty() {
+                    continue;
+                }
+                let completed = is_projected_run_row_completed(&desired, &card_state, &row_json);
+                let state = non_empty_trimmed(&card_state)
+                    .or_else(|| non_empty_trimmed(&desired))
+                    .map(ToString::to_string);
+                let entry = ProjectedRunCompletion { completed, state };
+                if !proj_key.is_empty() {
+                    map.by_project_and_run
+                        .insert((proj_key, run_key.clone()), entry.clone());
+                }
+                map.by_run
+                    .entry(run_key)
+                    .and_modify(|existing| {
+                        if !existing.completed && entry.completed {
+                            *existing = entry.clone();
+                        }
+                    })
+                    .or_insert(entry);
+            }
+        }
+        if has_table(&conn, "cards") {
+            for card in read_projection_cards(&conn) {
+                let Some(run_key) = card.run.as_deref().and_then(non_empty_trimmed) else {
+                    continue;
+                };
+                let card_state = card.card_state.as_deref().unwrap_or_default();
+                let completed = is_terminal_completed_card_state(card_state);
+                let state = non_empty_trimmed(card_state).map(ToString::to_string);
+                let entry = ProjectedRunCompletion { completed, state };
+                let proj_key = card.project.trim().to_string();
+                if !proj_key.is_empty() {
+                    map.by_project_and_run
+                        .entry((proj_key, run_key.to_string()))
+                        .or_insert_with(|| entry.clone());
+                }
+                map.by_run.entry(run_key.to_string()).or_insert(entry);
+            }
+        }
+        map
     }
 
     pub fn lookup_pr_commit_sha(
@@ -499,4 +584,59 @@ fn read_projection_cards(conn: &Connection) -> Vec<ProjectionCard> {
         return Vec::new();
     };
     rows.flatten().collect()
+}
+
+fn has_table(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        [table],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+fn non_empty_trimmed(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn is_terminal_completed_card_state(card_state: &str) -> bool {
+    matches!(
+        card_state.trim().to_ascii_uppercase().as_str(),
+        "DONE" | "MERGED" | "COMPLETED" | "RUN.DONE"
+    )
+}
+
+fn is_projected_run_row_completed(desired: &str, card_state: &str, row_json: &str) -> bool {
+    let desired_norm = desired.trim();
+    if desired_norm.eq_ignore_ascii_case("done") || desired_norm.eq_ignore_ascii_case("run.done") {
+        return true;
+    }
+    if !desired_norm.is_empty() {
+        return false;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(row_json) {
+        if let Some(d) = val.get("desired").and_then(Value::as_str) {
+            let d = d.trim();
+            if d.eq_ignore_ascii_case("done") || d.eq_ignore_ascii_case("run.done") {
+                return true;
+            }
+            if !d.is_empty() {
+                return false;
+            }
+        }
+        if let Some(ev) = val
+            .get("last_event")
+            .or_else(|| val.get("terminal_event"))
+            .or_else(|| val.get("event"))
+            .and_then(Value::as_str)
+            && ev.trim().eq_ignore_ascii_case("run.done")
+        {
+            return true;
+        }
+    }
+    is_terminal_completed_card_state(card_state)
 }

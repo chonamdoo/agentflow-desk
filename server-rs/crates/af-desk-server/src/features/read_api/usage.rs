@@ -1,10 +1,11 @@
-use af_desk_db::DbError;
+use af_desk_db::{AfRunUsageRow, AfTaskUsageRow, DbError, TokenCountsSummary, UsageBucket};
 use bytes::Bytes;
 use chrono::{Duration, FixedOffset, Utc};
 use http::StatusCode;
 use http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use http_body_util::Full;
 use hyper::Response;
+use serde_json::{Value, json};
 
 use crate::artifact_security::with_sandboxed_artifact_headers;
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
@@ -62,6 +63,27 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             Ok(report) => json_response_opts(StatusCode::OK, &report, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, ctx),
         });
+    }
+
+    if path == "/usage/breakdown" {
+        let q = parse_query_map(ctx.raw_query);
+        let tz_offset = match parse_tz_offset_query(&q) {
+            Ok(v) => v,
+            Err(err) => return Some(db_error_response(err, ctx)),
+        };
+        let group_by = q
+            .get("groupBy")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("provider")
+            .to_string();
+        let (from, to) = default_range(&q, tz_offset);
+        let project_id = q
+            .get("projectId")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        return Some(handle_usage_breakdown(ctx, group_by, from, to, project_id, tz_offset).await);
     }
 
     if path == "/usage/export.csv" {
@@ -182,6 +204,152 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     }
 
     None
+}
+
+pub(crate) async fn handle_usage_breakdown(
+    ctx: &Batch1Context<'_>,
+    group_by: String,
+    from: String,
+    to: String,
+    project_id: Option<String>,
+    tz_offset: i32,
+) -> Response<Full<Bytes>> {
+    let res = run_db(ctx.db, move |db| {
+        let report = db.usage_report_with_tz(&from, &to, project_id.as_deref(), tz_offset)?;
+        let af = db.usage_af_run_breakdown_with_tz(&from, &to, project_id.as_deref(), tz_offset)?;
+        Ok((report, af))
+    })
+    .await;
+    match res {
+        Ok((report, af)) => {
+            let buckets: Vec<Value> = match group_by.as_str() {
+                "provider" | "by_provider" => report
+                    .by_provider
+                    .iter()
+                    .map(breakdown_bucket_json)
+                    .collect(),
+                "model" | "by_model" => report.by_model.iter().map(breakdown_bucket_json).collect(),
+                "project" | "by_project" => report
+                    .by_project
+                    .iter()
+                    .map(breakdown_bucket_json)
+                    .collect(),
+                "day" | "by_day" => report.by_day.iter().map(breakdown_bucket_json).collect(),
+                "af_run" | "by_af_run" => af.runs.iter().map(af_run_bucket_json).collect(),
+                "af_task" | "by_af_task" => af.tasks.iter().map(af_task_bucket_json).collect(),
+                _ => Vec::new(),
+            };
+            json_response_opts(
+                StatusCode::OK,
+                &json!({
+                    "groupBy": group_by,
+                    "from": report.from,
+                    "to": report.to,
+                    "totals": breakdown_totals_json(&report.totals),
+                    "buckets": buckets,
+                    "afRuns": af.runs,
+                    "afTasks": af.tasks,
+                    "afRunSummary": af.summary,
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
+        Err(err) => db_error_response(err, ctx),
+    }
+}
+
+fn breakdown_totals_json(totals: &TokenCountsSummary) -> Value {
+    let cost_usd = if totals.unpriced_turns > 0 {
+        None
+    } else {
+        Some(totals.cost_usd)
+    };
+    json!({
+        "inputTokens": totals.input_tokens,
+        "outputTokens": totals.output_tokens,
+        "cacheReadTokens": totals.cache_read_tokens,
+        "cacheWriteTokens": totals.cache_write_tokens,
+        "reasoningTokens": totals.reasoning_tokens,
+        "totalTokens": totals.total_tokens,
+        "costUsd": cost_usd,
+        "knownCostUsd": totals.cost_usd,
+        "estimatedCostUsd": totals.estimated_cost_usd,
+        "unpricedTurns": totals.unpriced_turns,
+        "turns": totals.turns,
+        "sessions": totals.sessions,
+        "cacheHitRate": totals.cache_hit_rate,
+    })
+}
+
+fn breakdown_bucket_json(bucket: &UsageBucket) -> Value {
+    json!({
+        "key": bucket.key,
+        "label": bucket.label,
+        "totals": breakdown_totals_json(&bucket.totals),
+    })
+}
+
+fn af_run_bucket_json(row: &AfRunUsageRow) -> Value {
+    let label = row
+        .af_task
+        .as_deref()
+        .map(|task| format!("{} ({task})", row.af_run))
+        .unwrap_or_else(|| row.af_run.clone());
+    json!({
+        "key": row.af_run,
+        "label": label,
+        "afRun": row.af_run,
+        "afTask": row.af_task,
+        "projectId": row.project_id,
+        "projectName": row.project_name,
+        "completed": row.completed,
+        "runState": row.run_state,
+        "totals": {
+            "inputTokens": row.input_tokens,
+            "outputTokens": row.output_tokens,
+            "cacheReadTokens": row.cache_read_tokens,
+            "cacheWriteTokens": row.cache_write_tokens,
+            "reasoningTokens": row.reasoning_tokens,
+            "totalTokens": row.total_tokens,
+            "costUsd": row.cost_usd,
+            "knownCostUsd": row.known_cost_usd,
+            "estimatedCostUsd": row.estimated_cost_usd,
+            "unpricedTurns": row.unpriced_turns,
+            "turns": row.turns,
+            "sessions": row.sessions,
+            "cacheHitRate": row.cache_hit_rate,
+        },
+    })
+}
+
+fn af_task_bucket_json(row: &AfTaskUsageRow) -> Value {
+    json!({
+        "key": row.af_task,
+        "label": row.af_task,
+        "afTask": row.af_task,
+        "afRuns": row.af_runs,
+        "projectId": row.project_id,
+        "projectName": row.project_name,
+        "completed": row.completed,
+        "runs": row.runs,
+        "completedRuns": row.completed_runs,
+        "totals": {
+            "inputTokens": row.input_tokens,
+            "outputTokens": row.output_tokens,
+            "cacheReadTokens": row.cache_read_tokens,
+            "cacheWriteTokens": row.cache_write_tokens,
+            "reasoningTokens": row.reasoning_tokens,
+            "totalTokens": row.total_tokens,
+            "costUsd": row.cost_usd,
+            "knownCostUsd": row.known_cost_usd,
+            "estimatedCostUsd": row.estimated_cost_usd,
+            "unpricedTurns": row.unpriced_turns,
+            "turns": row.turns,
+            "sessions": row.sessions,
+            "cacheHitRate": row.cache_hit_rate,
+        },
+    })
 }
 
 pub(crate) fn parse_tz_offset_query(

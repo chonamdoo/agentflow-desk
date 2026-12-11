@@ -4,11 +4,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
-    ProviderRegistry, TokenCountsSummary, UsageBreakdownDimension, UsageBreakdownRequest,
-    UsageBreakdownResponse, UsageBucket, UsageBudget, UsageBudgetEntry, UsageBudgetsResponse,
-    UsageLimitsResponse, UsageModelPrice, UsageProjectSummary, UsageRateLimitWindowRecord,
-    UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
-    UsageSettingsResponse,
+    AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow, ProviderRegistry, TokenCountsSummary,
+    UsageBreakdownDimension, UsageBreakdownRequest, UsageBreakdownResponse, UsageBucket,
+    UsageBudget, UsageBudgetEntry, UsageBudgetsResponse, UsageLimitsResponse, UsageModelPrice,
+    UsageProjectSummary, UsageRateLimitWindowRecord, UsageReportQuery, UsageReportResponse,
+    UsageSessionSummary, UsageSettings, UsageSettingsResponse,
 };
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, ElementInputHandler, Entity,
@@ -244,6 +244,22 @@ pub fn format_usd(amount: f64) -> String {
     }
     let rounded = amount.round() as i64;
     format!("${}", format_grouped_int(rounded))
+}
+
+pub fn format_nullable_cost_ko(
+    cost_usd: Option<f64>,
+    known_cost_usd: f64,
+    unpriced_turns: i64,
+) -> String {
+    if unpriced_turns > 0 || cost_usd.is_none() {
+        if known_cost_usd > 0.0 {
+            format!("미책정 (확인 {})", format_usd(known_cost_usd))
+        } else {
+            "미책정".to_string()
+        }
+    } else {
+        format_usd(cost_usd.unwrap_or(0.0))
+    }
 }
 
 /// Formats large integers with comma grouping.
@@ -1083,6 +1099,7 @@ impl ReportsPane {
             UsageBreakdownDimension::Model => &rep.by_model,
             UsageBreakdownDimension::Project => &rep.by_project,
             UsageBreakdownDimension::Day => &rep.by_day,
+            UsageBreakdownDimension::AfRun | UsageBreakdownDimension::AfTask => &[],
         }
     }
 
@@ -1753,7 +1770,18 @@ fn render_breakdown_rows(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
                         .whitespace_nowrap()
-                        .child(format_usd(bucket.totals.cost_usd)),
+                        .child(if bucket.totals.unpriced_turns > 0 {
+                            format_nullable_cost_ko(
+                                None,
+                                bucket
+                                    .totals
+                                    .known_cost_usd
+                                    .unwrap_or(bucket.totals.cost_usd),
+                                bucket.totals.unpriced_turns,
+                            )
+                        } else {
+                            format_usd(bucket.totals.cost_usd)
+                        }),
                 )
                 .child(
                     div()
@@ -1770,6 +1798,245 @@ fn render_breakdown_rows(
         );
     }
     list
+}
+
+fn render_af_run_usage_section(
+    af_runs: &[AfRunUsageRow],
+    af_tasks: &[AfTaskUsageRow],
+    af_run_summary: Option<&AfRunUsageSummary>,
+    dimension: UsageBreakdownDimension,
+    palette: &'static ThemePalette,
+) -> Option<Div> {
+    if af_run_summary.is_none() && af_runs.is_empty() && af_tasks.is_empty() {
+        return None;
+    }
+    let show_tasks = dimension == UsageBreakdownDimension::AfTask && !af_tasks.is_empty();
+    let mut card = div()
+        .w_full()
+        .min_w_0()
+        .p(px(space::S4U))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .shadow(palette.lift_1())
+        .flex()
+        .flex_col()
+        .gap(px(space::S3U))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::legacy::T13))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(if show_tasks {
+                            "작업별 토큰 효율"
+                        } else {
+                            "실행 · 작업별 토큰 효율"
+                        }),
+                ),
+        );
+
+    if let Some(summary) = af_run_summary {
+        let per_run = summary
+            .tokens_per_completed_run
+            .map(|v| format_tokens_compact(v.round() as i64))
+            .unwrap_or_else(|| "—".to_string());
+        let per_task = summary
+            .tokens_per_completed_task
+            .map(|v| format_tokens_compact(v.round() as i64))
+            .unwrap_or_else(|| "—".to_string());
+        let cost_text = format_nullable_cost_ko(
+            summary.cost_usd,
+            summary.known_cost_usd,
+            summary.unpriced_turns,
+        );
+        card = card.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .gap(px(space::S2_5U))
+                .child(render_kpi_tile(
+                    "완료 실행당 토큰",
+                    per_run,
+                    format!(
+                        "완료 {}/{} 실행",
+                        summary.completed_runs, summary.total_runs
+                    ),
+                    palette,
+                ))
+                .child(render_kpi_tile(
+                    "완료 작업당 토큰",
+                    per_task,
+                    format!(
+                        "완료 {}/{} 작업",
+                        summary.completed_tasks, summary.total_tasks
+                    ),
+                    palette,
+                ))
+                .child(render_kpi_tile(
+                    "추적 실행 토큰",
+                    format_tokens_compact(summary.total_tokens),
+                    format!(
+                        "{}턴 · {}세션",
+                        format_grouped_int(summary.turns),
+                        format_grouped_int(summary.sessions)
+                    ),
+                    palette,
+                ))
+                .child(render_kpi_tile(
+                    "추적 실행 비용",
+                    cost_text,
+                    if summary.unpriced_turns > 0 {
+                        format!("미책정 {}턴", summary.unpriced_turns)
+                    } else {
+                        "전 턴 단가 반영".to_string()
+                    },
+                    palette,
+                )),
+        );
+    }
+
+    let mut list = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(space::S1_5U));
+    if show_tasks {
+        for row in af_tasks.iter().take(12) {
+            let (badge_label, badge_tone) = if row.completed {
+                ("완료", StatusTone::Done)
+            } else {
+                ("진행 중", StatusTone::Idle)
+            };
+            let cost_text =
+                format_nullable_cost_ko(row.cost_usd, row.known_cost_usd, row.unpriced_turns);
+            list = list.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(space::S2_5U))
+                    .py(px(space::legacy::PX7))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(space::S2_5U))
+                    .child(
+                        div()
+                            .min_w(px(space::S9U + space::S9U))
+                            .flex_1()
+                            .truncate()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(type_scale::legacy::T11_5))
+                            .text_color(rgb(palette.fg))
+                            .child(truncate_utf8_preview(&row.af_task, 34, "…")),
+                    )
+                    .child(status_pill(palette, "•", badge_label, badge_tone))
+                    .child(
+                        div()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(type_scale::legacy::T11_5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .whitespace_nowrap()
+                            .child(cost_text),
+                    )
+                    .child(
+                        div()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .whitespace_nowrap()
+                            .child(format!(
+                                "{} · {}/{}실행 · {}턴",
+                                format_tokens_compact(row.total_tokens),
+                                row.completed_runs,
+                                row.runs,
+                                row.turns
+                            )),
+                    ),
+            );
+        }
+    } else {
+        for row in af_runs.iter().take(12) {
+            let (badge_label, badge_tone) = if row.completed {
+                ("완료", StatusTone::Done)
+            } else {
+                ("진행 중", StatusTone::Idle)
+            };
+            let label = match row.af_task.as_deref() {
+                Some(task) => format!("{} ({task})", row.af_run),
+                None => row.af_run.clone(),
+            };
+            let cost_text =
+                format_nullable_cost_ko(row.cost_usd, row.known_cost_usd, row.unpriced_turns);
+            list = list.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(space::S2_5U))
+                    .py(px(space::legacy::PX7))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(space::S2_5U))
+                    .child(
+                        div()
+                            .min_w(px(space::S9U + space::S9U))
+                            .flex_1()
+                            .truncate()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(type_scale::legacy::T11_5))
+                            .text_color(rgb(palette.fg))
+                            .child(truncate_utf8_preview(&label, 34, "…")),
+                    )
+                    .child(status_pill(palette, "•", badge_label, badge_tone))
+                    .child(
+                        div()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(type_scale::legacy::T11_5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .whitespace_nowrap()
+                            .child(cost_text),
+                    )
+                    .child(
+                        div()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .whitespace_nowrap()
+                            .child(format!(
+                                "{} · {}턴 · {}세션",
+                                format_tokens_compact(row.total_tokens),
+                                row.turns,
+                                row.sessions
+                            )),
+                    ),
+            );
+        }
+    }
+    if !af_runs.is_empty() || !af_tasks.is_empty() {
+        card = card.child(list);
+    }
+    Some(card)
 }
 
 pub struct ReportQuotaAccount {
@@ -2037,6 +2304,9 @@ pub struct ReportsRenderSnapshot<'a> {
     pub selected_day: Option<&'a str>,
     pub report: &'a UsageReportResponse,
     pub buckets: &'a [UsageBucket],
+    pub af_runs: &'a [AfRunUsageRow],
+    pub af_tasks: &'a [AfTaskUsageRow],
+    pub af_run_summary: Option<&'a AfRunUsageSummary>,
     pub limits: &'a [UsageRateLimitWindowRecord],
     pub quota_accounts: &'a [ReportQuotaAccount],
     pub budgets: &'a [UsageBudgetEntry],
@@ -3243,8 +3513,19 @@ pub fn render_reports_inner(
     let limits_error = live.as_ref().and_then(|l| l.limits_error);
     let calendar_days = inclusive_calendar_days(snap.from_date, snap.to_date)
         .unwrap_or_else(|| usize::try_from(snap.preset.days()).unwrap_or(1));
-    root.child(render_kpi_row(&snap.report.totals, calendar_days, palette))
-        .child(spend_card)
+    let mut content = root
+        .child(render_kpi_row(&snap.report.totals, calendar_days, palette))
+        .child(spend_card);
+    if let Some(af_card) = render_af_run_usage_section(
+        snap.af_runs,
+        snap.af_tasks,
+        snap.af_run_summary,
+        snap.dimension,
+        palette,
+    ) {
+        content = content.child(af_card);
+    }
+    content
         .child(render_rate_limits_section(
             snap.registry,
             snap.limits,
@@ -3412,6 +3693,20 @@ impl Render for ReportsPane {
         let empty_report = UsageReportResponse::default();
         let report_ref = self.report.as_ref().unwrap_or(&empty_report);
         let buckets = self.active_buckets();
+        let af_runs = self
+            .breakdown
+            .as_ref()
+            .map(|b| b.af_runs.as_slice())
+            .unwrap_or(&[]);
+        let af_tasks = self
+            .breakdown
+            .as_ref()
+            .map(|b| b.af_tasks.as_slice())
+            .unwrap_or(&[]);
+        let af_run_summary = self
+            .breakdown
+            .as_ref()
+            .and_then(|b| b.af_run_summary.as_ref());
         let limit_windows = self
             .limits
             .as_ref()
@@ -3445,6 +3740,9 @@ impl Render for ReportsPane {
             selected_day: self.selected_day.as_deref(),
             report: report_ref,
             buckets,
+            af_runs,
+            af_tasks,
+            af_run_summary,
             limits: limit_windows,
             quota_accounts: &self.quota_accounts,
             budgets: budget_entries,
@@ -3780,6 +4078,7 @@ mod tests {
                 total_tokens: 495_000,
                 cost_usd: 18.42,
                 turns: 24,
+                ..Default::default()
             },
             by_day: vec![UsageBucket {
                 key: "2026-11-29".to_string(),
@@ -3822,6 +4121,9 @@ mod tests {
                 selected_day: None,
                 report: &report,
                 buckets: &report.by_provider,
+                af_runs: &[],
+                af_tasks: &[],
+                af_run_summary: None,
                 limits: &[],
                 quota_accounts: &[],
                 budgets: &[],
@@ -3985,5 +4287,16 @@ mod tests {
             effective_day_range(Some("   "), "2026-11-01", "2026-11-30"),
             ("2026-11-01", "2026-11-30")
         );
+    }
+
+    #[test]
+    fn nullable_cost_label_never_shows_zero_dollars_when_unpriced() {
+        assert_eq!(format_nullable_cost_ko(None, 0.0, 1), "미책정");
+        assert_eq!(format_nullable_cost_ko(None, 0.4, 1), "미책정 (확인 $0.40)");
+        assert_eq!(format_nullable_cost_ko(Some(0.4), 0.4, 0), "$0.40");
+        assert_eq!(UsageBreakdownDimension::AfRun.as_str(), "af_run");
+        assert_eq!(UsageBreakdownDimension::AfTask.as_str(), "af_task");
+        assert_eq!(UsageBreakdownDimension::AfRun.label_ko(), "실행");
+        assert_eq!(UsageBreakdownDimension::AfTask.label_ko(), "작업");
     }
 }

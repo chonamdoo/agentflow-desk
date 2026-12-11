@@ -6,19 +6,21 @@ import {
 } from "@codeden/contracts";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { AfRunBreakdownCard } from "@/components/usage/af-run-breakdown";
 import { normalizeRateLimitsResponse } from "@/components/usage/api";
 import { BreakdownTable } from "@/components/usage/breakdown";
 import { BudgetsPanel } from "@/components/usage/budgets";
 import { DailyChart } from "@/components/usage/daily-chart";
 import {
   money,
+  nullableCostText,
   percent,
   subagentCostLines,
   subagentCostText,
   tokens,
   trend,
 } from "@/components/usage/format";
-import { mockReport, mockUsageApi } from "@/components/usage/mock-data";
+import { mockBreakdown, mockReport, mockUsageApi } from "@/components/usage/mock-data";
 import { colorSlots } from "@/components/usage/palette";
 import { presetRange } from "@/components/usage/range-picker";
 import { RateLimitMeters } from "@/components/usage/rate-limits";
@@ -514,5 +516,31 @@ describe("usage components", () => {
     renderWithClient(<RateLimitMeters data={parsed} />);
     expect(screen.getAllByTestId("limit-window")).toHaveLength(4);
     expect(screen.getByText(/Limit reached/)).toBeTruthy();
+  });
+
+  it("renders per-run and per-task token usage with unpriced null cost instead of $0.00", () => {
+    expect(nullableCostText(null, 0, 0)).toBe("Unpriced");
+    expect(nullableCostText(null, 0.4, 0.4)).toBe("Unpriced (≈ $0.40 known)");
+    expect(nullableCostText(0.4, 0.4, 0.4)).toBe("≈ $0.40");
+
+    const sample = mockBreakdown({ from: "2026-11-01", to: "2026-11-07", groupBy: "af_run" });
+    const onGroupBy = vi.fn();
+    const { rerender } = renderWithClient(
+      <AfRunBreakdownCard breakdown={sample} groupBy="af_run" onGroupBy={onGroupBy} />,
+    );
+    expect(screen.getByTestId("tokens-per-completed-run").textContent).toBe("250k");
+    expect(screen.getByTestId("tokens-per-completed-task").textContent).toBe("250k");
+    expect(screen.getByTestId("af-run-total-cost").textContent).toContain("Unpriced");
+    expect(screen.getByTestId("af-run-total-cost").textContent).not.toContain("$0.00");
+    expect(screen.getAllByTestId("af-run-usage-row")).toHaveLength(2);
+    expect(screen.getByText("run-checkout-1")).toBeTruthy();
+    expect(screen.getByText("Unpriced")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("tab", { name: "By task" }));
+    expect(onGroupBy).toHaveBeenCalledWith("af_task");
+
+    rerender(<AfRunBreakdownCard breakdown={sample} groupBy="af_task" onGroupBy={onGroupBy} />);
+    expect(screen.getAllByTestId("af-task-usage-row")).toHaveLength(2);
+    expect(screen.getByText("task-checkout-retry")).toBeTruthy();
   });
 });

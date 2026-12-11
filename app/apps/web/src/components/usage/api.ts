@@ -3,6 +3,8 @@ import {
   ProjectSpend,
   RateLimitsResponse,
   SessionUsage,
+  type UsageBreakdownQuery,
+  UsageBreakdownResponse,
   type UsageQuery,
   UsageReport,
   type UsageSettings,
@@ -17,6 +19,7 @@ import { mockUsageApi } from "./mock-data";
 /** The `/api/usage` endpoints (§12.6). */
 export interface UsageApi {
   report(q: UsageQuery): Promise<UsageReport>;
+  breakdown(q: UsageBreakdownQuery): Promise<UsageBreakdownResponse>;
   session(sessionId: string): Promise<SessionUsage>;
   project(projectId: string): Promise<ProjectSpend>;
   limits(): Promise<RateLimitsResponse>;
@@ -68,11 +71,21 @@ function queryString(q: UsageQuery): string {
   return params.toString();
 }
 
+function breakdownQueryString(q: UsageBreakdownQuery): string {
+  const params = new URLSearchParams();
+  for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== "") params.set(k, String(v));
+  return params.toString();
+}
+
 export function createHttpUsageApi(origin: string): UsageApi {
   const http = createFetcher(origin, () => useConnectionStore.getState().setAuth("unauthorized"));
   const enc = encodeURIComponent;
   return {
     report: (q) => http.get(`/usage/report?${queryString(q)}`, (v) => UsageReport.parse(v)),
+    breakdown: (q) =>
+      http.get(`/usage/breakdown?${breakdownQueryString(q)}`, (v) =>
+        UsageBreakdownResponse.parse(v),
+      ),
     session: (id) => http.get(`/usage/sessions/${enc(id)}`, (v) => SessionUsage.parse(v)),
     project: (id) => http.get(`/usage/projects/${enc(id)}`, (v) => ProjectSpend.parse(v)),
     limits: () =>
@@ -98,6 +111,7 @@ export function useUsageApi(): UsageApi {
 export const usageKeys = {
   all: ["usage"] as const,
   report: (q: UsageQuery) => ["usage", "report", q] as const,
+  breakdown: (q: UsageBreakdownQuery) => ["usage", "breakdown", q] as const,
   session: (id: string) => ["usage", "session", id] as const,
   project: (id: string) => ["usage", "project", id] as const,
   limits: ["usage", "limits"] as const,
@@ -110,6 +124,17 @@ export function useUsageReport(q: UsageQuery | null) {
   return useQuery({
     queryKey: q ? usageKeys.report(q) : ["usage", "report", "none"],
     queryFn: () => api.report(q as UsageQuery),
+    enabled: q !== null,
+    placeholderData: (prev) => prev,
+    staleTime: 30_000,
+  });
+}
+
+export function useUsageBreakdown(q: UsageBreakdownQuery | null) {
+  const api = useUsageApi();
+  return useQuery({
+    queryKey: q ? usageKeys.breakdown(q) : ["usage", "breakdown", "none"],
+    queryFn: () => api.breakdown(q as UsageBreakdownQuery),
     enabled: q !== null,
     placeholderData: (prev) => prev,
     staleTime: 30_000,

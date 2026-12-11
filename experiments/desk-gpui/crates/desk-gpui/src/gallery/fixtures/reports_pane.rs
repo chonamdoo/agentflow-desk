@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use desk_protocol::{
-    ProviderRegistry, TokenCountsSummary, UsageBreakdownResponse, UsageBucket, UsageBudget,
-    UsageBudgetEntry, UsageBudgetsResponse, UsageLimitsResponse, UsageRateLimitWindowRecord,
-    UsageReportResponse,
+    AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow, ProviderRegistry, TokenCountsSummary,
+    UsageBreakdownResponse, UsageBucket, UsageBudget, UsageBudgetEntry, UsageBudgetsResponse,
+    UsageLimitsResponse, UsageRateLimitWindowRecord, UsageReportResponse,
 };
 use gpui::{AppContext, IntoElement, ParentElement, Styled, div};
 
@@ -48,6 +48,8 @@ fn counts(total_tokens: i64, cost_usd: f64, turns: i64) -> TokenCountsSummary {
         reasoning_tokens: 0,
         total_tokens,
         cost_usd,
+        known_cost_usd: Some(cost_usd),
+        unpriced_turns: 0,
         turns,
     }
 }
@@ -110,6 +112,47 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
             to: "2026-12-08".to_string(),
             totals: counts(120_000, 1.84, 14),
             buckets: vec![bucket("codex", "Codex", 120_000, 1.84, 14)],
+            af_runs: vec![AfRunUsageRow {
+                af_run: "run-typical-1".to_string(),
+                af_task: Some("task-auth".to_string()),
+                completed: true,
+                run_state: Some("DONE".to_string()),
+                total_tokens: 120_000,
+                cost_usd: Some(1.84),
+                known_cost_usd: 1.84,
+                turns: 14,
+                sessions: 2,
+                ..Default::default()
+            }],
+            af_tasks: vec![AfTaskUsageRow {
+                af_task: "task-auth".to_string(),
+                af_runs: vec!["run-typical-1".to_string()],
+                completed: true,
+                runs: 1,
+                completed_runs: 1,
+                total_tokens: 120_000,
+                cost_usd: Some(1.84),
+                known_cost_usd: 1.84,
+                turns: 14,
+                sessions: 2,
+                ..Default::default()
+            }],
+            af_run_summary: Some(AfRunUsageSummary {
+                total_runs: 1,
+                completed_runs: 1,
+                total_tasks: 1,
+                completed_tasks: 1,
+                total_tokens: 120_000,
+                completed_run_tokens: 120_000,
+                completed_task_tokens: 120_000,
+                tokens_per_completed_run: Some(120_000.0),
+                tokens_per_completed_task: Some(120_000.0),
+                cost_usd: Some(1.84),
+                known_cost_usd: 1.84,
+                turns: 14,
+                sessions: 2,
+                ..Default::default()
+            }),
         }),
         None,
         None,
@@ -164,6 +207,51 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
                 bucket("codex", "Codex", 400_000, 6.80, 42),
                 bucket("claude", "Claude", 280_000, 4.65, 30),
             ],
+            af_runs: vec![
+                AfRunUsageRow {
+                    af_run: "run-dense-1".to_string(),
+                    af_task: Some("task-core".to_string()),
+                    completed: true,
+                    run_state: Some("DONE".to_string()),
+                    total_tokens: 400_000,
+                    cost_usd: Some(6.80),
+                    known_cost_usd: 6.80,
+                    turns: 42,
+                    sessions: 3,
+                    ..Default::default()
+                },
+                AfRunUsageRow {
+                    af_run: "run-dense-unpriced".to_string(),
+                    af_task: Some("task-local".to_string()),
+                    completed: false,
+                    run_state: Some("WORKING".to_string()),
+                    total_tokens: 280_000,
+                    cost_usd: None,
+                    known_cost_usd: 0.0,
+                    unpriced_turns: 30,
+                    turns: 30,
+                    sessions: 2,
+                    ..Default::default()
+                },
+            ],
+            af_tasks: vec![],
+            af_run_summary: Some(AfRunUsageSummary {
+                total_runs: 2,
+                completed_runs: 1,
+                total_tasks: 2,
+                completed_tasks: 1,
+                total_tokens: 680_000,
+                completed_run_tokens: 400_000,
+                completed_task_tokens: 400_000,
+                tokens_per_completed_run: Some(400_000.0),
+                tokens_per_completed_task: Some(400_000.0),
+                cost_usd: None,
+                known_cost_usd: 6.80,
+                unpriced_turns: 30,
+                turns: 72,
+                sessions: 5,
+                ..Default::default()
+            }),
         }),
         Some(UsageLimitsResponse {
             windows: vec![UsageRateLimitWindowRecord {
@@ -237,6 +325,7 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
                 3.60,
                 21,
             )],
+            ..Default::default()
         }),
         None,
         None,
