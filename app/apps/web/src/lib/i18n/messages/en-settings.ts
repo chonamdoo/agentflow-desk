@@ -56,10 +56,8 @@ export const enSettings = {
   "settings.general.automationsHelp":
     "Master switch. Each automation is still off until you enable it.",
   "settings.general.killSwitch": "Global factory kill switch",
-  "settings.general.killSwitchUnknownHelp":
-    "The current setting is unknown. You can still request a stop.",
-  "settings.general.killSwitchOnHelp":
-    "The stop setting is on for all projects. Check running jobs for their status.",
+  "settings.general.killSwitchUnknownHelp": "The current setting is unknown. You can still request a stop.",
+  "settings.general.killSwitchOnHelp": "The stop setting is on for all projects. Check running jobs for their status.",
   "settings.general.killSwitchOffHelp": "Request a stop for all projects.",
   "settings.general.worktreesTitle": "Worktrees",
   "settings.general.worktreesDesc":

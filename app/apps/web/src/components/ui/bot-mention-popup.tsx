@@ -150,7 +150,9 @@ export function BotMentionPopup({
               }}
               className={cn(
                 "flex cursor-pointer items-center justify-between gap-2.5 rounded-[var(--r-md,9px)] px-2.5 py-2 text-[13px] transition-colors",
-                isActive ? "bg-[var(--s2,var(--accent))]" : "hover:bg-[var(--s2,var(--accent))]",
+                isActive
+                  ? "bg-[var(--s2,var(--accent))]"
+                  : "hover:bg-[var(--s2,var(--accent))]",
               )}
             >
               <div className="flex min-w-0 flex-1 items-center gap-2">

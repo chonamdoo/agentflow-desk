@@ -589,8 +589,7 @@ const BOT_WRITE_MODES: ReadonlyArray<{
   {
     mode: "workspace_write",
     title: "작업 폴더 수정",
-    description:
-      "전용 작업 폴더 안에서 파일을 만들고 수정합니다. 프로젝트 저장소 안에서는 읽기 전용입니다.",
+    description: "전용 작업 폴더 안에서 파일을 만들고 수정합니다. 프로젝트 저장소 안에서는 읽기 전용입니다.",
   },
 ];
 
