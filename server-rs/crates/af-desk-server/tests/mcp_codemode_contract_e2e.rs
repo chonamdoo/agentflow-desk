@@ -108,14 +108,6 @@ fn migrations_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
 }
 
-fn write_executable(path: &Path, body: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create parent dirs");
-    }
-    fs::write(path, body).expect("write executable");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
-}
-
 struct ChildServer {
     child: Child,
     port: u16,
@@ -744,105 +736,6 @@ fn class_a_six_disable_to_fail_mutation_proofs() {
     );
 }
 
-const RECORDING_FAKE_PROVIDER_TEMPLATE: &str = r#"#!/usr/bin/env python3
-import hashlib, json, os, subprocess, sys
-PROVIDER = __PROVIDER__
-RECORD = __RECORD__
-RESPONSES = __RESPONSES__
-
-def check_skill_server(record):
-    server = None
-    if PROVIDER == "agy":
-        for line in record["stdin"]:
-            msg = json.loads(line)
-            if msg.get("method") == "session/new":
-                server = next((s for s in msg["params"]["mcpServers"] if s["name"] == "af_skills"), None)
-    elif PROVIDER == "claude":
-        for cfg in record["mcpConfigs"]:
-            server = json.loads(cfg["content"])["mcpServers"].get("af_skills")
-            if server:
-                break
-    else:
-        prefix = "mcp_servers.af_skills."
-        config = dict(arg[len(prefix):].split("=", 1) for arg in record["argv"] if arg.startswith(prefix))
-        if config:
-            server = {k: json.loads(v) for k, v in config.items()}
-    record["skillServer"] = server
-    if server is None:
-        return
-    request = {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"skills_get","arguments":{"name":"tdd"}}}
-    reply = subprocess.run([server["command"], *server["args"]], input=json.dumps(request) + "\n",
-                           capture_output=True, text=True, timeout=10, check=True)
-    body = json.loads(reply.stdout)["result"]["content"][0]["text"]
-    record["fetchedDigest"] = hashlib.sha256(body.encode()).hexdigest()
-
-def write_record(record):
-    if __FETCH_SKILL__:
-        try:
-            check_skill_server(record)
-        except (KeyError, ValueError, OSError, subprocess.SubprocessError) as err:
-            record["skillFetchError"] = str(err)
-    tmp = RECORD + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(record, f)
-    os.replace(tmp, RECORD)
-
-def emit(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-argv = sys.argv[1:]
-record = {"argv": argv, "stdin": [], "mcpConfigs": []}
-if PROVIDER == "agy":
-    with open(RESPONSES, "r", encoding="utf-8") as f:
-        responses = json.load(f)
-    for raw in sys.stdin:
-        line = raw.rstrip("\n")
-        if not line.strip():
-            continue
-        record["stdin"].append(line)
-        msg = json.loads(line)
-        method = msg.get("method")
-        req_id = msg.get("id")
-        if method is None or req_id is None:
-            continue
-        if method == "session/prompt":
-            emit({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": msg["params"]["sessionId"],
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": {"type": "text", "text": "ok-from-fake-agy"},
-                    },
-                },
-            })
-            write_record(record)
-            emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
-        elif method == "session/close":
-            emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
-            break
-        else:
-            emit({"jsonrpc": "2.0", "id": req_id, "result": responses.get(method, {})})
-    sys.exit(0)
-
-first = sys.stdin.readline()
-if first:
-    record["stdin"].append(first.rstrip("\n"))
-for idx, arg in enumerate(argv[:-1]):
-    if arg == "--mcp-config":
-        with open(argv[idx + 1], "r", encoding="utf-8") as f:
-            record["mcpConfigs"].append({"path": argv[idx + 1], "content": f.read()})
-write_record(record)
-if PROVIDER == "claude":
-    emit({"type": "result", "subtype": "success", "result": "ok-from-fake-claude"})
-else:
-    emit({"type": "thread.started", "thread_id": "fake-codex-thread-1"})
-    emit({"type": "item.completed", "item": {"type": "agent_message", "text": "ok-from-fake-codex"}})
-    emit({"type": "turn.completed", "usage": {"input_tokens": 120, "cached_input_tokens": 0, "output_tokens": 12}})
-"#;
-
 fn agy_probe_measurement() -> Value {
     let evidence_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../docs/evidence/w7c-tier2-live/agy-probe-measurement.json");
@@ -874,29 +767,19 @@ fn write_recording_fake_provider(
     fetch_skill: bool,
 ) -> (PathBuf, PathBuf) {
     let record_path = root.join(format!("{provider}-record.json"));
-    let responses_path = root.join("agy-acp-responses.json");
-    if provider == "agy" {
-        fs::write(
-            &responses_path,
-            serde_json::to_vec(&agy_measured_acp_responses()).expect("encode agy responses"),
-        )
-        .expect("write agy responses");
-    }
-    let encode = |s: &str| serde_json::to_string(s).expect("encode python literal");
-    let script = RECORDING_FAKE_PROVIDER_TEMPLATE
-        .replace(
-            "__FETCH_SKILL__",
-            if fetch_skill { "True" } else { "False" },
-        )
-        .replace("__PROVIDER__", &encode(provider))
-        .replace("__RECORD__", &encode(&record_path.display().to_string()))
-        .replace(
-            "__RESPONSES__",
-            &encode(&responses_path.display().to_string()),
-        );
-    let script_path = root.join(format!("bin/{provider}"));
-    write_executable(&script_path, &script);
-    (script_path, record_path)
+    let responses = (provider == "agy").then(agy_measured_acp_responses);
+    let path = root.join("bin").join(provider);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_fake_provider"), &path).unwrap();
+    fs::write(
+        path.with_extension("json"),
+        json!({
+            "provider":provider,"fetch":fetch_skill,"record":record_path,"responses":responses
+        })
+        .to_string(),
+    )
+    .unwrap();
+    (path, record_path)
 }
 
 async fn wait_for_record_file(path: &Path) -> Value {
@@ -1211,25 +1094,8 @@ async fn capture_provider_turn(
 #[tokio::test]
 async fn delegated_read_only_bot_fetches_its_pinned_skill() {
     let root = unique_temp_dir("delegated-skill");
-    let af_bin = root.join("fake-af");
-    write_executable(&af_bin, include_str!("fixtures/fake_af_skill_mcp.py"));
-    let (child_cli, record_path) = write_recording_fake_provider(&root, "claude", true);
-    let planner = root.join("planner");
-    let delegate = r#"#!/usr/bin/env python3
-import json, os, sys
-if "-p" in sys.argv:
-    child = __CHILD__
-    os.execv(child, [child, *sys.argv[1:]])
-plan = {"tasks":[{"slot":0,"task":"Inspect the pinned release"}]}
-message = "<subagent_plan>" + json.dumps(plan) + "</subagent_plan>"
-print(json.dumps({"type":"thread.started","thread_id":"planner"}))
-print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":message}}))
-print(json.dumps({"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}))
-"#;
-    write_executable(
-        &planner,
-        &delegate.replace("__CHILD__", &json!(child_cli).to_string()),
-    );
+    let af_bin = Path::new(env!("CARGO_BIN_EXE_fake_af_skill_mcp"));
+    let (planner, record_path) = write_recording_fake_provider(&root, "planner", true);
     let srv = spawn_server_subprocess(&root, Some(&planner), &[("AF_BIN", af_bin.to_str())]).await;
     let request =
         |method, path, body| http_req_with_bearer(srv.port, method, path, TEST_TOKEN, Some(body));
@@ -1310,8 +1176,7 @@ async fn provider_sessions_fetch_lazy_skill_and_omit_class_b_when_disabled() {
     for provider in ["claude", "codex", "agy"] {
         for off in [false, true] {
             let root = unique_temp_dir(provider);
-            let af_bin = root.join("fake-af");
-            write_executable(&af_bin, include_str!("fixtures/fake_af_skill_mcp.py"));
+            let af_bin = Path::new(env!("CARGO_BIN_EXE_fake_af_skill_mcp"));
             fs::write(
                 root.join("Cargo.toml"),
                 "[package]\nname = \"example\"\nversion = \"1.0.0\"\n",

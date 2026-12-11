@@ -1,5 +1,6 @@
 [package]
 name = "af-desk-server"
+default-run = "af-desk-server"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
@@ -57,3 +58,13 @@ af-skills-sync = { path = "../af-skills-sync", features = ["test-seams"] }
 [[test]]
 name = "skills_sync_e2e"
 required-features = ["skills-sync"]
+
+[[bin]]
+name = "fake_af_skill_mcp"
+path = "tests/fixtures/fake_af_skill_mcp.rs"
+required-features = ["test-support"]
+
+[[bin]]
+name = "fake_provider"
+path = "tests/fixtures/fake_provider.rs"
+required-features = ["test-support"]

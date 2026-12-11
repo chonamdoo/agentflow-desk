@@ -128,13 +128,19 @@ dependencies = [
  "af-review-gate",
  "af-skill-bundle",
  "chrono",
+ "getrandom 0.4.3",
+ "http",
  "icu_normalizer",
  "icu_properties",
  "libc",
+ "nix",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
+ "tokio",
  "ts-rs",
+ "url",
 ]
 
 [[package]]
