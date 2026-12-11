@@ -1641,12 +1641,19 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ### 30.6 거절, 보호 경로, 자동화 (`P6`, `P7`, `P8`)
 
 - **봇 워크플로의 사람 승인 단계.** 본문 `{"approved": false}`는 그 단계를 `rejected`로 기록하고 다음 단계를 실행하지 않는다(다음 단계의 실행 기록 0행). `approved`가 없는 본문은 400이다.
-- **보호 경로.** 이름이 `.git`, `.agent-flow`인 경로 구성요소의 아래와 자격 증명 디렉터리(`.ssh`, `.aws`, 프로바이더 로그인 디렉터리)다. 판정은 `..`과 심볼릭 링크를 해소한 경로로 한다. 쓰기 대상이 보호 경로인 실행 시작 요청은 `protected_path`로 거부한다. 설정 파일 쓰기 API(`PUT /api/agent-config/file`, `DELETE /api/agent-config/file`, `PUT /api/files`)는 보호 경로를 기존 코드 `forbidden_file`(403)로 거부하고 파일·백업을 만들거나 바꾸지 않는다(`DELETE /api/agent-config/file`도 같은 쓰기 판정을 따른다). 단, `agent-config`가 지정 루트의 지정 설정 파일(`agentflow` 루트의 `.agent-flow/INSTRUCTIONS.md` 등, `home`·`claude`·`codex`·`auto_memory` 루트의 기존 편집 대상)을 쓰는 것은 허용하며, 이 허용 예외 판정은 정책 모듈 한 곳(`af-protocol`)에만 둔다(호출 쪽에 별도 예외 매개변수를 두지 않는다). `.git`·`.ssh`·`.aws`·프로바이더 로그인 토큰과 자격 증명 파일은 어느 루트에서도 계속 금지한다. 읽기 경로(`GET /api/files`, `GET /api/agent-config/file`, `GET /api/artifacts`)는 쓰기 보호 경로 정책의 범위 밖이며 기존 읽기 규칙을 유지한다.
+- **보호 경로.** 이름이 `.git`, `.agent-flow`인 경로 구성요소의 아래와 자격 증명 디렉터리(`.ssh`, `.aws`, 프로바이더 로그인 디렉터리)다. 판정은 `..`과 심볼릭 링크를 해소한 경로로 한다. 쓰기 대상이 보호 경로인 실행 시작 요청은 `protected_path`로 거부한다. 설정 파일 쓰기 API(`PUT /api/agent-config/file`, `DELETE /api/agent-config/file`, `PUT /api/files`)는 보호 경로를 기존 코드 `forbidden_file`(403)로 거부하고 파일·백업을 만들거나 바꾸지 않는다(`DELETE /api/agent-config/file`도 같은 쓰기 판정을 따른다). 단, `agent-config`가 지정 루트의 지정 설정 파일(`agentflow` 루트의 `.agent-flow/INSTRUCTIONS.md` 등, `home`·`claude`·`codex`·`auto_memory` 루트의 기존 편집 대상)을 쓰는 것은 허용하며, 이 허용 예외 판정은 정책 모듈 한 곳(`af-protocol`)에만 둔다(호출 쪽에 별도 예외 매개변수를 두지 않는다). `.git`·`.ssh`·`.aws`·프로바이더 로그인 토큰과 자격 증명 파일은 어느 루트에서도 계속 금지한다. 설정 파일 읽기 경로(`GET /api/files`, `GET /api/agent-config/file`)도 `..`과 심볼릭 링크를 해소한 경로에서 `.git`·`.agent-flow`·`.ssh`·`.aws`와 자격 증명 파일 읽기를 `403 forbidden_file`로 거부하며, 로그인 디렉터리 안 프로젝트의 일반 설정 파일 읽기는 자격 증명 파일 외 기존 규칙을 유지한다(`#677` R1·R3). 산출물 읽기(`GET /api/artifacts`)의 상위 경로 탈출(`..`)은 기존 `400 invalid_path`를 유지한다(`#677` R2). 원격 범위에서 `/api/agent-config`는 모바일 범위(`cds_`, `is_cds_denied_path`)에서 전면 차단하고, SSH 연결(`is_ssh_attach_denied_path`)은 GPUI 원격 설정 편집을 위해 허용을 유지한다(`#677` R4).
 - **자동화.** 자동화 실행은 실행 지점이다. 수동 실행(`run`)과 일정·이벤트 실행 모두 §30.2의 판정을 거치고, 요청 모델을 §30.4대로 해석해 프로바이더에 넘긴다. 무인 실행이므로 §30.5의 무인 층을 적용한다.
 
 ---
 
 ## 변경 기록
+
+### 2026-12-11, 설계 변경 (설정 파일 읽기 API 보호 경로 — `.git` 읽기 차단·산출물 `..` 유지·로그인 디렉터리 프로젝트 읽기·모바일 `/api/agent-config` 차단, 소유자 결정 R1–R4, #677)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§30.6`("보호 경로")을 개정해 설정 파일 읽기 경로(`GET /api/files`, `GET /api/agent-config/file`)가 `..`·심볼릭 링크를 해소한 경로에서 `.git/**` 읽기를 `403 forbidden_file`로 거부하도록 확정했다(R1). 산출물 경로 `..`은 `400 invalid_path`를 유지하고(R2), 로그인 디렉터리 안 프로젝트의 일반 설정 파일 읽기는 자격 증명 파일만 거부하는 현행 규칙을 유지했다(R3). | `.git/config` 원격 URL 자격 증명 노출을 닫으면서(`GET /api/files` 호출처 0건, `agent-config` 편집기 비대상) 기존 산출물 오류 코드와 정상 프로젝트 설정 편집을 보존하기 위함(#677, 소유자 결정 R1–R3). `policy_model`에 `config_read_allowed`·변이 2종(`read_git_open`, `mobile_agent_config_open`)을 추가해 검증(`입력 75,497,546`, 반례 0, 변이 24/24, `abort_model`·`gates_model` 반례 0) | `design/model/src/bin/policy_model.rs`, `design/model/coverage.tsv`, `af-desk-server`(`features/read_api/system_fs.rs`, `routes_batch2/network_mobile_config.rs`) |
+| 2 | `§30.6`에 원격 범위 규칙을 확정해 모바일 범위(`is_cds_denied_path`)에서 `/api/agent-config` 전체를 차단하고, SSH 연결(`is_ssh_attach_denied_path`)은 GPUI 원격 `AgentConfigPane` 사용을 위해 허용을 유지했다(R4). | `mobile/`에서 `/api/agent-config` 호출은 0건이나 `mobile:standard`가 `/api/files`·`/api/mcp-marketplace` 쓰기 차단을 우회할 수 있던 구멍을 닫으면서 GPUI 원격 설정 편집을 보존하기 위함(#677, 소유자 결정 R4) | `af-desk-server`(`auth.rs`, 관련 시험) |
 
 ### 2026-12-10, 설계 변경 (`codex` 대화형 `supervised` 세션 실효 권한 — 읽기 전용·승인 없음·변경형 외부 MCP 제외 및 출처 불명 턴 재개 명시, 소유자 결정 안 (1), #676 / #673 항목 11)
 
