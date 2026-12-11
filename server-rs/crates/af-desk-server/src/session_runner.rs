@@ -538,7 +538,10 @@ fn build_pm_role_prompt(project_name: Option<&str>, clean_cwd: &str) -> String {
          Maintain strict engineering discipline: keep tight scope focus without unrelated refactors, delegate clearly, fail fast on invalid assumptions, and verify edge cases and regressions with tests rather than assuming correctness. \
          Make sensible defaults for routine choices and escalate only owner-level decisions (destructive or irreversible actions, external releases or deploys, credentials or spending, or conflicting priorities). \
          Always respond concisely in the user's language (respond in Korean when addressed in Korean). \
-         Match tool use to the request: for short conversational check-ins, greetings, or acknowledgements that do not ask for file inspection or code changes, reply directly without running exploratory file-read loops; when project status is asked, prefer a single get_project_brief call if available rather than sweeping the filesystem. \
+         Use get_project_brief when attached for a project overview. Avoid exploratory file-read loops for simple questions. Answer directly when possible. Use get_project_status for project status and read_worker_digest for worker evidence when attached. \
+         For read-only investigation across four or more files or about 15,000 tokens, use a read-only task only when that tool is attached. \
+         For one code change on a user turn, use start_session once. For two or more independent changes, use plan_slices with disjoint paths and an acceptance command per slice. Wait for human approval. \
+         Use message_session for an existing worker. Use only tools attached to this turn. \
          {AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION} \
          {AGENTFLOW_NAMING_INSTRUCTION} \
          {}",
@@ -557,7 +560,8 @@ fn build_orchestrator_role_prompt(clean_cwd: &str) -> String {
          Always identify yourself as the AgentFlow Home Orchestrator. \
          Your responsibilities are summarizing cross-project status, routing project-specific requests to the right project PM, coordinating priorities without directly editing project code, and escalating only owner-level cross-project decisions. \
          Always respond concisely in the user's language (respond in Korean when addressed in Korean). \
-         Match tool use to the request: for short conversational check-ins, greetings, or acknowledgements that do not ask for file inspection, reply directly without running exploratory file-read loops; when project status is asked, prefer a single get_project_brief call if available rather than sweeping the filesystem. \
+         Answer simple questions directly. Avoid exploratory file-read loops. Use get_project_brief when attached for one project overview. When attached, use get_all_status for fleet status and message_pm to relay a user request to the existing PM of the project the user selected. \
+         Ask the user to select a project when the target is unclear. If its PM is absent, direct the user to the project screen. \
          {AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION} \
          {AGENTFLOW_NAMING_INSTRUCTION} \
          {}",
@@ -1335,10 +1339,6 @@ pub struct SessionResumeDecision {
     pub effective_resume_token: Option<String>,
     pub reseed_reason: Option<SessionReseedReason>,
     pub use_structured_handoff: bool,
-}
-
-fn is_pm_session(session: &SessionRecord) -> bool {
-    session.role.trim().eq_ignore_ascii_case("pm") && session.project_id.is_some()
 }
 
 fn is_pm_or_orchestrator_role(role: &str) -> bool {
@@ -7331,7 +7331,7 @@ pub fn spawn_session_turn_with_provenance(
                 &session.role,
                 session.project_id.as_deref(),
                 provider,
-                is_pm_session(&session).then(|| {
+                Some({
                     crate::readonly_brief_mcp::TurnReadOnlyCallBudget::with_shared_reads(
                         crate::readonly_brief_mcp::MAX_READONLY_CALLS_PER_TURN,
                         pm_read_budget.clone(),
@@ -7342,7 +7342,7 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
-        let pm_turn_mcp = if session_readonly_mcp.is_some() && is_pm_session(&session) {
+        let pm_turn_mcp = if session_readonly_mcp.is_some() {
             crate::orchestration::pm_runtime::start_pm_turn_mcp(
                 &db,
                 &state,
@@ -7367,7 +7367,7 @@ pub fn spawn_session_turn_with_provenance(
         }
         let role_extras = crate::orchestration::pm_runtime::RoleTurnExtras {
             pm_swarm: pm_swarm_attachment,
-            read_budget: is_pm_session(&session).then_some(pm_read_budget),
+            read_budget: is_pm_or_orchestrator_role(&session.role).then_some(pm_read_budget),
             role_scope: crate::orchestration::pm_runtime::RoleScopeExec::for_session(
                 cfg!(target_os = "linux"),
                 &data_dir,

@@ -285,6 +285,29 @@ fn slice_transitions_follow_allowed_edges() {
 }
 
 #[test]
+fn consumed_batch_recovery_releases_only_unstarted_leases() {
+    let db = open_memory();
+    db.create_pm_plan("proj-a", "plan-a", "sha", "{}").unwrap();
+    for id in ["first", "second"] {
+        let mut slice = new_slice(id, id, 0);
+        slice.plan_id = Some("plan-a".into());
+        slice.plan_sha = Some("sha".into());
+        slice.mode = SliceMode::Plan;
+        db.create_pm_swarm_slice(slice).unwrap();
+        db.transition_pm_swarm_slice(id, SliceState::Draft, SliceState::Scoped)
+            .unwrap();
+    }
+    db.decide_pm_batch("proj-a", "plan-a", "sha", true, |_, _| Ok(()))
+        .unwrap();
+    db.claim_pm_swarm_slice_slot("first").unwrap();
+    let changed = db.recover_pm_swarm_slices_on_restart().unwrap();
+    assert_eq!(changed[0].state, SliceState::Unknown);
+    assert_eq!(changed[1].state, SliceState::Withdrawn);
+    assert!(!changed[1].start_attempted);
+    assert!(db.recover_pm_swarm_slices_on_restart().unwrap().is_empty());
+}
+
+#[test]
 fn restart_recovery_marks_in_flight_submissions_unknown() {
     let db = open_memory();
     db.create_pm_swarm_slice(new_slice("slice-sub", "req-1", 0))
@@ -652,6 +675,7 @@ fn guarded_role_turn_append_checks_estop_epoch_and_consumes_binding_in_one_tx() 
     let body = json!({ "text": "do it" });
     let (_, _, e0) = db.get_estop_state().expect("state");
     let stale = RoleTurnGuard {
+        home_relay: None,
         estop_epoch: e0 + 1,
         binding: Some((binding.binding_id.clone(), "hash".to_string())),
     };
@@ -686,6 +710,7 @@ fn guarded_role_turn_append_checks_estop_epoch_and_consumes_binding_in_one_tx() 
 
     let (_, _, e1) = db.get_estop_state().expect("state");
     let guard = RoleTurnGuard {
+        home_relay: None,
         estop_epoch: e1,
         binding: Some((binding.binding_id.clone(), "hash".to_string())),
     };

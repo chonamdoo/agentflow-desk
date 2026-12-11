@@ -333,6 +333,9 @@ if (command === "state-root") {
   process.stdout.write(`${hostId}\n`);
 } else if (command === "status" && args.includes("--watch")) {
   watchBoard();
+} else if (command === "status" && args.includes("--board") && flag("--project")) {
+  const project = targetProject(readBoard());
+  output({ schema: "af-board/1", prs: [], requests: [], ...project.board });
 } else if (command === "status") {
   if (existsSync(boardFile)) output(readBoard());
   else process.exitCode = 1;

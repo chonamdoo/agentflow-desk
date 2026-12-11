@@ -1573,17 +1573,27 @@ impl std::fmt::Debug for ReadOnlyMcpAttachment {
     }
 }
 
+fn http_acp_server_entry(server_name: &str, url: &str, token: &str) -> Value {
+    json!({
+        "type": "http",
+        "name": server_name,
+        "url": url,
+        "headers": [
+            { "name": "Authorization", "value": format!("Bearer {}", token) }
+        ],
+    })
+}
+
+impl PmSwarmMcpAttachment {
+    pub fn acp_server_entry(&self) -> Value {
+        http_acp_server_entry(&self.server_name, &self.url, &self.token)
+    }
+}
+
 impl ReadOnlyMcpAttachment {
     /// Returns the ACP `mcpServers` entry object for AGY sessions.
     pub fn acp_server_entry(&self) -> Value {
-        json!({
-            "type": "http",
-            "name": self.server_name,
-            "url": self.url,
-            "headers": [
-                { "name": "Authorization", "value": format!("Bearer {}", self.token) }
-            ],
-        })
+        http_acp_server_entry(&self.server_name, &self.url, &self.token)
     }
 }
 

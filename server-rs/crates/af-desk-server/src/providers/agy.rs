@@ -221,9 +221,12 @@ impl TurnLauncher for AgyAdapter {
             tool_profile: perm.profile,
             permission_policy: perm.policy,
             routing: request.routing.clone(),
-            readonly_mcp: matches!(request.isolation, IsolationScope::Bot)
-                .then(|| request.readonly_mcp.clone().map(Box::new))
-                .flatten(),
+            readonly_mcp: (matches!(request.isolation, IsolationScope::Bot)
+                || matches!(request.isolation, IsolationScope::Session)
+                    && perm.profile == ToolProfile::ReadOnlyExplorer
+                    && crate::providers::read_only_supported(SupportedProvider::Agy))
+            .then(|| request.readonly_mcp.clone().map(Box::new))
+            .flatten(),
             session_work_items_mcp: (matches!(request.isolation, IsolationScope::Session)
                 && request.permission.allows_session_work_items_mcp())
             .then(|| request.session_work_items_mcp.clone().map(Box::new))

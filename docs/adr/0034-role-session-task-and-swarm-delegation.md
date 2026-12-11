@@ -147,7 +147,7 @@ PM은 상황을 보고 도구를 고른다. 호스트는 `escalation::decide`(F2
 | 자리 | claude | codex | agy |
 |---|---|---|---|
 | 부모(홈·PM)로서 `afdesk_task` 사용 | 됨 | 됨 | macOS + `ProvidersAgyReadOnly`일 때 됨. 그 밖에서는 `capability_unavailable` |
-| 부모(PM)로서 `afdesk_pm` 사용 | 됨 | 됨 | 지금은 안 됨(F6). §5 HD-T3 |
+| 부모(PM)로서 `afdesk_pm` 사용 | 됨 | 됨 | `ProvidersAgyReadOnly`가 켜지고 샌드박스가 턴별 MCP 포트를 허용할 때만 됨(§5 HD-T3) |
 | task 자식 | 됨 | 됨 | macOS + `ProvidersAgyReadOnly`일 때 됨 |
 | swarm 워커 | 됨 | 됨 | core `AGY_SPAWN_ENABLED`와 `afdesk/7`에 의존(F9). 이 ADR 범위 밖 |
 
@@ -202,7 +202,7 @@ agy가 부모일 때 `afdesk_task`를 여는 근거는 두 가지다. 하나는 
 |---|---|---|---|
 | HD-T1 | task 한도 | (가) 동시 3·사용자 턴당 합계 9(홈 6)·전역 동시 6, swarm 슬롯과 별도 (나) swarm 전역 8 슬롯을 함께 씀 | (가). task가 swarm 대기열을 막지 않는다 |
 | HD-T2 | 사용자가 아닌 출처의 턴에서 task를 허용할지 | (가) 금지 (나) 허용 | (가). 사람이 보지 않는 유료 연쇄 방지 |
-| HD-T3 | agy PM에 `afdesk_pm`을 열지 | (가) 지금처럼 닫음 (나) `ProvidersAgyReadOnly` 조건으로 엶 | (가) 유지. `afdesk_task`만 먼저 연다. (나)는 ADR-0030 Unship 조건(agy 도구 제거 지원)이 충족된 뒤. 2026-12-09 확인: agy 약관(`antigravity.google/terms`)과 FAQ가 다른 하네스에서 도구·하위 에이전트로 부르는 것과 headless 실행을 명시적으로 허용하므로 약관상 막힘은 없다. 남은 조건은 커스텀 에이전트 `tools:`·`permissions.deny`·Seatbelt 가운데 하나로 ACP 세션 쓰기 도구가 거절되는지에 대한 실측이다 `[미확인]` |
+| HD-T3 | agy PM에 `afdesk_pm`을 열지 | (가) 닫음 (나) `ProvidersAgyReadOnly` 조건으로 엶 | #754에서 (나) 적용. macOS 실서버 시험 `sandboxed_agy_parents_call_live_pm_and_home_tools`에서 PM 도구 5개·홈 도구 2개 호출과 샌드박스 밖 파일 쓰기 거절을 확인했다. `macos_real_server_g4_opt_in_runs_sandboxed_turn_and_class_b_off_blocks`가 기능을 끈 경우도 검증한다. |
 | HD-T4 | 역할이 없는 일반 쓰기 세션에서 사용자가 친 agy `/swarm` | (가) 허용하되 `af` 밖 작업으로 표시 (나) 막음 | 결정 필요. `run.done` 없는 쓰기라는 점을 화면에 드러내는 것이 최소 조건이다 |
 | HD-T5 | 홈의 `run_task` 허용 | (가) 허용(읽기 전용, 대상 프로젝트 하나) (나) 금지 | (가) |
 | HD-T6 | 같은 경로 경쟁 구현(best-of-N) | (가) 보류. ADR-0033 P5와 함께 측정 뒤 재개 (나) 경쟁 슬라이스 계약 신설. 슬라이스는 각자 run, 병합은 사람이 하나만 고름 | (가). 임대 가드(B1)와 모델 17a를 다시 짜야 하는 큰 변경이다 |

@@ -162,7 +162,17 @@ pub struct ConsumedHomeBinding {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeRelay {
+    pub home_session: String,
+    pub home_turn: String,
+    pub project_id: String,
+    pub turn_no: i64,
+    pub original_message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleTurnGuard {
+    pub home_relay: Option<HomeRelay>,
     pub estop_epoch: i64,
     pub binding: Option<(String, String)>,
 }
@@ -592,6 +602,7 @@ fn consume_bound_binding_on_conn(
 
 pub(crate) fn guard_role_turn_on_conn(
     conn: &Connection,
+    session_id: &str,
     role: &str,
     guard: Option<&RoleTurnGuard>,
 ) -> Result<(), DbError> {
@@ -609,6 +620,36 @@ pub(crate) fn guard_role_turn_on_conn(
             "estop_epoch_changed",
             "emergency stop epoch changed since the wake was authorized",
         ));
+    }
+    if let Some(relay) = &guard.home_relay {
+        let active: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turns t JOIN sessions s ON s.id = t.session_id
+             WHERE s.id = ?1 AND s.role = 'orchestrator' AND s.archived_at IS NULL
+             AND t.id = ?2 AND t.status IN ('starting','running')
+             AND EXISTS (SELECT 1 FROM items i WHERE i.session_id = t.session_id AND i.turn_id = t.id
+               AND i.kind = 'user_message' AND json_extract(i.data,'$.input.origin') = 'owner'
+               AND json_extract(i.data,'$.input.text') = ?3)
+             AND EXISTS (SELECT 1 FROM sessions pm JOIN projects p ON p.id = pm.project_id WHERE pm.id = ?4 AND pm.project_id = ?5 AND pm.role = 'pm' AND pm.archived_at IS NULL AND p.archived_at IS NULL))",
+            params![relay.home_session, relay.home_turn, relay.original_message, session_id, relay.project_id], |r| r.get(0))?;
+        if !active {
+            return Err(conflict(
+                "origin_inactive",
+                "Home turn or target project is no longer active",
+            ));
+        }
+        let note_id = format!("home-relay:{}:{}", relay.home_turn, relay.turn_no);
+        let note = serde_json::json!({"event":"message_pm","userTurnId":relay.home_turn,"turnNo":relay.turn_no,"sessionId":session_id,"messageSha256":crate::write::sha256_lower_hex(relay.original_message.as_bytes())});
+        let changed = conn.execute(
+            "INSERT INTO pm_swarm_notes (note_id, project_id, kind, body_json, created_at, updated_at)
+             VALUES (?1, ?2, 'note', ?3, ?4, ?4) ON CONFLICT(note_id) DO NOTHING",
+            params![note_id, relay.project_id, note.to_string(), now_iso()],
+        )?;
+        if changed != 1 {
+            return Err(conflict(
+                "turn_budget_exhausted",
+                "Home relay turn was already used",
+            ));
+        }
     }
     if let Some((binding_id, raw_sha256)) = &guard.binding
         && let Committed::Refused(err) =
@@ -822,6 +863,19 @@ impl DeskDb {
         })
     }
 
+    pub fn home_relay_count(&self, turn_id: &str, max_turns: i64) -> Result<i64, DbError> {
+        self.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM pm_swarm_notes WHERE note_id BETWEEN ?1 AND ?2",
+                params![
+                    format!("home-relay:{turn_id}:2"),
+                    format!("home-relay:{turn_id}:{max_turns}")
+                ],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     pub fn reserve_home_binding_turn(
         &self,
         binding_id: &str,
@@ -844,6 +898,17 @@ impl DeskDb {
                 ));
             }
             Ok(binding.turn_count + 1)
+        })
+    }
+
+    pub fn proposed_pm_batches(&self, project: &str) -> Result<Vec<PmSwarmPlan>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(&format!("SELECT {PLAN_COLUMNS} FROM pm_swarm_notes AS n
+                WHERE n.project_id = ?1 AND n.kind = 'plan' AND n.consumed_at IS NULL
+                AND (SELECT count(*) FROM pm_swarm_slices s WHERE s.project_id = n.project_id AND s.plan_id = n.plan_id
+                    AND s.plan_sha = n.plan_sha AND s.state = 'scoped' AND s.provenance = 'user') >= 2
+                ORDER BY n.created_at, n.plan_id"))?;
+            Ok(stmt.query_map([project],row_to_plan)?.collect::<Result<Vec<_>,_>>()?)
         })
     }
 
@@ -905,6 +970,61 @@ impl DeskDb {
             )?;
             require_plan(conn, plan_id)
         })
+    }
+
+    pub fn decide_pm_batch(
+        &self,
+        project_id: &str,
+        plan_id: &str,
+        plan_sha: &str,
+        approve: bool,
+        validate: impl FnOnce(&[PmSwarmSlice], bool) -> Result<(), DbError>,
+    ) -> Result<Vec<PmSwarmSlice>, DbError> {
+        finish(self.with_write_tx(|conn| {
+            let plan = require_plan(conn, plan_id)?;
+            if plan.project_id != project_id {
+                return Err(conflict("plan_not_found", "PM plan not found"));
+            }
+            if plan.plan_sha != plan_sha {
+                return Err(conflict("plan_sha_mismatch", "Plan hash differs"));
+            }
+            if plan.consumed_at.is_some() {
+                return Err(conflict("plan_already_consumed", "PM plan was consumed"));
+            }
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {SLICE_COLUMNS} FROM pm_swarm_slices WHERE project_id = ?1 ORDER BY slice_id"
+            ))?;
+            let project = stmt.query_map([project_id], row_to_slice)?.collect::<Result<Vec<_>, _>>()?;
+            let batch: Vec<_> = project.iter().filter(|s| s.plan_id.as_deref() == Some(plan_id)).collect();
+            if batch.len() < 2 || batch.iter().any(|s| s.mode != SliceMode::Plan || s.state != SliceState::Scoped || s.plan_sha.as_deref() != Some(plan_sha)) {
+                return Err(conflict("batch_not_proposed", "Batch is no longer proposed"));
+            }
+            let epoch = estop_epoch_on_conn(conn)?;
+            let stale = batch.iter().any(|s| s.authorized_estop_epoch != epoch);
+            let approved = approve && !stale;
+            if approved {
+                let estop = is_estop_on_conn(conn)?;
+                if estop {
+                    return Err(conflict("estop_active", "Desk emergency stop is active"));
+                }
+                if batch.iter().any(|s| s.provenance != SliceProvenance::User) {
+                    return Err(conflict("provenance_not_user", "Batch requires a user-authored plan"));
+                }
+                validate(&project, estop)?;
+            }
+            let now = now_iso();
+            conn.execute(
+                "UPDATE pm_swarm_notes SET consumed_at = ?2, updated_at = ?2, approved_at = ?3,
+                 approved_estop_epoch = ?4 WHERE plan_id = ?1 AND kind = 'plan' AND consumed_at IS NULL",
+                params![plan_id, now, approved.then_some(&now), approved.then_some(epoch)],
+            )?;
+            let state = if approved { SliceState::Approved } else { SliceState::Withdrawn };
+            let slices = batch.into_iter().map(|slice| transition_slice_on_conn(conn, &slice.slice_id, SliceState::Scoped, state)).collect::<Result<Vec<_>, _>>()?;
+            if approve && stale {
+                return Ok(Committed::Refused(conflict("estop_epoch_changed", "Emergency stop epoch changed since proposal")));
+            }
+            Ok(Committed::Done(slices))
+        }))
     }
 
     pub fn consume_pm_plan_approval(
@@ -1159,27 +1279,19 @@ impl DeskDb {
 
     pub fn recover_pm_swarm_slices_on_restart(&self) -> Result<Vec<PmSwarmSlice>, DbError> {
         self.with_write_tx(|conn| {
-            let ids: Vec<String> = {
-                let mut stmt = conn.prepare(
-                    "SELECT slice_id FROM pm_swarm_slices WHERE state = 'submitting' \
-                     AND start_attempted = 1 AND af_run_id IS NULL ORDER BY slice_id ASC",
-                )?;
-                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-                let mut ids = Vec::new();
-                for row in rows {
-                    ids.push(row?);
-                }
-                ids
-            };
-            let now = now_iso();
+            let mut stmt = conn.prepare(
+                "SELECT slice_id FROM pm_swarm_slices WHERE af_run_id IS NULL AND
+                 ((state = 'submitting' AND start_attempted = 1) OR
+                  (state = 'approved' AND mode = 'plan' AND start_attempted = 0 AND plan_id IN
+                   (SELECT plan_id FROM pm_swarm_notes WHERE kind = 'plan' AND consumed_at IS NOT NULL)))
+                 ORDER BY slice_id",
+            )?;
+            let ids = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
             let mut out = Vec::with_capacity(ids.len());
             for id in ids {
-                conn.execute(
-                    "UPDATE pm_swarm_slices SET state = 'unknown', updated_at = ?2 \
-                     WHERE slice_id = ?1 AND state = 'submitting'",
-                    params![id, now],
-                )?;
-                out.push(require_slice(conn, &id)?);
+                let slice = require_slice(conn, &id)?;
+                let next = if slice.start_attempted { SliceState::Unknown } else { SliceState::Withdrawn };
+                out.push(transition_slice_on_conn(conn, &id, slice.state, next)?);
             }
             Ok(out)
         })

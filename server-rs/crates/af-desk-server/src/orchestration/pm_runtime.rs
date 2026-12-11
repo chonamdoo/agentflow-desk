@@ -256,7 +256,7 @@ pub struct DeskPmBackend {
     realtime: Arc<Batch4State>,
     data_dir: PathBuf,
     project_id: String,
-    session_id: String,
+    session_id: Option<String>,
 }
 
 impl DeskPmBackend {
@@ -266,7 +266,7 @@ impl DeskPmBackend {
         realtime: Arc<Batch4State>,
         data_dir: PathBuf,
         project_id: String,
-        session_id: String,
+        session_id: impl Into<Option<String>>,
     ) -> Self {
         Self {
             db,
@@ -274,7 +274,7 @@ impl DeskPmBackend {
             realtime,
             data_dir,
             project_id,
-            session_id,
+            session_id: session_id.into(),
         }
     }
 
@@ -502,16 +502,249 @@ impl DeskPmBackend {
         Ok(lines)
     }
 
-    async fn run_af_start(&self, run: PmStartRun) -> Result<PmStartedRun, PmToolError> {
+    pub async fn decide_batch(
+        &self,
+        plan_id: String,
+        sha: String,
+        approve: bool,
+    ) -> Result<serde_json::Value, PmToolError> {
+        let lookup = plan_id.clone();
+        let plan = run_db(&self.db, move |db| db.get_pm_plan(&lookup))
+            .await
+            .map_err(db_error)?
+            .filter(|plan| plan.project_id == self.project_id)
+            .ok_or_else(|| PmToolError::new("plan_not_found", "PM plan not found"))?;
+        if plan.consumed_at.is_some() {
+            return Err(PmToolError::new(
+                "plan_already_consumed",
+                "PM plan was consumed",
+            ));
+        }
+        if sha != plan.plan_sha || af_redact::sha256_hex(plan.body_json.as_bytes()) != sha {
+            return Err(PmToolError::new("plan_sha_mismatch", "Plan hash differs"));
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PlanBody {
+            base_oid: String,
+            slices: Vec<PmPlanSlice>,
+        }
+        let body: PlanBody = serde_json::from_str(&plan.body_json)
+            .map_err(|_| PmToolError::new("invalid_plan", "Stored plan is invalid"))?;
+        let project_id = self.project_id.clone();
+        let state = Arc::clone(&self.state);
+        let root = self.project_root().await?;
+        let commands: BTreeMap<_, _> = body
+            .slices
+            .iter()
+            .map(|s| {
+                (
+                    format!("{plan_id}:{}", s.slice_ref),
+                    s.acceptance_command.clone(),
+                )
+            })
+            .collect();
+        let slices = run_db(&self.db, move |db| {
+            let tracked = approve
+                .then(|| crate::swarm_scope_core::list_tracked_files_at_oid(&root, &body.base_oid));
+            db.decide_pm_batch(&project_id, &plan_id, &sha, approve, |project, estop| {
+                crate::policy_shadow::enforce_stop_with_input(af_protocol::policy::StopInput {
+                    host_mode: state.current_host_mode(),
+                    estop,
+                    scope_paused: false,
+                    project_paused: false,
+                })
+                .map_err(crate::policy_shadow::stop_deny_db_error)?;
+                if state
+                    .orchestration()
+                    .fleet
+                    .with_projector(|p| p.hold_gate().is_active())
+                {
+                    return Err(DbError::Conflict {
+                        code: "global_hold_active",
+                        message: "Global hold is active".into(),
+                    });
+                }
+                let tracked = tracked
+                    .and_then(Result::ok)
+                    .ok_or_else(|| DbError::Conflict {
+                        code: "invalid_base_oid",
+                        message: "Cannot resolve the plan base".into(),
+                    })?;
+                let batch: BTreeMap<_, _> = project
+                    .iter()
+                    .filter(|s| s.plan_id.as_deref() == Some(&plan_id))
+                    .map(|s| (s.request_id.as_str(), s))
+                    .collect();
+                if batch.len() < 2
+                    || batch.len() != body.slices.len()
+                    || body.slices.iter().any(|planned| {
+                        batch
+                            .get(format!("{plan_id}:{}", planned.slice_ref).as_str())
+                            .is_none_or(|stored| {
+                                stored.pinned_provider != planned.provider
+                                    || stored.pinned_model != planned.model
+                                    || stored.pinned_effort != planned.effort
+                                    || serde_json::from_str::<Vec<String>>(
+                                        &stored.declared_owned_paths_json,
+                                    )
+                                    .ok()
+                                    .as_ref()
+                                        != Some(&planned.owned_paths)
+                            })
+                    })
+                {
+                    return Err(DbError::Conflict {
+                        code: "batch_plan_mismatch",
+                        message: "A batch requires at least two slices matching the approved plan"
+                            .into(),
+                    });
+                }
+                let candidates = body
+                    .slices
+                    .iter()
+                    .map(|s| CandidateSliceScope {
+                        slice_id: s.slice_ref.clone(),
+                        owned_paths: s.owned_paths.clone(),
+                    })
+                    .collect::<Vec<_>>();
+                let verdicts = crate::swarm_scope_core::plan_slices_scope_check(
+                    &candidates,
+                    &super::scope_runtime::active_leases_from_slices(project),
+                    &super::scope_runtime::default_frozen_for_tree(&tracked),
+                    &tracked,
+                );
+                if verdicts.iter().any(|v| !v.accepted) {
+                    return Err(DbError::Conflict {
+                        code: "scope_rejected",
+                        message:
+                            "Approved paths must be disjoint from active leases and frozen paths"
+                                .into(),
+                    });
+                }
+                Ok(())
+            })
+        })
+        .await
+        .map_err(db_error)?;
+        if !approve {
+            return Ok(json!({"slices": slices}));
+        }
+        let mut submitted = Vec::new();
+        for (index, slice) in slices.iter().enumerate() {
+            let result = match commands.get(&slice.request_id) {
+                Some(command) => self.dispatch_batch_slice(slice, command).await,
+                None => Err(PmToolError::new(
+                    "invalid_plan",
+                    "Missing slice acceptance command",
+                )),
+            };
+            match result {
+                Ok(slice) => submitted.push(slice),
+                Err(err) => {
+                    let remaining = slices[index..].to_vec();
+                    run_db(&self.db, move |db| {
+                        for slice in remaining {
+                            if db
+                                .get_pm_swarm_slice(&slice.slice_id)?
+                                .is_some_and(|s| s.state == SliceState::Approved)
+                            {
+                                db.transition_pm_swarm_slice(
+                                    &slice.slice_id,
+                                    SliceState::Approved,
+                                    SliceState::Withdrawn,
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .map_err(db_error)?;
+                    if !submitted.is_empty() {
+                        let ids = slices
+                            .iter()
+                            .map(|s| s.slice_id.clone())
+                            .collect::<Vec<_>>();
+                        let outcomes = run_db(&self.db, move |db| {
+                            ids.into_iter()
+                                .map(|id| db.get_pm_swarm_slice(&id))
+                                .collect::<Result<Vec<_>, _>>()
+                        })
+                        .await
+                        .map_err(db_error)?;
+                        return Ok(
+                            json!({"slices":outcomes,"dispatchError":{"code":err.code,"message":err.message}}),
+                        );
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(json!({"slices":submitted}))
+    }
+
+    async fn dispatch_batch_slice(
+        &self,
+        slice: &PmSwarmSlice,
+        command: &str,
+    ) -> Result<PmSwarmSlice, PmToolError> {
+        match self
+            .admit(PmAdmission {
+                project_id: slice.project_id.clone(),
+                request_id: slice.request_id.clone(),
+                provider: slice.pinned_provider.clone(),
+                model: slice.pinned_model.clone(),
+            })
+            .await
+        {
+            PmAdmissionVerdict::Admitted => {}
+            PmAdmissionVerdict::Deferred { reason } => {
+                return Err(PmToolError::new("admission_deferred", reason));
+            }
+            PmAdmissionVerdict::Rejected { code, message } => {
+                return Err(PmToolError::new(code, message));
+            }
+        }
+        let id = slice.slice_id.clone();
+        run_db(&self.db, move |db| db.claim_pm_swarm_slice_slot(&id))
+            .await
+            .map_err(db_error)?;
+        let prompt = format!(
+            "Implement slice {} within {}. Acceptance command: {}",
+            slice.request_id, slice.declared_owned_paths_json, command
+        );
+        let id = slice.slice_id.clone();
+        match self.start_pinned_slice(slice, &prompt).await {
+            Ok(run) => run_db(&self.db, move |db| {
+                db.record_pm_swarm_slice_run(&id, &run.run_id)
+            })
+            .await
+            .map_err(db_error),
+            Err(err) => {
+                run_db(&self.db, move |db| {
+                    db.transition_pm_swarm_slice(&id, SliceState::Submitting, SliceState::Unknown)
+                })
+                .await
+                .map_err(db_error)?;
+                Err(err)
+            }
+        }
+    }
+
+    async fn start_pinned_slice(
+        &self,
+        slice: &PmSwarmSlice,
+        prompt: &str,
+    ) -> Result<PmStartedRun, PmToolError> {
         let project_root = self.project_root().await?;
-        let cwd = resolve_af_project_cwd(&self.data_dir, &run.project_id).unwrap_or(project_root);
+        let cwd = resolve_af_project_cwd(&self.data_dir, &slice.project_id).unwrap_or(project_root);
         let body = json!({
-            "requestId": run.request_id,
-            "origin": format!("card:{}", run.slice_id),
-            "provider": run.provider,
-            "task": run.prompt,
-            "model": run.model,
-            "effort": run.effort,
+            "requestId": slice.request_id,
+            "origin": format!("card:{}", slice.slice_id),
+            "provider": slice.pinned_provider,
+            "task": prompt,
+            "model": slice.pinned_model,
+            "effort": slice.pinned_effort,
         });
         let (argv, _) = match build_af_op_argv("start", &body) {
             Ok(Some(pair)) => pair,
@@ -530,14 +763,15 @@ impl DeskPmBackend {
             ));
         };
         let argv = with_host_arg(argv, &host_id);
-        let autonomy = resolve_project_autonomy_for_af_start(&self.db, &run.project_id, &cwd).await;
+        let autonomy =
+            resolve_project_autonomy_for_af_start(&self.db, &slice.project_id, &cwd).await;
         let preset = WorkerAutonomyPreset::from_project_autonomy(autonomy.as_deref());
         let provider = start_provider_from_argv(&argv);
         let argv = with_exec_args(argv, preset.exec_args(provider));
         let pin = worker_pin_from_start_body(&body, &argv);
         let argv = apply_af_start_worker_pin(argv, pin.as_ref(), false, is_class_b_off())
             .map_err(|(code, message)| PmToolError::new(code, message))?;
-        let estop_epoch = run.estop_epoch;
+        let estop_epoch = slice.authorized_estop_epoch;
         let pm_host_mode = self.state.current_host_mode();
         let pm_data_dir = self.data_dir.clone();
         let pm_cwd = cwd.clone();
@@ -567,7 +801,7 @@ impl DeskPmBackend {
         let shadow_db = Arc::clone(&self.db);
         let shadow_data_dir = self.data_dir.clone();
         let shadow_host_mode = self.state.current_host_mode();
-        let shadow_project_id = run.project_id.clone();
+        let shadow_project_id = slice.project_id.clone();
         let shadow_cwd = cwd.clone();
         let shadow_explicit_provider =
             crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
@@ -647,7 +881,7 @@ impl DeskPmBackend {
     async fn deliver_message(&self, message: PmMessage) -> Result<PmMessageReceipt, PmToolError> {
         match message.target {
             PmMessageTarget::Session(session_id) => {
-                if session_id == self.session_id {
+                if Some(session_id.as_str()) == self.session_id.as_deref() {
                     return Err(PmToolError::new(
                         "invalid_target",
                         "a PM turn cannot message its own session",
@@ -798,7 +1032,13 @@ impl PmMcpBackend for DeskPmBackend {
         &self,
         run: PmStartRun,
     ) -> BoxBackendFuture<'_, Result<PmStartedRun, PmToolError>> {
-        Box::pin(self.run_af_start(run))
+        Box::pin(async move {
+            let slice = run_db(&self.db, move |db| db.get_pm_swarm_slice(&run.slice_id))
+                .await
+                .map_err(db_error)?
+                .ok_or_else(|| PmToolError::new("slice_not_found", "Claimed slice is missing"))?;
+            self.start_pinned_slice(&slice, &run.prompt).await
+        })
     }
 
     fn admit(&self, request: PmAdmission) -> BoxBackendFuture<'_, PmAdmissionVerdict> {
@@ -877,7 +1117,6 @@ pub struct PmTurnSpec<'a> {
     pub read_budget: SharedReadBudget,
 }
 
-/// Starts `afdesk_pm` for a PM role turn using the grant delivered with that turn; returns `None` for non-PM roles, agy, Class B off, or a turn without a grant.
 pub async fn start_pm_turn_mcp(
     db: &Arc<DeskDb>,
     state: &Arc<Batch3State>,
@@ -891,7 +1130,7 @@ pub async fn start_pm_turn_mcp(
         provider,
         read_budget,
     } = spec;
-    if provider == SupportedProvider::Agy || is_class_b_off() {
+    if !crate::providers::read_only_supported(provider) || is_class_b_off() {
         return None;
     }
     let TurnWake {
@@ -899,10 +1138,10 @@ pub async fn start_pm_turn_mcp(
         user_turn_id,
     } = turn_wake?.clone();
     let target = RoleTarget::from_session(&session.role, session.project_id.as_deref())?;
-    let RoleTarget::Pm(project_id) = &target else {
-        return None;
-    };
-    let project_id = project_id.clone();
+    let project_id = target
+        .project_id()
+        .unwrap_or(GLOBAL_ROLE_PROJECT)
+        .to_owned();
     if grant.target() != &target {
         return None;
     }
@@ -914,7 +1153,7 @@ pub async fn start_pm_turn_mcp(
         project_id.clone(),
         session.id.clone(),
     ));
-    let handle = start_pm_mcp_server(PmMcpTurn {
+    let turn = PmMcpTurn {
         grant,
         session_id: session.id.clone(),
         project_id,
@@ -922,8 +1161,22 @@ pub async fn start_pm_turn_mcp(
         db: Arc::clone(db),
         backend,
         read_budget,
-    })
-    .await
+    };
+    let handle = match target {
+        RoleTarget::Pm(_) => start_pm_mcp_server(turn).await,
+        RoleTarget::Orchestrator => {
+            super::pm_mcp::start_home_mcp_server(
+                turn,
+                crate::routes_batch3::sessions_inbox_orch::EnvRoleWakePort {
+                    db: Arc::clone(db),
+                    state: Arc::clone(state),
+                    realtime: Arc::clone(realtime),
+                    data_dir: data_dir.to_owned(),
+                },
+            )
+            .await
+        }
+    }
     .ok()?;
     if provider == SupportedProvider::Claude {
         let dir = crate::workspace_isolation::ensure_isolated_mcp_tmp_dir().ok()?;

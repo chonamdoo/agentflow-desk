@@ -34,6 +34,7 @@ import {
   useHomeProjectRequestController,
 } from "./home-project-request-controller";
 import { ReadOnlyBadge, RoleBadge } from "./role-badge";
+import { SwarmApproval } from "./swarm-approval";
 
 /** Composer draft key while the role session does not exist yet. */
 export const roleDraftKey = (role: OrchestrationRole, projectId: string | null) =>
@@ -353,6 +354,8 @@ export function RoleChat({
               onConfirmCandidate={homeController.confirmCandidate}
               onDismiss={homeController.dismiss}
             />
+          ) : projectId ? (
+            <SwarmApproval projectId={projectId} updatedAt={session.updatedAt} />
           ) : undefined
         }
         composerExtraOptions={
