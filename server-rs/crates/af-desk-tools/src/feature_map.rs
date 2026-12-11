@@ -10,6 +10,10 @@ use serde::Serialize;
 use crate::feature_map_ledger::{
     LedgerCheckMode, LedgerCheckReport, run_ledger_self_test_probes, verify_feature_map_ledger,
 };
+use crate::feature_map_web_controls::{
+    CANONICAL_FEATURE_MAP, WebControlsReport, audit_web_controls, is_canonical_feature_map,
+    run_web_control_self_test_probes,
+};
 
 pub const ALL_KINDS: [&str; 5] = ["testid", "gpui-id", "ios-id", "android-tag", "api"];
 pub const REQUIRED_NON_EMPTY_KINDS: [&str; 4] = ["testid", "gpui-id", "ios-id", "api"];
@@ -61,6 +65,8 @@ pub struct FeatureMapReport {
     pub missing: Vec<MissingToken>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ledger: Option<LedgerCheckReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_controls: Option<WebControlsReport>,
 }
 
 pub fn is_rust_test_file(rel_posix: &str) -> bool {
@@ -71,11 +77,11 @@ pub fn is_rust_test_file(rel_posix: &str) -> bool {
         || format!("/{rel_posix}").contains("/tests/")
 }
 
-fn is_ident_byte(b: u8) -> bool {
+pub(crate) fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn is_selector_byte(b: u8) -> bool {
+pub(crate) fn is_selector_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-')
 }
 
@@ -91,7 +97,7 @@ fn is_segment_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
 }
 
-fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
+pub(crate) fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
     while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
         pos += 1;
     }
@@ -178,7 +184,7 @@ pub fn strip_rust_cfg_test(source: &str) -> String {
     result
 }
 
-fn walk_files_with_extension(root: &Path, ext: &str) -> Vec<PathBuf> {
+pub(crate) fn walk_files_with_extension(root: &Path, ext: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if !root.is_dir() {
         return out;
@@ -204,7 +210,7 @@ fn walk_files_with_extension(root: &Path, ext: &str) -> Vec<PathBuf> {
     out
 }
 
-fn read_text_lossy(path: &Path) -> String {
+pub(crate) fn read_text_lossy(path: &Path) -> String {
     match fs::read(path) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(_) => String::new(),
@@ -703,6 +709,22 @@ pub fn verify_feature_map_with_options(
     ledger_mode: LedgerCheckMode,
     completion_report_path: Option<&Path>,
 ) -> FeatureMapReport {
+    verify_feature_map_with_base(
+        repo_root,
+        feature_map_path,
+        ledger_mode,
+        completion_report_path,
+        None,
+    )
+}
+
+pub fn verify_feature_map_with_base(
+    repo_root: &Path,
+    feature_map_path: &Path,
+    ledger_mode: LedgerCheckMode,
+    completion_report_path: Option<&Path>,
+    base_ref: Option<&str>,
+) -> FeatureMapReport {
     if !feature_map_path.is_file() {
         return FeatureMapReport {
             ok: false,
@@ -718,6 +740,7 @@ pub fn verify_feature_map_with_options(
             counts: Some(BTreeMap::new()),
             missing: Vec::new(),
             ledger: None,
+            web_controls: None,
         };
     }
 
@@ -738,6 +761,7 @@ pub fn verify_feature_map_with_options(
                 counts: Some(BTreeMap::new()),
                 missing: Vec::new(),
                 ledger: None,
+                web_controls: None,
             };
         }
     };
@@ -808,7 +832,12 @@ pub fn verify_feature_map_with_options(
         (rep.mode == LedgerCheckMode::Block && !rep.violations.is_empty())
             || rep.has_completion_binding_violation()
     });
-    let ok = missing.is_empty() && empty_kinds.is_empty() && !ledger_failed;
+    let web_controls = is_canonical_feature_map(repo_root, feature_map_path).then(|| {
+        let mapped: BTreeSet<String> = unique_by_kind.get("testid").cloned().unwrap_or_default();
+        audit_web_controls(repo_root, &mapped, base_ref)
+    });
+    let web_controls_failed = web_controls.as_ref().is_some_and(|w| !w.ok);
+    let ok = missing.is_empty() && empty_kinds.is_empty() && !ledger_failed && !web_controls_failed;
     FeatureMapReport {
         ok,
         error: None,
@@ -820,15 +849,16 @@ pub fn verify_feature_map_with_options(
         counts: None,
         missing,
         ledger: ledger_report,
+        web_controls,
     }
 }
 
-struct ScopedTempDir {
-    path: PathBuf,
+pub(crate) struct ScopedTempDir {
+    pub(crate) path: PathBuf,
 }
 
 impl ScopedTempDir {
-    fn new(prefix: &str) -> io::Result<Self> {
+    pub(crate) fn new(prefix: &str) -> io::Result<Self> {
         let base = env::temp_dir();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -936,9 +966,17 @@ pub fn run_self_test(
         }
     };
 
+    let web_probe_count = match run_web_control_self_test_probes() {
+        Ok(count) => count,
+        Err(err) => {
+            let _ = writeln!(stderr, "self-test failed: {err}");
+            return 1;
+        }
+    };
+
     let _ = writeln!(
         stdout,
-        "PASS: check-feature-map-selectors self-test verified clean map, {}/{} disable-to-fail drift probes, and {ledger_probe_count}/{ledger_probe_count} ledger probes.",
+        "PASS: check-feature-map-selectors self-test verified clean map, {}/{} disable-to-fail drift probes, {ledger_probe_count}/{ledger_probe_count} ledger probes, and {web_probe_count}/{web_probe_count} web-control probes.",
         SYNTHETIC_DRIFT_PROBES.len(),
         SYNTHETIC_DRIFT_PROBES.len()
     );
@@ -959,6 +997,7 @@ pub struct FeatureMapCliArgs {
     pub self_test: bool,
     pub ledger_mode: LedgerCheckMode,
     pub completion_report: Option<PathBuf>,
+    pub base_ref: Option<String>,
 }
 
 pub fn parse_cli_args(args: &[String]) -> Result<Option<FeatureMapCliArgs>, String> {
@@ -968,6 +1007,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<FeatureMapCliArgs>, Stri
     let mut self_test = false;
     let mut ledger_mode = LedgerCheckMode::Warn;
     let mut completion_report = None;
+    let mut base_ref = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1015,6 +1055,13 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<FeatureMapCliArgs>, Stri
                     .ok_or_else(|| "Missing value for --completion-report".to_string())?;
                 completion_report = Some(PathBuf::from(val));
             }
+            "--base" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --base".to_string())?;
+                base_ref = Some(val.clone());
+            }
             "--self-test" => {
                 self_test = true;
             }
@@ -1035,6 +1082,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<FeatureMapCliArgs>, Stri
         self_test,
         ledger_mode,
         completion_report,
+        base_ref,
     }))
 }
 
@@ -1044,7 +1092,7 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
         Ok(None) => {
             let _ = writeln!(
                 stdout,
-                "Usage: af-feature-map-check [--repo-root <dir>] [--feature-map <file>] [--format text|json] [--ledger-mode warn|block|off] [--completion-report <file>] [--self-test]"
+                "Usage: af-feature-map-check [--repo-root <dir>] [--feature-map <file>] [--format text|json] [--ledger-mode warn|block|off] [--completion-report <file>] [--base <git-ref>] [--self-test]"
             );
             return 0;
         }
@@ -1072,11 +1120,12 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
         return run_self_test(&repo_root, &feature_map_path, stdout, stderr);
     }
 
-    let report = verify_feature_map_with_options(
+    let report = verify_feature_map_with_base(
         &repo_root,
         &feature_map_path,
         parsed.ledger_mode,
         completion_report_path.as_deref(),
+        parsed.base_ref.as_deref(),
     );
     match parsed.format {
         OutputFormat::Json => {
@@ -1155,10 +1204,59 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
                     }
                 }
             }
+            if let Some(web) = &report.web_controls {
+                write_web_controls_text(web, stdout, stderr);
+            }
         }
     }
 
     if report.ok { 0 } else { 1 }
+}
+
+fn write_web_controls_text(
+    web: &WebControlsReport,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) {
+    let summary = format!(
+        "testids={} user_action={} display={} mapped={} unmapped={} baseline={} base_baseline={}",
+        web.total_testids,
+        web.user_action_testids,
+        web.display_testids,
+        web.mapped_user_action_testids,
+        web.unmapped_user_action_testids,
+        web.baseline_count,
+        web.base_baseline_count
+            .map_or_else(|| "-".to_string(), |n| n.to_string())
+    );
+    if web.ok {
+        let _ = writeln!(stdout, "PASS [web-controls]: {summary}");
+        return;
+    }
+    let _ = writeln!(stderr, "FAIL [web-controls]: {summary}");
+    for id in &web.new_unmapped {
+        let _ = writeln!(
+            stderr,
+            "  new unmapped user-action control `{id}`: cite `testid:{id}` in {CANONICAL_FEATURE_MAP}"
+        );
+    }
+    for id in &web.stale_baseline {
+        let _ = writeln!(
+            stderr,
+            "  stale baseline entry `{id}`: remove it from {} (shrink-only)",
+            web.baseline
+        );
+    }
+    for id in &web.grown_baseline {
+        let _ = writeln!(
+            stderr,
+            "  baseline grew with `{id}` against the base ref; {} may only shrink",
+            web.baseline
+        );
+    }
+    for err in &web.errors {
+        let _ = writeln!(stderr, "  error: {err}");
+    }
 }
 
 #[cfg(test)]
