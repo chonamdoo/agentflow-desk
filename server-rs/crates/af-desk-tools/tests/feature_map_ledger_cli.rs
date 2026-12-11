@@ -171,9 +171,21 @@ fn base_map_header() -> &'static str {
     )
 }
 
+fn init_clean_git_repo(repo: &Path) -> (String, String) {
+    run_git(repo, &["init", "-q"]);
+    run_git(repo, &["config", "user.email", "test@example.com"]);
+    run_git(repo, &["config", "user.name", "Test"]);
+    run_git(repo, &["add", "."]);
+    run_git(repo, &["commit", "-q", "-m", "fixture commit"]);
+    let head = run_git(repo, &["rev-parse", "HEAD"]);
+    let tree = run_git(repo, &["rev-parse", "HEAD^{tree}"]);
+    (head, tree)
+}
+
 #[test]
 fn block_mode_passes_clean_ledger_with_passing_report_redlist_and_hidden() {
     let tmp = TempRepo::new("clean-block");
+    let report_holder = TempRepo::new("clean-block-report");
     seed_minimal_repo(&tmp, "disabled");
     let map = format!(
         concat!(
@@ -198,9 +210,12 @@ fn block_mode_passes_clean_ledger_with_passing_report_redlist_and_hidden() {
         base_map_header()
     );
     tmp.write("docs/qa/desk-feature-map.md", &map);
-    let rep = write_completion_report(
-        &tmp,
+    let (head, tree) = init_clean_git_repo(&tmp.path);
+    let rep = write_bound_completion_report(
+        &report_holder,
         "report.json",
+        &head,
+        &tree,
         vec![json!({
             "id": "journey:tests/journeys/regression/x01-sample.journey.json",
             "command": "af-journey-runner run",
@@ -247,6 +262,7 @@ fn block_mode_passes_clean_ledger_with_passing_report_redlist_and_hidden() {
 #[test]
 fn effect_column_violations_warn_exit_0_and_block_exit_1() {
     let tmp = TempRepo::new("effect-violations");
+    let report_holder = TempRepo::new("effect-violations-report");
     seed_minimal_repo(&tmp, "disabled");
     let map = format!(
         concat!(
@@ -262,9 +278,12 @@ fn effect_column_violations_warn_exit_0_and_block_exit_1() {
         base_map_header()
     );
     tmp.write("docs/qa/desk-feature-map.md", &map);
-    let rep = write_completion_report(
-        &tmp,
+    let (head, tree) = init_clean_git_repo(&tmp.path);
+    let rep = write_bound_completion_report(
+        &report_holder,
         "report.json",
+        &head,
+        &tree,
         vec![json!({
             "id": "journey:tests/journeys/regression/x01-sample.journey.json",
             "command": "af-journey-runner run",
@@ -375,6 +394,7 @@ fn missing_completion_report_warns_in_warn_mode_and_fails_in_block_mode() {
 #[test]
 fn hidden_marker_violations_are_detected_across_map_and_server_registry() {
     let tmp = TempRepo::new("hidden-violations");
+    let report_holder = TempRepo::new("hidden-violations-report");
     seed_minimal_repo(&tmp, "available");
     let map = format!(
         concat!(
@@ -399,9 +419,12 @@ fn hidden_marker_violations_are_detected_across_map_and_server_registry() {
         base_map_header()
     );
     tmp.write("docs/qa/desk-feature-map.md", &map);
-    let rep = write_completion_report(
-        &tmp,
+    let (head, tree) = init_clean_git_repo(&tmp.path);
+    let rep = write_bound_completion_report(
+        &report_holder,
         "report.json",
+        &head,
+        &tree,
         vec![json!({
             "id": "journey:tests/journeys/regression/x01-sample.journey.json",
             "command": "af-journey-runner run",
@@ -555,6 +578,7 @@ fn write_bound_completion_report(
 #[test]
 fn r1_stale_completion_report_in_git_repo_is_rejected_and_matching_head_passes() {
     let tmp = TempRepo::new("git-stale-report");
+    let report_holder = TempRepo::new("git-stale-report-out");
     seed_minimal_repo(&tmp, "disabled");
     let map = format!(
         concat!(
@@ -567,13 +591,7 @@ fn r1_stale_completion_report_in_git_repo_is_rejected_and_matching_head_passes()
     );
     tmp.write("docs/qa/desk-feature-map.md", &map);
 
-    run_git(&tmp.path, &["init", "-q"]);
-    run_git(&tmp.path, &["config", "user.email", "test@example.com"]);
-    run_git(&tmp.path, &["config", "user.name", "Test"]);
-    run_git(&tmp.path, &["add", "."]);
-    run_git(&tmp.path, &["commit", "-q", "-m", "commit A"]);
-    let commit_a = run_git(&tmp.path, &["rev-parse", "HEAD"]);
-    let tree_a = run_git(&tmp.path, &["rev-parse", "HEAD^{tree}"]);
+    let (commit_a, tree_a) = init_clean_git_repo(&tmp.path);
 
     let cmds = vec![json!({
         "id": "journey:tests/journeys/regression/x01-sample.journey.json",
@@ -583,7 +601,7 @@ fn r1_stale_completion_report_in_git_repo_is_rejected_and_matching_head_passes()
         "logSha256": "abc"
     })];
     let rep_a = write_bound_completion_report(
-        &tmp,
+        &report_holder,
         "report-a.json",
         &commit_a,
         &tree_a,
@@ -596,8 +614,14 @@ fn r1_stale_completion_report_in_git_repo_is_rejected_and_matching_head_passes()
     run_git(&tmp.path, &["commit", "-q", "-m", "commit B"]);
     let commit_b = run_git(&tmp.path, &["rev-parse", "HEAD"]);
     let tree_b = run_git(&tmp.path, &["rev-parse", "HEAD^{tree}"]);
-    let rep_b =
-        write_bound_completion_report(&tmp, "report-b.json", &commit_b, &tree_b, cmds, vec![]);
+    let rep_b = write_bound_completion_report(
+        &report_holder,
+        "report-b.json",
+        &commit_b,
+        &tree_b,
+        cmds,
+        vec![],
+    );
 
     let stale_out = run_check(&[
         "--repo-root",
@@ -682,9 +706,13 @@ fn r1_redlist_incomplete_outcomes_and_redlist_only_missing_report_fail_block() {
         violation_codes(&no_rep)
     );
 
-    let rep = write_completion_report(
-        &tmp,
+    let report_holder = TempRepo::new("redlist-strict-report");
+    let (head, tree) = init_clean_git_repo(&tmp.path);
+    let rep = write_bound_completion_report(
+        &report_holder,
         "report.json",
+        &head,
+        &tree,
         vec![],
         vec![
             json!({
@@ -755,9 +783,13 @@ fn r1_hidden_tables_fail_closed_on_invalid_status_loose_evidence_and_missing_cap
         base_map_header()
     );
     tmp.write("docs/qa/desk-feature-map.md", &map);
-    let rep = write_completion_report(
-        &tmp,
+    let report_holder = TempRepo::new("hidden-fail-closed-report");
+    let (head, tree) = init_clean_git_repo(&tmp.path);
+    let rep = write_bound_completion_report(
+        &report_holder,
         "report.json",
+        &head,
+        &tree,
         vec![json!({
             "id": "journey:tests/journeys/regression/x01-sample.journey.json",
             "command": "af-journey-runner run",
@@ -865,9 +897,13 @@ fn r1_warn_reports_missing_ledger_table_and_covers_remaining_report_violations()
         base_map_header()
     );
     tmp.write("docs/qa/desk-feature-map.md", &map);
-    let rep = write_completion_report(
-        &tmp,
+    let report_holder = TempRepo::new("warn-missing-table-report");
+    let (head, tree) = init_clean_git_repo(&tmp.path);
+    let rep = write_bound_completion_report(
+        &report_holder,
         "report.json",
+        &head,
+        &tree,
         vec![json!({
             "id": "journey:tests/journeys/regression/x01-sample.journey.json",
             "command": "af-journey-runner run",
@@ -900,7 +936,7 @@ fn r1_warn_reports_missing_ledger_table_and_covers_remaining_report_violations()
         );
     }
 
-    let bad_rep = tmp.write("bad-report.json", "{not json");
+    let bad_rep = report_holder.write("bad-report.json", "{not json");
     let bad_out = run_check(&[
         "--repo-root",
         &tmp.path.display().to_string(),
@@ -918,5 +954,175 @@ fn r1_warn_reports_missing_ledger_table_and_covers_remaining_report_violations()
             .any(|c| c == "invalid_completion_report"),
         "expected invalid_completion_report in {:?}",
         violation_codes(&bad_out)
+    );
+}
+
+#[test]
+fn c2_missing_git_with_completion_report_fails_closed() {
+    let tmp = TempRepo::new("no-git-fail-closed");
+    let report_holder = TempRepo::new("no-git-report-out");
+    seed_minimal_repo(&tmp, "disabled");
+    let map = format!(
+        concat!(
+            "{}## 10. 정책·안전 약속 원장\n\n",
+            "| 기능 | 약속 | 검증 경로 | 상태 | effect |\n",
+            "|---|---|---|---|---|\n",
+            "| X01 샘플 | 단언 | `api:/api/sample` | `pass` | `X01-sample` |\n",
+        ),
+        base_map_header()
+    );
+    tmp.write("docs/qa/desk-feature-map.md", &map);
+    let rep = write_completion_report(
+        &report_holder,
+        "report.json",
+        vec![json!({
+            "id": "journey:tests/journeys/regression/x01-sample.journey.json",
+            "command": "af-journey-runner run",
+            "status": "executed",
+            "exitCode": 0,
+            "logSha256": "abc"
+        })],
+        vec![],
+    );
+
+    let out = run_check(&[
+        "--repo-root",
+        &tmp.path.display().to_string(),
+        "--format",
+        "json",
+        "--ledger-mode",
+        "block",
+        "--completion-report",
+        &rep.display().to_string(),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "non-git repo with --completion-report must fail closed: stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        violation_codes(&out)
+            .iter()
+            .any(|c| c == "stale_completion_report"),
+        "expected stale_completion_report for missing git, got {:?}",
+        violation_codes(&out)
+    );
+}
+
+#[test]
+fn c2_dirty_working_tree_rejects_matching_head_completion_report() {
+    let tmp = TempRepo::new("dirty-tree-reject");
+    let report_holder = TempRepo::new("dirty-tree-report-out");
+    seed_minimal_repo(&tmp, "disabled");
+    let map = format!(
+        concat!(
+            "{}## 10. 정책·안전 약속 원장\n\n",
+            "| 기능 | 약속 | 검증 경로 | 상태 | effect |\n",
+            "|---|---|---|---|---|\n",
+            "| X01 샘플 | 단언 | `api:/api/sample` | `pass` | `X01-sample` |\n",
+        ),
+        base_map_header()
+    );
+    tmp.write("docs/qa/desk-feature-map.md", &map);
+
+    run_git(&tmp.path, &["init", "-q"]);
+    run_git(&tmp.path, &["config", "user.email", "test@example.com"]);
+    run_git(&tmp.path, &["config", "user.name", "Test"]);
+    run_git(&tmp.path, &["add", "."]);
+    run_git(&tmp.path, &["commit", "-q", "-m", "initial clean"]);
+    let head = run_git(&tmp.path, &["rev-parse", "HEAD"]);
+    let tree = run_git(&tmp.path, &["rev-parse", "HEAD^{tree}"]);
+
+    let rep = write_bound_completion_report(
+        &report_holder,
+        "report.json",
+        &head,
+        &tree,
+        vec![json!({
+            "id": "journey:tests/journeys/regression/x01-sample.journey.json",
+            "command": "af-journey-runner run",
+            "status": "executed",
+            "exitCode": 0,
+            "logSha256": "abc"
+        })],
+        vec![],
+    );
+
+    let clean_out = run_check(&[
+        "--repo-root",
+        &tmp.path.display().to_string(),
+        "--format",
+        "json",
+        "--ledger-mode",
+        "block",
+        "--completion-report",
+        &rep.display().to_string(),
+    ]);
+    assert!(
+        clean_out.status.success(),
+        "clean git repo with matching HEAD report must pass: stdout={}",
+        String::from_utf8_lossy(&clean_out.stdout)
+    );
+
+    let untracked = tmp.write("untracked-drift.txt", "dirty\n");
+    let dirty_untracked_out = run_check(&[
+        "--repo-root",
+        &tmp.path.display().to_string(),
+        "--format",
+        "json",
+        "--ledger-mode",
+        "block",
+        "--completion-report",
+        &rep.display().to_string(),
+    ]);
+    assert_eq!(dirty_untracked_out.status.code(), Some(1));
+    assert!(
+        violation_codes(&dirty_untracked_out)
+            .iter()
+            .any(|c| c == "stale_completion_report"),
+        "expected stale_completion_report for untracked file, got {:?}",
+        violation_codes(&dirty_untracked_out)
+    );
+    fs::remove_file(&untracked).expect("remove untracked file");
+
+    tmp.write("docs/qa/desk-feature-map.md", &format!("{map}\n"));
+    let dirty_modified_out = run_check(&[
+        "--repo-root",
+        &tmp.path.display().to_string(),
+        "--format",
+        "json",
+        "--ledger-mode",
+        "block",
+        "--completion-report",
+        &rep.display().to_string(),
+    ]);
+    assert_eq!(dirty_modified_out.status.code(), Some(1));
+    assert!(
+        violation_codes(&dirty_modified_out)
+            .iter()
+            .any(|c| c == "stale_completion_report"),
+        "expected stale_completion_report for modified tracked file, got {:?}",
+        violation_codes(&dirty_modified_out)
+    );
+
+    run_git(&tmp.path, &["add", "docs/qa/desk-feature-map.md"]);
+    let dirty_staged_out = run_check(&[
+        "--repo-root",
+        &tmp.path.display().to_string(),
+        "--format",
+        "json",
+        "--ledger-mode",
+        "block",
+        "--completion-report",
+        &rep.display().to_string(),
+    ]);
+    assert_eq!(dirty_staged_out.status.code(), Some(1));
+    assert!(
+        violation_codes(&dirty_staged_out)
+            .iter()
+            .any(|c| c == "stale_completion_report"),
+        "expected stale_completion_report for staged change, got {:?}",
+        violation_codes(&dirty_staged_out)
     );
 }

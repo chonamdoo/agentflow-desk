@@ -10,6 +10,7 @@ ALLOW_POLICY_UPDATE=0
 STRICT_MODE=0
 PRINT_SSOT=0
 ONLY_STAGE=""
+COMPLETION_REPORT=""
 
 if [ "${CI:-}" = "true" ]; then
   STRICT_MODE=1
@@ -49,8 +50,16 @@ while [ "$#" -gt 0 ]; do
       ONLY_STAGE="$2"
       shift 2
       ;;
+    --completion-report)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "check-adr-ci.sh: --completion-report requires a file path" >&2
+        exit 2
+      fi
+      COMPLETION_REPORT="$2"
+      shift 2
+      ;;
     -h|--help)
-      echo "Usage: bash tools/check-adr-ci.sh [--base <git-ref>] [--allow-legacy-ts] [--allow-policy-update] [--strict] [--print-ssot] [--stage <num|id>]"
+      echo "Usage: bash tools/check-adr-ci.sh [--base <git-ref>] [--allow-legacy-ts] [--allow-policy-update] [--strict] [--print-ssot] [--stage <num|id>] [--completion-report <file>]"
       exit 0
       ;;
     *)
@@ -441,8 +450,52 @@ run_stage_10() {
 
   cargo run --locked --manifest-path "$SERVER_MANIFEST" \
     -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- contract-parity-gate --repo-root "$REPO_ROOT" --base "$BASE_REF"
+
+  local feature_map_report="$COMPLETION_REPORT"
+  local generated_stage10_report=""
+  if [ -z "$feature_map_report" ]; then
+    local can_generate_report=0
+    if [ "$STRICT_MODE" -eq 1 ]; then
+      can_generate_report=1
+    else
+      local dirty_status=""
+      if dirty_status="$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null)" && [ -z "$dirty_status" ]; then
+        can_generate_report=1
+      fi
+    fi
+    if [ "$can_generate_report" -eq 1 ]; then
+      local tmp_base="${TMPDIR:-/tmp}"
+      generated_stage10_report="$(mktemp "${tmp_base%/}/af-stage10-completion-report.XXXXXX")"
+      if ! cargo run --locked --manifest-path "$SERVER_MANIFEST" \
+        -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- completion-report \
+        --repo-root "$REPO_ROOT" --base "$BASE_REF" --out "$generated_stage10_report"; then
+        rm -f "$generated_stage10_report"
+        echo "check-adr-ci.sh: Stage 10 failed (completion-report generation failed)" >&2
+        exit 1
+      fi
+      feature_map_report="$generated_stage10_report"
+    else
+      echo "[stage 10/${TOTAL_STAGES}] working tree is dirty; skipping auto completion-report generation (pass --completion-report <file> or --strict)"
+    fi
+  fi
+
+  local -a feature_map_args=(--repo-root "$REPO_ROOT" --ledger-mode warn)
+  if [ -n "$feature_map_report" ]; then
+    feature_map_args+=(--completion-report "$feature_map_report")
+  fi
+  local feature_map_rc=0
+  set +e
   cargo run --locked --manifest-path "$SERVER_MANIFEST" \
-    -p "$DESK_TOOLS_PKG" --bin af-feature-map-check -- --repo-root "$REPO_ROOT" --ledger-mode warn
+    -p "$DESK_TOOLS_PKG" --bin af-feature-map-check -- "${feature_map_args[@]}"
+  feature_map_rc=$?
+  set -e
+  if [ -n "$generated_stage10_report" ]; then
+    rm -f "$generated_stage10_report"
+  fi
+  if [ "$feature_map_rc" -ne 0 ]; then
+    exit "$feature_map_rc"
+  fi
+
   cargo run --locked --manifest-path "$MODEL_MANIFEST" --bin check_model_drift -- --repo-root "$REPO_ROOT" --strict
 
   local untracked_contracts

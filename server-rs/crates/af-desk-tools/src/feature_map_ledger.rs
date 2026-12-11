@@ -1,12 +1,19 @@
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
+use std::io;
+#[cfg(unix)]
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_protocol::capabilities::CapabilityId;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::completion_report::{CompletionReport, SCHEMA_VERSION as COMPLETION_REPORT_SCHEMA};
 use crate::feature_map::{
@@ -504,25 +511,33 @@ fn collect_server_capability_states(repo_root: &Path) -> Option<BTreeMap<String,
     Some(states)
 }
 
-fn git_rev_parse(repo_root: &Path, rev: &str) -> Result<String, String> {
+fn git_command_output(repo_root: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .arg("rev-parse")
-        .arg(rev)
+        .args(args)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_COMMON_DIR")
         .output()
-        .map_err(|err| format!("failed to run git rev-parse {rev}: {err}"))?;
+        .map_err(|err| format!("failed to run git {}: {err}", args.join(" ")))?;
     if !output.status.success() {
         return Err(format!(
-            "git rev-parse {rev} failed: {}",
+            "git {} failed: {}",
+            args.join(" "),
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn git_rev_parse(repo_root: &Path, rev: &str) -> Result<String, String> {
+    git_command_output(repo_root, &["rev-parse", rev]).map(|out| out.trim().to_string())
+}
+
+fn git_status_porcelain(repo_root: &Path) -> Result<String, String> {
+    git_command_output(repo_root, &["status", "--porcelain"])
 }
 
 fn load_completion_report(path: &Path) -> Result<ParsedCompletionReport, String> {
@@ -679,36 +694,75 @@ pub fn verify_feature_map_ledger(
     let (completion_report, completion_report_loaded) = match completion_report_path {
         Some(path) => match load_completion_report(path) {
             Ok(parsed) => {
-                if repo_root.join(".git").exists() {
-                    match (
-                        git_rev_parse(repo_root, "HEAD"),
-                        git_rev_parse(repo_root, "HEAD^{tree}"),
-                    ) {
-                        (Ok(head_sha), Ok(head_tree_sha)) => {
-                            if parsed.commit_sha != head_sha || parsed.tree_sha != head_tree_sha {
+                match git_rev_parse(repo_root, "--show-toplevel") {
+                    Ok(_) => {
+                        match (
+                            git_rev_parse(repo_root, "HEAD"),
+                            git_rev_parse(repo_root, "HEAD^{tree}"),
+                        ) {
+                            (Ok(head_sha), Ok(head_tree_sha)) => {
+                                if parsed.commit_sha != head_sha || parsed.tree_sha != head_tree_sha
+                                {
+                                    push_violation(
+                                        &mut violations,
+                                        "stale_completion_report",
+                                        1,
+                                        "completion-report",
+                                        format!(
+                                            "completion report commit/tree ({}/{}) does not match repo HEAD ({head_sha}/{head_tree_sha})",
+                                            parsed.commit_sha, parsed.tree_sha
+                                        ),
+                                    );
+                                }
+                            }
+                            (Err(err), _) | (_, Err(err)) => {
                                 push_violation(
                                     &mut violations,
                                     "stale_completion_report",
                                     1,
                                     "completion-report",
                                     format!(
-                                        "completion report commit/tree ({}/{}) does not match repo HEAD ({head_sha}/{head_tree_sha})",
-                                        parsed.commit_sha, parsed.tree_sha
+                                        "unable to verify completion report against git HEAD: {err}"
                                     ),
                                 );
                             }
                         }
-                        (Err(err), _) | (_, Err(err)) => {
-                            push_violation(
-                                &mut violations,
-                                "stale_completion_report",
-                                1,
-                                "completion-report",
-                                format!(
-                                    "unable to verify completion report against git HEAD: {err}"
-                                ),
-                            );
+                        match git_status_porcelain(repo_root) {
+                            Ok(status) => {
+                                if !status.trim().is_empty() {
+                                    let sample = status.lines().next().unwrap_or("").trim();
+                                    push_violation(
+                                        &mut violations,
+                                        "stale_completion_report",
+                                        1,
+                                        "completion-report",
+                                        format!(
+                                            "working tree is dirty; completion report cannot be verified against uncommitted changes ({sample})"
+                                        ),
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                push_violation(
+                                    &mut violations,
+                                    "stale_completion_report",
+                                    1,
+                                    "completion-report",
+                                    format!("unable to verify git working tree cleanliness: {err}"),
+                                );
+                            }
                         }
+                    }
+                    Err(err) => {
+                        push_violation(
+                            &mut violations,
+                            "stale_completion_report",
+                            1,
+                            "completion-report",
+                            format!(
+                                "completion report requires a git repository (git rev-parse --show-toplevel failed): {err}"
+                            ),
+                        );
                     }
                 }
                 (Some(parsed), true)
@@ -1328,18 +1382,64 @@ pub fn verify_feature_map_ledger(
     }
 }
 
+fn generate_unpredictable_token(attempt: u64) -> String {
+    let mut hasher = Sha256::new();
+    #[cfg(unix)]
+    {
+        let mut os_bytes = [0u8; 16];
+        if let Ok(mut urandom) = fs::File::open("/dev/urandom")
+            && urandom.read_exact(&mut os_bytes).is_ok()
+        {
+            hasher.update(os_bytes);
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SELF_TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let rand_a = RandomState::new().build_hasher().finish();
+    let rand_b = RandomState::new().build_hasher().finish();
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    hasher.update(attempt.to_le_bytes());
+    hasher.update(rand_a.to_le_bytes());
+    hasher.update(rand_b.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
 struct SelfTestTempDir {
     path: PathBuf,
 }
 
 impl SelfTestTempDir {
     fn new() -> Result<Self, String> {
-        let id = SELF_TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("af-ledger-selftest-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path)
-            .map_err(|err| format!("failed to create ledger self-test temp dir: {err}"))?;
-        Ok(Self { path })
+        let base = env::temp_dir();
+        for attempt in 0..64u64 {
+            let token = generate_unpredictable_token(attempt);
+            let path = base.join(format!("af-ledger-selftest-{token}"));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(format!("failed to create ledger self-test temp dir: {err}"));
+                }
+            }
+        }
+        Err("failed to allocate unique ledger self-test temp dir".to_string())
     }
 
     fn write(&self, rel: &str, body: &str) -> Result<PathBuf, String> {
@@ -1360,8 +1460,58 @@ impl Drop for SelfTestTempDir {
     }
 }
 
-pub fn run_ledger_self_test_probes() -> Result<usize, String> {
-    let tmp = SelfTestTempDir::new()?;
+fn build_probe_completion_report_json(commit_sha: &str, tree_sha: &str) -> String {
+    serde_json::json!({
+        "schemaVersion": COMPLETION_REPORT_SCHEMA,
+        "commitSha": commit_sha,
+        "treeSha": tree_sha,
+        "baseRef": "origin/main",
+        "baseSha": commit_sha,
+        "environment": {
+            "os": env::consts::OS,
+            "arch": env::consts::ARCH,
+            "rustcVersion": "rustc 1.94.1",
+            "runnerBin": "af-journey-runner",
+            "serverBin": "af-desk-server",
+            "runnerBinSha256": null,
+            "serverBinSha256": null
+        },
+        "runnerBinOverride": null,
+        "serverBinOverride": null,
+        "ciUnrunTestsPendingLines": 0,
+        "policyModelOutputSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "redlistCount": 0,
+        "normalizationRules": [],
+        "commands": [
+            {
+                "id": "journey:tests/journeys/regression/x01-probe.journey.json",
+                "command": "af-journey-runner run",
+                "status": "executed",
+                "exitCode": 0,
+                "logSha256": "abc"
+            }
+        ],
+        "redlist": [],
+        "summary": {
+            "commandsTotal": 1,
+            "commandsPassed": 1,
+            "commandsFailed": 0,
+            "commandsNotRun": 0,
+            "journeysTotal": 1,
+            "journeysPassed": 1,
+            "journeysFailed": 0,
+            "journeysNotRun": 0,
+            "redlistCount": 0,
+            "redlistStillRed": 0,
+            "redlistUnexpectedPass": 0,
+            "redlistHarnessError": 0,
+            "redlistNotRun": 0
+        }
+    })
+    .to_string()
+}
+
+fn seed_self_test_probe_repo(tmp: &SelfTestTempDir) -> Result<(), String> {
     tmp.write("app/apps/web/src/App.tsx", r#"<div data-testid="probe" />"#)?;
     tmp.write(
         "experiments/desk-gpui/crates/desk-gpui/src/view.rs",
@@ -1387,6 +1537,12 @@ pub fn run_ledger_self_test_probes() -> Result<usize, String> {
         "tests/journeys/regression/x01-probe.journey.json",
         r#"{"id":"X01-probe","steps":[]}"#,
     )?;
+    Ok(())
+}
+
+pub fn run_ledger_self_test_probes() -> Result<usize, String> {
+    let tmp = SelfTestTempDir::new()?;
+    seed_self_test_probe_repo(&tmp)?;
 
     let header = concat!(
         "# Feature Map\n\n",
@@ -1468,5 +1624,133 @@ pub fn run_ledger_self_test_probes() -> Result<usize, String> {
             ));
         }
     }
-    Ok(probes.len())
+
+    let report_dir = SelfTestTempDir::new()?;
+    let valid_map_body = format!(
+        "{header}## 10. 정책·안전 약속 원장\n\n| 기능 | 약속 | 검증 경로 | 상태 | effect |\n|---|---|---|---|---|\n| P7 | 단언 | `api:/api/health` | `pass` | `X01-probe` |\n"
+    );
+    let non_git_map = tmp.write("probe-non-git.md", &valid_map_body)?;
+    let dummy_report = report_dir.write(
+        "non-git-report.json",
+        &build_probe_completion_report_json(
+            "0000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000",
+        ),
+    )?;
+    let non_git_report = verify_feature_map_with_options(
+        &tmp.path,
+        &non_git_map,
+        LedgerCheckMode::Block,
+        Some(&dummy_report),
+    );
+    let non_git_blocked = !non_git_report.ok
+        && non_git_report.ledger.as_ref().is_some_and(|l| {
+            l.violations
+                .iter()
+                .any(|v| v.code == "stale_completion_report")
+        });
+    if !non_git_blocked {
+        return Err(format!(
+            "ledger self-test probe 'missing_git_for_completion_report' did not trigger 'stale_completion_report' (got: {:?})",
+            non_git_report.ledger
+        ));
+    }
+
+    let git_tmp = SelfTestTempDir::new()?;
+    seed_self_test_probe_repo(&git_tmp)?;
+    let git_map = git_tmp.write("docs/qa/desk-feature-map.md", &valid_map_body)?;
+    git_command_output(&git_tmp.path, &["init", "-q"])?;
+    git_command_output(
+        &git_tmp.path,
+        &["config", "user.email", "probe@example.com"],
+    )?;
+    git_command_output(&git_tmp.path, &["config", "user.name", "Probe"])?;
+    git_command_output(&git_tmp.path, &["add", "."])?;
+    git_command_output(&git_tmp.path, &["commit", "-q", "-m", "probe init"])?;
+    let head_sha = git_rev_parse(&git_tmp.path, "HEAD")?;
+    let tree_sha = git_rev_parse(&git_tmp.path, "HEAD^{tree}")?;
+    let bound_report = report_dir.write(
+        "bound-report.json",
+        &build_probe_completion_report_json(&head_sha, &tree_sha),
+    )?;
+    let clean_git_check = verify_feature_map_with_options(
+        &git_tmp.path,
+        &git_map,
+        LedgerCheckMode::Block,
+        Some(&bound_report),
+    );
+    if !clean_git_check.ok {
+        return Err(format!(
+            "ledger self-test clean git baseline unexpectedly failed: {:?}",
+            clean_git_check
+        ));
+    }
+    git_tmp.write("uncommitted-drift.txt", "dirty\n")?;
+    let dirty_git_check = verify_feature_map_with_options(
+        &git_tmp.path,
+        &git_map,
+        LedgerCheckMode::Block,
+        Some(&bound_report),
+    );
+    let dirty_blocked = !dirty_git_check.ok
+        && dirty_git_check.ledger.as_ref().is_some_and(|l| {
+            l.violations
+                .iter()
+                .any(|v| v.code == "stale_completion_report")
+        });
+    if !dirty_blocked {
+        return Err(format!(
+            "ledger self-test probe 'dirty_tree_for_completion_report' did not trigger 'stale_completion_report' (got: {:?})",
+            dirty_git_check.ledger
+        ));
+    }
+
+    Ok(probes.len() + 2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SelfTestTempDir;
+    use std::fs;
+
+    #[test]
+    fn self_test_temp_dir_is_unpredictable_unique_and_private() {
+        let first = SelfTestTempDir::new().expect("first temp dir");
+        let second = SelfTestTempDir::new().expect("second temp dir");
+        assert_ne!(first.path, second.path);
+        assert!(first.path.is_dir());
+        assert!(second.path.is_dir());
+
+        let name = first
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("utf8 dir name");
+        let predictable_prefix = format!("af-ledger-selftest-{}-", std::process::id());
+        if let Some(rest) = name.strip_prefix(&predictable_prefix) {
+            assert!(
+                !rest.bytes().all(|b| b.is_ascii_digit()),
+                "self-test temp dir name must not be predictable pid+counter: {name}"
+            );
+        }
+        assert!(
+            name.len() >= "af-ledger-selftest-".len() + 16,
+            "self-test temp dir name must carry sufficient random suffix: {name}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&first.path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "temp dir mode must be 0o700, got {mode:o}");
+        }
+
+        let first_path = first.path.clone();
+        drop(first);
+        assert!(!first_path.exists());
+    }
 }

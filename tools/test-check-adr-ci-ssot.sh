@@ -325,6 +325,9 @@ case "$cmd" in
       *" contract-parity-gate "*)
         [ "${MOCK_FAIL_STAGE:-}" = "10_parity" ] && exit 42
         ;;
+      *" completion-report "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "10_completion_report" ] && exit 42
+        ;;
       *" --bin af-feature-map-check "*)
         [ "${MOCK_FAIL_STAGE:-}" = "10_feature_map" ] && exit 42
         ;;
@@ -388,6 +391,12 @@ for a in "$@"; do
       ;;
     rev-parse)
       [ "${MOCK_FAIL_STAGE:-}" = "9_badref" ] && exit 1
+      exit 0
+      ;;
+    status)
+      if [ "${MOCK_DIRTY_TREE:-0}" = "1" ]; then
+        echo " M docs/qa/desk-feature-map.md"
+      fi
       exit 0
       ;;
     ls-files)
@@ -485,7 +494,6 @@ for shell_bin in bash /bin/bash; do
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-db --test pm_swarm_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-tamper-verdict" \
     "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- contract-parity-gate --repo-root $POS_BOX --base main" \
-    "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-feature-map-check -- --repo-root $POS_BOX --ledger-mode warn" \
     "cargo:run --locked --manifest-path $POS_BOX/design/model/Cargo.toml --bin check_model_drift -- --repo-root $POS_BOX --strict" \
     "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- gen-ts-contracts --out $POS_BOX/app/apps/web/src/generated/contracts --check" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --test g1_wiring_gate" \
@@ -512,7 +520,65 @@ for shell_bin in bash /bin/bash; do
     cat "$POS_LOG" >&2
     exit 1
   fi
+
+  STAGE10_REPORT_LINE="$(grep -F "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- completion-report --repo-root $POS_BOX --base main --out " "$POS_LOG" || true)"
+  if [ -z "$STAGE10_REPORT_LINE" ]; then
+    echo "FAIL ($shell_bin): Stage 10 did not generate completion-report" >&2
+    cat "$POS_LOG" >&2
+    exit 1
+  fi
+  STAGE10_REPORT_PATH="${STAGE10_REPORT_LINE##*--out }"
+  if [ -z "$STAGE10_REPORT_PATH" ]; then
+    echo "FAIL ($shell_bin): Stage 10 completion-report --out path was empty" >&2
+    cat "$POS_LOG" >&2
+    exit 1
+  fi
+  EXPECTED_FEATURE_MAP_CALL="cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-feature-map-check -- --repo-root $POS_BOX --ledger-mode warn --completion-report $STAGE10_REPORT_PATH"
+  if ! grep -Fqx "$EXPECTED_FEATURE_MAP_CALL" "$POS_LOG"; then
+    echo "FAIL ($shell_bin): Stage 10 did not pass generated --completion-report to af-feature-map-check: expected '$EXPECTED_FEATURE_MAP_CALL'" >&2
+    cat "$POS_LOG" >&2
+    exit 1
+  fi
 done
+
+EXPLICIT_REPORT_LOG="$TMP_DIR/explicit-report.log"
+: > "$EXPLICIT_REPORT_LOG"
+EXPLICIT_REPORT_FILE="$TMP_DIR/precomputed-report.json"
+printf '{}\n' > "$EXPLICIT_REPORT_FILE"
+PATH="$POS_BOX/bin:/usr/bin:/bin" \
+  CI=true \
+  MOCK_LOG="$EXPLICIT_REPORT_LOG" \
+  env -u CARGO_TARGET_DIR \
+  /bin/bash "$POS_BOX/tools/check-adr-ci.sh" --base main --stage 10 --completion-report "$EXPLICIT_REPORT_FILE" >/dev/null
+if grep -Fq " completion-report " "$EXPLICIT_REPORT_LOG"; then
+  echo "FAIL: Stage 10 regenerated completion-report when --completion-report was explicitly supplied" >&2
+  cat "$EXPLICIT_REPORT_LOG" >&2
+  exit 1
+fi
+if ! grep -Fqx "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-feature-map-check -- --repo-root $POS_BOX --ledger-mode warn --completion-report $EXPLICIT_REPORT_FILE" "$EXPLICIT_REPORT_LOG"; then
+  echo "FAIL: Stage 10 did not forward explicit --completion-report path to af-feature-map-check" >&2
+  cat "$EXPLICIT_REPORT_LOG" >&2
+  exit 1
+fi
+
+DIRTY_LOCAL_LOG="$TMP_DIR/dirty-local.log"
+: > "$DIRTY_LOCAL_LOG"
+PATH="$POS_BOX/bin:/usr/bin:/bin" \
+  CI=false \
+  MOCK_DIRTY_TREE=1 \
+  MOCK_LOG="$DIRTY_LOCAL_LOG" \
+  env -u CARGO_TARGET_DIR \
+  /bin/bash "$POS_BOX/tools/check-adr-ci.sh" --base main --stage 10 >/dev/null
+if grep -Fq " completion-report " "$DIRTY_LOCAL_LOG"; then
+  echo "FAIL: non-strict local dirty tree should skip auto completion-report generation" >&2
+  cat "$DIRTY_LOCAL_LOG" >&2
+  exit 1
+fi
+if ! grep -Fqx "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-feature-map-check -- --repo-root $POS_BOX --ledger-mode warn" "$DIRTY_LOCAL_LOG"; then
+  echo "FAIL: non-strict local dirty tree did not still run af-feature-map-check in warn mode" >&2
+  cat "$DIRTY_LOCAL_LOG" >&2
+  exit 1
+fi
 
 REPORT_ONLY_LOG="$TMP_DIR/report-only.log"
 : > "$REPORT_ONLY_LOG"
@@ -724,6 +790,7 @@ assert_fails "neg_stage_10_protocol" "$MUT_BOX" "10_protocol" "10" "11" "[stage 
 assert_fails "neg_stage_10_desk_db" "$MUT_BOX" "10_desk_db" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_tamper" "$MUT_BOX" "10_tamper" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_parity" "$MUT_BOX" "10_parity" "10" "11" "[stage 10/12]" --base main
+assert_fails "neg_stage_10_completion_report" "$MUT_BOX" "10_completion_report" "10" "11" "completion-report generation failed" --base main
 assert_fails "neg_stage_10_feature_map" "$MUT_BOX" "10_feature_map" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_drift" "$MUT_BOX" "10_drift" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_python" "$MUT_BOX" "10_py" "10" "11" "tracked Python files found" --base main
@@ -736,4 +803,4 @@ assert_fails "neg_stage_12_redlist_pass" "$MUT_BOX" "12_redlist_pass" "12" "" "r
 assert_fails "neg_stage_12_redlist_harness" "$MUT_BOX" "12_redlist_harness" "12" "" "red-list harness error" --base main
 assert_fails "neg_stage_12_regression_fail" "$MUT_BOX" "12_regression" "12" "" "regression journey floor failure" --base main
 
-echo "check-adr-ci-ssot-test PASS: parity=12/12 positive=ok negative_controls=${NEG_COUNT}/71"
+echo "check-adr-ci-ssot-test PASS: parity=12/12 positive=ok negative_controls=${NEG_COUNT}/72"
