@@ -993,6 +993,11 @@ fn append_claude_allowed_tools(args: &mut Vec<String>, extra_tools: &[String]) {
     }
 }
 
+pub(crate) fn format_claude_mcp_allowed_tool(server_name: &str, tool_name: &str) -> String {
+    let normalized_tool = tool_name.replace('.', "_");
+    format!("mcp__{server_name}__{normalized_tool}")
+}
+
 pub(crate) fn append_claude_mcp_attachment(
     args: &mut Vec<String>,
     config_path: &Path,
@@ -1003,7 +1008,7 @@ pub(crate) fn append_claude_mcp_attachment(
     args.push(config_path.display().to_string());
     let mcp_tools: Vec<String> = allowed_tool_names
         .iter()
-        .map(|tool| format!("mcp__{server_name}__{tool}"))
+        .map(|tool| format_claude_mcp_allowed_tool(server_name, tool))
         .collect();
     append_claude_allowed_tools(args, &mcp_tools);
 }

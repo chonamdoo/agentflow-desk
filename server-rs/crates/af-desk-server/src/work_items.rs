@@ -1379,9 +1379,7 @@ fn reject_unknown_mcp_work_item_keys(tool: &str, args: &Value) -> Result<bool, D
                 if !MCP_UPSERT_BATCH_ITEM_ALLOWED_KEYS.contains(&key.as_str()) {
                     return Err(DbError::InvalidInput {
                         code: "unknown_mcp_argument",
-                        message: format!(
-                            "Unknown argument 'items[{idx}].{key}' for tool '{tool}'"
-                        ),
+                        message: format!("Unknown argument 'items[{idx}].{key}' for tool '{tool}'"),
                     });
                 }
             }
@@ -1407,8 +1405,7 @@ async fn reject_undeclared_evidence_ref_preserving_policy(
         {
             return DbError::Forbidden {
                 code: ERR_MCP_TERMINAL_STATUS_LOCKED,
-                message: "Agent MCP calls cannot reopen or mutate a terminal work item"
-                    .to_string(),
+                message: "Agent MCP calls cannot reopen or mutate a terminal work item".to_string(),
             };
         }
     }
@@ -1478,12 +1475,14 @@ pub async fn execute_mcp_work_items_tool(
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                return Some(Err(
-                    reject_undeclared_evidence_ref_preserving_policy(
-                        tool, sid.as_str(), target_id, args, db,
-                    )
-                    .await,
-                ));
+                return Some(Err(reject_undeclared_evidence_ref_preserving_policy(
+                    tool,
+                    sid.as_str(),
+                    target_id,
+                    args,
+                    db,
+                )
+                .await));
             }
             let payload = match parse_upsert_work_items_payload(args) {
                 Ok(parsed) => parsed,
@@ -1559,16 +1558,14 @@ pub async fn execute_mcp_work_items_tool(
                 Err(err) => return Some(Err(err)),
             };
             if has_undeclared_evidence_ref {
-                return Some(Err(
-                    reject_undeclared_evidence_ref_preserving_policy(
-                        tool,
-                        sid.as_str(),
-                        Some(item_id.as_str()),
-                        args,
-                        db,
-                    )
-                    .await,
-                ));
+                return Some(Err(reject_undeclared_evidence_ref_preserving_policy(
+                    tool,
+                    sid.as_str(),
+                    Some(item_id.as_str()),
+                    args,
+                    db,
+                )
+                .await));
             }
             let mut input = match parse_transition_work_item_input(args) {
                 Ok(inp) => inp,
@@ -1991,8 +1988,9 @@ mod tests {
 
         for desc in &descriptors {
             let name = desc["name"].as_str().unwrap_or("unknown");
-            crate::mcp_contract::validate_codemode_tool_descriptor(desc, name)
-                .unwrap_or_else(|err| panic!("work_items descriptor {name} failed contract: {err}"));
+            crate::mcp_contract::validate_codemode_tool_descriptor(desc, name).unwrap_or_else(
+                |err| panic!("work_items descriptor {name} failed contract: {err}"),
+            );
         }
         let list = descriptors
             .iter()
@@ -2123,7 +2121,11 @@ mod tests {
             .position(|a| a == "--allowedTools")
             .expect("claude allowedTools");
         for tool in super::SESSION_WORK_ITEMS_MCP_TOOLS {
-            let expected = format!("mcp__{}__{tool}", super::SESSION_WORK_ITEMS_MCP_SERVER_NAME);
+            let expected = format!(
+                "mcp__{}__{}",
+                super::SESSION_WORK_ITEMS_MCP_SERVER_NAME,
+                tool.replace('.', "_")
+            );
             assert!(claude_spec.args[allowed_idx + 1].contains(&expected));
         }
 

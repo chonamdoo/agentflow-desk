@@ -1724,7 +1724,7 @@ fn session_work_items_mcp_respects_no_tools_and_unattended_reject_across_provide
                         .spawn_spec()
                         .args
                         .iter()
-                        .any(|a| a.contains("mcp__afdesk_work_items__desk.session.work_items.list"))
+                        .any(|a| a.contains("mcp__afdesk_work_items__desk_session_work_items_list"))
                 );
             }
             SupportedProvider::Codex => {
@@ -1744,6 +1744,85 @@ fn session_work_items_mcp_respects_no_tools_and_unattended_reject_across_provide
             },
         }
     }
+}
+
+#[test]
+fn claude_readonly_session_work_items_allowed_tools_use_underscores() {
+    let empty_instructions = TurnInstructions::compose(
+        None,
+        EffectiveInstructions::load(Path::new("/nonexistent-conformance"), None),
+    );
+    let env = AccountRuntimeEnv::default();
+    let attachment = SessionWorkItemsMcpAttachment {
+        url: "http://127.0.0.1:4317/mcp".to_string(),
+        token: "conformance-wi-ro-token".to_string(),
+        server_name: af_desk_server::work_items::SESSION_WORK_ITEMS_MCP_SERVER_NAME.to_string(),
+        token_env_var: af_desk_server::work_items::SESSION_WORK_ITEMS_TOKEN_ENV_VAR.to_string(),
+        allowed_tool_names: af_desk_server::work_items::SESSION_WORK_ITEMS_MCP_TOOLS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        mcp_config_path: Some(PathBuf::from("/tmp/afdesk-work-items-claude-ro-test.json")),
+    };
+    let attended_readonly = ResolvedPermission::from_parts(
+        ToolProfile::ReadOnlyExplorer,
+        TurnPermissionPolicy::ReadOnly,
+        false,
+    );
+    let transport = SupportedProvider::Claude.launch(&TurnRequest {
+        prompt: "readonly work items check",
+        resume_token: None,
+        model: None,
+        effort: None,
+        instructions: &empty_instructions,
+        handoff_context: None,
+        permission: attended_readonly,
+        isolation: IsolationScope::Session,
+        account_env: &env,
+        routing: None,
+        readonly_mcp: None,
+        session_work_items_mcp: Some(attachment),
+        skill_mcp: None,
+        external_mcp: None,
+        attachments: &[],
+        extra_readable_dirs: &[],
+        cwd: None,
+    });
+    let args = &transport.spawn_spec().args;
+    assert!(
+        args.windows(2)
+            .any(|w| w[0] == "--permission-mode" && w[1] == "dontAsk"),
+        "readonly claude session must keep --permission-mode dontAsk: {args:?}"
+    );
+    let allowed_idx = args
+        .iter()
+        .position(|a| a == "--allowedTools")
+        .expect("claude readonly session must pass --allowedTools");
+    let entries: Vec<&str> = args[allowed_idx + 1]
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    for expected in [
+        "mcp__afdesk_work_items__desk_session_work_items_list",
+        "mcp__afdesk_work_items__desk_session_work_items_upsert",
+        "mcp__afdesk_work_items__desk_session_work_items_transition",
+    ] {
+        assert!(
+            entries.contains(&expected),
+            "expected {expected} in --allowedTools, got {entries:?}"
+        );
+    }
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry.starts_with("mcp__afdesk_work_items__desk.")),
+        "dotted work_items names must not remain in --allowedTools: {entries:?}"
+    );
+    assert!(
+        !entries.contains(&"mcp__afdesk_work_items"),
+        "server-wide wildcard must not be granted for afdesk_work_items: {entries:?}"
+    );
 }
 
 #[test]
