@@ -252,7 +252,7 @@ fn gardener_run_done_line(run_id: &str) -> String {
 }
 
 fn build_fake_af_script(
-    state_file: &Path,
+    first_project_poll: &Path,
     argv_log: &Path,
     af_run_id: &str,
     branch: &str,
@@ -277,22 +277,6 @@ case "$cmd" in
     exit 0
     ;;
   status)
-    count=0
-    if [ -f "{state}" ]; then
-      count=$(cat "{state}")
-    fi
-    count=$((count + 1))
-    printf '%s' "$count" > "{state}"
-    if [ "$count" -eq 1 ]; then
-      first_proj=""
-      first_prev=""
-      for a in "$@"; do
-        if [ "$first_prev" = "--project" ]; then first_proj="$a"; fi
-        first_prev="$a"
-      done
-      printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"{run_id}","desired":"live","card_state":"WORKING","waiting_on":"none"}}]}}\n' "$first_proj"
-      exit 0
-    fi
     proj=""
     prev=""
     mode=board
@@ -310,6 +294,14 @@ case "$cmd" in
         printf '%s\n' '{run_done}'
         ;;
       *)
+        if [ -z "$proj" ]; then
+          printf '%s\n' '{{"schema":"af-board/1","global":{{}},"projects":[]}}'
+          exit 0
+        fi
+        if mkdir "{state}" 2>/dev/null; then
+          printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"{run_id}","desired":"live","card_state":"WORKING","waiting_on":"none"}}]}}\n' "$proj"
+          exit 0
+        fi
         printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"{run_id}","desired":"done","card_state":"DONE","branch":"{branch}","worktree":"{worktree}"}}]}}\n' "$proj"
         ;;
     esac
@@ -322,7 +314,7 @@ case "$cmd" in
 esac
 "#,
         log = argv_log.display(),
-        state = state_file.display(),
+        state = first_project_poll.display(),
         run_id = af_run_id,
         branch = branch,
         worktree = worktree,
@@ -547,11 +539,11 @@ async fn codebase_gardener_owner_approved_delegate_af_records_delegation_and_com
 {
     let fixture = GardenerFixture::start("delegate-af").await;
     let repo_dir = fixture.create_git_repo("gardener-delegate-repo");
-    let state_file = fixture.root.join("af-poll-gardener.count");
+    let first_project_poll = fixture.root.join("first-project-poll");
     let argv_log = fixture.root.join("af-argv.log");
     let wt_path = fixture.root.join("wt-gardener-101");
     fixture.install_fake_af(&build_fake_af_script(
-        &state_file,
+        &first_project_poll,
         &argv_log,
         "af-run-gardener-101",
         "af/af-run-gardener-101",
