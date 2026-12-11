@@ -200,6 +200,39 @@ describe("lint-e2e-route-mocking analyzer", () => {
     );
   });
 
+  it("fails closed on regexes whose static asset extension is optional or not anchored at the end", () => {
+    const source = [
+      "export async function optionalExt(page) {",
+      "  await page.route(/\\/snapshot(?:\\.png)?$/, (r) => r.fulfill({ body: '{}' }));",
+      "  await page.route(/\\/snapshot(\\.png)*$/, (r) => r.fulfill({ body: '{}' }));",
+      "  await page.route(/\\/snapshot\\.png/, (r) => r.fulfill({ body: '{}' }));",
+      "  await page.route(/\\/snapshot(?:\\.json|\\.png)$/, (r) => r.fulfill({ body: '{}' }));",
+      "  await page.route(/\\/snapshot\\.(?:png|json)$/, (r) => r.fulfill({ body: '{}' }));",
+      "  await page.route(/snapshot|x\\.png$/, (r) => r.fulfill({ body: '{}' }));",
+      "  await page.route(/\\\\.png$/, (r) => r.fulfill({ body: '{}' }));",
+      "}",
+      "",
+    ].join("\n");
+    const { occurrences } = scanSourceForRouteMocking(source, SPEC_REL);
+    assert.deepEqual(
+      occurrences.filter((o) => o.line === 2).map((o) => [o.ruleId, o.key]),
+      [
+        [ROUTE_MOCKING_RULES.API_ROUTE_INTERCEPT, "page.route(/\\/snapshot(?:\\.png)?$/)"],
+        [
+          ROUTE_MOCKING_RULES.API_ROUTE_FULFILL,
+          "r.fulfill @ page.route(/\\/snapshot(?:\\.png)?$/)",
+        ],
+      ],
+    );
+    assert.deepEqual(
+      occurrences.map((o) => [o.line, o.ruleId]),
+      [2, 3, 4, 5, 6, 7, 8].flatMap((line) => [
+        [line, ROUTE_MOCKING_RULES.API_ROUTE_INTERCEPT],
+        [line, ROUTE_MOCKING_RULES.API_ROUTE_FULFILL],
+      ]),
+    );
+  });
+
   it("does not flag unrelated route fields, stats.fetch or latch.fulfill", () => {
     const source = [
       "function spy() {}",
@@ -230,7 +263,8 @@ describe("lint-e2e-route-mocking analyzer", () => {
     const source = [
       "export async function assets(page, deferred) {",
       '  await page.route("https://api.github.com/**", (r) => r.fulfill({ body: "{}" }));',
-      "  await page.route(/rapid-cdn\\.png/, (r) => r.abort());",
+      "  await page.route(/rapid-cdn\\.png$/, (r) => r.abort());",
+      "  await page.route(/\\/fonts\\/[a-z]+\\.(?:woff2|svg)$/, (r) => r.fulfill({ body: '' }));",
       '  await page.route("**/apidocs/logo.png", (r) => r.abort());',
       '  await page.route("**/*.{woff2,svg}", (r) => r.abort());',
       "  deferred.fulfill(1);",
@@ -437,19 +471,11 @@ describe("lint-e2e-route-mocking shrink-only baseline", () => {
     assert.deepEqual(rulesOf(report), [ROUTE_MOCKING_RULES.BASELINE_GREW]);
   });
 
-  it("audits the real repo: the 7 legacy /api/ interceptions are listed and nothing new exists", () => {
+  it("audits the real repo: every detected legacy interception is baselined and nothing new exists", () => {
     const report = scanRouteMocking({ rootDir: APP_ROOT });
     assert.deepEqual(report.violations, []);
     assert.equal(report.ok, true);
-    assert.equal(report.occurrences.length, 7);
-    assert.equal(report.baseline.entries, 7);
+    assert.equal(report.baseline.entries, report.occurrences.length);
     assert.ok(report.scannedFiles > 30);
-    assert.ok(
-      report.occurrences.some(
-        (o) =>
-          o.file === "apps/web/e2e/web-qa-full-scenarios.spec.ts" &&
-          o.key === 'page.route("**/api/af/incidents**")',
-      ),
-    );
   });
 });

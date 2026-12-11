@@ -97,8 +97,9 @@ const EXPR_WRAPPERS = new Set([
 ]);
 const API_SEGMENT_IN_GLOB = /\/api(?:[/*?{]|$)/i;
 const API_WORD_IN_REGEX = /(?:^|[^a-z])api(?:[^a-z]|$)/i;
-const STATIC_EXT_IN_REGEX = new RegExp(
-  `\\\\\\.(?:${[...STATIC_EXTENSIONS].join("|")})(?![a-z0-9])`,
+const STATIC_EXT_ALTERNATIVES = [...STATIC_EXTENSIONS].join("|");
+const STATIC_EXT_TAIL_IN_REGEX = new RegExp(
+  `(\\\\+)\\.(?:(?:${STATIC_EXT_ALTERNATIVES})|\\(\\?:(?:${STATIC_EXT_ALTERNATIVES})(?:\\|(?:${STATIC_EXT_ALTERNATIVES}))*\\))\\$$`,
   "i",
 );
 const KEY_MAX_CHARS = 160;
@@ -296,8 +297,10 @@ function globTargetsApi(glob) {
 }
 
 function regexTargetsApi(pattern) {
-  if (API_WORD_IN_REGEX.test(pattern) || pattern.includes("|")) return true;
-  return !STATIC_EXT_IN_REGEX.test(pattern);
+  if (API_WORD_IN_REGEX.test(pattern)) return true;
+  const tail = STATIC_EXT_TAIL_IN_REGEX.exec(pattern);
+  if (!tail || tail[1].length % 2 === 0) return true;
+  return pattern.slice(0, tail.index).includes("|");
 }
 
 function classifyRouteCall(node, constStrings) {
