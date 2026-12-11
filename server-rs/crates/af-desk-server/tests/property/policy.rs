@@ -34,19 +34,22 @@ fn property_p01_policy_matrix() {
         (0..16).flat_map(move |stop| {
             (0..2).flat_map(move |disabled| {
                 (0..5).flat_map(move |grant| {
-                    (0..4).map(move |cap| [kind, stop, disabled, grant, cap * 341, 0])
+                    (0..4).map(move |cap| [kind, stop, disabled, grant, cap * 341, 0, 0])
                 })
             })
         })
     });
     runner::check(
         "P-01",
-        finite.chain(
-            (0..1024).flat_map(|caps| (0..2).map(move |blackbox| [0, 0, 0, 4, caps, blackbox])),
-        ),
-        [10, 16, 2, 5, 1024, 2],
+        finite
+            .chain(
+                (0..1024)
+                    .flat_map(|caps| (0..2).map(move |blackbox| [0, 0, 0, 4, caps, blackbox, 0])),
+            )
+            .chain((0..8).map(|selection| [0, 0, 0, 4, 1023, 0, selection])),
+        [10, 16, 2, 5, 1024, 2, 8],
         2048,
-        |[kind, stops, disabled, grant, caps, blackbox]| {
+        |[kind, stops, disabled, grant, caps, blackbox, selection]| {
             let mut autonomy = autonomy_input_for_kind(
                 kinds[kind as usize],
                 &json!({}),
@@ -59,21 +62,36 @@ fn property_p01_policy_matrix() {
             autonomy.parent_cap = cap(2);
             autonomy.shape_cap = cap(3);
             autonomy.unattended_cap = cap(4);
+            let requested = if selection & 1 == 0 {
+                "requested"
+            } else {
+                "disallowed"
+            };
+            let ready = selection & 2 == 0;
+            let switch = selection & 4 != 0;
             let target = ModelResolutionInput {
                 provider: "codex".into(),
-                requested_model: Some("requested".into()),
+                requested_model: Some(requested.into()),
                 default_model: Some("fallback".into()),
                 requested_account: AccountCandidate {
                     account: "account".into(),
-                    ready: true,
+                    ready,
                 },
-                backup_switch_enabled: false,
-                backup_accounts: vec![],
-                allowlist: vec![AllowlistEntry {
-                    provider: "codex".into(),
-                    model: "requested".into(),
-                    account: "account".into(),
+                backup_switch_enabled: switch,
+                backup_accounts: vec![AccountCandidate {
+                    account: "backup".into(),
+                    ready: true,
                 }],
+                allowlist: ["requested", "fallback"]
+                    .into_iter()
+                    .flat_map(|model| {
+                        ["account", "backup"].map(|account| AllowlistEntry {
+                            provider: "codex".into(),
+                            model: model.into(),
+                            account: account.into(),
+                        })
+                    })
+                    .collect(),
             };
             let input = PolicyInput {
                 stop: StopInput {
@@ -102,6 +120,15 @@ fn property_p01_policy_matrix() {
                 {
                     return Err(format!("stop or rejection advanced: {decision:?}"));
                 }
+            } else if requested == "disallowed" || (!ready && !switch) {
+                let reason = if requested == "disallowed" {
+                    PolicyDenyReason::ModelNotAllowed
+                } else {
+                    PolicyDenyReason::AccountUnavailable
+                };
+                if decision != PolicyDecision::Deny(reason) {
+                    return Err(format!("unexpected model resolution: {decision:?}"));
+                }
             } else {
                 let mut expected = cap(0).min(cap(1)).min(cap(2)).min(cap(3));
                 if !autonomy.attended {
@@ -120,9 +147,9 @@ fn property_p01_policy_matrix() {
                         ..
                     } if autonomy == expected
                         && resolved.provider == "codex"
-                        && resolved.model == "requested"
-                        && resolved.account == "account"
-                        && !resolved.used_backup => {}
+                        && resolved.model == requested
+                        && resolved.account == if ready { "account" } else { "backup" }
+                        && resolved.used_backup != ready => {}
                     _ => {
                         return Err(format!(
                             "expected {expected:?} and the requested model, got {decision:?}"
@@ -202,6 +229,49 @@ fn property_p04_binding_provenance() {
             return Err(format!(
                 "binding {binding}, actor {actor_id}, state {state}, events {events:?}"
             ));
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn property_p03_allowed_tools() {
+    use af_desk_server::providers::{
+        ExternalMcpAttachment, ExternalMcpServer, ExternalMcpTransport,
+    };
+    runner::check("P-03", (0..70).map(|n| [n]), [128], 16, |[n]| {
+        let tool = "x".repeat(n as usize);
+        let server = ExternalMcpServer {
+            install_id: "ext".into(),
+            server_name: "ext".into(),
+            display_name: "ext".into(),
+            risk_tier: "read_only".into(),
+            discovered_tool_names: vec![
+                "a.b".into(),
+                "a_b".into(),
+                "safe.read".into(),
+                tool.clone(),
+            ],
+            transport: ExternalMcpTransport::Stdio {
+                command: "fixture".into(),
+                args: vec![],
+                env: Default::default(),
+                secret_env_keys: vec![],
+                cwd: None,
+            },
+        };
+        let actual = ExternalMcpAttachment {
+            servers: vec![server],
+            mcp_config_path: None,
+        }
+        .claude_bot_allowed_tools();
+        let mut expected = vec!["mcp__ext__safe_read".to_owned()];
+        let qualified = format!("mcp__ext__{tool}");
+        if !tool.is_empty() && qualified.len() <= 64 {
+            expected.push(qualified);
+        }
+        if actual != expected {
+            return Err(format!("expected {expected:?}, got {actual:?}"));
         }
         Ok(())
     });

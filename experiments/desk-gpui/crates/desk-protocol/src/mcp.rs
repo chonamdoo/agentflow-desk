@@ -70,9 +70,9 @@ pub fn mcp_tool_name(server_name: &str, tool_name: &str) -> String {
     }
     let digest = sha256_hex(qualified.as_bytes());
     let server = &prefix[5..prefix.len() - 2];
-    let server = &server[..server.len().min(24)];
+    let server = server[..server.len().min(24)].trim_end_matches('_');
     let tool_budget = 64 - "mcp____".len() - server.len() - 17;
-    let tool = &tool[..tool.len().min(tool_budget)];
+    let tool = tool[..tool.len().min(tool_budget)].trim_end_matches('_');
     format!("mcp__{server}__{tool}_{}", &digest[..16])
 }
 

@@ -1,13 +1,43 @@
 #[path = "../../../../../tests/property/runner.rs"]
 mod runner;
+#[path = "../../../../../tests/property/temp_dir.rs"]
+mod temp_dir;
 
 use super::*;
 
+struct PropertyServer<'a> {
+    runtime: &'a tokio::runtime::Runtime,
+    server: Option<RunningServer>,
+}
+
+impl<'a> PropertyServer<'a> {
+    fn new(runtime: &'a tokio::runtime::Runtime, server: RunningServer) -> Self {
+        Self {
+            runtime,
+            server: Some(server),
+        }
+    }
+
+    fn port(&self) -> u16 {
+        self.server.as_ref().unwrap().port()
+    }
+}
+
+impl Drop for PropertyServer<'_> {
+    fn drop(&mut self) {
+        if let Some(server) = self.server.take() {
+            self.runtime.block_on(server.shutdown());
+        }
+    }
+}
+
 #[test]
 fn property_p02_config_files() {
+    let guard = temp_dir::TempDirGuard::new("paths");
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let root = unique_temp_dir("property-paths");
-    let (srv, repo) = rt.block_on(spawn_parity_server(&root, None));
+    let root = guard.path();
+    let (srv, repo) = rt.block_on(spawn_parity_server(root, None));
+    let srv = PropertyServer::new(&rt, srv);
     let port = srv.port();
     let (status, response) = rt.block_on(http_req(
         port,
@@ -24,64 +54,82 @@ fn property_p02_config_files() {
         symlink(repo.join(format!("dir{i}")), repo.join(format!("link{i}"))).unwrap();
     }
     fs::create_dir_all(repo.join("nested")).unwrap();
-    let finite =
-        (0..5).flat_map(|dir| (0..4).flat_map(move |form| (0..5).map(move |op| [dir, form, op])));
-    runner::check("P-02", finite, [5, 4, 5], 12, |[dir, form, op]| {
-        let name = names[dir as usize];
-        let target = repo.join(name).join("notes.md");
-        fs::write(&target, b"before").unwrap();
-        let rel = match form {
-            0 => format!("{name}/notes.md"),
-            1 => format!("dir{dir}/notes.md"),
-            2 => format!("link{dir}/notes.md"),
-            _ => format!("nested/../{name}/notes.md"),
-        };
-        let endpoint = if op < 2 {
-            "/api/files"
-        } else {
-            "/api/agent-config/file"
-        };
-        let method = match op {
-            0 | 2 => Method::GET,
-            1 | 3 => Method::PUT,
-            _ => Method::DELETE,
-        };
-        let (uri, body) = if method == Method::PUT {
-            (
-                endpoint.to_owned(),
-                Some(json!({"root":"project","projectId":pid,"path":rel,"content":"after"})),
-            )
-        } else {
-            (
-                format!("{endpoint}?root=project&projectId={pid}&path={rel}"),
-                None,
-            )
-        };
-        let (status, response) = rt.block_on(http_req(port, method.clone(), &uri, body));
-        let bytes = fs::read(&target).ok();
-        if dir != 4 {
-            if status != StatusCode::FORBIDDEN
-                || response["error"]["code"] != "forbidden_file"
-                || bytes.as_deref() != Some(b"before")
-            {
-                return Err(format!("{method} {rel}: {status}, {response}"));
-            }
-        } else if status.is_success() || form == 0 {
-            let expected = match method {
-                Method::PUT => Some(b"after".as_slice()),
-                Method::DELETE => None,
-                _ => Some(b"before".as_slice()),
+    let filenames = [
+        "notes.md",
+        ".env",
+        "secrets.json",
+        "auth.json",
+        "id_rsa",
+        "key.pem",
+    ];
+    let finite = (0..5)
+        .flat_map(|dir| (0..4).flat_map(move |form| (0..5).map(move |op| [dir, form, op, 0])))
+        .chain((1..filenames.len() as u64).flat_map(|file| {
+            (0..4).flat_map(move |form| (0..5).map(move |op| [4, form, op, file]))
+        }));
+    runner::check(
+        "P-02",
+        finite,
+        [5, 4, 5, filenames.len() as u64],
+        12,
+        |[dir, form, op, file]| {
+            let name = names[dir as usize];
+            let filename = filenames[file as usize];
+            let target = repo.join(name).join(filename);
+            fs::write(&target, b"before").unwrap();
+            let rel = match form {
+                0 => format!("{name}/{filename}"),
+                1 => format!("dir{dir}/{filename}"),
+                2 => format!("link{dir}/{filename}"),
+                _ => format!("nested/../{name}/{filename}"),
             };
-            if !status.is_success() || bytes.as_deref() != expected {
-                return Err(format!("ordinary {method} {rel}: {status}, {response}"));
+            let endpoint = if op < 2 {
+                "/api/files"
+            } else {
+                "/api/agent-config/file"
+            };
+            let method = match op {
+                0 | 2 => Method::GET,
+                1 | 3 => Method::PUT,
+                _ => Method::DELETE,
+            };
+            let (uri, body) = if method == Method::PUT {
+                (
+                    endpoint.to_owned(),
+                    Some(json!({"root":"project","projectId":pid,"path":rel,"content":"after"})),
+                )
+            } else {
+                (
+                    format!("{endpoint}?root=project&projectId={pid}&path={rel}"),
+                    None,
+                )
+            };
+            let (status, response) = rt.block_on(http_req(port, method.clone(), &uri, body));
+            let bytes = fs::read(&target).ok();
+            if dir != 4 || file != 0 {
+                if status != StatusCode::FORBIDDEN
+                    || response["error"]["code"] != "forbidden_file"
+                    || bytes.as_deref() != Some(b"before")
+                {
+                    return Err(format!("{method} {rel}: {status}, {response}"));
+                }
+            } else if status.is_success() || form == 0 {
+                let expected = match method {
+                    Method::PUT => Some(b"after".as_slice()),
+                    Method::DELETE => None,
+                    _ => Some(b"before".as_slice()),
+                };
+                if !status.is_success() || bytes.as_deref() != expected {
+                    return Err(format!("ordinary {method} {rel}: {status}, {response}"));
+                }
+            } else if !status.is_client_error() || bytes.as_deref() != Some(b"before") {
+                return Err(format!(
+                    "ordinary path rejection changed disk: {method} {rel}, {status}"
+                ));
             }
-        } else if !status.is_client_error() || bytes.as_deref() != Some(b"before") {
-            return Err(format!(
-                "ordinary path rejection changed disk: {method} {rel}, {status}"
-            ));
-        }
-        Ok(())
-    });
+            Ok(())
+        },
+    );
     runner::check("P-02", [[0], [1]], [65535], 4, |[n]| {
         let content = format!("project instructions {n}");
         let body =
@@ -109,8 +157,6 @@ fn property_p02_config_files() {
         }
         Ok(())
     });
-    rt.block_on(srv.shutdown());
-    fs::remove_dir_all(root).unwrap();
 }
 
 async fn provider_trace(
@@ -166,9 +212,11 @@ async fn provider_trace(
 
 #[test]
 fn property_p04_provider_commands() {
+    let guard = temp_dir::TempDirGuard::new("provider-parity");
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let root = unique_temp_dir("property-provider-parity");
-    let (srv, _) = rt.block_on(spawn_parity_server(&root, None));
+    let root = guard.path();
+    let (srv, _) = rt.block_on(spawn_parity_server(root, None));
+    let srv = PropertyServer::new(&rt, srv);
     let port = srv.port();
     let db = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).unwrap();
     runner::check(
@@ -186,15 +234,14 @@ fn property_p04_provider_commands() {
             Ok(())
         },
     );
-    rt.block_on(srv.shutdown());
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn property_p05_settings_faults() {
+    let guard = temp_dir::TempDirGuard::new("settings-faults");
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let root = unique_temp_dir("property-settings-faults");
-    let srv = rt.block_on(spawn_test_server(&root, None));
+    let root = guard.path();
+    let srv = PropertyServer::new(&rt, rt.block_on(spawn_test_server(root, None)));
     let data = root.join("data");
     let settings = data.join("settings.json");
     let db = DeskDb::open(&data.join("agentflow.db"), Some(&migrations_dir())).unwrap();
@@ -244,6 +291,4 @@ fn property_p05_settings_faults() {
         }
         Ok(())
     });
-    rt.block_on(srv.shutdown());
-    fs::remove_dir_all(root).unwrap();
 }

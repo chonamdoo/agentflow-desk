@@ -49,7 +49,11 @@ fn p03_qualified_names() {
             if old.len() <= 64 && old != full {
                 return Err(format!("previous name {old} changed to {full}"));
             }
-            if !(1..=64).contains(&full.len()) || !full.bytes().all(valid) {
+            if !(1..=64).contains(&full.len())
+                || full.contains("___")
+                || full.matches("__").count() != 2
+                || !full.bytes().all(valid)
+            {
                 return Err(format!("assembled name {full:?}"));
             }
             if full == mcp_tool_name(&server, &format!("{tool}z")) {

@@ -11,9 +11,9 @@ use super::runner;
 
 #[test]
 fn property_p07_cache_generations() {
+    let guard = super::temp_dir::TempDirGuard::new("cache");
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let root = std::env::temp_dir().join(format!("af-property-cache-{}", std::process::id()));
-    fs::create_dir(&root).unwrap();
+    let root = guard.path();
     let bin = root.join("bin");
     fs::create_dir(&bin).unwrap();
     let home = root.join("home");
@@ -51,7 +51,7 @@ fi
         )),
         Some(Duration::from_secs(600)),
     );
-    rt.block_on(cache.get_status(&root, false, false));
+    rt.block_on(cache.get_status(root, false, false));
     let hits = || {
         providers.map(|id| {
             fs::read_to_string(bin.join(format!("{id}.hits")))
@@ -75,7 +75,7 @@ fi
         }
         let probed = rt.block_on(async {
             let task_cache = Arc::clone(&cache);
-            let dir = root.clone();
+            let dir = root.to_path_buf();
             let probe =
                 tokio::spawn(async move { task_cache.get_status(&dir, false, false).await });
             let observed = tokio::time::timeout(Duration::from_secs(3), async {
@@ -95,7 +95,7 @@ fi
         }
         assert!(probed, "probe did not reach the synchronization point");
         let mid = hits();
-        rt.block_on(cache.get_status(&root, false, false));
+        rt.block_on(cache.get_status(root, false, false));
         let after = hits();
         for i in 0..providers.len() {
             if (mid[i] > before[i]) != (mask & (1 << i) != 0)
@@ -106,7 +106,6 @@ fi
         }
         Ok(())
     });
-    fs::remove_dir_all(root).unwrap();
 }
 
 fn git_tree(path: &Path) -> Vec<(String, Vec<u8>)> {
@@ -125,7 +124,8 @@ fn git_tree(path: &Path) -> Vec<(String, Vec<u8>)> {
 
 #[test]
 fn property_p07_git_environment() {
-    let root = std::env::temp_dir().join(format!("af-property-git-{}", std::process::id()));
+    let guard = super::temp_dir::TempDirGuard::new("git");
+    let root = guard.path();
     let outer = root.join("outer");
     let inner = root.join("inner");
     fs::create_dir_all(&outer).unwrap();
@@ -200,5 +200,4 @@ fn property_p07_git_environment() {
             Ok(())
         },
     );
-    fs::remove_dir_all(root).unwrap();
 }

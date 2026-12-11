@@ -103,6 +103,7 @@ fn property_p10_repository_readers() {
     let fixtures: Vec<_> = fs::read_dir(gallery.join("fixtures"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("rs"))
         .filter(|path| path.file_stem().unwrap() != "mod")
         .collect::<BTreeSet<_>>()
         .into_iter()

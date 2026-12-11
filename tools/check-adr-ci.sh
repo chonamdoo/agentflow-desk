@@ -189,10 +189,9 @@ STAGE10_CARGO_TEST_SPECS=(
   "$POLICY_PKG|"
   "$PROTOCOL_PKG|"
   "af-desk-db|--test pm_swarm_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs --test provider_allowlist_seed --test property_storage"
-  "$DESK_SERVER_PKG|--test property_suite --test provider_conformance"
   "af-tamper-verdict|"
   "af-arch-lint|--test execution_sites_policy_matrix"
-  "$DESK_SERVER_PKG|--test room_runner_e2e --test triangulation_e2e --test qa_codemode_mcp_e2e"
+  "$DESK_SERVER_PKG|--test room_runner_e2e --test triangulation_e2e --test qa_codemode_mcp_e2e --test property_suite"
 )
 
 G1_SERVER_PKGS_SUMMARY="$(join_by '+' ${G1_SERVER_PKGS[@]+"${G1_SERVER_PKGS[@]}"})"
@@ -231,6 +230,7 @@ build_ci_test_args() {
     read -r -a flag_arr <<< "$extra_flags"
     ci_test_run "$SERVER_MANIFEST_REL" "$pkg" ${flag_arr[@]+"${flag_arr[@]}"}
   done
+  ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" --test provider_conformance -- property_routes::
   ci_test_run "$GPUI_MANIFEST_REL" "$DESK_PROTOCOL_PKG" --test property_client
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${STAGE11_SERVER_TEST_ARGS[@]}"
   ci_test_run "$GPUI_MANIFEST_REL" "$DESK_PROTOCOL_PKG" "${STAGE11_GPUI_TEST_ARGS[@]}"
@@ -457,9 +457,16 @@ run_stage_10() {
     fi
   done
 
+  cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --test provider_conformance -- property_routes:: || return 1
   cargo test --locked --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" --test property_client || return 1
   pnpm --dir "$REPO_ROOT/app/apps/web" exec vitest run test/property-client.test.ts || return 1
-  AFDESK_SERVER_BIN="$(resolve_server_target_dir)/debug/$DESK_SERVER_PKG" \
+  cargo build --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --bin "$DESK_SERVER_PKG" || return 1
+  local desk_server_bin="$(resolve_server_target_dir)/debug/$DESK_SERVER_PKG"
+  if [ ! -x "$desk_server_bin" ]; then
+    echo "check-adr-ci.sh: Stage 10 failed (missing executable $desk_server_bin)" >&2
+    return 1
+  fi
+  AFDESK_SERVER_BIN="$desk_server_bin" \
     pnpm --dir "$REPO_ROOT/app/apps/web" exec tsx e2e/property-marketplace.journey.ts || return 1
 
   if ! cargo run --locked --manifest-path "$SERVER_MANIFEST" \

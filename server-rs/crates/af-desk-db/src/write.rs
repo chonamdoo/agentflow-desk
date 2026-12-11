@@ -4758,13 +4758,16 @@ pub fn normalize_mcp_catalog_entry_effective_surface(entry: &Value) -> Value {
     let mutating_actions = obj
         .get("defaultActionClasses")
         .and_then(Value::as_array)
-        .is_some_and(|classes| {
-            classes.iter().any(|class| {
-                !matches!(
-                    class.as_str(),
-                    Some("read_local" | "read_remote" | "read_remote_verified" | "browser_read")
-                )
-            })
+        .is_none_or(|classes| {
+            classes.is_empty()
+                || classes.iter().any(|class| {
+                    !matches!(
+                        class.as_str(),
+                        Some(
+                            "read_local" | "read_remote" | "read_remote_verified" | "browser_read"
+                        )
+                    )
+                })
         });
     let tier = if mutating_filesystem || mutating_actions {
         "mutating_requires_approval"

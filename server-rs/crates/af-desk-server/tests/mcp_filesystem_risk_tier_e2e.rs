@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "../../../../tests/property/legacy_mcp_db.rs"]
+mod legacy_mcp_db;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -62,7 +65,10 @@ struct TestServer {
 
 impl TestServer {
     async fn start(label: &str) -> Self {
-        let root_dir = temp_dir(label);
+        Self::start_at(label, temp_dir(label)).await
+    }
+
+    async fn start_at(label: &str, root_dir: PathBuf) -> Self {
         let data_dir = root_dir.join("data");
         let lock_dir = root_dir.join("lock");
         fs::create_dir_all(&data_dir).expect("mkdir data");
@@ -496,17 +502,23 @@ async fn legacy_read_only_filesystem_install_records_migrate_idempotently_on_db_
     let root = temp_dir("db-migrate");
     let data_dir = root.join("data");
     fs::create_dir_all(&data_dir).expect("mkdir data");
-    let db_path = data_dir.join("desk.sqlite");
+    let db_path = data_dir.join("agentflow.db");
     let migrations_dir = af_desk_db::test_support::migrations_dir();
 
     {
-        let db = DeskDb::open(&db_path, Some(&migrations_dir)).expect("open db 1");
+        let db = legacy_mcp_db::open(&db_path);
         let fs_spec = r#"{"type":"stdio","command":"npx","args":["-y","@modelcontextprotocol/server-filesystem@2025.3.28","/tmp"]}"#;
         let pg_spec = r#"{"type":"stdio","command":"npx","args":["-y","@modelcontextprotocol/server-postgres@2025.1.14","postgres://localhost/db"]}"#;
         let rows = [
             ("filesystem", "filesystem", "filesystem", fs_spec),
             ("fs-renamed", "filesystem", "fs-renamed", fs_spec),
             ("custom-fs-pkg", "custom", "custom-fs-pkg", fs_spec),
+            (
+                "old-remote",
+                "remote",
+                "old-remote",
+                r#"{"type":"stdio","command":"fixture","args":[]}"#,
+            ),
             ("pg-ro", "postgres", "pg-ro", pg_spec),
         ];
         db.with_conn(|conn| {
@@ -533,11 +545,18 @@ async fn legacy_read_only_filesystem_install_records_migrate_idempotently_on_db_
         .expect("seed legacy read_only rows");
     }
 
+    let srv = TestServer::start_at("db-migrate", root.clone()).await;
     let first_snapshot: BTreeMap<String, (String, i64)> = {
-        let db = DeskDb::open(&db_path, Some(&migrations_dir)).expect("open db 2");
-        let installs = db.list_mcp_installs().expect("list after migration 1");
+        let (status, response) = srv
+            .send(Method::GET, "/api/mcp-marketplace/installs", None)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let installs = response["installs"]
+            .as_array()
+            .expect("list after migration");
+
         let mut map = BTreeMap::new();
-        for inst in &installs {
+        for inst in installs {
             let id = inst["installId"].as_str().expect("installId").to_string();
             let tier = inst["riskTier"].as_str().expect("riskTier").to_string();
             let updated_at = inst["updatedAt"].as_i64().expect("updatedAt");
@@ -548,7 +567,8 @@ async fn legacy_read_only_filesystem_install_records_migrate_idempotently_on_db_
         assert_eq!(map["custom-fs-pkg"].0, "mutating_requires_approval");
         assert_eq!(map["pg-ro"].0, "read_only");
 
-        let db_arc = Arc::new(db);
+        assert_eq!(map["old-remote"].0, "mutating_requires_approval");
+        let db_arc = Arc::clone(srv.state.db.as_ref().unwrap());
         let narrowed_perm = narrowed_supervised_permission(&db_arc);
         let codex_supervised_perm = owner_interactive_supervised_permission(&db_arc);
         let runtime_cases = [
@@ -627,7 +647,7 @@ async fn legacy_read_only_filesystem_install_records_migrate_idempotently_on_db_
         "re-running migration on reopen must be idempotent without rewriting rows"
     );
 
-    let _ = fs::remove_dir_all(&root);
+    srv.shutdown();
 }
 
 #[tokio::test]

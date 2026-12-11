@@ -1,5 +1,9 @@
+#[path = "../../../../tests/property/legacy_mcp_db.rs"]
+mod legacy_mcp_db;
 #[path = "../../../../tests/property/runner.rs"]
 mod runner;
+#[path = "../../../../tests/property/temp_dir.rs"]
+mod temp_dir;
 
 use std::fs;
 use std::io::Read;
@@ -142,15 +146,15 @@ fn p06_qa_lease_evidence() {
 
 #[test]
 fn p06_projection_recovery() {
-    let dir = std::env::temp_dir().join(format!("af-property-projection-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
-    let writer = ProjectionWriter::for_data_dir(&dir);
+    let guard = temp_dir::TempDirGuard::new("projection");
+    let dir = guard.path();
+    let writer = ProjectionWriter::for_data_dir(dir);
     let board = json!({"schema":"af-board/1","projects":[]}).to_string();
     let path = writer.db_path();
 
     let finite = (0..4).flat_map(|table| (0..8).map(move |mask| [table, mask]));
     runner::check("P-06", finite, [4, 8], 4, |[table, mask]| {
-        for entry in fs::read_dir(&dir).unwrap() {
+        for entry in fs::read_dir(dir).unwrap() {
             fs::remove_file(entry.unwrap().path()).unwrap();
         }
         writer.apply_snapshot_json(&board).unwrap();
@@ -235,7 +239,6 @@ fn p06_projection_recovery() {
         }
         Ok(())
     });
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -336,4 +339,99 @@ fn p03_external_descriptor_actions() {
             Ok(())
         },
     );
+}
+
+#[test]
+fn p03_action_class_evidence() {
+    let declarations = [
+        None,
+        Some(Value::Null),
+        Some(json!([])),
+        Some(json!("read_local")),
+        Some(json!([null])),
+        Some(json!(["unknown"])),
+    ];
+    runner::check(
+        "P-03",
+        (0..declarations.len() as u64).map(|i| [i]),
+        [declarations.len() as u64],
+        0,
+        |[i]| {
+            let mut entry = json!({"id":"remote", "riskTier":"read_only"});
+            if let Some(classes) = &declarations[i as usize] {
+                entry["defaultActionClasses"] = classes.clone();
+            }
+            let actual = normalize_mcp_catalog_entry_effective_surface(&entry);
+            if actual["riskTier"] != "mutating_requires_approval" {
+                return Err(format!(
+                    "unverified declaration retained read access: {entry}"
+                ));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn p03_legacy_install_tiers_after_reopen() {
+    let dir = temp_dir::TempDirGuard::new("legacy-installs");
+    let path = dir.path().join("desk.db");
+    let migrations = af_desk_db::test_support::migrations_dir();
+    let legacy = legacy_mcp_db::open(&path);
+    for (id, tier) in [
+        ("old-read", "read_only"),
+        ("old-write", "mutating_requires_approval"),
+    ] {
+        legacy
+            .upsert_mcp_install(&json!({"installId":id,"catalogId":"remote","riskTier":tier}))
+            .unwrap();
+        assert_eq!(legacy.get_mcp_install(id).unwrap()["riskTier"], tier);
+    }
+    let postgres = json!({"type":"stdio","command":"npx","args":["-y","@modelcontextprotocol/server-postgres@2025.1.14","postgresql://localhost/db"]});
+    for (id, spec) in [
+        ("builtin-postgres", postgres.clone()),
+        (
+            "unverified-postgres",
+            json!({"type":"stdio","command":"other"}),
+        ),
+        ("extra-env", {
+            let mut modified = postgres;
+            modified["env"] = json!({"EXTRA":"value"});
+            modified
+        }),
+    ] {
+        legacy.upsert_mcp_install(&json!({"installId":id,"catalogId":"postgres","riskTier":"read_only","specWithoutSecrets":spec})).unwrap();
+    }
+    drop(legacy);
+    let upgraded = DeskDb::open(&path, Some(&migrations)).unwrap();
+    upgraded
+        .upsert_mcp_install(
+            &json!({"installId":"new-read","catalogId":"remote","riskTier":"read_only"}),
+        )
+        .unwrap();
+    drop(upgraded);
+    let reopened = DeskDb::open(&path, Some(&migrations)).unwrap();
+    runner::check("P-03", (0..6).map(|i| [i]), [6], 0, |[i]| {
+        let id = [
+            "old-read",
+            "old-write",
+            "new-read",
+            "builtin-postgres",
+            "unverified-postgres",
+            "extra-env",
+        ][i as usize];
+        let expected = if matches!(i, 2 | 3) {
+            "read_only"
+        } else {
+            "mutating_requires_approval"
+        };
+        let row = reopened.get_mcp_install(id).unwrap();
+        if row["riskTier"] != expected {
+            return Err(format!(
+                "{id}: expected {expected}, got {}",
+                row["riskTier"]
+            ));
+        }
+        Ok(())
+    });
 }

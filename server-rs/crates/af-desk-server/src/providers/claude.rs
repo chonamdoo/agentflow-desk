@@ -994,9 +994,25 @@ fn append_claude_allowed_tools(args: &mut Vec<String>, extra_tools: &[String]) {
     }
 }
 
-pub(crate) fn format_claude_mcp_allowed_tool(server_name: &str, tool_name: &str) -> String {
-    let normalized_tool = tool_name.replace('.', "_");
-    format!("mcp__{server_name}__{normalized_tool}")
+pub(crate) fn claude_mcp_allowed_tools(server_name: &str, tool_names: &[String]) -> Vec<String> {
+    let mut counts = HashMap::new();
+    let mut candidates = Vec::new();
+    for tool in tool_names {
+        let normalized = tool.replace('.', "_");
+        let qualified = format!("mcp__{server_name}__{normalized}");
+        if qualified.len() > 64
+            || normalized.is_empty()
+            || !normalized
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        {
+            continue;
+        }
+        *counts.entry(qualified.clone()).or_insert(0usize) += 1;
+        candidates.push(qualified);
+    }
+    candidates.retain(|name| counts[name] == 1);
+    candidates
 }
 
 pub(crate) fn attach_room_routing(
@@ -1011,10 +1027,7 @@ pub(crate) fn attach_room_routing(
     spawn
         .args
         .extend(["--mcp-config".to_owned(), config.to_string()]);
-    let tools = names
-        .iter()
-        .map(|name| format_claude_mcp_allowed_tool("afdesk", name))
-        .collect::<Vec<_>>();
+    let tools = claude_mcp_allowed_tools("afdesk", names);
     append_claude_allowed_tools(&mut spawn.args, &tools);
 }
 
@@ -1026,10 +1039,7 @@ pub(crate) fn append_claude_mcp_attachment(
 ) {
     args.push("--mcp-config".to_string());
     args.push(config_path.display().to_string());
-    let mcp_tools: Vec<String> = allowed_tool_names
-        .iter()
-        .map(|tool| format_claude_mcp_allowed_tool(server_name, tool))
-        .collect();
+    let mcp_tools = claude_mcp_allowed_tools(server_name, allowed_tool_names);
     append_claude_allowed_tools(args, &mcp_tools);
 }
 
