@@ -3401,6 +3401,7 @@ fn qa_artifact_too_large_response(
 
 fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
     ProbeCtx::new(Some(&*state.computer_use))
+        .with_data_dir(state.data_dir.as_deref())
         .with_qa_browser(state.qa_browser.as_deref())
         .with_live_browser(state.live_browser.as_deref())
 }
@@ -3660,6 +3661,7 @@ async fn dispatch_authenticated(
             }
         }
         let batch1_ctx = Batch1Context {
+            grant: crate::policy_shadow::elevation_grant_for_actor(&actor),
             db,
             af_attach: Some(state.af_attach_read_view()),
             data_dir,

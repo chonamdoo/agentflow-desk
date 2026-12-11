@@ -436,6 +436,17 @@ async fn approved_autonomy_mobile_standard_and_legacy_rows_enforce_p2_p6() {
         .await;
     assert_eq!(st, StatusCode::CREATED, "{agy_auto}");
     let agy_auto_id = agy_auto["id"].as_str().expect("agy auto id");
+    let (st, preview) = fx
+        .req(
+            Method::POST,
+            "/api/policy/evaluate",
+            Some(json!({
+                "provider":"agy", "surface":"automation", "automationId":agy_auto_id
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{preview}");
+    assert_eq!(preview["allowed"], true, "{preview}");
     let (st, agy_auto_run) = fx
         .req(
             Method::POST,
@@ -446,6 +457,10 @@ async fn approved_autonomy_mobile_standard_and_legacy_rows_enforce_p2_p6() {
     assert_eq!(st, StatusCode::OK, "{agy_auto_run}");
     let agy_auto_sid = agy_auto_run["sessionId"].as_str().expect("agy auto sid");
     let agy_auto_detail = fx.wait_session_turns(agy_auto_sid, 1).await;
+    assert_eq!(
+        agy_auto_detail["session"]["autonomy"],
+        preview["effectiveAutonomy"]
+    );
     assert_eq!(
         agy_auto_detail["turns"][0]["status"], "completed",
         "D1: agy automation must not fail with capability_unavailable on default settings: {agy_auto_detail}"

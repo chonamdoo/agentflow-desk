@@ -378,7 +378,8 @@ pub async fn handle(
         let modifies_owner_provider_policy = match body.get("providers") {
             None => false,
             Some(Value::Object(p)) => {
-                p.contains_key("allowlist")
+                p.contains_key("agyReadOnlySandbox")
+                    || p.contains_key("allowlist")
                     || p.contains_key("defaultModels")
                     || p.contains_key("blackboxModels")
             }
@@ -405,6 +406,7 @@ pub async fn handle(
         }
         if crate::providers::is_agy_read_only_patch_settings(ctx.data_dir, &body) {
             return Some(crate::providers::agy_read_only_unavailable_response(
+                Some(ctx.data_dir),
                 ctx.csp_host,
                 ctx.skip_csp,
             ));

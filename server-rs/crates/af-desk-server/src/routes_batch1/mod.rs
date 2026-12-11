@@ -32,6 +32,7 @@ pub trait AfAttachReadView: Send + Sync {
 }
 
 pub struct Batch1Context<'a> {
+    pub grant: af_policy::ElevationGrant,
     pub db: &'a Arc<DeskDb>,
     pub af_attach: Option<Arc<dyn AfAttachReadView>>,
     pub data_dir: &'a Path,

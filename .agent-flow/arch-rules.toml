@@ -20,6 +20,24 @@ positive = ".agent-flow/checks/fixtures/secret-prefix-ssot/positive"
 negative = ".agent-flow/checks/fixtures/secret-prefix-ssot/negative"
 
 [[rules]]
+id = "af-policy-pure-core"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "정책 코어에서 DB, 서버, 비동기 런타임, 호스트 환경과 입출력 접근을 차단한다"
+command = [".agent-flow/checks/rust-module-graph.sh", "server-rs/crates/af-policy"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = ["af_policy", "af_policy::*"]
+deny_targets = ["af_desk_db", "af_desk_server", "rusqlite", "tokio", "std::env", "std::fs", "std::io", "std::net", "std::process", "std::thread", "std::time"]
+transitive = true
+origin = "issue-754"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/af-policy-pure-core/positive"
+negative = ".agent-flow/checks/fixtures/af-policy-pure-core/negative"
+
+[[rules]]
 id = "af-redact-leaf-isolation"
 kind = "graph_adapter"
 mode = "blocking"

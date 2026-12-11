@@ -106,6 +106,19 @@
       }
     },
     {
+      "id": "r8-preview-agy-automation",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "기본 agy 자동화의 무인 쓰기 권한을 조회한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/policy/evaluate",
+        "expectStatus": 200,
+        "body": { "provider": "agy", "surface": "automation" },
+        "expectJson": { "/allowed": true, "/effectiveAutonomy": "supervised" }
+      }
+    },
+    {
       "id": "r8-owner-codex-auto-run",
       "tier": "T0",
       "actor": "clientA",

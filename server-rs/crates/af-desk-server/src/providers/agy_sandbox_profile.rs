@@ -156,7 +156,7 @@ impl AgyPmSandboxSupport {
         match self {
             Self::Supported => "AGY PM OS sandbox is supported on this host.",
             Self::Unsupported(AgyPmSandboxUnsupportedReason::OptInDisabled) => {
-                "AGY PM OS sandbox requires explicit opt-in (AFDESK_AGY_PM_SANDBOX=1)."
+                "AGY PM OS sandbox requires providers.agyReadOnlySandbox or AFDESK_AGY_PM_SANDBOX=1."
             }
             Self::Unsupported(AgyPmSandboxUnsupportedReason::ClassBDisabled) => {
                 "AGY PM OS sandbox is disabled because Class B workarounds are turned off (AFDESK_B_OFF=1 or AF_B_OFF=1)."
@@ -289,6 +289,27 @@ pub fn agy_pm_sandbox_effective_support_with(
 }
 
 pub fn agy_pm_sandbox_effective_support() -> AgyPmSandboxSupport {
+    agy_pm_sandbox_support_for_desk(None)
+}
+
+pub fn agy_pm_sandbox_support_for_desk(data_dir: Option<&Path>) -> AgyPmSandboxSupport {
+    let settings = data_dir.map(af_desk_db::read_settings_json);
+    agy_pm_sandbox_support_for_settings(settings.as_ref())
+}
+
+pub(crate) fn agy_pm_sandbox_support_for_settings(
+    settings: Option<&serde_json::Value>,
+) -> AgyPmSandboxSupport {
+    let opted_in = settings
+        .and_then(|s| s.pointer("/providers/agyReadOnlySandbox"))
+        .and_then(serde_json::Value::as_bool);
+    agy_pm_sandbox_support_for_opt_in(opted_in)
+}
+
+pub(crate) fn agy_pm_sandbox_support_for_opt_in(opted_in: Option<bool>) -> AgyPmSandboxSupport {
+    if opted_in == Some(true) {
+        return probe_agy_pm_sandbox_support();
+    }
     agy_pm_sandbox_effective_support_with(
         std::env::var(AGY_PM_SANDBOX_OPT_IN_ENV).ok().as_deref(),
         probe_agy_pm_sandbox_support(),

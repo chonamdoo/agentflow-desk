@@ -6,6 +6,7 @@ members = [
     "crates/af-review-gate",
     "crates/af-factory-core",
     "crates/af-factory-eval",
+    "crates/af-policy",
     "crates/af-protocol",
     "crates/af-redact",
     "crates/af-vault",

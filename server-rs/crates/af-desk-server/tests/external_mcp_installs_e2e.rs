@@ -526,7 +526,7 @@ done
             .any(|a| a == "--process-per-session")
     );
     assert!(
-        !af_desk_server::providers::read_only_supported(SupportedProvider::Agy),
+        !af_desk_server::providers::read_only_supported(None, SupportedProvider::Agy),
         "ProvidersAgyReadOnly must remain disabled"
     );
 
