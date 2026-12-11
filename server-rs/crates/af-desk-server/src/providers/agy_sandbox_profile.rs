@@ -969,22 +969,21 @@ fn extract_skill_mcp_session_dirs(
     skill_mcp_config_path: Option<&Path>,
 ) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    let mut idx = 0usize;
-    while idx < skill_mcp_args.len() {
-        let arg = &skill_mcp_args[idx];
-        let manifest_path = if arg == "--manifest" {
-            idx += 1;
-            skill_mcp_args.get(idx).map(PathBuf::from)
-        } else {
-            arg.strip_prefix("--manifest=").map(PathBuf::from)
-        };
+    let mut args = skill_mcp_args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        let (flag, value) = arg
+            .split_once('=')
+            .map_or((arg, None), |(flag, value)| (flag, Some(value)));
+        if !matches!(flag, "--pin-manifest" | "--manifest") {
+            continue;
+        }
+        let manifest_path = value.or_else(|| args.next()).map(Path::new);
         if let Some(path) = manifest_path
             && let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             push_unique_path(&mut dirs, parent.to_path_buf());
         }
-        idx += 1;
     }
     if let Some(config_path) = skill_mcp_config_path
         && let Some(parent) = config_path.parent()
@@ -2040,7 +2039,7 @@ mod tests {
             fs::create_dir_all(dir).expect("mkdir");
         }
         fs::write(&token_file, "secret-token").expect("write token");
-        let manifest_path = my_skill_mcp.join("manifest.json");
+        let manifest_path = my_skill_mcp.join("pin-manifest.json");
         fs::write(&manifest_path, "{}").expect("manifest");
         let missing_kube_target = Path::new("../missing-kube-target");
         let missing_config_target = temp_root.join("missing-config-dir");
@@ -2064,7 +2063,7 @@ mod tests {
             skill_mcp_args: vec![
                 "skill".to_string(),
                 "mcp".to_string(),
-                "--manifest".to_string(),
+                "--pin-manifest".to_string(),
                 manifest_path.display().to_string(),
             ],
             skill_mcp_config_path: None,

@@ -20,6 +20,8 @@ use af_desk_server::work_items::{
     MCP_ROLE_SESSION_WORK_ITEMS, MCP_TOOL_WORK_ITEMS_LIST, MCP_TOOL_WORK_ITEMS_TRANSITION,
     MCP_TOOL_WORK_ITEMS_UPSERT, mcp_work_item_tool_descriptors,
 };
+use af_skill_bundle::tree::sha256_lower_hex;
+use af_skills_mcp::wire::SkillsWireState;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
@@ -28,6 +30,65 @@ use tokio::net::TcpStream;
 
 const TEST_TOKEN: &str = "codemode-contract-e2e-token-0123456789ab";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[test]
+fn published_skills_discovery_and_verified_read_satisfy_codemode_contract() {
+    let wire = SkillsWireState::from_embedded(None)
+        .expect("published skill catalog")
+        .with_page_size(1);
+    let request = |method, params| {
+        let reply = wire
+            .dispatch_request(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+            .expect("JSON-RPC response");
+        reply
+            .get("result")
+            .unwrap_or_else(|| panic!("{reply}"))
+            .clone()
+    };
+    let listing = request("tools/list", json!({}));
+    let tools = listing["tools"].as_array().expect("descriptors");
+    assert_eq!(tools.len(), 3);
+    for tool in tools {
+        let name = tool["name"].as_str().expect("tool name");
+        validate_codemode_tool_descriptor(tool, name).expect("valid skill tool");
+        assert_eq!(
+            tool["annotations"],
+            af_desk_server::mcp_contract::ToolAnnotations::read_only().to_json()
+        );
+    }
+    let call = |name: &str, arguments| {
+        let tool = tools.iter().find(|tool| tool["name"] == name).expect(name);
+        let result = request("tools/call", json!({"name":name,"arguments":arguments}));
+        assert_eq!(result["isError"], false, "{result}");
+        validate_dual_payload_tool_call_result(&result, &tool["outputSchema"], name)
+            .expect("live result matches descriptor");
+        result["structuredContent"].clone()
+    };
+    let mut page = call("skills_list", json!({}));
+    assert!(page["nextCursor"].is_string());
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(cursor) = page["nextCursor"].as_str() {
+        assert!(seen.insert(cursor.to_owned()), "repeated cursor {cursor}");
+        page = call("skills_list", json!({"cursor":cursor}));
+    }
+    assert_eq!(page.get("nextCursor"), Some(&Value::Null));
+    let unfiltered = call("search_skills", json!({"stacks":["rust"],"limit":1}));
+    assert_eq!(unfiltered.get("query"), Some(&Value::Null));
+    let search = call("search_skills", json!({"query":"tdd","limit":1}));
+    assert_eq!(search["query"], "tdd");
+    let hit = &search["skills"][0];
+    let result = call(
+        "skills_get",
+        json!({"uri":hit["uri"],"expectedDigest":hit["digest"]}),
+    );
+    let body = result["skill"]["files"][0]["text"]
+        .as_str()
+        .expect("SKILL.md");
+    assert_eq!(
+        hit["digest"],
+        format!("sha256:{}", sha256_lower_hex(body.as_bytes()))
+    );
+}
 
 fn unique_temp_dir(label: &str) -> PathBuf {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -684,12 +745,43 @@ fn class_a_six_disable_to_fail_mutation_proofs() {
 }
 
 const RECORDING_FAKE_PROVIDER_TEMPLATE: &str = r#"#!/usr/bin/env python3
-import json, os, sys
+import hashlib, json, os, subprocess, sys
 PROVIDER = __PROVIDER__
 RECORD = __RECORD__
 RESPONSES = __RESPONSES__
 
+def check_skill_server(record):
+    server = None
+    if PROVIDER == "agy":
+        for line in record["stdin"]:
+            msg = json.loads(line)
+            if msg.get("method") == "session/new":
+                server = next((s for s in msg["params"]["mcpServers"] if s["name"] == "af_skills"), None)
+    elif PROVIDER == "claude":
+        for cfg in record["mcpConfigs"]:
+            server = json.loads(cfg["content"])["mcpServers"].get("af_skills")
+            if server:
+                break
+    else:
+        prefix = "mcp_servers.af_skills."
+        config = dict(arg[len(prefix):].split("=", 1) for arg in record["argv"] if arg.startswith(prefix))
+        if config:
+            server = {k: json.loads(v) for k, v in config.items()}
+    record["skillServer"] = server
+    if server is None:
+        return
+    request = {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"skills_get","arguments":{"name":"tdd"}}}
+    reply = subprocess.run([server["command"], *server["args"]], input=json.dumps(request) + "\n",
+                           capture_output=True, text=True, timeout=10, check=True)
+    body = json.loads(reply.stdout)["result"]["content"][0]["text"]
+    record["fetchedDigest"] = hashlib.sha256(body.encode()).hexdigest()
+
 def write_record(record):
+    if __FETCH_SKILL__:
+        try:
+            check_skill_server(record)
+        except (KeyError, ValueError, OSError, subprocess.SubprocessError) as err:
+            record["skillFetchError"] = str(err)
     tmp = RECORD + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(record, f)
@@ -726,8 +818,8 @@ if PROVIDER == "agy":
                     },
                 },
             })
-            emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
             write_record(record)
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
         elif method == "session/close":
             emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
             break
@@ -776,7 +868,11 @@ fn agy_measured_acp_responses() -> Value {
     })
 }
 
-fn write_recording_fake_provider(root: &Path, provider: &str) -> (PathBuf, PathBuf) {
+fn write_recording_fake_provider(
+    root: &Path,
+    provider: &str,
+    fetch_skill: bool,
+) -> (PathBuf, PathBuf) {
     let record_path = root.join(format!("{provider}-record.json"));
     let responses_path = root.join("agy-acp-responses.json");
     if provider == "agy" {
@@ -788,6 +884,10 @@ fn write_recording_fake_provider(root: &Path, provider: &str) -> (PathBuf, PathB
     }
     let encode = |s: &str| serde_json::to_string(s).expect("encode python literal");
     let script = RECORDING_FAKE_PROVIDER_TEMPLATE
+        .replace(
+            "__FETCH_SKILL__",
+            if fetch_skill { "True" } else { "False" },
+        )
         .replace("__PROVIDER__", &encode(provider))
         .replace("__RECORD__", &encode(&record_path.display().to_string()))
         .replace(
@@ -804,7 +904,13 @@ async fn wait_for_record_file(path: &Path) -> Value {
     loop {
         if path.is_file() {
             let content = fs::read_to_string(path).expect("read provider record");
-            return serde_json::from_str(&content).expect("parse provider record");
+            let record: Value = serde_json::from_str(&content).expect("parse provider record");
+            assert!(
+                record.get("skillFetchError").is_none(),
+                "skill fetch failed: {}",
+                record["skillFetchError"]
+            );
+            return record;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -1044,15 +1150,7 @@ fn assert_no_code_mode_args(tag: &str, payload: &ProviderTurnPayload) {
     }
 }
 
-async fn capture_provider_turn(
-    provider: &str,
-    tag: &str,
-    extra_env: &[(&str, Option<&str>)],
-) -> ProviderTurnPayload {
-    let root = unique_temp_dir(&format!("p2-{provider}-{tag}"));
-    let (fake_provider, record_path) = write_recording_fake_provider(&root, provider);
-    let srv = spawn_server_subprocess(&root, Some(&fake_provider), extra_env).await;
-
+async fn send_provider_task(root: &Path, srv: &ChildServer, provider: &str, task: &str) -> String {
     let (st_sess, sess) = http_req_with_bearer(
         srv.port,
         Method::POST,
@@ -1066,11 +1164,7 @@ async fn capture_provider_turn(
     )
     .await
     .expect("create provider session");
-    assert_eq!(
-        st_sess,
-        StatusCode::CREATED,
-        "{provider} {tag}: sess={sess}"
-    );
+    assert_eq!(st_sess, StatusCode::CREATED, "{provider}: sess={sess}");
     let sid = sess["sessionId"].as_str().expect("sid").to_string();
 
     let (st_msg, msg) = http_req_with_bearer(
@@ -1078,14 +1172,27 @@ async fn capture_provider_turn(
         Method::POST,
         &format!("/api/sessions/{sid}/messages"),
         TEST_TOKEN,
-        Some(json!({ "text": "Check open work items" })),
+        Some(json!({ "text": task })),
     )
     .await
     .expect("send message");
     assert!(
         st_msg.is_success(),
-        "{provider} {tag}: send message failed: {st_msg} {msg}"
+        "{provider}: send message failed: {st_msg} {msg}"
     );
+    sid
+}
+
+async fn capture_provider_turn(
+    provider: &str,
+    tag: &str,
+    extra_env: &[(&str, Option<&str>)],
+) -> ProviderTurnPayload {
+    let root = unique_temp_dir(&format!("p2-{provider}-{tag}"));
+    let (fake_provider, record_path) = write_recording_fake_provider(&root, provider, false);
+    let srv = spawn_server_subprocess(&root, Some(&fake_provider), extra_env).await;
+
+    let sid = send_provider_task(&root, &srv, provider, "Check open work items").await;
     let record = wait_for_record_file(&record_path).await;
     let label = format!("{provider} {tag}");
     match provider {
@@ -1099,6 +1206,158 @@ async fn capture_provider_turn(
     drop(srv);
     let _ = fs::remove_dir_all(&root);
     normalized
+}
+
+#[tokio::test]
+async fn delegated_read_only_bot_fetches_its_pinned_skill() {
+    let root = unique_temp_dir("delegated-skill");
+    let af_bin = root.join("fake-af");
+    write_executable(&af_bin, include_str!("fixtures/fake_af_skill_mcp.py"));
+    let (child_cli, record_path) = write_recording_fake_provider(&root, "claude", true);
+    let planner = root.join("planner");
+    let delegate = r#"#!/usr/bin/env python3
+import json, os, sys
+if "-p" in sys.argv:
+    child = __CHILD__
+    os.execv(child, [child, *sys.argv[1:]])
+plan = {"tasks":[{"slot":0,"task":"Inspect the pinned release"}]}
+message = "<subagent_plan>" + json.dumps(plan) + "</subagent_plan>"
+print(json.dumps({"type":"thread.started","thread_id":"planner"}))
+print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":message}}))
+print(json.dumps({"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}))
+"#;
+    write_executable(
+        &planner,
+        &delegate.replace("__CHILD__", &json!(child_cli).to_string()),
+    );
+    let srv = spawn_server_subprocess(&root, Some(&planner), &[("AF_BIN", af_bin.to_str())]).await;
+    let request =
+        |method, path, body| http_req_with_bearer(srv.port, method, path, TEST_TOKEN, Some(body));
+    let (status, result) = request(
+        Method::PATCH,
+        "/api/settings",
+        json!({"providers":{"allowlist":[
+            {"provider":"codex","account":"default","model":"gpt-6.2"},
+            {"provider":"claude","account":"default","model":"claude-sonnet-5-5"}
+        ]}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let (status, bot) = request(Method::POST, "/api/bots", json!({
+        "botId":"review", "slug":"review", "displayName":"Review", "agentHarness":"codex", "model":"gpt-6.2", "toolProfile":"read_only_explorer",
+        "subagentConfig":{"mode":"manual","subAgents":[{"harness":"claude","model":"claude-sonnet-5-5","role":"reviewer"}]}
+    })).await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{bot}");
+    let release = af_skill_bundle::registry::find_reviewed_release("tdd", "1.0.0")
+        .unwrap()
+        .unwrap();
+    let (status, installed) = request(
+        Method::POST,
+        "/api/bots/review/skills/install-release",
+        json!({"id":"tdd","version":"1.0.0","expectedTreeSha256":release.release.tree.sha256}),
+    )
+    .await
+    .unwrap();
+    assert!(status.is_success(), "{status} {installed}");
+    let (status, sent) = request(
+        Method::POST,
+        "/api/bots/review/messages",
+        json!({"content":"Delegate the review"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{sent}");
+    let record = wait_for_record_file(&record_path).await;
+    let payload = record.to_string();
+    assert!(payload.contains("Inspect the pinned release") && payload.contains("max_depth=1"));
+    assert!(payload.contains("<<<skill-mcp tdd "));
+    assert!(
+        !payload.contains(
+            release
+                .parsed
+                .instructions_md
+                .trim_start()
+                .lines()
+                .next()
+                .unwrap()
+        )
+    );
+    assert_eq!(
+        record["fetchedDigest"],
+        sha256_lower_hex(release.raw_skill_md)
+    );
+    drop(srv);
+    fs::remove_dir_all(root).expect("remove delegated test server directory");
+}
+
+#[tokio::test]
+async fn provider_sessions_fetch_lazy_skill_and_omit_class_b_when_disabled() {
+    use af_desk_server::agent_instructions::{
+        AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER,
+    };
+    let release = af_skill_bundle::registry::find_reviewed_release("tdd", "1.0.0")
+        .unwrap()
+        .unwrap();
+    let digest = sha256_lower_hex(release.raw_skill_md);
+    let body_heading = release
+        .parsed
+        .instructions_md
+        .trim_start()
+        .lines()
+        .next()
+        .unwrap();
+    for provider in ["claude", "codex", "agy"] {
+        for off in [false, true] {
+            let root = unique_temp_dir(provider);
+            let af_bin = root.join("fake-af");
+            write_executable(&af_bin, include_str!("fixtures/fake_af_skill_mcp.py"));
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = \"example\"\nversion = \"1.0.0\"\n",
+            )
+            .unwrap();
+            let (fake_provider, record_path) = write_recording_fake_provider(&root, provider, true);
+            let env = [
+                ("AF_BIN", af_bin.to_str()),
+                ("AFDESK_B_OFF", off.then_some("1")),
+            ];
+            let srv = spawn_server_subprocess(&root, Some(&fake_provider), &env).await;
+            let task = "Implement a Rust parser with tdd unit tests";
+            send_provider_task(&root, &srv, provider, task).await;
+            let record = wait_for_record_file(&record_path).await;
+            let payload = record.to_string();
+            assert!(payload.contains(task), "{provider}");
+            assert!(!payload.contains(body_heading), "{provider} eager tdd body");
+            if off {
+                assert_eq!(record.get("skillServer"), Some(&Value::Null), "{provider}");
+                assert!(record.get("fetchedDigest").is_none());
+                for marker in [
+                    "<<<skill-mcp ",
+                    AUTO_SKILLS_SECTION_HEADER,
+                    AUTO_SKILLS_REMINDER_HEADER,
+                    "coding-and-review-principles@sha256:",
+                ] {
+                    assert!(!payload.contains(marker), "{provider} injected {marker}");
+                }
+            } else {
+                assert!(
+                    payload.contains("<<<skill-mcp tdd "),
+                    "{provider} lazy index"
+                );
+                assert!(
+                    payload.contains("coding-and-review-principles@sha256:"),
+                    "{provider} mandatory skill"
+                );
+                assert_eq!(
+                    record["fetchedDigest"], digest,
+                    "{provider} verified MCP fetch"
+                );
+            }
+            drop(srv);
+            fs::remove_dir_all(root).expect("remove test server directory");
+        }
+    }
 }
 
 async fn assert_provider_payload_ignores_removed_code_mode_env(provider: &str) {
