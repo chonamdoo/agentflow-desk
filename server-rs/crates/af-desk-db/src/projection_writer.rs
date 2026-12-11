@@ -191,11 +191,43 @@ impl ProjectionWriter {
                 code: "invalid_projection_snapshot",
                 message: format!("Invalid af-board/1 JSON: {err}"),
             })?;
-        self.apply_snapshot_value(&parsed)
+        self.apply_snapshot_value_inner(&parsed, true)
+    }
+
+    pub fn apply_snapshot_json_without_corrupt_rebuild(
+        &self,
+        raw_json: &str,
+    ) -> Result<ProjectionApplyReport, DbError> {
+        let parsed: Value =
+            serde_json::from_str(raw_json.trim()).map_err(|err| DbError::InvalidInput {
+                code: "invalid_projection_snapshot",
+                message: format!("Invalid af-board/1 JSON: {err}"),
+            })?;
+        self.apply_snapshot_value_inner(&parsed, false)
     }
 
     pub fn apply_snapshot_value(&self, snapshot: &Value) -> Result<ProjectionApplyReport, DbError> {
+        self.apply_snapshot_value_inner(snapshot, true)
+    }
+
+    fn apply_snapshot_value_inner(
+        &self,
+        snapshot: &Value,
+        allow_corrupt_rebuild: bool,
+    ) -> Result<ProjectionApplyReport, DbError> {
         let validated = parse_and_validate_snapshot(snapshot)?;
+        if !allow_corrupt_rebuild
+            && self.db_path.exists()
+            && !is_existing_projection_db_intact(&self.db_path)
+        {
+            return Err(DbError::InvalidInput {
+                code: "corrupt_projection_db",
+                message: format!(
+                    "Refusing to auto-rebuild corrupt projection database \"{}\"",
+                    self.db_path.display()
+                ),
+            });
+        }
         if let Some(conn) = self.try_open_valid_existing()? {
             match apply_validated_snapshot(&conn, &validated) {
                 Ok((committed_projects, pruned_projects, mut write_errors)) => {
@@ -211,6 +243,9 @@ impl ProjectionWriter {
                 }
                 Err(err) if is_corruption_or_schema_db_error(&err) => {
                     drop(conn);
+                    if !allow_corrupt_rebuild {
+                        return Err(err);
+                    }
                 }
                 Err(err) => return Err(err),
             }
@@ -906,6 +941,22 @@ fn prepare_existing_db_for_atomic_replace(db_path: &Path) -> Result<(), DbError>
     Ok(())
 }
 
+fn is_existing_projection_db_intact(db_path: &Path) -> bool {
+    if !has_valid_sqlite_header(db_path) {
+        return false;
+    }
+    let Ok(conn) = Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return false;
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
+    conn.query_row("PRAGMA quick_check(1);", [], |r| r.get::<_, String>(0))
+        .ok()
+        .is_some_and(|v| v == "ok")
+}
+
 fn has_valid_sqlite_header(db_path: &Path) -> bool {
     let Ok(mut file) = File::open(db_path) else {
         return false;
@@ -1455,6 +1506,35 @@ mod tests {
             ProjectionPrShaLookup::Found(recovered_sha.to_string())
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_snapshot_without_corrupt_rebuild_refuses_corrupt_existing_db() {
+        let dir = temp_dir("strict-corrupt-refuse");
+        let db_path = dir.join("projection.db");
+        let corrupt_bytes = b"not-a-valid-sqlite-database".to_vec();
+        fs::write(&db_path, &corrupt_bytes).expect("write corrupt db");
+
+        let writer = ProjectionWriter::for_data_dir(&dir);
+        let snap = sample_snapshot(
+            "proj-strict",
+            "/tmp/repo-strict",
+            "/tmp/wt-strict",
+            "1111111111111111111111111111111111111111",
+        );
+        let err = writer
+            .apply_snapshot_json_without_corrupt_rebuild(&snap.to_string())
+            .expect_err("must refuse auto-rebuild of corrupt db");
+        assert!(
+            err.to_string().contains("corrupt_projection_db"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            fs::read(&db_path).expect("read corrupt db after refusal"),
+            corrupt_bytes,
+            "corrupt db bytes must remain untouched"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

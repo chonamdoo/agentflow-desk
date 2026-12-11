@@ -49,6 +49,25 @@ pub async fn refresh_projection_once_with_env(
     publish_credential: Option<&PublishCredentialHandle>,
     env_override: Option<&BTreeMap<String, String>>,
 ) -> Result<ProjectionRefreshOutcome, String> {
+    refresh_projection_once_inner(data_dir, timeout, publish_credential, env_override, true).await
+}
+
+pub async fn refresh_projection_once_for_publish_startup(
+    data_dir: &Path,
+    timeout: Option<Duration>,
+    publish_credential: Option<&PublishCredentialHandle>,
+    env_override: Option<&BTreeMap<String, String>>,
+) -> Result<ProjectionRefreshOutcome, String> {
+    refresh_projection_once_inner(data_dir, timeout, publish_credential, env_override, false).await
+}
+
+async fn refresh_projection_once_inner(
+    data_dir: &Path,
+    timeout: Option<Duration>,
+    publish_credential: Option<&PublishCredentialHandle>,
+    env_override: Option<&BTreeMap<String, String>>,
+    allow_corrupt_rebuild: bool,
+) -> Result<ProjectionRefreshOutcome, String> {
     let argv = vec![
         "status".to_string(),
         "--all".to_string(),
@@ -124,7 +143,12 @@ pub async fn refresh_projection_once_with_env(
     let dir = data_dir.to_path_buf();
     let stdout = out.stdout;
     let report = tokio::task::spawn_blocking(move || {
-        ProjectionWriter::for_data_dir(&dir).apply_snapshot_json(&stdout)
+        let writer = ProjectionWriter::for_data_dir(&dir);
+        if allow_corrupt_rebuild {
+            writer.apply_snapshot_json(&stdout)
+        } else {
+            writer.apply_snapshot_json_without_corrupt_rebuild(&stdout)
+        }
     })
     .await
     .map_err(|err| format!("projection write task failed: {err}"))?

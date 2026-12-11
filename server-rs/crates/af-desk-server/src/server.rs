@@ -50,7 +50,9 @@ use crate::factory::loop_task::{
 use crate::factory::ports::SystemClock;
 use crate::features::af_cli::attach::{AfAttachConfig, AfAttachSupervisor};
 use crate::features::af_cli::attach_inbox::{AfAttachRead, spawn_af_inbox_broadcaster};
-use crate::features::af_cli::projector::{AfProjector, refresh_projection_once_with_env};
+use crate::features::af_cli::projector::{
+    AfProjector, refresh_projection_once_for_publish_startup,
+};
 use crate::features::browser_live::LiveBrowserManager;
 use crate::hill_climb_runs::{HillClimbContext, try_handle_hill_climb_runs};
 use crate::http1::{
@@ -498,7 +500,7 @@ impl ServerState {
             if config.legacy_upstream.is_none()
                 && let Some(ref dir) = data_dir
             {
-                let refresh_res = refresh_projection_once_with_env(
+                let refresh_res = refresh_projection_once_for_publish_startup(
                     dir,
                     None,
                     Some(cred),

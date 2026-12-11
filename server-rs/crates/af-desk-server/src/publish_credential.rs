@@ -598,6 +598,27 @@ pub fn collect_projection_forbidden_roots(
         )
     })?;
 
+    let quick_check: String = conn
+        .query_row("PRAGMA quick_check(1);", [], |row| row.get(0))
+        .map_err(|err| {
+            PublishCredentialError::new(
+                PublishCredentialErrorCode::Unreadable,
+                format!(
+                    "Failed integrity check on projection database \"{}\": {err}",
+                    db_path.display()
+                ),
+            )
+        })?;
+    if quick_check != "ok" {
+        return Err(PublishCredentialError::new(
+            PublishCredentialErrorCode::Unreadable,
+            format!(
+                "Projection database \"{}\" failed integrity check: {quick_check}",
+                db_path.display()
+            ),
+        ));
+    }
+
     let table_exists = |table_name: &str| -> Result<bool, PublishCredentialError> {
         let mut stmt = conn
             .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")
