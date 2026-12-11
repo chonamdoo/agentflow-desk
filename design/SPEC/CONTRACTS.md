@@ -1665,7 +1665,58 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ---
 
+## 31. 프로바이더 깨진 설치와 남은 shim 진단 (`GET /api/setup/status`, #727)
+
+이 절은 첫 실행 점검(`GET /api/setup/status`)이 프로바이더 CLI의 **깨진 설치**를 `미설치`와 가르는 규칙이다. 깨진 설치는 `PATH`에 프로바이더 이름의 파일이 있지만 어느 사본도 실행되지 않는 상태다. 흔한 원인은 패키지를 지운 뒤 남은 shim(설치 관리자가 만든 실행 대리 파일)이다. 이 절은 `claude`, `codex`, `agy` 세 프로바이더에 같게 적용한다(#667 균일 프로바이더 원칙). 웹 계약의 `ProviderStatus.broken`과 `ProviderIssue.code` `broken_install`(`app/packages/contracts/src/provider.ts`)은 Rust 서버가 내보내지 않으며 이 절의 범위 밖이다.
+
+1. **함수 하나.** `setup_status.rs`의 함수 하나가 실행 가능 사본과 깨진 사본을 함께 판정한다. `find_executable`은 이 함수의 실행 가능 사본만 돌려주는 얇은 감싸개가 된다. 그래서 점검(`providers/{claude,codex,agy}.rs`)과 실행 경로(`routes_batch2/providers_secrets.rs`, `routes_batch2/smalls.rs`, `routes_batch2/smalls_history.rs`, `features/read_api/system_fs.rs`, `providers/agy.rs` 사용량 조회)가 같은 사본을 고른다. 세션·모델 조회가 쓰는 `providers/drivers.rs`의 해석기(`resolve_binary_for_name`, `resolve_in_exclusive_dir`, 그 안의 `is_executable_file`)도 같은 판정 함수를 지난다. 그래서 Windows에서 대상 없는 sh shim을 점검은 건너뛰고 세션은 고르는 어긋남이 생기지 않는다. `gh`·`git`·`node`·`npm` 찾기도 같은 함수를 지나지만 `broken`을 싣지 않는다.
+2. **탐색 순서.** `SetupProbeEnv::effective_search_path()`의 디렉터리를 앞에서부터 본다. 빈 항목은 건너뛴다. 같은 디렉터리가 두 번 나오면 처음 것만 본다. 같음의 기준은 `Path` 구성 요소 비교이고, Windows는 ASCII 대소문자를 무시한다. `canonicalize`는 하지 않는다. 디렉터리마다 3번의 후보를 표의 순서대로 판정한다. **처음 만난 실행 가능 사본에서 멈춘다.** 그 경로가 `executablePath`다.
+3. **후보와 판정.** `<bin>`은 `ProviderDescriptor::binary_name`이다. 판정은 파일을 읽기만 하고 실행하지 않는다.
+
+   | 플랫폼 | 후보(디렉터리 안 순서) | 실행 가능 사본 | 깨진 사본 `code` |
+   |---|---|---|---|
+   | Unix | `<bin>` | 링크를 따라간 대상이 일반 파일이고 실행 비트(`mode & 0o111 != 0`)가 있다(지금과 같다) | `dangling_link`: `symlink_metadata`는 성공하고, 링크를 따라간 `metadata`가 `ErrorKind::NotFound` 또는 링크 고리(`ELOOP`)로 실패한다. `not_executable`: 링크를 따라간 대상이 일반 파일이지만 실행 비트가 없다 |
+   | Windows | `<bin>`, `<bin>.cmd`, `<bin>.ps1` | `<bin>`만 후보다. 일반 파일이면 실행 가능 사본이다(지금과 같다). 단, 4번으로 뽑은 대상이 없으면 깨진 사본이다 | `shim_target_missing`: `<bin>`(sh shim), `<bin>.cmd`, `<bin>.ps1`에서 4번으로 뽑은 대상 파일이 없다 |
+
+   - 위 두 `metadata` 오류 밖의 오류(권한, `ENOTDIR`, 입출력)는 깨졌다고 보고하지 않고 지금처럼 후보를 건너뛴다. 후보가 없거나 디렉터리이면 아무것도 보고하지 않는다.
+   - **Windows의 `.cmd`·`.ps1`은 진단 전용이다.** 실행 가능 사본으로 고르지 않는다. 대상이 있으면 아무것도 보고하지 않는다. 그래서 실행 사본 선택은 지금과 같다. 달라지는 경우는 하나다: Windows의 확장자 없는 `<bin>`이 대상 없는 sh shim이면 지금은 고르고 실행에서 실패하지만, 이제는 깨진 사본으로 보고 고르지 않는다. Windows에서 `.exe`·`.cmd`를 실행 사본으로 찾는 것은 이 절의 범위 밖이다.
+   - Windows 실기기 실행은 `[미확인]`이다. Windows 규칙은 가짜 디렉터리 픽스처(합성한 shim 파일)의 단위 시험으로 확인한다. 판정 함수는 후보 이름 집합과 판정 규칙(Unix·Windows)을 인자로 받아 Unix에서도 Windows 규칙을 시험할 수 있게 둔다.
+4. **shim 대상 뽑기.** 파일 앞 64 KiB만 읽고 `String::from_utf8_lossy`로 읽는다. 읽지 못하면 대상을 뽑지 못한 것이다. 큰따옴표는 **한 줄 안에서** 짝짓는다. 따옴표 안의 토큰 중 아래 접두사(ASCII 대소문자 무시)로 시작하는 **파일의 마지막 토큰**이 대상이다. 접두사를 shim이 있는 디렉터리로 바꾸고, 나머지의 `/`와 `\`를 `std::path::MAIN_SEPARATOR`로 바꾼다. 이 경로로 존재를 확인하고 같은 문자열을 `target`에 싣는다. 경로는 정규화하지 않는다.
+   - `<bin>.cmd`: `%dp0%\` 또는 `%~dp0\`. 예: `"%dp0%\node.exe"  "%dp0%\node_modules\@anthropic-ai\claude-code\cli.js" %*`의 대상은 `<dir>\node_modules\@anthropic-ai\claude-code\cli.js`다.
+   - `<bin>.ps1`과 Windows의 `<bin>`(sh shim): `$basedir/` 또는 `$basedir\`.
+   - 맞는 토큰이 없으면 대상을 뽑지 못한 것이다. 그때 Windows `<bin>`은 지금처럼 실행 가능 사본이고, `.cmd`·`.ps1`은 아무것도 보고하지 않는다. **모르는 형식을 깨졌다고 보고하지 않는다.**
+5. **응답 필드.** `SetupCheck`에 `broken`을 더한다. 값은 2번에서 실행 가능 사본보다 앞에 만난 깨진 사본의 배열이다(탐색 순서, `path` 문자열 중복 없음, 최대 8개). 비면 필드를 싣지 않는다. 그래서 깨진 사본이 없는 응답의 바이트는 지금과 같다. 항목은 `{"path","code","reason","target"?}`이다.
+   - `path`: 찾은 후보 경로(`디렉터리.join(이름)`, 링크를 해소하지 않음).
+   - `code`: 지금의 닫힌 집합 `dangling_link` | `not_executable` | `shim_target_missing`. 클라이언트와 시험은 이 값으로 가른다. 값을 늘리는 것은 이 절의 개정이다.
+   - `reason`: `code`마다 고정 문구다. `dangling_link` → `없는 파일을 가리킵니다`, `not_executable` → `실행 권한이 없습니다`, `shim_target_missing` → `없는 패키지 파일을 가리킵니다`.
+   - `target`: `dangling_link`는 `read_link` 값(상대 경로면 링크의 디렉터리에 붙인 경로, 정규화하지 않음), `shim_target_missing`은 4번의 대상이다. `not_executable`에는 싣지 않는다.
+6. **상태 의미.**
+
+   | 경우 | `installed` | `state` | `executablePath` | `broken` | CLI 실행 |
+   |---|---|---|---|---|---|
+   | 실행 가능 사본이 있다 | `true` | 지금 규칙 그대로 | 그 사본 | 앞에 만난 깨진 사본(참고용, 비면 생략) | 지금처럼 `--version`과 로그인 확인 |
+   | 실행 가능 사본이 없고 깨진 사본이 있다(**깨진 설치**) | `false` | `error` | `null` | 1개 이상 | **하지 않는다** |
+   | 깨진 사본도 없다(**미설치**) | `false` | `missing` | `null` | 생략 | 하지 않는다 |
+
+   - 깨진 설치에서 `version`, `loggedIn`, `authMethod`, `account`, `loginExpiresAt`은 `null`이고 `detail`은 싣지 않는다. 그래서 화면에 로그인 오류가 나오지 않는다.
+   - 깨진 설치의 `message`는 `` {label}가 설치되어 있지만 깨졌습니다: `<broken[0].path>` <broken[0].reason>. 다시 설치하거나 남은 shim을 지우세요 ``다.
+   - 깨진 설치의 `fix`는 미설치와 같은 `{"kind":"install","command":<descriptor install.command>,"url":<install.docs_url>}`다. 로그인 명령을 싣지 않는다. 화면은 설치 버튼을 보이고 로그인 버튼을 보이지 않는다.
+   - **서버는 shim을 지우거나 고치지 않는다.** 지우는 것은 사람이 `broken[].path`를 보고 한다. 다시 설치하면 설치 관리자가 shim을 덮어쓴다.
+   - `ready`(`is_setup_ready`)는 바꾸지 않는다. 깨진 설치는 `installed: false`라 준비되지 않은 것으로 센다.
+   - 경고: `build_warnings`는 직전 응답에서 `ok`였던 프로바이더가 `error`(깨진 설치)가 되면 `missing`이 된 때와 같게 경고를 싣는다.
+7. **층과 범위.** 이 진단은 읽기 전용 표시다. 원장, 중단, 게이트, 실행 정책(`effective_policy`, §30), 공장 루프(§7.7)의 입력과 결과를 바꾸지 않는다. 그래서 `design/model`의 모델은 바뀌지 않는다. 캐시와 무효화(`SetupStatusCache`, `stale_providers`)도 지금 그대로다.
+8. **클라이언트.** 웹(`app/packages/contracts` `BrokenExecutable`)과 Mac(`desk-protocol` `BrokenExecutable`)은 이미 `path`, `reason`, `target`을 읽는다. `code`를 더해 읽되 **모르는 값과 빠진 값으로 응답 전체의 해석이 실패하면 안 된다.** 웹은 `code`를 선택 필드로 두고 모르는 값을 `unknown`으로 받는다(`.catch`). Mac은 `Option`과 `#[serde(other)] Unknown`으로 받는다. 깨진 설치(`installed == false`이고 `broken`이 비지 않음)를 `미설치`와 다르게 보이고, 상세 영역에 `broken[]`의 `path`, `reason`, `target`을 모두 보인다.
+9. **수락 시험.** 서버(Step 2): 가짜 bin 디렉터리 픽스처로 세 프로바이더 각각 Unix `dangling_link`·`not_executable`·링크 고리, Windows 규칙의 `.cmd`+`.ps1`·sh shim `shim_target_missing`, 모르는 형식(깨졌다고 보고하지 않음), 권한 오류(보고하지 않음), 중복 디렉터리, 깨진 사본 뒤 실행 가능 사본(참고용 `broken`)을 시험한다. 깨진 설치에서 CLI를 실행하지 않는 것도 본다. 웹(Step 3): 원형 `79690cef4`의 `app/apps/web/e2e/setup-broken.spec.ts` 여정을 실제 `af-desk-server`로 되살린다. 개발 기기의 진짜 CLI가 끼지 않게 `AFDESK_ISOLATED_BIN_DIR`(`providers/drivers.rs`, `SetupProbeEnv::for_isolated_path`)로 탐색 경로를 가짜 bin 디렉터리 하나로 고정한다. 문구는 이 절의 한국어 고정 문구로 바꾼다. 끄면 실패: 판정 함수를 지금의 `find_executable`로 되돌리면 깨진 설치가 `missing`·`broken` 없음으로 나와 시험이 실패한다.
+
+---
+
 ## 변경 기록
+
+### 2026-12-11, 설계 변경 (프로바이더 깨진 설치·남은 shim 진단과 안내 — §31 신설, Unix 끊긴 링크·실행 비트 없음, Windows `.cmd`·`.ps1` shim 대상 없음, #727 Step 1)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§31`을 신설했다. `GET /api/setup/status`의 `claude`·`codex`·`agy` 점검이 실행 가능 사본 없이 깨진 사본만 있으면 `installed: false`, `state: "error"`, `broken[]`(`path`, 닫힌 집합 `code`, 고정 `reason`, `target`)과 재설치 `fix`를 싣고 CLI를 실행하지 않는다. 판정 규칙(Unix `dangling_link`(`NotFound`·`ELOOP`만)·`not_executable`, Windows 진단 전용 `.cmd`·`.ps1`과 확장자 없는 sh shim의 `shim_target_missing`, 모르는 형식은 깨졌다고 보고하지 않음)과 탐색 순서·중복 기준, shim 토큰 규칙, 고정 문구, 경고 규칙, 클라이언트의 모르는 `code` 허용을 정했다. 점검과 실행 경로가 같은 판정 함수를 쓰고 실행 사본 선택은 지금과 같다(Windows 대상 없는 sh shim만 고르지 않음). 깨진 사본이 없으면 응답 바이트는 그대로다 | 지금 probe는 끊긴 링크와 남은 shim을 `미설치`로만 보고하고(`providers/claude.rs:1396`, `setup_status.rs` `find_executable`·`is_executable_file`), 계약에 shim 진단 규정이 없었다. 원형 `79690cef4`의 `setup-broken.spec.ts`와 웹·Mac 클라이언트의 `BrokenExecutable`은 이 기능을 이미 기대한다(#727, #725 D4). 읽기 전용 표시라 원장·중단·게이트·`effective_policy`·공장 루프 밖이므로 `design/model` 무변경(`abort_model`·`gates_model`·`policy_model` 반례 0) | `af-desk-server`(`setup_status.rs`, `providers/claude.rs`, `providers/codex.rs`, `providers/agy.rs`, `find_executable` 호출처 `routes_batch2/{providers_secrets,smalls,smalls_history}.rs`·`features/read_api/system_fs.rs`, 실행 해석기 `providers/drivers.rs`), `app/packages/contracts`(`provider.ts`), `app/apps/web`(`components/setup/checklist.tsx`, `e2e`), `experiments/desk-gpui`(`desk-protocol/src/setup.rs`, `desk-gpui/src/setup_view.rs`) |
 
 ### 2026-12-11, 설계 변경 (Rust 호스트 `af` 투영(`<home>/projection.db`) 작성기 복구 — §20.1 `cards.exec_args_json`·기동/감시/폴링/복구 경계 및 §27.1 투영 위치 명시, 소유자 결정 A안, #685)
 
