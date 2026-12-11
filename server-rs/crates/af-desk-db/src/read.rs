@@ -1461,7 +1461,7 @@ impl DeskDb {
                     .with_timezone(&range.offset)
                     .format("%Y-%m-%d")
                     .to_string();
-                let (cost_val, cost_source) = resolve_turn_cost_details(
+                let (turn_cost, cost_source) = resolve_turn_cost_details(
                     &TurnCostInput {
                         provider: &row.provider,
                         model: &row.model,
@@ -1483,12 +1483,13 @@ impl DeskDb {
                     cr: row.cache_read_tokens,
                     cw: row.cache_write_tokens,
                     reas: row.reasoning_tokens,
-                    cost: cost_val,
+                    cost: turn_cost,
                     cost_source,
                 };
                 let row_tokens = sample_total_tokens(&sample);
+                let known_cost = turn_cost.unwrap_or_default();
                 let est_cost = if cost_source == "estimated" {
-                    cost_val
+                    known_cost
                 } else {
                     0.0
                 };
@@ -1540,7 +1541,7 @@ impl DeskDb {
                     .or_insert_with(|| "unknown".to_string());
 
                 let series_input = SeriesSampleInput {
-                    cost_usd: cost_val,
+                    cost_usd: known_cost,
                     estimated_cost_usd: est_cost,
                     tokens: row_tokens,
                     session_id: &row.session_id,
@@ -1574,7 +1575,7 @@ impl DeskDb {
 
                 match norm_source {
                     "automation" => {
-                        automation_cost_usd += cost_val;
+                        automation_cost_usd += known_cost;
                         if let Some(aid) = row
                             .automation_id
                             .as_deref()
@@ -1584,12 +1585,12 @@ impl DeskDb {
                             let entry = automation_acc
                                 .entry(aid.to_string())
                                 .or_insert_with(|| (0.0, HashSet::new()));
-                            entry.0 += cost_val;
+                            entry.0 += known_cost;
                             entry.1.insert(row.session_id.clone());
                         }
                     }
-                    "factory" => factory_cost_usd += cost_val,
-                    _ => manual_cost_usd += cost_val,
+                    "factory" => factory_cost_usd += known_cost,
+                    _ => manual_cost_usd += known_cost,
                 }
 
                 let sess = session_acc
@@ -1607,7 +1608,7 @@ impl DeskDb {
                         turns: 0,
                         last_at: dt_utc,
                     });
-                sess.cost_usd += cost_val;
+                sess.cost_usd += known_cost;
                 if cost_source == "estimated" {
                     sess.has_estimated = true;
                 } else if cost_source == "reported" {
@@ -1876,7 +1877,7 @@ impl DeskDb {
                     &overrides,
                 );
                 let line = format!(
-                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{:.6},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
                     csv_cell(&row.ts),
                     csv_cell(&row.session_id),
                     csv_cell(&row.turn_id),
@@ -1892,7 +1893,9 @@ impl DeskDb {
                     row.reported_cost_usd
                         .map(|c| format!("{c:.6}"))
                         .unwrap_or_default(),
-                    effective_cost,
+                    effective_cost
+                        .map(|c| format!("{c:.6}"))
+                        .unwrap_or_default(),
                     cost_source,
                     csv_cell(&row.source),
                     csv_cell(&row.thread_id),
@@ -2234,7 +2237,7 @@ impl DeskDb {
                         continue;
                     }
                     let inp = uncached_ledger_input(&provider, inp, cw);
-                    let cost_val = resolve_turn_cost_usd(
+                    let known_cost = resolve_turn_cost_usd(
                         &TurnCostInput {
                             provider: &provider,
                             model: &model,
@@ -2248,20 +2251,21 @@ impl DeskDb {
                             reported_cost_usd: cost,
                         },
                         &overrides,
-                    );
-                    monthly_all += cost_val;
+                    )
+                    .unwrap_or_default();
+                    monthly_all += known_cost;
                     let clean_pid = pid
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(ToString::to_string);
                     if let Some(ref p) = clean_pid {
-                        *monthly_by_proj.entry(p.clone()).or_insert(0.0) += cost_val;
+                        *monthly_by_proj.entry(p.clone()).or_insert(0.0) += known_cost;
                     }
                     if dt_utc >= daily_start_utc {
-                        daily_all += cost_val;
+                        daily_all += known_cost;
                         if let Some(p) = clean_pid {
-                            *daily_by_proj.entry(p).or_insert(0.0) += cost_val;
+                            *daily_by_proj.entry(p).or_insert(0.0) += known_cost;
                         }
                     }
                 }
@@ -2847,7 +2851,7 @@ struct UsageSample<'a> {
     cr: i64,
     cw: i64,
     reas: i64,
-    cost: f64,
+    cost: Option<f64>,
     cost_source: &'static str,
 }
 
@@ -2866,11 +2870,14 @@ fn add_usage(target: &mut TokenCountsSummary, sample: &UsageSample<'_>) {
     target.cache_write_tokens += sample.cw;
     target.reasoning_tokens += sample.reas;
     target.total_tokens += sample_total_tokens(sample);
-    target.cost_usd += sample.cost;
-    if sample.cost_source == "estimated" {
-        target.estimated_cost_usd += sample.cost;
-    } else if sample.cost_source == "unpriced" {
-        target.unpriced_turns += 1;
+    match sample.cost {
+        Some(cost) => {
+            target.cost_usd += cost;
+            if sample.cost_source == "estimated" {
+                target.estimated_cost_usd += cost;
+            }
+        }
+        None => target.unpriced_turns += 1,
     }
     target.turns += 1;
 }
@@ -4120,7 +4127,7 @@ pub(crate) struct TurnCostInput<'a> {
 fn resolve_turn_cost_details(
     input: &TurnCostInput<'_>,
     overrides: &[ModelPriceRate],
-) -> (f64, &'static str) {
+) -> (Option<f64>, &'static str) {
     let billable_output = input.output_tokens.max(0)
         + additive_reasoning_tokens(input.provider, input.reasoning_tokens);
     let cw_1h = input.cache_write_1h_tokens.max(0);
@@ -4146,10 +4153,10 @@ fn resolve_turn_cost_details(
         && reported >= 0.0
         && (reported > 0.0 || total_tokens == 0)
     {
-        return (reported, "reported");
+        return (Some(reported), "reported");
     }
     let Some(price) = find_price_rate(input.provider, input.model, overrides) else {
-        return (0.0, "unpriced");
+        return (None, "unpriced");
     };
     let cache_write_cost = if cw_1h > 0 {
         cw_5m as f64 * price.cache_write_per_m_tok + cw_1h as f64 * (price.input_per_m_tok * 2.0)
@@ -4161,13 +4168,13 @@ fn resolve_turn_cost_details(
         + input.cache_read_tokens.max(0) as f64 * price.cache_read_per_m_tok
         + cache_write_cost)
         / 1_000_000.0;
-    ((usd * 1e9).round() / 1e9, "estimated")
+    (Some((usd * 1e9).round() / 1e9), "estimated")
 }
 
 pub(crate) fn resolve_turn_cost_usd(
     input: &TurnCostInput<'_>,
     overrides: &[ModelPriceRate],
-) -> f64 {
+) -> Option<f64> {
     resolve_turn_cost_details(input, overrides).0
 }
 
@@ -4233,7 +4240,8 @@ pub(crate) fn sum_project_effective_cost_since_breakdown(
             },
             &overrides,
         );
-        total += turn_cost;
+        let known_cost = turn_cost.unwrap_or_default();
+        total += known_cost;
         let norm_wk = work_key
             .as_deref()
             .map(str::trim)
@@ -4252,11 +4260,11 @@ pub(crate) fn sum_project_effective_cost_since_breakdown(
                     estimated_usd: 0.0,
                     unpriced_turns: 0,
                 });
-            entry.total_usd += turn_cost;
-            if cost_kind == "estimated" {
-                entry.estimated_usd += turn_cost;
-            } else if cost_kind == "unpriced" {
-                entry.unpriced_turns += 1;
+            entry.total_usd += known_cost;
+            match turn_cost {
+                Some(cost) if cost_kind == "estimated" => entry.estimated_usd += cost,
+                Some(_) => {}
+                None => entry.unpriced_turns += 1,
             }
         }
     }
@@ -4704,7 +4712,7 @@ mod tests {
                 },
                 &[],
             );
-            assert_eq!(details, (0.0, "unpriced"), "provider={provider}");
+            assert_eq!(details, (None, "unpriced"), "provider={provider}");
 
             let sid = format!("s-default-unpriced-{idx}");
             db.record_turn_usage(RecordTurnUsageInput {
@@ -4735,6 +4743,145 @@ mod tests {
             assert_eq!(
                 summary.totals.estimated_cost_usd, 0.0,
                 "provider={provider}"
+            );
+        }
+    }
+
+    fn record_cost_probe_turn(
+        db: &DeskDb,
+        session_id: &str,
+        turn_id: &str,
+        provider: &str,
+        model: &str,
+    ) {
+        db.record_turn_usage(RecordTurnUsageInput {
+            session_id: session_id.to_string(),
+            turn_id: turn_id.to_string(),
+            thread_id: format!("th-{turn_id}"),
+            project_id: None,
+            provider: provider.to_string(),
+            account_id: None,
+            model: model.to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            automation_id: None,
+            input_tokens: 100_000,
+            output_tokens: 10_000,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            reported_cost_usd: None,
+            ts: Some("2026-12-10T10:00:00Z".to_string()),
+            last_context_tokens: None,
+            ..Default::default()
+        })
+        .expect("insert cost probe turn");
+    }
+
+    fn csv_cost_cells(csv: &str, turn_id: &str) -> (String, String) {
+        let mut lines = csv.lines();
+        let header: Vec<&str> = lines.next().expect("csv header").split(',').collect();
+        let column = |name: &str| {
+            header
+                .iter()
+                .position(|h| *h == name)
+                .unwrap_or_else(|| panic!("missing csv column {name}"))
+        };
+        let (turn_idx, cost_idx, source_idx) =
+            (column("turnId"), column("costUsd"), column("costSource"));
+        let cells: Vec<&str> = lines
+            .map(|line| line.split(',').collect::<Vec<_>>())
+            .find(|cells| cells.get(turn_idx) == Some(&turn_id))
+            .unwrap_or_else(|| panic!("missing csv row for {turn_id}"));
+        (cells[cost_idx].to_string(), cells[source_idx].to_string())
+    }
+
+    #[test]
+    fn unpriced_default_and_unknown_model_turns_have_null_cost_and_count_once() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        let cases = [
+            ("claude", "default"),
+            ("codex", "default"),
+            ("agy", "default"),
+            ("codex", "mystery-model-9"),
+            ("claude", "mystery-model-9"),
+            ("agy", "mystery-model-9"),
+        ];
+        for (idx, (provider, model)) in cases.iter().enumerate() {
+            let sid = format!("s-unpriced-{idx}");
+            let tid = format!("t-unpriced-{idx}");
+            record_cost_probe_turn(&db, &sid, &tid, provider, model);
+
+            let summary = db.usage_session(&sid).expect("usage session");
+            assert_eq!(summary.totals.turns, 1, "{provider}/{model}");
+            assert_eq!(summary.totals.unpriced_turns, 1, "{provider}/{model}");
+            assert_eq!(summary.totals.cost_usd, 0.0, "{provider}/{model}");
+            assert_eq!(summary.totals.estimated_cost_usd, 0.0, "{provider}/{model}");
+
+            let csv = db
+                .usage_csv_with_tz("2026-12-10", "2026-12-10", None, 0)
+                .expect("csv");
+            assert_eq!(
+                csv_cost_cells(&csv, &tid),
+                (String::new(), "unpriced".to_string()),
+                "{provider}/{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn known_model_turn_keeps_estimated_cost_and_zero_unpriced() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        record_cost_probe_turn(&db, "s-known", "t-known", "codex", "gpt-5.4");
+
+        let summary = db.usage_session("s-known").expect("usage session");
+        assert_eq!(summary.totals.turns, 1);
+        assert_eq!(summary.totals.unpriced_turns, 0);
+        assert_eq!(summary.totals.cost_usd, 0.4);
+        assert_eq!(summary.totals.estimated_cost_usd, 0.4);
+
+        let csv = db
+            .usage_csv_with_tz("2026-12-10", "2026-12-10", None, 0)
+            .expect("csv");
+        assert_eq!(
+            csv_cost_cells(&csv, "t-known"),
+            ("0.400000".to_string(), "estimated".to_string())
+        );
+    }
+
+    #[test]
+    fn mixed_known_and_unpriced_turns_sum_known_cost_and_count_unpriced() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        record_cost_probe_turn(&db, "s-mixed", "t-mixed-known", "codex", "gpt-5.4");
+        record_cost_probe_turn(&db, "s-mixed", "t-mixed-default", "codex", "default");
+        record_cost_probe_turn(&db, "s-mixed", "t-mixed-unknown", "agy", "mystery-model-9");
+
+        let summary = db.usage_session("s-mixed").expect("usage session");
+        assert_eq!(summary.totals.turns, 3);
+        assert_eq!(summary.totals.unpriced_turns, 2);
+        assert_eq!(summary.totals.cost_usd, 0.4);
+        assert_eq!(summary.totals.estimated_cost_usd, 0.4);
+
+        let report = db
+            .usage_report_with_tz("2026-12-10", "2026-12-10", None, 0)
+            .expect("report");
+        assert_eq!(report.totals.turns, 3);
+        assert_eq!(report.totals.unpriced_turns, 2);
+        assert_eq!(report.totals.cost_usd, 0.4);
+        assert_eq!(report.totals.estimated_cost_usd, 0.4);
+
+        let csv = db
+            .usage_csv_with_tz("2026-12-10", "2026-12-10", None, 0)
+            .expect("csv");
+        assert_eq!(
+            csv_cost_cells(&csv, "t-mixed-known"),
+            ("0.400000".to_string(), "estimated".to_string())
+        );
+        for tid in ["t-mixed-default", "t-mixed-unknown"] {
+            assert_eq!(
+                csv_cost_cells(&csv, tid),
+                (String::new(), "unpriced".to_string()),
+                "{tid}"
             );
         }
     }
