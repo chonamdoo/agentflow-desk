@@ -5,6 +5,7 @@ pub mod contract_parity_gate;
 pub mod eval_golden;
 pub mod feature_map;
 pub mod feature_map_ledger;
+pub mod feature_map_web_controls;
 pub mod journey;
 pub mod release_audit_gate;
 pub mod run_outcomes;
