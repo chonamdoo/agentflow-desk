@@ -91,6 +91,7 @@ async fn http_req(
 
 struct StartHarness {
     _root_guard: TempDirGuard,
+    data_dir: PathBuf,
     repo_dir: PathBuf,
     af_log_path: PathBuf,
     server: RunningServer,
@@ -132,7 +133,7 @@ impl StartHarness {
         let state_root = root.join("state-root");
         fs::create_dir_all(&state_root).expect("state root");
         let af_script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncmd=\"$1\"\nif [ \"$cmd\" = \"--version\" ]; then\n  echo 'af 2.6.0'\n  exit 0\nfi\nif [ \"$cmd\" = \"state-root\" ]; then\n  echo '{{\"resolved\":\"{state_root}\"}}'\n  exit 0\nfi\nif [ \"$cmd\" = \"host\" ] && [ \"$2\" = \"id\" ]; then\n  echo '0190a1b2-c3d4-7e5f-8a9b-0000000000ab'\n  exit 0\nfi\nif [ \"$cmd\" = \"start\" ]; then\n  echo '{{\"run\":\"run-model-1\",\"status\":\"queued\"}}'\n  exit 0\nfi\necho '{{}}'\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncmd=\"$1\"\nif [ \"$cmd\" = \"--version\" ]; then\n  echo 'af 2.6.0'\n  exit 0\nfi\nif [ \"$cmd\" = \"state-root\" ]; then\n  echo '{{\"resolved\":\"{state_root}\"}}'\n  exit 0\nfi\nif [ \"$cmd\" = \"host\" ] && [ \"$2\" = \"id\" ]; then\n  echo '0190a1b2-c3d4-7e5f-8a9b-0000000000ab'\n  exit 0\nfi\nif [ \"$cmd\" = \"start\" ]; then\n  echo '{{\"run\":\"run-model-1\",\"status\":\"queued\"}}'\n  exit 0\nfi\nif [ \"$cmd\" = \"cost\" ]; then\n  printf '{{\"format\":\"af-cost/1\",\"run\":\"%s\",\"by\":\"%s\",\"human_env\":\"%s\",\"summary\":{{\"total_tokens\":4200}}}}\\n' \"$3\" \"$5\" \"${{AF_HUMAN_SURFACE:-unset}}\"\n  exit 0\nfi\necho '{{}}'\n",
             log = af_log_path.display(),
             state_root = state_root.display(),
         );
@@ -157,7 +158,7 @@ impl StartHarness {
             allowed_origins: Vec::new(),
             resume_cmd: None,
             lock_home,
-            data_dir: Some(data_dir),
+            data_dir: Some(data_dir.clone()),
             web_dir: None,
             migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
         };
@@ -175,6 +176,7 @@ impl StartHarness {
         );
         Self {
             _root_guard: guard,
+            data_dir,
             repo_dir,
             af_log_path,
             server,
@@ -305,4 +307,68 @@ async fn codex_model_or_managed_is_refused_and_plain_codex_still_starts() {
     assert!(lines[0].contains("--provider codex"), "{}", lines[0]);
     assert!(!lines[0].contains("--managed"), "{}", lines[0]);
     assert!(!lines[0].contains("--model"), "{}", lines[0]);
+}
+
+#[tokio::test]
+async fn post_af_cost_is_read_only_without_human_surface_and_validates_run() {
+    let h = StartHarness::start("cost").await;
+    let pid = h.project().await;
+
+    let (st, res) = http_req(
+        h.server.port(),
+        Method::POST,
+        "/api/af/cost",
+        Some(json!({
+            "project": pid,
+            "run": "run-cost-700",
+            "human": true,
+            "argv": ["--should-be-ignored"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{res}");
+    assert_eq!(res["code"], 0, "{res}");
+    let stdout_val: Value =
+        serde_json::from_str(res["stdout"].as_str().expect("stdout str").trim())
+            .expect("parse af cost stdout");
+    assert_eq!(stdout_val["format"], "af-cost/1");
+    assert_eq!(stdout_val["run"], "run-cost-700");
+    assert_eq!(stdout_val["by"], "task");
+    assert_eq!(stdout_val["human_env"], "unset");
+    assert_eq!(stdout_val["summary"]["total_tokens"], 4200);
+
+    let log_raw = fs::read_to_string(&h.af_log_path).expect("read af log");
+    let cost_lines: Vec<&str> = log_raw
+        .lines()
+        .filter(|line| line.starts_with("cost "))
+        .collect();
+    assert_eq!(cost_lines, vec!["cost --run run-cost-700 --by task"]);
+
+    let calls_raw = fs::read_to_string(h.data_dir.join("af-calls.jsonl")).expect("af-calls.jsonl");
+    let cost_entry = calls_raw
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|v| v["argv"].as_array().and_then(|a| a.first()) == Some(&json!("cost")))
+        .expect("cost call logged in af-calls.jsonl");
+    assert_eq!(cost_entry["kind"], "read", "{cost_entry}");
+    assert_eq!(cost_entry["human"], false, "{cost_entry}");
+
+    let (bad_st, bad_res) = http_req(
+        h.server.port(),
+        Method::POST,
+        "/api/af/cost",
+        Some(json!({ "project": pid, "run": "--inject" })),
+    )
+    .await;
+    assert_eq!(bad_st, StatusCode::BAD_REQUEST, "{bad_res}");
+    assert_eq!(bad_res["error"]["code"], "invalid_request", "{bad_res}");
+    let log_after = fs::read_to_string(&h.af_log_path).expect("read af log after invalid");
+    assert_eq!(
+        log_after
+            .lines()
+            .filter(|line| line.starts_with("cost "))
+            .count(),
+        1,
+        "invalid run must not invoke af cost"
+    );
 }

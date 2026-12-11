@@ -648,6 +648,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
   - `kit_too_old`(종료 코드 `78`) → HTTP `409`, `diagnostic: { code: "kit_too_old", exitCode: 78, message: string }`
   - `kit_upgrade_blocked`(종료 코드 `78`) → HTTP `409`, `diagnostic: { code: "kit_upgrade_blocked", exitCode: 78, message: string }`
   - 응답 본문은 기존 `code`, `stdout`, `stderr` 필드를 그대로 유지하며, `422`/`409` 이외의 비정상 종료는 기존 오류 매핑을 따른다.
+- **읽기 전용 `POST /api/af/cost` 조작 (#700, #667 P8, 소유자 결정 D5③).** 본문 `{"project", "run"}`을 `af cost --run <run> --by task`(cwd는 해당 프로젝트, `kind: "read"`, 읽기 기본 기한 10초, `human: false` 고정으로 `AF_HUMAN_SURFACE` 미부착) 단발 호출 하나로 변환한다. `project` 누락이나 안전 토큰 검증 실패(빈 값, `-` 시작, 공백·제어문자, 경로 구분자·`..`)는 `af`를 부르지 않고 HTTP `400` `invalid_request`로 거절한다. 응답은 `af`의 종료 코드·표준 출력·표준 오류를 가공 없이 전달하고 `<home>/af-calls.jsonl`에 기록한다.
 
 ### 7.3 붙이기 루프
 
@@ -1810,6 +1811,12 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-12, 설계 변경 (읽기 전용 `POST /api/af/cost` 화면 조작 추가 — §7.2 개정, 소유자 결정 D5③=A, #700 / #667 P8)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§7.2` 변환표에 읽기 전용 `POST /api/af/cost` 조작(본문 `{"project","run"}` → `af cost --run <run> --by task`, `kind: "read"`, 기한 10초, `human: false` 고정으로 `AF_HUMAN_SURFACE` 미부착, 투영기 강제 갱신 제외, 원문 그대로 전달, `af-calls.jsonl` 기록)을 추가하고 `M1.md` §4·C5와 동기화했다 | `#667 P8` 작업당 토큰 표시를 위해 닫힌 화면 조작 목록에 읽기 전용 `cost` 단발 호출 하나를 소유자 결정 D5③=A(`#700`, `IMPLEMENTER-GUIDE §8`)에 따라 추가한다. 원장·중단·정책 전이를 바꾸지 않아 정형 모델은 무변경 | `design/SPEC/CONTRACTS.md`, `design/SPEC/M1.md`, `design/DESIGN.md`, `af-desk-server`(`features/af_cli/cli.rs`, `server.rs`) |
 
 ### 2026-12-12, 그룹 룸 제안과 라우팅 통합 (#754)
 

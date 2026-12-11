@@ -417,13 +417,14 @@ pub async fn handle(
                 argv.push("--remove-v1-registrations".to_string());
             }
         }
-        let kind = if matches!(op, "board" | "doctor") {
+        let kind = if matches!(op, "board" | "doctor" | "cost") {
             AfCallKind::Read
         } else {
             AfCallKind::Write
         };
-        let human = matches!(op, "start" | "abort" | "abort-run" | "claim" | "close")
-            || body.get("human").and_then(Value::as_bool).unwrap_or(false);
+        let human = op != "cost"
+            && (matches!(op, "start" | "abort" | "abort-run" | "claim" | "close")
+                || body.get("human").and_then(Value::as_bool).unwrap_or(false));
         let force_cleanup = body.get("forceCleanup").and_then(Value::as_bool);
         if op == "start" || op == "pm-start" {
             let start_host_mode = ctx.host_state.current_mode();
@@ -1131,6 +1132,33 @@ fn build_af_op_argv_with_mode(
             return Ok(Some((out, needs_project)));
         }
         "abort" | "abort-run" | "claim" | "close" => return pinned_target_argv(op, body),
+        "cost" => {
+            if non_empty_body_str(body, &["project"]).is_none() {
+                return Err(("invalid_request", "Project is required".to_string()));
+            }
+            let Some(run) = body.get("run").and_then(Value::as_str) else {
+                return Err(("invalid_request", "Run is required".to_string()));
+            };
+            if run.is_empty()
+                || run.starts_with('-')
+                || run.contains("..")
+                || run.contains('/')
+                || run.contains('\\')
+                || run.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(("invalid_request", format!("Invalid run: {run}")));
+            }
+            return Ok(Some((
+                vec![
+                    "cost".to_string(),
+                    "--run".to_string(),
+                    run.to_string(),
+                    "--by".to_string(),
+                    "task".to_string(),
+                ],
+                true,
+            )));
+        }
         "publish" | "pause" | "resume" | "unhold" | "approve" | "decide" | "act" | "merge"
         | "retro" => vec![op.to_string()],
         _ => return Ok(None),
@@ -4703,5 +4731,60 @@ mod tests {
             "seq must continue monotonically from af-calls.jsonl.1 after rotation crash"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cost_op_builds_read_only_by_task_argv_and_validates_run_token() {
+        let ok = build_af_op_argv(
+            "cost",
+            &json!({
+                "project": "/tmp/demo",
+                "run": "01944c10-1234-7000-8000-000000000001",
+                "argv": ["--ignored"],
+                "card": "ignored-card"
+            }),
+        )
+        .expect("valid cost op")
+        .expect("cost op present");
+        assert_eq!(
+            ok,
+            (
+                vec![
+                    "cost".to_string(),
+                    "--run".to_string(),
+                    "01944c10-1234-7000-8000-000000000001".to_string(),
+                    "--by".to_string(),
+                    "task".to_string(),
+                ],
+                true
+            )
+        );
+        assert_eq!(
+            super::default_af_timeout(super::AfCallKind::Read, &ok.0),
+            super::AF_READ_TIMEOUT
+        );
+
+        for bad in [
+            json!({ "run": "run-1" }),
+            json!({ "project": "/tmp/demo" }),
+            json!({ "project": "/tmp/demo", "run": "" }),
+            json!({ "project": "/tmp/demo", "run": "   " }),
+            json!({ "project": "/tmp/demo", "run": " run-1" }),
+            json!({ "project": "/tmp/demo", "run": "run-1\n" }),
+            json!({ "project": "/tmp/demo", "run": "run\u{00a0}1" }),
+            json!({ "project": "/tmp/demo", "run": "--all" }),
+            json!({ "project": "/tmp/demo", "run": "run 1" }),
+            json!({ "project": "/tmp/demo", "run": "../escape" }),
+            json!({ "project": "/tmp/demo", "run": "a/b" }),
+            json!({ "project": "/tmp/demo", "run": "a\nb" }),
+        ] {
+            let err = build_af_op_argv("cost", &bad).expect_err("unsafe cost body must fail");
+            assert_eq!(err.0, "invalid_request", "unexpected error for {bad}");
+        }
+        assert_eq!(
+            build_af_op_argv("unknown-op-700", &json!({ "project": "/tmp/demo" }))
+                .expect("unknown op returns None"),
+            None
+        );
     }
 }
