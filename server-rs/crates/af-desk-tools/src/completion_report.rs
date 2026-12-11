@@ -10,8 +10,11 @@ use sha2::{Digest, Sha256};
 
 pub const UNSHIP_TRIGGER: &str = "Remove server-rs/crates/af-desk-tools/src/completion_report.rs and its completion-report subcommand in server-rs/crates/af-desk-tools/src/lib.rs and src/main.rs once hosted CI resumes and main branch protection enforces the same checks (ADR-0035 §6.5).";
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 const DEFAULT_BASE_REF: &str = "origin/main";
+const EMPTY_RANGE_LOG_PAYLOAD: &str = "status=empty_range\nreason=base_sha_equals_commit_sha\n";
+const RUNNER_BIN_NAME: &str = "af-journey-runner";
+const SERVER_BIN_NAME: &str = "af-desk-server";
 const UNRUN_TESTS_PENDING_REL: &str = "tools/ci-unrun-tests-pending.txt";
 const JOURNEYS_DIR_REL: &str = "tests/journeys";
 const REDLIST_DIR_REL: &str = "tests/journeys-redlist";
@@ -39,6 +42,7 @@ pub struct ReportOptions {
     pub out_path: Option<PathBuf>,
     pub runner_bin: Option<PathBuf>,
     pub server_bin: Option<PathBuf>,
+    pub cargo_target_dir: Option<PathBuf>,
     pub strict: bool,
 }
 
@@ -50,6 +54,7 @@ impl Default for ReportOptions {
             out_path: None,
             runner_bin: None,
             server_bin: None,
+            cargo_target_dir: None,
             strict: false,
         }
     }
@@ -73,8 +78,9 @@ pub struct CommandOutput {
     pub stderr: String,
 }
 
+#[cfg(test)]
 impl CommandOutput {
-    pub fn exited(exit_code: i32, stdout: impl Into<String>, stderr: impl Into<String>) -> Self {
+    fn exited(exit_code: i32, stdout: impl Into<String>, stderr: impl Into<String>) -> Self {
         Self {
             exit_code,
             terminated_by_signal: None,
@@ -83,7 +89,7 @@ impl CommandOutput {
         }
     }
 
-    pub fn signaled(signal: i32, stdout: impl Into<String>, stderr: impl Into<String>) -> Self {
+    fn signaled(signal: i32, stdout: impl Into<String>, stderr: impl Into<String>) -> Self {
         Self {
             exit_code: 128 + signal,
             terminated_by_signal: Some(signal),
@@ -91,7 +97,9 @@ impl CommandOutput {
             stderr: stderr.into(),
         }
     }
+}
 
+impl CommandOutput {
     pub fn succeeded(&self) -> bool {
         self.terminated_by_signal.is_none() && self.exit_code == 0
     }
@@ -146,6 +154,10 @@ pub struct EnvironmentInfo {
     pub os: String,
     pub arch: String,
     pub rustc_version: String,
+    pub runner_bin: String,
+    pub server_bin: String,
+    pub runner_bin_sha256: Option<String>,
+    pub server_bin_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +279,12 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
         }
     };
 
+    let options = ReportOptions {
+        cargo_target_dir: env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| !dir.as_os_str().is_empty()),
+        ..options
+    };
     let mut runner = ProcessCommandRunner;
     run_cli_with_runner(&options, &mut runner, stdout, stderr)
 }
@@ -292,6 +310,13 @@ pub fn run_cli_with_runner(
                 report.summary.journeys_total,
                 report.redlist_count,
             );
+            if lint_range_empty(&report) {
+                let _ = writeln!(
+                    stderr,
+                    "WARNING: lint diff range {}..HEAD is empty (base_sha == commit_sha); lint recorded as empty_range, not passed. For a merge commit already on the base branch, rerun with --base HEAD^1",
+                    report.base_sha
+                );
+            }
             if build_failed(&report) {
                 let _ = writeln!(
                     stderr,
@@ -313,6 +338,13 @@ pub fn run_cli_with_runner(
             2
         }
     }
+}
+
+pub fn lint_range_empty(report: &CompletionReport) -> bool {
+    report
+        .commands
+        .iter()
+        .any(|cmd| cmd.id == "lint" && cmd.status == "empty_range")
 }
 
 pub fn build_failed(report: &CompletionReport) -> bool {
@@ -383,7 +415,7 @@ pub fn generate_report(
     let commit_sha = run_git_trimmed(&repo_root, &["rev-parse", "HEAD"])?;
     let tree_sha = run_git_trimmed(&repo_root, &["rev-parse", "HEAD^{tree}"])?;
     let base_sha = run_git_trimmed(&repo_root, &["merge-base", &options.base_ref, "HEAD"])?;
-    let environment = collect_environment_info()?;
+    let rustc_version = collect_rustc_version(&repo_root)?;
     let ci_unrun_tests_pending_lines = count_file_lines(&repo_root.join(UNRUN_TESTS_PENDING_REL))?;
 
     let journey_files = collect_journey_rel_paths(&repo_root, JOURNEYS_DIR_REL)?;
@@ -398,17 +430,18 @@ pub fn generate_report(
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned());
 
-    let server_target_dir = resolve_server_target_dir(&repo_root);
-    let runner_bin = options.runner_bin.clone().unwrap_or_else(|| {
-        server_target_dir
-            .join("debug")
-            .join(format!("af-journey-runner{}", env::consts::EXE_SUFFIX))
-    });
-    let server_bin = options.server_bin.clone().unwrap_or_else(|| {
-        server_target_dir
-            .join("debug")
-            .join(format!("af-desk-server{}", env::consts::EXE_SUFFIX))
-    });
+    let runner_bin = resolve_bin_target(
+        &repo_root,
+        options.cargo_target_dir.as_deref(),
+        options.runner_bin.as_deref(),
+        RUNNER_BIN_NAME,
+    );
+    let server_bin = resolve_bin_target(
+        &repo_root,
+        options.cargo_target_dir.as_deref(),
+        options.server_bin.as_deref(),
+        SERVER_BIN_NAME,
+    );
 
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let mut commands = Vec::new();
@@ -426,8 +459,18 @@ pub fn generate_report(
         cwd: repo_root.clone(),
         is_cargo_command: false,
     };
-    let lint_out = runner.run(&lint_spec)?;
-    commands.push(record_command(&lint_spec, &lint_out));
+    if base_sha == commit_sha {
+        commands.push(CommandRecord {
+            id: lint_spec.id,
+            command: lint_spec.display_command,
+            status: "empty_range".to_string(),
+            exit_code: None,
+            log_sha256: sha256_hex(EMPTY_RANGE_LOG_PAYLOAD.as_bytes()),
+        });
+    } else {
+        let lint_out = runner.run(&lint_spec)?;
+        commands.push(record_command(&lint_spec, &lint_out));
+    }
 
     let policy_spec = CommandSpec {
         id: "policy_model".to_string(),
@@ -495,6 +538,20 @@ pub fn generate_report(
     let build_out = runner.run(&build_spec)?;
     let build_ok = build_out.succeeded();
     commands.push(record_command(&build_spec, &build_out));
+    let (runner_bin_sha256, server_bin_sha256) = if build_ok {
+        (file_sha256(&runner_bin.path), file_sha256(&server_bin.path))
+    } else {
+        (None, None)
+    };
+    let environment = EnvironmentInfo {
+        os: env::consts::OS.to_string(),
+        arch: env::consts::ARCH.to_string(),
+        rustc_version,
+        runner_bin: runner_bin.path.to_string_lossy().into_owned(),
+        server_bin: server_bin.path.to_string_lossy().into_owned(),
+        runner_bin_sha256,
+        server_bin_sha256,
+    };
 
     let not_run_sha256 = sha256_hex(NOT_RUN_LOG_PAYLOAD.as_bytes());
     let mut journeys_passed = 0usize;
@@ -502,8 +559,8 @@ pub fn generate_report(
     let mut journeys_not_run = 0usize;
     for rel_path in &journey_files {
         let display_command = format_journey_display_command(
-            runner_bin_override.as_deref(),
-            server_bin_override.as_deref(),
+            &runner_bin.display,
+            &server_bin.display,
             false,
             rel_path,
         );
@@ -516,13 +573,13 @@ pub fn generate_report(
         let spec = CommandSpec {
             id,
             display_command,
-            program: runner_bin.to_string_lossy().into_owned(),
+            program: runner_bin.path.to_string_lossy().into_owned(),
             args: vec![
                 "run".to_string(),
                 "--tier".to_string(),
                 "fake".to_string(),
                 "--server-bin".to_string(),
-                server_bin.to_string_lossy().into_owned(),
+                server_bin.path.to_string_lossy().into_owned(),
                 "--only".to_string(),
                 rel_path.clone(),
             ],
@@ -545,8 +602,8 @@ pub fn generate_report(
     let mut redlist_not_run = 0usize;
     for rel_path in &redlist_files {
         let display_command = format_journey_display_command(
-            runner_bin_override.as_deref(),
-            server_bin_override.as_deref(),
+            &runner_bin.display,
+            &server_bin.display,
             true,
             rel_path,
         );
@@ -566,13 +623,13 @@ pub fn generate_report(
         let spec = CommandSpec {
             id,
             display_command,
-            program: runner_bin.to_string_lossy().into_owned(),
+            program: runner_bin.path.to_string_lossy().into_owned(),
             args: vec![
                 "run".to_string(),
                 "--tier".to_string(),
                 "fake".to_string(),
                 "--server-bin".to_string(),
-                server_bin.to_string_lossy().into_owned(),
+                server_bin.path.to_string_lossy().into_owned(),
                 "--expect-fail".to_string(),
                 "--only".to_string(),
                 rel_path.clone(),
@@ -608,7 +665,7 @@ pub fn generate_report(
     }
 
     let commands_total = commands.len();
-    let commands_not_run = commands.iter().filter(|c| c.status == "not_run").count();
+    let commands_not_run = commands.iter().filter(|c| c.status != "executed").count();
     let commands_passed = commands.iter().filter(|c| c.exit_code == Some(0)).count();
     let commands_failed = commands_total - commands_passed - commands_not_run;
 
@@ -650,22 +707,56 @@ pub fn generate_report(
     })
 }
 
+struct BinTarget {
+    path: PathBuf,
+    display: String,
+}
+
+fn resolve_bin_target(
+    repo_root: &Path,
+    cargo_target_dir: Option<&Path>,
+    override_path: Option<&Path>,
+    name: &str,
+) -> BinTarget {
+    if let Some(path) = override_path {
+        return BinTarget {
+            path: repo_root.join(path),
+            display: path.to_string_lossy().into_owned(),
+        };
+    }
+    let target_dir = cargo_target_dir
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| repo_root.join(dir))
+        .unwrap_or_else(|| repo_root.join("server-rs/target"));
+    BinTarget {
+        path: target_dir
+            .join("debug")
+            .join(format!("{name}{}", env::consts::EXE_SUFFIX)),
+        display: name.to_string(),
+    }
+}
+
+fn file_sha256(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher).ok()?;
+    Some(lower_hex(&hasher.finalize()))
+}
+
 fn format_journey_display_command(
-    runner_override: Option<&str>,
-    server_override: Option<&str>,
+    runner_display: &str,
+    server_display: &str,
     expect_fail: bool,
     rel_path: &str,
 ) -> String {
     let mut parts = vec![
-        runner_override.unwrap_or("af-journey-runner").to_string(),
+        runner_display.to_string(),
         "run".to_string(),
         "--tier".to_string(),
         "fake".to_string(),
+        "--server-bin".to_string(),
+        server_display.to_string(),
     ];
-    if let Some(srv) = server_override {
-        parts.push("--server-bin".to_string());
-        parts.push(srv.to_string());
-    }
     if expect_fail {
         parts.push("--expect-fail".to_string());
     }
@@ -1025,7 +1116,10 @@ fn is_path_delimiter(byte: u8) -> bool {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
+    lower_hex(&Sha256::digest(bytes))
+}
+
+fn lower_hex(digest: &[u8]) -> String {
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {
         use std::fmt::Write as _;
@@ -1034,10 +1128,28 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn collect_environment_info() -> Result<EnvironmentInfo, String> {
-    let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
-    let output = Command::new(&rustc)
+fn resolve_rustc_program(rustc_env: Option<&str>, cargo_env: Option<&str>) -> PathBuf {
+    if let Some(rustc) = rustc_env.filter(|v| !v.trim().is_empty()) {
+        return PathBuf::from(rustc);
+    }
+    if let Some(cargo) = cargo_env.filter(|v| !v.trim().is_empty()) {
+        let sibling = Path::new(cargo).with_file_name(format!("rustc{}", env::consts::EXE_SUFFIX));
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from("rustc")
+}
+
+fn collect_rustc_version(repo_root: &Path) -> Result<String, String> {
+    let rustc_path = resolve_rustc_program(
+        env::var("RUSTC").ok().as_deref(),
+        env::var("CARGO").ok().as_deref(),
+    );
+    let rustc = rustc_path.display().to_string();
+    let output = Command::new(&rustc_path)
         .arg("--version")
+        .current_dir(repo_root)
         .output()
         .map_err(|err| format!("failed to invoke {rustc} --version: {err}"))?;
     if !output.status.success() {
@@ -1051,11 +1163,7 @@ fn collect_environment_info() -> Result<EnvironmentInfo, String> {
     if rustc_version.is_empty() {
         return Err(format!("{rustc} --version returned empty output"));
     }
-    Ok(EnvironmentInfo {
-        os: env::consts::OS.to_string(),
-        arch: env::consts::ARCH.to_string(),
-        rustc_version,
-    })
+    Ok(rustc_version)
 }
 
 fn resolve_repo_root(override_root: Option<&Path>) -> Result<PathBuf, String> {
@@ -1065,13 +1173,6 @@ fn resolve_repo_root(override_root: Option<&Path>) -> Result<PathBuf, String> {
     };
     fs::canonicalize(&raw)
         .map_err(|err| format!("failed to resolve repo root {}: {err}", raw.display()))
-}
-
-fn resolve_server_target_dir(repo_root: &Path) -> PathBuf {
-    match env::var("CARGO_TARGET_DIR") {
-        Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
-        _ => repo_root.join("server-rs/target"),
-    }
 }
 
 fn ensure_clean_working_tree(repo_root: &Path) -> Result<(), String> {
@@ -1188,6 +1289,10 @@ mod tests {
             repo.write("tests/journeys-redlist/x02.journey.json", "{}\n");
             repo.git(&["add", "-A"]);
             repo.git(&["commit", "-q", "-m", "initial"]);
+            repo.git(&["checkout", "-q", "-b", "feat"]);
+            repo.write("extra.txt", "feature\n");
+            repo.git(&["add", "extra.txt"]);
+            repo.git(&["commit", "-q", "-m", "feat commit"]);
             repo
         }
 
@@ -1370,10 +1475,6 @@ mod tests {
     fn identical_json_across_two_runs_with_different_volatile_values_and_pinned_base_sha() {
         let repo = TempGitRepo::new();
         let base_sha = repo.rev_parse("main");
-        repo.git(&["checkout", "-q", "-b", "feat"]);
-        repo.write("extra.txt", "feature\n");
-        repo.git(&["add", "extra.txt"]);
-        repo.git(&["commit", "-q", "-m", "feat commit"]);
 
         let out1 = env::temp_dir().join(format!(
             "af-cr-det-1-{}.json",
@@ -1441,6 +1542,7 @@ mod tests {
             out_path: Some(out_file.clone()),
             runner_bin: Some(PathBuf::from("/custom/af-journey-runner")),
             server_bin: Some(PathBuf::from("/custom/af-desk-server")),
+            cargo_target_dir: None,
             strict: false,
         };
 
@@ -1663,6 +1765,335 @@ mod tests {
         }));
         let err_head = generate_report(&opts, &mut head_runner).expect_err("mid-run head move");
         assert!(err_head.contains("HEAD or tree changed"), "{err_head}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_runner_decodes_real_child_signal_and_exit_code() {
+        let spec_for = |script: &str| CommandSpec {
+            id: "real".to_string(),
+            display_command: format!("sh -c {script}"),
+            program: "sh".to_string(),
+            args: vec!["-c".to_string(), script.to_string()],
+            cwd: env::temp_dir(),
+            is_cargo_command: false,
+        };
+
+        let signaled = ProcessCommandRunner
+            .run(&spec_for("echo before; kill -KILL $$; echo after"))
+            .expect("run signaled child");
+        assert_eq!(signaled.terminated_by_signal, Some(9));
+        assert_eq!(signaled.exit_code, 137);
+        assert_eq!(signaled.stdout, "before\n");
+        assert!(!signaled.succeeded());
+        assert_eq!(classify_redlist_output(&signaled), "harness_error");
+
+        let exited = ProcessCommandRunner
+            .run(&spec_for("exit 3"))
+            .expect("run exiting child");
+        assert_eq!(exited.terminated_by_signal, None);
+        assert_eq!(exited.exit_code, 3);
+        assert!(!exited.succeeded());
+
+        let ok = ProcessCommandRunner
+            .run(&spec_for("exit 0"))
+            .expect("run ok child");
+        assert_eq!((ok.exit_code, ok.terminated_by_signal), (0, None));
+        assert!(ok.succeeded());
+    }
+
+    #[test]
+    fn base_sha_is_merge_base_not_base_ref_tip_when_base_moved_ahead() {
+        let repo = TempGitRepo::new();
+        let fork_point = repo.rev_parse("main");
+        repo.git(&["checkout", "-q", "main"]);
+        repo.write("main-only.txt", "main moved\n");
+        repo.git(&["add", "main-only.txt"]);
+        repo.git(&["commit", "-q", "-m", "main moved ahead"]);
+        let main_tip = repo.rev_parse("main");
+        repo.git(&["checkout", "-q", "feat"]);
+        assert_ne!(fork_point, main_tip);
+
+        let opts = ReportOptions {
+            repo_root: Some(repo.0.clone()),
+            base_ref: "main".to_string(),
+            ..ReportOptions::default()
+        };
+        let mut runner = FakeRunner::with_volatile_run(1);
+        let report = generate_report(&opts, &mut runner).expect("report");
+        assert_eq!(report.base_sha, fork_point);
+        assert_ne!(report.base_sha, main_tip);
+        assert_eq!(
+            runner.seen_specs[0].args,
+            vec![
+                "tools/lint-diff.sh",
+                "--diff",
+                &format!("{fork_point}..HEAD")
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_lint_range_is_recorded_as_empty_range_and_fails_strict() {
+        let repo = TempGitRepo::new();
+        repo.git(&["checkout", "-q", "main"]);
+        let head = repo.rev_parse("HEAD");
+        let out_file = env::temp_dir().join(format!(
+            "af-cr-empty-range-{}.json",
+            NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let opts = ReportOptions {
+            repo_root: Some(repo.0.clone()),
+            base_ref: "main".to_string(),
+            out_path: Some(out_file.clone()),
+            ..ReportOptions::default()
+        };
+
+        let mut runner = FakeRunner::with_volatile_run(1);
+        let report = generate_report(&opts, &mut runner).expect("report");
+        assert_eq!(report.base_sha, head);
+        assert_eq!(report.commit_sha, head);
+        assert!(runner.seen_specs.iter().all(|spec| spec.id != "lint"));
+        let lint = &report.commands[0];
+        assert_eq!(lint.id, "lint");
+        assert_eq!(lint.status, "empty_range");
+        assert_eq!(lint.exit_code, None);
+        assert_eq!(
+            lint.log_sha256,
+            sha256_hex(EMPTY_RANGE_LOG_PAYLOAD.as_bytes())
+        );
+        assert!(lint_range_empty(&report));
+        assert!(has_blocking_failure(&report));
+        assert_eq!(report.summary.commands_not_run, 1);
+        assert_eq!(report.summary.commands_failed, 1);
+        assert_eq!(
+            report.summary.commands_passed,
+            report.summary.commands_total - 2
+        );
+
+        let mut lenient_stdout = Vec::new();
+        let mut lenient_stderr = Vec::new();
+        let mut lenient_runner = FakeRunner::with_volatile_run(1);
+        let lenient_rc = run_cli_with_runner(
+            &opts,
+            &mut lenient_runner,
+            &mut lenient_stdout,
+            &mut lenient_stderr,
+        );
+        assert_eq!(lenient_rc, 0);
+        assert!(
+            String::from_utf8_lossy(&lenient_stderr).contains("empty_range"),
+            "{}",
+            String::from_utf8_lossy(&lenient_stderr)
+        );
+
+        let strict_opts = ReportOptions {
+            strict: true,
+            ..opts.clone()
+        };
+        let mut strict_stdout = Vec::new();
+        let mut strict_stderr = Vec::new();
+        let mut strict_runner = FakeRunner::with_volatile_run(1);
+        let strict_rc = run_cli_with_runner(
+            &strict_opts,
+            &mut strict_runner,
+            &mut strict_stdout,
+            &mut strict_stderr,
+        );
+        assert_eq!(strict_rc, 1);
+
+        let _ = fs::remove_file(&out_file);
+    }
+
+    #[test]
+    fn journey_display_command_names_the_binaries_actually_run_and_report_hashes_them() {
+        let repo = TempGitRepo::new();
+        let bin_dir = env::temp_dir().join(format!(
+            "af-cr-bins-{}-{}",
+            std::process::id(),
+            NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&bin_dir).expect("mkdir bins");
+        let runner_path = bin_dir.join("runner-bin");
+        let server_path = bin_dir.join("server-bin");
+        fs::write(&runner_path, b"runner-bytes-v1").expect("write runner");
+        fs::write(&server_path, b"server-bytes-v1").expect("write server");
+
+        let opts = ReportOptions {
+            repo_root: Some(repo.0.clone()),
+            base_ref: "main".to_string(),
+            runner_bin: Some(runner_path.clone()),
+            server_bin: Some(server_path.clone()),
+            ..ReportOptions::default()
+        };
+        let mut runner = FakeRunner::with_volatile_run(1);
+        let report = generate_report(&opts, &mut runner).expect("report");
+
+        assert_eq!(
+            report.environment.runner_bin_sha256.as_deref(),
+            Some(sha256_hex(b"runner-bytes-v1").as_str())
+        );
+        assert_eq!(
+            report.environment.server_bin_sha256.as_deref(),
+            Some(sha256_hex(b"server-bytes-v1").as_str())
+        );
+        let journey_spec = runner
+            .seen_specs
+            .iter()
+            .find(|spec| spec.id.starts_with("journey:"))
+            .expect("journey spec");
+        let actual = std::iter::once(journey_spec.program.clone())
+            .chain(journey_spec.args.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(journey_spec.display_command, actual);
+
+        fs::write(&server_path, b"server-bytes-v2").expect("rewrite server");
+        let mut rerun = FakeRunner::with_volatile_run(1);
+        let changed = generate_report(&opts, &mut rerun).expect("changed report");
+        assert_ne!(
+            changed.environment.server_bin_sha256,
+            report.environment.server_bin_sha256
+        );
+        assert_eq!(
+            changed.environment.runner_bin_sha256,
+            report.environment.runner_bin_sha256
+        );
+
+        let mut failed_build = FakeRunner::with_volatile_run(1);
+        failed_build.responses.insert(
+            "build_server_and_runner".to_string(),
+            CommandOutput::exited(101, "", "error: build failed\n"),
+        );
+        let not_built = generate_report(&opts, &mut failed_build).expect("build failed report");
+        assert_eq!(not_built.environment.runner_bin_sha256, None);
+        assert_eq!(not_built.environment.server_bin_sha256, None);
+
+        let _ = fs::remove_dir_all(&bin_dir);
+    }
+
+    #[test]
+    fn bin_targets_resolve_against_repo_root_and_display_machine_independent_names() {
+        let root = Path::new("/repo");
+        let exe = env::consts::EXE_SUFFIX;
+        let repo_default = resolve_bin_target(root, None, None, SERVER_BIN_NAME);
+        assert_eq!(
+            repo_default.path,
+            root.join(format!("server-rs/target/debug/af-desk-server{exe}"))
+        );
+        assert_eq!(repo_default.display, "af-desk-server");
+
+        let abs_target = resolve_bin_target(root, Some(Path::new("/tgt")), None, RUNNER_BIN_NAME);
+        assert_eq!(
+            abs_target.path,
+            Path::new("/tgt").join(format!("debug/af-journey-runner{exe}"))
+        );
+        assert_eq!(abs_target.display, "af-journey-runner");
+
+        let rel_target = resolve_bin_target(root, Some(Path::new("tgt")), None, SERVER_BIN_NAME);
+        assert_eq!(
+            rel_target.path,
+            root.join(format!("tgt/debug/af-desk-server{exe}"))
+        );
+
+        let empty_target = resolve_bin_target(root, Some(Path::new("")), None, SERVER_BIN_NAME);
+        assert_eq!(empty_target.path, repo_default.path);
+
+        let abs_override = resolve_bin_target(
+            root,
+            Some(Path::new("/tgt")),
+            Some(Path::new("/custom/srv")),
+            SERVER_BIN_NAME,
+        );
+        assert_eq!(abs_override.path, Path::new("/custom/srv"));
+        assert_eq!(abs_override.display, "/custom/srv");
+
+        let rel_override = resolve_bin_target(
+            root,
+            None,
+            Some(Path::new("server-rs/target/debug/af-desk-server")),
+            SERVER_BIN_NAME,
+        );
+        assert_eq!(
+            rel_override.path,
+            root.join("server-rs/target/debug/af-desk-server")
+        );
+        assert_eq!(
+            rel_override.display,
+            "server-rs/target/debug/af-desk-server"
+        );
+    }
+
+    #[test]
+    fn default_journey_command_always_passes_server_bin_and_records_actual_paths_in_environment() {
+        let repo = TempGitRepo::new();
+        let opts = ReportOptions {
+            repo_root: Some(repo.0.clone()),
+            base_ref: "main".to_string(),
+            ..ReportOptions::default()
+        };
+        let mut runner = FakeRunner::with_volatile_run(1);
+        let report = generate_report(&opts, &mut runner).expect("report");
+        let root = fs::canonicalize(&repo.0).expect("canonical root");
+        let exe = env::consts::EXE_SUFFIX;
+        let runner_path = root.join(format!("server-rs/target/debug/af-journey-runner{exe}"));
+        let server_path = root.join(format!("server-rs/target/debug/af-desk-server{exe}"));
+
+        let journey_spec = runner
+            .seen_specs
+            .iter()
+            .find(|spec| spec.id == "journey:tests/journeys/feature/j01.journey.json")
+            .expect("journey spec");
+        assert_eq!(
+            journey_spec.display_command,
+            "af-journey-runner run --tier fake --server-bin af-desk-server --only tests/journeys/feature/j01.journey.json"
+        );
+        assert_eq!(journey_spec.program, runner_path.to_string_lossy());
+        assert_eq!(
+            journey_spec.args,
+            vec![
+                "run".to_string(),
+                "--tier".to_string(),
+                "fake".to_string(),
+                "--server-bin".to_string(),
+                server_path.to_string_lossy().into_owned(),
+                "--only".to_string(),
+                "tests/journeys/feature/j01.journey.json".to_string(),
+            ]
+        );
+        assert_eq!(report.environment.runner_bin, runner_path.to_string_lossy());
+        assert_eq!(report.environment.server_bin, server_path.to_string_lossy());
+        assert_eq!(report.environment.runner_bin_sha256, None);
+        assert_eq!(report.environment.server_bin_sha256, None);
+    }
+
+    #[test]
+    fn rustc_resolution_prefers_rustc_env_then_cargo_sibling() {
+        let dir = env::temp_dir().join(format!(
+            "af-cr-toolchain-{}-{}",
+            std::process::id(),
+            NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("mkdir toolchain");
+        let cargo = dir.join(format!("cargo{}", env::consts::EXE_SUFFIX));
+        let sibling = dir.join(format!("rustc{}", env::consts::EXE_SUFFIX));
+        fs::write(&cargo, b"").expect("write cargo");
+        let cargo_str = cargo.to_string_lossy().into_owned();
+
+        assert_eq!(
+            resolve_rustc_program(None, Some(&cargo_str)),
+            PathBuf::from("rustc")
+        );
+        fs::write(&sibling, b"").expect("write rustc");
+        assert_eq!(resolve_rustc_program(None, Some(&cargo_str)), sibling);
+        assert_eq!(
+            resolve_rustc_program(Some("/pinned/rustc"), Some(&cargo_str)),
+            PathBuf::from("/pinned/rustc")
+        );
+        assert_eq!(resolve_rustc_program(Some(" "), Some(&cargo_str)), sibling);
+        assert_eq!(resolve_rustc_program(None, None), PathBuf::from("rustc"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
