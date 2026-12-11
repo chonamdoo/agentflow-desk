@@ -232,12 +232,13 @@ impl ProjectionWriter {
         if let Some(parent) = self.db_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        if self.db_path.exists() && has_valid_sqlite_header(&self.db_path) {
-            if let Ok(conn) = Connection::open(&self.db_path) {
-                if configure_connection(&conn).is_ok() && has_valid_schema(&conn) {
-                    return Ok(Some(conn));
-                }
-            }
+        if self.db_path.exists()
+            && has_valid_sqlite_header(&self.db_path)
+            && let Ok(conn) = Connection::open(&self.db_path)
+            && configure_connection(&conn).is_ok()
+            && has_valid_schema(&conn)
+        {
+            return Ok(Some(conn));
         }
         Ok(None)
     }
