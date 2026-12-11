@@ -1193,11 +1193,11 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
 ```sql
 CREATE TABLE projects (id TEXT PRIMARY KEY, path TEXT, kit_json TEXT);
 CREATE TABLE runs  (project TEXT, run TEXT, origin TEXT, card_state TEXT, desired TEXT, row_json TEXT, PRIMARY KEY (project, run));
-CREATE TABLE cards (project TEXT, key TEXT, origin TEXT, title TEXT, provider TEXT, host TEXT, request_id TEXT, run TEXT, card_state TEXT, PRIMARY KEY (project, key));
+CREATE TABLE cards (project TEXT, key TEXT, origin TEXT, title TEXT, provider TEXT, host TEXT, request_id TEXT, run TEXT, card_state TEXT, exec_args_json TEXT, PRIMARY KEY (project, key));
 CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 ```
 
-채우는 법은 하나다: `af status --all --board`의 스냅숏을 읽어 프로젝트 단위로 통째로 바꾼다(프로젝트마다 한 트랜잭션). 열 수 없거나 스키마가 다르면 지우고 다시 만든다.
+채우는 법은 하나다: `af status --all --board`의 스냅숏을 읽어 프로젝트 단위로 통째로 바꾸고(프로젝트마다 한 트랜잭션), `meta` 표에 `board_schema`(`"af-board/1"`), `state_root`, `global_json`, `self_json`, `project_order_json`, 프로젝트별 `project_board:<id>`(`{control, scope, requests, prs, roles, capacity, project, snapshot_verified?}`)를 기록하며 사라진 프로젝트의 `runs`·`cards`·`projects`·`project_board:<id>`·`github_display:<id>`를 정리한다. Rust 호스트는 `HostMode::Normal` 기동 시 초기 스냅숏·`af status --all --watch --events` 이벤트 감시·10초 주기 폴링·`af` 상태 변경 뒤 갱신으로 이 파일을 유지한다(`af` 실행 파일이 없는 환경에서는 기존 파일을 건드리지 않는다). 열 수 없거나 스키마·무결성(`PRAGMA quick_check(1)`)이 맞지 않으면 `.db`·`-wal`·`-shm`·`-journal`을 지우고 다시 만든다. 단, 기동 시 게시 자격 증명 금지 경로 검사(§7.1)는 기존 파일이 손상됐으면 자동 삭제하지 않고 fail-closed로 기동을 거절하며, 파일이 없거나 정상이고 `af`가 가용하면 금지 경로 검사 전에 1회 동기 스냅숏으로 최신 `af` 프로젝트·run worktree 경로를 반영한 뒤 검사한다.
 
 ### 20.2 서버 DB
 
@@ -1499,7 +1499,7 @@ gates:
 ### 27.1 단일 코어 비침범
 
 - **QA는 `af`의 입력이 아니다.** QA 결과(PASS 포함)는 `run.done`, 병합, 릴리스, 카드 완료를 승인하지 않는다(`isAfRunDone: false`).
-- **QA 코드는 `af`를 호출하지 않는다.** QA 모듈(`af_desk_db::qa_nodes_leases`, `af_desk_server::qa_browser`)은 호출기(`af_desk_server::features::af_cli`)를 참조할 수 없다(`af-arch-lint` 규칙 `qa-not-import-af-invoker`, `.agent-flow/arch-rules.toml`). 요청의 커밋 SHA는 서버가 가진 `af` 투영의 `prs[].sha`에서만 고르며, 연결 열쇠는 core의 `af_run` id다.
+- **QA 코드는 `af`를 호출하지 않는다.** QA 모듈(`af_desk_db::qa_nodes_leases`, `af_desk_server::qa_browser`)은 호출기(`af_desk_server::features::af_cli`)를 참조할 수 없다(`af-arch-lint` 규칙 `qa-not-import-af-invoker`, `.agent-flow/arch-rules.toml`). 요청의 커밋 SHA는 서버가 가진 `af` 투영(`<home>/projection.db`, §20.1)의 `meta['project_board:<id>'].prs[].sha`에서만 고르며, 연결 열쇠는 core의 `af_run` id다.
 - **서버가 Mac에 명령을 밀지 않는다.** Mac QA 노드가 당겨서(pull) 실행하며, 서버가 주는 것은 등록된 `suite_id`와 커밋 SHA뿐이다.
 
 ### 27.2 요청, 승인, 인증
@@ -1666,6 +1666,13 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-11, 설계 변경 (Rust 호스트 `af` 투영(`<home>/projection.db`) 작성기 복구 — §20.1 `cards.exec_args_json`·기동/감시/폴링/복구 경계 및 §27.1 투영 위치 명시, 소유자 결정 A안, #685)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§20.1`의 `cards` 표 DDL에 `exec_args_json TEXT` 열(10열)을 정합 반영하고, `meta` 표 키(`board_schema`, `state_root`, `global_json`, `self_json`, `project_order_json`, `project_board:<id>`), `HostMode::Normal` 기동·`--watch --events`·10초 폴링·변경 뒤 갱신, 손상 파일 재생성(`.db`/`-wal`/`-shm`/`-journal`) 및 기동 `publish_credential` 검사 선행 fail-closed·동기 스냅숏 경계를 명시했다 | TS 서버 은퇴(`1c2b7368e`)로 사라진 `projection.db` 작성기를 Rust 호스트에 복구하면서 기존 TS 시절 파일 호환(10열 `cards`), `publish_credential` 손상 파일 fail-closed 계약, `af` 미설치 시 무변경 경계를 계약에 고정하기 위함(#685, 소유자 결정 A안). 원장·중단·임대·정책 전이 규칙은 무변경(`abort_model`·`gates_model`·`qa_lease_model`·`policy_model` 반례 0, `check_model_drift --strict` PASS) | `af-desk-db`(`projection.rs`), `af-desk-server`(`features/af_cli/projector.rs`, `server.rs`, `tests/af_projection_recovery_e2e.rs`) |
+| 2 | `§27.1`의 "서버가 가진 `af` 투영"을 `<home>/projection.db`(§20.1)의 `meta['project_board:<id>'].prs[].sha`로 명시하고, `docs/qa/desk-feature-map.md` `X06b`를 운영 투영 작성기 기반 집행으로 전환했다 | PR8-QA(#681)에서 기록한 `§27.1`·`§27.2` 투영 커밋 SHA 운영 공백과 웹 QA 요청 400(ADR-0035 §9.1)을 `qa-not-import-af-invoker` 규칙을 지키면서 닫기 위함(#685, 소유자 결정 A안) | `design/SPEC/CONTRACTS.md`, `design/DESIGN.md`, `docs/qa/desk-feature-map.md`, `af-desk-server`(`tests/af_projection_recovery_e2e.rs`) |
 
 ### 2026-12-11, 설계 변경 (`af start` 모델 선택 — claude 연결·codex 숨김 유지, 공장 시작 보류 사유 표시, ADR-0035 §5.3, 소유자 결정 E·D, #708)
 
