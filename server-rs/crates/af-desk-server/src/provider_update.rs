@@ -304,6 +304,48 @@ struct ActiveUpdateSlot {
     done_rx: Option<oneshot::Receiver<()>>,
 }
 
+struct ActiveUpdateSlotGuard {
+    manager: Arc<ProviderUpdateManager>,
+    provider: SupportedProvider,
+    done_tx: Option<oneshot::Sender<()>>,
+    armed: bool,
+}
+
+impl ActiveUpdateSlotGuard {
+    fn new(
+        manager: Arc<ProviderUpdateManager>,
+        provider: SupportedProvider,
+        done_tx: oneshot::Sender<()>,
+    ) -> Self {
+        Self {
+            manager,
+            provider,
+            done_tx: Some(done_tx),
+            armed: true,
+        }
+    }
+
+    fn release(mut self) {
+        self.clear_now();
+    }
+
+    fn clear_now(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.manager.clear_active_slot(self.provider);
+            if let Some(tx) = self.done_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+}
+
+impl Drop for ActiveUpdateSlotGuard {
+    fn drop(&mut self) {
+        self.clear_now();
+    }
+}
+
 #[derive(Default)]
 struct RuntimeState {
     active_updates: [Option<ActiveUpdateSlot>; SupportedProvider::ALL.len()],
@@ -577,7 +619,7 @@ impl ProviderUpdateManager {
         let installed = executable.is_some();
         let af_active_runs = query_af_active_runs(req.data_dir, &probe_env);
 
-        let (decision, stop_rx, done_tx) = {
+        let (decision, reserved) = {
             let mut guard = self
                 .runtime
                 .lock()
@@ -602,11 +644,17 @@ impl ProviderUpdateManager {
                     stop_tx: Some(stop_tx),
                     done_rx: Some(done_rx),
                 });
-                (decision, Some(stop_rx), Some(done_tx))
+                (decision, Some((stop_rx, done_tx)))
             } else {
-                (decision, None, None)
+                (decision, None)
             }
         };
+        let reserved = reserved.map(|(stop_rx, done_tx)| {
+            (
+                stop_rx,
+                ActiveUpdateSlotGuard::new(Arc::clone(self), req.provider, done_tx),
+            )
+        });
 
         let argv = match decision {
             ProviderUpdateDecision::Run { argv } => argv,
@@ -616,11 +664,9 @@ impl ProviderUpdateManager {
             }
         };
 
+        let (stop_rx, slot_guard) = reserved.expect("reserved active update slot");
         let Some(bin) = executable else {
-            self.clear_active_slot(req.provider);
-            if let Some(tx) = done_tx {
-                let _ = tx.send(());
-            }
+            slot_guard.release();
             return decision_rejection_response(
                 ProviderUpdateDecision::SkipNotInstalled,
                 req.csp_host,
@@ -629,8 +675,69 @@ impl ProviderUpdateManager {
             .unwrap_or_else(|| provider_update_in_progress_response(req.csp_host, req.skip_csp));
         };
 
+        self.finalize_reserved_update(req, bin, argv, probe_env, stop_rx, slot_guard)
+            .await
+    }
+
+    async fn estop_or_stop_before_spawn(
+        db: &Arc<DeskDb>,
+        stop_rx: &mut oneshot::Receiver<StopReason>,
+    ) -> Option<StopReason> {
+        if let Ok(reason) = stop_rx.try_recv() {
+            return Some(reason);
+        }
+        let estop_active = run_db(db, |d| Ok(crate::policy_shadow::read_estop_fail_closed(d)))
+            .await
+            .unwrap_or(true);
+        if estop_active {
+            return Some(StopReason::Estop);
+        }
+        None
+    }
+
+    fn stop_before_spawn_response(
+        reason: StopReason,
+        csp_host: Option<&str>,
+        skip_csp: bool,
+    ) -> Response<Full<Bytes>> {
+        match reason {
+            StopReason::Estop => decision_rejection_response(
+                ProviderUpdateDecision::SkipEstopActive,
+                csp_host,
+                skip_csp,
+            )
+            .expect("estop rejection always produces an HTTP response"),
+            StopReason::Shutdown => json_error_opts(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_restarted",
+                "Server is shutting down",
+                csp_host,
+                skip_csp,
+            ),
+        }
+    }
+
+    async fn finalize_reserved_update(
+        self: &Arc<Self>,
+        req: StartUpdateRequest<'_>,
+        bin: PathBuf,
+        argv: &'static [&'static str],
+        probe_env: SetupProbeEnv,
+        mut stop_rx: oneshot::Receiver<StopReason>,
+        slot_guard: ActiveUpdateSlotGuard,
+    ) -> Response<Full<Bytes>> {
+        if let Some(reason) = Self::estop_or_stop_before_spawn(req.db, &mut stop_rx).await {
+            slot_guard.release();
+            return Self::stop_before_spawn_response(reason, req.csp_host, req.skip_csp);
+        }
+
         let started_at = now_iso();
         let before_version = probe_update_version(&bin, &probe_env).await;
+        if let Some(reason) = Self::estop_or_stop_before_spawn(req.db, &mut stop_rx).await {
+            slot_guard.release();
+            return Self::stop_before_spawn_response(reason, req.csp_host, req.skip_csp);
+        }
+
         let entry_snapshot = self.record_active_update(
             req.data_dir,
             req.provider,
@@ -641,18 +748,18 @@ impl ProviderUpdateManager {
         );
 
         let manager = Arc::clone(self);
+        let db = Arc::clone(req.db);
         let provider = req.provider;
         let data_dir = req.data_dir.to_path_buf();
         let setup_cache = Arc::clone(req.setup_cache);
         let publish_credential = req.publish_credential;
         let timeout = self.effective_timeout();
-        let stop_rx = stop_rx.expect("reserved stop_rx");
-        let done_tx = done_tx.expect("reserved done_tx");
         let response_current_version = before_version.clone();
 
         tokio::spawn(async move {
             manager
                 .execute_update_task(UpdateTaskParams {
+                    db,
                     provider,
                     bin,
                     argv,
@@ -664,7 +771,7 @@ impl ProviderUpdateManager {
                     before_version,
                     timeout,
                     stop_rx,
-                    done_tx,
+                    slot_guard,
                 })
                 .await;
         });
@@ -684,20 +791,25 @@ impl ProviderUpdateManager {
         json_response_opts(StatusCode::ACCEPTED, &payload, req.csp_host, req.skip_csp)
     }
 
-    async fn execute_update_task(&self, params: UpdateTaskParams) {
-        let outcome = run_update_subprocess(
-            &params.bin,
-            params.argv,
-            &params.probe_env,
-            params.timeout,
-            params.stop_rx,
-        )
-        .await;
+    async fn execute_update_task(&self, mut params: UpdateTaskParams) {
+        let outcome = match Self::estop_or_stop_before_spawn(&params.db, &mut params.stop_rx).await
+        {
+            Some(reason) => SubprocessResult::Stopped(reason),
+            None => {
+                run_update_subprocess(
+                    &params.bin,
+                    params.argv,
+                    &params.probe_env,
+                    params.timeout,
+                    params.stop_rx,
+                )
+                .await
+            }
+        };
 
         match outcome {
             SubprocessResult::Stopped(StopReason::Shutdown) => {
-                self.clear_active_slot(params.provider);
-                let _ = params.done_tx.send(());
+                params.slot_guard.release();
                 return;
             }
             SubprocessResult::Stopped(StopReason::Estop) => {
@@ -786,8 +898,7 @@ impl ProviderUpdateManager {
         }
 
         params.setup_cache.invalidate_provider(params.provider.id());
-        self.clear_active_slot(params.provider);
-        let _ = params.done_tx.send(());
+        params.slot_guard.release();
     }
 
     fn clear_active_slot(&self, provider: SupportedProvider) {
@@ -888,6 +999,7 @@ impl ProviderUpdateManager {
 }
 
 struct UpdateTaskParams {
+    db: Arc<DeskDb>,
     provider: SupportedProvider,
     bin: PathBuf,
     argv: &'static [&'static str],
@@ -899,7 +1011,7 @@ struct UpdateTaskParams {
     before_version: Option<String>,
     timeout: Duration,
     stop_rx: oneshot::Receiver<StopReason>,
-    done_tx: oneshot::Sender<()>,
+    slot_guard: ActiveUpdateSlotGuard,
 }
 
 enum SubprocessResult {
@@ -993,14 +1105,18 @@ async fn run_update_subprocess(
     let outcome = tokio::select! {
         biased;
         reason = &mut stop_rx => {
-            reap_child_process_group(child_pgid, reap_grace).await;
-            let _ = child.wait().await;
+            let wait_limit = reap_grace + Duration::from_secs(1);
+            tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
+                let _ = tokio::time::timeout(wait_limit, child.wait()).await;
+            });
             pgid_guard.disarm();
             SubprocessResult::Stopped(reason.unwrap_or(StopReason::Shutdown))
         }
         _ = &mut sleep => {
-            reap_child_process_group(child_pgid, reap_grace).await;
-            let _ = child.wait().await;
+            let wait_limit = reap_grace + Duration::from_secs(1);
+            tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
+                let _ = tokio::time::timeout(wait_limit, child.wait()).await;
+            });
             pgid_guard.disarm();
             if let Some(t) = stdout_task {
                 let _ = tokio::time::timeout(Duration::from_millis(200), t).await;
@@ -1091,7 +1207,10 @@ fn tail_utf8_bytes(text: &str, max_bytes: usize) -> String {
         let rest = &text[pos..];
         let marker_len = if rest.starts_with("[REDACTED]") {
             Some(10)
-        } else if rest.len() >= 30 && af_redact::is_exact_redacted_marker(&rest[..30]) {
+        } else if rest
+            .get(..30)
+            .is_some_and(af_redact::is_exact_redacted_marker)
+        {
             Some(30)
         } else {
             None
@@ -1103,7 +1222,11 @@ fn tail_utf8_bytes(text: &str, max_bytes: usize) -> String {
             break;
         }
     }
-    text[adjusted.min(text.len())..].to_string()
+    let mut safe = adjusted.min(text.len());
+    while safe < text.len() && !text.is_char_boundary(safe) {
+        safe += 1;
+    }
+    text[safe..].to_string()
 }
 
 async fn probe_current_version(bin: &Path, probe_env: &SetupProbeEnv) -> Option<String> {
@@ -1587,6 +1710,224 @@ mod tests {
             "/nonexistent/repo"
         );
         assert_eq!(canonicalize_root_path("/"), "/");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tail_utf8_bytes_handles_multibyte_utf8_in_lookback_window() {
+        for pad in 0..48usize {
+            let mut raw = String::new();
+            raw.push_str(&"x".repeat(pad));
+            raw.push_str(&"한글진행상태⠋━✔".repeat(120));
+            raw.push_str("sk-ant-api03-secretvalue1234567890abcdef");
+            raw.push_str(&"⠋-[OK]한글로그".repeat(300));
+            assert!(raw.len() > MAX_DETAIL_BYTES);
+            let out = format_redacted_tail_detail(&raw);
+            assert!(out.len() <= MAX_DETAIL_BYTES);
+            assert!(out.is_char_boundary(0));
+            assert!(!out.contains("secretvalue1234567890abcdef"));
+        }
+    }
+
+    #[test]
+    fn active_update_slot_guard_clears_slot_and_notifies_on_drop() {
+        let manager = Arc::new(ProviderUpdateManager::new());
+        let (stop_tx, _stop_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+        {
+            let mut guard = manager
+                .runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.active_updates[SupportedProvider::Claude.ordinal()] = Some(ActiveUpdateSlot {
+                stop_tx: Some(stop_tx),
+                done_rx: Some(done_rx),
+            });
+        }
+        let slot_guard =
+            ActiveUpdateSlotGuard::new(Arc::clone(&manager), SupportedProvider::Claude, done_tx);
+        assert!(manager.is_provider_updating(SupportedProvider::Claude));
+        let mut waiter = {
+            let mut guard = manager
+                .runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.active_updates[SupportedProvider::Claude.ordinal()]
+                .as_mut()
+                .expect("slot")
+                .done_rx
+                .take()
+                .expect("waiter")
+        };
+        drop(slot_guard);
+        assert!(!manager.is_provider_updating(SupportedProvider::Claude));
+        assert!(waiter.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn post_reserve_estop_recheck_returns_403_and_clears_slot() {
+        let root = std::env::temp_dir().join(format!(
+            "af-provider-update-estop-recheck-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        let log_file = root.join("invocations.log");
+        let bin = bin_dir.join("claude");
+        fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> \"{}\"\nexit 0\n",
+                log_file.display()
+            ),
+        )
+        .expect("write fake cli");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+
+        let db = Arc::new(DeskDb::open(&root.join("desk.sqlite"), None).expect("open db"));
+        let setup_cache = Arc::new(SetupStatusCache::default());
+        let manager = Arc::new(ProviderUpdateManager::new());
+
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+        {
+            let mut guard = manager
+                .runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.active_updates[SupportedProvider::Claude.ordinal()] = Some(ActiveUpdateSlot {
+                stop_tx: Some(stop_tx),
+                done_rx: Some(done_rx),
+            });
+        }
+        let slot_guard =
+            ActiveUpdateSlotGuard::new(Arc::clone(&manager), SupportedProvider::Claude, done_tx);
+        assert!(manager.is_provider_updating(SupportedProvider::Claude));
+
+        db.set_estop(true).expect("enable estop");
+
+        let probe_env =
+            SetupProbeEnv::for_isolated_path(bin_dir, root.clone(), Duration::from_secs(5));
+        let resp = manager
+            .finalize_reserved_update(
+                StartUpdateRequest {
+                    provider: SupportedProvider::Claude,
+                    db: &db,
+                    data_dir: &root,
+                    host_mode: HostMode::Normal,
+                    setup_cache: &setup_cache,
+                    publish_credential: None,
+                    csp_host: None,
+                    skip_csp: true,
+                },
+                bin,
+                SupportedProvider::Claude
+                    .descriptor()
+                    .cli_update
+                    .update_argv,
+                probe_env,
+                stop_rx,
+                slot_guard,
+            )
+            .await;
+
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = resp.into_body().collect().await.expect("body").to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(json["error"]["code"], "estop_active");
+        assert!(!manager.is_provider_updating(SupportedProvider::Claude));
+        assert!(!store_path(&root).exists());
+        assert!(!log_file.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn execute_update_task_rechecks_estop_before_spawn() {
+        let root = std::env::temp_dir().join(format!(
+            "af-provider-update-task-estop-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        let log_file = root.join("invocations.log");
+        let bin = bin_dir.join("claude");
+        fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> \"{}\"\nexit 0\n",
+                log_file.display()
+            ),
+        )
+        .expect("write fake cli");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+
+        let db = Arc::new(DeskDb::open(&root.join("desk.sqlite"), None).expect("open db"));
+        let setup_cache = Arc::new(SetupStatusCache::default());
+        let manager = Arc::new(ProviderUpdateManager::new());
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+        {
+            let mut guard = manager
+                .runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.active_updates[SupportedProvider::Claude.ordinal()] = Some(ActiveUpdateSlot {
+                stop_tx: Some(stop_tx),
+                done_rx: Some(done_rx),
+            });
+        }
+        let slot_guard =
+            ActiveUpdateSlotGuard::new(Arc::clone(&manager), SupportedProvider::Claude, done_tx);
+        manager.record_active_update(
+            &root,
+            SupportedProvider::Claude,
+            ActiveUpdateRecord {
+                started_at: "2026-12-12T00:00:00Z".to_string(),
+                before_version: Some("1.0.0".to_string()),
+            },
+        );
+        db.set_estop(true).expect("enable estop");
+
+        manager
+            .execute_update_task(UpdateTaskParams {
+                db: Arc::clone(&db),
+                provider: SupportedProvider::Claude,
+                bin,
+                argv: SupportedProvider::Claude
+                    .descriptor()
+                    .cli_update
+                    .update_argv,
+                probe_env: SetupProbeEnv::for_isolated_path(
+                    bin_dir,
+                    root.clone(),
+                    Duration::from_secs(5),
+                ),
+                data_dir: root.clone(),
+                setup_cache,
+                publish_credential: None,
+                started_at: "2026-12-12T00:00:00Z".to_string(),
+                before_version: Some("1.0.0".to_string()),
+                timeout: Duration::from_secs(10),
+                stop_rx,
+                slot_guard,
+            })
+            .await;
+
+        assert!(!manager.is_provider_updating(SupportedProvider::Claude));
+        assert!(!log_file.exists());
+        let entry = manager.read_entry(&root, SupportedProvider::Claude);
+        assert!(entry.active_update.is_none());
+        let last = entry.last_update.expect("last update");
+        assert_eq!(last.outcome, UpdateOutcome::Failed);
+        assert_eq!(last.detail, "estop_active");
         let _ = fs::remove_dir_all(&root);
     }
 }

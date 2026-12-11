@@ -556,6 +556,19 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         ImageEngineKind::OpenAi => generate_openai_test_image(ctx, &req.prompt).await,
         ImageEngineKind::Gemini => generate_gemini_test_image(ctx, &req.prompt).await,
         ImageEngineKind::Codex => {
+            let _update_turn_guard = match ctx
+                .state
+                .provider_update
+                .try_acquire_turn_guard(crate::providers::SupportedProvider::Codex)
+            {
+                Ok(guard) => guard,
+                Err(_) => {
+                    return crate::provider_update::provider_update_in_progress_response(
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    );
+                }
+            };
             let shadow_db = std::sync::Arc::clone(ctx.db);
             let shadow_data_dir = ctx.data_dir.to_path_buf();
             let shadow_host_mode = ctx.host_state.current_mode();

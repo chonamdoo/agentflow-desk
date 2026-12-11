@@ -8682,17 +8682,14 @@ async fn maybe_schedule_usage_limit_auto_retry(
         if enforced_retry.resolved_model.provider.is_empty() {
             return;
         }
-        if !retry_af_bound
+        let blocked_by_provider_update = !retry_af_bound
             && state_c
                 .provider_update
-                .is_provider_id_updating(&enforced_retry.resolved_model.provider)
-        {
-            return;
-        }
+                .is_provider_id_updating(&enforced_retry.resolved_model.provider);
         let retry_prompt =
             "Previous turn stopped (usage limit reached); continue where you left off.".to_string();
         let (prompt_c, sid_db, tid_db) = (retry_prompt.clone(), sid_c.clone(), failed_tid_c);
-        let Ok(Some((refreshed, thread_id, turn_id))) = run_db(&db_c, move |d| {
+        let retry_prep = run_db(&db_c, move |d| {
             if !is_eligible_for_usage_limit_retry(d, &sid_db, &tid_db)? {
                 return Ok(None);
             }
@@ -8705,14 +8702,30 @@ async fn maybe_schedule_usage_limit_auto_retry(
             if val.get("duplicate").and_then(Value::as_bool) == Some(true) {
                 return Ok(None);
             }
-            let refreshed = d.get_session(&sid_db)?;
             let thread_id = val["threadId"].as_str().unwrap_or(&sid_db).to_string();
             let turn_id = val["turnId"].as_str().unwrap_or_default().to_string();
-            Ok(Some((refreshed, thread_id, turn_id)))
+            if blocked_by_provider_update {
+                d.fail_session_turn(
+                    &sid_db,
+                    &thread_id,
+                    &turn_id,
+                    crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE,
+                    crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_MESSAGE,
+                    None,
+                )?;
+                return Ok(Some(Err(())));
+            }
+            let refreshed = d.get_session(&sid_db)?;
+            Ok(Some(Ok((refreshed, thread_id, turn_id))))
         })
-        .await
-        else {
-            return;
+        .await;
+        let (refreshed, thread_id, turn_id) = match retry_prep {
+            Ok(Some(Ok(ready))) => ready,
+            Ok(Some(Err(()))) => {
+                sync_db_events_and_notify(&db_c, &realtime_c).await;
+                return;
+            }
+            _ => return,
         };
         sync_db_events_and_notify(&db_c, &realtime_c).await;
         spawn_session_turn_with_provenance(
