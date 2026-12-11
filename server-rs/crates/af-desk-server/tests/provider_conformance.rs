@@ -2304,3 +2304,455 @@ fn claude_bot_allowed_tools_normalizes_external_mcp_tool_names() {
         ]
     );
 }
+
+const PARITY_BOT_ID: &str = "q6-parity-claude-bot";
+
+async fn stored_disabled_providers(port: u16) -> Value {
+    let (st, settings) = http_req(port, Method::GET, "/api/settings", None).await;
+    assert_eq!(st, StatusCode::OK, "{settings}");
+    settings["providers"]["disabled"].clone()
+}
+
+async fn web_path_toggle(port: u16, provider_id: &str, enabled: bool) -> (StatusCode, Value) {
+    let current: Vec<String> = stored_disabled_providers(port)
+        .await
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let next: Vec<String> = if enabled {
+        current.into_iter().filter(|id| id != provider_id).collect()
+    } else if current.iter().any(|id| id == provider_id) {
+        current
+    } else {
+        current
+            .into_iter()
+            .chain(std::iter::once(provider_id.to_string()))
+            .collect()
+    };
+    web_path_patch_disabled(port, json!(next)).await
+}
+
+async fn web_path_patch_disabled(port: u16, disabled: Value) -> (StatusCode, Value) {
+    http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "providers": { "disabled": disabled } })),
+    )
+    .await
+}
+
+async fn gpui_path_toggle(port: u16, provider_id: &str, enabled: bool) -> (StatusCode, Value) {
+    http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/providers/{provider_id}"),
+        Some(json!({ "enabled": enabled })),
+    )
+    .await
+}
+
+fn assert_toggle_ok(label: &str, resp: (StatusCode, Value)) {
+    assert_eq!(resp.0, StatusCode::OK, "{label}: {}", resp.1);
+}
+
+async fn last_bot_assistant_after(port: u16, before: usize) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (st, body) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/bots/{PARITY_BOT_ID}/messages"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let assistants: Vec<Value> = body["messages"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter(|m| m["role"] == "assistant")
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if assistants.len() > before
+            && let Some(last) = assistants.last()
+            && matches!(last["phase"].as_str(), Some("done" | "failed"))
+        {
+            return last.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "bot {PARITY_BOT_ID} did not settle: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn bot_assistant_count(port: u16) -> usize {
+    let (st, body) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/bots/{PARITY_BOT_ID}/messages"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    body["messages"]
+        .as_array()
+        .map(|arr| arr.iter().filter(|m| m["role"] == "assistant").count())
+        .unwrap_or_default()
+}
+
+async fn provider_disable_observation(srv: &RunningServer, repo_dir: &Path) -> Value {
+    let port = srv.port();
+    let stored = stored_disabled_providers(port).await;
+    let (st, snapshot) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK, "{snapshot}");
+    let (st, providers) = http_req(port, Method::GET, "/api/providers", None).await;
+    assert_eq!(st, StatusCode::OK, "{providers}");
+    let mut sessions = serde_json::Map::new();
+    for requested in ["claude", "claude-code", "codex"] {
+        let (st, created) = http_req(
+            port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": requested,
+                "text": format!("q6 parity probe for {requested}"),
+                "cwd": repo_dir.display().to_string()
+            })),
+        )
+        .await;
+        if let Some(sid) = created["sessionId"].as_str() {
+            wait_for_session_idle_and_slot_release(srv, sid).await;
+        }
+        sessions.insert(
+            requested.to_string(),
+            json!({ "status": st.as_u16(), "code": created["error"]["code"] }),
+        );
+    }
+    let before = bot_assistant_count(port).await;
+    let (st, sent) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/bots/{PARITY_BOT_ID}/messages"),
+        Some(json!({ "content": "q6 parity bot probe" })),
+    )
+    .await;
+    let bot = if st == StatusCode::CREATED {
+        let settled = last_bot_assistant_after(port, before).await;
+        json!({ "status": st.as_u16(), "phase": settled["phase"], "reasonCode": settled["reasonCode"] })
+    } else {
+        json!({ "status": st.as_u16(), "code": sent["error"]["code"] })
+    };
+    json!({
+        "stored": stored,
+        "snapshot": snapshot["settings"]["providers"]["disabled"],
+        "providers": providers,
+        "sessions": sessions,
+        "bot": bot,
+    })
+}
+
+async fn spawn_parity_server(
+    root: &Path,
+    seeded_settings: Option<Value>,
+) -> (RunningServer, PathBuf) {
+    if let Some(seed) = seeded_settings {
+        fs::create_dir_all(root.join("data")).expect("data dir");
+        fs::write(
+            root.join("data").join("settings.json"),
+            serde_json::to_string(&seed).expect("serialize seeded settings"),
+        )
+        .expect("write seeded settings");
+    }
+    let srv = spawn_test_server(root, None).await;
+    let fake_cli = root.join("ok-cli");
+    build_universal_fake_cli(&fake_cli, &FakeCliSpec::default());
+    srv.set_test_provider_bin(Some(fake_cli));
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(repo_dir.join(".git")).expect("repo git dir");
+    let (st, bot) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "botId": PARITY_BOT_ID,
+            "slug": PARITY_BOT_ID,
+            "displayName": "Q6 Parity Bot",
+            "agentHarness": "claude",
+            "instructionsMd": "Q6 provider disable parity probe"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot}");
+    (srv, repo_dir)
+}
+
+#[tokio::test]
+async fn provider_disable_web_and_gpui_paths_store_and_enforce_identically() {
+    let root = unique_temp_dir("q6-parity");
+    let (srv, repo_dir) = spawn_parity_server(&root, None).await;
+    let port = srv.port();
+
+    let baseline = provider_disable_observation(&srv, &repo_dir).await;
+    assert_eq!(baseline["stored"], json!([]), "{baseline}");
+    assert_eq!(baseline["snapshot"], json!([]), "{baseline}");
+    for requested in ["claude", "claude-code", "codex"] {
+        assert_eq!(
+            baseline["sessions"][requested],
+            json!({ "status": 201, "code": null }),
+            "{baseline}"
+        );
+    }
+    assert_eq!(baseline["bot"]["status"], 201, "{baseline}");
+    assert_ne!(
+        baseline["bot"]["reasonCode"], "provider_disabled",
+        "{baseline}"
+    );
+
+    for id in KNOWN_PROVIDER_IDS {
+        assert_toggle_ok("web off", web_path_toggle(port, id, false).await);
+        let web_off = stored_disabled_providers(port).await;
+        let (_, web_single) =
+            http_req(port, Method::GET, &format!("/api/providers/{id}"), None).await;
+        assert_toggle_ok("web on", web_path_toggle(port, id, true).await);
+        let web_on = stored_disabled_providers(port).await;
+        let (st, gpui_off_resp) = gpui_path_toggle(port, id, false).await;
+        assert_eq!(st, StatusCode::OK, "{gpui_off_resp}");
+        let gpui_off = stored_disabled_providers(port).await;
+        let (_, gpui_single) =
+            http_req(port, Method::GET, &format!("/api/providers/{id}"), None).await;
+        assert_toggle_ok("gpui on", gpui_path_toggle(port, id, true).await);
+        let gpui_on = stored_disabled_providers(port).await;
+        assert_eq!(web_off, json!([id]), "web off {id}");
+        assert_eq!(web_off, gpui_off, "stored disabled list diverges for {id}");
+        assert_eq!(gpui_off_resp["disabled"], gpui_off, "{gpui_off_resp}");
+        assert_eq!(web_single, gpui_single, "provider read diverges for {id}");
+        assert_eq!(
+            web_single,
+            json!({ "id": id, "enabled": false, "disabled": true })
+        );
+        assert_eq!(web_on, json!([]), "web on {id}");
+        assert_eq!(gpui_on, json!([]), "gpui on {id}");
+    }
+
+    assert_toggle_ok(
+        "web off claude",
+        web_path_toggle(port, "claude", false).await,
+    );
+    let web_off = provider_disable_observation(&srv, &repo_dir).await;
+    assert_toggle_ok("web on claude", web_path_toggle(port, "claude", true).await);
+    let web_on = provider_disable_observation(&srv, &repo_dir).await;
+    assert_toggle_ok(
+        "gpui off claude",
+        gpui_path_toggle(port, "claude", false).await,
+    );
+    let gpui_off = provider_disable_observation(&srv, &repo_dir).await;
+    assert_toggle_ok(
+        "gpui on claude",
+        gpui_path_toggle(port, "claude", true).await,
+    );
+    let gpui_on = provider_disable_observation(&srv, &repo_dir).await;
+
+    assert_eq!(web_off, gpui_off, "disabled observation diverges");
+    assert_eq!(web_on, baseline, "web enable must restore baseline");
+    assert_eq!(gpui_on, baseline, "gpui enable must restore baseline");
+    assert_eq!(gpui_off["stored"], json!(["claude"]), "{gpui_off}");
+    assert_eq!(gpui_off["snapshot"], json!(["claude"]), "{gpui_off}");
+    for requested in ["claude", "claude-code"] {
+        assert_eq!(
+            gpui_off["sessions"][requested],
+            json!({ "status": 409, "code": "provider_disabled" }),
+            "{gpui_off}"
+        );
+    }
+    assert_eq!(
+        gpui_off["sessions"]["codex"],
+        json!({ "status": 201, "code": null }),
+        "{gpui_off}"
+    );
+    assert_eq!(
+        gpui_off["bot"],
+        json!({ "status": 201, "phase": "failed", "reasonCode": "provider_disabled" }),
+        "{gpui_off}"
+    );
+
+    assert_toggle_ok("web off", web_path_toggle(port, "claude", false).await);
+    assert_toggle_ok("gpui on", gpui_path_toggle(port, "claude", true).await);
+    assert_eq!(
+        provider_disable_observation(&srv, &repo_dir).await,
+        baseline,
+        "web disable then gpui enable must restore baseline"
+    );
+    assert_toggle_ok("gpui off", gpui_path_toggle(port, "claude", false).await);
+    assert_toggle_ok("web on", web_path_toggle(port, "claude", true).await);
+    assert_eq!(
+        provider_disable_observation(&srv, &repo_dir).await,
+        baseline,
+        "gpui disable then web enable must restore baseline"
+    );
+
+    for (first, second) in [("claude", "gemini"), ("gemini", "claude")] {
+        assert_toggle_ok("web first", web_path_toggle(port, first, false).await);
+        assert_toggle_ok("web second", web_path_toggle(port, second, false).await);
+        let web_pair = stored_disabled_providers(port).await;
+        assert_toggle_ok("web reset", web_path_patch_disabled(port, json!([])).await);
+        assert_toggle_ok("gpui first", gpui_path_toggle(port, first, false).await);
+        assert_toggle_ok("gpui second", gpui_path_toggle(port, second, false).await);
+        let gpui_pair = stored_disabled_providers(port).await;
+        assert_toggle_ok("gpui reset a", gpui_path_toggle(port, first, true).await);
+        assert_toggle_ok("gpui reset b", gpui_path_toggle(port, second, true).await);
+        assert_toggle_ok("mixed first", web_path_toggle(port, first, false).await);
+        assert_toggle_ok("mixed second", gpui_path_toggle(port, second, false).await);
+        let mixed_pair = stored_disabled_providers(port).await;
+        assert_toggle_ok(
+            "mixed reset",
+            web_path_patch_disabled(port, json!([])).await,
+        );
+        assert_eq!(web_pair, json!([first, second]));
+        assert_eq!(web_pair, gpui_pair, "order diverges for {first},{second}");
+        assert_eq!(
+            web_pair, mixed_pair,
+            "mixed order diverges for {first},{second}"
+        );
+    }
+
+    let (st, web_dup) = web_path_patch_disabled(port, json!(["gemini", "gemini"])).await;
+    assert_eq!(st, StatusCode::OK, "{web_dup}");
+    let web_dup_stored = stored_disabled_providers(port).await;
+    assert_toggle_ok("dup reset", web_path_patch_disabled(port, json!([])).await);
+    assert_toggle_ok("gpui dup 1", gpui_path_toggle(port, "gemini", false).await);
+    let (st, gpui_dup) = gpui_path_toggle(port, "gemini", false).await;
+    assert_eq!(st, StatusCode::OK, "{gpui_dup}");
+    let gpui_dup_stored = stored_disabled_providers(port).await;
+    assert_toggle_ok(
+        "gpui dup reset",
+        gpui_path_toggle(port, "gemini", true).await,
+    );
+    assert_eq!(web_dup_stored, json!(["gemini"]));
+    assert_eq!(web_dup["providers"]["disabled"], json!(["gemini"]));
+    assert_eq!(gpui_dup["disabled"], json!(["gemini"]));
+    assert_eq!(web_dup_stored, gpui_dup_stored);
+
+    for alias in ["claude-code", "Claude", "CLAUDE", "antigravity"] {
+        let (web_st, web_resp) = web_path_patch_disabled(port, json!([alias])).await;
+        let web_stored = stored_disabled_providers(port).await;
+        let (gpui_st, gpui_resp) = gpui_path_toggle(port, alias, false).await;
+        let gpui_stored = stored_disabled_providers(port).await;
+        assert_eq!(web_st, StatusCode::BAD_REQUEST, "web {alias}: {web_resp}");
+        assert_eq!(
+            gpui_st,
+            StatusCode::BAD_REQUEST,
+            "gpui {alias}: {gpui_resp}"
+        );
+        assert_eq!(
+            web_resp["error"]["code"], "invalid_provider_id",
+            "{web_resp}"
+        );
+        assert_eq!(
+            gpui_resp["error"]["code"], "unknown_provider",
+            "{gpui_resp}"
+        );
+        assert_eq!(web_stored, json!([]), "web {alias} must not store");
+        assert_eq!(gpui_stored, json!([]), "gpui {alias} must not store");
+    }
+    assert_eq!(
+        provider_disable_observation(&srv, &repo_dir).await,
+        baseline,
+        "refused aliases must leave policy at baseline"
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn provider_disable_path_divergence_red_list_on_legacy_settings() {
+    let agy_root = unique_temp_dir("q6-red-agy-ro");
+    let (srv, _) = spawn_parity_server(
+        &agy_root,
+        Some(json!({
+            "providers": { "default": "agy", "disabled": [] },
+            "autonomy": { "default": "read_only" }
+        })),
+    )
+    .await;
+    let port = srv.port();
+    let (web_st, web_resp) = web_path_toggle(port, "claude", false).await;
+    let web_stored = stored_disabled_providers(port).await;
+    let (gpui_st, gpui_resp) = gpui_path_toggle(port, "claude", false).await;
+    let gpui_stored = stored_disabled_providers(port).await;
+    assert_eq!(
+        (web_st, web_resp["error"]["code"].clone(), web_stored),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!("capability_unavailable"),
+            json!([])
+        ),
+        "red list Q6-R1 changed: web disable under legacy agy+read_only defaults; once both paths agree move this case into provider_disable_web_and_gpui_paths_store_and_enforce_identically: {web_resp}"
+    );
+    assert_eq!(
+        (gpui_st, gpui_stored),
+        (StatusCode::OK, json!(["claude"])),
+        "red list Q6-R1 changed: gpui disable under legacy agy+read_only defaults: {gpui_resp}"
+    );
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&agy_root);
+
+    let alias_root = unique_temp_dir("q6-red-alias");
+    let (srv, _) = spawn_parity_server(
+        &alias_root,
+        Some(json!({ "providers": { "disabled": ["claude-code"] } })),
+    )
+    .await;
+    let port = srv.port();
+    assert_eq!(
+        stored_disabled_providers(port).await,
+        json!(["claude-code"])
+    );
+    let (web_st, web_resp) = web_path_toggle(port, "gemini", false).await;
+    let web_stored = stored_disabled_providers(port).await;
+    let (gpui_st, gpui_resp) = gpui_path_toggle(port, "gemini", false).await;
+    let gpui_stored = stored_disabled_providers(port).await;
+    assert_eq!(
+        (web_st, web_resp["error"]["code"].clone(), web_stored),
+        (
+            StatusCode::BAD_REQUEST,
+            json!("invalid_provider_id"),
+            json!(["claude-code"])
+        ),
+        "red list Q6-R2 changed: web disable with a stored legacy alias; once both paths agree move this case into provider_disable_web_and_gpui_paths_store_and_enforce_identically: {web_resp}"
+    );
+    assert_eq!(
+        (gpui_st, gpui_stored),
+        (StatusCode::OK, json!(["claude-code", "gemini"])),
+        "red list Q6-R2 changed: gpui disable with a stored legacy alias: {gpui_resp}"
+    );
+    let (gpui_st, gpui_on) = gpui_path_toggle(port, "claude", true).await;
+    let (_, claude_read) = http_req(port, Method::GET, "/api/providers/claude", None).await;
+    assert_eq!(
+        (
+            gpui_st,
+            gpui_on["enabled"].clone(),
+            stored_disabled_providers(port).await,
+            claude_read
+        ),
+        (
+            StatusCode::OK,
+            json!(true),
+            json!(["claude-code", "gemini"]),
+            json!({ "id": "claude", "enabled": false, "disabled": true })
+        ),
+        "red list Q6-R3 changed: gpui enable reports enabled while a stored legacy alias keeps claude disabled: {gpui_on}"
+    );
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&alias_root);
+}
