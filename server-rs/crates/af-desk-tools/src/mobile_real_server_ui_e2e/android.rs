@@ -26,6 +26,7 @@ async fn console_serial(listener: UnixListener, child: &mut OwnedChild) -> Resul
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
+                stream.set_nonblocking(false)?;
                 stream.set_read_timeout(Some(Duration::from_secs(2)))?;
                 let mut port = String::new();
                 stream.read_to_string(&mut port)?;
