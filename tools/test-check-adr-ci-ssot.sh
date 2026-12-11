@@ -47,7 +47,7 @@ TEST|server-rs/Cargo.toml|af-desk-db|flags:--test+pm_swarm_db+--test+af_delegate
 TEST|server-rs/Cargo.toml|af-tamper-verdict|flags:
 TEST|server-rs/Cargo.toml|af-arch-lint|flags:--test+execution_sites_policy_matrix
 TEST|server-rs/Cargo.toml|af-desk-server|flags:--test+room_runner_e2e+--test+triangulation_e2e+--test+qa_codemode_mcp_e2e+--test+property_suite
-TEST|server-rs/Cargo.toml|af-review-gate|flags:--test+attribute
+TEST|server-rs/Cargo.toml|af-review-gate|flags:--test+attribute+--test+calibrate
 TEST|server-rs/Cargo.toml|af-desk-server|flags:--test+provider_conformance+--+property_routes::
 TEST|experiments/desk-gpui/Cargo.toml|desk-protocol|flags:--test+property_client
 TEST|server-rs/Cargo.toml|af-desk-server|flags:--test+g1_wiring_gate
