@@ -648,6 +648,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
   - `kit_too_old`(종료 코드 `78`) → HTTP `409`, `diagnostic: { code: "kit_too_old", exitCode: 78, message: string }`
   - `kit_upgrade_blocked`(종료 코드 `78`) → HTTP `409`, `diagnostic: { code: "kit_upgrade_blocked", exitCode: 78, message: string }`
   - 응답 본문은 기존 `code`, `stdout`, `stderr` 필드를 그대로 유지하며, `422`/`409` 이외의 비정상 종료는 기존 오류 매핑을 따른다.
+- **읽기 전용 `POST /api/af/cost` 조작 (#700, #667 P8, 소유자 결정 D5③).** 본문 `{"project", "run"}`을 `af cost --run <run> --by task`(cwd는 해당 프로젝트, `kind: "read"`, 읽기 기본 기한 10초, `human: false` 고정으로 `AF_HUMAN_SURFACE` 미부착) 단발 호출 하나로 변환한다. `project` 누락이나 안전 토큰 검증 실패(빈 값, `-` 시작, 공백·제어문자, 경로 구분자·`..`)는 `af`를 부르지 않고 HTTP `400` `invalid_request`로 거절한다. 응답은 `af`의 종료 코드·표준 출력·표준 오류를 가공 없이 전달하고 `<home>/af-calls.jsonl`에 기록한다.
 
 ### 7.3 붙이기 루프
 
