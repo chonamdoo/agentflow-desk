@@ -27,8 +27,8 @@ function writeFakeProviderClis(
       "  exit 0",
       "fi",
       'if [ "$1" = "auth" ]; then',
-      `  echo hit >> '${claudeHits}'`,
       `  read -r state < '${stateFile}'`,
+      `  echo hit >> '${claudeHits}'`,
       '  if [ "$state" = "in" ]; then',
       `    echo '{"loggedIn":true,"authMethod":"oauth","email":"dev@example.com"}'`,
       "  else",
@@ -52,9 +52,12 @@ function writeFakeProviderClis(
       "  echo 'codex-cli 0.160.0'",
       "  exit 0",
       "fi",
-      `echo hit >> '${codexHits}'`,
-      "echo 'Logged in using ChatGPT'",
-      "exit 0",
+      'if [ "$1" = "login" ] && [ "$2" = "status" ]; then',
+      `  echo hit >> '${codexHits}'`,
+      "  echo 'Logged in using ChatGPT'",
+      "  exit 0",
+      "fi",
+      "exit 1",
       "",
     ].join("\n"),
     { mode: 0o755 },
@@ -115,6 +118,7 @@ test.describe("provider login status refresh after auth_required turn", () => {
           PATH: [fakeBin, "/usr/bin", "/bin"].join(":"),
           AFDESK_ISOLATED_BIN_DIR: fakeBin,
           AFDESK_TEST_PROVIDER_BIN: claudeBin,
+          AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: "1",
         };
       },
     });
@@ -127,21 +131,29 @@ test.describe("provider login status refresh after auth_required turn", () => {
   test("updates displayed provider status via live websocket and re-probes only the failing provider", async ({
     page,
   }) => {
-    await page.goto(server.launchUrl);
     await api(page, "POST", "/setup/complete", {});
     const project = await api<{ project: { id: string } }>(page, "POST", "/projects", {
       source: { type: "local", path: server.repo },
     });
+    const seededStatus = await api<SetupStatusResponse>(page, "GET", "/setup/status");
+    expect(seededStatus.checks.find((check) => check.id === "claude")?.loggedIn).toBe(true);
+    expect(seededStatus.checks.find((check) => check.id === "codex")?.loggedIn).toBe(true);
 
+    await page.goto(server.launchUrl);
+    const initialStatusResponse = page.waitForResponse((res) => {
+      const parsed = new URL(res.url());
+      return parsed.pathname === "/api/setup/status" && res.status() === 200;
+    });
     await page.goto(`${server.url}/settings/providers`);
+    const initialStatus = (await (await initialStatusResponse).json()) as SetupStatusResponse;
+    expect(initialStatus.checks.find((check) => check.id === "claude")?.loggedIn).toBe(true);
+    expect(initialStatus.checks.find((check) => check.id === "codex")?.loggedIn).toBe(true);
 
     const claudeControls = page.getByTestId("provider-toggle-claude").locator("..");
     const codexControls = page.getByTestId("provider-toggle-codex").locator("..");
 
     await expect(claudeControls).toBeVisible();
     await expect(codexControls).toBeVisible();
-    await expect.poll(() => hitCount(claudeHitsFile)).toBeGreaterThan(0);
-    await expect.poll(() => hitCount(codexHitsFile)).toBeGreaterThan(0);
     await expect(claudeControls).toContainText("Ready");
     await expect(claudeControls.locator('[data-r="ok"]')).toBeVisible();
     await expect(codexControls).toContainText("Ready");
@@ -149,6 +161,8 @@ test.describe("provider login status refresh after auth_required turn", () => {
 
     const claudeHitsBefore = hitCount(claudeHitsFile);
     const codexHitsBefore = hitCount(codexHitsFile);
+    expect(claudeHitsBefore).toBeGreaterThan(0);
+    expect(codexHitsBefore).toBeGreaterThan(0);
 
     writeFileSync(claudeStateFile, "out\n", "utf8");
 
@@ -182,7 +196,7 @@ test.describe("provider login status refresh after auth_required turn", () => {
           );
           return snap.items.find((row) => row.item.kind === "error")?.item.error?.code;
         },
-        { timeout: 60_000 },
+        { timeout: 30_000 },
       )
       .toBe("auth_required");
 
