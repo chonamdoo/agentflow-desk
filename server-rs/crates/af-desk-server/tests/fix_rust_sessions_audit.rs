@@ -4,7 +4,6 @@ use af_desk_db::write_sessions::TurnOrigin;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -67,7 +66,7 @@ fn migrations_dir() -> PathBuf {
 }
 
 fn run_git_sync(cwd: &Path, args: &[&str]) {
-    let out = Command::new("git")
+    let out = af_desk_server::git_env::git_std_command()
         .current_dir(cwd)
         .args([
             "-c",

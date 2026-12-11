@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command as StdCommand;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -122,7 +121,7 @@ async fn http_req(
 }
 
 fn run_git_sync(dir: &Path, args: &[&str]) {
-    let out = StdCommand::new("git")
+    let out = af_desk_server::git_env::git_std_command()
         .arg("-C")
         .arg(dir)
         .args(args)

@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::Duration;
 
 use af_desk_db::DeskDb;
@@ -220,7 +220,8 @@ async fn spawn_server_subprocess_with_env(
     fs::write(&token_path, format!("{TOKEN}\n")).expect("write token");
     fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
+    let mut cmd =
+        af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"));
     cmd.env("AFDESK_TEST_PROVIDER_BIN", fake_provider_bin)
         .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
         .args([

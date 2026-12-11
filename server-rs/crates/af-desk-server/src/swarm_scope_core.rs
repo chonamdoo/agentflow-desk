@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -832,17 +832,12 @@ fn run_sterile_git_with_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Result<Vec<u8>, ScopeGitError> {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::git_env::git_std_command();
     cmd.env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_CONFIG_PARAMETERS")
         .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_OBJECT_DIRECTORY")
         .env_remove("GIT_CEILING_DIRECTORIES")
         .arg("-C")
         .arg(worktree)
@@ -1364,11 +1359,8 @@ mod tests {
     }
 
     fn run_git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
+        let out = crate::git_env::git_std_command()
             .env("GIT_OPTIONAL_LOCKS", "0")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
             .arg("-C")
             .arg(dir)
             .args(args)

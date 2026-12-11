@@ -528,7 +528,7 @@ impl Drop for ChildServer {
 impl ChildServer {
     async fn start(b_off: bool) -> Self {
         use std::io::{BufRead, BufReader};
-        use std::process::{Command, Stdio};
+        use std::process::Stdio;
         let root =
             std::env::temp_dir().join(format!("af-dc4-metrics-child-{}", uuid::Uuid::new_v4()));
         for d in ["home", "lock", "data"] {
@@ -540,7 +540,9 @@ impl ChildServer {
         let stub = root.join("stub-provider.sh");
         fs::write(&stub, "#!/bin/sh\nexit 0\n").expect("stub");
         fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("chmod stub");
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
+        let mut cmd = af_desk_server::git_env::command_std_without_git_env(env!(
+            "CARGO_BIN_EXE_af-desk-server"
+        ));
         cmd.env(
             "AFDESK_MIGRATIONS_DIR",
             af_desk_db::test_support::migrations_dir(),

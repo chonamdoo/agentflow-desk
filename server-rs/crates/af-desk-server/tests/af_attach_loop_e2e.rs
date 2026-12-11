@@ -68,7 +68,7 @@ macro_rules! approved_delegation_body {
 
 fn init_git_repo_with_fixed_commit(dir: &Path) {
     let run = |args: &[&str]| {
-        let status = Command::new("git")
+        let status = af_desk_server::git_env::git_std_command()
             .args([
                 "-c",
                 "commit.gpgsign=false",

@@ -3,7 +3,7 @@
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command as StdCommand, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::test_support::migrations_dir;
@@ -37,7 +37,7 @@ fn write_executable(path: &Path, body: &str) {
 }
 
 fn run_git_sync(dir: &Path, args: &[&str]) {
-    let out = StdCommand::new("git")
+    let out = af_desk_server::git_env::git_std_command()
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())

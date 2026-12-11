@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -137,7 +136,7 @@ async fn send_get_json(port: u16, path: &str) -> (StatusCode, Value) {
 fn init_git_repo(dir: &Path, origin_url: Option<&str>) {
     fs::create_dir_all(dir).expect("mkdir repo");
     let run = |args: &[&str]| {
-        let status = Command::new("git")
+        let status = af_desk_server::git_env::git_std_command()
             .current_dir(dir)
             .args(args)
             .status()
@@ -325,7 +324,7 @@ async fn post_projects_supports_create_project_request_source_and_legacy_path_co
     let bare_src = root.join("bare-src.git");
     let seed_repo = root.join("seed-clone-repo");
     init_git_repo(&seed_repo, None);
-    let bare_ok = Command::new("git")
+    let bare_ok = af_desk_server::git_env::git_std_command()
         .args([
             "clone",
             "--bare",

@@ -10,7 +10,6 @@ use http::{HeaderName, Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
-use tokio::process::Command;
 
 use crate::artifact_security::{safe_inline_content_type, with_sandboxed_artifact_headers};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
@@ -736,7 +735,7 @@ async fn run_git_with_optional_locks(
     args: &[&str],
     disable_optional_locks: bool,
 ) -> Result<std::process::Output, String> {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::git_env::git_tokio_command();
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
     if disable_optional_locks {
         cmd.env("GIT_OPTIONAL_LOCKS", "0");

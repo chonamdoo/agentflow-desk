@@ -189,7 +189,7 @@ fn python3_path() -> String {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = af_desk_server::git_env::git_std_command()
         .args([
             "-c",
             "user.name=pm-e2e",
@@ -245,7 +245,9 @@ impl Fx {
         fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("token");
         fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod");
         let stderr = fs::File::create(root.join("server.stderr")).expect("stderr");
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
+        let mut cmd = af_desk_server::git_env::command_std_without_git_env(env!(
+            "CARGO_BIN_EXE_af-desk-server"
+        ));
         cmd.env(
             "AFDESK_MIGRATIONS_DIR",
             af_desk_db::test_support::migrations_dir(),

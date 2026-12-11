@@ -866,7 +866,7 @@ mod tests {
         fs::create_dir_all(&plain_sub).expect("plain sub");
 
         let run_git = |cwd: &Path, args: &[&str]| {
-            let out = std::process::Command::new("git")
+            let out = crate::git_env::git_std_command()
                 .current_dir(cwd)
                 .args(args)
                 .output()

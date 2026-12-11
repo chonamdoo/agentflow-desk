@@ -114,13 +114,13 @@ fn write_tools_lock(dir: &Path, af_exe: &Path) {
 
 fn init_git_repo(repo_dir: &Path) {
     fs::create_dir_all(repo_dir).expect("mkdir repo");
-    let init = StdCommand::new("git")
+    let init = af_desk_server::git_env::git_std_command()
         .args(["init", "-q"])
         .current_dir(repo_dir)
         .status()
         .expect("git init");
     assert!(init.success(), "git init must succeed");
-    let remote = StdCommand::new("git")
+    let remote = af_desk_server::git_env::git_std_command()
         .args([
             "remote",
             "add",
@@ -530,7 +530,7 @@ printf '{{"ok":true,"verb":"%s"}}\n' "$VERB"
     assert!(calls_log.contains("\"publish\""));
     assert!(!calls_log.contains(SYNTHETIC_TOKEN));
 
-    let remote_url = StdCommand::new("git")
+    let remote_url = af_desk_server::git_env::git_std_command()
         .args(["remote", "get-url", "origin"])
         .current_dir(&repo_dir)
         .output()
@@ -928,7 +928,7 @@ async fn blocks_publish_in_boot_hold_and_refuses_quarantine_with_valid_credentia
     let mode_file = root.join("host-mode");
     fs::write(&mode_file, "quarantine\n").expect("write quarantine mode");
 
-    let quarantine_out = StdCommand::new(bin)
+    let quarantine_out = af_desk_server::git_env::command_std_without_git_env(bin)
         .args([
             "--port",
             "0",
@@ -1090,7 +1090,7 @@ printf '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}
     let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
     let server_path = format!("{}:{base_path}", bin_dir.display());
 
-    let mut child = StdCommand::new(bin)
+    let mut child = af_desk_server::git_env::command_std_without_git_env(bin)
         .args([
             "--port",
             "0",
@@ -1413,7 +1413,7 @@ printf '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}
     let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
     let server_path = format!("{}:{base_path}", bin_dir.display());
 
-    let mut child = StdCommand::new(bin)
+    let mut child = af_desk_server::git_env::command_std_without_git_env(bin)
         .args([
             "--port",
             "0",
@@ -1549,7 +1549,7 @@ fn binary_reads_codeden_git_credential_file_env_and_refuses_forbidden_or_permiss
             "group/world access is forbidden",
         ),
     ] {
-        let out = StdCommand::new(bin)
+        let out = af_desk_server::git_env::command_std_without_git_env(bin)
             .args([
                 "--port",
                 "0",

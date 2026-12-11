@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -93,7 +93,8 @@ fn spawn_test_server(root: &Path, gh_bin: &Path) -> (u16, PathBuf, ChildGuard) {
     fs::write(&tok_file, format!("{TOKEN}\n")).expect("token file");
     fs::set_permissions(&tok_file, fs::Permissions::from_mode(0o600)).expect("chmod token");
     let migrations_dir = af_desk_db::test_support::migrations_dir();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
+    let mut cmd =
+        af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"));
     cmd.args([
         "--host",
         "127.0.0.1",

@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -648,7 +648,7 @@ async fn arch_proposals_endpoint_is_readonly_deterministic_zero_llm_and_g7_gated
     let repo_dir = unique_temp_dir("arch-repo");
 
     let run_git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = af_desk_server::git_env::git_std_command()
             .arg("-C")
             .arg(&repo_dir)
             .args(args)
@@ -886,7 +886,8 @@ async fn spawn_isolated_server(
     let xdg_state = root.join("xdg-state");
     fs::create_dir_all(&xdg_state).expect("xdg state dir");
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
+    let mut cmd =
+        af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"));
     cmd.env("HOME", home_dir)
         .env("XDG_STATE_HOME", &xdg_state)
         .env_remove("AGENT_FLOW_STATE_ROOT")
@@ -1420,7 +1421,7 @@ async fn refresh_with_real_af_bin_and_explicit_modes_works_end_to_end() {
     fs::create_dir_all(&fail_af_home).expect("fail-af home dir");
     fs::create_dir_all(&fail_af_repo).expect("fail-af repo dir");
     let run_git = |args: &[&str]| {
-        let out = Command::new("git")
+        let out = af_desk_server::git_env::git_std_command()
             .arg("-C")
             .arg(&fail_af_repo)
             .args(args)

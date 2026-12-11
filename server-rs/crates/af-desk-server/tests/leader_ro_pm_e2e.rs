@@ -4,7 +4,6 @@ use af_desk_db::write_sessions::TurnOrigin;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -73,7 +72,7 @@ fn init_git_repo(repo_dir: &Path) {
     .expect("write INSTRUCTIONS.md");
 
     let run = |args: &[&str]| {
-        let out = Command::new("git")
+        let out = af_desk_server::git_env::git_std_command()
             .args(args)
             .current_dir(repo_dir)
             .output()
@@ -218,7 +217,7 @@ impl TestHarness {
 }
 
 fn assert_git_clean(repo_dir: &Path) {
-    let out = Command::new("git")
+    let out = af_desk_server::git_env::git_std_command()
         .args(["status", "--porcelain"])
         .current_dir(repo_dir)
         .output()
@@ -1033,7 +1032,7 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": f"claude
 
     let h = TestHarness::start("worker-subdir-bot", "fake-claude.py", script).await;
     let wt_dir = h.root.join("wt-worker");
-    let wt_out = Command::new("git")
+    let wt_out = af_desk_server::git_env::git_std_command()
         .args([
             "worktree",
             "add",

@@ -1,7 +1,6 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command as StdCommand;
 use std::sync::Arc;
 
 use af_factory_core::{
@@ -1499,7 +1498,7 @@ async fn af_invoker_port_diff_reads_git_repo_and_blocks_flag_injection() {
     fs::create_dir_all(&repo_dir).expect("mkdir repo");
 
     let run_git = |args: &[&str]| -> String {
-        let out = StdCommand::new("git")
+        let out = crate::git_env::git_std_command()
             .arg("-C")
             .arg(&repo_dir)
             .args(args)
@@ -2327,7 +2326,7 @@ async fn af_invoker_port_local_git_ro_sets_lc_all_c_and_distinguishes_cat_file_e
     fs::create_dir_all(&not_a_repo_dir).expect("mkdir non-repo");
 
     let run_git = |args: &[&str]| -> String {
-        let out = StdCommand::new("git")
+        let out = crate::git_env::git_std_command()
             .arg("-C")
             .arg(&repo_dir)
             .args(args)

@@ -3,7 +3,6 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use af_desk_db::{AF_DELEGATION_STATUS_DONE_VERIFIED, DeskDb};
@@ -130,7 +129,7 @@ impl GardenerFixture {
     fn create_git_repo(&self, name: &str) -> PathBuf {
         let repo_dir = self.root.join(name);
         fs::create_dir_all(&repo_dir).expect("create repo dir");
-        let status = Command::new("git")
+        let status = af_desk_server::git_env::git_std_command()
             .args(["init", "-q"])
             .current_dir(&repo_dir)
             .status()
@@ -140,7 +139,7 @@ impl GardenerFixture {
             vec!["config", "user.name", "Gardener Test"],
             vec!["config", "user.email", "gardener@example.test"],
         ] {
-            let st = Command::new("git")
+            let st = af_desk_server::git_env::git_std_command()
                 .args(&args)
                 .current_dir(&repo_dir)
                 .status()
@@ -148,13 +147,13 @@ impl GardenerFixture {
             assert!(st.success(), "git config failed");
         }
         fs::write(repo_dir.join("README.md"), "# Gardener E2E\n").expect("write readme");
-        let add_st = Command::new("git")
+        let add_st = af_desk_server::git_env::git_std_command()
             .args(["add", "README.md"])
             .current_dir(&repo_dir)
             .status()
             .expect("git add");
         assert!(add_st.success(), "git add failed");
-        let commit_st = Command::new("git")
+        let commit_st = af_desk_server::git_env::git_std_command()
             .args([
                 "-c",
                 "commit.gpgsign=false",

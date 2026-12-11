@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command as StdCommand, Stdio};
+use std::process::{Child, Stdio};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -259,7 +259,7 @@ fi
         let bin = env!("CARGO_BIN_EXE_af-desk-server");
         let migrations = af_desk_db::test_support::migrations_dir();
 
-        let mut cmd = StdCommand::new(bin);
+        let mut cmd = af_desk_server::git_env::command_std_without_git_env(bin);
         cmd.args([
             "--port",
             "0",

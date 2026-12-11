@@ -5,7 +5,7 @@ use std::{
     io::{BufRead, BufReader},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::Arc,
     time::Duration,
 };
@@ -559,7 +559,8 @@ async fn manual_genui_single_sub_unknown_proposer_abstain_and_owner_guards_e2e()
         p.to_str().expect("p")
     }
     let mig = af_desk_db::test_support::migrations_dir();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
+    let mut cmd =
+        af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"));
     cmd.env("AFDESK_MIGRATIONS_DIR", mig)
         .env("AFDESK_B_OFF", "1");
     cmd.args(["--host", "127.0.0.1", "--port", "0", "--token-file"]);

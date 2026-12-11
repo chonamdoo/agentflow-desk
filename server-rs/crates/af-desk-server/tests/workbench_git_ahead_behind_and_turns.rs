@@ -3,7 +3,7 @@
 use af_desk_db::write_sessions::TurnOrigin;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command as StdCommand, Stdio};
+use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
@@ -33,7 +33,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 }
 
 fn run_git_sync(dir: &Path, args: &[&str]) -> String {
-    let out = StdCommand::new("git")
+    let out = af_desk_server::git_env::git_std_command()
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())

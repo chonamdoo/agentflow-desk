@@ -18,7 +18,6 @@ use hyper::Request;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::process::Command;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use url::Url;
 
@@ -856,28 +855,30 @@ async fn afdesk_tailscale_bin_env_discovers_stub_binary_in_child_process() {
     perms.set_mode(0o600);
     fs::set_permissions(&token_file, perms).expect("chmod token");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_af-desk-server"))
-        .args([
-            "--port",
-            &port.to_string(),
-            "--token-file",
-            token_file.to_str().expect("token path"),
-            "--lock-home",
-            lock_dir.to_str().expect("lock path"),
-            "--data-dir",
-            data_dir.to_str().expect("data path"),
-            "--migrations-dir",
-            migrations_dir().to_str().expect("migrations path"),
-        ])
-        .env("AFDESK_TAILSCALE_BIN", &stub)
-        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
-        .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn af-desk-server");
+    let mut child = af_desk_server::git_env::command_tokio_without_git_env(env!(
+        "CARGO_BIN_EXE_af-desk-server"
+    ))
+    .args([
+        "--port",
+        &port.to_string(),
+        "--token-file",
+        token_file.to_str().expect("token path"),
+        "--lock-home",
+        lock_dir.to_str().expect("lock path"),
+        "--data-dir",
+        data_dir.to_str().expect("data path"),
+        "--migrations-dir",
+        migrations_dir().to_str().expect("migrations path"),
+    ])
+    .env("AFDESK_TAILSCALE_BIN", &stub)
+    .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+    .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .kill_on_drop(true)
+    .spawn()
+    .expect("spawn af-desk-server");
 
     let mut ready = false;
     for _ in 0..40 {
@@ -1320,28 +1321,30 @@ async fn tailscale_owner_persisted_and_reconciled_on_startup_and_check() {
     perms.set_mode(0o600);
     fs::set_permissions(&token_file, perms).expect("chmod token");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_af-desk-server"))
-        .args([
-            "--port",
-            &child_port.to_string(),
-            "--token-file",
-            token_file.to_str().expect("token path"),
-            "--lock-home",
-            lock_dir.to_str().expect("lock path"),
-            "--data-dir",
-            data_dir.to_str().expect("data path"),
-            "--migrations-dir",
-            migrations_dir().to_str().expect("migrations path"),
-        ])
-        .env("AFDESK_TAILSCALE_BIN", &stub)
-        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
-        .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn child");
+    let mut child = af_desk_server::git_env::command_tokio_without_git_env(env!(
+        "CARGO_BIN_EXE_af-desk-server"
+    ))
+    .args([
+        "--port",
+        &child_port.to_string(),
+        "--token-file",
+        token_file.to_str().expect("token path"),
+        "--lock-home",
+        lock_dir.to_str().expect("lock path"),
+        "--data-dir",
+        data_dir.to_str().expect("data path"),
+        "--migrations-dir",
+        migrations_dir().to_str().expect("migrations path"),
+    ])
+    .env("AFDESK_TAILSCALE_BIN", &stub)
+    .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+    .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .kill_on_drop(true)
+    .spawn()
+    .expect("spawn child");
 
     let mut ready = false;
     for _ in 0..40 {

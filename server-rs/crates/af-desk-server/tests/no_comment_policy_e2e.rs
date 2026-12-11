@@ -63,7 +63,7 @@ fn migrations_dir() -> PathBuf {
 }
 
 fn run_git_ok(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
+    let out = af_desk_server::git_env::git_std_command()
         .current_dir(dir)
         .args(args)
         .env("GIT_AUTHOR_NAME", "Test User")

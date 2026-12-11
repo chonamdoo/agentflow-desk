@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use af_adr_lint::diff::{FileStatus, parse_unified_diff};
 use af_adr_lint::lexer::Language;
@@ -237,14 +237,11 @@ enum WorktreeReadError {
 }
 
 fn resolve_git_toplevel(canonical_workdir: &Path) -> Option<PathBuf> {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::git_env::git_std_command();
     crate::vault::scrub_std_command_env(&mut cmd);
     let output = cmd
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(canonical_workdir)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
         .stdin(Stdio::null())
         .output()
         .ok()?;
@@ -483,7 +480,7 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("create temp dir");
         let fifo_path = dir.join("pipe.rs");
-        let status = Command::new("mkfifo")
+        let status = std::process::Command::new("mkfifo")
             .arg(&fifo_path)
             .status()
             .expect("run mkfifo");

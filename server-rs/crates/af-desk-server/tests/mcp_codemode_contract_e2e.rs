@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -134,7 +134,7 @@ async fn spawn_server_subprocess(
     fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
 
     let bin = env!("CARGO_BIN_EXE_af-desk-server");
-    let mut cmd = Command::new(bin);
+    let mut cmd = af_desk_server::git_env::command_std_without_git_env(bin);
     cmd.env("AFDESK_MIGRATIONS_DIR", migrations_dir())
         .env_remove("AFDESK_B_OFF")
         .env_remove("AF_B_OFF")
