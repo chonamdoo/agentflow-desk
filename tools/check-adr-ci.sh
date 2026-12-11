@@ -440,6 +440,8 @@ run_stage_10() {
 
   cargo run --locked --manifest-path "$SERVER_MANIFEST" \
     -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- contract-parity-gate --repo-root "$REPO_ROOT" --base "$BASE_REF"
+  cargo run --locked --manifest-path "$SERVER_MANIFEST" \
+    -p "$DESK_TOOLS_PKG" --bin af-feature-map-check -- --repo-root "$REPO_ROOT" --ledger-mode warn
   cargo run --locked --manifest-path "$MODEL_MANIFEST" --bin check_model_drift -- --repo-root "$REPO_ROOT" --strict
 
   local untracked_contracts

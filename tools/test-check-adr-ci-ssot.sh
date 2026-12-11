@@ -312,6 +312,9 @@ case "$cmd" in
       *" contract-parity-gate "*)
         [ "${MOCK_FAIL_STAGE:-}" = "10_parity" ] && exit 42
         ;;
+      *" --bin af-feature-map-check "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "10_feature_map" ] && exit 42
+        ;;
       *" --bin check_model_drift "*)
         [ "${MOCK_FAIL_STAGE:-}" = "10_drift" ] && exit 42
         ;;
@@ -469,6 +472,7 @@ for shell_bin in bash /bin/bash; do
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-db --test pm_swarm_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-tamper-verdict" \
     "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- contract-parity-gate --repo-root $POS_BOX --base main" \
+    "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-feature-map-check -- --repo-root $POS_BOX --ledger-mode warn" \
     "cargo:run --locked --manifest-path $POS_BOX/design/model/Cargo.toml --bin check_model_drift -- --repo-root $POS_BOX --strict" \
     "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- gen-ts-contracts --out $POS_BOX/app/apps/web/src/generated/contracts --check" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --test g1_wiring_gate" \
@@ -706,6 +710,7 @@ assert_fails "neg_stage_10_protocol" "$MUT_BOX" "10_protocol" "10" "11" "[stage 
 assert_fails "neg_stage_10_desk_db" "$MUT_BOX" "10_desk_db" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_tamper" "$MUT_BOX" "10_tamper" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_parity" "$MUT_BOX" "10_parity" "10" "11" "[stage 10/12]" --base main
+assert_fails "neg_stage_10_feature_map" "$MUT_BOX" "10_feature_map" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_drift" "$MUT_BOX" "10_drift" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_python" "$MUT_BOX" "10_py" "10" "11" "tracked Python files found" --base main
 assert_fails "neg_stage_10_untracked" "$MUT_BOX" "10_untracked" "10" "11" "untracked generated contract files detected" --base main
@@ -716,4 +721,4 @@ assert_fails "neg_stage_11_e2e" "$MUT_BOX" "11_e2e" "11" "12" "[stage 11/12]" --
 assert_fails "neg_stage_12_redlist_pass" "$MUT_BOX" "12_redlist_pass" "12" "" "red-list unexpected pass" --base main
 assert_fails "neg_stage_12_redlist_harness" "$MUT_BOX" "12_redlist_harness" "12" "" "red-list harness error" --base main
 
-echo "check-adr-ci-ssot-test PASS: parity=12/12 positive=ok negative_controls=${NEG_COUNT}/69"
+echo "check-adr-ci-ssot-test PASS: parity=12/12 positive=ok negative_controls=${NEG_COUNT}/70"
