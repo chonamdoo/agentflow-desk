@@ -1206,10 +1206,13 @@ async fn run_handoff_or_review(
         crate::policy_shadow::record_last_turn_provenance_db(
             db,
             &created.id,
-            crate::policy_shadow::TurnProvenance {
-                grant: effective_grant,
-                attended: derived_attended,
-            },
+            crate::policy_shadow::narrow_turn_provenance(
+                derived_provenance,
+                crate::policy_shadow::TurnProvenance {
+                    grant: effective_grant,
+                    attended: derived_attended,
+                },
+            ),
         )?;
         Ok((created, turn_info))
     })

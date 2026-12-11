@@ -1868,7 +1868,10 @@ pub async fn handle(
                             &next_role,
                             fork_actor_grant,
                         );
-                    fork_input.is_blackbox |= top_blackbox_fork;
+                    fork_input.is_blackbox |= top_blackbox_fork
+                        || crate::policy_shadow::is_blackbox_start_meta(
+                            source.start_meta.as_ref(),
+                        );
                     let (clamped_fork, _) = af_protocol::policy::effective_autonomy(&fork_input);
                     let next_autonomy = clamped_fork.as_str().to_string();
                     if let Some(obj) = resolved.as_object_mut() {
