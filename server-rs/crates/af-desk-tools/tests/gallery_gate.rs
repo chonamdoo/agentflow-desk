@@ -1597,3 +1597,309 @@ fn gallery_gate_cleans_stale_af_protocol_for_pre_protocol_baseline() {
         .expect("canonical head af-protocol")
     );
 }
+
+fn write_af_policy_crate(repo: &Path, lib_src: &str) {
+    let policy_src = repo.join("server-rs/crates/af-policy/src");
+    fs::create_dir_all(&policy_src).expect("create af-policy/src");
+    fs::write(
+        repo.join("server-rs/crates/af-policy/Cargo.toml"),
+        "[package]\nname = \"af-policy\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("write af-policy Cargo.toml");
+    fs::write(policy_src.join("lib.rs"), lib_src).expect("write af-policy lib.rs");
+}
+
+fn enable_af_policy_in_protocol(repo: &Path, policy_src: &str) {
+    fs::write(
+        repo.join("server-rs/crates/af-protocol/Cargo.toml"),
+        "[package]\nname = \"af-protocol\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\naf-policy = { path = \"../af-policy\" }\n",
+    )
+    .expect("write af-protocol Cargo.toml with af-policy dep");
+    write_af_policy_crate(repo, policy_src);
+}
+
+fn resolved_af_policy_path_from_protocol(protocol_dir: &Path) -> Option<PathBuf> {
+    let out = Command::new("cargo")
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--manifest-path",
+        ])
+        .arg(protocol_dir.join("Cargo.toml"))
+        .output()
+        .expect("run cargo metadata on af-protocol");
+    assert!(
+        out.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse af-protocol cargo metadata json");
+    let pkgs = doc["packages"].as_array().expect("packages array");
+    pkgs.iter()
+        .filter(|pkg| pkg["name"].as_str() == Some("af-protocol"))
+        .flat_map(|pkg| pkg["dependencies"].as_array().into_iter().flatten())
+        .find(|dep| dep["name"].as_str() == Some("af-policy"))
+        .and_then(|dep| dep["path"].as_str())
+        .map(|path| fs::canonicalize(path).expect("canonicalize af-policy path"))
+}
+
+#[test]
+fn gallery_gate_tracks_af_policy_dirty_baseline_invalidation_and_bounded_cache_key() {
+    let sandbox = GateSandbox::with_protocol_workspace("policy-dirty-cache", true);
+    enable_af_policy_in_protocol(&sandbox.repo, "pub fn policy() -> u32 { 1 }\n");
+    run_git(&sandbox.repo, &["add", "."]);
+    run_git(&sandbox.repo, &["commit", "-m", "add af-policy crate"]);
+
+    let build_log = sandbox.root.join("build.log");
+    let diff_log = sandbox.root.join("diff.log");
+    let meta_log = sandbox.root.join("meta.log");
+
+    let clean_out = sandbox.run_with_real_cargo(
+        RunOpts {
+            args: &["--only", "*"],
+            write_mode: "both",
+            fresh_json: "{\"items\":[\"clean-policy\"]}",
+            base_json: None,
+            diff_mode: "ok",
+            observe_log: None,
+            build_log: Some(&build_log),
+            diff_log: Some(&diff_log),
+            apply_log: None,
+            check_log: None,
+        },
+        true,
+        Some(&meta_log),
+    );
+    let clean_stdout = String::from_utf8_lossy(&clean_out.stdout);
+    let clean_stderr = String::from_utf8_lossy(&clean_out.stderr);
+    assert_eq!(
+        clean_out.status.code(),
+        Some(0),
+        "stdout:\n{clean_stdout}\nstderr:\n{clean_stderr}"
+    );
+    assert!(clean_stdout.contains("cache=seeded verdict=pass"));
+
+    let cache_files: Vec<String> = fs::read_dir(sandbox.target_dir.join("gallery-cache"))
+        .expect("read gallery-cache")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".json"))
+        .collect();
+    assert_eq!(cache_files.len(), 1, "cache_files={cache_files:?}");
+    assert!(
+        cache_files[0].starts_with("tree-v3-")
+            && cache_files[0].len() == "tree-v3-".len() + 64 + ".json".len(),
+        "cache filename must be fixed-length sha256 (< 255 bytes): {}",
+        cache_files[0]
+    );
+    let head_proto_paths = resolved_af_protocol_paths(&meta_log);
+    assert_eq!(head_proto_paths.len(), 1);
+    assert_eq!(
+        resolved_af_policy_path_from_protocol(&head_proto_paths[0]),
+        Some(
+            fs::canonicalize(
+                sandbox
+                    .target_dir
+                    .join("gallery-copy/server-rs/crates/af-policy")
+            )
+            .expect("canonical head af-policy")
+        )
+    );
+
+    fs::write(
+        sandbox.repo.join("server-rs/crates/af-policy/src/lib.rs"),
+        "pub fn policy() -> u32 { 2 }\n",
+    )
+    .expect("dirty af-policy lib.rs");
+    let _ = fs::remove_dir_all(sandbox.target_dir.join("gallery-cache"));
+    fs::write(&build_log, "").expect("clear build log");
+    fs::write(&meta_log, "").expect("clear meta log");
+
+    let dirty_out = sandbox.run_with_real_cargo(
+        RunOpts {
+            args: &["--only", "*"],
+            write_mode: "both",
+            fresh_json: "{\"items\":[\"dirty-policy\"]}",
+            base_json: Some("{\"items\":[\"base-policy\"]}"),
+            diff_mode: "ok",
+            observe_log: None,
+            build_log: Some(&build_log),
+            diff_log: Some(&diff_log),
+            apply_log: None,
+            check_log: None,
+        },
+        true,
+        Some(&meta_log),
+    );
+    let dirty_stdout = String::from_utf8_lossy(&dirty_out.stdout);
+    let dirty_stderr = String::from_utf8_lossy(&dirty_out.stderr);
+    assert_eq!(
+        dirty_out.status.code(),
+        Some(0),
+        "stdout:\n{dirty_stdout}\nstderr:\n{dirty_stderr}"
+    );
+    assert!(
+        dirty_stdout.contains("cache=miss"),
+        "stdout:\n{dirty_stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(&build_log)
+            .expect("builds")
+            .lines()
+            .count(),
+        2
+    );
+    assert!(
+        fs::read_to_string(&diff_log)
+            .expect("diff log")
+            .contains("dirty=1")
+    );
+    let dirty_proto_paths = resolved_af_protocol_paths(&meta_log);
+    assert_eq!(dirty_proto_paths.len(), 2);
+    for proto_path in &dirty_proto_paths {
+        let resolved_policy = resolved_af_policy_path_from_protocol(proto_path)
+            .expect("af-policy must resolve from copied af-protocol");
+        assert_eq!(
+            resolved_policy,
+            proto_path.parent().unwrap().join("af-policy")
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(
+            sandbox
+                .target_dir
+                .join("gallery-copy/server-rs/crates/af-policy/src/lib.rs")
+        )
+        .expect("head af-policy"),
+        "pub fn policy() -> u32 { 2 }\n"
+    );
+    assert_eq!(
+        fs::read_to_string(
+            sandbox
+                .target_dir
+                .join("gallery-base-copy/server-rs/crates/af-policy/src/lib.rs")
+        )
+        .expect("base af-policy"),
+        "pub fn policy() -> u32 { 1 }\n"
+    );
+
+    run_git(
+        &sandbox.repo,
+        &["add", "server-rs/crates/af-policy/src/lib.rs"],
+    );
+    run_git(&sandbox.repo, &["commit", "-m", "bump af-policy on main"]);
+    run_git(&sandbox.repo, &["checkout", "-b", "feat-after-policy"]);
+    sandbox.commit_product_marker("head-after-policy", "head change");
+
+    let post_policy_out = sandbox.run_with_real_cargo(
+        RunOpts {
+            args: &["--base", "main", "--only", "*"],
+            write_mode: "both",
+            fresh_json: "{\"items\":[\"head-v2\"]}",
+            base_json: Some("{\"items\":[\"base-v2\"]}"),
+            diff_mode: "ok",
+            observe_log: None,
+            build_log: Some(&build_log),
+            diff_log: None,
+            apply_log: None,
+            check_log: None,
+        },
+        true,
+        Some(&meta_log),
+    );
+    let post_stdout = String::from_utf8_lossy(&post_policy_out.stdout);
+    let post_stderr = String::from_utf8_lossy(&post_policy_out.stderr);
+    assert_eq!(
+        post_policy_out.status.code(),
+        Some(0),
+        "stdout:\n{post_stdout}\nstderr:\n{post_stderr}"
+    );
+    assert!(
+        post_stdout.contains("cache=miss verdict=needs-approval"),
+        "af-policy tree change on base must invalidate cache:\n{post_stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(
+            sandbox
+                .target_dir
+                .join("gallery-base-copy/server-rs/crates/af-policy/src/lib.rs")
+        )
+        .expect("updated base af-policy"),
+        "pub fn policy() -> u32 { 2 }\n"
+    );
+}
+
+#[test]
+fn gallery_gate_cleans_stale_af_policy_for_pre_policy_baseline() {
+    let sandbox = GateSandbox::with_protocol_workspace("pre-policy-base", true);
+    run_git(&sandbox.repo, &["checkout", "-b", "add-policy"]);
+    enable_af_policy_in_protocol(&sandbox.repo, "pub fn policy() -> u32 { 9 }\n");
+    fs::write(sandbox.product_dir.join("marker.txt"), "head-with-policy").expect("update marker");
+    run_git(&sandbox.repo, &["add", "."]);
+    run_git(&sandbox.repo, &["commit", "-m", "add af-policy dep"]);
+
+    let stale_base_policy = sandbox
+        .target_dir
+        .join("gallery-base-copy/server-rs/crates/af-policy");
+    fs::create_dir_all(&stale_base_policy).expect("create stale base policy dir");
+    fs::write(stale_base_policy.join("stale.txt"), "stale\n").expect("seed stale file");
+
+    let meta_log = sandbox.root.join("meta.log");
+    let output = sandbox.run_with_real_cargo(
+        RunOpts {
+            args: &["--base", "main", "--only", "*"],
+            write_mode: "both",
+            fresh_json: "{\"items\":[\"head\"]}",
+            base_json: Some("{\"items\":[\"base\"]}"),
+            diff_mode: "ok",
+            observe_log: None,
+            build_log: None,
+            diff_log: None,
+            apply_log: None,
+            check_log: None,
+        },
+        true,
+        Some(&meta_log),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("cache=miss verdict=needs-approval"),
+        "stdout:\n{stdout}"
+    );
+    assert!(!stale_base_policy.exists());
+    assert!(
+        sandbox
+            .target_dir
+            .join("gallery-base-copy/server-rs/crates/af-protocol/Cargo.toml")
+            .is_file()
+    );
+    assert!(
+        sandbox
+            .target_dir
+            .join("gallery-copy/server-rs/crates/af-policy/Cargo.toml")
+            .is_file()
+    );
+    let proto_paths = resolved_af_protocol_paths(&meta_log);
+    assert_eq!(proto_paths.len(), 2);
+    assert_eq!(
+        resolved_af_policy_path_from_protocol(&proto_paths[0]),
+        Some(
+            fs::canonicalize(
+                sandbox
+                    .target_dir
+                    .join("gallery-copy/server-rs/crates/af-policy")
+            )
+            .expect("canonical head af-policy")
+        )
+    );
+    assert_eq!(resolved_af_policy_path_from_protocol(&proto_paths[1]), None);
+}
