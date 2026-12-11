@@ -978,3 +978,131 @@ async fn session_commands_provider_quotes_and_one_line_description() {
     state.release_lock();
     let _ = fs::remove_dir_all(&root);
 }
+
+fn csv_cost_cells(csv: &str, turn_id: &str) -> (String, String) {
+    let mut lines = csv.lines();
+    let header: Vec<&str> = lines.next().expect("csv header").split(',').collect();
+    let column = |name: &str| {
+        header
+            .iter()
+            .position(|h| *h == name)
+            .unwrap_or_else(|| panic!("missing csv column {name}"))
+    };
+    let (turn_idx, cost_idx, source_idx) =
+        (column("turnId"), column("costUsd"), column("costSource"));
+    let cells: Vec<&str> = lines
+        .map(|line| line.split(',').collect::<Vec<_>>())
+        .find(|cells| cells.get(turn_idx) == Some(&turn_id))
+        .unwrap_or_else(|| panic!("missing csv row for {turn_id}"));
+    (cells[cost_idx].to_string(), cells[source_idx].to_string())
+}
+
+#[tokio::test]
+async fn usage_routes_leave_unpriced_turn_cost_null_and_sum_known_cost_only() {
+    let root = temp_dir("usage-unpriced");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::write(
+        data_dir.join("usage-settings.json"),
+        r#"{"prices":[],"budgets":[],"rateLimitWarnPercent":85,"timezone":"UTC"}"#,
+    )
+    .expect("write usage settings");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let cfg = Config {
+        host: "127.0.0.1".to_string(),
+        port,
+        token: TEST_TOKEN.to_string(),
+        version: "0.7.10-usage-unpriced".to_string(),
+        host_mode: HostMode::Normal,
+        attach_port: None,
+        headless_host: true,
+        instance_id: "inst-usage-unpriced".to_string(),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        resume_cmd: None,
+        lock_home: lock_dir.clone(),
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+    };
+    let state = Arc::new(
+        ServerState::from_config(cfg, port, None)
+            .await
+            .expect("from_config"),
+    );
+
+    if let Some(db) = state.db.as_ref() {
+        db.with_conn(|conn| {
+            for (turn_id, provider, model) in [
+                ("t-known", "codex", "gpt-5.4"),
+                ("t-default", "codex", "default"),
+                ("t-unknown", "agy", "mystery-model-9"),
+            ] {
+                conn.execute(
+                    "INSERT INTO usage_ledger (session_id, turn_id, thread_id, project_id, provider, account_id, model, role, source, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, updated_at)
+                     VALUES ('s-mixed', ?1, 'th-mixed', NULL, ?2, NULL, ?3, 'agent', 'user', 100000, 10000, 0, 0, 0, NULL, '2026-12-10T10:00:00Z', '2026-12-10T10:00:00Z')",
+                    [turn_id, provider, model],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed usage db");
+    }
+
+    let signals = af_desk_server::server::ShutdownSignals::register().expect("signals");
+    let srv_state = Arc::clone(&state);
+    let srv_task = tokio::spawn(async move {
+        let _ = af_desk_server::server::serve_with_signals(listener, srv_state, signals).await;
+    });
+
+    let (st, _, raw_report) = send_get(
+        port,
+        "/api/usage/report?from=2026-12-10&to=2026-12-10",
+        true,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let report: Value = serde_json::from_slice(&raw_report).expect("report json");
+    assert_eq!(report["totals"]["turns"], 3, "{report}");
+    assert_eq!(report["totals"]["unpricedTurns"], 2, "{report}");
+    assert_eq!(report["totals"]["costUsd"], 0.4, "{report}");
+    assert_eq!(report["totals"]["estimatedCostUsd"], 0.4, "{report}");
+
+    let (st, _, raw_session) = send_get(port, "/api/usage/sessions/s-mixed", true).await;
+    assert_eq!(st, StatusCode::OK);
+    let session: Value = serde_json::from_slice(&raw_session).expect("session json");
+    assert_eq!(session["totals"]["turns"], 3, "{session}");
+    assert_eq!(session["totals"]["unpricedTurns"], 2, "{session}");
+    assert_eq!(session["totals"]["costUsd"], 0.4, "{session}");
+
+    let (st, _, raw_csv) = send_get(
+        port,
+        "/api/usage/export.csv?from=2026-12-10&to=2026-12-10",
+        true,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let csv = String::from_utf8(raw_csv).expect("csv utf8");
+    assert_eq!(
+        csv_cost_cells(&csv, "t-known"),
+        ("0.400000".to_string(), "estimated".to_string())
+    );
+    for turn_id in ["t-default", "t-unknown"] {
+        assert_eq!(
+            csv_cost_cells(&csv, turn_id),
+            (String::new(), "unpriced".to_string()),
+            "{turn_id}"
+        );
+    }
+
+    srv_task.abort();
+    state.release_lock();
+    let _ = fs::remove_dir_all(&root);
+}
