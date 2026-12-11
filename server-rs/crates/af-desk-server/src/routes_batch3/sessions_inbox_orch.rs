@@ -484,19 +484,36 @@ async fn dispatch_session_turn_action_locked(
                 )?,
             }
         };
-        if !matches!(act.as_str(), "interrupt" | "stop" | "compact")
+        let models = (selection.as_ref(), &effort_patch);
+        let val = if !matches!(act.as_str(), "interrupt" | "stop" | "compact")
             && extract_prompt_text(&body).is_some()
         {
-            crate::policy_shadow::prenarrow_last_turn_provenance_db(db, &sid_c, turn_provenance)?;
-        }
-        let val = db.append_session_turn_guarded(
-            &sid_c,
-            &act,
-            &body,
-            (selection.as_ref(), &effort_patch),
-            role_guard.as_ref(),
-            origin,
-        )?;
+            let prov_key = crate::policy_shadow::last_turn_provenance_key(&sid_c);
+            let narrow = |previous: &str| {
+                crate::policy_shadow::narrow_encoded_turn_provenance(previous, turn_provenance)
+            };
+            let prior = af_desk_db::write_sessions::PriorFlagNarrow {
+                key: &prov_key,
+                narrow: &narrow,
+            };
+            db.append_session_turn_narrowing_prior(
+                &sid_c,
+                &act,
+                &body,
+                models,
+                (role_guard.as_ref(), &prior),
+                origin,
+            )?
+        } else {
+            db.append_session_turn_guarded(
+                &sid_c,
+                &act,
+                &body,
+                models,
+                role_guard.as_ref(),
+                origin,
+            )?
+        };
         let is_duplicate = val.get("duplicate").and_then(Value::as_bool) == Some(true);
         if metrics_enabled
             && origin == TurnOrigin::Owner
@@ -1869,9 +1886,7 @@ pub async fn handle(
                             fork_actor_grant,
                         );
                     fork_input.is_blackbox |= top_blackbox_fork
-                        || crate::policy_shadow::is_blackbox_start_meta(
-                            source.start_meta.as_ref(),
-                        );
+                        || crate::policy_shadow::is_blackbox_start_meta(source.start_meta.as_ref());
                     let (clamped_fork, _) = af_protocol::policy::effective_autonomy(&fork_input);
                     let next_autonomy = clamped_fork.as_str().to_string();
                     if let Some(obj) = resolved.as_object_mut() {

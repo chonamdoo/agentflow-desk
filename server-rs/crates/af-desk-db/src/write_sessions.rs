@@ -665,6 +665,30 @@ fn is_true(flag: &bool) -> bool {
 pub const NEXT_ITEM_POSITION_SQL: &str =
     "SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1";
 
+pub struct PriorFlagNarrow<'a> {
+    pub key: &'a str,
+    pub narrow: &'a dyn Fn(&str) -> Option<String>,
+}
+
+fn narrow_prior_flag_on_tx(tx: &Connection, prior: &PriorFlagNarrow<'_>) -> Result<(), DbError> {
+    let previous: Option<String> = tx
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = ?1",
+            [prior.key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(next) = previous.as_deref().and_then(prior.narrow) {
+        crate::write::set_policy_flag_on_tx(
+            tx,
+            prior.key,
+            &next,
+            chrono::Utc::now().timestamp_millis(),
+        )?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TurnOrigin {
     Owner,
@@ -2067,8 +2091,45 @@ impl DeskDb {
         session_id: &str,
         action: &str,
         body: &Value,
-        (selection, effort_patch): (Option<&ChatTurnModel>, &TurnEffortPatch),
+        models: (Option<&ChatTurnModel>, &TurnEffortPatch),
         role_guard: Option<&crate::pm_swarm::RoleTurnGuard>,
+        origin: TurnOrigin,
+    ) -> Result<Value, DbError> {
+        self.append_session_turn_inner(session_id, action, body, models, (role_guard, None), origin)
+    }
+
+    pub fn append_session_turn_narrowing_prior(
+        &self,
+        session_id: &str,
+        action: &str,
+        body: &Value,
+        models: (Option<&ChatTurnModel>, &TurnEffortPatch),
+        (role_guard, prior): (
+            Option<&crate::pm_swarm::RoleTurnGuard>,
+            &PriorFlagNarrow<'_>,
+        ),
+        origin: TurnOrigin,
+    ) -> Result<Value, DbError> {
+        self.append_session_turn_inner(
+            session_id,
+            action,
+            body,
+            models,
+            (role_guard, Some(prior)),
+            origin,
+        )
+    }
+
+    fn append_session_turn_inner(
+        &self,
+        session_id: &str,
+        action: &str,
+        body: &Value,
+        (selection, effort_patch): (Option<&ChatTurnModel>, &TurnEffortPatch),
+        (role_guard, prior): (
+            Option<&crate::pm_swarm::RoleTurnGuard>,
+            Option<&PriorFlagNarrow<'_>>,
+        ),
         origin: TurnOrigin,
     ) -> Result<Value, DbError> {
         Self::validate_session_turn_action(action)?;
@@ -2352,6 +2413,10 @@ impl DeskDb {
                         });
                     }
                 };
+
+                if let Some(prior) = prior {
+                    narrow_prior_flag_on_tx(tx, prior)?;
+                }
 
                 if !should_queue {
                     let interrupt_sql = if interrupt_queued {

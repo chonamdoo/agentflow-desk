@@ -504,19 +504,12 @@ pub fn record_last_turn_provenance_db(
     db.set_policy_flag(&key, &provenance.encode())
 }
 
-pub fn prenarrow_last_turn_provenance_db(
-    db: &DeskDb,
-    session_id: &str,
-    provenance: TurnProvenance,
-) -> Result<(), DbError> {
-    match get_last_turn_provenance_db(db, session_id) {
-        Some(previous) => record_last_turn_provenance_db(
-            db,
-            session_id,
-            narrow_turn_provenance(previous, provenance),
-        ),
-        None => Ok(()),
-    }
+pub fn last_turn_provenance_key(session_id: &str) -> String {
+    format!("{LAST_TURN_PROVENANCE_PREFIX}{session_id}")
+}
+
+pub fn narrow_encoded_turn_provenance(previous: &str, current: TurnProvenance) -> Option<String> {
+    TurnProvenance::decode(previous).map(|prev| narrow_turn_provenance(prev, current).encode())
 }
 
 pub fn get_last_turn_provenance_db(db: &DeskDb, session_id: &str) -> Option<TurnProvenance> {
@@ -2372,8 +2365,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prenarrow_keeps_the_narrower_previous_turn_and_never_creates_a_missing_record() {
-        let (_dir, db) = temp_db();
+    fn encoded_narrowing_keeps_the_narrower_previous_turn_and_skips_undecodable_records() {
         let owner = TurnProvenance {
             grant: ElevationGrant::Owner,
             attended: true,
@@ -2382,16 +2374,19 @@ mod tests {
             grant: ElevationGrant::MobileStandard,
             attended: true,
         };
-        prenarrow_last_turn_provenance_db(&db, "s-missing", owner).expect("prenarrow missing");
-        assert_eq!(get_last_turn_provenance_db(&db, "s-missing"), None);
-
-        record_last_turn_provenance_db(&db, "s-mobile", mobile).expect("record mobile");
-        prenarrow_last_turn_provenance_db(&db, "s-mobile", owner).expect("prenarrow owner");
-        assert_eq!(get_last_turn_provenance_db(&db, "s-mobile"), Some(mobile));
-
-        record_last_turn_provenance_db(&db, "s-owner", owner).expect("record owner");
-        prenarrow_last_turn_provenance_db(&db, "s-owner", mobile).expect("prenarrow mobile");
-        assert_eq!(get_last_turn_provenance_db(&db, "s-owner"), Some(mobile));
+        assert_eq!(
+            narrow_encoded_turn_provenance(&mobile.encode(), owner),
+            Some(mobile.encode())
+        );
+        assert_eq!(
+            narrow_encoded_turn_provenance(&owner.encode(), mobile),
+            Some(mobile.encode())
+        );
+        assert_eq!(narrow_encoded_turn_provenance("garbage", mobile), None);
+        assert_eq!(
+            last_turn_provenance_key("s-1"),
+            format!("{LAST_TURN_PROVENANCE_PREFIX}s-1")
+        );
     }
 
     fn temp_db() -> (tempfile_dir::TempDir, DeskDb) {

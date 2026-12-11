@@ -642,3 +642,52 @@ fn start_fresh_role_session_replaces_previous_and_repairs_empty_duplicates() {
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].id, ensured.id);
 }
+
+#[test]
+fn prior_flag_narrowing_commits_only_when_the_append_adds_a_turn() {
+    use af_desk_db::write_sessions::{PriorFlagNarrow, TurnEffortPatch};
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+    let (session, _) = db
+        .create_session(&json!({ "role": "worker", "cwd": "/tmp/ws" }))
+        .expect("create session");
+    let key = format!("last_turn_prov:{}", session.id);
+    let narrow = |previous: &str| Some(format!("{previous}+narrowed"));
+    let prior = PriorFlagNarrow {
+        key: &key,
+        narrow: &narrow,
+    };
+    let append = |body: serde_json::Value| {
+        db.append_session_turn_narrowing_prior(
+            &session.id,
+            "messages",
+            &body,
+            (None, &TurnEffortPatch::Unchanged),
+            (None, &prior),
+            TurnOrigin::Owner,
+        )
+    };
+    let flag = || db.get_policy_flag(&key).expect("read flag");
+
+    append(json!({ "text": "first", "clientMessageId": "cm-prior" })).expect("first turn");
+    assert_eq!(flag(), None);
+
+    db.set_policy_flag(&key, "owner:1").expect("seed flag");
+    let rejected = append(json!({ "text": "busy", "whenBusy": "reject" }))
+        .expect_err("reject while a turn is active");
+    assert!(matches!(
+        rejected,
+        DbError::Conflict {
+            code: "turn_running",
+            ..
+        }
+    ));
+    assert_eq!(flag().as_deref(), Some("owner:1"));
+
+    let duplicate = append(json!({ "text": "again", "clientMessageId": "cm-prior" }))
+        .expect("duplicate message");
+    assert_eq!(duplicate["duplicate"], true);
+    assert_eq!(flag().as_deref(), Some("owner:1"));
+
+    append(json!({ "text": "accepted" })).expect("accepted turn");
+    assert_eq!(flag().as_deref(), Some("owner:1+narrowed"));
+}
