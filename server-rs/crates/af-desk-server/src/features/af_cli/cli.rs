@@ -319,10 +319,11 @@ pub async fn handle(
             Err(r) => return Some(*r),
         };
         let discovery = ctx.model_discovery.cloned();
+        let data_dir = ctx.data_dir.to_path_buf();
         let resolve = move |provider: SupportedProvider, id: &str| {
             discovery
                 .as_ref()
-                .and_then(|cache| cache.cached_resolved_model_id(provider, id))
+                .and_then(|cache| cache.cached_resolved_model_id(&data_dir, provider, id))
         };
         let (mut argv, needs_project) = match build_screen_af_op_argv(op, &body, &resolve) {
             Ok(Some(v)) => v,

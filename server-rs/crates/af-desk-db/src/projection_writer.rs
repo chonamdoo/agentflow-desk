@@ -1537,4 +1537,48 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn apply_snapshot_without_corrupt_rebuild_refuses_valid_header_with_corrupt_cards_page() {
+        let dir = temp_dir("strict-corrupt-cards-page");
+        let db_path = dir.join("projection.db");
+        let writer = ProjectionWriter::for_data_dir(&dir);
+        let snap = sample_snapshot(
+            "proj-strict-cards",
+            "/tmp/repo-strict-cards",
+            "/tmp/wt-strict-cards",
+            "1111111111111111111111111111111111111111",
+        );
+        writer
+            .apply_snapshot_json(&snap.to_string())
+            .expect("seed valid projection db");
+
+        let mut bytes = fs::read(&db_path).expect("read seeded projection db");
+        assert!(bytes.starts_with(b"SQLite format 3\0"));
+        let needle = b"proj-strict-cards";
+        let pos = bytes
+            .windows(needle.len())
+            .rposition(|w| w == needle)
+            .expect("cards payload present in db");
+        assert!(pos >= 4096, "cards page must be past sqlite header page");
+        let page_start = (pos / 4096) * 4096;
+        for b in &mut bytes[page_start..page_start + 4096] {
+            *b = 0xFF;
+        }
+        fs::write(&db_path, &bytes).expect("write corrupt cards page");
+
+        let err = writer
+            .apply_snapshot_json_without_corrupt_rebuild(&snap.to_string())
+            .expect_err("must refuse rebuild on corrupt cards page");
+        assert!(
+            err.to_string().contains("corrupt_projection_db"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            fs::read(&db_path).expect("read db after refusal"),
+            bytes,
+            "corrupt cards page bytes must remain untouched"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

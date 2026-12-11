@@ -746,11 +746,20 @@ impl ModelDiscoveryCache {
 
     pub(crate) fn cached_resolved_model_id(
         &self,
+        data_dir: &Path,
         provider: SupportedProvider,
         model_id: &str,
     ) -> Option<String> {
         let entry = self.get_cached(provider.id())?;
         if entry.status != "live" {
+            return None;
+        }
+        let (home_dir, env_path) = self.effective_env(data_dir);
+        let bin_path = resolve_discovery_binary(provider, Some(&home_dir), env_path.as_deref())?;
+        let agy_env = resolve_agy_env_if_needed(provider, data_dir, &home_dir, &[]);
+        let active_agy_home = agy_env.map(|(home, _)| home);
+        let current_fp = compute_fingerprint(&bin_path, active_agy_home)?;
+        if entry.fingerprint != current_fp {
             return None;
         }
         entry
@@ -1786,6 +1795,69 @@ mod tests {
         assert!(agy.efforts.is_empty());
         assert!(agy.default_effort.is_none());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cached_resolved_model_id_requires_matching_cli_fingerprint() {
+        let root = temp_dir("cached-resolved-model-fp");
+        let home = root.join("home");
+        let bin_dir = root.join("bin");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        let claude_bin = bin_dir.join("claude");
+        write_exec(&claude_bin, "#!/bin/sh\necho ok\n");
+        let fp = super::compute_fingerprint(&claude_bin, None).expect("fingerprint");
+
+        let cache_file = super::PersistedModelCacheFile {
+            version: 2,
+            providers: std::collections::HashMap::from([(
+                "claude".to_string(),
+                CachedProviderModels {
+                    provider: "claude".to_string(),
+                    fingerprint: fp,
+                    status: "live".to_string(),
+                    error: None,
+                    fetched_at: Some(chrono::Utc::now().to_rfc3339()),
+                    models: vec![json!({
+                        "id": "opus",
+                        "resolvedId": "claude-opus-4-6"
+                    })],
+                },
+            )]),
+        };
+        fs::write(
+            data_dir.join("provider-models-cache.json"),
+            serde_json::to_vec(&cache_file).unwrap(),
+        )
+        .unwrap();
+
+        let cache = ModelDiscoveryCache::new_with_env(
+            Some(&data_dir),
+            Some(home),
+            Some(bin_dir.display().to_string()),
+        );
+
+        assert_eq!(
+            cache.cached_resolved_model_id(
+                &data_dir,
+                crate::providers::SupportedProvider::Claude,
+                "opus"
+            ),
+            Some("claude-opus-4-6".to_string())
+        );
+
+        fs::write(&claude_bin, "#!/bin/sh\necho changed-binary-length\n").unwrap();
+        assert_eq!(
+            cache.cached_resolved_model_id(
+                &data_dir,
+                crate::providers::SupportedProvider::Claude,
+                "opus"
+            ),
+            None
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

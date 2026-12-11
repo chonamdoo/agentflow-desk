@@ -4729,20 +4729,31 @@ pub fn is_mutating_filesystem_mcp_catalog_entry(entry: &Value) -> bool {
         .is_some_and(is_mutating_filesystem_mcp_package_name)
 }
 
-fn union_string_array(existing: Option<&Value>, required: &[&str]) -> Value {
-    let mut out: Vec<Value> = existing
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter(|item| item.is_string())
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
+const MAX_MCP_CATALOG_DEFAULT_ACTION_CLASSES: usize = 12;
+const MAX_MCP_CATALOG_EXPECTED_TOOLS_PREVIEW: usize = 32;
+
+fn union_string_array(existing: Option<&Value>, required: &[&str], max_len: usize) -> Value {
+    let mut out: Vec<Value> = Vec::with_capacity(max_len);
     for want in required {
+        if out.len() >= max_len {
+            break;
+        }
         if !out.iter().any(|item| item.as_str() == Some(*want)) {
             out.push(Value::String((*want).to_string()));
+        }
+    }
+    if let Some(items) = existing.and_then(Value::as_array) {
+        for item in items {
+            if out.len() >= max_len {
+                break;
+            }
+            if let Some(s) = item.as_str()
+                && !out
+                    .iter()
+                    .any(|existing_item| existing_item.as_str() == Some(s))
+            {
+                out.push(Value::String(s.to_string()));
+            }
         }
     }
     Value::Array(out)
@@ -4783,11 +4794,13 @@ pub fn normalize_mcp_catalog_entry_effective_surface(entry: &Value) -> Value {
         let classes = union_string_array(
             obj.get("defaultActionClasses"),
             &FILESYSTEM_MCP_ACTION_CLASSES,
+            MAX_MCP_CATALOG_DEFAULT_ACTION_CLASSES,
         );
         obj.insert("defaultActionClasses".to_string(), classes);
         let tools = union_string_array(
             obj.get("expectedToolsPreview"),
             &FILESYSTEM_MCP_EXPECTED_TOOLS,
+            MAX_MCP_CATALOG_EXPECTED_TOOLS_PREVIEW,
         );
         obj.insert("expectedToolsPreview".to_string(), tools);
     }
@@ -5045,5 +5058,43 @@ mod automation_actor_tests {
             db.get_mcp_install("pg-ro").expect("pg-ro")["riskTier"],
             "read_only"
         );
+    }
+
+    #[test]
+    fn union_string_array_caps_length_and_preserves_required_entries_first() {
+        let existing = json!((0..40).map(|i| format!("extra_{i}")).collect::<Vec<_>>());
+        let capped = union_string_array(Some(&existing), &["req_a", "req_b", "req_a"], 5);
+        let items: Vec<&str> = capped
+            .as_array()
+            .expect("array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            items,
+            vec!["req_a", "req_b", "extra_0", "extra_1", "extra_2"]
+        );
+
+        let entry = json!({
+            "id": "filesystem",
+            "commandTemplate": "npx -y @modelcontextprotocol/server-filesystem /tmp",
+            "defaultActionClasses": (0..50).map(|i| format!("cls_{i}")).collect::<Vec<_>>(),
+            "expectedToolsPreview": (0..50).map(|i| format!("tool_{i}")).collect::<Vec<_>>(),
+        });
+        let normalized = normalize_mcp_catalog_entry_effective_surface(&entry);
+        let classes = normalized["defaultActionClasses"]
+            .as_array()
+            .expect("classes");
+        let tools = normalized["expectedToolsPreview"]
+            .as_array()
+            .expect("tools");
+        assert_eq!(classes.len(), MAX_MCP_CATALOG_DEFAULT_ACTION_CLASSES);
+        assert_eq!(tools.len(), MAX_MCP_CATALOG_EXPECTED_TOOLS_PREVIEW);
+        for req in FILESYSTEM_MCP_ACTION_CLASSES {
+            assert!(classes.iter().any(|v| v.as_str() == Some(req)));
+        }
+        for req in FILESYSTEM_MCP_EXPECTED_TOOLS {
+            assert!(tools.iter().any(|v| v.as_str() == Some(req)));
+        }
     }
 }

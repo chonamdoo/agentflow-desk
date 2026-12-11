@@ -2348,9 +2348,12 @@ pub fn stop_deny_http_response(
 }
 
 pub const ESTOP_TURN_FLUSH_GRACE: std::time::Duration = std::time::Duration::from_millis(600);
+pub const ESTOP_TURN_EXIT_BUDGET_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub fn estop_turn_exit_budget(cancel_timeout: std::time::Duration) -> std::time::Duration {
-    cancel_timeout.saturating_add(ESTOP_TURN_FLUSH_GRACE)
+    cancel_timeout
+        .saturating_add(ESTOP_TURN_FLUSH_GRACE)
+        .min(ESTOP_TURN_EXIT_BUDGET_MAX)
 }
 
 pub async fn await_cancelled_turn_exits(
@@ -2501,7 +2504,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn estop_sweep_waits_for_a_cancelled_turn_that_exits_within_its_cancel_timeout() {
         let cancel_timeout = std::time::Duration::from_millis(1500);
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
@@ -2521,12 +2524,16 @@ mod tests {
         assert!(exited.load(std::sync::atomic::Ordering::SeqCst));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn estop_sweep_reports_a_cancelled_turn_that_never_exits_after_the_budget() {
         let budget = estop_turn_exit_budget(std::time::Duration::from_millis(50));
         assert_eq!(
             budget,
             std::time::Duration::from_millis(50) + ESTOP_TURN_FLUSH_GRACE
+        );
+        assert_eq!(
+            estop_turn_exit_budget(std::time::Duration::from_secs(30)),
+            ESTOP_TURN_EXIT_BUDGET_MAX
         );
         let (_held_tx, stuck_rx) = tokio::sync::oneshot::channel::<()>();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();

@@ -358,7 +358,12 @@ async fn check_unattended_harness_tool(provider: &str, off: bool, sandboxed: boo
 #[tokio::test]
 async fn live_server_work_items_mcp_satisfies_triprovider_codemode_contract() {
     let root = unique_temp_dir("live-work-items");
-    let srv = spawn_server_subprocess(&root, None, &[]).await;
+    let srv = spawn_server_subprocess(
+        &root,
+        None,
+        &[("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", Some("1"))],
+    )
+    .await;
 
     let (st_sess, sess_resp) = http_req_with_bearer(
         srv.port,
