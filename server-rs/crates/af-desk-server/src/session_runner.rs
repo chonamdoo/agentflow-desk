@@ -7071,7 +7071,9 @@ pub fn spawn_session_turn_with_provenance(
                     &effective_autonomy,
                 )
             {
-                Err(crate::providers::agy_read_only_capability_error())
+                Err(crate::providers::agy_read_only_capability_error(Some(
+                    &data_dir,
+                )))
             } else {
                 Ok(())
             }

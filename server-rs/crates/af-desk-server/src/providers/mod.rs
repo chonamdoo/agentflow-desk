@@ -134,17 +134,17 @@ pub const fn is_read_only_or_unattended_permission(
     )
 }
 
-pub fn agy_read_only_lock_reason() -> crate::capability::Reason {
-    match read_only_lock_state(SupportedProvider::Agy) {
+pub fn agy_read_only_lock_reason(data_dir: Option<&Path>) -> crate::capability::Reason {
+    match read_only_lock_state(SupportedProvider::Agy, data_dir) {
         Some((_, crate::capability::State::Unavailable(reason))) => reason,
         _ => crate::capability::Reason::Disabled,
     }
 }
 
-pub fn agy_read_only_capability_error() -> ProviderError {
+pub fn agy_read_only_capability_error(data_dir: Option<&Path>) -> ProviderError {
     ProviderError::CapabilityUnavailable {
         capability: af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly,
-        reason: agy_read_only_lock_reason(),
+        reason: agy_read_only_lock_reason(data_dir),
         message: AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
     }
 }
@@ -157,8 +157,11 @@ pub struct ReadOnlyLockSpec {
 
 pub type ReadOnlyLockState = (ReadOnlyLockSpec, crate::capability::State);
 
-pub fn read_only_lock_state(provider: SupportedProvider) -> Option<ReadOnlyLockState> {
-    lock_state_for_support(provider.descriptor().capabilities.read_only, None)
+pub fn read_only_lock_state(
+    provider: SupportedProvider,
+    data_dir: Option<&Path>,
+) -> Option<ReadOnlyLockState> {
+    lock_state_for_support(provider.descriptor().capabilities.read_only, data_dir)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +211,7 @@ pub fn lock_state_for_row(row_state: Option<crate::capability::State>) -> crate:
 }
 
 pub fn capability_error_response(
+    data_dir: Option<&Path>,
     err: &ProviderError,
     csp_host: Option<&str>,
     skip_csp: bool,
@@ -227,7 +231,12 @@ pub fn capability_error_response(
         ProviderError::Unsupported { .. }
         | ProviderError::SessionNotFound { .. }
         | ProviderError::IsolationRejected { .. } => {
-            agy_read_only_unavailable_response_with_message(&err.message(), csp_host, skip_csp)
+            agy_read_only_unavailable_response_with_message(
+                data_dir,
+                &err.message(),
+                csp_host,
+                skip_csp,
+            )
         }
     }
 }
@@ -526,10 +535,12 @@ pub fn is_agy_read_only_patch_settings(data_dir: &Path, body: &Value) -> bool {
 }
 
 pub fn agy_read_only_unavailable_response(
+    data_dir: Option<&Path>,
     csp_host: Option<&str>,
     skip_csp: bool,
 ) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
     agy_read_only_unavailable_response_with_message(
+        data_dir,
         AGY_READ_ONLY_UNAVAILABLE_MESSAGE,
         csp_host,
         skip_csp,
@@ -537,13 +548,14 @@ pub fn agy_read_only_unavailable_response(
 }
 
 pub fn agy_read_only_unavailable_response_with_message(
+    data_dir: Option<&Path>,
     message: &str,
     csp_host: Option<&str>,
     skip_csp: bool,
 ) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
     crate::capability::unavailable_response_with_message(
         crate::capability::Capability::ProvidersAgyReadOnly,
-        agy_read_only_lock_reason(),
+        agy_read_only_lock_reason(data_dir),
         message,
         csp_host,
         skip_csp,
@@ -2551,17 +2563,17 @@ mod tests {
         );
 
         assert_eq!(
-            read_only_lock_state(SupportedProvider::Agy),
+            read_only_lock_state(SupportedProvider::Agy, None),
             Some((spec, State::Unavailable(Reason::Disabled)))
         );
-        assert_eq!(read_only_lock_state(SupportedProvider::Claude), None);
+        assert_eq!(read_only_lock_state(SupportedProvider::Claude, None), None);
         assert_eq!(
             lock_state_for_row(None),
             State::Unavailable(Reason::Disabled),
             "a declared lock whose capability row is missing must reject"
         );
         assert_eq!(lock_state_for_row(Some(State::Available)), State::Available);
-        assert_eq!(read_only_lock_state(SupportedProvider::Codex), None);
+        assert_eq!(read_only_lock_state(SupportedProvider::Codex, None), None);
         assert!(
             ensure_provider_supports_permission(None, SupportedProvider::Agy, read_only).is_err()
         );

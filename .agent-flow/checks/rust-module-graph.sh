@@ -636,7 +636,7 @@ def build_graph(target_dir: Path, extra_roots: List[str]) -> Dict[str, object]:
     nodes: Set[str] = set()
     if "af_policy" in crates:
         known_crates.update(("tokio", "rusqlite", "std"))
-        nodes.update(("std::fs", "std::process"))
+        nodes.update(("std::env", "std::fs", "std::io", "std::net", "std::process", "std::thread", "std::time"))
     file_records: List[Tuple[str, List[str], Path]] = []
 
     for crate_ident in sorted(crates.keys()):

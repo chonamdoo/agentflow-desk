@@ -406,6 +406,7 @@ pub async fn handle(
         }
         if crate::providers::is_agy_read_only_patch_settings(ctx.data_dir, &body) {
             return Some(crate::providers::agy_read_only_unavailable_response(
+                Some(ctx.data_dir),
                 ctx.csp_host,
                 ctx.skip_csp,
             ));

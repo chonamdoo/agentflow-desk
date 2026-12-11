@@ -884,7 +884,11 @@ async fn handle_triage_route(
             Err(af_desk_db::DbError::Conflict { code, .. })
                 if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
             {
-                crate::providers::agy_read_only_unavailable_response(ctx.csp_host, ctx.skip_csp)
+                crate::providers::agy_read_only_unavailable_response(
+                    Some(ctx.data_dir),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )
             }
             Err(err) => db_error_response(err, &b1),
         });
@@ -941,7 +945,11 @@ async fn handle_triage_route(
                 Err(af_desk_db::DbError::Conflict { code, .. })
                     if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
                 {
-                    crate::providers::agy_read_only_unavailable_response(ctx.csp_host, ctx.skip_csp)
+                    crate::providers::agy_read_only_unavailable_response(
+                        Some(ctx.data_dir),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
                 }
                 Err(err) => db_error_response(err, &b1),
             });

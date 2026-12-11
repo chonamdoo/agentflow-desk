@@ -681,7 +681,7 @@ impl DeskDb {
         if !is_owner
             && patch
                 .get("providers")
-                .is_some_and(|p| p.is_null() || p.get("agyReadOnlySandbox").is_some())
+                .is_some_and(|p| !p.is_object() || p.get("agyReadOnlySandbox").is_some())
         {
             return Err(DbError::Forbidden {
                 code: "owner_required",

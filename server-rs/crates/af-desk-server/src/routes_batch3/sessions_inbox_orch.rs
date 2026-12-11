@@ -113,7 +113,11 @@ fn session_turn_error_response(
             ctx.err(att_err.status, att_err.code, &att_err.message)
         }
         SessionTurnDispatchError::CapabilityUnavailable => {
-            crate::providers::agy_read_only_unavailable_response(ctx.csp_host, ctx.skip_csp)
+            crate::providers::agy_read_only_unavailable_response(
+                Some(ctx.data_dir),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
         }
     }
 }
@@ -1277,6 +1281,7 @@ pub async fn handle(
                 if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
             {
                 return Some(crate::providers::agy_read_only_unavailable_response(
+                    Some(ctx.data_dir),
                     ctx.csp_host,
                     ctx.skip_csp,
                 ));
@@ -1640,7 +1645,11 @@ pub async fn handle(
                 Err(DbError::Conflict { code, .. })
                     if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
                 {
-                    crate::providers::agy_read_only_unavailable_response(ctx.csp_host, ctx.skip_csp)
+                    crate::providers::agy_read_only_unavailable_response(
+                        Some(ctx.data_dir),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
                 }
                 Err(err) => db_error_response(err, &b1),
             });
@@ -1810,6 +1819,7 @@ pub async fn handle(
                         if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
                     {
                         crate::providers::agy_read_only_unavailable_response(
+                            Some(ctx.data_dir),
                             ctx.csp_host,
                             ctx.skip_csp,
                         )
@@ -1929,6 +1939,7 @@ pub async fn handle(
                         if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
                     {
                         crate::providers::agy_read_only_unavailable_response(
+                            Some(ctx.data_dir),
                             ctx.csp_host,
                             ctx.skip_csp,
                         )
@@ -2484,6 +2495,7 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
             if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
         {
             return crate::providers::agy_read_only_unavailable_response(
+                Some(ctx.data_dir),
                 ctx.csp_host,
                 ctx.skip_csp,
             );
@@ -2693,6 +2705,7 @@ async fn handle_queue(
                 if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
             {
                 return Some(crate::providers::agy_read_only_unavailable_response(
+                    Some(ctx.data_dir),
                     ctx.csp_host,
                     ctx.skip_csp,
                 ));
@@ -2925,7 +2938,11 @@ async fn handle_orchestration(
             Err(DbError::Conflict { code, .. })
                 if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
             {
-                crate::providers::agy_read_only_unavailable_response(ctx.csp_host, ctx.skip_csp)
+                crate::providers::agy_read_only_unavailable_response(
+                    Some(ctx.data_dir),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )
             }
             Err(err) => db_error_response(err, &b1),
         });
@@ -3035,7 +3052,11 @@ async fn handle_orchestration(
                 Err(DbError::Conflict { code, .. })
                     if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
                 {
-                    crate::providers::agy_read_only_unavailable_response(ctx.csp_host, ctx.skip_csp)
+                    crate::providers::agy_read_only_unavailable_response(
+                        Some(ctx.data_dir),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
                 }
                 Err(err) => db_error_response(err, &b1),
             });

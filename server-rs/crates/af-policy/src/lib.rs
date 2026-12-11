@@ -514,8 +514,7 @@ pub fn effective_policy(input: &PolicyInput) -> PolicyDecision {
         return PolicyDecision::Deny(PolicyDenyReason::ProtectedPath);
     }
     let (autonomy, ask) = effective_autonomy(&input.autonomy);
-    if (autonomy == AutonomyLevel::ReadOnly
-        || (!input.autonomy.attended && autonomy != AutonomyLevel::Full))
+    if autonomy == AutonomyLevel::ReadOnly
         && matches!(input.target, PolicyModelTarget::ProviderWithoutReadOnly(_))
     {
         return PolicyDecision::Deny(PolicyDenyReason::ReadOnlyUnavailable);

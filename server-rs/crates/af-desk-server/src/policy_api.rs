@@ -77,6 +77,12 @@ impl Context<'_> {
                 message: "Unknown provider".into(),
             })?;
         let mut body = serde_json::to_value(target)?;
+        let project_id = target
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        body["projectId"] = json!(project_id);
         let automation = if let Some(id) = target.automation_id.as_deref() {
             if target.surface != Surface::Automation {
                 return Err(DbError::InvalidInput {
@@ -86,9 +92,7 @@ impl Context<'_> {
             }
             let auto = self.db.get_automation(id)?;
             body["projectId"] = json!(crate::automation_engine::resolve_effective_project_id(
-                self.db,
-                &auto,
-                target.project_id.as_deref()
+                self.db, &auto, project_id
             ));
             for key in ["model", "accountId"] {
                 if body[key].is_null() {
@@ -109,55 +113,60 @@ impl Context<'_> {
                 })
             })
             .transpose()?;
-        let autonomy = if matches!(target.surface, Surface::Session) {
-            let role = target
-                .role
-                .as_deref()
-                .unwrap_or(if target.project_id.is_some() {
-                    "pm"
-                } else {
-                    "worker"
-                });
+        let default_role = if target.surface == Surface::Session && project_id.is_some() {
+            "pm"
+        } else {
+            "worker"
+        };
+        let role = target
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|role| !role.is_empty())
+            .unwrap_or(default_role);
+        if target.surface == Surface::Session {
             body = settings::resolve_session_body_from_settings(
                 self.db,
                 self.settings,
                 &[],
                 role,
-                target.project_id.as_deref(),
+                project_id,
                 None,
                 &body,
             )?;
-            policy_shadow::build_session_body_autonomy_input(
-                self.db,
-                self.settings,
-                &body,
-                role,
-                self.grant,
-                None,
-            )
-            .0
-        } else if let Some(auto) = automation.as_ref() {
-            policy_shadow::build_automation_autonomy_input(
-                self.db,
-                self.settings,
-                auto,
-                self.grant,
-                provider.id(),
-                body["model"].as_str(),
-            )
-            .0
-        } else {
-            let mut input = policy_shadow::autonomy_input_for_kind(
-                target.surface.autonomy_kind(),
-                self.settings,
-                self.grant,
-                false,
-            );
-            if let Some(requested) = requested {
-                input.requested = requested;
-            }
-            input
-        };
+        }
+        let (mut autonomy, _) = policy_shadow::build_session_body_autonomy_input(
+            self.db,
+            self.settings,
+            &body,
+            role,
+            self.grant,
+            None,
+        );
+        if target.surface != Surface::Session {
+            let defaults = if let Some(auto) = automation.as_ref() {
+                policy_shadow::build_automation_autonomy_input(
+                    self.db,
+                    self.settings,
+                    auto,
+                    self.grant,
+                    provider.id(),
+                    body["model"].as_str(),
+                )
+                .0
+            } else {
+                policy_shadow::autonomy_input_for_kind(
+                    target.surface.autonomy_kind(),
+                    self.settings,
+                    self.grant,
+                    false,
+                )
+            };
+            autonomy.requested = requested.unwrap_or(defaults.requested);
+            autonomy.shape_cap = autonomy.shape_cap.min(autonomy.requested);
+            autonomy.attended = defaults.attended;
+            autonomy.grant = defaults.grant;
+        }
         let mut write_targets =
             policy_shadow::resolve_session_body_write_targets_on_db(self.db, &body, &autonomy);
         if let Some(path) = &target.write_target {
