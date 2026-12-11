@@ -1,3 +1,6 @@
+mod home;
+
+use crate::routes_batch3::sessions_inbox_orch::EnvRoleWakePort;
 use std::convert::Infallible;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -261,9 +264,12 @@ pub struct PmMessageReceipt {
     pub detail: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PmPlanSlice {
+    #[serde(rename = "ref")]
     pub slice_ref: String,
+    pub task: String,
     pub owned_paths: Vec<String>,
     pub acceptance_command: String,
     pub provider: String,
@@ -360,6 +366,7 @@ impl std::fmt::Debug for PmMcpAttachment {
 }
 
 struct PmShared {
+    home: Option<EnvRoleWakePort>,
     token: String,
     port: u16,
     turn: PmMcpTurn,
@@ -404,7 +411,7 @@ impl PmMcpHandle {
         let file = TempMcpConfigFile::create_with_prefix(
             dir,
             "afdesk-pm-mcp",
-            PM_MCP_SERVER_NAME,
+            self.shared.server_name(),
             &self.url(),
             self.token(),
         )?;
@@ -426,8 +433,10 @@ impl PmMcpHandle {
         PmMcpAttachment {
             url: self.url(),
             token: self.shared.token.clone(),
-            server_name: PM_MCP_SERVER_NAME.to_string(),
-            allowed_tool_names: PM_MCP_TOOLS
+            server_name: self.shared.server_name().to_string(),
+            allowed_tool_names: self
+                .shared
+                .tool_names()
                 .iter()
                 .map(|name| (*name).to_string())
                 .collect(),
@@ -440,6 +449,20 @@ impl PmMcpHandle {
 pub async fn start_pm_mcp_server(turn: PmMcpTurn) -> std::io::Result<PmMcpHandle> {
     start_server(
         turn,
+        None,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+pub(super) async fn start_home_mcp_server(
+    turn: PmMcpTurn,
+    port: EnvRoleWakePort,
+) -> std::io::Result<PmMcpHandle> {
+    start_server(
+        turn,
+        Some(port),
         #[cfg(test)]
         None,
     )
@@ -448,13 +471,16 @@ pub async fn start_pm_mcp_server(turn: PmMcpTurn) -> std::io::Result<PmMcpHandle
 
 async fn start_server(
     turn: PmMcpTurn,
+    home: Option<EnvRoleWakePort>,
     #[cfg(test)] after_claim_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> std::io::Result<PmMcpHandle> {
     let grant_project = match turn.grant.target() {
         RoleTarget::Pm(project_id) => Some(project_id.as_str()),
         RoleTarget::Orchestrator => None,
     };
-    if grant_project != Some(turn.project_id.as_str()) {
+    if !(home.is_some() && grant_project.is_none()
+        || home.is_none() && grant_project == Some(turn.project_id.as_str()))
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "wake grant is not bound to this PM project",
@@ -464,6 +490,7 @@ async fn start_server(
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let port = listener.local_addr()?.port();
     let shared = Arc::new(PmShared {
+        home,
         token,
         port,
         turn,
@@ -653,12 +680,13 @@ pub fn pm_tool_definitions() -> Vec<Value> {
                         json!({
                             "ref": string_schema("Caller-chosen slice reference.", 64),
                             "ownedPaths": string_array_schema("Paths the slice owns.", MAX_OWNED_PATHS, 512),
+                            "task": string_schema("Self-contained instructions delivered verbatim to the worker. Include its path scope and acceptance command.", MAX_PROMPT_LEN),
                             "acceptanceCommand": string_schema("Acceptance command for the slice.", 512),
                             "provider": string_schema("Worker provider: claude or codex.", 32),
                             "model": string_schema("Pinned worker model.", MAX_ID_LEN),
                             "effort": string_schema("Optional pinned reasoning effort.", 32),
                         }),
-                        &["ref", "ownedPaths", "acceptanceCommand", "provider", "model"],
+                        &["ref", "task", "ownedPaths", "acceptanceCommand", "provider", "model"],
                     ),
                     "minItems": 1,
                     "maxItems": MAX_PLAN_SLICES,
@@ -728,6 +756,8 @@ pub fn pm_tool_definitions() -> Vec<Value> {
 
 fn schema_id_for(tool: &str) -> &'static str {
     match tool {
+        "get_all_status" => super::fleet_projector::FLEET_TRIAGE_SCHEMA,
+        "message_pm" => home::MESSAGE_SCHEMA,
         PM_TOOL_GET_PROJECT_STATUS => PM_STATUS_SCHEMA_ID,
         PM_TOOL_START_SESSION => PM_START_SESSION_SCHEMA_ID,
         PM_TOOL_MESSAGE_SESSION => PM_MESSAGE_SESSION_SCHEMA_ID,
@@ -981,6 +1011,22 @@ fn require_supported_provider(provider: &str) -> Result<String, PmToolError> {
 }
 
 impl PmShared {
+    fn server_name(&self) -> &'static str {
+        if self.home.is_some() {
+            "afdesk_home"
+        } else {
+            PM_MCP_SERVER_NAME
+        }
+    }
+
+    fn tool_names(&self) -> &'static [&'static str] {
+        if self.home.is_some() {
+            &home::TOOLS
+        } else {
+            &PM_MCP_TOOLS
+        }
+    }
+
     async fn respond(&self, body: &[u8]) -> McpResponse {
         respond_jsonrpc(body, |method, params| async move {
             self.dispatch(&method, &params).await
@@ -990,9 +1036,11 @@ impl PmShared {
 
     async fn dispatch(&self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
         match method {
-            "initialize" => Ok(initialize_result(params)),
+            "initialize" => Ok(initialize_result(params, self.server_name())),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": pm_tool_definitions() })),
+            "tools/list" => Ok(
+                json!({ "tools": if self.home.is_some() {home::definitions()} else {pm_tool_definitions()} }),
+            ),
             "tools/call" => self.call_tool(params).await,
             other => Err((
                 JSONRPC_METHOD_NOT_FOUND,
@@ -1006,7 +1054,7 @@ impl PmShared {
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if !PM_MCP_TOOLS.contains(&name) {
+        if !self.tool_names().contains(&name) {
             return Err((JSONRPC_INVALID_PARAMS, format!("Unknown tool: {name}")));
         }
         let schema_id = schema_id_for(name);
@@ -1040,6 +1088,9 @@ impl PmShared {
     }
 
     async fn run_tool(&self, name: &str, args: &Map<String, Value>) -> Result<Value, PmToolError> {
+        if let Some(port) = &self.home {
+            return home::call(self, port, name, args).await;
+        }
         match name {
             PM_TOOL_GET_PROJECT_STATUS => self.get_project_status(args).await,
             PM_TOOL_START_SESSION => self.start_session(args).await,
@@ -1523,6 +1574,7 @@ impl PmShared {
                 slice,
                 &[
                     "ref",
+                    "task",
                     "ownedPaths",
                     "acceptanceCommand",
                     "provider",
@@ -1534,8 +1586,15 @@ impl PmShared {
             if slices.iter().any(|seen| seen.slice_ref == slice_ref) {
                 return Err(PmToolError::invalid("slice `ref` values must be unique"));
             }
+            let task = req_str(slice, "task", MAX_PROMPT_LEN)?;
+            if task.starts_with('-') || task.contains('\0') {
+                return Err(PmToolError::invalid(
+                    "`task` cannot start with a dash or contain NUL",
+                ));
+            }
             slices.push(PmPlanSlice {
                 slice_ref,
+                task,
                 owned_paths: str_array(slice, "ownedPaths", MAX_OWNED_PATHS, 512)?,
                 acceptance_command: req_str(slice, "acceptanceCommand", 512)?,
                 provider: require_supported_provider(&req_str(slice, "provider", 32)?)?,
@@ -1544,6 +1603,12 @@ impl PmShared {
             });
         }
         let grant = &self.turn.grant;
+        if !grant.may_start_sessions() {
+            return Err(PmToolError::new(
+                "provenance_not_user",
+                "Only a direct user turn may propose coding workers",
+            ));
+        }
         let provenance = SliceProvenance::parse(grant.provenance().as_str())
             .ok_or_else(|| PmToolError::new("provenance_unmapped", "wake provenance is unknown"))?;
         let estop_epoch = grant.estop_epoch();
@@ -1653,6 +1718,7 @@ impl PmShared {
             "baseOid": base_oid,
             "slices": accepted.iter().map(|slice| json!({
                 "ref": slice.slice_ref,
+                "task": slice.task,
                 "ownedPaths": normalized_paths(&verdicts, slice),
                 "acceptanceCommand": slice.acceptance_command,
                 "provider": slice.provider,
@@ -1732,7 +1798,7 @@ fn stage4_required() -> PmToolError {
     )
 }
 
-fn initialize_result(params: &Value) -> Value {
+fn initialize_result(params: &Value, server_name: &str) -> Value {
     let requested = params.get("protocolVersion").and_then(Value::as_str);
     let version = requested
         .filter(|version| PROTOCOL_VERSIONS.contains(version))
@@ -1741,8 +1807,7 @@ fn initialize_result(params: &Value) -> Value {
         "protocolVersion": version,
         "capabilities": { "tools": { "listChanged": false } },
         "serverInfo": {
-            "name": PM_MCP_SERVER_NAME,
-            "title": "AgentFlow Desk PM board",
+            "name": server_name,
             "version": env!("CARGO_PKG_VERSION"),
         },
     })
@@ -1960,7 +2025,7 @@ mod tests {
             backend: Arc::clone(&backend) as Arc<dyn PmMcpBackend>,
             read_budget: budget.clone(),
         };
-        let server = start_server(turn, hook).await.expect("start server");
+        let server = start_server(turn, None, hook).await.expect("start server");
         Fixture {
             db,
             backend,
@@ -2207,7 +2272,7 @@ mod tests {
             json!({
                 "baseOid": "abc1234",
                 "slices": [{
-                    "ref": "a", "ownedPaths": ["x"], "acceptanceCommand": "t",
+                    "ref": "a", "ownedPaths": ["x"], "task": "Update the module", "acceptanceCommand": "t",
                     "provider": "claude", "model": "m", "bogus": true
                 }]
             }),
@@ -2315,6 +2380,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plan_slices_requires_a_nonblank_task() {
+        let f = fixture().await;
+        let mut slice = json!({"ref": "one", "ownedPaths": ["a/"], "acceptanceCommand": "test", "provider": "claude", "model": "m"});
+        for task in [None, Some("  \t\n "), Some("--managed"), Some("fix\0this")] {
+            if let Some(task) = task {
+                slice["task"] = json!(task);
+            }
+            let result = call(
+                &f.server,
+                PM_TOOL_PLAN_SLICES,
+                json!({"baseOid": "abc1234", "slices": [slice]}),
+            )
+            .await;
+            assert_eq!(error_code(&result), "invalid_params");
+        }
+        assert!(f.db.list_pm_swarm_slices(PROJECT).unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn plan_slices_stores_accepted_slices_as_scoped_plan_without_starting() {
         let f = fixture().await;
         let result = call(
@@ -2323,9 +2407,9 @@ mod tests {
             json!({
                 "baseOid": "abc1234",
                 "slices": [
-                    { "ref": "one", "ownedPaths": ["a/"], "acceptanceCommand": "t1", "provider": "claude", "model": "m" },
-                    { "ref": "two", "ownedPaths": ["b/"], "acceptanceCommand": "t2", "provider": "codex", "model": "m", "effort": "low" },
-                    { "ref": "bad-three", "ownedPaths": [".git/"], "acceptanceCommand": "t3", "provider": "claude", "model": "m" }
+                    { "ref": "one", "ownedPaths": ["a/"], "task": "Update the module", "acceptanceCommand": "t1", "provider": "claude", "model": "m" },
+                    { "ref": "two", "ownedPaths": ["b/"], "task": "Update the module", "acceptanceCommand": "t2", "provider": "codex", "model": "m", "effort": "low" },
+                    { "ref": "bad-three", "ownedPaths": [".git/"], "task": "Update the module", "acceptanceCommand": "t3", "provider": "claude", "model": "m" }
                 ]
             }),
         )
@@ -2360,7 +2444,7 @@ mod tests {
             PM_TOOL_PLAN_SLICES,
             json!({
                 "baseOid": "abc1234",
-                "slices": [{ "ref": "bad", "ownedPaths": ["x"], "acceptanceCommand": "t", "provider": "claude", "model": "m" }]
+                "slices": [{ "ref": "bad", "ownedPaths": ["x"], "task": "Update the module", "acceptanceCommand": "t", "provider": "claude", "model": "m" }]
             }),
         )
         .await;

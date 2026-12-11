@@ -243,7 +243,7 @@ fn measure_scope(project_root: &Path, entries: Vec<ScopeEntry>) -> ScopeMeasurem
     }
 }
 
-fn default_frozen_for_tree(tracked: &[String]) -> Vec<String> {
+pub(super) fn default_frozen_for_tree(tracked: &[String]) -> Vec<String> {
     let templates: Vec<String> = DEFAULT_FROZEN_PATHS
         .iter()
         .map(|p| (*p).to_string())

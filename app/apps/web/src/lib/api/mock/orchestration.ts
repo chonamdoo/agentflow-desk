@@ -170,6 +170,10 @@ export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationPa
       };
     },
     orchestration: {
+      proposedBatches: async () => ({ batches: [] }),
+      decideBatch: async () => {
+        throw new Error("Batch not found");
+      },
       ensure: (role, projectId) => delay(ensure(role, projectId)),
       async send(role, projectId, input, whenBusy = "queue") {
         const session = ensure(role, projectId);

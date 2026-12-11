@@ -56,6 +56,7 @@ import type {
   Notice,
   Overview,
   ProjectStatus,
+  ProposedSwarmBatches,
   RoleMessageResponse,
   SecretsStatus,
   Session,
@@ -63,6 +64,7 @@ import type {
   StartFreshRoleResponse,
   SttQuery,
   SttResponse,
+  SwarmBatchDecision,
   TtsRequest,
   UserInputInit,
   VoiceListResponse,
@@ -235,6 +237,13 @@ export type HomeProjectRequestResult = HomeProjectDeliveredResult | HomeProjectA
 
 /** `/api/orchestration/*`: the orchestrator and PM chats, digests and notices. */
 export interface OrchestrationApi {
+  proposedBatches(projectId: string): Promise<ProposedSwarmBatches>;
+  decideBatch(
+    projectId: string,
+    batchId: string,
+    planSha: string,
+    decision: "approve" | "reject",
+  ): Promise<SwarmBatchDecision>;
   /** Create the role session if it does not exist yet (the PM needs `projectId`). */
   ensure(role: OrchestrationRole, projectId: string | null): Promise<Session | null>;
   /** Send to the orchestrator or a project's PM; creates the session on first use. */

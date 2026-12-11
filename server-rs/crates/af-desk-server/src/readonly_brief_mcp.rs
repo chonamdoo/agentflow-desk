@@ -1195,19 +1195,20 @@ pub async fn maybe_start_readonly_brief_mcp_for_role_session(
     provider: SupportedProvider,
     budget: Option<TurnReadOnlyCallBudget>,
 ) -> Option<ActiveReadOnlyMcpSession> {
-    if provider == SupportedProvider::Agy {
+    if !crate::providers::read_only_supported(Some(&data_dir), provider) {
         return None;
     }
     let role_owned = role.to_string();
     let project_owned = project_id.map(str::to_string);
     let allowed = run_db(&db, move |db| {
-        role_session_readable_project_ids(db, &role_owned, project_owned.as_deref())
+        let ids = role_session_readable_project_ids(db, &role_owned, project_owned.as_deref())?;
+        Ok(
+            (!ids.is_empty() || (role_owned == "orchestrator" && !db.get_estop_state()?.0))
+                .then_some(ids),
+        )
     })
     .await
-    .ok()?;
-    if allowed.is_empty() {
-        return None;
-    }
+    .ok()??;
     let backend = Arc::new(RoleProjectBriefBackend::new(db, data_dir, allowed));
     start_active_readonly_session(
         format!("session:{session_id}"),

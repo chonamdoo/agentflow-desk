@@ -42,7 +42,7 @@ pub fn format_home_turn_context(
         utc_date.format("%Y-%m-%d"),
         cleaned.len()
     );
-    let tail = ". Use get_project_brief with a project name for details.";
+    let tail = ". Use get_project_brief for details.";
     let counter = fleet_counter
         .map(sanitize_name)
         .filter(|line| !line.is_empty())
