@@ -1000,6 +1000,31 @@ class BotLiveViewModel @Inject constructor(
         }
     }
 
+    fun toggleBotMcpInstall(installId: String, botId: String, enabled: Boolean) {
+        if (installId in mutableState.value.mcpBusyInstallIds) return
+        mutableState.value = BotLiveReducer.reduce(
+            mutableState.value,
+            BotLiveUiIntent.McpToggleStarted(installId),
+        ).state
+        viewModelScope.launch {
+            botChat.toggleBotMcpInstall(installId, botId, enabled)
+                .onSuccess { updated ->
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.McpToggled(updated),
+                    ).state
+                }
+                .onFailure { error ->
+                    val message = error.message ?: "MCP 연결 변경에 실패했습니다"
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.McpFailed(message),
+                    ).state
+                    effectChannel.trySend(message)
+                }
+        }
+    }
+
     suspend fun loadChatModels(botId: String) = botChat.loadModels(botId)
 
     fun selectChatModel(selection: ChatModelOption?) {

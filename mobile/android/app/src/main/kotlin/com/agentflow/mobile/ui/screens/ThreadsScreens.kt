@@ -68,6 +68,7 @@ import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
 import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.DsSwitch
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.GenUiFormFields
 import com.agentflow.mobile.core.designsystem.components.GenUiFrame
@@ -449,6 +450,9 @@ fun BotThreadScreen(
     onToggleDeepDrill: () -> Unit = {},
     onLoadModels: suspend (String) -> Result<List<ChatModelOption>>,
     onSelectModel: (ChatModelOption?) -> Unit,
+    canToggleMcp: Boolean = false,
+    onToggleMcpInstall: (String, Boolean) -> Unit = { _, _ -> },
+    mcpToggleAvailable: Boolean = false,
     onOpenApproval: (String) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
@@ -590,7 +594,11 @@ fun BotThreadScreen(
             onOpenFormSheet = onOpenFormSheet,
             onOpenApproval = onOpenApproval,
             mcpInstalls = live.mcpInstalls,
+            mcpBusyInstallIds = live.mcpBusyInstallIds,
             mcpError = live.mcpError,
+            canToggleMcp = canToggleMcp,
+            onToggleMcpInstall = onToggleMcpInstall,
+            mcpToggleAvailable = mcpToggleAvailable,
             scope = scope,
             estopActive = estopActive,
             hostMode = hostMode,
@@ -734,7 +742,11 @@ private fun BotThreadMessageList(
     onOpenFormSheet: (String) -> Unit,
     onOpenApproval: (String) -> Unit,
     mcpInstalls: ImmutableList<McpInstallSummary>,
+    mcpBusyInstallIds: Set<String>,
     mcpError: String?,
+    canToggleMcp: Boolean,
+    onToggleMcpInstall: (String, Boolean) -> Unit,
+    mcpToggleAvailable: Boolean,
     scope: String,
     estopActive: Boolean,
     hostMode: HostMode,
@@ -1056,12 +1068,14 @@ private fun BotThreadMessageList(
                     NoticeBox("MCP 목록 불러오기 실패", mcpError, tone = NoticeTone.DANGER)
                 }
             }
+            val showMcpToggle = mcpToggleAvailable && canToggleMcp
             items(
                 items = mcpInstalls,
                 key = { "mcp-" + it.installId },
                 contentType = { "mcp-row" },
             ) { install ->
                 val attached = install.isAttached(bot.botId)
+                val busy = install.installId in mcpBusyInstallIds
                 DsCard {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1083,19 +1097,29 @@ private fun BotThreadMessageList(
                                 color = tokens.fg3,
                             )
                         }
-                        StatusPill(
-                            text = install.attachmentLabelKo(bot.botId),
-                            tone = install.attachmentTone(bot.botId),
-                        )
+                        if (showMcpToggle) {
+                            DsSwitch(
+                                checked = attached,
+                                onCheckedChange = { next -> onToggleMcpInstall(install.installId, next) },
+                                enabled = !busy,
+                            )
+                        } else {
+                            StatusPill(
+                                text = install.attachmentLabelKo(bot.botId),
+                                tone = install.attachmentTone(bot.botId),
+                            )
+                        }
                     }
                 }
             }
-            item(key = "mcp-readonly-hint", contentType = "notice") {
-                Text(
-                    "MCP 연결은 데스크톱에서 바꿀 수 있습니다.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = tokens.fg3,
-                )
+            if (!showMcpToggle) {
+                item(key = "mcp-readonly-hint", contentType = "notice") {
+                    Text(
+                        "MCP 연결은 데스크톱에서 바꿀 수 있습니다.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg3,
+                    )
+                }
             }
         }
         if (integrations.isNotEmpty()) {

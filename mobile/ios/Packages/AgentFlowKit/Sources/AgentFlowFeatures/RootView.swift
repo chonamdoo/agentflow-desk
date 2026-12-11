@@ -315,6 +315,7 @@ public struct RootView: View {
             let sessionScope = stores.connection.state.activeProfile?.scope
             let bot = stores.bots.state.bots.first { $0.id == botId }
             let currentRunId = bot?.activeRunId ?? stores.bots.state.queuedRunIds[botId] ?? runId
+            let canToggleMcp = sessionScope == .standard
             BotLiveRunView(
                 botId: botId,
                 botName: botName,
@@ -347,6 +348,8 @@ public struct RootView: View {
                 failedSubmissions: stores.bots.state.failedSubmissions,
                 pendingSubmissions: stores.bots.state.pendingSubmissions,
                 mcpInstalls: stores.bots.state.mcpInstalls,
+                canToggleMcp: canToggleMcp,
+                mcpBusyInstallIds: stores.bots.state.mcpBusyInstallIds,
                 mcpError: stores.bots.state.mcpError,
                 mcpPreviewServers: stores.bots.state.mcpPreviewByBotId[botId] ?? [],
                 mcpPreviewError: stores.bots.state.mcpPreviewError,
@@ -386,6 +389,9 @@ public struct RootView: View {
                     let targetPlatform = platform ?? req.requiredPlatforms.first
                     let attempt = targetPlatform.flatMap { req.latestAttempt(for: $0)?.attempt }
                     router.push(.qaDetail(afRun: req.afRun, requestId: req.requestId, platform: targetPlatform, attempt: attempt))
+                },
+                onToggleMcp: { installId, enabled in
+                    stores.bots.send(.toggleMcpForBot(installId: installId, botId: botId, enabled: enabled))
                 },
                 onToggleBotState: { nextActive in
                     stores.bots.send(.toggleBotState(botId: botId, active: nextActive))

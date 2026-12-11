@@ -972,6 +972,21 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         return dto.installs.map(DtoMapper.mapMcpInstall)
     }
 
+    public func toggleBotMcpInstall(installId: String, botId: String, enabled: Bool) async throws -> McpInstallSummary {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_forbidden", message: "읽기 전용 세션에서는 MCP 연결을 바꿀 수 없습니다.")
+        }
+        let encodedId = try encodedSegment(installId, field: "installId")
+        let response: McpInstallEnvelopeDTO = try await apiClient.patch(
+            baseURL: profile.baseURL,
+            path: "/api/mcp-marketplace/installs/\(encodedId)",
+            body: McpInstallToggleRequestDTO(enabled: enabled, botId: botId),
+            bearerToken: token
+        )
+        return DtoMapper.mapMcpInstall(response.install)
+    }
+
     public func fetchPendingApprovals() async throws -> [ApprovalRequest] {
         let (profile, token) = try await activeContext()
         let dto: ApprovalsListResponseDTO = try await apiClient.get(

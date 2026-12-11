@@ -84,6 +84,7 @@ public protocol BotRepository: Sendable {
     /// Submits a bot-drawn form. The server answers with the pending approval it created.
     func submitGenUi(botId: String, blockId: String, values: [String: String]) async throws -> GenUiSubmission
     func fetchMcpInstalls() async throws -> [McpInstallSummary]
+    func toggleBotMcpInstall(installId: String, botId: String, enabled: Bool) async throws -> McpInstallSummary
     func fetchBotDetail(botId: String) async throws -> BotDetailSnapshot
     func fetchBrowserScreenshot(botId: String, artifactId: String) async throws -> Data
     func resolveBrowserWall(botId: String, action: String, runId: String?) async throws
@@ -262,6 +263,10 @@ public extension BotRepository {
 
     func fetchMcpInstalls() async throws -> [McpInstallSummary] {
         []
+    }
+
+    func toggleBotMcpInstall(installId: String, botId: String, enabled: Bool) async throws -> McpInstallSummary {
+        throw DomainError.serverRefused(code: "mobile_forbidden", message: "읽기 전용 세션에서는 MCP 연결을 바꿀 수 없습니다.")
     }
 
     func fetchBotDetail(botId: String) async throws -> BotDetailSnapshot {

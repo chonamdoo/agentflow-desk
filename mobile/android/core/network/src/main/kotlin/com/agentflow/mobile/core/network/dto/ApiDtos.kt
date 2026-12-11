@@ -1179,6 +1179,17 @@ data class McpInstallsResponseDto(
 )
 
 @Serializable
+data class McpInstallEnvelopeDto(
+    val install: McpInstallDto,
+)
+
+@Serializable
+data class McpInstallToggleRequestDto(
+    val enabled: Boolean,
+    val botId: String,
+)
+
+@Serializable
 data class OutboundSendPreviewDto(
     val connectorId: String = "",
     val kind: String = "slack",

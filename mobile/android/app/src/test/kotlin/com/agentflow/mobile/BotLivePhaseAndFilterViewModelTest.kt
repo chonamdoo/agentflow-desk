@@ -144,6 +144,8 @@ class BotLivePhaseAndFilterViewModelTest {
             override suspend fun loadMcpInstalls() = Result.success(emptyList<com.agentflow.mobile.core.model.McpInstallSummary>())
             override suspend fun loadMcpPreview(projectId: String?, botId: String?) =
                 Result.success(emptyList<com.agentflow.mobile.core.model.McpPreviewServer>())
+            override suspend fun toggleBotMcpInstall(installId: String, botId: String, enabled: Boolean) =
+                Result.failure<com.agentflow.mobile.core.model.McpInstallSummary>(UnsupportedOperationException())
         }
 
         val vm = createViewModel(repo, signals, events)
@@ -356,6 +358,8 @@ class BotLivePhaseAndFilterViewModelTest {
             override suspend fun loadMcpInstalls() = Result.success(emptyList<com.agentflow.mobile.core.model.McpInstallSummary>())
             override suspend fun loadMcpPreview(projectId: String?, botId: String?) =
                 Result.success(emptyList<com.agentflow.mobile.core.model.McpPreviewServer>())
+            override suspend fun toggleBotMcpInstall(installId: String, botId: String, enabled: Boolean) =
+                Result.failure<com.agentflow.mobile.core.model.McpInstallSummary>(UnsupportedOperationException())
         }
 
         val vm = createViewModel(repo, signals, events)
@@ -432,6 +436,8 @@ class BotLivePhaseAndFilterViewModelTest {
             override suspend fun loadMcpInstalls() = Result.success(emptyList<com.agentflow.mobile.core.model.McpInstallSummary>())
             override suspend fun loadMcpPreview(projectId: String?, botId: String?) =
                 Result.success(emptyList<com.agentflow.mobile.core.model.McpPreviewServer>())
+            override suspend fun toggleBotMcpInstall(installId: String, botId: String, enabled: Boolean) =
+                Result.failure<com.agentflow.mobile.core.model.McpInstallSummary>(UnsupportedOperationException())
         }
 
         val vm = createViewModel(repo, signals, events)
@@ -503,6 +509,8 @@ class BotLivePhaseAndFilterViewModelTest {
             override suspend fun loadMcpInstalls() = Result.success(emptyList<com.agentflow.mobile.core.model.McpInstallSummary>())
             override suspend fun loadMcpPreview(projectId: String?, botId: String?) =
                 Result.success(emptyList<com.agentflow.mobile.core.model.McpPreviewServer>())
+            override suspend fun toggleBotMcpInstall(installId: String, botId: String, enabled: Boolean) =
+                Result.failure<com.agentflow.mobile.core.model.McpInstallSummary>(UnsupportedOperationException())
         }
 
         val vm = createViewModel(repo, signals, events)
@@ -594,6 +602,8 @@ class BotLivePhaseAndFilterViewModelTest {
             override suspend fun loadMcpInstalls() = Result.success(emptyList<com.agentflow.mobile.core.model.McpInstallSummary>())
             override suspend fun loadMcpPreview(projectId: String?, botId: String?) =
                 Result.success(emptyList<com.agentflow.mobile.core.model.McpPreviewServer>())
+            override suspend fun toggleBotMcpInstall(installId: String, botId: String, enabled: Boolean) =
+                Result.failure<com.agentflow.mobile.core.model.McpInstallSummary>(UnsupportedOperationException())
         }
 
         val vm = createViewModel(repo, signals, events)
@@ -667,6 +677,8 @@ class BotLivePhaseAndFilterViewModelTest {
             override suspend fun loadMcpInstalls() = Result.success(emptyList<com.agentflow.mobile.core.model.McpInstallSummary>())
             override suspend fun loadMcpPreview(projectId: String?, botId: String?) =
                 Result.success(emptyList<com.agentflow.mobile.core.model.McpPreviewServer>())
+            override suspend fun toggleBotMcpInstall(installId: String, botId: String, enabled: Boolean) =
+                Result.failure<com.agentflow.mobile.core.model.McpInstallSummary>(UnsupportedOperationException())
         }
 
         val vm = createViewModel(repo, signals, events)
@@ -722,6 +734,8 @@ class BotLivePhaseAndFilterViewModelTest {
                 )
             override suspend fun loadMcpPreview(projectId: String?, botId: String?) =
                 Result.success(emptyList<com.agentflow.mobile.core.model.McpPreviewServer>())
+            override suspend fun toggleBotMcpInstall(installId: String, botId: String, enabled: Boolean) =
+                Result.failure<com.agentflow.mobile.core.model.McpInstallSummary>(UnsupportedOperationException())
         }
 
         val vm = createViewModel(repo, signals, events)

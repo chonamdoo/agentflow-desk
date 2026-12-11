@@ -20,6 +20,7 @@ import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
 import com.agentflow.mobile.core.network.dto.BotRunPromptRequestDto
 import com.agentflow.mobile.core.network.dto.GenUiSubmitRequestDto
 import com.agentflow.mobile.core.network.dto.McpInstallDto
+import com.agentflow.mobile.core.network.dto.McpInstallToggleRequestDto
 import com.agentflow.mobile.core.network.dto.PushTokenRequestDto
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.core.model.BiometricSigning
@@ -382,6 +383,27 @@ class BotChatRepositoryImpl @Inject constructor(
             )
         }
         body.installs.map(::mapMcpInstall)
+    }
+
+    override suspend fun toggleBotMcpInstall(
+        installId: String,
+        botId: String,
+        enabled: Boolean,
+    ): Result<McpInstallSummary> = runCatching {
+        val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        if (active.scope == "mobile:readonly") {
+            throw IllegalStateException("읽기 전용 기기에서는 MCP 연결을 바꿀 수 없습니다 (mobile_forbidden)")
+        }
+        val response = api.toggleMcpInstall(
+            installId = installId,
+            request = McpInstallToggleRequestDto(enabled = enabled, botId = botId),
+        )
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val error = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(chatFailure(response.code(), error?.code, error?.message))
+        }
+        mapMcpInstall(body.install)
     }
 
     private fun mapMcpInstall(dto: McpInstallDto): McpInstallSummary = McpInstallSummary(

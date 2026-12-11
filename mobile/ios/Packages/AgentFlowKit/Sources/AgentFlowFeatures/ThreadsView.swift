@@ -348,7 +348,10 @@ public struct BotLiveRunView: View {
     private let failedSubmissions: [String: String]
     private let pendingSubmissions: Set<String>
     private let mcpInstalls: [McpInstallSummary]
+    private let canToggleMcp: Bool
+    private let mcpBusyInstallIds: Set<String>
     private let mcpError: String?
+    private let mcpToggleAvailable: Bool
     private let mcpPreviewServers: [McpPreviewServer]
     private let mcpPreviewError: String?
     private let botIntegrations: [BotIntegrationItem]
@@ -382,6 +385,7 @@ public struct BotLiveRunView: View {
     private let onDiscardQa: ((QaRequest) -> Void)?
     private let onRerunQaPlatform: ((QaRequest, QaPlatform) -> Void)?
     private let onOpenQaDetail: ((QaRequest, QaPlatform?) -> Void)?
+    private let onToggleMcp: ((String, Bool) -> Void)?
     private let onToggleBotState: ((Bool) -> Void)?
     private let onDeleteBot: (() -> Void)?
     private let onToggleRoutine: ((String, Bool) -> Void)?
@@ -444,7 +448,10 @@ public struct BotLiveRunView: View {
         failedSubmissions: [String: String] = [:],
         pendingSubmissions: Set<String> = [],
         mcpInstalls: [McpInstallSummary] = [],
+        canToggleMcp: Bool = false,
+        mcpBusyInstallIds: Set<String> = [],
         mcpError: String? = nil,
+        mcpToggleAvailable: Bool = false,
         mcpPreviewServers: [McpPreviewServer] = [],
         mcpPreviewError: String? = nil,
         botIntegrations: [BotIntegrationItem] = [],
@@ -478,6 +485,7 @@ public struct BotLiveRunView: View {
         onDiscardQa: ((QaRequest) -> Void)? = nil,
         onRerunQaPlatform: ((QaRequest, QaPlatform) -> Void)? = nil,
         onOpenQaDetail: ((QaRequest, QaPlatform?) -> Void)? = nil,
+        onToggleMcp: ((String, Bool) -> Void)? = nil,
         onToggleBotState: ((Bool) -> Void)? = nil,
         onDeleteBot: (() -> Void)? = nil,
         onToggleRoutine: ((String, Bool) -> Void)? = nil,
@@ -516,7 +524,10 @@ public struct BotLiveRunView: View {
         self.failedSubmissions = failedSubmissions
         self.pendingSubmissions = pendingSubmissions
         self.mcpInstalls = mcpInstalls
+        self.canToggleMcp = canToggleMcp
+        self.mcpBusyInstallIds = mcpBusyInstallIds
         self.mcpError = mcpError
+        self.mcpToggleAvailable = mcpToggleAvailable
         self.mcpPreviewServers = mcpPreviewServers
         self.mcpPreviewError = mcpPreviewError
         self.botIntegrations = botIntegrations
@@ -550,6 +561,7 @@ public struct BotLiveRunView: View {
         self.onDiscardQa = onDiscardQa
         self.onRerunQaPlatform = onRerunQaPlatform
         self.onOpenQaDetail = onOpenQaDetail
+        self.onToggleMcp = onToggleMcp
         self.onToggleBotState = onToggleBotState
         self.onDeleteBot = onDeleteBot
         self.onToggleRoutine = onToggleRoutine
@@ -815,9 +827,11 @@ public struct BotLiveRunView: View {
                     if let mcpError {
                         RefusalNoticeBanner(title: "MCP 목록 불러오기 실패", detail: mcpError)
                     }
+                    let showMcpToggle = mcpToggleAvailable && canToggleMcp
                     let mcpRows = Self.readOnlyMcpRows(installs: mcpInstalls, botId: botId)
                     VStack(spacing: AgentFlowSpace.u2) {
                         ForEach(mcpRows) { row in
+                            let busy = mcpBusyInstallIds.contains(row.id)
                             HStack(spacing: AgentFlowSpace.u2) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
@@ -833,14 +847,28 @@ public struct BotLiveRunView: View {
                                         .foregroundStyle(palette.fg3)
                                 }
                                 Spacer(minLength: 0)
-                                StatusPill(text: row.attachmentLabel, tone: row.attachmentTone)
+                                if showMcpToggle {
+                                    Toggle(row.title, isOn: Binding(
+                                        get: { row.isAttached },
+                                        set: { next in
+                                            onToggleMcp?(row.id, next)
+                                        }
+                                    ))
+                                    .labelsHidden()
+                                    .tint(palette.action)
+                                    .disabled(busy || onToggleMcp == nil)
+                                } else {
+                                    StatusPill(text: row.attachmentLabel, tone: row.attachmentTone)
+                                }
                             }
                             .padding(AgentFlowSpace.u3)
                             .agentFlowCard()
                         }
-                        Text(Self.mcpReadOnlyNoticeText)
-                            .font(AgentFlowFont.xxs)
-                            .foregroundStyle(palette.fg3)
+                        if !showMcpToggle {
+                            Text(Self.mcpReadOnlyNoticeText)
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg3)
+                        }
                     }
                 }
 

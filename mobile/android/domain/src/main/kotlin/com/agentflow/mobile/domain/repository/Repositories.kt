@@ -141,6 +141,12 @@ interface BotChatRepository {
         deepDrill: Boolean?,
     ): Result<BotChatSendResult> = sendMessage(botId, prompt, conversationId, selection, attachments)
     suspend fun loadMcpInstalls(): Result<List<com.agentflow.mobile.core.model.McpInstallSummary>> = Result.success(emptyList())
+    suspend fun toggleBotMcpInstall(
+        installId: String,
+        botId: String,
+        enabled: Boolean,
+    ): Result<com.agentflow.mobile.core.model.McpInstallSummary> =
+        Result.failure(UnsupportedOperationException("MCP toggle is not configured"))
     suspend fun loadMcpPreview(
         projectId: String? = null,
         botId: String? = null,

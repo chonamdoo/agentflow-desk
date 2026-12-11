@@ -66,8 +66,22 @@ class McpMarketplaceMobileTest {
         assertEquals(StatusTone.IDLE, loaded.mcpInstalls[2].attachmentTone("bot-1"))
         assertEquals("stdio · 비활성", loaded.mcpInstalls[2].botStatusDetailKo("bot-1"))
 
-        val failed = BotLiveReducer.reduce(
+        val starting = BotLiveReducer.reduce(
             loaded,
+            BotLiveUiIntent.McpToggleStarted("github"),
+        ).state
+        assertTrue("github" in starting.mcpBusyInstallIds)
+
+        val updated = attached.copy(targetBotIds = listOf("bot-1", "bot-2"))
+        val finished = BotLiveReducer.reduce(
+            starting,
+            BotLiveUiIntent.McpToggled(updated),
+        ).state
+        assertFalse("github" in finished.mcpBusyInstallIds)
+        assertTrue(finished.mcpInstalls[0].isAttached("bot-2"))
+
+        val failed = BotLiveReducer.reduce(
+            finished,
             BotLiveUiIntent.McpFailed("불러오기 실패"),
         ).state
         assertEquals("불러오기 실패", failed.mcpError)

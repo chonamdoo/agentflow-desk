@@ -858,6 +858,15 @@ public struct McpInstallsResponseDTO: Decodable, Sendable {
     public let installs: [McpInstallItemDTO]
 }
 
+public struct McpInstallEnvelopeDTO: Decodable, Sendable {
+    public let install: McpInstallItemDTO
+}
+
+public struct McpInstallToggleRequestDTO: Encodable, Sendable {
+    public let enabled: Bool
+    public let botId: String
+}
+
 extension DtoMapper {
     static func mapMcpInstall(_ dto: McpInstallItemDTO) -> McpInstallSummary {
         McpInstallSummary(

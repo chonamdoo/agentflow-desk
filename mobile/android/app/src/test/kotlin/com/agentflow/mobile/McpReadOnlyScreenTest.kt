@@ -106,6 +106,7 @@ class McpReadOnlyScreenTest {
                         onSubmitForm = { _, _ -> },
                         onLoadModels = { Result.success(emptyList()) },
                         onSelectModel = {},
+                        canToggleMcp = true,
                         onOpenApproval = {},
                         onBack = {},
                         scope = MobileScope.MOBILE_STANDARD.wire,
@@ -152,6 +153,7 @@ class McpReadOnlyScreenTest {
                         onSubmitForm = { _, _ -> },
                         onLoadModels = { Result.success(emptyList()) },
                         onSelectModel = {},
+                        canToggleMcp = true,
                         onOpenApproval = {},
                         onBack = {},
                         scope = MobileScope.MOBILE_STANDARD.wire,
@@ -164,5 +166,52 @@ class McpReadOnlyScreenTest {
         composeRule.onAllNodes(isToggleable()).assertCountEquals(0)
         composeRule.onNodeWithText("MCP 목록 불러오기 실패").assertIsDisplayed()
         composeRule.onNodeWithText("MCP 연결 목록을 불러오지 못했습니다: HTTP 503").assertIsDisplayed()
+    }
+
+    @Test
+    fun botThreadExposesSwitchesOnlyWhenMcpToggleFlagEnabled() {
+        val attached = McpInstallSummary(
+            installId = "github",
+            titleKo = "GitHub",
+            transport = "streamable-http",
+            riskTier = "read_only",
+            pinnedVersion = "1.0.0",
+            enabled = true,
+            targetBotIds = listOf("bot-1"),
+            lastTestOk = true,
+            lastToolCount = 4,
+        )
+        val live = BotLiveUiState(
+            bot = sampleBot(),
+            mcpInstalls = persistentListOf(attached),
+        )
+        val composerFlow = MutableStateFlow(BotChatComposerState())
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(modifier = Modifier.width(360.dp).height(900.dp)) {
+                    BotThreadScreen(
+                        bot = sampleBot(),
+                        live = live,
+                        composerStateFlow = composerFlow,
+                        inbox = InboxUiState(),
+                        nowMs = 12_000L,
+                        dispatchInbox = {},
+                        formStates = persistentMapOf(),
+                        onSubmitForm = { _, _ -> },
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        canToggleMcp = true,
+                        mcpToggleAvailable = true,
+                        onOpenApproval = {},
+                        onBack = {},
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onAllNodes(isToggleable()).assertCountEquals(1)
     }
 }

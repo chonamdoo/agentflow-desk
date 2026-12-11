@@ -82,6 +82,8 @@ import com.agentflow.mobile.core.network.dto.HostResumeResponseDto
 import com.agentflow.mobile.core.network.dto.HostStatusDto
 import com.agentflow.mobile.core.network.dto.IssueBotTicketRequestDto
 import com.agentflow.mobile.core.network.dto.IssueBotTicketResponseDto
+import com.agentflow.mobile.core.network.dto.McpInstallEnvelopeDto
+import com.agentflow.mobile.core.network.dto.McpInstallToggleRequestDto
 import com.agentflow.mobile.core.network.dto.McpInstallsResponseDto
 import com.agentflow.mobile.core.network.dto.McpPreviewResponseDto
 import com.agentflow.mobile.core.network.dto.PairExchangeResponseDto
@@ -445,6 +447,12 @@ interface AgentFlowApiService {
 
     @GET("/api/mcp-marketplace/installs")
     suspend fun getMcpInstalls(): Response<McpInstallsResponseDto>
+
+    @PATCH("/api/mcp-marketplace/installs/{installId}")
+    suspend fun toggleMcpInstall(
+        @Path("installId") installId: String,
+        @Body request: McpInstallToggleRequestDto,
+    ): Response<McpInstallEnvelopeDto>
 
     @GET("/api/bots/{botId}")
     suspend fun getBotDetail(

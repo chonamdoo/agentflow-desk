@@ -67,7 +67,29 @@ final class McpMarketplaceTests: XCTestCase {
 
         XCTAssertEqual(BotLiveRunView.mcpReadOnlyNoticeText, "MCP 연결은 데스크톱에서 바꿀 수 있습니다.")
 
-        let failed = reducer.reduce(state: loaded.state, intent: .mcpFailed("불러오기 실패"))
+        let toggling = reducer.reduce(
+            state: loaded.state,
+            intent: .toggleMcpForBot(installId: "github", botId: "bot-2", enabled: true)
+        )
+        XCTAssertTrue(toggling.state.mcpBusyInstallIds.contains("github"))
+        XCTAssertEqual(toggling.effects, [.patchMcpInstall(installId: "github", botId: "bot-2", enabled: true)])
+
+        let updatedInstall = McpInstallSummary(
+            installId: "github",
+            titleKo: "GitHub",
+            transport: "streamable-http",
+            riskTier: "mutating_requires_approval",
+            pinnedVersion: "https://api.githubcopilot.com/mcp/",
+            enabled: true,
+            targetBotIds: ["bot-1", "bot-2"],
+            lastTestOk: true,
+            lastToolCount: 5
+        )
+        let toggled = reducer.reduce(state: toggling.state, intent: .mcpToggled(updatedInstall))
+        XCTAssertTrue(toggled.state.mcpBusyInstallIds.isEmpty)
+        XCTAssertTrue(toggled.state.mcpInstalls[0].isAttached(toBot: "bot-2"))
+
+        let failed = reducer.reduce(state: toggled.state, intent: .mcpFailed("불러오기 실패"))
         XCTAssertEqual(failed.state.mcpError, "불러오기 실패")
     }
 
@@ -101,18 +123,14 @@ final class McpMarketplaceTests: XCTestCase {
             runId: nil,
             hasPendingApproval: false,
             mcpInstalls: [attached, unattached],
+            canToggleMcp: true,
             sessionScope: .standard,
+            onToggleMcp: { _, _ in },
             onSendPrompt: { _, _, _, _ in },
             onSubmitForm: { _, _ in },
             onOpenApproval: { _ in },
             onOpenApprovals: {}
         )
-        let mcpProperties = Set(
-            Mirror(reflecting: view).children
-                .compactMap(\.label)
-                .filter { $0.localizedCaseInsensitiveContains("mcp") }
-        )
-        XCTAssertEqual(mcpProperties, ["mcpInstalls", "mcpError", "mcpPreviewServers", "mcpPreviewError"])
 
         #if os(macOS)
         let probeHost = NSHostingController(
@@ -126,6 +144,26 @@ final class McpMarketplaceTests: XCTestCase {
         host.view.frame = NSRect(x: 0, y: 0, width: 375, height: 800)
         host.view.layoutSubtreeIfNeeded()
         XCTAssertEqual(Self.countSwitches(in: host.view), 0)
+
+        let enabledView = BotLiveRunView(
+            botId: "bot-1",
+            botName: "Alpha",
+            runId: nil,
+            hasPendingApproval: false,
+            mcpInstalls: [attached, unattached],
+            canToggleMcp: true,
+            mcpToggleAvailable: true,
+            sessionScope: .standard,
+            onToggleMcp: { _, _ in },
+            onSendPrompt: { _, _, _, _ in },
+            onSubmitForm: { _, _ in },
+            onOpenApproval: { _ in },
+            onOpenApprovals: {}
+        )
+        let enabledHost = NSHostingController(rootView: enabledView.toggleStyle(.switch))
+        enabledHost.view.frame = NSRect(x: 0, y: 0, width: 375, height: 800)
+        enabledHost.view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(Self.countSwitches(in: enabledHost.view), 2)
         #endif
     }
 

@@ -84,6 +84,8 @@ import com.agentflow.mobile.core.network.dto.RevokeDeviceResponseDto
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
 import com.agentflow.mobile.core.network.dto.HostResumeResponseDto
 import com.agentflow.mobile.core.network.dto.HostStatusDto
+import com.agentflow.mobile.core.network.dto.McpInstallEnvelopeDto
+import com.agentflow.mobile.core.network.dto.McpInstallToggleRequestDto
 import com.agentflow.mobile.core.network.dto.McpInstallsResponseDto
 import com.agentflow.mobile.core.network.dto.McpPreviewResponseDto
 import com.agentflow.mobile.core.network.dto.QaApproveRequestDto
@@ -177,6 +179,7 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun rerunQaPlatform(requestId: String, platform: String, body: EmptyJsonBodyDto): Response<QaAttemptDto> = unused()
     override suspend fun downloadQaArtifact(requestId: String, platform: String, attempt: Int, artifactId: String): Response<ResponseBody> = unused()
     override suspend fun getMcpInstalls(): Response<McpInstallsResponseDto> = unused()
+    override suspend fun toggleMcpInstall(installId: String, request: McpInstallToggleRequestDto): Response<McpInstallEnvelopeDto> = unused()
     override suspend fun getBotDetail(botId: String): Response<BotDetailResponseDto> = unused()
     override suspend fun patchBot(botId: String, request: PatchBotRequestDto): Response<PatchBotResponseDto> = unused()
     override suspend fun deleteBot(botId: String): Response<DeleteBotResponseDto> = unused()
