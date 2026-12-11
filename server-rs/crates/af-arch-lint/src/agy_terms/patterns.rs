@@ -9,6 +9,8 @@ pub(crate) const AGY_MODEL_DISCOVERY_PATH: &str =
     "server-rs/crates/af-desk-server/src/providers/agy_model_discovery.rs";
 pub(crate) const PROVIDERS_CLAUDE_PATH: &str =
     "server-rs/crates/af-desk-server/src/providers/claude.rs";
+pub(crate) const JOURNEY_FAKE_CLI_PATH: &str =
+    "server-rs/crates/af-journey-runner/src/fake_cli.rs";
 pub(crate) const AF_CLI_PATH: &str = "server-rs/crates/af-desk-server/src/features/af_cli/cli.rs";
 pub(crate) const ATTACH_PLAN_PATH: &str =
     "server-rs/crates/af-desk-server/src/features/af_cli/attach_plan.rs";

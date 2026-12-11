@@ -983,6 +983,7 @@ impl Walker<'_> {
                     self.emit(ln_at(line, val, off), MSG_FLAG);
                 }
                 if self.path != PROVIDERS_CLAUDE_PATH
+                    && self.path != JOURNEY_FAKE_CLI_PATH
                     && self.claude_d == 0
                     && let Some(off) = find_bnd(val, DANGER_SKIP_FLAG, nb, nb)
                 {
