@@ -101,13 +101,22 @@ pub async fn spawn_server_subprocess(
     fake_provider_bin: Option<&Path>,
     extra_env: &[(&str, Option<&str>)],
 ) -> ChildServer {
+    spawn_server_with_token(root, fake_provider_bin, extra_env, TEST_TOKEN).await
+}
+
+pub async fn spawn_server_with_token(
+    root: &Path,
+    fake_provider_bin: Option<&Path>,
+    extra_env: &[(&str, Option<&str>)],
+    token: &str,
+) -> ChildServer {
     let lock_home = root.join("lock");
     let data_dir = root.join("data");
     fs::create_dir_all(&lock_home).expect("lock dir");
     fs::create_dir_all(&data_dir).expect("data dir");
 
     let token_path = root.join("token.txt");
-    fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("write token");
+    fs::write(&token_path, format!("{token}\n")).expect("write token");
     fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
 
     let bin = env!("CARGO_BIN_EXE_af-desk-server");
@@ -161,7 +170,7 @@ pub async fn spawn_server_subprocess(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         if let Ok((status, _)) =
-            http_req_with_bearer(srv.port, Method::GET, "/api/health", TEST_TOKEN, None).await
+            http_req_with_bearer(srv.port, Method::GET, "/api/health", token, None).await
             && status == StatusCode::OK
         {
             break;

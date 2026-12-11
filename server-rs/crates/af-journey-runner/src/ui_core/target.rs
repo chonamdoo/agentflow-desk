@@ -154,19 +154,20 @@ pub fn relocate_target(
     if !strict.is_empty() {
         return unique(&strict, Tier::Strict);
     }
-    if !target.kind.is_empty() {
-        let semantic = matches(&|n| {
-            if !target.label.is_empty() {
-                target.label == n.label
-            } else if !target.placeholder.is_empty() {
-                target.placeholder == n.placeholder
-            } else {
-                !target.text.is_empty() && target.text == n.text
-            }
-        });
-        if !semantic.is_empty() {
-            return unique(&semantic, Tier::Semantic);
+    let semantic = matches(&|n| {
+        if target.kind.is_empty() {
+            return false;
         }
+        if !target.label.is_empty() {
+            target.label == n.label
+        } else if !target.placeholder.is_empty() {
+            target.placeholder == n.placeholder
+        } else {
+            !target.text.is_empty() && target.text == n.text
+        }
+    });
+    if semantic.len() == 1 || (!semantic.is_empty() && target.position.is_none()) {
+        return unique(&semantic, Tier::Semantic);
     }
     let pattern = shape(&target.test_id);
     if let Some(position) = target.position
@@ -174,17 +175,17 @@ pub fn relocate_target(
         && pattern != target.test_id
     {
         let siblings = target.shaped(nodes, &pattern);
-        if siblings.len() == position.of {
-            return siblings
-                .get(position.index)
-                .map(|&i| (i, Tier::Shape))
-                .ok_or(RelocationError::TargetNotFound);
+        if siblings.len() == position.of
+            && let Some(&index) = siblings.get(position.index)
+            && (semantic.is_empty() || semantic.contains(&index))
+        {
+            return Ok((index, Tier::Shape));
         }
-        if siblings.len() > 1 {
+        if semantic.is_empty() && siblings.len() > 1 {
             return Err(RelocationError::TargetAmbiguous {
                 count: siblings.len(),
             });
         }
     }
-    Err(RelocationError::TargetNotFound)
+    unique(&semantic, Tier::Semantic)
 }

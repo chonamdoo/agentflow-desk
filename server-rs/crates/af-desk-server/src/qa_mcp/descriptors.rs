@@ -1,8 +1,9 @@
 use crate::mcp_contract::{ToolAnnotations, envelope_output_schema};
 use serde_json::{Value, json};
 
-pub(super) const NAMES: [&str; 6] = [
+pub(super) const NAMES: [&str; 7] = [
     "qa_snapshot",
+    "qa_logs",
     "qa_act",
     "qa_assert",
     "qa_record_start",
@@ -17,6 +18,7 @@ fn object(properties: Value, required: &[&str]) -> Value {
 pub(super) fn descriptor(name: &str) -> Option<Value> {
     let text = json!({"type":"string"});
     let int = json!({"type":"integer"});
+    let session = json!({"type":"string","minLength":36,"maxLength":36});
     let flag = json!({"type":"boolean"});
     let node = object(
         json!({"surface":{"type":"string","enum":["web","gpui","android","ios"]},
@@ -35,18 +37,30 @@ pub(super) fn descriptor(name: &str) -> Option<Value> {
     let write = ToolAnnotations::local_write(false);
     let (description, input, output, annotations) = match name {
         "qa_record_start" => (
-            "Start a session-local recording from semantic nodes or a CDP DOM snapshot JSON string. Supply exactly one source.",
+            "Record the configured live browser session. Supply nodes or dom_json to import a snapshot for offline authoring. repo_root checks target selectors against the desk feature map.",
             object(
-                json!({"lease_id":text,"commit_sha":text,"nodes":nodes,"dom_json":text,"logs":text}),
+                json!({"lease_id":text,"commit_sha":text,"nodes":nodes,"dom_json":text,"logs":text,"repo_root":text,"session_id":session}),
                 &["lease_id", "commit_sha"],
             ),
             snapshot,
             write,
         ),
         "qa_snapshot" => (
-            "Read the compact snapshot and its current @eN references.",
-            empty,
+            "Read the compact snapshot. Set a zero-based offset to expand up to 30 nodes. Actions use references on that page until the next snapshot. Omit offset to restore the compact view.",
+            object(json!({"offset":{"type":"integer","minimum":0}}), &[]),
             snapshot,
+            read,
+        ),
+        "qa_logs" => (
+            "Read redacted recording log lines after a sequence number.",
+            object(
+                json!({"since":{"type":"integer","minimum":0},"filter":text,"max_lines":{"type":"integer","minimum":1,"maximum":5000}}),
+                &[],
+            ),
+            object(
+                json!({"lines":{"type":"array","items":object(json!({"seq":int,"text":text}), &["seq","text"])},"cursor":int,"more":flag,"dropped":int}),
+                &["lines", "cursor", "more", "dropped"],
+            ),
             read,
         ),
         "qa_act" => (
@@ -80,13 +94,16 @@ pub(super) fn descriptor(name: &str) -> Option<Value> {
             write,
         ),
         "qa_replay" => (
-            "Compare the bundle to the supplied digest, lease and commit, then replay against recorded or supplied semantic nodes.",
+            "Compare the bundle to the supplied digest, lease and commit, then replay actions and assertions on the configured live browser session.",
             object(
-                json!({"lease_id":text,"commit_sha":text,"cache_sha256":text,"bundle_json":text,"nodes":nodes}),
+                json!({"lease_id":text,"commit_sha":text,"cache_sha256":text,"bundle_json":text,"session_id":session}),
                 &["lease_id", "commit_sha", "cache_sha256", "bundle_json"],
             ),
             object(json!({"operations":int}), &["operations"]),
-            read,
+            ToolAnnotations {
+                destructive_hint: true,
+                ..write
+            },
         ),
         _ => return None,
     };

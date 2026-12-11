@@ -20,7 +20,7 @@ struct ReadyLine {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    if let Some(status) = af_desk_server::qa_mcp::stdio_entry() {
+    if let Some(status) = af_desk_server::qa_mcp::stdio_entry().await {
         return status;
     }
     let config = match Config::from_args(std::env::args()) {

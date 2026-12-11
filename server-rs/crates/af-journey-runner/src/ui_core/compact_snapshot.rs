@@ -87,25 +87,43 @@ fn fold_marker(count: usize) -> String {
 }
 
 pub fn compact_snapshot(input: &[RedactedNode]) -> Result<CompactSnapshot, &'static str> {
+    snapshot_page(input, None)
+}
+
+pub(super) fn snapshot_page(
+    input: &[RedactedNode],
+    page_offset: Option<usize>,
+) -> Result<CompactSnapshot, &'static str> {
     let nodes = input.iter().map(|n| n.node.clone()).collect::<Vec<_>>();
     let mut candidates = Vec::new();
-    let mut offset = 0;
-    for siblings in nodes
-        .chunk_by(|a, b| a.surface == b.surface && a.container == b.container && a.kind == b.kind)
-    {
-        let mut skipped = 0;
-        for (i, n) in siblings.iter().enumerate() {
-            if siblings.len() > 12 && i >= 6 && i + 2 < siblings.len() && !protected(n) {
-                skipped += 1;
-                continue;
+    if let Some(offset) = page_offset {
+        candidates.extend(
+            nodes
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .take(MAX_LINES)
+                .map(|(i, n)| (Some(i), false, render(i, n))),
+        );
+    } else {
+        let mut offset = 0;
+        for siblings in nodes.chunk_by(|a, b| {
+            a.surface == b.surface && a.container == b.container && a.kind == b.kind
+        }) {
+            let mut skipped = 0;
+            for (i, n) in siblings.iter().enumerate() {
+                if siblings.len() > 12 && i >= 6 && i + 2 < siblings.len() && !protected(n) {
+                    skipped += 1;
+                    continue;
+                }
+                if skipped > 0 {
+                    candidates.push((None, false, fold_marker(skipped)));
+                    skipped = 0;
+                }
+                candidates.push((Some(offset + i), protected(n), render(offset + i, n)));
             }
-            if skipped > 0 {
-                candidates.push((None, false, fold_marker(skipped)));
-                skipped = 0;
-            }
-            candidates.push((Some(offset + i), protected(n), render(offset + i, n)));
+            offset += siblings.len();
         }
-        offset += siblings.len();
     }
     let mut reserved_lines = 0;
     let mut reserved_bytes = 0;

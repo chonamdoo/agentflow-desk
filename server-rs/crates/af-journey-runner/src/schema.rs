@@ -590,6 +590,9 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
         {
             return Err(format!("invalid or duplicate step id '{}'", st.id));
         }
+        if let Some(UiStep::Cached(cached)) = &st.ui {
+            cached.validate()?;
+        }
         if st.tier != StepTier::T1
             && matches!(st.ui, Some(UiStep::Description { .. }))
             && st.api.is_none()

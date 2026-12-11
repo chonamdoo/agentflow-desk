@@ -7,8 +7,7 @@ use std::process::ExitCode;
 use af_journey_runner::bench_server::{ServerBenchConfig, run_server_bench};
 use af_journey_runner::fake_cli::{run_fake_af_main, run_fake_cli_main, run_fake_gh_main};
 use af_journey_runner::runner::{
-    ExpectFailOutcome, evaluate_expect_fail, run_journey_t0, run_journey_t0_classified,
-    serve_for_l2,
+    ExpectFailOutcome, JourneyError, evaluate_expect_fail, run_journey_t0_classified, serve_for_l2,
 };
 use af_journey_runner::sandbox::{
     find_repo_root, resolve_default_paths, resolve_fixtures_dir_for_journey_path,
@@ -216,10 +215,19 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<ExitCode, String> {
                     {
                         continue;
                     }
-                    operations += af_journey_runner::ui_core::replay::strict_journey(
+                    match af_journey_runner::ui_core::replay::strict_journey(
                         &spec,
                         &cache_for(&file),
-                    )?;
+                    )
+                    .await
+                    {
+                        Ok(count) => operations += count,
+                        Err(af_journey_runner::ui_core::ReplayError::Harness(message)) => {
+                            eprintln!("{message}");
+                            return Ok(ExitCode::from(2));
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    }
                 }
                 if operations == 0 {
                     return Err("no matching UI steps".into());
@@ -309,7 +317,14 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<ExitCode, String> {
                     continue;
                 }
                 paths.ui_cache_dir = Some(cache_for(&f));
-                reports.push(run_journey_t0(&spec, &paths).await?);
+                match run_journey_t0_classified(&spec, &paths).await {
+                    Ok(report) => reports.push(report),
+                    Err(JourneyError::Harness(message)) => {
+                        eprintln!("{message}");
+                        return Ok(ExitCode::from(2));
+                    }
+                    Err(error) => return Err(error.to_string()),
+                }
             }
             if reports.is_empty() {
                 return Err("no matching journeys".into());

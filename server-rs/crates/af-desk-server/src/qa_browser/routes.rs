@@ -36,7 +36,7 @@ pub(crate) async fn handle(
                 "browser",
                 "sessions",
                 id,
-                action @ ("navigate" | "viewport" | "input" | "assert"),
+                action @ ("navigate" | "viewport" | "input" | "assert" | "surface"),
             ],
         )
         | (
@@ -45,9 +45,9 @@ pub(crate) async fn handle(
                 "browser",
                 "sessions",
                 id,
-                action @ ("screenshot" | "diagnostics"),
+                action @ ("screenshot" | "diagnostics" | "surface"),
             ],
-        ) => session_action(manager, id, action, body).await,
+        ) => session_action(manager, id, method, action, body).await,
         (&Method::GET, ["mobile", "devices"]) => Ok(Reply::ok(mobile::devices().await)),
         (&Method::GET, ["mobile", "devices", platform, id, "screenshot"]) => {
             mobile_screenshot(platform, id).await
@@ -113,6 +113,7 @@ async fn close(manager: &Arc<QaBrowserManager>, id: &str) -> QaResult<Reply> {
 async fn session_action(
     manager: &QaBrowserManager,
     id: &str,
+    method: &Method,
     action: &str,
     body: &[u8],
 ) -> QaResult<Reply> {
@@ -121,6 +122,11 @@ async fn session_action(
     let session = guard.as_mut().ok_or_else(QaError::not_found)?;
     session.last_activity = Instant::now();
     let result = match action {
+        "surface" if method == Method::GET => session.surface().await.map(Reply::ok),
+        "surface" => session
+            .surface_action(&JsonBody::parse(body)?.0)
+            .await
+            .map(Reply::ok),
         "screenshot" => session.screenshot().await.map(Reply::Png),
         "diagnostics" => Ok(Reply::ok(session.diagnostics().await)),
         _ => session_mutation(session, action, body).await,

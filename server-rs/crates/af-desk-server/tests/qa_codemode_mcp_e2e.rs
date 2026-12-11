@@ -12,6 +12,7 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use af_desk_server::mcp_contract::{
     validate_codemode_tool_descriptor, validate_dual_payload_tool_call_result,
 };
+use af_journey_runner::sandbox::SANDBOX_TOKEN;
 use codemode::*;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -31,7 +32,12 @@ fn provider_command(provider: &str, record: &Value) -> Option<Value> {
             for arg in record["argv"].as_array()? {
                 if let Some(setting) = arg.as_str()?.strip_prefix("mcp_servers.afdesk_qa.") {
                     let (key, value) = setting.split_once('=').unwrap();
-                    config[key] = serde_json::from_str(value).unwrap();
+                    let parsed: Value = serde_json::from_str(value).unwrap();
+                    if let Some(var) = key.strip_prefix("env.") {
+                        config["env"][var] = parsed;
+                    } else {
+                        config[key] = parsed;
+                    }
                 }
             }
             config.get("command")?;
@@ -66,7 +72,24 @@ impl Drop for Client {
 
 impl Client {
     fn new(config: &Value) -> Self {
-        let mut child = Command::new(config["command"].as_str().unwrap())
+        let mut command = Command::new(config["command"].as_str().unwrap());
+        command
+            .env_remove("AFDESK_QA_SERVER_URL")
+            .env_remove("AFDESK_QA_SESSION_ID")
+            .env_remove("AFDESK_QA_SURFACE_TOKEN");
+        if let Some(env) = config["env"].as_object() {
+            for (key, value) in env {
+                command.env(key, value.as_str().unwrap());
+            }
+        } else if let Some(env) = config["env"].as_array() {
+            for var in env {
+                command.env(
+                    var["name"].as_str().unwrap(),
+                    var["value"].as_str().unwrap(),
+                );
+            }
+        }
+        let mut child = command
             .args(
                 config["args"]
                     .as_array()
@@ -88,20 +111,27 @@ impl Client {
             tools: Vec::new(),
             id: 0,
         };
-        let init = client.rpc("initialize",json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"qa-e2e","version":"1"}}));
-        assert_eq!(init["serverInfo"]["name"], "afdesk_qa");
+        for (version, expected) in [
+            ("2025-06-18", "2025-06-18"),
+            ("2025-11-25", "2025-11-25"),
+            ("2025-03-26", "2025-11-25"),
+        ] {
+            let init = client.rpc("initialize",json!({"protocolVersion":version,"capabilities":{},"clientInfo":{"name":"qa-e2e","version":"1"}}));
+            assert_eq!(init["protocolVersion"], expected);
+            assert_eq!(init["serverInfo"]["name"], "afdesk_qa");
+        }
         client.tools = client.rpc("tools/list", json!({}))["tools"]
             .as_array()
             .unwrap()
             .clone();
-        assert_eq!(client.tools.len(), 6);
+        assert_eq!(client.tools.len(), 7);
         for t in &client.tools {
             validate_codemode_tool_descriptor(t, t["name"].as_str().unwrap()).unwrap();
             let name = t["name"].as_str().unwrap();
-            let read = matches!(name, "qa_snapshot" | "qa_replay");
+            let read = matches!(name, "qa_snapshot" | "qa_logs");
             assert_eq!(
                 t["annotations"],
-                json!({"readOnlyHint":read,"destructiveHint":name=="qa_act","idempotentHint":read,"openWorldHint":false})
+                json!({"readOnlyHint":read,"destructiveHint":matches!(name,"qa_act"|"qa_replay"),"idempotentHint":read,"openWorldHint":false})
             );
         }
         client
@@ -198,20 +228,35 @@ fn exercise(client: &mut Client) -> Value {
         assert_eq!(entry["sha256"], previous);
     }
     let args = json!({"lease_id":LEASE,"commit_sha":COMMIT,"bundle_json":bundle,"cache_sha256":stopped["cache_sha256"]});
-    assert_eq!(
-        client.call("qa_replay", args.clone(), false)["operations"],
-        2
-    );
+    client.call("qa_replay", args.clone(), true);
+    for (key, value) in [
+        ("lease_id", ""),
+        ("commit_sha", "bogus"),
+        ("cache_sha256", &"A".repeat(64)),
+    ] {
+        let mut invalid = args.clone();
+        invalid[key] = json!(value);
+        let reply = client.rpc(
+            "tools/call",
+            json!({"name":"qa_replay","arguments":invalid}),
+        );
+        assert!(
+            reply.to_string().contains(&format!("invalid {key}")),
+            "{reply}"
+        );
+    }
     let mut corrupt = evidence;
     corrupt["entries"][0]["sha256"] = json!("0".repeat(64));
     let mut forged = args.clone();
     let bytes = corrupt.to_string();
     forged["cache_sha256"] = json!(format!("{:x}", Sha256::digest(bytes.as_bytes())));
     forged["bundle_json"] = json!(bytes);
-    client.call("qa_replay", forged, true);
+    let error = client.rpc("tools/call", json!({"name":"qa_replay","arguments":forged}));
+    assert!(error.to_string().contains("evidence chain mismatch"));
     let mut wrong = args;
     wrong["lease_id"] = json!("other-lease");
-    client.call("qa_replay", wrong, true);
+    let error = client.rpc("tools/call", json!({"name":"qa_replay","arguments":wrong}));
+    assert!(error.to_string().contains("evidence binding mismatch"));
     stopped
 }
 
@@ -254,7 +299,27 @@ fn write_executable(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
 }
 
-fn strict_proofs(root: &Path, stopped: &Value) {
+async fn navigate(server: &ChildServer, session: &str, url: &str) {
+    let (status, _) = http_req_with_bearer(
+        server.port,
+        http::Method::POST,
+        &format!("/api/qa/browser/sessions/{session}/navigate"),
+        SANDBOX_TOKEN,
+        Some(json!({"url":url})),
+    )
+    .await
+    .unwrap();
+    assert!(status.is_success());
+}
+
+async fn strict_proofs(
+    root: &Path,
+    stopped: &Value,
+    server: ChildServer,
+    session: &str,
+    app: ChildServer,
+) {
+    let base = format!("http://127.0.0.1:{}", server.port);
     let runner = runner();
     let cache = root.join(".e2e/cache");
     fs::create_dir_all(&cache).unwrap();
@@ -277,6 +342,9 @@ fn strict_proofs(root: &Path, stopped: &Value) {
         let output = Command::new(&runner)
             .current_dir(root)
             .env_clear()
+            .env("AFDESK_QA_SERVER_URL", &base)
+            .env("AFDESK_QA_SESSION_ID", session)
+            .env("AFDESK_QA_SURFACE_TOKEN", SANDBOX_TOKEN)
             .env("HOME", root)
             .env("PATH", &trap_dir)
             .env("AFDESK_B_OFF", "1")
@@ -288,6 +356,9 @@ fn strict_proofs(root: &Path, stopped: &Value) {
         assert_eq!(output.status.success(), error.is_none(), "{stderr}");
         if let Some(expected) = error {
             assert!(stderr.contains(expected), "{stderr}");
+            if matches!(expected, "UI_SURFACE_UNREACHABLE" | "UI_CACHE_MISS") {
+                assert_eq!(output.status.code(), Some(2));
+            }
         } else {
             assert_eq!(
                 serde_json::from_slice::<Value>(&output.stdout).unwrap()["operations"],
@@ -295,15 +366,77 @@ fn strict_proofs(root: &Path, stopped: &Value) {
             );
         }
     };
+    let url = format!("http://127.0.0.1:{}/?token={TEST_TOKEN}", app.port);
     for flag in ["--strict-cache", "--strict-replay"] {
+        navigate(&server, session, &url).await;
         run(flag, &journey, None);
         fs::remove_file(&file).unwrap();
         run(flag, &journey, Some("UI_CACHE_MISS"));
         fs::write(&file, bytes).unwrap();
     }
-    let duplicate = json!({"surface":"web","kind":"checkbox","testId":"enabled","checked":false});
-    journey["steps"][0]["ui"]["nodes"] = json!([duplicate, duplicate]);
-    run("--strict-cache", &journey, Some("TargetAmbiguous"));
+    let mut t0 = journey.clone();
+    t0["steps"][0]["ui"]["session_id"] = json!("$VAR_BROWSER");
+    t0["steps"].as_array_mut().unwrap().insert(0,json!({"id":"open","tier":"T0","actor":"user","intent":"Open browser","api":{"method":"POST","path":"/api/qa/browser/sessions","body":{"url":url},"expectStatus":201},"save":{"browser":"/session/sessionId"}}));
+    t0["steps"].as_array_mut().unwrap().push(json!({"id":"close","tier":"T0","actor":"user","intent":"Close browser","api":{"method":"DELETE","path":"/api/qa/browser/sessions/$VAR_BROWSER","expectStatus":200}}));
+    fs::write(&path, t0.to_string()).unwrap();
+    let t0_run = Command::new(&runner)
+        .args(["run", "--only"])
+        .arg(&path)
+        .arg("--server-bin")
+        .arg(env!("CARGO_BIN_EXE_af-desk-server"))
+        .arg("--migrations-dir")
+        .arg(migrations_dir())
+        .output()
+        .unwrap();
+    assert!(
+        t0_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&t0_run.stderr)
+    );
+
+    fs::write(root.join("web/index.html"), r#"<input data-testid="query" aria-label="Search"><input data-testid="query" aria-label="Search">"#).unwrap();
+    navigate(&server, session, &url).await;
+    run("--strict-replay", &journey, Some("TargetAmbiguous"));
+    let resource = root.join("web/page.txt");
+    fs::write(&resource, "ready").unwrap();
+    navigate(
+        &server,
+        session,
+        &format!("http://127.0.0.1:{}/page.txt?token={TEST_TOKEN}", app.port),
+    )
+    .await;
+    fs::remove_file(resource).unwrap();
+    let (status, error) = http_req_with_bearer(
+        server.port,
+        http::Method::GET,
+        &format!("/api/qa/browser/sessions/{session}/surface"),
+        SANDBOX_TOKEN,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, http::StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(error["error"]["code"], "qa_page_status");
+    run(
+        "--strict-replay",
+        &journey,
+        Some("live page rejected observation"),
+    );
+    drop(app);
+    run("--strict-replay", &journey, Some("UI_SURFACE_UNREACHABLE"));
+    let (status, _) = http_req_with_bearer(
+        server.port,
+        http::Method::DELETE,
+        &format!("/api/qa/browser/sessions/{session}"),
+        SANDBOX_TOKEN,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(status.is_success());
+    run("--strict-replay", &journey, Some("UI_SURFACE_UNREACHABLE"));
+    drop(server);
+    run("--strict-cache", &journey, Some("UI_SURFACE_UNREACHABLE"));
     journey["steps"][0]["api"] = json!({"method":"GET","path":"/api/health","expectStatus":200});
     run(
         "--strict-cache",
@@ -342,10 +475,6 @@ async fn gate_five_provider_contract_evidence_replay_and_deletion() {
             let captured = wait_for_record_file(&record).await;
             let config = provider_command(provider, &captured);
             assert_eq!(config.is_none(), off, "{provider} off={off}");
-            if off && provider == "agy" {
-                let (_, stopped) = baseline.as_ref().unwrap();
-                strict_proofs(&dir, stopped);
-            }
             if let Some(config) = config {
                 assert_eq!(
                     fs::canonicalize(config["command"].as_str().unwrap()).unwrap(),
@@ -365,6 +494,126 @@ async fn gate_five_provider_contract_evidence_replay_and_deletion() {
     }
 
     fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn live_dom_replay_device_off_must_fail() {
+    let root = unique_temp_dir("live-dom");
+    let web = root.join("web");
+    fs::create_dir(&web).unwrap();
+    fs::write(
+        web.join("index.html"),
+        r#"<input data-testid="query" aria-label="Search">"#,
+    )
+    .unwrap();
+    let app =
+        spawn_server_subprocess(&root.join("app"), None, &[("AFDESK_WEB_DIR", web.to_str())]).await;
+    let server = spawn_server_with_token(&root.join("browser"), None, &[], SANDBOX_TOKEN).await;
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let url = format!("http://127.0.0.1:{}/?token={TEST_TOKEN}", app.port);
+    let (status, created) = http_req_with_bearer(
+        server.port,
+        http::Method::POST,
+        "/api/qa/browser/sessions",
+        SANDBOX_TOKEN,
+        Some(json!({"url":url})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, http::StatusCode::CREATED, "{created}");
+    let session = created["session"]["sessionId"].as_str().unwrap();
+    let mut recording = None;
+    for provider in ["claude", "codex", "agy"] {
+        let dir = root.join(provider);
+        fs::create_dir(&dir).unwrap();
+        let (fake, record) = write_recording_fake_provider(&dir, provider, false);
+        let host = spawn_server_subprocess(
+            &dir,
+            Some(&fake),
+            &[
+                ("AFDESK_QA_SERVER_URL", Some(&base)),
+                ("AFDESK_QA_SESSION_ID", None),
+            ],
+        )
+        .await;
+        send_provider_task(&dir, &host, provider, "Record the live QA session").await;
+        let config = provider_command(provider, &wait_for_record_file(&record).await).unwrap();
+        let mut client = Client::new(&config);
+        navigate(&server, session, &url).await;
+        let snap = client.call(
+            "qa_record_start",
+            json!({"lease_id":LEASE,"commit_sha":COMMIT,"session_id":session}),
+            false,
+        );
+        assert!(
+            snap["snapshot"].as_str().unwrap().contains("#query"),
+            "{snap}"
+        );
+        client.call(
+            "qa_act",
+            json!({"reference":"@e1","action":"fill","value":"live result"}),
+            false,
+        );
+        client.call("qa_assert", json!({"reference":"@e1"}), false);
+        let stopped = client.call("qa_record_stop", json!({}), false);
+        let observed = http_req_with_bearer(
+            server.port,
+            http::Method::GET,
+            &format!("/api/qa/browser/sessions/{session}/surface"),
+            SANDBOX_TOKEN,
+            None,
+        )
+        .await
+        .unwrap()
+        .1;
+        assert_eq!(observed["nodes"][0]["value"], "live result");
+        let args = json!({"session_id":session,"cache_sha256":stopped["cache_sha256"],"lease_id":LEASE,"commit_sha":COMMIT,"bundle_json":stopped["bundle_json"]});
+        let mismatch = client.rpc("tools/call", json!({"name":"qa_replay","arguments":args}));
+        assert!(mismatch.to_string().contains("UI_START_STATE_MISMATCH"));
+        navigate(&server, session, &url).await;
+        assert_eq!(client.call("qa_replay", args, false)["operations"], 2);
+        recording = Some(stopped);
+    }
+    let stopped = recording.unwrap();
+    strict_proofs(&root, &stopped, server, session, app).await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn recording_recovers_after_empty_stop_and_expands_folded_rows() {
+    let mut client =
+        Client::new(&json!({"command":env!("CARGO_BIN_EXE_af-desk-server"),"args":["qa-mcp"]}));
+    let mut rows:Vec<_> = (0..24).map(|i| json!({"surface":"web","kind":"button","testId":format!("item-{i}"),"label":format!("Item {i}")})).collect();
+    rows.push(json!({"surface":"web","kind":"textbox","secure":true,"value":"1"}));
+    let args =
+        json!({"nodes":rows,"lease_id":LEASE,"commit_sha":COMMIT,"logs":"10:01 ready\n11:01 done"});
+    client.call("qa_record_start", args.clone(), false);
+    client.call("qa_record_stop", json!({}), true);
+    let start = client.call("qa_record_start", args.clone(), false);
+    assert!(!start["snapshot"].as_str().unwrap().contains("@e11 "));
+    let page = client.call("qa_snapshot", json!({"offset":10}), false);
+    assert!(page["snapshot"].as_str().unwrap().contains("Item 10"));
+    client.call("qa_act", json!({"reference":"@e11","action":"tap"}), false);
+    let logs = client.call(
+        "qa_logs",
+        json!({"since":0,"filter":"01","max_lines":1}),
+        false,
+    );
+    assert_eq!(logs["lines"][0]["text"], "10:01 ready");
+    assert_eq!(logs["more"], true);
+    let next = client.call(
+        "qa_logs",
+        json!({"since":logs["cursor"],"max_lines":1}),
+        false,
+    );
+    assert_eq!(next["lines"][0]["text"], "11:01 done");
+    client.call("qa_record_stop", json!({}), false);
+    let mut mapped = args;
+    mapped["repo_root"] = json!(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."));
+    mapped["nodes"][0]["testId"] = json!("app-sidebar");
+    client.call("qa_record_start", mapped, false);
+    client.call("qa_assert", json!({"reference":"@e1"}), false);
+    client.call("qa_assert", json!({"reference":"@e2"}), true);
 }
 
 #[test]

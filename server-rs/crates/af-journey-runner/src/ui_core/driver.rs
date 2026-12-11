@@ -11,11 +11,6 @@ pub enum Action {
     Press { key: String },
 }
 
-pub trait UiSurfaceDriver {
-    fn nodes(&self) -> &[SemanticNode];
-    fn act(&mut self, index: usize, action: &Action) -> Result<(), String>;
-}
-
 #[derive(Default)]
 pub struct SnapshotFixtureDriver {
     nodes: Vec<SemanticNode>,
@@ -25,14 +20,12 @@ impl SnapshotFixtureDriver {
     pub fn new(nodes: Vec<SemanticNode>) -> Self {
         Self { nodes }
     }
-}
 
-impl UiSurfaceDriver for SnapshotFixtureDriver {
-    fn nodes(&self) -> &[SemanticNode] {
+    pub fn nodes(&self) -> &[SemanticNode] {
         &self.nodes
     }
 
-    fn act(&mut self, index: usize, action: &Action) -> Result<(), String> {
+    pub fn act(&mut self, index: usize, action: &Action) -> Result<(), String> {
         let node = self.nodes.get_mut(index).ok_or("TargetNotFound")?;
         if node.disabled {
             return Err("target is disabled".into());

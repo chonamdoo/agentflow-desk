@@ -97,10 +97,19 @@ async fn normal_t0_api_step_requires_its_ui_cache_entry() {
     step["ui"] =
         json!({"lease_id":"lease-1","commit_sha":"a".repeat(40),"cache_sha256":"0".repeat(64)});
     let paths = ensure_paths();
-    let err = run_journey_t0(&spec(&step).unwrap(), &paths)
+    let err = run_journey_t0_classified(&spec(&step).unwrap(), &paths)
         .await
         .unwrap_err();
-    assert!(err.contains("UI_CACHE_MISS"), "{err}");
+    assert!(matches!(err, JourneyError::Harness(message) if message == "UI_CACHE_MISS"));
+    for (key, value) in [
+        ("lease_id", ""),
+        ("commit_sha", "bogus"),
+        ("cache_sha256", &"A".repeat(64)),
+    ] {
+        let mut invalid = step.clone();
+        invalid["ui"][key] = json!(value);
+        assert!(spec(&invalid).unwrap_err().contains(key));
+    }
 }
 
 #[test]
@@ -1035,6 +1044,17 @@ fn ui_relocation_tiers_and_ambiguous_twins() {
         relocate_target(&target, &[changed.clone(), changed]),
         Err(RelocationError::TargetAmbiguous { count: 2 })
     );
+    let repeated = |first: &str, second: &str| [node(first, "Delete"), node(second, "Delete")];
+    let old = repeated(
+        "row-12345678-e89b-12d3-a456-426614174000-delete",
+        "row-23456789-e89b-12d3-a456-426614174000-delete",
+    );
+    let new = repeated(
+        "row-34567890-e89b-12d3-a456-426614174000-delete",
+        "row-45678901-e89b-12d3-a456-426614174000-delete",
+    );
+    let second = TraceTargetDescriptor::from_nodes(&old, 1).unwrap();
+    assert_eq!(relocate_target(&second, &new), Ok((1, Tier::Shape)));
     let reshaped = node("row-55555555-e89b-12d3-a456-426614174001-delete", "Remove");
     assert_eq!(relocate_target(&target, &[reshaped]), Ok((0, Tier::Shape)));
     assert_eq!(
@@ -1085,9 +1105,7 @@ fn semantic_delta_separates_motion_and_verifies_both_anchor_sets() {
 
 #[test]
 fn fixture_driver_changes_only_the_target_and_checks_input() {
-    use af_journey_runner::ui_core::{
-        Action, SemanticNode, SnapshotFixtureDriver, UiSurfaceDriver,
-    };
+    use af_journey_runner::ui_core::{Action, SemanticNode, SnapshotFixtureDriver};
     let nodes: Vec<SemanticNode> = serde_json::from_value(serde_json::json!([
         {"surface":"web","kind":"textbox","testId":"query"},
         {"surface":"web","kind":"checkbox","checked":false,"testId":"enabled"},

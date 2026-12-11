@@ -287,7 +287,7 @@ impl Cdp {
             .as_i64()
             .ok_or_else(|| QaError::browser("Browser did not expose an inspection context"))?;
         let result = self.command("Runtime.evaluate", json!({
-            "expression": expression, "contextId": context, "returnByValue": true, "silent": true,
+            "expression": expression, "contextId": context, "returnByValue": true, "silent": true, "awaitPromise": true,
         })).await?;
         if result.get("exceptionDetails").is_some() {
             return Err(QaError::browser("Browser page inspection failed"));

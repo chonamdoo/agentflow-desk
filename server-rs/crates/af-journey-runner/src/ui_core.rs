@@ -3,6 +3,7 @@ mod compact_snapshot;
 mod delta;
 mod dom;
 mod driver;
+mod live;
 mod logs;
 mod recording;
 pub mod replay;
@@ -16,9 +17,47 @@ pub use delta::{
     Anchor, DeltaAnchors, SemanticDiff, compute_delta_anchors, semantic_diff, verify_delta_anchors,
 };
 pub use dom::nodes_from_dom;
-pub use driver::{Action, SnapshotFixtureDriver, UiSurfaceDriver};
+pub use driver::{Action, SnapshotFixtureDriver};
+pub use live::{LiveSurfaceDriver, ReplayError, UiSurfaceDriver};
 pub use logs::{LogLine, LogPage, LogRing};
-pub use recording::UiRecording;
+pub use recording::{UiRecording, validate_binding};
+
+#[derive(Default)]
+pub struct SurfaceRedactor {
+    secrets: std::collections::BTreeSet<String>,
+}
+
+impl SurfaceRedactor {
+    pub fn observe(
+        &mut self,
+        nodes: &mut [SemanticNode],
+        secure_values: Vec<String>,
+    ) -> Result<(), &'static str> {
+        for value in secure_values.into_iter().filter(|s| !s.is_empty()) {
+            if value.len() > 65_536 || (self.secrets.len() >= 256 && !self.secrets.contains(&value))
+            {
+                return Err("surface masking budget exceeded");
+            }
+            self.secrets.insert(value);
+        }
+        let secrets = self.secrets.iter().cloned().collect::<Vec<_>>();
+        recording::sanitize_nodes(nodes, &secrets);
+        Ok(())
+    }
+
+    pub fn permits(&self, action: &Action) -> bool {
+        match action {
+            Action::Tap => true,
+            Action::Fill { value } | Action::Select { value } | Action::Press { key: value } => {
+                af_redact::RedactedText::try_from_clean(value).is_ok()
+                    && !self
+                        .secrets
+                        .iter()
+                        .any(|s| value == s || (s.chars().count() >= 4 && value.contains(s)))
+            }
+        }
+    }
+}
 pub use target::{Position, RelocationError, Tier, TraceTargetDescriptor, relocate_target};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

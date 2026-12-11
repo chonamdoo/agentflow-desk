@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Action, CompactSnapshot, DeltaAnchors, LogRing, RedactedNode, SemanticNode,
-    SnapshotFixtureDriver, TraceTargetDescriptor, UiAssertion, UiSurfaceDriver, compact_snapshot,
+    SnapshotFixtureDriver, TraceTargetDescriptor, UiAssertion, UiSurfaceDriver,
     compute_delta_anchors, nodes_from_dom, relocate_target,
 };
 
@@ -53,6 +53,29 @@ pub(super) fn digest(value: &impl Serialize) -> String {
     af_redact::sha256_hex(serde_json::json!(value).to_string().as_bytes())
 }
 
+pub fn validate_binding(lease: &str, commit: &str, cache: Option<&str>) -> Result<(), String> {
+    let lower_hex = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    if lease.is_empty()
+        || lease.len() > 128
+        || !lease
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        || RedactedText::try_from_clean(lease).is_err()
+    {
+        return Err("invalid lease_id".into());
+    }
+    if !matches!(commit.len(), 40 | 64) || !lower_hex(commit) {
+        return Err("invalid commit_sha".into());
+    }
+    if cache.is_some_and(|key| key.len() != 64 || !lower_hex(key)) {
+        return Err("invalid cache_sha256".into());
+    }
+    Ok(())
+}
+
 fn mask(text: &str, secrets: &[String]) -> String {
     if secrets.iter().any(|secret| text.contains(secret)) {
         return "[REDACTED]".into();
@@ -74,7 +97,7 @@ pub(super) fn secure_values(nodes: &[SemanticNode]) -> Vec<String> {
 }
 
 pub(super) fn sanitize_nodes(nodes: &mut [SemanticNode], secrets: &[String]) {
-    let identifiers: Vec<_> = secrets
+    let substrings: Vec<_> = secrets
         .iter()
         .filter(|s| s.chars().count() >= 4)
         .cloned()
@@ -84,10 +107,13 @@ pub(super) fn sanitize_nodes(nodes: &mut [SemanticNode], secrets: &[String]) {
             .into_iter()
             .chain(n.container.iter_mut())
         {
-            *field = mask(field, &identifiers);
+            *field = mask(field, &substrings);
+        }
+        if secrets.contains(&n.value) {
+            n.value = "[REDACTED]".into();
         }
         for field in [&mut n.label, &mut n.value, &mut n.placeholder, &mut n.text] {
-            *field = mask(field, secrets);
+            *field = mask(field, &substrings);
         }
         if n.secure {
             n.value = "[REDACTED]".into();
@@ -98,7 +124,7 @@ pub(super) fn sanitize_nodes(nodes: &mut [SemanticNode], secrets: &[String]) {
 
 fn mask_log_lines(logs: &str, secrets: &[String]) -> String {
     let mut hidden = vec![false; logs.len()];
-    for secret in secrets {
+    for secret in secrets.iter().filter(|s| s.chars().count() >= 4) {
         for (start, _) in logs.match_indices(secret) {
             hidden[start..start + secret.len()].fill(true);
         }
@@ -145,24 +171,24 @@ fn mask_log_lines(logs: &str, secrets: &[String]) -> String {
     masked
 }
 
-fn sanitize_logs(logs: &str, secrets: &[String]) -> Vec<String> {
+fn sanitize_logs(logs: &str, secrets: &[String]) -> LogRing {
     let mut ring = LogRing::default();
     let redacted = RedactedText::redact(&mask_log_lines(logs, secrets));
     for line in redacted.as_str().lines() {
         ring.append(&format!("{line}\n"));
     }
-    ring.select(0, None, usize::MAX)
-        .lines
-        .into_iter()
-        .map(|line| line.text.clone())
-        .collect()
+    ring
 }
 
 pub struct UiRecording {
     driver: SnapshotFixtureDriver,
+    live: Option<super::LiveSurfaceDriver>,
     evidence: Evidence,
     secrets: Vec<String>,
     bundle_bytes: usize,
+    logs: LogRing,
+    page_offset: Option<usize>,
+    selectors: Option<std::collections::BTreeSet<String>>,
 }
 
 impl UiRecording {
@@ -172,17 +198,7 @@ impl UiRecording {
         mut nodes: Vec<SemanticNode>,
         logs: &str,
     ) -> Result<Self, String> {
-        if lease_id.is_empty()
-            || lease_id.len() > 128
-            || !lease_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            || RedactedText::try_from_clean(&lease_id).is_err()
-            || !matches!(commit_sha.len(), 40 | 64)
-            || !commit_sha.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Err("invalid lease_id or commit_sha".into());
-        }
+        validate_binding(&lease_id, &commit_sha, None)?;
         let secrets = secure_values(&nodes);
         if secrets.iter().any(|s| {
             lease_id == *s
@@ -198,7 +214,12 @@ impl UiRecording {
             lease_id,
             commit_sha,
             nodes,
-            logs,
+            logs: logs
+                .select(0, None, usize::MAX)
+                .lines
+                .into_iter()
+                .map(|line| line.text.clone())
+                .collect(),
             entries: Vec::new(),
         };
         let bundle_bytes = serde_json::to_vec(&evidence)
@@ -209,10 +230,36 @@ impl UiRecording {
         }
         Ok(Self {
             driver,
+            live: None,
             evidence,
             secrets,
             bundle_bytes,
+            logs,
+            page_offset: None,
+            selectors: None,
         })
+    }
+
+    pub async fn start_live(
+        lease: String,
+        commit: String,
+        session: Option<&str>,
+    ) -> Result<Self, String> {
+        validate_binding(&lease, &commit, None)?;
+        let mut live = super::LiveSurfaceDriver::configured_for(session);
+        let nodes = live.observe().await.map_err(|e| e.to_string())?.to_vec();
+        let mut recording = Self::start(lease, commit, nodes, "")?;
+        recording.live = Some(live);
+        Ok(recording)
+    }
+
+    async fn refresh(&mut self) -> Result<(), String> {
+        if let Some(driver) = &mut self.live {
+            self.driver = SnapshotFixtureDriver::new(
+                driver.observe().await.map_err(|e| e.to_string())?.to_vec(),
+            );
+        }
+        Ok(())
     }
 
     pub fn from_dom(
@@ -229,24 +276,56 @@ impl UiRecording {
         )
     }
 
-    pub fn snapshot(&self) -> Result<CompactSnapshot, String> {
-        Self::snapshot_of(self.driver.nodes())
+    pub fn use_feature_map(&mut self, repo: &std::path::Path) -> Result<(), String> {
+        let source = std::fs::read_to_string(repo.join("docs/qa/desk-feature-map.md"))
+            .map_err(|_| "cannot read desk feature map")?;
+        self.selectors = Some(
+            source
+                .split('`')
+                .skip(1)
+                .step_by(2)
+                .map(str::to_owned)
+                .collect(),
+        );
+        Ok(())
     }
 
-    fn snapshot_of(nodes: &[SemanticNode]) -> Result<CompactSnapshot, String> {
+    pub fn logs(&self, since: u64, filter: Option<&str>, max_lines: usize) -> super::LogPage<'_> {
+        self.logs.select(since, filter, max_lines)
+    }
+
+    pub async fn page(&mut self, offset: Option<usize>) -> Result<CompactSnapshot, String> {
+        self.refresh().await?;
+        self.page_offset = offset;
+        self.snapshot()
+    }
+
+    pub fn snapshot(&self) -> Result<CompactSnapshot, String> {
+        self.snapshot_of(self.driver.nodes())
+    }
+
+    fn snapshot_of(&self, nodes: &[SemanticNode]) -> Result<CompactSnapshot, String> {
         let nodes = nodes
             .iter()
             .cloned()
             .map(RedactedNode::from_safe)
             .collect::<Vec<_>>();
-        compact_snapshot(&nodes).map_err(str::to_owned)
+        super::compact_snapshot::snapshot_page(&nodes, self.page_offset).map_err(str::to_owned)
     }
 
     fn target(&self, reference: &str) -> Result<TraceTargetDescriptor, String> {
-        self.snapshot()?
+        let target = self
+            .snapshot()?
             .refs
             .remove(reference)
-            .ok_or_else(|| "unknown snapshot reference".into())
+            .ok_or("unknown snapshot reference")?;
+        if let Some(map) = &self.selectors
+            && let Some(selector) = target.surface.selector(&target.test_id)
+            && !map.contains(&selector)
+        {
+            return Err("selector absent from desk feature map".into());
+        }
+        Ok(target)
     }
 
     fn append(&mut self, operation: Operation) -> Result<(), String> {
@@ -272,24 +351,40 @@ impl UiRecording {
         Ok(())
     }
 
-    pub fn act(&mut self, reference: &str, action: Action) -> Result<CompactSnapshot, String> {
+    pub async fn act(
+        &mut self,
+        reference: &str,
+        action: Action,
+    ) -> Result<CompactSnapshot, String> {
         let target = self.target(reference)?;
+        self.refresh().await?;
         let before = self.driver.nodes();
         let (index, _) = relocate_target(&target, before).map_err(|e| format!("{e:?}"))?;
         match &action {
             Action::Fill { value } | Action::Select { value } | Action::Press { key: value }
                 if before[index].secure
-                    || self.secrets.iter().any(|secret| value.contains(secret))
+                    || self.secrets.iter().any(|secret| {
+                        value == secret || (secret.chars().count() >= 4 && value.contains(secret))
+                    })
                     || RedactedText::try_from_clean(value).is_err() =>
             {
                 return Err("sensitive input cannot be recorded".into());
             }
             _ => {}
         }
-        let mut next = SnapshotFixtureDriver::new(before.to_vec());
-        next.act(index, &action)?;
+        let next = if let Some(driver) = &mut self.live {
+            driver
+                .apply(index, &action)
+                .await
+                .map_err(|e| e.to_string())?;
+            SnapshotFixtureDriver::new(driver.observe().await.map_err(|e| e.to_string())?.to_vec())
+        } else {
+            let mut next = SnapshotFixtureDriver::new(before.to_vec());
+            next.act(index, &action)?;
+            next
+        };
         let anchors = compute_delta_anchors(before, next.nodes()).map_err(|e| format!("{e:?}"))?;
-        let snapshot = Self::snapshot_of(next.nodes())?;
+        let snapshot = self.snapshot_of(next.nodes())?;
         self.append(Operation::Act {
             target,
             action,
@@ -299,12 +394,13 @@ impl UiRecording {
         Ok(snapshot)
     }
 
-    pub fn assert_ref(
+    pub async fn assert_ref(
         &mut self,
         reference: &str,
         expected_text: Option<String>,
     ) -> Result<(), String> {
         let target = self.target(reference)?;
+        self.refresh().await?;
         let assertion = match expected_text {
             Some(text) => UiAssertion::TextEquals { target, text },
             None => UiAssertion::Exists { target },
