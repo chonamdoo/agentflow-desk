@@ -388,7 +388,13 @@ async fn publish_credential_rejects_worktree_and_project_reported_by_live_af_wit
                 "corrupt existing projection.db must fail closed before publish credential validation"
             );
         }
-        Err(_) => {}
+        Err(err) => {
+            let msg = format!("{err:?}");
+            assert!(
+                msg.contains("projection") || msg.contains("Unreadable") || msg.contains("corrupt"),
+                "unexpected corrupt projection.db error: {msg}"
+            );
+        }
     }
 }
 
@@ -908,10 +914,9 @@ async fn ts_era_stale_and_corrupt_projection_db_recovered_by_live_af_projector()
         || async {
             let (_, af_state) = http_req(port, Method::GET, "/api/af/state", None).await;
             let projects = af_state["projects"].as_array();
-            let has_current = projects.is_some_and(|p| {
+            projects.is_some_and(|p| {
                 p.len() == 1 && p[0]["id"] == "proj-current" && p[0]["prs"][0]["sha"] == fresh_sha
-            });
-            has_current
+            })
         },
     )
     .await;
