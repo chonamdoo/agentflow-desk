@@ -43,6 +43,7 @@ pub struct Batch4State {
     publish_lock: Mutex<()>,
     ws_reconcile_interval: std::sync::Mutex<Option<Duration>>,
     host_mode: std::sync::Mutex<Option<crate::routes_wave0::HostModeHandle>>,
+    setup_status_cache: std::sync::Mutex<Option<Arc<crate::setup_status::SetupStatusCache>>>,
 }
 
 impl Default for Batch4State {
@@ -64,6 +65,7 @@ impl Default for Batch4State {
             publish_lock: Mutex::new(()),
             ws_reconcile_interval: std::sync::Mutex::new(None),
             host_mode: std::sync::Mutex::new(None),
+            setup_status_cache: std::sync::Mutex::new(None),
         }
     }
 }
@@ -80,6 +82,26 @@ impl Batch4State {
             .lock()
             .ok()
             .and_then(|guard| *guard)
+    }
+
+    pub fn set_setup_status_cache(
+        &self,
+        cache: Option<Arc<crate::setup_status::SetupStatusCache>>,
+    ) {
+        if let Ok(mut guard) = self.setup_status_cache.lock() {
+            *guard = cache;
+        }
+    }
+
+    pub fn invalidate_provider_login_status(&self, provider_id: &str) {
+        let cache = self
+            .setup_status_cache
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        if let Some(cache) = cache {
+            cache.invalidate_provider(provider_id);
+        }
     }
 
     pub fn set_host_mode(&self, handle: Option<crate::routes_wave0::HostModeHandle>) {

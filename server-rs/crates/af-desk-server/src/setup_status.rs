@@ -157,6 +157,8 @@ struct SetupCacheInner {
     cached: Option<(Instant, SetupStatus)>,
     ttl: Duration,
     test_env: Option<SetupProbeEnv>,
+    stale_providers: Vec<(SupportedProvider, u64)>,
+    invalidation_seq: u64,
 }
 
 impl Default for SetupCacheInner {
@@ -165,6 +167,8 @@ impl Default for SetupCacheInner {
             cached: None,
             ttl: DEFAULT_CACHE_TTL,
             test_env: None,
+            stale_providers: Vec::new(),
+            invalidation_seq: 0,
         }
     }
 }
@@ -187,6 +191,27 @@ impl SetupStatusCache {
             guard.ttl = custom_ttl;
         }
         guard.cached = None;
+        guard.stale_providers.clear();
+    }
+
+    pub fn invalidate_provider(&self, provider_id: &str) {
+        let Ok(provider) = SupportedProvider::from_id(provider_id) else {
+            return;
+        };
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.invalidation_seq += 1;
+        let seq = guard.invalidation_seq;
+        match guard
+            .stale_providers
+            .iter_mut()
+            .find(|(stale, _)| *stale == provider)
+        {
+            Some(entry) => entry.1 = seq,
+            None => guard.stale_providers.push((provider, seq)),
+        }
     }
 
     pub async fn get_status(
@@ -202,7 +227,7 @@ impl SetupStatusCache {
         if !refresh && let Some(cached) = self.read_fresh_cached(setup_completed) {
             return cached;
         }
-        let (env, previous) = {
+        let (env, previous, fresh_since, stale) = {
             let guard = self
                 .inner
                 .lock()
@@ -212,8 +237,29 @@ impl SetupStatusCache {
                 .clone()
                 .unwrap_or_else(|| SetupProbeEnv::for_production(data_dir));
             let previous = guard.cached.as_ref().map(|(_, s)| s.clone());
-            (env, previous)
+            let fresh_since = guard
+                .cached
+                .as_ref()
+                .map(|(at, _)| *at)
+                .filter(|at| at.elapsed() < guard.ttl);
+            (env, previous, fresh_since, guard.stale_providers.clone())
         };
+
+        if !refresh
+            && !stale.is_empty()
+            && let (Some(cached_at), Some(prev)) = (fresh_since, previous.as_ref())
+        {
+            let providers: Vec<SupportedProvider> =
+                stale.iter().map(|(provider, _)| *provider).collect();
+            let status = refresh_provider_checks(&env, setup_completed, prev, &providers).await;
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.cached = Some((cached_at, status.clone()));
+            guard.stale_providers.retain(|entry| !stale.contains(entry));
+            return status;
+        }
 
         let status = run_all_checks(&env, setup_completed, previous.as_ref()).await;
         let mut guard = self
@@ -221,6 +267,7 @@ impl SetupStatusCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.cached = Some((Instant::now(), status.clone()));
+        guard.stale_providers.retain(|entry| !stale.contains(entry));
         status
     }
 
@@ -230,7 +277,7 @@ impl SetupStatusCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (cached_at, status) = guard.cached.as_ref()?;
-        if cached_at.elapsed() >= guard.ttl {
+        if cached_at.elapsed() >= guard.ttl || !guard.stale_providers.is_empty() {
             return None;
         }
         let mut out = status.clone();
@@ -268,6 +315,48 @@ async fn run_all_checks(
     checks.extend([gh, git, node]);
     let ready = is_setup_ready(&checks);
     let warnings = build_warnings(&checks, previous);
+    SetupStatus {
+        checked_at: now_iso(),
+        setup_completed,
+        ready,
+        checks,
+        warnings,
+    }
+}
+
+async fn refresh_provider_checks(
+    env: &SetupProbeEnv,
+    setup_completed: bool,
+    previous: &SetupStatus,
+    providers: &[SupportedProvider],
+) -> SetupStatus {
+    let fresh =
+        futures_util::future::join_all(providers.iter().map(|provider| provider.probe_setup(env)))
+            .await;
+    let refreshed: Vec<String> = fresh.iter().map(|check| check.id.clone()).collect();
+    let mut checks = previous.checks.clone();
+    for check in fresh {
+        if let Some(slot) = checks.iter_mut().find(|slot| slot.id == check.id) {
+            *slot = check;
+        }
+    }
+    let ready = is_setup_ready(&checks);
+    let fresh_warnings = build_warnings(&checks, Some(previous));
+    let warnings = checks
+        .iter()
+        .flat_map(|check| {
+            let source = if refreshed.contains(&check.id) {
+                &fresh_warnings
+            } else {
+                &previous.warnings
+            };
+            source
+                .iter()
+                .filter(|warning| warning.id == check.id)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .collect();
     SetupStatus {
         checked_at: now_iso(),
         setup_completed,
@@ -872,6 +961,7 @@ fn parse_gh_auth_text(code: Option<i32>, output: &str) -> GhAuth {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
@@ -1335,5 +1425,107 @@ mod tests {
                 "run_cli_command leaked {forbidden}: {keys:?}"
             );
         }
+    }
+
+    fn write_claude_and_codex(bin_dir: &Path, root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let claude_hits = root.join("claude.hits");
+        let claude_slow = root.join("claude.slow");
+        let codex_state = root.join("codex.state");
+        fs::write(&codex_state, "in").expect("codex in");
+        write_fake_bin(
+            bin_dir,
+            "claude",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo '2.1.300 (Claude Code)'\n  exit 0\nfi\necho hit >> '{}'\nif [ -e '{}' ]; then\n  /bin/sleep 1\nfi\necho '{{\"loggedIn\":true,\"authMethod\":\"oauth\",\"email\":\"dev@example.com\"}}'\n",
+                claude_hits.display(),
+                claude_slow.display()
+            ),
+        );
+        write_fake_bin(
+            bin_dir,
+            "codex",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'codex-cli 0.160.0'\n  exit 0\nfi\nread -r state < '{}'\nif [ \"$state\" = \"in\" ]; then\n  echo 'Logged in using ChatGPT'\n  exit 0\nfi\necho 'Not logged in'\nexit 1\n",
+                codex_state.display()
+            ),
+        );
+        (claude_hits, claude_slow, codex_state)
+    }
+
+    fn isolated_cache(root: &Path) -> (SetupStatusCache, PathBuf) {
+        let bin_dir = root.join("bin");
+        let home_dir = root.join("home");
+        fs::create_dir_all(&bin_dir).expect("bin");
+        fs::create_dir_all(&home_dir).expect("home");
+        let cache = SetupStatusCache::default();
+        cache.configure_for_test(
+            Some(SetupProbeEnv::for_isolated_path(
+                bin_dir.clone(),
+                home_dir,
+                Duration::from_secs(5),
+            )),
+            Some(Duration::from_secs(600)),
+        );
+        (cache, bin_dir)
+    }
+
+    fn hit_count(path: &Path) -> usize {
+        fs::read_to_string(path)
+            .map(|raw| raw.lines().count())
+            .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn refreshing_one_stale_provider_keeps_other_providers_cached_warnings() {
+        let root = temp_dir("stale-keeps-warnings");
+        let (cache, bin_dir) = isolated_cache(&root);
+        let (_, _, codex_state) = write_claude_and_codex(&bin_dir, &root);
+
+        cache.get_status(&root, false, false).await;
+        fs::write(&codex_state, "out").expect("codex out");
+        let refreshed = cache.get_status(&root, false, true).await;
+        assert!(
+            refreshed.warnings.iter().any(|w| w.id == "codex"),
+            "codex going ok to missing raises a warning: {:?}",
+            refreshed.warnings
+        );
+
+        cache.invalidate_provider("claude");
+        let partial = cache.get_status(&root, false, false).await;
+        assert!(
+            partial.warnings.iter().any(|w| w.id == "codex"),
+            "refreshing only claude must keep codex's cached warning: {:?}",
+            partial.warnings
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn invalidation_during_a_running_probe_is_not_lost() {
+        let root = temp_dir("stale-during-probe");
+        let (cache, bin_dir) = isolated_cache(&root);
+        let cache = Arc::new(cache);
+        let (claude_hits, claude_slow, _) = write_claude_and_codex(&bin_dir, &root);
+
+        cache.get_status(&root, false, false).await;
+        cache.invalidate_provider("claude");
+        fs::write(&claude_slow, "1").expect("slow");
+        let probing = {
+            let cache = Arc::clone(&cache);
+            let root = root.clone();
+            tokio::spawn(async move { cache.get_status(&root, false, false).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cache.invalidate_provider("claude");
+        probing.await.expect("probe task");
+        fs::remove_file(&claude_slow).expect("fast");
+
+        let hits_before = hit_count(&claude_hits);
+        cache.get_status(&root, false, false).await;
+        assert!(
+            hit_count(&claude_hits) > hits_before,
+            "a second auth failure that arrived mid-probe must trigger another claude probe"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
