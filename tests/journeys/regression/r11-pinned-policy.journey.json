@@ -100,6 +100,21 @@
       }
     },
     {
+      "id": "r11-provider-disabled-status",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "꺼진 프로바이더의 상태 조회가 disabled=true를 반환한다.",
+      "api": {
+        "method": "GET",
+        "path": "/api/providers/claude",
+        "expectStatus": 200,
+        "expectJson": {
+          "/disabled": true,
+          "/enabled": false
+        }
+      }
+    },
+    {
       "id": "r11-pinned-disabled",
       "tier": "T0",
       "actor": "clientA",

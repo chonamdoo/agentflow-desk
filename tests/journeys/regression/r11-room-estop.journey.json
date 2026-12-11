@@ -86,7 +86,17 @@
       },
       "fakeAssert": {
         "noInvocations": {}
-      }
+      },
+      "dbAssert": [
+        {
+          "table": "events",
+          "where": {
+            "type": "room.updated"
+          },
+          "minRows": 2,
+          "maxRows": 2
+        }
+      ]
     }
   ]
 }

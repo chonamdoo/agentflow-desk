@@ -104,6 +104,33 @@
       }
     },
     {
+      "id": "r11-workflow-create-estop",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "전체 정지 중 새 워크플로 정의를 생성하면 403 estop_active로 거부한다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/r11-bot/workflows",
+        "expectStatus": 403,
+        "body": {
+          "workflowId": "r11-wf-estop",
+          "name": "R11 Estop Blocked",
+          "enabled": true,
+          "steps": [
+            {
+              "stepName": "confirm",
+              "kind": "ask_owner",
+              "question": "차단 확인",
+              "outputKey": "decision"
+            }
+          ]
+        },
+        "expectJson": {
+          "/error/code": "estop_active"
+        }
+      }
+    },
+    {
       "id": "r11-workflow-start",
       "tier": "T0",
       "actor": "clientA",

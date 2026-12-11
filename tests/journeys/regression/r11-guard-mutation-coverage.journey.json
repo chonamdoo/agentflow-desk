@@ -29,6 +29,10 @@
         "initGit": true,
         "initialFiles": {
           "README.md": "# R11 fixture\n"
+        },
+        "symlinks": {
+          "loop_a": "loop_b",
+          "loop_b": "loop_a"
         }
       }
     ]
@@ -198,6 +202,66 @@
         "expectJson": {
           "/allowed": false,
           "/code": "capability_unavailable"
+        }
+      }
+    },
+    {
+      "id": "r11-protected-parent",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "상위 경로(..) 탈출 쓰기 대상을 거부한다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/policy/evaluate",
+        "expectStatus": 200,
+        "body": {
+          "provider": "claude",
+          "surface": "session",
+          "writeTarget": "../escape"
+        },
+        "expectJson": {
+          "/allowed": false,
+          "/code": "protected_path"
+        }
+      }
+    },
+    {
+      "id": "r11-protected-login-dir",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "보호된 데이터 vault 디렉터리 쓰기 대상을 거부한다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/policy/evaluate",
+        "expectStatus": 200,
+        "body": {
+          "provider": "claude",
+          "surface": "session",
+          "writeTarget": "$DATA_DIR/vault/token.json"
+        },
+        "expectJson": {
+          "/allowed": false,
+          "/code": "protected_path"
+        }
+      }
+    },
+    {
+      "id": "r11-protected-resolution-failed",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "심볼릭 링크 순환으로 경로 해석에 실패하면 fail-closed로 거부한다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/policy/evaluate",
+        "expectStatus": 200,
+        "body": {
+          "provider": "claude",
+          "surface": "session",
+          "writeTarget": "$REPO_MAIN/loop_a"
+        },
+        "expectJson": {
+          "/allowed": false,
+          "/code": "protected_path"
         }
       }
     },

@@ -12,7 +12,7 @@ mkdir -p "$target_parent"
 tmp=$(mktemp -d "$(cd "$target_parent" && pwd -P)/af-guard-mutations.XXXXXX")
 tree=$tmp/tree
 cleanup() {
-    if [[ -e $tree/.git ]]; then git -C "$root" worktree remove --force "$tree"; fi
+    if [[ -e $tree/.git ]]; then git -C "$root" worktree remove --force "$tree" || true; fi
     rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -21,6 +21,7 @@ trap 'exit 143' TERM HUP
 git -C "$root" worktree add --quiet --detach "$tree" HEAD
 echo "Guard mutations at $(git -C "$tree" rev-parse HEAD)"
 cd "$tree"
+unset CARGO_BUILD_BUILD_DIR
 export CARGO_TARGET_DIR=$tmp/target
 runner=$CARGO_TARGET_DIR/debug/af-journey-runner
 server=$CARGO_TARGET_DIR/debug/af-desk-server
@@ -46,7 +47,8 @@ replace() {
 
 mutate() {
     case "$1" in
-        estop) replace "$policy" '        input.estop,' '        false,' ;;
+        estop) replace 'server-rs/crates/af-desk-db/src/bot_workflows.rs' 'if let Some(reason) = af_protocol::policy::stop_decision(&stop) {' 'if false && af_protocol::policy::stop_decision(&stop).is_some() { let reason = af_protocol::policy::PolicyDenyReason::EstopActive;' ;;
+        policy-estop) replace "$policy" '        input.estop,' '        false,' ;;
         session-estop) replace "$src/policy_shadow.rs" 'Ok((active, _, _)) => active,
         Err(_) => true,' 'Ok((_, _, _)) => false,
         Err(_) => true,' ;;
@@ -56,7 +58,8 @@ mutate() {
         mobile-scope) replace "$src/auth.rs" '|| matches_path_prefix(path, "/api/network")
         || matches_path_prefix(path, "/api/secrets")' '|| matches_path_prefix(path, "/api/network")' ;;
         protected-directory) replace "$policy" '[".git", ".agent-flow", ".ssh", ".aws"]' '[]' ;;
-        disabled-provider) replace "$policy" 'policy_access(true, false, false, false, disabled)' 'policy_access(true, false, false, false, disabled && norm.is_empty())' ;;
+        disabled-provider) replace 'server-rs/crates/af-desk-db/src/settings.rs' 'pub fn is_provider_disabled(id: &str, disabled: &[String]) -> bool {' 'pub fn is_provider_disabled(id: &str, disabled: &[String]) -> bool { if !id.is_empty() || !disabled.is_empty() { return false; }' ;;
+        policy-disabled) replace "$policy" 'policy_access(true, false, false, false, disabled)' 'policy_access(true, false, false, false, disabled && norm.is_empty())' ;;
         mobile-release)
             replace "$src/routes_batch3/mobile_parity.rs" 'if mobile_device_id.is_none() && is_owner_approval_actor(ctx.actor) {
         let res = run_db(ctx.db, move |db| db.set_estop(false))' 'if mobile_device_id.is_some() || is_owner_approval_actor(ctx.actor) {
@@ -79,8 +82,33 @@ mutate() {
         read-only) replace "$policy" 'if autonomy == AutonomyLevel::ReadOnly
         && matches!' 'if false
         && matches!' ;;
+        provider-resolve-err) replace "$policy" '            match resolve_model(model_input) {
+                Ok(resolved) => Some(resolved),
+                Err(reason) => return PolicyDecision::Deny(reason),
+            }' '            match resolve_model(model_input) {
+                Ok(resolved) => Some(resolved),
+                Err(_) => None,
+            }' ;;
         pinned-provider) replace "$policy" 'if let Some(req_provider) = provider.as_deref()' 'if let Some(req_provider) = provider.as_deref().filter(|_| false)' ;;
+        pinned-model-provider) replace "$policy" '                if let Err(reason) =
+                    provider_decision(&model_input.provider, &input.disabled_providers)
+                {
+                    return PolicyDecision::Deny(reason);
+                }' '                let _ = provider_decision(&model_input.provider, &input.disabled_providers);' ;;
         pinned-model) replace "$policy" '                    Err(reason) => return PolicyDecision::Deny(reason),' '                    Err(_) => None,' ;;
+        parent-traversal) replace "$policy" '        if segment == ".." {
+            return true;
+        }' '        if false && segment == ".." {
+            return true;
+        }' ;;
+        login-dir-target) replace "$policy" '        if path_equals_or_under_folded(&norm_lower, &dir_lower) {
+            return true;
+        }' '        if false && path_equals_or_under_folded(&norm_lower, &dir_lower) {
+            return true;
+        }' ;;
+        resolution-failed) replace "$policy" '    input.resolution_failed
+        || input' '    false
+        || input' ;;
         approval) replace "$policy" 'policy_scalars::approval_advances(!approved)' 'policy_scalars::approval_advances(approved && !approved)' ;;
         *) return 2 ;;
     esac
@@ -146,7 +174,7 @@ while read -r mutant domain journey step mismatch; do
     logs=("$dir/$journey"-*.journey.json.log)
     [[ ${#logs[@]} == 1 && -f ${logs[0]} ]] || { echo "Missing or ambiguous witness: $journey" >&2; exit 2; }
     result=SURVIVED
-    if [[ $(cat "${logs[0]%.log}.rc") == 1 ]] && grep -Eq "^ERROR: $step: $mismatch" "${logs[0]}"; then
+    if [[ $(cat "${logs[0]%.log}.rc") == 1 ]] && grep -Eq "^ERROR: ($step: )?$mismatch" "${logs[0]}"; then
         result=KILLED
     else
         for file in "$dir"/*.rc; do
@@ -168,12 +196,15 @@ while read -r mutant domain journey step mismatch; do
     git diff --name-only -- server-rs | while IFS= read -r file; do
         if [[ $file != "$main" ]]; then git restore -- "$file"; fi
     done
+    git diff --quiet -- server-rs ":(exclude)$main" || { echo "Restore verification failed after $mutant" >&2; exit 2; }
 done <<'MATRIX'
-estop G01 r11-workflow r11-workflow-start status 201 != 403
+estop G01 r11-workflow r11-workflow-create-estop status 201 != 403
+policy-estop P x02 x2-run-under-estop status 200 != 403
 session-estop G02 r11-guard r11-session-estop status (201 != 403|409 != 403 .*"code":"estop_active")
 mobile-scope G03 r11-guard r11-mobile-secrets status 200 != 403
 config-directory G04 r11-guard r11-config-write status 200 != 403
-disabled-provider G05 x03 x3-run-disabled-provider status 200 != 409
+disabled-provider G05 r11-pinned r11-provider-disabled-status json '/disabled' got false
+policy-disabled P x03 x3-run-disabled-provider status 200 != 409
 effective-estop P06 r11-room r11-room-start room terminal status 'COMPLETED' != 'ESTOPPED'
 mobile-release G07 r11-guard r11-mobile-release status 200 != 403
 unattended-argv G08 j07 j7-dc2-1sub-manual-triangulate (bypassFlags .*--dangerously-skip-permissions|missing flag.*dontAsk)
@@ -181,13 +212,18 @@ boot-hold P r11-guard r11-boot-policy json '/allowed' got true
 scope-paused P r06 r6-automation-blocked-by-scope-pause status 200 != 409
 project-paused P r06 r6-automation-blocked-by-project-pause status 200 != 409
 model-allowlist P r07 r7-initial-unregistered-model-blocked status 201 != 409
+provider-resolve-err P r11-account r11-account-denied json '/allowed' got true
 account-allowlist P r11-account r11-account-denied json '/allowed' got true
 unavailable-account P r11-account r11-backup-denied session turn terminal status 'completed' != 'failed'
-room-estop G06 r11-room r11-room-start room terminal status 'COMPLETED' != 'ESTOPPED'
+room-estop G06 r11-room r11-room-start (room terminal status 'COMPLETED' != 'ESTOPPED'|db 'events' expected <= 2, got)
 protected-directory P r09 r9-exec-session-protected-git-denied status 201 != 403
 protected-target P r09 r9-exec-session-protected-git-denied status 201 != 403
+parent-traversal P r11-guard r11-protected-parent json '/allowed' got true
+login-dir-target P r11-guard r11-protected-login-dir json '/allowed' got true
+resolution-failed P r11-guard r11-protected-resolution-failed json '/allowed' got true
 read-only P r11-guard r11-read-only json '/allowed' got true
 pinned-provider P r11-pinned r11-pinned-disabled status 200 != 409
+pinned-model-provider P r11-pinned r11-pinned-disabled status 200 != 409
 pinned-model P r11-pinned r11-pinned-model status 200 != 409
 approval P r09 r9-reject-run-1 json '/workflowRun/status' got
 MATRIX
