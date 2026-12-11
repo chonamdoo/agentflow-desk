@@ -370,7 +370,7 @@ impl DeskDb {
                 totals.input_tokens = totals.input_tokens.saturating_add(uncached_in);
                 totals.cache_read_tokens = totals.cache_read_tokens.saturating_add(cache_read);
                 totals.cache_write_tokens = totals.cache_write_tokens.saturating_add(cache_write);
-                totals.estimated_cost_usd += cost_usd;
+                totals.estimated_cost_usd += cost_usd.unwrap_or_default();
             }
 
             let mut bots = Vec::with_capacity(bot_rows.len());
