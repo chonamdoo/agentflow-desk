@@ -47,6 +47,7 @@ describe("Everyday / Think Studio UI", () => {
 
     renderWithClient(<ThinkPage />, client, { withRouter: true });
 
+    expect(await screen.findByText("Scratch workspace separate from your projects")).toBeTruthy();
     const lensChip = await screen.findByTestId("everyday-lens-devils_advocate");
     fireEvent.click(lensChip);
     expect(lensChip.getAttribute("aria-pressed")).toBe("true");

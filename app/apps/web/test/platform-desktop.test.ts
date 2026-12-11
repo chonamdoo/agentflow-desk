@@ -4,7 +4,6 @@ import type {
   DesktopRemoteDisconnect,
 } from "@codeden/contracts";
 import { describe, expect, it, vi } from "vitest";
-import { updateModeHelp } from "@/components/settings/update-mode";
 import { canUpdate } from "@/components/shell/update-banner";
 import { selectPlatform } from "@/lib/platform";
 
@@ -145,11 +144,9 @@ describe("platform selection (§13)", () => {
 });
 
 describe("desktop updates in the UI (§17)", () => {
-  it("lets the desktop app install updates and says where they come from", () => {
+  it("recognizes installation sources that support update actions", () => {
     expect(canUpdate({ source: "desktop" } as never)).toBe(true);
     expect(canUpdate({ source: "packaged" } as never)).toBe(true);
     expect(canUpdate({ source: "source" } as never)).toBe(false);
-    expect(updateModeHelp("notify", "desktop")).toContain("GitHub Releases");
-    expect(updateModeHelp("notify", "packaged")).toContain("npm registry");
   });
 });

@@ -206,7 +206,7 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 | PM 계획 승인 | `af-desk-db/src/pm_swarm.rs:903`, `:926`의 호출자 0건 | 보류 — 호출자가 없다. ADR-0034를 채택하면 그때 연결한다 |
 | 세션의 도구 승인 질문 | 서버 경로는 `routes_batch3/mod.rs:1006-1007`에 있고 웹·Mac 앱·모바일에 호출 코드 0건 | 연결 — "물어보고 실행"이 성립하려면 답할 화면이 있어야 한다 |
 | 루틴의 "깨어나면 한 번 실행" | `schedule.rs:2377`의 검증 목록에만 존재 | 숨김 (선택지) |
-| 스킬 잠금 파일의 서명 주장 | `skills/skills.lock.json`에 서명 필드 0건 | 문구 수정 — 서명한다는 문장을 사실에 맞게 고친다 |
+| 스킬 잠금 파일의 서명 주장 | `skills/skills.lock.json`에 서명 필드 0건 | 내장 스킬 잠금 파일은 SHA-256 해시로 파일 무결성을 확인한다(ADR-0032). |
 | 블랙박스 노드를 일반 모델과 같은 전체 우회로 취급 | 기존 `origin/main` `server-rs/crates/af-desk-server/src/session_runner.rs:6363` 등에서 `is_blackbox: false`로 고정(기본 설정에서는 `providers.blackboxModels`가 비어 있어 블랙박스 대상이 없으나 `startMeta.blackbox`·`role == "blackbox"`·`providers.blackboxModels` 지정 시에도 전체 우회 인자가 전달될 수 있었음; R08) | 연결 (P9) — 정규화·기본 모델 해석 후 `effective_autonomy`에서 작업 폴더 자동 편집 이하로 제한 |
 
 ### 5.2 감사 보고에만 있고 다시 확인하지 못한 항목 `[미확인]`
@@ -218,7 +218,7 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 | "이 프로젝트" 자동화가 첫 프로젝트에서 실행됨 | 연결 |
 | 명령 팔레트의 "전체 봇 멈춤"이 화면 이동만 함 | 연결 — `stop_decision`의 입력을 바꾸는 한 경로로 |
 | 모델 선택이 관리 모드를 말없이 켬 | 연결 — 화면에 표시. 확인함: 웹(`af-start-dialog.tsx:508-511`)과 Mac(`af_start_modal.rs:548-580`)은 모델을 고를 때만 `managed`를 켜고, 이를 알리는 화면 문구는 없다. #708 2·3단계에서 모델 연결과 함께 닫는다(§5.3) |
-| 홈 화면 문구, 방 배너의 시간·횟수 문구, "읽기 전용 기본값", 예산 알림 문구, "자동 설치" 문구 | 문구 수정 — 근거 없는 문구를 뺀다. 한도 숫자는 서버 상수에서 읽는다 |
+| 홈 화면 문구, 방 배너의 시간·횟수 문구, "읽기 전용 기본값", 예산 알림 문구, "자동 설치" 문구 | 확인함(#689). 홈은 프로젝트 조회, 생각 스튜디오는 임시 작업 공간, 업데이트 설정은 버전 확인을 안내한다. 방은 서버가 보낸 파이프라인 전달 한도를 표시한다. 공장 받은함은 예산 정지를 알리지 않는다. |
 | 방 참여자 상한이 조용히 6으로 잘림 | 연결 — 초과는 거부하고 이유를 보여 준다 |
 | `providers.autoSwitchOnLimit` 최상위 키 | 보류 |
 | 워크플로 실행 등급, 웹훅으로 봇 깨우기 | 숨김 |

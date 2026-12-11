@@ -288,6 +288,8 @@ export interface BotRoomSummary {
   memberCount: number;
   members?: readonly string[];
   activeChainStatus: BotRoomChainStatus;
+  pipelineMaxHops?: number;
+  taint?: 0 | 1;
   state?: string;
   activeChainTokensUsed?: number;
   activeChainTokenBudget?: number;
@@ -613,15 +615,6 @@ const CONTROL_OWNERS: ReadonlyArray<{
   { id: "human", label: "사람", tone: "human", note: "봇 관측 차단" },
   { id: "system", label: "시스템", tone: "refusal", note: "민감 정보 입력 보호" },
   { id: "none", label: "잠금", tone: "failed", note: "안전 차단 대기" },
-];
-
-const WALL_STAGES: ReadonlyArray<{ readonly code: string; readonly label: string }> = [
-  { code: "1단계", label: "즉시 입력 잠금" },
-  { code: "2단계", label: "15초 대기" },
-  { code: "3단계", label: "30초 안내" },
-  { code: "4단계", label: "등록 커넥터 확인" },
-  { code: "5단계", label: "사람에게 넘김 알림 1건" },
-  { code: "6단계", label: "30분 후 일시 보류" },
 ];
 
 const ROOM_CHAIN_META: Record<
@@ -2898,33 +2891,9 @@ export function BotWorkspace({
 
                       <div className={`${AF_SURFACE_WELL} p-2.5`}>
                         <p className="mb-1.5 text-[10px] font-bold tracking-[0.08em] text-muted-foreground uppercase">
-                          차단 대응 단계
+                          사람 확인이 필요한 경우
                         </p>
-                        <div className="flex flex-col gap-1">
-                          {WALL_STAGES.map((stage) => {
-                            const highlight =
-                              activeBot.computerState === "wall_wait" && stage.code === "5단계";
-                            return (
-                              <div
-                                key={stage.code}
-                                className="flex items-center gap-1.5 text-[11px]"
-                              >
-                                <span className="rounded-[5px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-1 py-px text-[9.5px] text-muted-foreground">
-                                  {stage.code}
-                                </span>
-                                <span
-                                  className={
-                                    highlight
-                                      ? "font-semibold text-foreground"
-                                      : "text-muted-foreground"
-                                  }
-                                >
-                                  {stage.label}
-                                </span>
-                              </div>
-                            );
-                          })}
-                        </div>
+                        <p className="text-[11px]">봇 실행을 멈추고 사람의 확인을 기다립니다.</p>
                       </div>
                     </div>
                   </div>
@@ -3641,11 +3610,15 @@ export function BotWorkspace({
                           {effectiveTokenBudget.toLocaleString()}
                         </ToneBadge>
                       ) : null}
-                      <ToneBadge tone="taint" glyph="alert" testId="room-taint-indicator">
-                        {activeRoomHalted
-                          ? "오염 전파 · 권한을 초안까지로 내림"
-                          : "오염 0 · 권한 상한 없음"}
-                      </ToneBadge>
+                      {activeRoom.taint !== undefined && (
+                        <ToneBadge
+                          tone={activeRoom.taint ? "taint" : "idle"}
+                          testId="room-taint-indicator"
+                          glyph={activeRoom.taint ? "alert" : "idle"}
+                        >
+                          {activeRoom.taint ? "외부 입력 감지" : "외부 입력 감지 기록 없음"}
+                        </ToneBadge>
+                      )}
                       {activeBot ? (
                         <button
                           type="button"
@@ -3706,13 +3679,13 @@ export function BotWorkspace({
                         <span>
                           {activeRoomBudgetHalted
                             ? "토큰 예산 한도 도달 · 대화 일시 중단됨"
-                            : "외부 입력 감지 · 승인 상한 제한됨"}
+                            : activeRoomMeta.label}
                         </span>
                       </p>
                       <p className="mt-1 text-foreground/80">
                         {activeRoomBudgetHalted
                           ? "체인 토큰 예산 한도에 도달해 그룹 대화가 멈췄습니다. 데스크톱 또는 모바일에서 확인 후 이어갈 수 있습니다."
-                          : "외부 입력 또는 반복 한계 감지로 그룹 대화가 종료되었습니다. 모든 외부 발송과 프로젝트 작업 맡기기는 실행 전 반드시 확인합니다."}
+                          : "그룹 대화가 멈췄습니다."}
                       </p>
                     </div>
                   ) : null}
@@ -4179,17 +4152,15 @@ export function BotWorkspace({
                       className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3"
                     >
                       <p className="mb-2 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
-                        반복 방지 링 · 무한 반복 방지 ({ANTI_LOOP_CONDITIONS.length}대 조건)
+                        파이프라인 턴 전달 중단 조건
                       </p>
                       <dl className="kv text-[11px]">
                         {ANTI_LOOP_CONDITIONS.map((cond) => (
                           <div key={cond.id} className="contents">
-                            <dt className="text-muted-foreground" title={cond.descriptionKo}>
-                              {cond.label}
-                            </dt>
+                            <dt className="text-muted-foreground">{cond.label}</dt>
                             <dd className="font-mono text-foreground">
-                              {cond.id === "duplicate_edge" && activeRoomHalted
-                                ? "종료됨"
+                              {cond.id === "max_hops" && activeRoom.pipelineMaxHops !== undefined
+                                ? `${activeRoom.pipelineMaxHops}회 초과`
                                 : cond.limit}
                             </dd>
                           </div>
@@ -4209,8 +4180,6 @@ export function BotWorkspace({
                         <dd className="truncate font-mono text-foreground">{activeRoom.roomId}</dd>
                         <dt className="text-muted-foreground">권한 기준</dt>
                         <dd className="text-foreground">사용자 승인 우선</dd>
-                        <dt className="text-muted-foreground">외부 입력 감시</dt>
-                        <dd className="text-foreground">자동 보호</dd>
                         <dt className="text-muted-foreground">상태</dt>
                         <dd className="text-foreground">{activeRoomMeta.label}</dd>
                       </dl>

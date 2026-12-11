@@ -3,8 +3,7 @@ import type { enPages } from "./en-pages";
 export const koPages: Record<keyof typeof enPages, string> = {
   "home.readonlyBadge": "읽기 전용 홈",
   "home.heading": "무엇을 만들어 볼까요?",
-  "home.subtitle":
-    "한곳에서 여러 프로젝트의 일을 맡기고 진행 상황을 확인하세요. 요청한 작업은 이곳에서 바로 답을 받고 각 프로젝트의 작업 · PR 탭에서도 이어서 볼 수 있습니다.",
+  "home.subtitle": "프로젝트 진행 상황, 미완료 작업, 최근 실행 결과를 물어보세요.",
   "home.subtitleEmpty":
     "아직 등록된 프로젝트가 없습니다. 아래에서 프로젝트 폴더를 추가하거나, 이곳에서 읽기 전용 대화로 작업 계획을 세우고 사용법을 물어보세요.",
   "home.suggestion1": "내 프로젝트들에서 지금 어떤 작업이 진행 중인가요?",
@@ -166,7 +165,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "think.modeAria": "세션 모드",
   "think.lensAria": "사고 렌즈",
   "think.placeholder": "어떤 아이디어나 문제를 고민 중인가요?",
-  "think.workspaceNote": "격리된 스크래치 작업 공간 · 읽기 전용 기본값",
+  "think.workspaceNote": "프로젝트와 분리된 임시 작업 공간",
   "think.start": "시작",
   "think.startError": "생각 세션을 시작할 수 없습니다",
   "think.recentAria": "최근 생각 스레드",

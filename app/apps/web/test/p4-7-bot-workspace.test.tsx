@@ -8,6 +8,7 @@ import {
   type BotCharacterState,
 } from "@/components/bots/bot-character";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
+import { normalizeRoomSummary } from "@/components/bots/bots-api";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 
@@ -484,12 +485,15 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
       <BotWorkspace
         bots={[humanBot]}
         rooms={[
-          {
+          normalizeRoomSummary({
             roomId: "rm-loop",
             name: "#launch-content",
             memberCount: 3,
             activeChainStatus: "halted_loop",
-          },
+            mode: "pipeline",
+            maxHops: 3,
+            taint: 0,
+          }),
         ]}
         selectedRoomId="rm-loop"
         needsYouCards={[]}
@@ -501,11 +505,15 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
     );
 
     const roomView = screen.getByTestId("room-thread-view");
-    expect(roomView.textContent).toContain("무한 반복 방지");
     expect(roomView.textContent).toContain("보안 실행 기록");
-    expect(roomView.textContent).toContain("외부 입력 감지");
+    expect(within(roomView).getByTestId("room-taint-indicator").textContent).toBe(
+      "외부 입력 감지 기록 없음",
+    );
     expect(within(roomView).getByTestId("room-fsm-states").children).toHaveLength(7);
-    expect(within(roomView).getByTestId("room-anti-loop-banner")).toBeTruthy();
+    const banner = within(roomView).getByTestId("room-anti-loop-banner");
+    expect(within(banner).getByText("3회 초과")).toBeTruthy();
+    expect(banner.querySelectorAll("dt")).toHaveLength(4);
+    expect(banner.textContent).not.toMatch(/30분|분당 12회/);
 
     rerenderRoom(
       <BotWorkspace
@@ -530,6 +538,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
     const computerPanel = screen.getByTestId("live-computer-panel");
     expect(computerPanel.textContent).toContain("입력 소유자: 사람 — 봇 관측 완전 차단");
     expect(computerPanel.textContent).toContain("제어권 상태");
+    expect(computerPanel.textContent).toContain("봇 실행을 멈추고 사람의 확인을 기다립니다.");
     expect(screen.getByTestId("live-computer-bot-avatar").getAttribute("data-bot-state")).toBe(
       "HUMAN_CONTROL",
     );

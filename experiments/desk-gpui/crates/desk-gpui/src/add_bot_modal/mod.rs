@@ -7866,7 +7866,7 @@ impl AddBotModal {
         for (ix, (mode, desc)) in [
             (
                 RoomMode::Pipeline,
-                "정해진 순서로 한 봇씩 턴을 넘기며 최대 6홉 안에서 마칩니다.",
+                "봇끼리 턴을 넘깁니다. 전달 횟수가 방의 한도를 넘으면 멈춥니다.",
             ),
             (
                 RoomMode::Standup,
@@ -8373,17 +8373,9 @@ impl AddBotModal {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .justify_between()
+                    .justify_end()
                     .gap(px(space::S2U))
                     .pt(px(space::S2U))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(180.0))
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg4))
-                            .child("순환 방지를 위해 최대 6홉 또는 1회 순회 후 자동 멈춥니다"),
-                    )
                     .child(
                         div()
                             .id("add-room-submit")

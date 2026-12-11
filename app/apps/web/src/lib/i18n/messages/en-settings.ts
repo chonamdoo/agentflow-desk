@@ -115,17 +115,10 @@ export const enSettings = {
   "settings.updates.label": "Updates",
   "settings.updates.off": "Off",
   "settings.updates.notify": "Notify me",
-  "settings.updates.auto": "Install automatically",
-  "settings.updates.npmOff": "Never asks the npm registry for new versions.",
-  "settings.updates.npmNotify":
-    "Asks the npm registry for the latest version on start and every 6 hours (nothing else is sent) and offers a one-click update.",
-  "settings.updates.npmAuto":
-    "Also downloads new versions in the background; they start the next time you open AgentFlow.",
-  "settings.updates.desktopOff": "Never asks GitHub Releases for new versions.",
-  "settings.updates.desktopNotify":
-    "Asks GitHub Releases for the latest version on start and every 6 hours (nothing else is sent) and offers a one-click update.",
-  "settings.updates.desktopAuto":
-    "Also downloads new versions in the background; they install when you quit AgentFlow.",
+  "settings.updates.auto": "Check for updates",
+  "settings.updates.offHelp": "Turns off update checks.",
+  "settings.updates.checkHelp":
+    "Use Check now to look for a new version in the configured update feed.",
   "settings.notifications.title": "Notifications",
   "settings.notifications.desc": "How AgentFlow tells you something is waiting.",
   "settings.notifications.toasts": "Toasts",
@@ -136,7 +129,7 @@ export const enSettings = {
     "For toasts and desktop notifications. Approvals and questions always notify; everything still lands in the inbox.",
   "settings.notifications.catNeedsYou": "Needs you",
   "settings.notifications.catNeedsYouHelp":
-    "PRs only a person can merge, factory decisions it flagged for you, conflicts, budget alerts.",
+    "PRs only a person can merge, factory decisions it flagged for you, and conflicts.",
   "settings.notifications.catFailure": "Failures",
   "settings.notifications.catFailureHelp":
     "Your sessions' failed runs, a paused factory loop, a regression, a worktree that couldn't be removed.",

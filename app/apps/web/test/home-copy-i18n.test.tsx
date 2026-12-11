@@ -119,7 +119,11 @@ describe("G-29: Home empty-state and capability-aware suggestions", () => {
     });
     const first = renderWithClient(<HomePage />, unavailableClient, { withRouter: true });
 
-    expect(await screen.findByText(MESSAGES.en["home.subtitle"])).toBeTruthy();
+    expect(
+      await screen.findByText(
+        "Ask about project progress, unfinished work, and recent run results.",
+      ),
+    ).toBeTruthy();
     expect(screen.getByRole("button", { name: MESSAGES.en["home.suggestion1"] })).toBeTruthy();
     expect(screen.getByRole("button", { name: MESSAGES.en["home.suggestion2"] })).toBeTruthy();
     expect(screen.getByRole("button", { name: MESSAGES.en["home.suggestion3"] })).toBeTruthy();

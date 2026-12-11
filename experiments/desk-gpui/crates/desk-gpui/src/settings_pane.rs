@@ -3038,7 +3038,7 @@ impl SettingsPane {
                     ))
                     .child(Self::render_pill_button(
                         "settings-upd-mode-auto",
-                        "자동 설치",
+                        "버전 확인",
                         update_mode == UpdateMode::Auto,
                         palette,
                         |this, _, cx| {
@@ -4753,7 +4753,7 @@ impl SettingsPane {
         {
             UpdateMode::Off => "끄기",
             UpdateMode::Notify => "알림",
-            UpdateMode::Auto => "자동 설치",
+            UpdateMode::Auto => "버전 확인",
         };
         let upd_source_label = match self.updates.as_ref().and_then(|u| u.source.as_deref()) {
             Some("desktop") => "데스크톱 앱",
@@ -4770,7 +4770,7 @@ impl SettingsPane {
             format!("모드: {upd_mode_label} · 출처: {upd_source_label} · 확인 안내: {err}")
         } else if avail {
             format!(
-                "새 버전({})을 설치할 수 있습니다. (모드: {upd_mode_label} · 출처: {upd_source_label})",
+                "새 버전({})이 있습니다. (모드: {upd_mode_label} · 출처: {upd_source_label})",
                 self.updates
                     .as_ref()
                     .and_then(|u| u.latest.as_deref())
@@ -4783,17 +4783,15 @@ impl SettingsPane {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            format!(
-                "최신 상태입니다. (모드: {upd_mode_label} · 출처: {upd_source_label} · 확인: {checked_at})"
-            )
+            format!("모드: {upd_mode_label} · 출처: {upd_source_label} · 마지막 확인: {checked_at}")
         } else {
-            format!("최신 상태입니다. (모드: {upd_mode_label} · 출처: {upd_source_label})")
+            format!("모드: {upd_mode_label} · 출처: {upd_source_label} · 확인 기록 없음")
         };
 
         let mut upd_card = Self::render_section_card(
             palette,
             "AgentFlow Desk 업데이트 · 정보",
-            Some("실행 중인 서버 버전, 릴리스 노트 조회 및 업데이트·재시작·롤백을 관리합니다."),
+            Some("실행 중인 서버 버전과 릴리스 노트를 확인합니다."),
         );
         upd_card = upd_card.child(Self::render_setting_row(
             palette,
@@ -6559,6 +6557,7 @@ mod tests {
             "상태 뿌리",
             "루트 디렉터리",
             "글로벌 킬 스위치",
+            "자동 설치",
             "원격 HTTPS 엔드포인트",
             "당신",
             "AI 제공자",
@@ -6571,6 +6570,7 @@ mod tests {
         for required in [
             "AgentFlow 데이터 폴더",
             "저장 폴더 경로",
+            "버전 확인",
             "자동 작업 전체 정지",
             "허용된 외부 모델 주소(HTTPS)",
             "자동 · 워크스페이스 편집 (기본 권장)",
