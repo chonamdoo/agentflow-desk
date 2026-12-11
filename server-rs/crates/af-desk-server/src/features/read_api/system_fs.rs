@@ -30,7 +30,7 @@ use crate::setup_status::{SetupProbeEnv, find_executable};
 
 const MAX_DIR_ENTRIES: usize = 2_000;
 const MAX_CONFIG_READ_BYTES: u64 = 2 * 1024 * 1024;
-const FORBIDDEN_READ_CONFIG_DIR_SEGMENTS: &[&str] = &[".agent-flow", ".ssh", ".aws"];
+const FORBIDDEN_READ_CONFIG_DIR_SEGMENTS: &[&str] = &[".git", ".agent-flow", ".ssh", ".aws"];
 
 pub(crate) fn resolve_path_for_guard(path: &Path) -> Option<PathBuf> {
     let abs = if path.is_absolute() {
@@ -98,9 +98,7 @@ pub(crate) fn is_forbidden_read_config_target(
     if let Ok(canon_rel) = resolved_target.strip_prefix(&canon_base) {
         return is_forbidden_config_relative_path(canon_rel);
     }
-    resolved_target
-        .file_name()
-        .is_some_and(|name| is_forbidden_config_relative_path(Path::new(name)))
+    is_forbidden_config_relative_path(&resolved_target)
 }
 
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {

@@ -1721,9 +1721,7 @@ fn is_forbidden_read_resolved_target(resolved: &Path, data_dir: &Path) -> bool {
     {
         return true;
     }
-    resolved
-        .file_name()
-        .is_some_and(|name| is_forbidden_config_relative_path(Path::new(name)))
+    is_forbidden_config_relative_path(resolved)
 }
 
 fn ensure_non_symlink_dir(dir: &Path) -> Result<(), String> {
