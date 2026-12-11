@@ -439,6 +439,8 @@ pub async fn handle(
                         }
                     };
                     let patch_id = id.clone();
+                    let owner_data_dir = crate::oncall_repro::is_owner_approval_actor(ctx.actor)
+                        .then(|| ctx.data_dir.to_path_buf());
                     let invalidate_probe = api_key.is_some()
                         || body.get("enabled").is_some()
                         || body.get("endpointUrl").is_some();
@@ -481,9 +483,14 @@ pub async fn handle(
                                         ));
                                     }
                                 };
-                            let res =
-                                run_db(ctx.db, move |db| db.update_provider_account(&id, &body))
-                                    .await;
+                            let res = run_db(ctx.db, move |db| {
+                                db.update_provider_account_for_actor(
+                                    &id,
+                                    &body,
+                                    owner_data_dir.as_deref(),
+                                )
+                            })
+                            .await;
                             return Some(match res {
                                 Ok(acc) => {
                                     if invalidate_probe {
@@ -515,8 +522,10 @@ pub async fn handle(
                             });
                         }
                     }
-                    let res =
-                        run_db(ctx.db, move |db| db.update_provider_account(&id, &body)).await;
+                    let res = run_db(ctx.db, move |db| {
+                        db.update_provider_account_for_actor(&id, &body, owner_data_dir.as_deref())
+                    })
+                    .await;
                     return Some(match res {
                         Ok(acc) => {
                             if invalidate_probe {
@@ -846,8 +855,10 @@ pub async fn handle(
                 };
                 let data_dir = ctx.data_dir.to_path_buf();
                 let pid = id.clone();
+                let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
                 let res = run_db(ctx.db, move |db| {
-                    let disabled = db.toggle_provider_disabled(&data_dir, &pid, enabled)?;
+                    let disabled =
+                        db.toggle_provider_disabled_for_actor(&data_dir, &pid, enabled, is_owner)?;
                     Ok((pid, enabled, disabled))
                 })
                 .await;
