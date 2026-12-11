@@ -22,7 +22,7 @@ export function SetupFixDialog({
   check,
   onClose,
 }: {
-  check: SetupCheck | null;
+  check: Pick<SetupCheck, "label" | "fix"> | null;
   onClose: () => void;
 }) {
   const { t } = useI18n();

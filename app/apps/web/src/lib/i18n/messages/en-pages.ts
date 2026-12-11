@@ -360,6 +360,7 @@ export const enPages = {
   "setup.details": "Troubleshooting details",
   "setup.readyToast": "{label} is ready",
   "setup.recheckError": "Couldn't re-check",
+  "setup.loginCommandError": "Couldn't get the sign-in command",
   "setup.providerTag": "provider",
   "setup.subscriptionCliTag": "subscription CLI",
   "setup.verifyOnSessionStart": "Checked on session start",

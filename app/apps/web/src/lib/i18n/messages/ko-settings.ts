@@ -59,8 +59,10 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.general.automationsHelp":
     "전체 마스터 스위치입니다. 각 자동화는 개별적으로 활성화하기 전까지 꺼져 있습니다.",
   "settings.general.killSwitch": "자동 작업 정지",
-  "settings.general.killSwitchUnknownHelp": "현재 정지 설정을 확인할 수 없어요. 정지는 요청할 수 있어요.",
-  "settings.general.killSwitchOnHelp": "모든 프로젝트의 자동 작업 정지 설정이 켜졌어요. 실행 중인 작업의 상태는 따로 확인하세요.",
+  "settings.general.killSwitchUnknownHelp":
+    "현재 정지 설정을 확인할 수 없어요. 정지는 요청할 수 있어요.",
+  "settings.general.killSwitchOnHelp":
+    "모든 프로젝트의 자동 작업 정지 설정이 켜졌어요. 실행 중인 작업의 상태는 따로 확인하세요.",
   "settings.general.killSwitchOffHelp": "모든 프로젝트의 자동 작업 정지를 요청해요.",
   "settings.general.worktreesTitle": "워크트리",
   "settings.general.worktreesDesc":

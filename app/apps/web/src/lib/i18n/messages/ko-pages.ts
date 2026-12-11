@@ -366,6 +366,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "setup.details": "문제 해결 정보",
   "setup.readyToast": "{label} 준비 완료",
   "setup.recheckError": "다시 확인하지 못했습니다",
+  "setup.loginCommandError": "로그인 명령을 가져오지 못했습니다",
   "setup.providerTag": "프로바이더",
   "setup.subscriptionCliTag": "구독 CLI",
   "setup.verifyOnSessionStart": "세션 시작 시 확인",

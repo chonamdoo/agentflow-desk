@@ -1,4 +1,4 @@
-import type { ItemOf, SetupCheck } from "@codeden/contracts";
+import { type ItemOf, LoginToolId, type SetupCheck } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -13,6 +13,7 @@ import {
   RotateCcw,
 } from "lucide-react";
 import { useState } from "react";
+import { toast } from "sonner";
 import { SetupFixDialog } from "@/components/setup/fix-dialog";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
@@ -129,26 +130,37 @@ export function NoticeCard({ item }: { item: ItemOf<"notice"> }) {
 }
 
 function SignInButton({ sessionId }: { sessionId: string }) {
+  const client = useClient();
   const { t } = useI18n();
-  const provider = useSession(sessionId)?.provider;
+  const tool = LoginToolId.safeParse(useSession(sessionId)?.provider);
   const { data } = useSetupStatus();
   const recheck = useRecheckSetup();
-  const [fixing, setFixing] = useState<SetupCheck | null>(null);
-  const check = data?.checks.find((c) => c.id === provider && c.fix?.kind === "login");
+  const [fixing, setFixing] = useState<Pick<SetupCheck, "label" | "fix"> | null>(null);
+  const check = tool.success ? data?.checks.find((c) => c.id === tool.data) : undefined;
+  const loginCommand = useMutation({
+    mutationFn: (id: LoginToolId) => client.loginCommand(id),
+    onSuccess: (res) =>
+      setFixing({ label: check?.label ?? res.tool, fix: { kind: "login", command: res.command } }),
+    onError: (e) =>
+      toast.error(t("setup.loginCommandError"), { description: (e as Error).message }),
+  });
+  if (!tool.success) return null;
+  const signIn = () => {
+    if (check?.fix?.kind === "login") setFixing(check);
+    else loginCommand.mutate(tool.data);
+  };
+  const close = () => {
+    setFixing(null);
+    recheck.mutate(undefined, {
+      onError: (e) => toast.error(t("setup.recheckError"), { description: (e as Error).message }),
+    });
+  };
   return (
     <>
-      {check && (
-        <Button size="xs" variant="outline" onClick={() => setFixing(check)}>
-          <LogIn /> {t("setup.fix.login")}
-        </Button>
-      )}
-      <SetupFixDialog
-        check={fixing}
-        onClose={() => {
-          setFixing(null);
-          recheck.mutate();
-        }}
-      />
+      <Button size="xs" variant="outline" onClick={signIn} disabled={loginCommand.isPending}>
+        <LogIn /> {t("setup.fix.login")}
+      </Button>
+      <SetupFixDialog check={fixing} onClose={close} />
     </>
   );
 }

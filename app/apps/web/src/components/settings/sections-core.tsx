@@ -39,11 +39,19 @@ function GlobalStopSettingRow() {
     <SettingRow
       label={t("settings.general.killSwitch")}
       help={t(
-        !state ? "settings.general.killSwitchUnknownHelp" :
-          state.killSwitch ? "settings.general.killSwitchOnHelp" : "settings.general.killSwitchOffHelp",
+        !state
+          ? "settings.general.killSwitchUnknownHelp"
+          : state.killSwitch
+            ? "settings.general.killSwitchOnHelp"
+            : "settings.general.killSwitchOffHelp",
       )}
     >
-      <KillSwitchButton scope="global" on={state?.killSwitch === true} revision={state?.killSwitchRevision} size="xs" />
+      <KillSwitchButton
+        scope="global"
+        on={state?.killSwitch === true}
+        revision={state?.killSwitchRevision}
+        size="xs"
+      />
     </SettingRow>
   );
 }
