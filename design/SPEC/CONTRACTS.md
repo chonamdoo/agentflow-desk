@@ -744,6 +744,12 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
   - **Desk 봇 `estop` (§26.3):** `desk_flags.estop = 1`이면 공장 루프는 문지기에서 즉시 종료해 새 `af`·`gh` 호출을 0건으로 막되, 진행 중인 코딩 `af` run에 `af abort`를 보내지 않는다(§26.3 코딩 `af` 비침범 유지).
   - **전역·프로젝트 `kill switch`:** `HostMode::Normal`이고 `estop == false`일 때 사람이 켠 `kill switch`는 포트 호출 직전마다 메모리·DB 플래그를 다시 확인해 공장 루프의 새 `af start`·`af publish`를 0건으로 막고, PR이 아직 없는 미종결 빌드에만 `af abort --run <run> --cause user`를 보낸다(PR이 이미 열린 항목은 유지; 붙이기 루프 §7.3의 읽기 전용 board 관측은 계속된다).
   - **코어 `af hold` (§16.2, §17) 및 중단 절차 (§2.3, §6):** 공장 루프는 코어의 표지·commit gate·조정·보류 이행 의무를 바꾸지 않는다. 코어 보류 중 `af start`는 코어가 `2 (on_hold)`로 거절한다.
+- **시작 보류 사유 (`startThrottle`, ADR-0035 §5.3, #708).** 공장 루프는 비용을 봐야 하는 pass(진행 중 항목 예산 또는 유효한 일일 예산이 있을 때)에서 오늘 비용(`af cost --since <오늘 시작>`)이 `Unknown`이거나 그 호출이 실패하면 새 `af start`를 내지 않고, 일일 예산 정지 판정도 건너뛴다. 이 동작은 그대로 두고, 이유를 공장 상태 응답에 보인다.
+  - **필드.** `GET /api/projects/:id/factory` 응답에 `startThrottle`을 둔다. 값은 `null` 또는 `{"reason": "cost_unknown" | "cost_read_failed", "detail": <문자열 | null>}`이다. `cost_unknown`은 `af cost`의 합계가 `null`일 때이고 `detail`은 그 사유(예: `usd_missing`)다. `cost_read_failed`는 `af cost` 호출이나 해석이 실패했을 때이고 `detail`은 오류 문구다. 사유 집합은 닫혀 있다.
+  - **갱신.** 그 pass의 시작 보류 판정과 같은 값에서 만든다. 보류한 pass 끝에 저장하고, 보류하지 않은 pass(비용을 보지 않은 pass 포함) 끝에 `null`로 지운다. 저장 위치는 `lastError`와 같은 공장 루프 상태이고, 새 표나 열을 만들지 않는다(§9).
+  - **읽기 전용.** 이 필드는 시작 보류, 일일 예산 정지 판정, `pausedReason`, `lastError`, INBOX를 바꾸지 않는다. 비용이 `Unknown`이면 `spendToday`는 갱신되지 않으므로, `startThrottle`이 있을 때 클라이언트는 `spendToday`를 확인된 값으로 보이지 않는다.
+  - **화면.** 웹과 Mac 공장 화면은 `startThrottle`이 있으면 "비용을 확인하지 못해 새 실행 시작을 멈춤"과 `reason`, `detail`을 보인다. 모바일은 공장 화면이 없어 범위 밖이다.
+  - **부류.** 비용 미확인 보류와 이 표시는 Desk 일일 예산 집계의 일부라 삭제 가능한 하네스(Class B)다.
 - **공장 장부는 사본이 아니다 (§20.2 해석).** 서버 DB(`<home>/agentflow.db`)의 `factory_items`, `factory_loops`, `factory_item_events`, `factory_review_gate_reports`(마이그레이션 `20261205120000_factory_loop_rs`)는 코딩 run 상태·승인 답·완료의 사본이 아니라 공장의 접수·게이트 검사·감사 장부다. run에 달린 판단(`desired`, `waiting.kind`, `prs[]`, `card_state`)은 pass마다 `af status --board`에서 새로 읽고 DB 행만으로 `af` 호출을 정당화하지 않으며, 공장 표를 전부 지우고 다시 띄워도 이슈 재접수와 board의 동일 `origin`(`issue:<번호>`) 매칭으로 중복 없이 이어 간다(T6b). §9의 서버 DB 열 이름 금지 규칙은 그대로 유지한다.
 - **부류 경계 (`ADR-0002` §2.3).** 항목 상태 기계와 불변식(I1–I6), 문지기(`boot-hold`·`estop`·`kill switch`), 예산·크기·보호 경로·신뢰 작성자 가드의 존재, `request_id` 선기록, 토큰 비접촉 `GithubPort`는 영구 코어(Class A)다. 30초 폴링 pass, `GhCli` 출력 해석, 키워드 유형 분류, Desk 일일 예산 집계는 삭제 가능한 하네스(Class B)다.
 
@@ -1556,7 +1562,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - **사유(닫힌 집합).** `not_built`, `unsupported_platform`은 501, `missing_dependency`, `disabled`는 503이다. 클라이언트는 상태 코드가 아니라 `code`로 가른다.
 - **알림.** `GET /api/snapshot`의 `"capabilities":{"schema":1,"items":{"<id>":{"state":"available"}|{"state":"unavailable","reason":…}}}`. 거절과 알림은 같은 상태 값을 읽는다. `features`는 사용자 설정값이므로 그대로 둔다.
 - **클라이언트 규칙.** `items`에 id가 없거나 `schema`를 모르면 "없음"으로 본다.
-- **ADR-0035 §5 UI 숨김 표지(알림 전용, 기본 `disabled`, `routes: []`).** 연결·실행기가 완성되기 전까지 클라이언트(웹·GPUI·모바일)가 화면에서 가리는 데 쓰는 표지 11종을 `CapabilityId`에 둔다(ADR-0027 `NotBuilt == 0` 래칫 준수): `bots.workflow_handoff_steps`, `bots.workflow_triggers_skills`, `bots.routine_run_once_on_wake`, `automations.extended_guards`, `af.stage_models`, `af.parallel_review`, `af.effort_max`, `af.unverified_start_models`, `sessions.pr_feedback`, `settings.utility_model`, `channels.webhook_bot_wake`. 서버 라우트 동작과 저장 값은 바꾸지 않으며, `bots.routine_run_once_on_wake`가 꺼진 상태에서 웹 새 루틴 편집기의 기본 누락 실행 정책은 `"skip"`이다(기존 저장 루틴의 `"run_once_on_wake"` 값은 보존·유지).
+- **ADR-0035 §5 UI 숨김 표지(알림 전용, 기본 `disabled`, `routes: []`).** 연결·실행기가 완성되기 전까지 클라이언트(웹·GPUI·모바일)가 화면에서 가리는 데 쓰는 표지 11종을 `CapabilityId`에 둔다(ADR-0027 `NotBuilt == 0` 래칫 준수): `bots.workflow_handoff_steps`, `bots.workflow_triggers_skills`, `bots.routine_run_once_on_wake`, `automations.extended_guards`, `af.stage_models`, `af.parallel_review`, `af.effort_max`, `af.unverified_start_models`, `sessions.pr_feedback`, `settings.utility_model`, `channels.webhook_bot_wake`. 서버 라우트 동작과 저장 값은 바꾸지 않으며, `bots.routine_run_once_on_wake`가 꺼진 상태에서 웹 새 루틴 편집기의 기본 누락 실행 정책은 `"skip"`이다(기존 저장 루틴의 `"run_once_on_wake"` 값은 보존·유지). `af.unverified_start_models`는 #708(ADR-0035 §5.3) 뒤로 codex 관리 모드 모델 선택만 가린다. claude 모델 선택지는 이 표지와 무관하게 서버 조회 목록을 보인다(§30.7). 이 표지는 코어가 codex 관리 모드 워커의 비용을 관측하고(코어 §16.2 변경), 서버가 §30.7의 `managed_cost_unobserved` 거부를 거두고, 그 경로의 효과 여정이 통과한 뒤에만 `available`이 된다. 그 전에는 `disabled`다.
 
 ---
 
@@ -1644,9 +1650,30 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - **보호 경로.** 이름이 `.git`, `.agent-flow`인 경로 구성요소의 아래와 자격 증명 디렉터리(`.ssh`, `.aws`, 프로바이더 로그인 디렉터리)다. 판정은 `..`과 심볼릭 링크를 해소한 경로로 한다. 쓰기 대상이 보호 경로인 실행 시작 요청은 `protected_path`로 거부한다. 설정 파일 쓰기 API(`PUT /api/agent-config/file`, `DELETE /api/agent-config/file`, `PUT /api/files`)는 보호 경로를 기존 코드 `forbidden_file`(403)로 거부하고 파일·백업을 만들거나 바꾸지 않는다(`DELETE /api/agent-config/file`도 같은 쓰기 판정을 따른다). 단, `agent-config`가 지정 루트의 지정 설정 파일(`agentflow` 루트의 `.agent-flow/INSTRUCTIONS.md` 등, `home`·`claude`·`codex`·`auto_memory` 루트의 기존 편집 대상)을 쓰는 것은 허용하며, 이 허용 예외 판정은 정책 모듈 한 곳(`af-protocol`)에만 둔다(호출 쪽에 별도 예외 매개변수를 두지 않는다). `.git`·`.ssh`·`.aws`·프로바이더 로그인 토큰과 자격 증명 파일은 어느 루트에서도 계속 금지한다. 설정 파일 읽기 경로(`GET /api/files`, `GET /api/agent-config/file`, `POST /api/agent-config/diff`)도 `..`과 심볼릭 링크를 해소한 전체 경로에서 `.git`·`.agent-flow`·`.ssh`·`.aws`와 자격 증명 파일 읽기를 `403 forbidden_file`로 거부하되(`root=agentflow`의 비심볼릭 `INSTRUCTIONS.md` 예외는 쓰기와 동일하게 유지하며 상위 경로가 `.git`·`.ssh`·`.aws`인 경우는 거부), 로그인 디렉터리 안 프로젝트의 일반 설정 파일 읽기는 자격 증명 파일 외 기존 규칙을 유지한다(`#677` R1·R3). 산출물 읽기(`GET /api/artifacts`)의 상위 경로 탈출(`..`)은 기존 `400 invalid_path`를 유지한다(`#677` R2). 원격 범위에서 `/api/agent-config`와 `/api/sessions/:id/agent-config/loaded`는 모바일 범위(`cds_`, `is_cds_denied_path`)에서 전면 차단하고, SSH 연결(`is_ssh_attach_denied_path`)은 GPUI 원격 설정 편집을 위해 허용을 유지한다(`#677` R4).
 - **자동화.** 자동화 실행은 실행 지점이다. 수동 실행(`run`)과 일정·이벤트 실행 모두 §30.2의 판정을 거치고, 요청 모델을 §30.4대로 해석해 프로바이더에 넘긴다. 무인 실행이므로 §30.5의 무인 층을 적용한다.
 
+
+### 30.7 `af start` 모델 선택 (ADR-0035 §5.3, #708)
+
+이 절은 화면의 `POST /api/af/start`가 모델을 고른 요청을 `af start` 인자로 바꾸는 규칙이다. 클라이언트(웹·Mac)는 모델 목록을 손으로 들고 있지 않고, 서버의 실행 중 조회 결과(`GET /api/snapshot`의 `runner.providers[].models`)를 그대로 보인다. 요청 본문은 지금 필드(`provider`, `model`, `effort`, `managed`)를 그대로 쓴다.
+
+1. **변환.** `model`이 비었거나 `default`이면 `--model`을 붙이지 않는다(`af`의 pin이 정한다). 그 밖이면 서버가 앞의 `worker=`를 한 번 떼어 이름을 얻는다. 서버 조회 목록에서 같은 `provider`·같은 `id`의 항목에 `resolvedId`가 있으면 그 값을 이름으로 쓴다. 그다음 `--model worker=<provider>:<이름>`과 `--managed`를 만든다. `effort`는 지금처럼 `--effort worker=<level>`이다.
+2. **형식 검사.** 서버 한 곳의 함수 하나가 코어 고정 판(`deploy/vm/versions.env`의 `AF_CORE_SHA`)의 `af:crates/af-cli/src/start.rs` `<provider>:<이름>` 규칙과 같게 검사한다: 3–128자, 첫 글자 영숫자, `[A-Za-z0-9._-]`만 허용, `-`와 숫자 포함, 별칭 아님, 비밀 모양 아님. `worker=` 말고 다른 역할(`<역할>=`)이 붙었거나, 이름에 `:`가 있거나, `provider`가 없거나, 검사에 걸리면 `af start`를 부르지 않고 HTTP 400 `invalid_request`로 거부한다. 코어 고정 판이 바뀌면 같은 PR에서 이 함수와 동기화 시험을 함께 고친다.
+3. **codex 거부.** `provider == "codex"`이고 `model`이 있으면(`default` 제외) `af start`를 부르지 않고 HTTP 409 `managed_cost_unobserved`로 거부한다. 코어의 codex 관리 모드 워커는 비용을 관측하지 않아(`usd: null`) 예산이 있는 프로젝트에서 공장의 새 시작을 멈추게 하기 때문이다(§7.7 "시작 보류 사유"). 모델 없이 `codex`로 시작하는 요청은 지금처럼 받는다.
+4. **순서와 층.** 형식 검사(400) → §30.2 판정 → codex 거부(409) → `af start` 순이다. 형식 검사와 codex 거부는 §30.2의 정책 판정이 아니라 `af start` 입력 범위의 검사다. 정책 함수의 입력과 결과를 바꾸지 않는다. 소유자 허용 목록(§30.4 `model_not_allowed`)은 지금처럼 요청한 `provider`·`model`로 따로 판정한다(`policy_shadow.rs` `enforce_af_start_policy`). `resolvedId`로 바꾸는 것은 프로바이더가 그 `id`로 보고한 같은 모델을 쓰는 것이라 §30.4의 "대체 금지"에 닿지 않는다.
+5. **목록 상태.** 조회가 진행 중이거나 실패해도 서버는 마지막 정상 목록을 그대로 둔다. 클라이언트는 손으로 쓴 대체 목록을 쓰지 않는다. 받은 목록이 비면 `default`만 보이고 "모델 목록을 받지 못함" 상태를 보인다. 스냅숏에 조회 상태 필드가 없으면 1단계에서 더하고 이 항목을 고친다.
+6. **관리 모드 표시.** 모델을 고르면 `managed`가 켜지고, 워커는 host 세션이 아니라 제어기가 띄운다. 클라이언트는 모델을 고른 동안 이 사실을 화면에 보인다(ADR-0035 §5.2).
+7. **비용.** 관리 모드 claude 워커의 비용은 CLI 보고값이고, 보고가 없으면 `null`이다. 화면은 `null`을 0으로 보이지 않는다.
+
 ---
 
 ## 변경 기록
+
+### 2026-12-11, 설계 변경 (`af start` 모델 선택 — claude 연결·codex 숨김 유지, 공장 시작 보류 사유 표시, ADR-0035 §5.3, 소유자 결정 E·D, #708)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§30.7`("`af start` 모델 선택")을 신설했다. 서버가 조회 목록의 모델을 `--model worker=<provider>:<이름>`과 `--managed`로 바꾸고(`resolvedId` 우선), 코어 고정 판과 같은 형식 검사를 서버 한 곳에서 하며, 어긋나면 `400 invalid_request`로 거부한다. codex 모델 지정 요청은 `409 managed_cost_unobserved`로 거부한다. 클라이언트 손 목록을 없애고 관리 모드를 화면에 보인다 | 코어는 `--managed`의 `<provider>:<이름>`을 형식만 보고 받지만, 화면은 `worker=<이름>`으로 보내 손 목록에 든 모델만 고를 수 있었다. codex 관리 모드 워커는 비용이 항상 `null`이라 예산 있는 공장을 멈추게 한다(#708 결정 E). 형식 변환과 codex 거부는 `effective_policy` 밖의 `af start` 입력 범위 검사라 `policy_model` 무변경 | `af-desk-server`(`features/af_cli/cli.rs`), `app/apps/web`(`components/af/af-start-dialog.tsx`), `experiments/desk-gpui`(`af_start_modal.rs`, `desk-protocol`) |
+| 2 | `§7.7`에 "시작 보류 사유(`startThrottle`)"를 더했다. `GET /api/projects/:id/factory`에 `null` 또는 `{"reason": "cost_unknown" \| "cost_read_failed", "detail"}`을 싣고, 웹·Mac 공장 화면이 이를 보인다 | 비용 미확인으로 새 시작을 멈춘 이유가 `lastError`에만 남고 화면에 나오지 않았다(#708 결정 D). 이미 있는 보류를 읽기 전용으로 보일 뿐이라 `factory_loop_model` 무변경 | `af-desk-server`(`factory/loop_task.rs`, `factory/mod.rs`), `app/packages/contracts`(`factory-api.ts`), `app/apps/web`, `experiments/desk-gpui` |
+| 3 | `§28`에서 `af.unverified_start_models`의 뜻을 "codex 관리 모드 모델 선택 숨김"으로 좁히고, `available`이 되는 조건을 적었다 | claude는 연결되므로 이 표지로 가릴 것이 codex 관리 모드만 남는다(#708 결정 E). 표지 id는 세 클라이언트가 이미 쓰므로 바꾸지 않는다 | `af-protocol`, `app/apps/web`, `experiments/desk-gpui`, `docs/qa/desk-feature-map.md` |
 
 ### 2026-12-11, 설계 변경 (설정 파일 읽기 API 보호 경로 — `.git` 읽기 차단·산출물 `..` 유지·로그인 디렉터리 프로젝트 읽기·모바일 `/api/agent-config` 차단, 소유자 결정 R1–R4, #677)
 

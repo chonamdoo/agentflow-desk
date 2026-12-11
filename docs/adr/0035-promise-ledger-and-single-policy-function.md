@@ -217,16 +217,32 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 |---|---|
 | "이 프로젝트" 자동화가 첫 프로젝트에서 실행됨 | 연결 |
 | 명령 팔레트의 "전체 봇 멈춤"이 화면 이동만 함 | 연결 — `stop_decision`의 입력을 바꾸는 한 경로로 |
-| 모델 선택이 관리 모드를 말없이 켬 | 연결 — 화면에 표시 |
+| 모델 선택이 관리 모드를 말없이 켬 | 연결 — 화면에 표시. 확인함: 웹(`af-start-dialog.tsx:508-511`)과 Mac(`af_start_modal.rs:548-580`)은 모델을 고를 때만 `managed`를 켜고, 이를 알리는 화면 문구는 없다. #708 2·3단계에서 모델 연결과 함께 닫는다(§5.3) |
 | 홈 화면 문구, 방 배너의 시간·횟수 문구, "읽기 전용 기본값", 예산 알림 문구, "자동 설치" 문구 | 문구 수정 — 근거 없는 문구를 뺀다. 한도 숫자는 서버 상수에서 읽는다 |
 | 방 참여자 상한이 조용히 6으로 잘림 | 연결 — 초과는 거부하고 이유를 보여 준다 |
 | `providers.autoSwitchOnLimit` 최상위 키 | 보류 |
 | 워크플로 실행 등급, 웹훅으로 봇 깨우기 | 숨김 |
-| `af start`가 거부하는 모델 선택지 | 숨김 |
+| `af start`가 거부하는 모델 선택지 | claude: 연결 — 서버 조회 목록을 그대로 보이고, 서버가 `--model worker=claude:<이름>`과 `--managed`로 넘긴다. codex: 숨김 유지 — 사유는 "codex 관리 모드 비용 미관측" 하나다(2026-12-10 소유자 결정 E, [#708](https://github.com/chonamdoo/agentflow-desk/issues/708), §5.3) |
 | 웹 QA 탭의 노드 상태 고정값, 웹 장애 화면의 계약 불일치 | QA 감사 결과와 함께 판정(§9) |
 | 모바일: QA 승인자 기록, MCP 토글 403, iOS "범위를 좁혀 승인", Android 푸시 표시 | 차례로 연결, 숨김, 숨김, 표시 수정 |
 | Mac 앱: 능력 배너가 실패 시 열림 | 연결 — 모르면 닫는다(ADR-0027) |
 | 스킬: 지침 포인터에 "불러옴" 기록, 자동 주입을 끄는 화면 없음 | 기록 이름 수정, 판정 보류 |
+
+### 5.3 `af start` 모델 선택 개정 (2026-12-10, 소유자 결정 E·D, [#708](https://github.com/chonamdoo/agentflow-desk/issues/708))
+
+§5.2의 "`af start`가 거부하는 모델 선택지" 줄을 숨김에서 "claude 연결, codex 숨김 유지"로 바꿨다. 소유자 결정 3("숨김만")은 이 한 줄에서만 바뀐다. 계약은 `CONTRACTS.md` §7.7("시작 보류 사유"), §28(`af.unverified_start_models`), §30.7("`af start` 모델 선택")에 있다.
+
+- **E: claude 연결.** 모델 목록의 원본은 서버의 실행 중 조회 하나다(`model_discovery.rs:320` `warmup`, `:325` `refresh_stale_providers`). 서버는 고른 모델을 `--model worker=claude:<이름>`으로 바꾸고 `--managed`를 붙인다. 코어 고정 판은 `--managed`와 함께 온 `claude:<이름>`을 형식만 보고 받는다(#708 본문 3번에 적힌 코어 `start.rs:2131-2145`, 이 PR에서 코어를 다시 열지 않음). 웹과 Mac의 손 목록(`AF_START_ACCEPTED_MODELS`, `FALLBACK_MODELS_BY_PROVIDER`, `desk-protocol` 사본)은 2·3단계에서 지운다.
+- **codex 숨김 유지.** 관리 모드 워커의 비용은 claude일 때만 CLI 보고값(`total_cost_usd`)으로 남고, codex 관리 모드 워커는 항상 `usd: null`이다(#708 정정 댓글의 코어 `managed.rs:1568-1572`). codex 관리 모드를 열면 일일 예산이 있는 프로젝트에서 공장이 새 실행을 멈춘다. 그래서 codex는 모델 하나하나가 아니라 프로바이더 단위로 숨기고, 숨김 사유를 이 하나로 적는다. 서버도 codex 모델을 지정한 시작 요청을 거부한다.
+- **D: 보류 사유 표시.** 공장 루프는 오늘 비용이 `Unknown`이거나 비용을 읽지 못하면 새 실행을 시작하지 않는다(`loop_task.rs:1836-1848` `cost_unverified_throttle`, `:1943` `start_throttled`). 이 이유는 지금 `lastError` 문자열(`cost_unknown: <사유>`, `:1839`)에만 남는다. 공장 화면은 이 값을 읽지 않고, 웹·Mac·`docs/qa/`에서 `cost_unknown`은 0건이다. 비용 미관측은 host 세션 워커에서도 생기므로(#708 댓글의 코어 `interp.rs:188`) D는 E와 무관하게 필요하다.
+- **철회한 선택지.** 코어 `pricing.json`에 가격을 더하는 안은 관리 모드 비용 경로가 가격표를 읽지 않아 효과가 없다. codex 관리 모드가 필요해지면 코어 §16.2 변경(codex 관리 모드 usage 관측과 가격표 `source` 형식)을 별도 코어 이슈로 연다.
+- **관리 모드 표시.** §5.2의 "모델 선택이 관리 모드를 말없이 켬" 줄은 E를 화면에 내는 2·3단계에서 함께 닫는다. 모델을 고르면 워커를 띄우는 주체가 host 세션에서 제어기로 바뀌므로 화면이 이를 알린다.
+- **모델 검사.** 모델은 바꾸지 않는다.
+  - `policy_model`(P1–P10)은 정지, 프로바이더 끄기, 허용 목록, 권한을 판정한다. E의 형식 변환은 판정 뒤의 `af` 인자 매핑이다. codex 거부는 `af start` 입력 범위의 검사이고, 코어가 `--effort max`를 거부하는 것과 같은 층이다. 정책 함수의 입력과 결과는 바뀌지 않는다. #676도 같은 근거로 모델을 바꾸지 않았다.
+  - `factory_loop_model`은 항목 상태 기계와 일일 예산 정지를 다룬다. D는 이미 있는 시작 보류를 읽기 전용 필드로 보일 뿐이고, 전이와 시작 판정을 바꾸지 않는다. 비용 미확인 보류 자체는 지금 모델에 없다. 보류 동작을 바꾸는 변경이 오면 그때 모델에 넣는다.
+- **단계.** 0 설계(이 절) → 1 서버 → 2 웹 → 3 Mac이고, 단계마다 PR 하나다. 수락 명령은 #708 결정 댓글의 표를 따른다.
+- `[미확인]` claude CLI가 `claude-fable-5-2`의 `total_cost_usd`를 보고하는지. 유료 호출이라 실측하지 않는다. 보고값이 없으면 비용은 `null`로 남고 D가 사유를 보인다.
+- `[미확인]` claude 조회 목록에 별칭(`opus` 등)이 `resolvedId` 없이 섞여 오는지. 1단계에서 가짜 프로바이더로 정하고, 섞여 오면 `CONTRACTS.md` §30.7의 변환 규칙을 다시 본다.
 
 ## 6. 검증 구조
 
@@ -361,6 +377,7 @@ for f in $(find tests/journeys -name '*.journey.json' ! -name 'TEMPLATE.journey.
 | 1 | 전체 정지의 범위를 넓히는 계약 변경 | 예. 전체 정지는 Desk 서버가 시작하는 모든 실행을 멈춘다. 소유자가 직접 시작한 실행도 정지 중에는 거부된다 | `CONTRACTS.md` §26.3, §30.3. 모델 `P1`(§4.3) |
 | 2 | 독립 검증의 자리 | 도구가 만든 완료 보고(§6.5)로 대신한다. 호스팅 CI 결제 복구와 `main` 보호는 나중이다 | §7의 2번 PR. 그 PR이 병합되기 전까지 "통과"를 독립으로 확인하는 장치는 없다 |
 | 3 | 기능 삭제 목록과 문서 삭제 | 숨기기까지만 한다. 코드·저장 값·문서는 지우지 않는다. 숨긴 기능은 나중에 다시 넣는다 | §5의 판정(숨김·보류), §7의 9~11번·16번·17번 이후 |
+| 4 | `af start` 모델 선택과 공장 비용 미확인 보류 (2026-12-10, [#708](https://github.com/chonamdoo/agentflow-desk/issues/708)) | E + D. claude는 서버 조회 목록을 연결하고, codex는 관리 모드 비용 미관측을 사유로 숨김을 유지한다. 공장 화면은 비용 미확인으로 새 실행을 멈춘 이유를 보인다. 결정 3은 §5.2의 한 줄에서만 바뀐다 | §5.2, §5.3, `CONTRACTS.md` §7.7, §28, §30.7 |
 
 ## 9. QA 기능과 정책
 
@@ -370,11 +387,11 @@ for f in $(find tests/journeys -name '*.journey.json' ! -name 'TEMPLATE.journey.
 
 | 정본의 규칙 | 실제 코드 | 판정 |
 |---|---|---|
-| `:1520` PASS는 필수 시험이 모두 통과하고 결속 사슬이 맞을 때만 | 승인하지 않았고 노드가 가져간 적도 없는 요청에 `{"verdict":"pass"}`만 보내도 `PASS`로 기록된다. 저장소의 시험이 이 동작을 단언한다(`af-desk-server/tests/mobile_qa_contract.rs:262-285`). 실패 여정 `x06-qa-pass-requires-lease-and-evidence`: `status 200 != 409`, 응답은 `"verdict":"PASS"`, `"leaseId":null`, `"bindingChain":null`, `"tests":[]`이고 `builtCommitSha`에는 요청한 커밋이 그대로 채워져 있다 | 연결 — 임대와 증거가 없는 보고는 거부 |
-| `:1502` 승인은 사람만, 두 번 승인은 한 번과 같다 | 승인자는 요청 본문의 문자열이고 없으면 `"local-human"`이다(`routes_batch2/automations_github_qa.rs:2443-2447`). 로그인한 세션에서 가져오지 않는다 | 연결 — 승인자는 세션에서 (P6과 같은 원칙) |
-| `:1511` QA 전용 체크아웃에서 `HEAD == commit_sha`일 때만 빌드 | 노드가 외부 실행기에 넘기는 인자에 커밋이 없다(`af-qa-node/src/executor.rs:151-169`) | 숨김 — 결속이 집행될 때까지 "원격 PR 검증" 카드를 능력 깃발로 숨긴다 |
-| `:1496` 커밋 SHA는 서버가 가진 `af` 투영에서만 | 서버는 본문의 `commitSha`를 필수로 받는다(`af-desk-db/src/write.rs:3030-3037`). 웹의 요청 본문 형식에는 그 필드가 없다(`app/packages/contracts/src/qa.ts:117-123`). 웹에서 만든 QA 요청은 400이 된다(코드를 읽어 확인, 실행은 안 함) | 연결 — 서버가 투영에서 채운다 |
-| `:1495` QA 결과는 완료·병합을 승인하지 않는다 | 계약 형식에서 `isAfRunDone`이 항상 거짓이다(`app/packages/contracts/src/qa.ts:114`). 위 시험 `:285`도 이를 단언한다 | 지켜지고 있다 |
+| `:1526` PASS는 필수 시험이 모두 통과하고 결속 사슬이 맞을 때만 | 승인하지 않았고 노드가 가져간 적도 없는 요청에 `{"verdict":"pass"}`만 보내도 `PASS`로 기록된다. 저장소의 시험이 이 동작을 단언한다(`af-desk-server/tests/mobile_qa_contract.rs:262-285`). 실패 여정 `x06-qa-pass-requires-lease-and-evidence`: `status 200 != 409`, 응답은 `"verdict":"PASS"`, `"leaseId":null`, `"bindingChain":null`, `"tests":[]`이고 `builtCommitSha`에는 요청한 커밋이 그대로 채워져 있다 | 연결 — 임대와 증거가 없는 보고는 거부 |
+| `:1508` 승인은 사람만, 두 번 승인은 한 번과 같다 | 승인자는 요청 본문의 문자열이고 없으면 `"local-human"`이다(`routes_batch2/automations_github_qa.rs:2443-2447`). 로그인한 세션에서 가져오지 않는다 | 연결 — 승인자는 세션에서 (P6과 같은 원칙) |
+| `:1517` QA 전용 체크아웃에서 `HEAD == commit_sha`일 때만 빌드 | 노드가 외부 실행기에 넘기는 인자에 커밋이 없다(`af-qa-node/src/executor.rs:151-169`) | 숨김 — 결속이 집행될 때까지 "원격 PR 검증" 카드를 능력 깃발로 숨긴다 |
+| `:1502` 커밋 SHA는 서버가 가진 `af` 투영에서만 | 서버는 본문의 `commitSha`를 필수로 받는다(`af-desk-db/src/write.rs:3030-3037`). 웹의 요청 본문 형식에는 그 필드가 없다(`app/packages/contracts/src/qa.ts:117-123`). 웹에서 만든 QA 요청은 400이 된다(코드를 읽어 확인, 실행은 안 함) | 연결 — 서버가 투영에서 채운다 |
+| `:1501` QA 결과는 완료·병합을 승인하지 않는다 | 계약 형식에서 `isAfRunDone`이 항상 거짓이다(`app/packages/contracts/src/qa.ts:114`). 위 시험 `:285`도 이를 단언한다 | 지켜지고 있다 |
 
 QA 서버 시험 파일 12개는 전부 CI 미실행 목록에 있다. QA를 다루는 여정은 `usecase/u03-pm-briefing`의 요청 생성과 승인 두 단계뿐이고, 가져가기·보고·판정을 다루는 여정은 없다.
 
