@@ -1076,7 +1076,7 @@ private fun BotThreadMessageList(
             ) { install ->
                 val attached = install.isAttached(bot.botId)
                 val busy = install.installId in mcpBusyInstallIds
-                DsCard {
+                DsCard(modifier = Modifier.testTag("mcp-row-${install.installId}")) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),

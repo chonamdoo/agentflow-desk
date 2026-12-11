@@ -63,10 +63,12 @@ final class McpReadOnlyRealServerUITests: XCTestCase {
         }
 
         let noticeText = "MCP 연결은 데스크톱에서 바꿀 수 있습니다."
+        let attachedRow = app.otherElements["mcp-row-mcp-attached"]
+        let unattachedRow = app.otherElements["mcp-row-mcp-unattached"]
         for _ in 0..<8 {
             if app.staticTexts[noticeText].exists
-                && app.staticTexts["Attached MCP"].exists
-                && app.staticTexts["Unattached MCP"].exists
+                && attachedRow.exists
+                && unattachedRow.exists
             {
                 break
             }
@@ -76,12 +78,16 @@ final class McpReadOnlyRealServerUITests: XCTestCase {
 
         XCTAssertEqual(app.switches.count, 0, "Expected 0 switches on BotThread MCP screen")
         XCTAssertTrue(app.staticTexts["연결된 MCP 도구"].exists, "Missing '연결된 MCP 도구'")
-        XCTAssertTrue(app.staticTexts["Attached MCP"].exists, "Missing 'Attached MCP'")
-        XCTAssertTrue(app.staticTexts["stdio · 미점검"].exists, "Missing 'stdio · 미점검'")
-        XCTAssertTrue(app.staticTexts["연결됨"].exists, "Missing '연결됨'")
-        XCTAssertTrue(app.staticTexts["Unattached MCP"].exists, "Missing 'Unattached MCP'")
-        XCTAssertTrue(app.staticTexts["stdio · 비활성"].exists, "Missing 'stdio · 비활성'")
-        XCTAssertTrue(app.staticTexts["연결 안 됨"].exists, "Missing '연결 안 됨'")
+        XCTAssertTrue(attachedRow.waitForExistence(timeout: 5), "Missing Attached MCP row container")
+        XCTAssertTrue(attachedRow.staticTexts["Attached MCP"].exists, "Missing 'Attached MCP' in attached row")
+        XCTAssertTrue(attachedRow.staticTexts["stdio · 미점검"].exists, "Missing 'stdio · 미점검' in attached row")
+        XCTAssertTrue(attachedRow.staticTexts["연결됨"].exists, "Missing '연결됨' in attached row")
+        XCTAssertFalse(attachedRow.staticTexts["연결 안 됨"].exists, "Attached MCP row must not show '연결 안 됨'")
+        XCTAssertTrue(unattachedRow.waitForExistence(timeout: 5), "Missing Unattached MCP row container")
+        XCTAssertTrue(unattachedRow.staticTexts["Unattached MCP"].exists, "Missing 'Unattached MCP' in unattached row")
+        XCTAssertTrue(unattachedRow.staticTexts["stdio · 비활성"].exists, "Missing 'stdio · 비활성' in unattached row")
+        XCTAssertTrue(unattachedRow.staticTexts["연결 안 됨"].exists, "Missing '연결 안 됨' in unattached row")
+        XCTAssertFalse(unattachedRow.staticTexts["연결됨"].exists, "Unattached MCP row must not show '연결됨'")
         XCTAssertTrue(app.staticTexts[noticeText].exists, "Missing desktop read-only notice")
     }
 }

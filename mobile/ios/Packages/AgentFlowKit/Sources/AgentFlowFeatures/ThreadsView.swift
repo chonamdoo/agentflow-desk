@@ -863,6 +863,8 @@ public struct BotLiveRunView: View {
                             }
                             .padding(AgentFlowSpace.u3)
                             .agentFlowCard()
+                            .accessibilityElement(children: .contain)
+                            .accessibilityIdentifier("mcp-row-\(row.id)")
                         }
                         if !showMcpToggle {
                             Text(Self.mcpReadOnlyNoticeText)

@@ -11,6 +11,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
@@ -93,13 +94,18 @@ class McpReadOnlyRealServerE2eTest {
                 SemanticsMatcher.keyIsDefined(SemanticsProperties.ToggleableState) and hasAnyAncestor(scrollMatcher)
             composeRule.onAllNodes(threadToggleableMatcher).assertCountEquals(0)
 
+            val attachedRow = hasTestTag("mcp-row-mcp-attached")
+            val unattachedRow = hasTestTag("mcp-row-mcp-unattached")
+
             composeRule.onAllNodesWithText("연결된 MCP 도구").onFirst().assertIsDisplayed()
-            composeRule.onAllNodesWithText("Attached MCP").onFirst().assertIsDisplayed()
-            composeRule.onAllNodesWithText("stdio · 미점검").onFirst().assertIsDisplayed()
-            composeRule.onAllNodesWithText("연결됨").onFirst().assertIsDisplayed()
-            composeRule.onAllNodesWithText("Unattached MCP").onFirst().assertIsDisplayed()
-            composeRule.onAllNodesWithText("stdio · 비활성").onFirst().assertIsDisplayed()
-            composeRule.onAllNodesWithText("연결 안 됨").onFirst().assertIsDisplayed()
+            composeRule.onNode(hasText("Attached MCP") and hasAnyAncestor(attachedRow), useUnmergedTree = true).assertIsDisplayed()
+            composeRule.onNode(hasText("stdio · 미점검") and hasAnyAncestor(attachedRow), useUnmergedTree = true).assertIsDisplayed()
+            composeRule.onNode(hasText("연결됨") and hasAnyAncestor(attachedRow), useUnmergedTree = true).assertIsDisplayed()
+            composeRule.onAllNodes(hasText("연결 안 됨") and hasAnyAncestor(attachedRow), useUnmergedTree = true).assertCountEquals(0)
+            composeRule.onNode(hasText("Unattached MCP") and hasAnyAncestor(unattachedRow), useUnmergedTree = true).assertIsDisplayed()
+            composeRule.onNode(hasText("stdio · 비활성") and hasAnyAncestor(unattachedRow), useUnmergedTree = true).assertIsDisplayed()
+            composeRule.onNode(hasText("연결 안 됨") and hasAnyAncestor(unattachedRow), useUnmergedTree = true).assertIsDisplayed()
+            composeRule.onAllNodes(hasText("연결됨") and hasAnyAncestor(unattachedRow), useUnmergedTree = true).assertCountEquals(0)
             composeRule.onNodeWithText(noticeText).assertIsDisplayed()
         }
     }

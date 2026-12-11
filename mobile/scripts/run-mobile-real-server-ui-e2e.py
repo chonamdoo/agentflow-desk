@@ -98,75 +98,95 @@ def resolve_server_bin(repo: Path, explicit: str | None) -> Path:
     return built
 
 
+def stop_process(proc: subprocess.Popen | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
 def start_real_server(repo: Path, server_bin: Path, port: int):
     temp_root = Path(tempfile.mkdtemp(prefix="af-mobile-ui-e2e-"))
-    home_dir = temp_root / "home"
-    user_home = temp_root / "user-home"
-    iso_bin = temp_root / "isolated-bin"
-    home_dir.mkdir(parents=True, exist_ok=True)
-    user_home.mkdir(parents=True, exist_ok=True)
-    iso_bin.mkdir(parents=True, exist_ok=True)
+    proc = None
+    lf = None
+    try:
+        home_dir = temp_root / "home"
+        user_home = temp_root / "user-home"
+        iso_bin = temp_root / "isolated-bin"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        user_home.mkdir(parents=True, exist_ok=True)
+        iso_bin.mkdir(parents=True, exist_ok=True)
 
-    token = os.urandom(32).hex()
-    token_file = home_dir / "install-token"
-    token_file.write_text(token + "\n", encoding="utf-8")
-    os.chmod(token_file, 0o600)
+        token = os.urandom(32).hex()
+        token_file = home_dir / "install-token"
+        token_file.write_text(token + "\n", encoding="utf-8")
+        os.chmod(token_file, 0o600)
 
-    env = os.environ.copy()
-    env.update(
-        {
-            "HOME": str(user_home),
-            "CODEDEN_HOME": str(home_dir),
-            "AFDESK_HOME": str(home_dir),
-            "AFDESK_TEST": "1",
-            "AFDESK_ISOLATED_BIN_DIR": str(iso_bin),
-            "AFDESK_DISABLE_LIVE_MODEL_DISCOVERY": "1",
-            "AFDESK_NO_PATH_REFRESH": "1",
-            "CODEDEN_UPDATE_CHECK": "0",
-            "XDG_DATA_HOME": str(temp_root / "xdg/data"),
-            "XDG_CONFIG_HOME": str(temp_root / "xdg/config"),
-            "XDG_STATE_HOME": str(temp_root / "xdg/state"),
-            "XDG_CACHE_HOME": str(temp_root / "xdg/cache"),
-        }
-    )
+        env = os.environ.copy()
+        env.update(
+            {
+                "HOME": str(user_home),
+                "CODEDEN_HOME": str(home_dir),
+                "AFDESK_HOME": str(home_dir),
+                "AFDESK_TEST": "1",
+                "AFDESK_ISOLATED_BIN_DIR": str(iso_bin),
+                "AFDESK_DISABLE_LIVE_MODEL_DISCOVERY": "1",
+                "AFDESK_NO_PATH_REFRESH": "1",
+                "CODEDEN_UPDATE_CHECK": "0",
+                "XDG_DATA_HOME": str(temp_root / "xdg/data"),
+                "XDG_CONFIG_HOME": str(temp_root / "xdg/config"),
+                "XDG_STATE_HOME": str(temp_root / "xdg/state"),
+                "XDG_CACHE_HOME": str(temp_root / "xdg/cache"),
+            }
+        )
 
-    server_log = temp_root / "server.log"
-    lf = open(server_log, "w", encoding="utf-8")
-    proc = subprocess.Popen(
-        [
-            str(server_bin),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--token-file",
-            str(token_file),
-            "--lock-home",
-            str(home_dir),
-            "--data-dir",
-            str(home_dir),
-            "--migrations-dir",
-            str(repo / "server-rs/crates/af-desk-db/migrations"),
-        ],
-        env=env,
-        stdout=lf,
-        stderr=subprocess.STDOUT,
-    )
+        server_log = temp_root / "server.log"
+        lf = open(server_log, "w", encoding="utf-8")
+        proc = subprocess.Popen(
+            [
+                str(server_bin),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--token-file",
+                str(token_file),
+                "--lock-home",
+                str(home_dir),
+                "--data-dir",
+                str(home_dir),
+                "--migrations-dir",
+                str(repo / "server-rs/crates/af-desk-db/migrations"),
+            ],
+            env=env,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+        )
 
-    deadline = time.time() + 25
-    while time.time() < deadline:
-        try:
-            status, _ = http_json(port, "GET", "/api/health", token)
-            if status == 200:
-                log(f"af-desk-server ready on 127.0.0.1:{port} (pid={proc.pid})")
-                return proc, temp_root, token
-        except Exception:
-            if proc.poll() is not None:
-                tail = server_log.read_text(encoding="utf-8", errors="replace")[-600:]
-                raise RuntimeError(f"af-desk-server exited early ({proc.returncode}): {tail}")
-            time.sleep(0.25)
-    raise RuntimeError("af-desk-server timed out waiting for /api/health")
-
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            try:
+                status, _ = http_json(port, "GET", "/api/health", token)
+                if status == 200:
+                    log(f"af-desk-server ready on 127.0.0.1:{port} (pid={proc.pid})")
+                    return proc, temp_root, token, lf
+            except Exception:
+                if proc.poll() is not None:
+                    lf.flush()
+                    tail = server_log.read_text(encoding="utf-8", errors="replace")[-600:]
+                    raise RuntimeError(f"af-desk-server exited early ({proc.returncode}): {tail}")
+                time.sleep(0.25)
+        raise RuntimeError("af-desk-server timed out waiting for /api/health")
+    except BaseException:
+        stop_process(proc)
+        if lf is not None:
+            lf.close()
+        shutil.rmtree(temp_root, ignore_errors=True)
+        raise
 
 def seed_mcp_read_only_fixture(port: int, token: str) -> str:
     st, _ = http_json(port, "POST", "/api/setup/complete", token, {})
@@ -261,6 +281,7 @@ def run_android_e2e(repo: Path, port: int, token: str, avd: str, temp_root: Path
     devices_out = run_cmd([adb, "devices"], check=False).stdout
     already_running = any("\tdevice" in line for line in devices_out.splitlines())
     emu_proc = None
+    emu_log = None
     try:
         if not already_running:
             log(f"Android: booting emulator AVD '{avd}'")
@@ -323,6 +344,8 @@ def run_android_e2e(repo: Path, port: int, token: str, avd: str, temp_root: Path
                 emu_proc.terminate()
                 emu_proc.wait(timeout=10)
             log("Android emulator stopped cleanly")
+        if emu_log is not None:
+            emu_log.close()
 
 
 def resolve_ios_udid(device_name: str) -> tuple[str, bool]:
@@ -451,8 +474,9 @@ def main() -> int:
 
     proc = None
     temp_root = None
+    lf = None
     try:
-        proc, temp_root, token = start_real_server(repo, server_bin, port)
+        proc, temp_root, token, lf = start_real_server(repo, server_bin, port)
         seed_mcp_read_only_fixture(port, token)
         if args.platform in ("android", "all"):
             run_android_e2e(repo, port, token, args.avd, temp_root)
@@ -460,12 +484,9 @@ def main() -> int:
             run_ios_e2e(repo, port, token, args.ios_device)
         return 0
     finally:
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        stop_process(proc)
+        if lf is not None:
+            lf.close()
         if temp_root is not None and temp_root.exists():
             shutil.rmtree(temp_root, ignore_errors=True)
 
