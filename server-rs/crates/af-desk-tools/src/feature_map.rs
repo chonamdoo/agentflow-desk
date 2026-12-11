@@ -7,6 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 
+use crate::feature_map_ledger::{
+    LedgerCheckMode, LedgerCheckReport, run_ledger_self_test_probes, verify_feature_map_ledger,
+};
+
 pub const ALL_KINDS: [&str; 5] = ["testid", "gpui-id", "ios-id", "android-tag", "api"];
 pub const REQUIRED_NON_EMPTY_KINDS: [&str; 4] = ["testid", "gpui-id", "ios-id", "api"];
 
@@ -55,6 +59,8 @@ pub struct FeatureMapReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub counts: Option<BTreeMap<String, usize>>,
     pub missing: Vec<MissingToken>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<LedgerCheckReport>,
 }
 
 pub fn is_rust_test_file(rel_posix: &str) -> bool {
@@ -688,6 +694,15 @@ pub fn parse_cited_tokens(feature_map_path: &Path) -> io::Result<Vec<CitedToken>
 }
 
 pub fn verify_feature_map(repo_root: &Path, feature_map_path: &Path) -> FeatureMapReport {
+    verify_feature_map_with_options(repo_root, feature_map_path, LedgerCheckMode::Warn, None)
+}
+
+pub fn verify_feature_map_with_options(
+    repo_root: &Path,
+    feature_map_path: &Path,
+    ledger_mode: LedgerCheckMode,
+    completion_report_path: Option<&Path>,
+) -> FeatureMapReport {
     if !feature_map_path.is_file() {
         return FeatureMapReport {
             ok: false,
@@ -702,11 +717,12 @@ pub fn verify_feature_map(repo_root: &Path, feature_map_path: &Path) -> FeatureM
             empty_kinds: None,
             counts: Some(BTreeMap::new()),
             missing: Vec::new(),
+            ledger: None,
         };
     }
 
-    let cited = match parse_cited_tokens(feature_map_path) {
-        Ok(tokens) => tokens,
+    let raw_map = match fs::read_to_string(feature_map_path) {
+        Ok(text) => text,
         Err(err) => {
             return FeatureMapReport {
                 ok: false,
@@ -721,9 +737,11 @@ pub fn verify_feature_map(repo_root: &Path, feature_map_path: &Path) -> FeatureM
                 empty_kinds: None,
                 counts: Some(BTreeMap::new()),
                 missing: Vec::new(),
+                ledger: None,
             };
         }
     };
+    let cited = parse_cited_tokens_str(&raw_map);
 
     let mut live_sets: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     live_sets.insert("testid", collect_web_testids(repo_root));
@@ -776,7 +794,20 @@ pub fn verify_feature_map(repo_root: &Path, feature_map_path: &Path) -> FeatureM
         .map(|k| (k.to_string(), live_sets.get(k).map_or(0, BTreeSet::len)))
         .collect();
 
-    let ok = missing.is_empty() && empty_kinds.is_empty();
+    let ledger_report = if ledger_mode == LedgerCheckMode::Off {
+        None
+    } else {
+        Some(verify_feature_map_ledger(
+            repo_root,
+            &raw_map,
+            ledger_mode,
+            completion_report_path,
+        ))
+    };
+    let ledger_failed = ledger_report
+        .as_ref()
+        .is_some_and(|rep| rep.mode == LedgerCheckMode::Block && !rep.violations.is_empty());
+    let ok = missing.is_empty() && empty_kinds.is_empty() && !ledger_failed;
     FeatureMapReport {
         ok,
         error: None,
@@ -787,6 +818,7 @@ pub fn verify_feature_map(repo_root: &Path, feature_map_path: &Path) -> FeatureM
         empty_kinds: Some(empty_kinds),
         counts: None,
         missing,
+        ledger: ledger_report,
     }
 }
 
@@ -895,9 +927,17 @@ pub fn run_self_test(
         }
     }
 
+    let ledger_probe_count = match run_ledger_self_test_probes() {
+        Ok(count) => count,
+        Err(err) => {
+            let _ = writeln!(stderr, "self-test failed: {err}");
+            return 1;
+        }
+    };
+
     let _ = writeln!(
         stdout,
-        "PASS: check-feature-map-selectors self-test verified clean map and {}/{} disable-to-fail drift probes.",
+        "PASS: check-feature-map-selectors self-test verified clean map, {}/{} disable-to-fail drift probes, and {ledger_probe_count}/{ledger_probe_count} ledger probes.",
         SYNTHETIC_DRIFT_PROBES.len(),
         SYNTHETIC_DRIFT_PROBES.len()
     );
@@ -916,6 +956,8 @@ pub struct FeatureMapCliArgs {
     pub feature_map: PathBuf,
     pub format: OutputFormat,
     pub self_test: bool,
+    pub ledger_mode: LedgerCheckMode,
+    pub completion_report: Option<PathBuf>,
 }
 
 pub fn parse_cli_args(args: &[String]) -> Result<Option<FeatureMapCliArgs>, String> {
@@ -923,6 +965,8 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<FeatureMapCliArgs>, Stri
     let mut feature_map = PathBuf::from("docs/qa/desk-feature-map.md");
     let mut format = OutputFormat::Text;
     let mut self_test = false;
+    let mut ledger_mode = LedgerCheckMode::Warn;
+    let mut completion_report = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -956,6 +1000,20 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<FeatureMapCliArgs>, Stri
                     }
                 };
             }
+            "--ledger-mode" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --ledger-mode".to_string())?;
+                ledger_mode = LedgerCheckMode::parse(val)?;
+            }
+            "--completion-report" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --completion-report".to_string())?;
+                completion_report = Some(PathBuf::from(val));
+            }
             "--self-test" => {
                 self_test = true;
             }
@@ -974,6 +1032,8 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<FeatureMapCliArgs>, Stri
         feature_map,
         format,
         self_test,
+        ledger_mode,
+        completion_report,
     }))
 }
 
@@ -983,7 +1043,7 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
         Ok(None) => {
             let _ = writeln!(
                 stdout,
-                "Usage: af-feature-map-check [--repo-root <dir>] [--feature-map <file>] [--format text|json] [--self-test]"
+                "Usage: af-feature-map-check [--repo-root <dir>] [--feature-map <file>] [--format text|json] [--ledger-mode warn|block|off] [--completion-report <file>] [--self-test]"
             );
             return 0;
         }
@@ -999,19 +1059,34 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
     } else {
         repo_root.join(&parsed.feature_map)
     };
+    let completion_report_path = parsed.completion_report.map(|p| {
+        if p.is_absolute() {
+            p
+        } else {
+            repo_root.join(p)
+        }
+    });
 
     if parsed.self_test {
         return run_self_test(&repo_root, &feature_map_path, stdout, stderr);
     }
 
-    let report = verify_feature_map(&repo_root, &feature_map_path);
+    let report = verify_feature_map_with_options(
+        &repo_root,
+        &feature_map_path,
+        parsed.ledger_mode,
+        completion_report_path.as_deref(),
+    );
     match parsed.format {
         OutputFormat::Json => {
             let rendered = serde_json::to_string_pretty(&report).unwrap_or_default();
             let _ = writeln!(stdout, "{rendered}");
         }
         OutputFormat::Text => {
-            if report.ok {
+            let selector_ok = report.error.is_none()
+                && report.missing.is_empty()
+                && report.empty_kinds.as_ref().is_none_or(Vec::is_empty);
+            if selector_ok {
                 let counts = report.unique_counts.as_ref();
                 let count_of = |k: &str| counts.and_then(|c| c.get(k)).copied().unwrap_or(0);
                 let _ = writeln!(
@@ -1042,6 +1117,47 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
                         "  line {}: missing {}:{}",
                         item.line, item.kind, item.value
                     );
+                }
+            }
+            if let Some(ledger) = &report.ledger {
+                if ledger.violations.is_empty() {
+                    let _ = writeln!(
+                        stdout,
+                        "PASS [ledger:{:?}]: effect_rows={} hidden_rows={} hidden_annotations={} completion_report_loaded={}",
+                        ledger.mode,
+                        ledger.effect_rows_checked,
+                        ledger.hidden_rows_checked,
+                        ledger.hidden_annotations_checked,
+                        ledger.completion_report_loaded
+                    );
+                } else {
+                    let prefix = if ledger.mode == LedgerCheckMode::Block {
+                        "FAIL"
+                    } else {
+                        "WARN"
+                    };
+                    let out: &mut dyn Write = if ledger.mode == LedgerCheckMode::Block {
+                        stderr
+                    } else {
+                        stdout
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{prefix} [ledger:{:?}]: {} violation(s) (effect_rows={} hidden_rows={} hidden_annotations={} completion_report_loaded={})",
+                        ledger.mode,
+                        ledger.violations.len(),
+                        ledger.effect_rows_checked,
+                        ledger.hidden_rows_checked,
+                        ledger.hidden_annotations_checked,
+                        ledger.completion_report_loaded
+                    );
+                    for v in &ledger.violations {
+                        let _ = writeln!(
+                            out,
+                            "  [{}] line {} ({}): {}",
+                            v.code, v.line, v.feature, v.detail
+                        );
+                    }
                 }
             }
         }

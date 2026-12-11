@@ -159,12 +159,14 @@ build_sandbox() {
     "$box/.agent-flow" \
     "$box/app/apps/web/src/generated/contracts" \
     "$box/tests/journeys/smoke" \
+    "$box/tests/journeys/regression" \
     "$box/tests/journeys-redlist"
 
   cp "$CI_SCRIPT" "$box/tools/check-adr-ci.sh"
   printf '// sample\n' > "$box/src/sample.rs"
   printf '# rules\n' > "$box/.agent-flow/arch-rules.toml"
   printf '{}\n' > "$box/tests/journeys/smoke/s01.journey.json"
+  printf '{}\n' > "$box/tests/journeys/regression/x01.journey.json"
   printf '{}\n' > "$box/tests/journeys/TEMPLATE.journey.json"
   printf '{}\n' > "$box/tests/journeys-redlist/x01.journey.json"
 
@@ -214,10 +216,20 @@ case " $* " in
     exit 0
     ;;
   *)
-    if [ "${MOCK_FAIL_STAGE:-}" = "12_journey" ]; then
-      echo "ERROR: mock journey failure" >&2
-      exit 1
-    fi
+    case " $* " in
+      *" tests/journeys/regression/"*)
+        if [ "${MOCK_FAIL_STAGE:-}" = "12_regression" ]; then
+          echo "ERROR: mock regression journey failure" >&2
+          exit 1
+        fi
+        ;;
+      *)
+        if [ "${MOCK_FAIL_STAGE:-}" = "12_journey" ]; then
+          echo "ERROR: mock journey failure" >&2
+          exit 1
+        fi
+        ;;
+    esac
     echo '{"t0":"pass"}'
     exit 0
     ;;
@@ -311,6 +323,9 @@ case "$cmd" in
         ;;
       *" contract-parity-gate "*)
         [ "${MOCK_FAIL_STAGE:-}" = "10_parity" ] && exit 42
+        ;;
+      *" --bin af-feature-map-check "*)
+        [ "${MOCK_FAIL_STAGE:-}" = "10_feature_map" ] && exit 42
         ;;
       *" --bin check_model_drift "*)
         [ "${MOCK_FAIL_STAGE:-}" = "10_drift" ] && exit 42
@@ -469,6 +484,7 @@ for shell_bin in bash /bin/bash; do
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-db --test pm_swarm_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-tamper-verdict" \
     "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- contract-parity-gate --repo-root $POS_BOX --base main" \
+    "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-feature-map-check -- --repo-root $POS_BOX --ledger-mode warn" \
     "cargo:run --locked --manifest-path $POS_BOX/design/model/Cargo.toml --bin check_model_drift -- --repo-root $POS_BOX --strict" \
     "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- gen-ts-contracts --out $POS_BOX/app/apps/web/src/generated/contracts --check" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --test g1_wiring_gate" \
@@ -476,6 +492,7 @@ for shell_bin in bash /bin/bash; do
     "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- release-audit-gate --repo-root $POS_BOX --release" \
     "env:AF_DESK_SERVER_BIN=$POS_BOX/server-rs/target/release/af-desk-server" \
     "cargo:test --locked --manifest-path $POS_BOX/experiments/desk-gpui/Cargo.toml -p desk-protocol --test bots_write_scope_real_server_e2e" \
+    "journey-runner:run --tier fake --server-bin $POS_BOX/server-rs/target/release/af-desk-server --only tests/journeys/regression/x01.journey.json" \
     "journey-runner:run --tier fake --server-bin $POS_BOX/server-rs/target/release/af-desk-server --only tests/journeys/smoke/s01.journey.json" \
     "journey-runner:run --tier fake --server-bin $POS_BOX/server-rs/target/release/af-desk-server --expect-fail --only tests/journeys-redlist/x01.journey.json"; do
     if ! grep -Fqx "$expected_call" "$POS_LOG"; then
@@ -507,7 +524,7 @@ REPORT_ONLY_OUT="$(
   /bin/bash "$POS_BOX/tools/check-adr-ci.sh" --stage 12
 )"
 case "$REPORT_ONLY_OUT" in
-  *"[journey FAIL rc=1 (report-only)] tests/journeys/smoke/s01.journey.json"*"journeys summary (report-only): total=1 pass=0 fail=1"*"check-adr-ci.sh: stage 12 (journeys_and_redlist) passed"*) ;;
+  *"[journey FAIL rc=1 (report-only)] tests/journeys/smoke/s01.journey.json"*"journeys summary: total=2 pass=1 fail=1 regression_fail=0"*"check-adr-ci.sh: stage 12 (journeys_and_redlist) passed"*) ;;
   *)
     echo "FAIL: Stage 12 should report regular journey failures without blocking" >&2
     printf '%s\n' "$REPORT_ONLY_OUT" >&2
@@ -706,6 +723,7 @@ assert_fails "neg_stage_10_protocol" "$MUT_BOX" "10_protocol" "10" "11" "[stage 
 assert_fails "neg_stage_10_desk_db" "$MUT_BOX" "10_desk_db" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_tamper" "$MUT_BOX" "10_tamper" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_parity" "$MUT_BOX" "10_parity" "10" "11" "[stage 10/12]" --base main
+assert_fails "neg_stage_10_feature_map" "$MUT_BOX" "10_feature_map" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_drift" "$MUT_BOX" "10_drift" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_python" "$MUT_BOX" "10_py" "10" "11" "tracked Python files found" --base main
 assert_fails "neg_stage_10_untracked" "$MUT_BOX" "10_untracked" "10" "11" "untracked generated contract files detected" --base main
@@ -715,5 +733,6 @@ assert_fails "neg_stage_11_g5" "$MUT_BOX" "11_g5" "11" "12" "[stage 11/12]" --ba
 assert_fails "neg_stage_11_e2e" "$MUT_BOX" "11_e2e" "11" "12" "[stage 11/12]" --base main
 assert_fails "neg_stage_12_redlist_pass" "$MUT_BOX" "12_redlist_pass" "12" "" "red-list unexpected pass" --base main
 assert_fails "neg_stage_12_redlist_harness" "$MUT_BOX" "12_redlist_harness" "12" "" "red-list harness error" --base main
+assert_fails "neg_stage_12_regression_fail" "$MUT_BOX" "12_regression" "12" "" "regression journey floor failure" --base main
 
-echo "check-adr-ci-ssot-test PASS: parity=12/12 positive=ok negative_controls=${NEG_COUNT}/69"
+echo "check-adr-ci-ssot-test PASS: parity=12/12 positive=ok negative_controls=${NEG_COUNT}/71"

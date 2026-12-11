@@ -327,7 +327,7 @@ pub fn run_cli_with_runner(
             if options.strict && has_blocking_failure(&report) {
                 let _ = writeln!(
                     stderr,
-                    "ERROR: completion-report strict check failed (blocking command or redlist gate failed)"
+                    "ERROR: completion-report strict check failed (blocking command, regression journey floor, or redlist gate failed)"
                 );
                 return 1;
             }
@@ -361,11 +361,15 @@ pub fn has_blocking_failure(report: &CompletionReport) -> bool {
             "lint" | "policy_model" | "check_model_drift" | "build_server_and_runner"
         ) && cmd.exit_code != Some(0)
     });
+    let regression_journey_failed = report.commands.iter().any(|cmd| {
+        cmd.id.starts_with("journey:tests/journeys/regression/")
+            && (cmd.status != "executed" || cmd.exit_code != Some(0))
+    });
     let redlist_failed = report
         .redlist
         .iter()
         .any(|entry| entry.exit_code != Some(0));
-    core_failed || redlist_failed
+    core_failed || regression_journey_failed || redlist_failed
 }
 
 pub fn default_output_path(commit_sha: &str) -> PathBuf {
@@ -2130,5 +2134,81 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&stderr)
         );
+    }
+
+    #[test]
+    fn regression_journey_failure_or_not_run_blocks_completion_report() {
+        let base_report = CompletionReport {
+            schema_version: SCHEMA_VERSION,
+            commit_sha: "abc".to_string(),
+            tree_sha: "def".to_string(),
+            base_ref: "main".to_string(),
+            base_sha: "000".to_string(),
+            environment: EnvironmentInfo {
+                os: "macos".to_string(),
+                arch: "aarch64".to_string(),
+                rustc_version: "rustc 1.90.0".to_string(),
+                runner_bin: "/bin/af-journey-runner".to_string(),
+                server_bin: "/bin/af-desk-server".to_string(),
+                runner_bin_sha256: None,
+                server_bin_sha256: None,
+            },
+            runner_bin_override: None,
+            server_bin_override: None,
+            ci_unrun_tests_pending_lines: 0,
+            policy_model_output_sha256: "deadbeef".to_string(),
+            redlist_count: 0,
+            normalization_rules: Vec::new(),
+            commands: vec![
+                CommandRecord {
+                    id: "lint".to_string(),
+                    command: "sh tools/lint-diff.sh".to_string(),
+                    status: "executed".to_string(),
+                    exit_code: Some(0),
+                    log_sha256: "a".to_string(),
+                },
+                CommandRecord {
+                    id: "journey:tests/journeys/feature/j01.journey.json".to_string(),
+                    command: "af-journey-runner run".to_string(),
+                    status: "executed".to_string(),
+                    exit_code: Some(1),
+                    log_sha256: "b".to_string(),
+                },
+                CommandRecord {
+                    id: "journey:tests/journeys/regression/x01.journey.json".to_string(),
+                    command: "af-journey-runner run".to_string(),
+                    status: "executed".to_string(),
+                    exit_code: Some(0),
+                    log_sha256: "c".to_string(),
+                },
+            ],
+            redlist: Vec::new(),
+            summary: ReportSummary {
+                commands_total: 3,
+                commands_passed: 2,
+                commands_failed: 1,
+                commands_not_run: 0,
+                journeys_total: 2,
+                journeys_passed: 1,
+                journeys_failed: 1,
+                journeys_not_run: 0,
+                redlist_count: 0,
+                redlist_still_red: 0,
+                redlist_unexpected_pass: 0,
+                redlist_harness_error: 0,
+                redlist_not_run: 0,
+            },
+        };
+
+        assert!(!has_blocking_failure(&base_report));
+
+        let mut failed_regression = base_report.clone();
+        failed_regression.commands[2].exit_code = Some(1);
+        assert!(has_blocking_failure(&failed_regression));
+
+        let mut not_run_regression = base_report;
+        not_run_regression.commands[2].status = "not_run".to_string();
+        not_run_regression.commands[2].exit_code = None;
+        assert!(has_blocking_failure(&not_run_regression));
     }
 }
