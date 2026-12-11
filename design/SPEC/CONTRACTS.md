@@ -1665,7 +1665,56 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ---
 
+## 31. 프로바이더 깨진 설치와 남은 shim 진단 (`GET /api/setup/status`, #727)
+
+이 절은 첫 실행 점검(`GET /api/setup/status`)이 프로바이더 CLI의 **깨진 설치**를 `미설치`와 가르는 규칙이다. 깨진 설치는 `PATH`에 프로바이더 이름의 파일이 있지만 어느 사본도 실행되지 않는 상태다. 흔한 원인은 패키지를 지운 뒤 남은 shim(설치 관리자가 만든 실행 대리 파일)이다. 이 절은 `claude`, `codex`, `agy` 세 프로바이더에 같게 적용한다(#667 균일 프로바이더 원칙). `gh`, `git`, `node` 점검과 실행 경로(`run_cli_command`, 턴 실행)는 바꾸지 않는다.
+
+1. **탐색 순서.** 서버 한 곳의 함수 하나(`setup_status.rs`)가 `SetupProbeEnv::effective_search_path()`의 디렉터리를 앞에서부터 본다. 빈 항목은 건너뛰고, 같은 디렉터리가 두 번 나오면 처음 것만 본다. 디렉터리마다 아래 2번의 후보 이름을 순서대로 판정한다. **처음 만난 실행 가능 사본에서 멈춘다.** 그 경로가 `executablePath`다. 실행 가능 사본을 고르는 결과는 지금(`find_executable`)과 같다. 단, Windows 후보 이름은 2번을 따른다.
+2. **후보 이름과 판정.** `<bin>`은 `ProviderDescriptor::binary_name`이다. 판정은 파일을 읽기만 하고 실행하지 않는다.
+
+   | 플랫폼 | 후보(디렉터리 안 순서) | 실행 가능 사본 | 깨진 사본 `code` |
+   |---|---|---|---|
+   | Unix | `<bin>` | 링크를 따라간 대상이 일반 파일이고 실행 비트(`mode & 0o111 != 0`)가 있다 | `dangling_link`: `symlink_metadata`는 성공하고 링크를 따라간 `metadata`는 실패한다(대상 없음, 고리 포함). `not_executable`: 링크를 따라간 대상이 일반 파일이지만 실행 비트가 없다 |
+   | Windows | `<bin>.exe`, `<bin>.cmd`, `<bin>.ps1` | `.exe`: 일반 파일이다. `.cmd`: 일반 파일이고 3번의 대상이 있거나 대상을 뽑지 못한다. `.ps1`은 실행 가능 사본으로 고르지 않는다(진단 전용) | `shim_target_missing`: `.cmd` 또는 `.ps1`에서 3번으로 뽑은 대상 파일이 없다 |
+
+   - 후보가 없거나 디렉터리이면 아무것도 보고하지 않고 다음 후보로 간다. Windows에서 확장자 없는 `<bin>`은 후보가 아니다.
+   - Windows 실기기 실행은 `[미확인]`이다. Windows 규칙은 가짜 디렉터리 픽스처(합성한 `.cmd`·`.ps1` 파일)의 단위 시험으로 확인한다. Windows 규칙의 판정 함수는 후보 이름 집합을 인자로 받아 Unix에서도 픽스처로 시험할 수 있게 둔다.
+3. **shim 대상 뽑기(Windows).** 파일 앞 64 KiB만 읽는다. 큰따옴표로 감싼 토큰 중 아래 접두사로 시작하는 **마지막 토큰**이 대상이다. 접두사를 shim이 있는 디렉터리로 바꾸고 `/`와 `\`를 같게 본다. 경로는 정규화하지 않는다.
+   - `.cmd`: `"%dp0%\…"` 또는 `"%~dp0\…"`. 예: `"%dp0%\node.exe"  "%dp0%\node_modules\@anthropic-ai\claude-code\cli.js" %*`의 대상은 `<dir>\node_modules\@anthropic-ai\claude-code\cli.js`다.
+   - `.ps1`: `"$basedir/…"` 또는 `"$basedir\…"`.
+   - 맞는 토큰이 없거나 파일을 읽지 못하면 대상을 뽑지 못한 것이다. 그 `.cmd`는 지금처럼 실행 가능 사본으로 보고, 그 `.ps1`은 아무것도 보고하지 않는다. **모르는 형식을 깨졌다고 보고하지 않는다.**
+4. **응답 필드.** `SetupCheck`에 `broken`을 더한다. 값은 1번에서 실행 가능 사본보다 앞에 만난 깨진 사본의 배열이다(탐색 순서, 경로 중복 없음, 최대 8개). 비면 필드를 싣지 않는다. 그래서 깨진 사본이 없는 응답의 바이트는 지금과 같다. 항목은 `{"path","code","reason","target"?}`이다.
+   - `path`: 찾은 후보 경로(`디렉터리.join(이름)`, 링크를 해소하지 않음).
+   - `code`: 닫힌 집합 `dangling_link` | `not_executable` | `shim_target_missing`. 클라이언트와 시험은 이 값으로 가른다.
+   - `reason`: `code`마다 고정 문구다. `dangling_link` → `없는 파일을 가리킵니다`, `not_executable` → `실행 권한이 없습니다`, `shim_target_missing` → `없는 패키지 파일을 가리킵니다`.
+   - `target`: `dangling_link`는 `read_link` 값(상대 경로면 링크의 디렉터리에 붙인 경로, 정규화하지 않음), `shim_target_missing`은 3번의 대상이다. `not_executable`에는 싣지 않는다.
+5. **상태 의미.**
+
+   | 경우 | `installed` | `state` | `executablePath` | `broken` | CLI 실행 |
+   |---|---|---|---|---|---|
+   | 실행 가능 사본이 있다 | `true` | 지금 규칙 그대로 | 그 사본 | 앞에 만난 깨진 사본(참고용, 비면 생략) | 지금처럼 `--version`과 로그인 확인 |
+   | 실행 가능 사본이 없고 깨진 사본이 있다(**깨진 설치**) | `false` | `error` | `null` | 1개 이상 | **하지 않는다** |
+   | 후보가 하나도 없다(**미설치**) | `false` | `missing` | `null` | 생략 | 하지 않는다 |
+
+   - 깨진 설치에서 `version`, `loggedIn`, `authMethod`, `account`, `loginExpiresAt`은 `null`이고 `detail`은 싣지 않는다. 그래서 화면에 로그인 오류가 나오지 않는다.
+   - 깨진 설치의 `message`는 `` {label}가 설치되어 있지만 깨졌습니다: `<broken[0].path>` <broken[0].reason>. 다시 설치하거나 남은 shim을 지우세요 ``다.
+   - 깨진 설치의 `fix`는 미설치와 같은 `{"kind":"install","command":<descriptor install.command>,"url":<install.docs_url>}`다. 로그인 명령을 싣지 않는다. 화면은 설치 버튼을 보이고 로그인 버튼을 보이지 않는다.
+   - **서버는 shim을 지우거나 고치지 않는다.** 지우는 것은 사람이 `broken[].path`를 보고 한다. 다시 설치하면 설치 관리자가 shim을 덮어쓴다.
+   - `ready`(`is_setup_ready`)는 바꾸지 않는다. 깨진 설치는 `installed: false`라 준비되지 않은 것으로 센다.
+   - 경고: `build_warnings`는 직전 응답에서 `ok`였던 프로바이더가 `error`(깨진 설치)가 되면 `missing`이 된 때와 같게 경고를 싣는다.
+6. **층과 범위.** 이 진단은 읽기 전용 표시다. 원장, 중단, 게이트, 실행 정책(`effective_policy`, §30), 공장 루프(§7.7)의 입력과 결과를 바꾸지 않는다. 그래서 `design/model`의 모델은 바뀌지 않는다. 캐시와 무효화(`SetupCache`, `stale_providers`)도 지금 그대로다. `agy` 사용량 조회 등 실행 경로가 쓰는 실행 파일 찾기는 실행 가능 사본만 쓴다.
+7. **클라이언트.** 웹(`app/packages/contracts` `BrokenExecutable`)과 Mac(`desk-protocol` `BrokenExecutable`)은 이미 `path`, `reason`, `target`을 읽는다. `code`를 더해 읽고, 깨진 설치를 `미설치`와 다르게 보인다(`installed == false`이고 `broken`이 비지 않음). 상세 영역에 `broken[]`의 `path`, `reason`, `target`을 모두 보인다.
+8. **수락 시험.** 서버(Step 2): 가짜 bin 디렉터리 픽스처로 세 프로바이더 각각 Unix `dangling_link`·`not_executable`, Windows `.cmd`+`.ps1` `shim_target_missing`, 모르는 형식 `.cmd`(깨졌다고 보고하지 않음), 깨진 사본 뒤 실행 가능 사본(참고용 `broken`)을 시험한다. 깨진 설치에서 CLI를 실행하지 않는 것도 본다. 웹(Step 3): 원형 `79690cef4`의 `app/apps/web/e2e/setup-broken.spec.ts` 여정을 실제 `af-desk-server`로 되살린다(문구는 이 절의 한국어 고정 문구로 바꾼다). 끄면 실패: 진단 함수를 지금의 `find_executable`로 되돌리면 깨진 설치가 `missing`·`broken` 없음으로 나와 시험이 실패한다.
+
+---
+
 ## 변경 기록
+
+### 2026-12-11, 설계 변경 (프로바이더 깨진 설치·남은 shim 진단과 안내 — §31 신설, Unix 끊긴 링크·실행 비트 없음, Windows `.cmd`·`.ps1` shim 대상 없음, #727 Step 1)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§31`을 신설했다. `GET /api/setup/status`의 `claude`·`codex`·`agy` 점검이 실행 가능 사본 없이 깨진 사본만 있으면 `installed: false`, `state: "error"`, `broken[]`(`path`, 닫힌 집합 `code`, 고정 `reason`, `target`)과 재설치 `fix`를 싣고 CLI를 실행하지 않는다. 판정 규칙(Unix `dangling_link`·`not_executable`, Windows `.cmd`·`.ps1`의 `shim_target_missing`, 모르는 형식은 깨졌다고 보고하지 않음)과 탐색 순서, 고정 문구, 경고 규칙을 정했다. 깨진 사본이 없으면 응답 바이트는 그대로다 | 지금 probe는 끊긴 링크와 남은 shim을 `미설치`로만 보고하고(`providers/claude.rs:1396`, `setup_status.rs` `find_executable`·`is_executable_file`), 계약에 shim 진단 규정이 없었다. 원형 `79690cef4`의 `setup-broken.spec.ts`와 웹·Mac 클라이언트의 `BrokenExecutable`은 이 기능을 이미 기대한다(#727, #725 D4). 읽기 전용 표시라 원장·중단·게이트·`effective_policy`·공장 루프 밖이므로 `design/model` 무변경(`abort_model`·`gates_model`·`policy_model` 반례 0) | `af-desk-server`(`setup_status.rs`, `providers/claude.rs`, `providers/codex.rs`, `providers/agy.rs`), `app/packages/contracts`(`provider.ts`), `app/apps/web`(`components/setup/checklist.tsx`, `e2e`), `experiments/desk-gpui`(`desk-protocol/src/setup.rs`, `desk-gpui/src/setup_view.rs`) |
 
 ### 2026-12-11, 설계 변경 (Rust 호스트 `af` 투영(`<home>/projection.db`) 작성기 복구 — §20.1 `cards.exec_args_json`·기동/감시/폴링/복구 경계 및 §27.1 투영 위치 명시, 소유자 결정 A안, #685)
 
