@@ -6,7 +6,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, agent_instructions, sess
 
 # ADR-0032: 서명 검증 읽기 전용 스킬 스테이징과 1줄 목차 지연 로드 전환 (`방식 A`) 및 선제 덤프 축소
 
-`ADR-0023 §2.1(3)` 및 `§2.5`에서 Class B 축소(Unship) 검토 대상으로 지정한 세션 콜드 턴 `24 KiB` 선제 스킬 본문 덤프를 **SHA-256 digest 검증된 읽기 전용 디렉터리 스테이징(Ed25519 서명 검증은 계획, 미구현 — §5) (`<data_dir>/skills-readonly/`) + `extra_readable_dirs` + 1줄 목차 포인터 지연 로드 패턴(`방식 A`)**으로 전환한다. `ToolProfile::NoTools`와 `TurnPermissionPolicy::UnattendedReject`처럼 파일 읽기 도구가 없거나 차단된 턴만 `SkillDeliveryMode::InlineBody` 폴백(명시 핀 `owner_pin` 우선 예산 보호 포함)을 유지하고, `AFDESK_B_OFF=1` Class B 비활성화 계약을 보존한다.
+`ADR-0023 §2.1(3)` 및 `§2.5`에서 Class B 축소(Unship) 검토 대상으로 지정한 세션 콜드 턴 `24 KiB` 선제 스킬 본문 덤프를 **SHA-256 digest 검증된 읽기 전용 디렉터리 스테이징(`<data_dir>/skills-readonly/`, Ed25519 서명 검증은 계획, 미구현 — §5) + `extra_readable_dirs` + 1줄 목차 포인터 지연 로드 패턴(`방식 A`)**으로 전환한다. `ToolProfile::NoTools`와 `TurnPermissionPolicy::UnattendedReject`처럼 파일 읽기 도구가 없거나 차단된 턴만 `SkillDeliveryMode::InlineBody` 폴백(명시 핀 `owner_pin` 우선 예산 보호 포함)을 유지하고, `AFDESK_B_OFF=1` Class B 비활성화 계약을 보존한다.
 
 ## 1. 배경 및 실측 근거 (`ADR-0023` Class B 재평가 트리거 충족)
 
