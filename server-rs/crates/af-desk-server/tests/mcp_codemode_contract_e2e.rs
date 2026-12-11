@@ -367,12 +367,18 @@ async fn live_room_records_identical_native_routes_from_all_providers() {
 async fn live_server_harness_issue_records_redacted_evidence_only_when_enabled() {
     for provider in ["claude", "codex", "agy"] {
         for off in [false, true] {
-            check_unattended_harness_tool(provider, off).await;
+            check_unattended_harness_tool(provider, off, false).await;
         }
     }
 }
 
-async fn check_unattended_harness_tool(provider: &str, off: bool) {
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn sandboxed_agy_can_report_a_harness_issue_while_desk_port_is_blocked() {
+    check_unattended_harness_tool("agy", false, true).await;
+}
+
+async fn check_unattended_harness_tool(provider: &str, off: bool, sandboxed: bool) {
     let root = unique_temp_dir("harness-issue");
     let cli = root.join("unattended-provider");
     write_mcp_probe_provider(&cli, "afdesk_harness");
@@ -385,6 +391,22 @@ async fn check_unattended_harness_tool(provider: &str, off: bool) {
         ],
     )
     .await;
+    if sandboxed {
+        let (status, settings) = http_req_with_bearer(
+            srv.port,
+            Method::PATCH,
+            "/api/settings",
+            TEST_TOKEN,
+            Some(json!({"autonomy":{"unattendedCap":"read_only"}})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "{settings}");
+        let config_path = cli.with_extension("json");
+        let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        config["deskPort"] = json!(srv.port);
+        fs::write(config_path, config.to_string()).unwrap();
+    }
     let db = DeskDb::open(&srv.data_dir.join("agentflow.db"), Some(&migrations_dir())).unwrap();
     let post =
         |path, body| http_req_with_bearer(srv.port, Method::POST, path, TEST_TOKEN, Some(body));
@@ -474,6 +496,11 @@ async fn check_unattended_harness_tool(provider: &str, off: bool) {
         assert!(records.is_empty());
     } else {
         let descriptor = descriptor.expect("report tool");
+        let port = observed["reportPort"].as_u64().expect("report port");
+        assert_ne!(port, u64::from(srv.port));
+        if sandboxed {
+            assert_eq!(observed["deskConnectDenied"], true, "{observed}");
+        }
         assert_eq!(observed["tools"], json!([descriptor]));
         assert_eq!(observed["denied"], "mcp_tool_not_allowed_for_scope");
         let call = &observed["call"];

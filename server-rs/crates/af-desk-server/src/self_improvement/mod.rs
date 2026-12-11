@@ -1,3 +1,4 @@
+pub(crate) mod report_mcp;
 pub mod retro_proposals;
 
 use std::collections::{BTreeMap, HashMap};

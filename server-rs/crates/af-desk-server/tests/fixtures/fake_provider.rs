@@ -224,6 +224,15 @@ fn provider_reply(
                 .clone();
             observed["result"] = rpc("tools/call", json!({"name":"room_route","arguments":{"action":"ask_owner","reason":"Review routing"}}))?["result"].clone();
         } else {
+            observed["reportPort"] = json!(url.parse::<http::Uri>()?.port_u16());
+            if let Some(port) = config["deskPort"].as_u64() {
+                let result = std::net::TcpStream::connect((
+                    std::net::Ipv4Addr::LOCALHOST,
+                    u16::try_from(port)?,
+                ));
+                observed["deskConnectDenied"] =
+                    json!(result.is_err_and(|err| err.kind() == io::ErrorKind::PermissionDenied));
+            }
             observed["tools"] = tools;
             observed["denied"] = rpc("tools/call", json!({"name":"desk.snapshot","arguments":{}}))?
                 ["error"]["data"]["code"]

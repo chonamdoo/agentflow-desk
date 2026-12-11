@@ -7084,7 +7084,7 @@ pub fn spawn_session_turn_with_provenance(
             crate::work_items::maybe_prepare_session_work_items_mcp(
                 &db,
                 &data_dir,
-                state.local_mcp_endpoint(),
+                &state,
                 &session.id,
                 session.project_id.as_deref(),
                 provider,
@@ -9001,7 +9001,7 @@ async fn execute_session_failover_attempt(
         crate::work_items::maybe_prepare_session_work_items_mcp(
             ctx.db,
             ctx.data_dir,
-            ctx.state.local_mcp_endpoint(),
+            ctx.state,
             &attempt_session.id,
             attempt_session.project_id.as_deref(),
             ctx.provider,
