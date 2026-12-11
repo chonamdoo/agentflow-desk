@@ -164,10 +164,66 @@ describe("lint-e2e-route-mocking analyzer", () => {
         [9, "{ route } (destructured)"],
         [10, "cdp Fetch.enable"],
         [12, "override window.fetch ="],
-        [14, 'override Object.defineProperty("fetch")'],
+        [14, "override Object.defineProperty(globalThis)"],
       ],
     );
     assert.ok(occurrences.every((o) => o.ruleId === ROUTE_MOCKING_RULES.API_ROUTE_INTERCEPT));
+  });
+
+  it("closes round-2 bypasses: regex alternation, computed CDP names, opaque init scripts, loopback aliases", () => {
+    const source = [
+      'const k = "route";',
+      "export async function bypass2(page, client) {",
+      "  await page.route(/snapshot|\\.png$/, (r) => r.continue());",
+      "  await client.send(`Fetch.enable`, {});",
+      '  await client.send("Fetch." + "fulfillRequest", {});',
+      '  await page.addInitScript("window.fetch = () => null");',
+      '  await page.addInitScript({ path: "mock-fetch.js" });',
+      "  Object.assign(window, { fetch: null });",
+      '  await page.route("http://127.0.0.2:4318/**", (r) => r.continue());',
+      '  await page[k]("**/api/x", (r) => r.continue());',
+      "}",
+      "",
+    ].join("\n");
+    assert.deepEqual(
+      scanSourceForRouteMocking(source, SPEC_REL).occurrences.map((o) => [o.line, o.key]),
+      [
+        [3, "page.route(/snapshot|\\.png$/)"],
+        [4, "cdp Fetch.enable"],
+        [5, "cdp Fetch.fulfillRequest"],
+        [6, 'opaque page.addInitScript("window.fetch = () => null")'],
+        [7, 'opaque page.addInitScript({ path: "mock-fetch.js" })'],
+        [8, "override Object.assign(window)"],
+        [9, 'page.route("http://127.0.0.2:4318/**")'],
+        [10, 'page[k]("**/api/x")'],
+      ],
+    );
+  });
+
+  it("does not flag unrelated route fields, stats.fetch or latch.fulfill", () => {
+    const source = [
+      "function spy() {}",
+      "export async function fine(page, body, stats, routeLatch) {",
+      "  expect(body.route).toBe('/x');",
+      "  const { route } = body;",
+      "  const pick = ({ route: r }) => r;",
+      "  stats.fetch = 1;",
+      "  routeLatch.fulfill();",
+      "  await page.addInitScript(spy);",
+      "  return [route, pick];",
+      "}",
+      "",
+    ].join("\n");
+    assert.deepEqual(scanSourceForRouteMocking(source, SPEC_REL).occurrences, []);
+  });
+
+  it("does not walk symlinked directories outside the scanned root", () => {
+    const outside = createTempTree({
+      "deep/x.spec.ts": 'page.route("**/api/outside", (r) => r.continue());\n',
+    });
+    const root = createTempTree({ [SPEC_REL]: CLEAN_SPEC, [DEFAULT_BASELINE_REL]: "" });
+    symlinkSync(outside, join(root, "apps/web/e2e/linked-dir"));
+    assert.equal(scanRouteMocking({ rootDir: root }).occurrences.length, 0);
   });
 
   it("allows external hosts, static assets and non-route fulfill calls", () => {

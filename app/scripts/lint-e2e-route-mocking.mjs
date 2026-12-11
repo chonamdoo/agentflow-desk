@@ -53,7 +53,10 @@ const SKIP_DIRS = new Set(["node_modules", ".git", "test-results", "playwright-r
 const ROUTE_METHODS = new Set(["route", "routeWebSocket"]);
 const HAR_METHODS = new Set(["routeFromHAR"]);
 const INTERCEPT_MEMBERS = new Set([...ROUTE_METHODS, ...HAR_METHODS]);
-const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "0.0.0.0", "[::1]", "::1"]);
+const LOCAL_HOSTS = new Set(["localhost", "0.0.0.0", "[::1]", "::1", "[::]"]);
+const GLOBAL_OBJECTS = new Set(["window", "globalThis", "self", "global"]);
+const PLAYWRIGHT_RECEIVER = /(?:page|context|ctx)$/i;
+const FUNCTION_TYPES = new Set(["ArrowFunctionExpression", "FunctionExpression"]);
 const STATIC_EXTENSIONS = new Set([
   "png",
   "jpg",
@@ -164,11 +167,14 @@ function unwrapExpr(node) {
   return cur;
 }
 
-function memberMethodName(callee) {
+function memberMethodName(callee, constStrings = null) {
   const member = unwrapExpr(callee);
   if (member?.type !== "MemberExpression") return null;
   const prop = member.property;
   if (!member.computed && prop?.type === "Identifier") return prop.name;
+  if (member.computed && prop?.type === "Identifier" && constStrings) {
+    return constStrings.get(prop.name) ?? null;
+  }
   if (member.computed && prop?.type === "Literal" && typeof prop.value === "string") {
     return prop.value;
   }
@@ -190,6 +196,36 @@ function normalizeText(text) {
 
 function sliceOf(source, node) {
   return source.slice(node.start, node.end);
+}
+
+function tailName(source, node) {
+  const target = unwrapExpr(node);
+  if (!target) return "";
+  if (target.type === "Identifier") return target.name;
+  if (target.type === "ThisExpression") return "this";
+  if (target.type === "MemberExpression" && !target.computed) return target.property?.name ?? "";
+  return normalizeText(sliceOf(source, target));
+}
+
+function collectLocalFunctions(ast) {
+  const names = new Set();
+  walkWithAncestors(ast, (node) => {
+    if (node.type === "FunctionDeclaration" && node.id?.name) names.add(node.id.name);
+    if (
+      node.type === "VariableDeclarator" &&
+      node.id?.type === "Identifier" &&
+      FUNCTION_TYPES.has(unwrapExpr(node.init)?.type)
+    ) {
+      names.add(node.id.name);
+    }
+  });
+  return names;
+}
+
+function isInspectableScript(node, localFunctions) {
+  const target = unwrapExpr(node);
+  if (FUNCTION_TYPES.has(target?.type)) return true;
+  return target?.type === "Identifier" && localFunctions.has(target.name);
 }
 
 function collectConstStrings(ast) {
@@ -242,7 +278,8 @@ function externalHostOf(glob) {
   const match = /^(?:https?|wss?):\/\/([^/]+)(?:\/|$)/i.exec(glob);
   if (!match || /[*?{}[\]]/.test(match[1])) return null;
   const host = match[1].replace(/:\d+$/, "").toLowerCase();
-  return LOCAL_HOSTS.has(host) ? null : host;
+  const local = LOCAL_HOSTS.has(host) || /^127\./.test(host) || host.endsWith(".localhost");
+  return local ? null : host;
 }
 
 function isStaticAssetGlob(glob) {
@@ -259,11 +296,12 @@ function globTargetsApi(glob) {
 }
 
 function regexTargetsApi(pattern) {
-  return API_WORD_IN_REGEX.test(pattern) || !STATIC_EXT_IN_REGEX.test(pattern);
+  if (API_WORD_IN_REGEX.test(pattern) || pattern.includes("|")) return true;
+  return !STATIC_EXT_IN_REGEX.test(pattern);
 }
 
 function classifyRouteCall(node, constStrings) {
-  const method = memberMethodName(node.callee);
+  const method = memberMethodName(node.callee, constStrings);
   if (!method) return null;
   if (HAR_METHODS.has(method)) return { method, targetsApi: true };
   if (!ROUTE_METHODS.has(method)) return null;
@@ -292,32 +330,59 @@ function isDirectCallee(node, ancestors) {
 
 function looksLikeRouteFulfill(node, source) {
   const member = unwrapExpr(node.callee);
-  if (/route/i.test(sliceOf(source, member.object))) return true;
+  if (/route$/i.test(tailName(source, member.object))) return true;
   return unwrapExpr(node.arguments?.[0])?.type === "ObjectExpression";
 }
 
-function overrideTarget(node, source, constStrings) {
+function isGlobalObject(source, node) {
+  return GLOBAL_OBJECTS.has(tailName(source, node));
+}
+
+function overrideTarget(node, source, constStrings, localFunctions) {
   if (node.type === "AssignmentExpression") {
     const left = unwrapExpr(node.left);
-    const name =
-      left?.type === "Identifier"
-        ? left.name
-        : left?.type === "MemberExpression"
-          ? memberMethodName(left)
-          : null;
     const leftText = sliceOf(source, node.left);
-    if (OVERRIDDEN_GLOBALS.has(name) || leftText.includes("XMLHttpRequest")) {
+    const overridesGlobal =
+      (left?.type === "Identifier" && OVERRIDDEN_GLOBALS.has(left.name)) ||
+      (left?.type === "MemberExpression" &&
+        OVERRIDDEN_GLOBALS.has(memberMethodName(left, constStrings)) &&
+        isGlobalObject(source, left.object));
+    if (overridesGlobal || leftText.includes("XMLHttpRequest")) {
       return `override ${normalizeText(leftText)} =`;
     }
     return null;
   }
-  if (node.type === "CallExpression" && memberMethodName(node.callee) === "defineProperty") {
+  if (node.type !== "CallExpression") return null;
+  const method = memberMethodName(node.callee, constStrings);
+  const target = node.arguments?.[0];
+  if (method === "defineProperty" && target && isGlobalObject(source, target)) {
     const prop = staticStringOf(node.arguments?.[1], constStrings);
-    if (OVERRIDDEN_GLOBALS.has(prop)) {
-      return `override ${normalizeText(sliceOf(source, node.callee))}(${JSON.stringify(prop)})`;
+    if (prop === null || OVERRIDDEN_GLOBALS.has(prop)) {
+      return `override ${normalizeText(sliceOf(source, node.callee))}(${normalizeText(sliceOf(source, target))})`;
     }
   }
+  if (method === "assign" && target && isGlobalObject(source, target)) {
+    return `override ${normalizeText(sliceOf(source, node.callee))}(${normalizeText(sliceOf(source, target))})`;
+  }
+  if (method === "addInitScript" && !isInspectableScript(target, localFunctions)) {
+    return `opaque ${normalizeText(sliceOf(source, node.callee))}(${target ? normalizeText(sliceOf(source, target)) : ""})`;
+  }
   return null;
+}
+
+function cdpMethodOf(node, ancestors, constStrings) {
+  if (
+    node.type !== "Literal" &&
+    node.type !== "TemplateLiteral" &&
+    node.type !== "BinaryExpression"
+  ) {
+    return null;
+  }
+  const parent = ancestors[ancestors.length - 1];
+  if (parent?.type === "TemplateLiteral") return null;
+  if (parent?.type === "BinaryExpression" && parent.operator === "+") return null;
+  const value = staticStringOf(node, constStrings);
+  return CDP_INTERCEPT_METHODS.has(value) ? value : null;
 }
 
 function routeCallKey(source, node) {
@@ -377,6 +442,7 @@ export function scanSourceForRouteMocking(source, relPosix) {
 
   const program = ast.program ?? ast;
   const constStrings = collectConstStrings(program);
+  const localFunctions = collectLocalFunctions(program);
   const routeInfo = new Map();
   walkWithAncestors(program, (node) => {
     if (node.type !== "CallExpression") return;
@@ -392,13 +458,25 @@ export function scanSourceForRouteMocking(source, relPosix) {
   const INTERCEPT = ROUTE_MOCKING_RULES.API_ROUTE_INTERCEPT;
   walkWithAncestors(program, (node, ancestors) => {
     if (node.type === "MemberExpression") {
-      const name = memberMethodName(node);
-      if (INTERCEPT_MEMBERS.has(name) && !isDirectCallee(node, ancestors)) {
+      const name = memberMethodName(node, constStrings);
+      if (
+        INTERCEPT_MEMBERS.has(name) &&
+        !isDirectCallee(node, ancestors) &&
+        PLAYWRIGHT_RECEIVER.test(tailName(source, node.object))
+      ) {
         record(INTERCEPT, node, `${normalizeText(sliceOf(source, node))} (indirect)`);
       }
       return;
     }
     if (node.type === "ObjectPattern") {
+      const parent = ancestors[ancestors.length - 1];
+      const from =
+        parent?.type === "VariableDeclarator" && parent.id === node
+          ? parent.init
+          : parent?.type === "AssignmentExpression" && parent.left === node
+            ? parent.right
+            : null;
+      if (!from || !PLAYWRIGHT_RECEIVER.test(tailName(source, from))) return;
       for (const prop of node.properties ?? []) {
         const keyName = prop.type === "Property" && !prop.computed ? prop.key?.name : null;
         if (INTERCEPT_MEMBERS.has(keyName)) {
@@ -407,12 +485,13 @@ export function scanSourceForRouteMocking(source, relPosix) {
       }
       return;
     }
-    if (node.type === "Literal" && CDP_INTERCEPT_METHODS.has(node.value)) {
-      record(INTERCEPT, node, `cdp ${node.value}`);
+    const cdp = cdpMethodOf(node, ancestors, constStrings);
+    if (cdp) {
+      record(INTERCEPT, node, `cdp ${cdp}`);
       return;
     }
     if (node.type !== "CallExpression" && node.type !== "AssignmentExpression") return;
-    const override = overrideTarget(node, source, constStrings);
+    const override = overrideTarget(node, source, constStrings, localFunctions);
     if (override) {
       record(INTERCEPT, node, override);
       return;
@@ -423,7 +502,7 @@ export function scanSourceForRouteMocking(source, relPosix) {
       record(INTERCEPT, node, info.key);
       return;
     }
-    if (memberMethodName(node.callee) !== "fulfill") return;
+    if (memberMethodName(node.callee, constStrings) !== "fulfill") return;
     const scoped = fulfillScope(ancestors, routeInfo);
     if (!scoped) return;
     if (!scoped.inRoute && !looksLikeRouteFulfill(node, source)) return;
@@ -514,6 +593,7 @@ function walkDirectory(rootDir, currentDir, out, visited = new Set()) {
     throw error;
   }
   if (visited.has(realDir)) return;
+  if (realDir !== rootDir && !realDir.startsWith(`${rootDir}/`)) return;
   visited.add(realDir);
   entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   for (const entry of entries) {
