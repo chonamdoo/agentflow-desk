@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::rusqlite::Connection;
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::server::spawn_server;
+use af_desk_server::server::{spawn_server, spawn_server_without_af_projector};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
 use http::{HeaderMap, Method, Request, StatusCode};
@@ -244,7 +244,7 @@ async fn qa_report_requires_lease_and_binding_evidence_and_first_wins() {
     fs::create_dir_all(&lock_dir).expect("mkdir lock");
     fs::create_dir_all(repo_dir.join(".git")).expect("mkdir git");
 
-    let handle = spawn_server(test_config(&data_dir, &lock_dir), None)
+    let handle = spawn_server_without_af_projector(test_config(&data_dir, &lock_dir), None)
         .await
         .expect("spawn server");
     let port = handle.port();
@@ -776,7 +776,7 @@ async fn qa_request_commit_sha_resolves_from_af_projection_and_fails_closed() {
     let pr_sha = "abcdef1234567890abcdef1234567890abcdef12";
     seed_projection_db(&data_dir, "af-proj-1", &repo_dir, pr_sha);
 
-    let handle = spawn_server(test_config(&data_dir, &lock_dir), None)
+    let handle = spawn_server_without_af_projector(test_config(&data_dir, &lock_dir), None)
         .await
         .expect("spawn server");
     let port = handle.port();

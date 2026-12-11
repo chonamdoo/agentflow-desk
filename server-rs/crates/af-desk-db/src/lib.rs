@@ -29,6 +29,7 @@ pub mod pm_swarm;
 pub mod project_brief_read;
 pub mod project_config;
 pub mod projection;
+pub mod projection_writer;
 pub mod qa_nodes_leases;
 pub mod qa_summary_read;
 pub mod read;
@@ -106,6 +107,7 @@ pub use project_brief_read::{
     SealedAfRunReceiptInfo, resolve_bot_project_readable_ids,
 };
 pub use projection::{ProjectionPrShaLookup, ProjectionReader};
+pub use projection_writer::{ProjectionApplyReport, ProjectionWriter};
 pub use read::DEFAULT_USAGE_PRICES_AS_OF;
 pub use rusqlite;
 pub use session_tool_approvals::{
