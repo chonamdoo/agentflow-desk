@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::host_mode::HostMode;
+use crate::{policy_scalars, swarm_scalars};
 
 const PROTECTED_DIR_SEGMENTS: &[&str] = &[".git", ".agent-flow", ".ssh", ".aws"];
 const ALWAYS_FORBIDDEN_CONFIG_DIR_SEGMENTS: &[&str] = &[".git", ".ssh", ".aws"];
@@ -149,7 +150,7 @@ impl StepApprovalDecision {
 }
 
 pub const fn step_approval_decision(approved: bool) -> StepApprovalDecision {
-    if approved {
+    if policy_scalars::approval_advances(!approved) != 0 {
         StepApprovalDecision::Advance
     } else {
         StepApprovalDecision::Reject
@@ -160,7 +161,7 @@ pub const fn step_approval_decision(approved: bool) -> StepApprovalDecision {
 #[serde(rename_all = "snake_case")]
 pub enum AutonomyLevel {
     ReadOnly = 0,
-    Supervised = 1,
+    Supervised = swarm_scalars::SUPERVISED as isize,
     WorkspaceAuto = 2,
     Full = 3,
 }
@@ -338,11 +339,13 @@ pub fn normalize_provider_key(raw: &str) -> String {
 }
 
 pub fn stop_decision(input: &StopInput) -> Option<PolicyDenyReason> {
-    if input.host_mode != HostMode::Normal {
-        return Some(PolicyDenyReason::HostBootHold);
-    }
-    if input.estop {
-        return Some(PolicyDenyReason::EstopActive);
+    let normal = input.host_mode == HostMode::Normal;
+    if policy_scalars::policy_access(normal, input.estop, false) == 0 {
+        return Some(if normal {
+            PolicyDenyReason::EstopActive
+        } else {
+            PolicyDenyReason::HostBootHold
+        });
     }
     if input.scope_paused {
         return Some(PolicyDenyReason::ScopePaused);
@@ -358,13 +361,11 @@ pub fn provider_decision(
     disabled_providers: &[String],
 ) -> Result<String, PolicyDenyReason> {
     let norm = normalize_provider_key(requested_provider);
-    if norm.is_empty() {
-        return Err(PolicyDenyReason::ProviderDisabled);
-    }
-    if disabled_providers
-        .iter()
-        .any(|entry| normalize_provider_key(entry) == norm)
-    {
+    let disabled = norm.is_empty()
+        || disabled_providers
+            .iter()
+            .any(|entry| normalize_provider_key(entry) == norm);
+    if policy_scalars::policy_access(true, false, disabled) == 0 {
         return Err(PolicyDenyReason::ProviderDisabled);
     }
     Ok(norm)
@@ -811,16 +812,23 @@ pub fn has_protected_write_target(input: &ProtectedPathInput) -> bool {
 pub fn effective_autonomy(input: &AutonomyInput) -> (AutonomyLevel, ApprovalAskPolicy) {
     let mut level = input.requested.min(input.shape_cap);
     level = level.min(input.owner_cap);
-    level = level.min(input.parent_cap);
     if !input.attended {
         level = level.min(input.unattended_cap);
-    }
-    if input.grant != ElevationGrant::Owner {
-        level = level.min(AutonomyLevel::Supervised);
     }
     if input.is_blackbox {
         level = level.min(AutonomyLevel::WorkspaceAuto);
     }
+    let rank = swarm_scalars::narrow_provenance_autonomy(
+        input.parent_cap.rank(),
+        level.rank(),
+        input.grant == ElevationGrant::Owner,
+    );
+    let level = match rank {
+        n if n == AutonomyLevel::Full.rank() => AutonomyLevel::Full,
+        n if n == AutonomyLevel::WorkspaceAuto.rank() => AutonomyLevel::WorkspaceAuto,
+        swarm_scalars::SUPERVISED => AutonomyLevel::Supervised,
+        _ => AutonomyLevel::ReadOnly,
+    };
     let ask = if input.attended {
         ApprovalAskPolicy::Owner
     } else {

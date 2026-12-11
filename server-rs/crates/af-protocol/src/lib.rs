@@ -7,6 +7,8 @@ pub mod factory;
 pub mod host_mode;
 pub mod policy;
 pub mod review_verdict;
+mod scalars;
+pub use scalars::{policy_scalars, swarm_scalars};
 pub mod settings;
 
 pub use bots::{BotDirectWriteScope, BotEffectiveWriteScope, BotWriteScopeReason};

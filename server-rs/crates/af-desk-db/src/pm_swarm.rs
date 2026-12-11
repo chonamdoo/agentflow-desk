@@ -1,3 +1,6 @@
+use af_protocol::swarm_scalars::{
+    APPROVED, UNAPPROVED, WITHDRAWN, can_dispatch_slice, classify_slice_approval,
+};
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -443,35 +446,46 @@ fn claim_slot_on_conn(
     user_turn_id: Option<&str>,
 ) -> Result<Committed<PmSwarmSlice>, DbError> {
     let slice = require_slice(conn, slice_id)?;
-    if slice.state != SliceState::Approved {
-        return Err(conflict("slice_not_approved", "slice is not approved"));
-    }
-    if slice.start_attempted {
+    let approved = slice.state == SliceState::Approved;
+    if approved && slice.start_attempted {
         return Err(conflict(
             "start_already_attempted",
             "slice start was already attempted",
         ));
     }
-    if user_turn_id.is_some() && slice.mode != SliceMode::Single {
+    if approved && user_turn_id.is_some() && slice.mode != SliceMode::Single {
         return Err(DbError::InvalidInput {
             code: "slice_not_single",
             message: "only single-mode slices claim a user-turn slot".to_string(),
         });
     }
-    if is_estop_on_conn(conn)? {
-        return Err(conflict("estop_active", "Desk emergency stop is active"));
-    }
+    let estop = approved && is_estop_on_conn(conn)?;
+    let approval = if approved && !estop {
+        Some(classify_slice_approval(
+            estop_epoch_on_conn(conn)?.cast_unsigned(),
+            slice.authorized_estop_epoch.cast_unsigned(),
+        ))
+    } else {
+        None
+    };
+    let state = if approved { APPROVED } else { UNAPPROVED };
     let now = now_iso();
-    if estop_epoch_on_conn(conn)? != slice.authorized_estop_epoch {
-        conn.execute(
-            "UPDATE pm_swarm_slices SET state = 'withdrawn', updated_at = ?2 \
-             WHERE slice_id = ?1 AND state = 'approved'",
-            params![slice_id, now],
-        )?;
-        return Ok(Committed::Refused(conflict(
-            "estop_epoch_changed",
-            "emergency stop epoch changed since authorization",
-        )));
+    if !can_dispatch_slice(state, estop, approval == Some(APPROVED)) {
+        if approval == Some(WITHDRAWN) {
+            conn.execute(
+                "UPDATE pm_swarm_slices SET state = 'withdrawn', updated_at = ?2 \
+                 WHERE slice_id = ?1 AND state = 'approved'",
+                params![slice_id, now],
+            )?;
+            return Ok(Committed::Refused(conflict(
+                "estop_epoch_changed",
+                "emergency stop epoch changed since authorization",
+            )));
+        }
+        if estop {
+            return Err(conflict("estop_active", "Desk emergency stop is active"));
+        }
+        return Err(conflict("slice_not_approved", "slice is not approved"));
     }
     if let Some(user_turn_id) = user_turn_id {
         let inserted = conn.execute(
@@ -930,7 +944,11 @@ impl DeskDb {
                 return Err(conflict("estop_active", "Desk emergency stop is active"));
             }
             let now = now_iso();
-            if estop_epoch_on_conn(conn)? != approved_epoch {
+            if classify_slice_approval(
+                estop_epoch_on_conn(conn)?.cast_unsigned(),
+                approved_epoch.cast_unsigned(),
+            ) == WITHDRAWN
+            {
                 conn.execute(
                     "UPDATE pm_swarm_notes SET approved_at = NULL, approved_estop_epoch = NULL, \
                      updated_at = ?2 WHERE kind = 'plan' AND plan_id = ?1 AND consumed_at IS NULL",

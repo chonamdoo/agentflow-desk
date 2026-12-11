@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
+if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi
+set +o posix
 set -euo pipefail
 
 if [ "${AFDESK_B_OFF:-0}" = "1" ] || [ "${AF_B_OFF:-0}" = "1" ]; then
+  if [ "${1:-}" = "--all" ]; then
+    echo "check-anneal FAIL: --all requires an enabled Class B gate" >&2
+    exit 2
+  fi
   echo "check-anneal: skipped (Class B disabled via AFDESK_B_OFF/AF_B_OFF)"
   exit 0
 fi
@@ -17,7 +23,53 @@ fi
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
 DEFAULT_REQ="$REPO_ROOT/design/anneal/hold_gate_scalars/request.json"
+if [ "$#" -gt 1 ]; then
+  echo "usage: $0 [--all | request.json]" >&2
+  exit 2
+fi
+if [ "${1:-}" = "--all" ]; then
+  for package in hold_gate_scalars decision_grounding_scalars policy_scalars swarm_provenance_scalars; do
+    bash "$0" "$REPO_ROOT/design/anneal/$package/request.json"
+    echo "check-anneal: $package PASS (BodyVerified + Proof.verify)"
+  done
+  exit 0
+fi
 REQ="${1:-$DEFAULT_REQ}"
+
+MANIFEST_LINES=$(python3 - "$REPO_ROOT" "$REQ" <<'PYTHON'
+import json
+import re
+import sys
+from pathlib import Path
+
+repo, request = (Path(arg).resolve() for arg in sys.argv[1:])
+def inside(path):
+    path = path.resolve()
+    if path != repo and repo not in path.parents:
+        sys.exit(f"check-anneal FAIL: {path} is outside repo root {repo}")
+    return path
+
+def read(path):
+    try:
+        return inside(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        sys.exit(f"check-anneal FAIL: {error}")
+
+data = json.loads(read(request))
+comp, proof = data["compilation"], data["proof"]
+rust_root = inside(request.parent / comp["source_root"])
+proof_root = inside(request.parent / proof["source_root"])
+sources = [(proof_root / src["path"]).resolve() for src in proof["sources"]]
+for path in set(sources).union(request.parent.rglob("*.lean")):
+    if re.search(r"\bsorry\b", read(path)):
+        sys.exit(f"check-anneal FAIL: sorry in {path.relative_to(repo)}")
+print(request.relative_to(repo))
+paths = [repo / "tools/check-anneal.sh", request, *sources]
+paths.extend(rust_root / path for path in [comp["crate_root"], *comp["source_files"]])
+for path in dict.fromkeys(inside(p).relative_to(repo) for p in paths):
+    print(path)
+PYTHON
+)
 
 OS=$(uname -s)
 if [ "$OS" = "Darwin" ]; then
@@ -25,43 +77,6 @@ if [ "$OS" = "Darwin" ]; then
     echo "check-anneal FAIL: limactl is required on macOS because google/anneal requires Linux (/proc + ExecSeal)" >&2
     exit 2
   fi
-  if [ ! -r "$REQ" ]; then
-    echo "check-anneal FAIL: request file not readable: $REQ" >&2
-    exit 2
-  fi
-  MANIFEST_LINES=$(python3 - "$REPO_ROOT" "$REQ" <<'PY'
-import json, os, sys
-repo = os.path.realpath(sys.argv[1])
-req = os.path.realpath(sys.argv[2])
-req_rel = os.path.relpath(req, repo)
-if req_rel == ".." or req_rel.startswith(".." + os.sep) or os.path.isabs(req_rel):
-    sys.stderr.write(f"check-anneal FAIL: request {req} is outside repo root {repo}\n")
-    sys.exit(2)
-with open(req, "r", encoding="utf-8") as fh:
-    data = json.load(fh)
-comp = data["compilation"]
-src_root_abs = os.path.realpath(os.path.join(os.path.dirname(req), comp["source_root"]))
-src_rel = os.path.relpath(src_root_abs, repo)
-if src_rel == ".." or src_rel.startswith(".." + os.sep) or os.path.isabs(src_rel):
-    sys.stderr.write(f"check-anneal FAIL: source_root {src_root_abs} is outside repo root {repo}\n")
-    sys.exit(2)
-paths = ["tools/check-anneal.sh", os.path.dirname(req_rel)]
-seen = set(paths)
-candidates = [comp["crate_root"]] + list(comp.get("source_files", []))
-for rel_name in candidates:
-    f_abs = os.path.realpath(os.path.join(src_root_abs, rel_name))
-    f_rel = os.path.relpath(f_abs, repo)
-    if f_rel == ".." or f_rel.startswith(".." + os.sep) or os.path.isabs(f_rel):
-        sys.stderr.write(f"check-anneal FAIL: source file {f_abs} is outside repo root {repo}\n")
-        sys.exit(2)
-    if f_rel not in seen:
-        seen.add(f_rel)
-        paths.append(f_rel)
-print(req_rel)
-for p in paths:
-    print(p)
-PY
-)
   REQ_REL=""
   TAR_PATHS=()
   while IFS= read -r line; do
@@ -135,7 +150,7 @@ if [ ! -f "$READY" ]; then
 fi
 '
 
-  tar -C "$REPO_ROOT" -cf - "${TAR_PATHS[@]}" | \
+  /usr/bin/tar --no-mac-metadata --no-xattrs -C "$REPO_ROOT" -cf - "${TAR_PATHS[@]}" | \
     limactl shell --workdir /tmp "$INSTANCE" -- bash -c '
 set -euo pipefail
 REQ_REL="$1"
