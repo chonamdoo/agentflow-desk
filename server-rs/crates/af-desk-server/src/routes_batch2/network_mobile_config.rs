@@ -4413,7 +4413,7 @@ fn builtin_mcp_marketplace_catalog() -> Vec<Value> {
             "transport": "stdio",
             "hostCompat": "local_mac",
             "riskTier": "mutating_requires_approval",
-            "defaultActionClasses": ["read_local", "write_scoped"],
+            "defaultActionClasses": af_desk_db::write::FILESYSTEM_MCP_ACTION_CLASSES,
             "pinnedPackage": {
                 "registry": "npm",
                 "name": "@modelcontextprotocol/server-filesystem",
@@ -4437,7 +4437,7 @@ fn builtin_mcp_marketplace_catalog() -> Vec<Value> {
                     "kind": "path"
                 }
             ],
-            "expectedToolsPreview": ["read_file", "write_file", "list_directory", "search_files"],
+            "expectedToolsPreview": af_desk_db::write::FILESYSTEM_MCP_EXPECTED_TOOLS,
             "tags": ["files", "local", "official"]
         }),
         json!({

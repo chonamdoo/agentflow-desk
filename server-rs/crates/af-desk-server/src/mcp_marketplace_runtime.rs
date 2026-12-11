@@ -306,10 +306,11 @@ pub fn build_preview(
         entry.get("riskTier").and_then(Value::as_str),
     )
     .to_string();
-    let default_action_classes = entry
-        .get("defaultActionClasses")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
+    let default_action_classes =
+        af_desk_db::write::normalize_mcp_catalog_entry_effective_surface(entry)
+            .get("defaultActionClasses")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
     let required_secrets = entry
         .get("requiredSecrets")
         .and_then(Value::as_array)
@@ -1965,7 +1966,7 @@ pub async fn refresh_remote_catalog(
 
     let normalized_entries: Vec<Value> = entries_arr
         .iter()
-        .map(normalize_remote_catalog_entry_risk_tier)
+        .map(af_desk_db::write::normalize_mcp_catalog_entry_effective_surface)
         .collect();
     let updated_at = now_ms();
     let count = normalized_entries.len();
@@ -1976,33 +1977,6 @@ pub async fn refresh_remote_catalog(
         "source": "remote_cached",
         "updatedAt": updated_at,
     }))
-}
-
-fn normalize_remote_catalog_entry_risk_tier(entry: &Value) -> Value {
-    let mut cloned = entry.clone();
-    if let Some(obj) = cloned.as_object_mut() {
-        let catalog_id = obj.get("id").and_then(Value::as_str);
-        let cmd_template = obj.get("commandTemplate");
-        let pkg_is_filesystem = obj
-            .get("pinnedPackage")
-            .and_then(|pkg| pkg.get("name"))
-            .and_then(Value::as_str)
-            .is_some_and(|name| {
-                name.trim()
-                    .eq_ignore_ascii_case("@modelcontextprotocol/server-filesystem")
-            });
-        let effective = if pkg_is_filesystem {
-            "mutating_requires_approval"
-        } else {
-            af_desk_db::write::effective_mcp_install_risk_tier(
-                catalog_id,
-                cmd_template,
-                obj.get("riskTier").and_then(Value::as_str),
-            )
-        };
-        obj.insert("riskTier".to_string(), Value::String(effective.to_string()));
-    }
-    cloned
 }
 
 async fn post_http_jsonrpc(

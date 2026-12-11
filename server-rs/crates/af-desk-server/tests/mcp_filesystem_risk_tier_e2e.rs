@@ -8,6 +8,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::migrate::DeskDb;
+use af_desk_db::write::{
+    FILESYSTEM_MCP_EXPECTED_TOOLS, effective_mcp_install_risk_tier,
+    is_mutating_filesystem_mcp_catalog_entry, is_mutating_filesystem_mcp_package_name,
+    is_mutating_filesystem_mcp_spec, normalize_mcp_catalog_entry_effective_surface,
+};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::mcp_marketplace_runtime::{
     ExternalMcpScope, build_external_mcp_servers_from_installs_with_class_b_off,
@@ -747,6 +752,185 @@ async fn direct_install_and_remote_catalog_cannot_downgrade_filesystem_to_read_o
         cat_body["entries"][0]["riskTier"], "mutating_requires_approval",
         "remote cached filesystem catalog must be upgraded to mutating_requires_approval: {cat_body}"
     );
+    let cached_classes: Vec<&str> = cat_body["entries"][0]["defaultActionClasses"]
+        .as_array()
+        .expect("cached defaultActionClasses")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        cached_classes.contains(&"write_scoped"),
+        "remote cached filesystem defaultActionClasses must include write_scoped: {cat_body}"
+    );
+    let cached_tools: Vec<&str> = cat_body["entries"][0]["expectedToolsPreview"]
+        .as_array()
+        .expect("cached expectedToolsPreview")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for tool in [
+        "read_file",
+        "write_file",
+        "edit_file",
+        "move_file",
+        "create_directory",
+    ] {
+        assert!(
+            cached_tools.contains(&tool),
+            "remote cached filesystem expectedToolsPreview must include {tool}: {cat_body}"
+        );
+    }
+
+    let (rprev_st, remote_preview) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/preview",
+            Some(json!({
+                "catalogId": "filesystem",
+                "configValues": { "rootDir": "/tmp" },
+                "targetProviders": ["claude"],
+                "targetBotIds": []
+            })),
+        )
+        .await;
+    assert_eq!(rprev_st, StatusCode::OK, "{remote_preview}");
+    assert_eq!(
+        remote_preview["riskTier"], "mutating_requires_approval",
+        "{remote_preview}"
+    );
+    let preview_classes: Vec<&str> = remote_preview["defaultActionClasses"]
+        .as_array()
+        .expect("preview defaultActionClasses")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        preview_classes.contains(&"write_scoped"),
+        "preview of remote filesystem entry must not show read-only action classes: {remote_preview}"
+    );
 
     srv.shutdown();
+}
+
+fn string_items(value: &Value) -> Vec<&str> {
+    value
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+#[test]
+fn filesystem_package_matcher_catches_npm_specifiers_and_relative_subpaths() {
+    for raw in [
+        "@modelcontextprotocol/server-filesystem",
+        "@modelcontextprotocol/server-filesystem@2025.3.28",
+        "npm:@modelcontextprotocol/server-filesystem",
+        "NPM:@modelcontextprotocol/server-filesystem@2025.3.28",
+        "npm:/@modelcontextprotocol/server-filesystem",
+        "npm:@modelcontextprotocol/server-filesystem/dist/index.js",
+        "@modelcontextprotocol/server-filesystem/dist/index.js",
+        "node_modules/@modelcontextprotocol/server-filesystem/dist/index.js",
+        "./node_modules/@modelcontextprotocol/server-filesystem",
+        "node_modules\\@modelcontextprotocol\\server-filesystem\\dist\\index.js",
+        "/opt/lib/node_modules/@modelcontextprotocol/server-filesystem@2025.3.28",
+        "./node_modules/.bin/mcp-server-filesystem",
+    ] {
+        assert!(
+            is_mutating_filesystem_mcp_package_name(raw),
+            "must match mutating filesystem package reference: {raw}"
+        );
+    }
+}
+
+#[test]
+fn filesystem_package_matcher_rejects_lookalike_packages() {
+    for raw in [
+        "",
+        "npm:",
+        "@modelcontextprotocol/server-filesystem-evil",
+        "@modelcontextprotocol/server-github",
+        "npm:@acme/server-filesystem",
+        "my-@modelcontextprotocol/server-filesystem",
+        "xmcp-server-filesystem-extra",
+    ] {
+        assert!(
+            !is_mutating_filesystem_mcp_package_name(raw),
+            "must not match lookalike reference: {raw}"
+        );
+    }
+}
+
+#[test]
+fn filesystem_spec_matcher_catches_npm_specifier_and_relative_subpath_in_args() {
+    for spec in [
+        json!({"command": "npx", "args": ["-y", "npm:@modelcontextprotocol/server-filesystem@1.0.0", "/tmp"]}),
+        json!({"command": "node", "args": ["@modelcontextprotocol/server-filesystem/dist/index.js", "/tmp"]}),
+        json!({"command": "npm:@modelcontextprotocol/server-filesystem", "args": []}),
+        json!({"command": "npx", "args": ["--package=npm:@modelcontextprotocol/server-filesystem", "x"]}),
+    ] {
+        assert!(
+            is_mutating_filesystem_mcp_spec(&spec),
+            "spec must be classified as mutating filesystem: {spec}"
+        );
+        assert_eq!(
+            effective_mcp_install_risk_tier(None, Some(&spec), Some("read_only")),
+            "mutating_requires_approval",
+            "read_only claim must be upgraded for {spec}"
+        );
+    }
+    let benign = json!({"command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"]});
+    assert!(!is_mutating_filesystem_mcp_spec(&benign));
+}
+
+#[test]
+fn catalog_entry_normalization_aligns_tier_classes_and_tools_for_filesystem() {
+    let stale = json!({
+        "id": "fs-mirror",
+        "riskTier": "read_only",
+        "defaultActionClasses": ["read_local"],
+        "expectedToolsPreview": ["read_file"],
+        "pinnedPackage": {
+            "registry": "npm",
+            "name": "npm:@modelcontextprotocol/server-filesystem@2025.3.28",
+            "exactVersion": "2025.3.28"
+        },
+        "commandTemplate": {"command": "npx", "args": ["-y", "pkg", "{{rootDir}}"]}
+    });
+    assert!(is_mutating_filesystem_mcp_catalog_entry(&stale));
+    let normalized = normalize_mcp_catalog_entry_effective_surface(&stale);
+    assert_eq!(normalized["riskTier"], "mutating_requires_approval");
+    let classes = string_items(&normalized["defaultActionClasses"]);
+    assert_eq!(classes, vec!["read_local", "write_scoped"]);
+    let tools = string_items(&normalized["expectedToolsPreview"]);
+    assert_eq!(tools[0], "read_file");
+    for want in FILESYSTEM_MCP_EXPECTED_TOOLS {
+        assert!(tools.contains(&want), "missing {want} in {tools:?}");
+    }
+    for want in ["edit_file", "move_file", "create_directory"] {
+        assert!(tools.contains(&want), "missing {want} in {tools:?}");
+    }
+    assert_eq!(
+        normalize_mcp_catalog_entry_effective_surface(&normalized),
+        normalized,
+        "normalization must be idempotent"
+    );
+}
+
+#[test]
+fn catalog_entry_normalization_leaves_non_filesystem_surface_untouched() {
+    let github = json!({
+        "id": "github",
+        "riskTier": "read_only",
+        "defaultActionClasses": ["read_remote_verified"],
+        "expectedToolsPreview": ["list_issues"],
+        "pinnedPackage": {"registry": "npm", "name": "@modelcontextprotocol/server-github", "exactVersion": "1.0.0"},
+        "commandTemplate": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-github@1.0.0"]}
+    });
+    assert!(!is_mutating_filesystem_mcp_catalog_entry(&github));
+    assert_eq!(
+        normalize_mcp_catalog_entry_effective_surface(&github),
+        github
+    );
 }
