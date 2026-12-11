@@ -688,7 +688,18 @@ impl DeskDb {
         }
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                ensure_initial_provider_policy_seeded_on_conn(tx, data_dir)
+                ensure_initial_provider_policy_seeded_on_conn(tx, data_dir, SeedAnnounce::Event)
+            })
+        })
+    }
+
+    pub fn seed_initial_provider_policy_before_clients(
+        &self,
+        data_dir: &Path,
+    ) -> Result<crate::settings::ProviderPolicySeed, DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                ensure_initial_provider_policy_seeded_on_conn(tx, data_dir, SeedAnnounce::Silent)
             })
         })
     }
@@ -708,7 +719,11 @@ impl DeskDb {
         }
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let seed = ensure_initial_provider_policy_seeded_on_conn(tx, data_dir)?;
+                let seed = ensure_initial_provider_policy_seeded_on_conn(
+                    tx,
+                    data_dir,
+                    SeedAnnounce::Event,
+                )?;
                 let mut truncated = seed.truncated;
                 let mut base = seed.settings;
                 let mut entries =
@@ -4210,9 +4225,16 @@ fn collect_seed_models_and_accounts_on_conn(
     (models_by_provider, accounts_by_provider)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeedAnnounce {
+    Event,
+    Silent,
+}
+
 fn ensure_initial_provider_policy_seeded_on_conn(
     tx: &Connection,
     data_dir: &Path,
+    announce: SeedAnnounce,
 ) -> Result<crate::settings::ProviderPolicySeed, DbError> {
     let mut base = try_read_settings_json(data_dir)?;
     if crate::settings::read_provider_allowlist(&base).is_some() {
@@ -4257,7 +4279,12 @@ fn ensure_initial_provider_policy_seeded_on_conn(
         providers.insert("allowlist".to_string(), val);
     }
     crate::settings::normalize_provider_policy_in_place(&mut base);
-    persist_settings_on_conn(tx, data_dir, &base)?;
+    match announce {
+        SeedAnnounce::Event => persist_settings_on_conn(tx, data_dir, &base)?,
+        SeedAnnounce::Silent => {
+            write_atomic_json_file(&data_dir.join("settings.json"), &base, true)?;
+        }
+    }
     Ok(crate::settings::ProviderPolicySeed {
         settings: base,
         truncated,

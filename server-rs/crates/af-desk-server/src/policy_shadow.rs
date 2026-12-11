@@ -1579,7 +1579,14 @@ pub struct ProviderShadowParams<'a> {
 }
 
 pub fn seed_provider_policy_logged(db: &DeskDb, data_dir: &Path, site: &str) -> Option<Value> {
-    match db.ensure_initial_provider_policy_seeded(data_dir) {
+    log_provider_policy_seed(site, db.ensure_initial_provider_policy_seeded(data_dir))
+}
+
+pub fn log_provider_policy_seed(
+    site: &str,
+    seeded: Result<af_desk_db::ProviderPolicySeed, DbError>,
+) -> Option<Value> {
+    match seeded {
         Ok(seed) => {
             log_provider_allowlist_truncation(site, &seed.truncated);
             Some(seed.settings)

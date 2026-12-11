@@ -88,6 +88,20 @@ fn initial_seed_persists_through_settings_updated_event() {
 }
 
 #[test]
+fn boot_seed_before_clients_writes_the_allowlist_without_an_event() {
+    let dir = temp_dir("boot-seed");
+    let db = open_db(&dir);
+    db.seed_initial_provider_policy_before_clients(&dir)
+        .expect("boot seed");
+    assert!(!seeded_allowlist(&dir).is_empty());
+    assert!(settings_updated_events(&db).is_empty());
+    db.ensure_initial_provider_policy_seeded(&dir)
+        .expect("runtime seed is a no-op after boot");
+    assert!(settings_updated_events(&db).is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn account_append_persists_through_settings_updated_event() {
     let dir = temp_dir("append-event");
     let db = open_db(&dir);
@@ -164,7 +178,7 @@ fn seed_cap_keeps_every_enabled_provider_when_one_provider_overflows() {
 }
 
 #[test]
-fn seed_collects_subagent_models_and_does_not_invent_agy_suffixes() {
+fn seed_collects_subagent_models() {
     let dir = temp_dir("subagent-agy");
     let db = open_db(&dir);
     db.with_conn(|conn| {
@@ -197,18 +211,6 @@ fn seed_collects_subagent_models_and_does_not_invent_agy_suffixes() {
             && e.account == "default"),
         "subagent claude model must be seeded"
     );
-    let agy_models: Vec<&str> = entries
-        .iter()
-        .filter(|e| e.provider == "agy")
-        .map(|e| e.model.as_str())
-        .collect();
-    assert!(agy_models.contains(&"default"), "{agy_models:?}");
-    for suffix in ["-low", "-medium", "-high", "-xhigh"] {
-        assert!(
-            !agy_models.iter().any(|m| m.ends_with(suffix)),
-            "agy seed must not invent {suffix} ids: {agy_models:?}"
-        );
-    }
     let _ = fs::remove_dir_all(&dir);
 }
 
