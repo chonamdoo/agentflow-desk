@@ -42,6 +42,7 @@ pub struct ReportOptions {
     pub out_path: Option<PathBuf>,
     pub runner_bin: Option<PathBuf>,
     pub server_bin: Option<PathBuf>,
+    pub cargo_target_dir: Option<PathBuf>,
     pub strict: bool,
 }
 
@@ -53,6 +54,7 @@ impl Default for ReportOptions {
             out_path: None,
             runner_bin: None,
             server_bin: None,
+            cargo_target_dir: None,
             strict: false,
         }
     }
@@ -152,6 +154,10 @@ pub struct EnvironmentInfo {
     pub os: String,
     pub arch: String,
     pub rustc_version: String,
+    pub runner_bin: String,
+    pub server_bin: String,
+    pub runner_bin_sha256: Option<String>,
+    pub server_bin_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,8 +209,6 @@ pub struct CompletionReport {
     pub environment: EnvironmentInfo,
     pub runner_bin_override: Option<String>,
     pub server_bin_override: Option<String>,
-    pub runner_bin_sha256: Option<String>,
-    pub server_bin_sha256: Option<String>,
     pub ci_unrun_tests_pending_lines: usize,
     pub policy_model_output_sha256: String,
     pub redlist_count: usize,
@@ -275,6 +279,12 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
         }
     };
 
+    let options = ReportOptions {
+        cargo_target_dir: env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| !dir.as_os_str().is_empty()),
+        ..options
+    };
     let mut runner = ProcessCommandRunner;
     run_cli_with_runner(&options, &mut runner, stdout, stderr)
 }
@@ -303,7 +313,7 @@ pub fn run_cli_with_runner(
             if lint_range_empty(&report) {
                 let _ = writeln!(
                     stderr,
-                    "WARNING: lint diff range {}..HEAD is empty (base_sha == commit_sha); lint recorded as empty_range, not passed",
+                    "WARNING: lint diff range {}..HEAD is empty (base_sha == commit_sha); lint recorded as empty_range, not passed. For a merge commit already on the base branch, rerun with --base HEAD^1",
                     report.base_sha
                 );
             }
@@ -405,7 +415,7 @@ pub fn generate_report(
     let commit_sha = run_git_trimmed(&repo_root, &["rev-parse", "HEAD"])?;
     let tree_sha = run_git_trimmed(&repo_root, &["rev-parse", "HEAD^{tree}"])?;
     let base_sha = run_git_trimmed(&repo_root, &["merge-base", &options.base_ref, "HEAD"])?;
-    let environment = collect_environment_info(&repo_root)?;
+    let rustc_version = collect_rustc_version(&repo_root)?;
     let ci_unrun_tests_pending_lines = count_file_lines(&repo_root.join(UNRUN_TESTS_PENDING_REL))?;
 
     let journey_files = collect_journey_rel_paths(&repo_root, JOURNEYS_DIR_REL)?;
@@ -420,16 +430,15 @@ pub fn generate_report(
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned());
 
-    let target_dir_env = env::var("CARGO_TARGET_DIR").ok();
     let runner_bin = resolve_bin_target(
         &repo_root,
-        target_dir_env.as_deref(),
+        options.cargo_target_dir.as_deref(),
         options.runner_bin.as_deref(),
         RUNNER_BIN_NAME,
     );
     let server_bin = resolve_bin_target(
         &repo_root,
-        target_dir_env.as_deref(),
+        options.cargo_target_dir.as_deref(),
         options.server_bin.as_deref(),
         SERVER_BIN_NAME,
     );
@@ -533,6 +542,15 @@ pub fn generate_report(
         (file_sha256(&runner_bin.path), file_sha256(&server_bin.path))
     } else {
         (None, None)
+    };
+    let environment = EnvironmentInfo {
+        os: env::consts::OS.to_string(),
+        arch: env::consts::ARCH.to_string(),
+        rustc_version,
+        runner_bin: runner_bin.path.to_string_lossy().into_owned(),
+        server_bin: server_bin.path.to_string_lossy().into_owned(),
+        runner_bin_sha256,
+        server_bin_sha256,
     };
 
     let not_run_sha256 = sha256_hex(NOT_RUN_LOG_PAYLOAD.as_bytes());
@@ -647,7 +665,7 @@ pub fn generate_report(
     }
 
     let commands_total = commands.len();
-    let commands_not_run = commands.iter().filter(|c| c.status == "not_run").count();
+    let commands_not_run = commands.iter().filter(|c| c.status != "executed").count();
     let commands_passed = commands.iter().filter(|c| c.exit_code == Some(0)).count();
     let commands_failed = commands_total - commands_passed - commands_not_run;
 
@@ -676,8 +694,6 @@ pub fn generate_report(
         environment,
         runner_bin_override,
         server_bin_override,
-        runner_bin_sha256,
-        server_bin_sha256,
         ci_unrun_tests_pending_lines,
         policy_model_output_sha256,
         redlist_count: redlist.len(),
@@ -698,31 +714,33 @@ struct BinTarget {
 
 fn resolve_bin_target(
     repo_root: &Path,
-    target_dir_env: Option<&str>,
+    cargo_target_dir: Option<&Path>,
     override_path: Option<&Path>,
     name: &str,
 ) -> BinTarget {
     if let Some(path) = override_path {
         return BinTarget {
-            path: path.to_path_buf(),
+            path: repo_root.join(path),
             display: path.to_string_lossy().into_owned(),
         };
     }
-    let file_name = format!("{name}{}", env::consts::EXE_SUFFIX);
-    match target_dir_env.filter(|dir| !dir.trim().is_empty()) {
-        Some(dir) => BinTarget {
-            path: PathBuf::from(dir).join("debug").join(&file_name),
-            display: format!("$CARGO_TARGET_DIR/debug/{file_name}"),
-        },
-        None => BinTarget {
-            path: repo_root.join("server-rs/target/debug").join(&file_name),
-            display: format!("server-rs/target/debug/{file_name}"),
-        },
+    let target_dir = cargo_target_dir
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| repo_root.join(dir))
+        .unwrap_or_else(|| repo_root.join("server-rs/target"));
+    BinTarget {
+        path: target_dir
+            .join("debug")
+            .join(format!("{name}{}", env::consts::EXE_SUFFIX)),
+        display: name.to_string(),
     }
 }
 
 fn file_sha256(path: &Path) -> Option<String> {
-    fs::read(path).ok().map(|bytes| sha256_hex(&bytes))
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher).ok()?;
+    Some(lower_hex(&hasher.finalize()))
 }
 
 fn format_journey_display_command(
@@ -1098,7 +1116,10 @@ fn is_path_delimiter(byte: u8) -> bool {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
+    lower_hex(&Sha256::digest(bytes))
+}
+
+fn lower_hex(digest: &[u8]) -> String {
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {
         use std::fmt::Write as _;
@@ -1120,7 +1141,7 @@ fn resolve_rustc_program(rustc_env: Option<&str>, cargo_env: Option<&str>) -> Pa
     PathBuf::from("rustc")
 }
 
-fn collect_environment_info(repo_root: &Path) -> Result<EnvironmentInfo, String> {
+fn collect_rustc_version(repo_root: &Path) -> Result<String, String> {
     let rustc_path = resolve_rustc_program(
         env::var("RUSTC").ok().as_deref(),
         env::var("CARGO").ok().as_deref(),
@@ -1142,11 +1163,7 @@ fn collect_environment_info(repo_root: &Path) -> Result<EnvironmentInfo, String>
     if rustc_version.is_empty() {
         return Err(format!("{rustc} --version returned empty output"));
     }
-    Ok(EnvironmentInfo {
-        os: env::consts::OS.to_string(),
-        arch: env::consts::ARCH.to_string(),
-        rustc_version,
-    })
+    Ok(rustc_version)
 }
 
 fn resolve_repo_root(override_root: Option<&Path>) -> Result<PathBuf, String> {
@@ -1525,6 +1542,7 @@ mod tests {
             out_path: Some(out_file.clone()),
             runner_bin: Some(PathBuf::from("/custom/af-journey-runner")),
             server_bin: Some(PathBuf::from("/custom/af-desk-server")),
+            cargo_target_dir: None,
             strict: false,
         };
 
@@ -1762,10 +1780,10 @@ mod tests {
         };
 
         let signaled = ProcessCommandRunner
-            .run(&spec_for("echo before; kill -TERM $$; echo after"))
+            .run(&spec_for("echo before; kill -KILL $$; echo after"))
             .expect("run signaled child");
-        assert_eq!(signaled.terminated_by_signal, Some(15));
-        assert_eq!(signaled.exit_code, 143);
+        assert_eq!(signaled.terminated_by_signal, Some(9));
+        assert_eq!(signaled.exit_code, 137);
         assert_eq!(signaled.stdout, "before\n");
         assert!(!signaled.succeeded());
         assert_eq!(classify_redlist_output(&signaled), "harness_error");
@@ -1846,6 +1864,8 @@ mod tests {
         );
         assert!(lint_range_empty(&report));
         assert!(has_blocking_failure(&report));
+        assert_eq!(report.summary.commands_not_run, 1);
+        assert_eq!(report.summary.commands_failed, 1);
         assert_eq!(
             report.summary.commands_passed,
             report.summary.commands_total - 2
@@ -1910,11 +1930,11 @@ mod tests {
         let report = generate_report(&opts, &mut runner).expect("report");
 
         assert_eq!(
-            report.runner_bin_sha256.as_deref(),
+            report.environment.runner_bin_sha256.as_deref(),
             Some(sha256_hex(b"runner-bytes-v1").as_str())
         );
         assert_eq!(
-            report.server_bin_sha256.as_deref(),
+            report.environment.server_bin_sha256.as_deref(),
             Some(sha256_hex(b"server-bytes-v1").as_str())
         );
         let journey_spec = runner
@@ -1931,8 +1951,14 @@ mod tests {
         fs::write(&server_path, b"server-bytes-v2").expect("rewrite server");
         let mut rerun = FakeRunner::with_volatile_run(1);
         let changed = generate_report(&opts, &mut rerun).expect("changed report");
-        assert_ne!(changed.server_bin_sha256, report.server_bin_sha256);
-        assert_eq!(changed.runner_bin_sha256, report.runner_bin_sha256);
+        assert_ne!(
+            changed.environment.server_bin_sha256,
+            report.environment.server_bin_sha256
+        );
+        assert_eq!(
+            changed.environment.runner_bin_sha256,
+            report.environment.runner_bin_sha256
+        );
 
         let mut failed_build = FakeRunner::with_volatile_run(1);
         failed_build.responses.insert(
@@ -1940,47 +1966,105 @@ mod tests {
             CommandOutput::exited(101, "", "error: build failed\n"),
         );
         let not_built = generate_report(&opts, &mut failed_build).expect("build failed report");
-        assert_eq!(not_built.runner_bin_sha256, None);
-        assert_eq!(not_built.server_bin_sha256, None);
+        assert_eq!(not_built.environment.runner_bin_sha256, None);
+        assert_eq!(not_built.environment.server_bin_sha256, None);
 
         let _ = fs::remove_dir_all(&bin_dir);
     }
 
     #[test]
-    fn default_bin_targets_display_the_same_paths_the_runner_receives() {
+    fn bin_targets_resolve_against_repo_root_and_display_machine_independent_names() {
         let root = Path::new("/repo");
-        let repo_default = resolve_bin_target(root, None, None, SERVER_BIN_NAME);
         let exe = env::consts::EXE_SUFFIX;
+        let repo_default = resolve_bin_target(root, None, None, SERVER_BIN_NAME);
         assert_eq!(
             repo_default.path,
             root.join(format!("server-rs/target/debug/af-desk-server{exe}"))
         );
-        assert_eq!(
-            repo_default.display,
-            format!("server-rs/target/debug/af-desk-server{exe}")
-        );
+        assert_eq!(repo_default.display, "af-desk-server");
 
-        let env_target = resolve_bin_target(root, Some("/tgt"), None, RUNNER_BIN_NAME);
+        let abs_target = resolve_bin_target(root, Some(Path::new("/tgt")), None, RUNNER_BIN_NAME);
         assert_eq!(
-            env_target.path,
+            abs_target.path,
             Path::new("/tgt").join(format!("debug/af-journey-runner{exe}"))
         );
+        assert_eq!(abs_target.display, "af-journey-runner");
+
+        let rel_target = resolve_bin_target(root, Some(Path::new("tgt")), None, SERVER_BIN_NAME);
         assert_eq!(
-            env_target.display,
-            format!("$CARGO_TARGET_DIR/debug/af-journey-runner{exe}")
+            rel_target.path,
+            root.join(format!("tgt/debug/af-desk-server{exe}"))
         );
 
-        let blank_env = resolve_bin_target(root, Some("  "), None, SERVER_BIN_NAME);
-        assert_eq!(blank_env.path, repo_default.path);
+        let empty_target = resolve_bin_target(root, Some(Path::new("")), None, SERVER_BIN_NAME);
+        assert_eq!(empty_target.path, repo_default.path);
 
-        let overridden = resolve_bin_target(
+        let abs_override = resolve_bin_target(
             root,
-            Some("/tgt"),
+            Some(Path::new("/tgt")),
             Some(Path::new("/custom/srv")),
             SERVER_BIN_NAME,
         );
-        assert_eq!(overridden.path, Path::new("/custom/srv"));
-        assert_eq!(overridden.display, "/custom/srv");
+        assert_eq!(abs_override.path, Path::new("/custom/srv"));
+        assert_eq!(abs_override.display, "/custom/srv");
+
+        let rel_override = resolve_bin_target(
+            root,
+            None,
+            Some(Path::new("server-rs/target/debug/af-desk-server")),
+            SERVER_BIN_NAME,
+        );
+        assert_eq!(
+            rel_override.path,
+            root.join("server-rs/target/debug/af-desk-server")
+        );
+        assert_eq!(
+            rel_override.display,
+            "server-rs/target/debug/af-desk-server"
+        );
+    }
+
+    #[test]
+    fn default_journey_command_always_passes_server_bin_and_records_actual_paths_in_environment() {
+        let repo = TempGitRepo::new();
+        let opts = ReportOptions {
+            repo_root: Some(repo.0.clone()),
+            base_ref: "main".to_string(),
+            ..ReportOptions::default()
+        };
+        let mut runner = FakeRunner::with_volatile_run(1);
+        let report = generate_report(&opts, &mut runner).expect("report");
+        let root = fs::canonicalize(&repo.0).expect("canonical root");
+        let exe = env::consts::EXE_SUFFIX;
+        let runner_path = root.join(format!("server-rs/target/debug/af-journey-runner{exe}"));
+        let server_path = root.join(format!("server-rs/target/debug/af-desk-server{exe}"));
+
+        let journey_spec = runner
+            .seen_specs
+            .iter()
+            .find(|spec| spec.id == "journey:tests/journeys/feature/j01.journey.json")
+            .expect("journey spec");
+        assert_eq!(
+            journey_spec.display_command,
+            "af-journey-runner run --tier fake --server-bin af-desk-server --only tests/journeys/feature/j01.journey.json"
+        );
+        assert_eq!(journey_spec.program, runner_path.to_string_lossy());
+        assert_eq!(
+            journey_spec.args,
+            vec![
+                "run".to_string(),
+                "--tier".to_string(),
+                "fake".to_string(),
+                "--server-bin".to_string(),
+                server_path.to_string_lossy().into_owned(),
+                "--only".to_string(),
+                "tests/journeys/feature/j01.journey.json".to_string(),
+            ]
+        );
+        assert_eq!(report.environment.runner_bin, runner_path.to_string_lossy());
+        assert_eq!(report.environment.server_bin, server_path.to_string_lossy());
+        assert_eq!(report.environment.runner_bin_sha256, None);
+        assert_eq!(report.environment.server_bin_sha256, None);
     }
 
     #[test]
