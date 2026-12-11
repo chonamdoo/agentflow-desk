@@ -11,14 +11,27 @@
 		6B7933A75F42FCF5BD3724AB /* AgentFlowAGUI in Frameworks */ = {isa = PBXBuildFile; productRef = D145692755DC582539A8C96C /* AgentFlowAGUI */; };
 		87918798547F1C21566B8F33 /* AgentFlowData in Frameworks */ = {isa = PBXBuildFile; productRef = 76724C86DDD8207897CE1B12 /* AgentFlowData */; };
 		8DA732CC5DE1FBFC424381C1 /* AgentFlowApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F95A439A647FD4DC462744BE /* AgentFlowApp.swift */; };
+		9705589282A33EC7C02B53F0 /* McpReadOnlyRealServerUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75BC3B35B75E7321B462ACA6 /* McpReadOnlyRealServerUITests.swift */; };
 		DC9B7B87D7298B9A9B26407D /* AgentFlowFeatures in Frameworks */ = {isa = PBXBuildFile; productRef = 8D6E1B311B572C2D67CF8493 /* AgentFlowFeatures */; };
 		F0B137AF87E2ACBC1BFCF3C7 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = D56FD297B09256535331A0AE /* Assets.xcassets */; };
 		FB513E898637A8A8EDF2604F /* AgentFlowDesignSystem in Frameworks */ = {isa = PBXBuildFile; productRef = 7CD3333153FEC45DEB219E0F /* AgentFlowDesignSystem */; };
 /* End PBXBuildFile section */
 
+/* Begin PBXContainerItemProxy section */
+		A7067B3F5BFD643B74A04214 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 08245FA5430767EB7BD03400 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = CCA33F1967BB721183E82F88;
+			remoteInfo = AgentFlow;
+		};
+/* End PBXContainerItemProxy section */
+
 /* Begin PBXFileReference section */
 		5FB9FC63A5577140B446B4AC /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		663B210E4718C00A8CCE36F3 /* AgentFlowUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = AgentFlowUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		6B94C65ABCBF80BB48643985 /* AgentFlow.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = AgentFlow.entitlements; sourceTree = "<group>"; };
+		75BC3B35B75E7321B462ACA6 /* McpReadOnlyRealServerUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = McpReadOnlyRealServerUITests.swift; sourceTree = "<group>"; };
 		775053CE7D14D16ED31EC4D6 /* AgentFlowKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = AgentFlowKit; path = Packages/AgentFlowKit; sourceTree = SOURCE_ROOT; };
 		7FA87B13A6F00394B6F9534A /* AgentFlow.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = AgentFlow.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		D56FD297B09256535331A0AE /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -41,10 +54,19 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		02A2ED6D724A67AE90C9471F /* UITests */ = {
+			isa = PBXGroup;
+			children = (
+				75BC3B35B75E7321B462ACA6 /* McpReadOnlyRealServerUITests.swift */,
+			);
+			path = UITests;
+			sourceTree = "<group>";
+		};
 		A2AB541AA4E65536CD14393A /* Products */ = {
 			isa = PBXGroup;
 			children = (
 				7FA87B13A6F00394B6F9534A /* AgentFlow.app */,
+				663B210E4718C00A8CCE36F3 /* AgentFlowUITests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -62,6 +84,7 @@
 			children = (
 				E150ADE05688B2E1E7B42C87 /* AgentFlowApp */,
 				B7A75995099EFD6131CF0D44 /* Packages */,
+				02A2ED6D724A67AE90C9471F /* UITests */,
 				A2AB541AA4E65536CD14393A /* Products */,
 			);
 			sourceTree = "<group>";
@@ -80,6 +103,24 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
+		620229425D2FA9300CD35DB9 /* AgentFlowUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 08CDE8BA97102A25AA827956 /* Build configuration list for PBXNativeTarget "AgentFlowUITests" */;
+			buildPhases = (
+				5CC3D82EA96A7284633018A7 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				7DAB0EF0649C4D71EE1A29E4 /* PBXTargetDependency */,
+			);
+			name = AgentFlowUITests;
+			packageProductDependencies = (
+			);
+			productName = AgentFlowUITests;
+			productReference = 663B210E4718C00A8CCE36F3 /* AgentFlowUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
 		CCA33F1967BB721183E82F88 /* AgentFlow */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 209C035CD9E752248A87F559 /* Build configuration list for PBXNativeTarget "AgentFlow" */;
@@ -113,6 +154,11 @@
 				BuildIndependentTargetsInParallel = YES;
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
+					620229425D2FA9300CD35DB9 = {
+						DevelopmentTeam = DR24JU87FM;
+						ProvisioningStyle = Automatic;
+						TestTargetID = CCA33F1967BB721183E82F88;
+					};
 					CCA33F1967BB721183E82F88 = {
 						DevelopmentTeam = DR24JU87FM;
 						ProvisioningStyle = Automatic;
@@ -138,6 +184,7 @@
 			projectRoot = "";
 			targets = (
 				CCA33F1967BB721183E82F88 /* AgentFlow */,
+				620229425D2FA9300CD35DB9 /* AgentFlowUITests */,
 			);
 		};
 /* End PBXProject section */
@@ -154,6 +201,14 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		5CC3D82EA96A7284633018A7 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9705589282A33EC7C02B53F0 /* McpReadOnlyRealServerUITests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		76A2BA65B899683041137A51 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -163,6 +218,14 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		7DAB0EF0649C4D71EE1A29E4 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = CCA33F1967BB721183E82F88 /* AgentFlow */;
+			targetProxy = A7067B3F5BFD643B74A04214 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		36D93F02F6BE9AD38FB993B2 /* Debug */ = {
@@ -330,9 +393,56 @@
 			};
 			name = Release;
 		};
+		9DB4DC14F472A431A830FC71 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = DR24JU87FM;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = app.agentflow.ios.uitests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = AgentFlow;
+			};
+			name = Debug;
+		};
+		AE2473F87BCB37701CDABCE9 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = DR24JU87FM;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = app.agentflow.ios.uitests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = AgentFlow;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
+		08CDE8BA97102A25AA827956 /* Build configuration list for PBXNativeTarget "AgentFlowUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				9DB4DC14F472A431A830FC71 /* Debug */,
+				AE2473F87BCB37701CDABCE9 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
 		209C035CD9E752248A87F559 /* Build configuration list for PBXNativeTarget "AgentFlow" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (

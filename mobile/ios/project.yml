@@ -73,8 +73,26 @@ targets:
         product: AgentFlowDesignSystem
       - package: AgentFlowKit
         product: AgentFlowFeatures
+  AgentFlowUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: UITests
+    dependencies:
+      - target: AgentFlow
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: app.agentflow.ios.uitests
+        TEST_TARGET_NAME: AgentFlow
+        DEVELOPMENT_TEAM: DR24JU87FM
+        CODE_SIGN_STYLE: Automatic
 schemes:
   AgentFlow:
     build:
       targets:
         AgentFlow: all
+        AgentFlowUITests: [test]
+    test:
+      targets:
+        - AgentFlowUITests

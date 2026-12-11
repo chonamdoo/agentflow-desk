@@ -133,7 +133,7 @@ xcodebuild -project mobile/ios/AgentFlow.xcodeproj -scheme AgentFlow -destinatio
 | **AND-5** | `봇·스킬 건강 스튜디오` 및 `봇 템플릿 카탈로그` 네비게이션 및 뒤로가기 | PASS |
 | **AND-6** | 개별 봇 스레드 진입 → `예약 스케줄` 섹션 `+ 스케줄 추가` 표시 및 데스크톱 전용 잠금 문구 미노출 | PASS |
 | **AND-7** | 전 구간 `logcat -s AndroidRuntime:E` 치명적 크래시(`FATAL EXCEPTION`) 0건 | PASS |
-| **AND-8** | 실서버(`af-desk-server`, 격리 빈 dir·모델 호출 0회) `POST /api/bots` + `POST /api/mcp-marketplace/install` 2종(연결됨/비활성) 시드 후 봇 스레드 `연결된 MCP 도구` UI 트리(`uiautomator dump --compressed`) 검증: 스위치/checkable 0건(스레드 영역), `Attached MCP`(`stdio · 미점검`, `연결됨`) vs `Unattached MCP`(`stdio · 비활성`, `연결 안 됨`) 구분 노출, `"MCP 연결은 데스크톱에서 바꿀 수 있습니다."` 노출, `logcat` `FATAL EXCEPTION` 0건 | PASS (`#707` / `#716`) |
+| **AND-8** | **[자동화됨]** `mobile/android/app/src/androidTest/kotlin/com/agentflow/mobile/e2e/McpReadOnlyRealServerE2eTest.kt` (`python3 mobile/scripts/run-mobile-real-server-ui-e2e.py --platform android`): 실서버(`af-desk-server`, 격리 빈 dir·모델 호출 0회) `POST /api/bots` + `POST /api/mcp-marketplace/install` 2종(연결됨/비활성) 시드 후 봇 스레드 `연결된 MCP 도구` Compose UI 트리 검증: `Role.Switch` 0건·스레드 `ToggleableState` 0건, `Attached MCP`(`stdio · 미점검`, `연결됨`) vs `Unattached MCP`(`stdio · 비활성`, `연결 안 됨`) 구분 노출, `"MCP 연결은 데스크톱에서 바꿀 수 있습니다."` 노출, `logcat` `FATAL EXCEPTION` 0건 | PASS (`#707` / `#716` / `#718`) |
 
 ### iOS (`iPhone 18 Pro` 시뮬레이터, `build 20`)
 
@@ -141,7 +141,7 @@ xcodebuild -project mobile/ios/AgentFlow.xcodeproj -scheme AgentFlow -destinatio
 |---|---|---|
 | **IOS-1** | `AgentFlowKit` 전체 스위프트 단위 테스트 (`SchedulesView`, `ScheduleComposer`, 파싱·정책·모델 전체) | PASS (`267/267`) |
 | **IOS-2** | `xcodebuild` 시뮬레이터 빌드·설치·런치 및 첫 화면(`홈`/`확인`/`프로젝트`/`봇` 플로팅 탭바, `기기 연결`, 모델 선택기) 시각 확인 | PASS |
-| **IOS-3** | 실서버(`af-desk-server`, 격리 빈 dir·모델 호출 0회) `iPhone 18 Pro` 시뮬레이터 딥링크 페어링 후 봇 스레드 `연결된 MCP 도구` XCUITest 접근성 트리(`XCUIApplication`)·스크린숏(`xcrun simctl io`) 검증: `app.switches.count == 0`, `Attached MCP`(`stdio · 미점검`, `연결됨`) vs `Unattached MCP`(`stdio · 비활성`, `연결 안 됨`) 구분 노출, `"MCP 연결은 데스크톱에서 바꿀 수 있습니다."` 노출 | PASS (`#707` / `#716`, `1/1`) |
+| **IOS-3** | **[자동화됨]** `mobile/ios/UITests/McpReadOnlyRealServerUITests.swift` (`python3 mobile/scripts/run-mobile-real-server-ui-e2e.py --platform ios`): 실서버(`af-desk-server`, 격리 빈 dir·모델 호출 0회) `iPhone 18 Pro` 시뮬레이터 딥링크 페어링 후 봇 스레드 `연결된 MCP 도구` XCUITest(`AgentFlowUITests`) 접근성 트리 검증: `app.switches.count == 0`, `Attached MCP`(`stdio · 미점검`, `연결됨`) vs `Unattached MCP`(`stdio · 비활성`, `연결 안 됨`) 구분 노출, `"MCP 연결은 데스크톱에서 바꿀 수 있습니다."` 노출 | PASS (`#707` / `#716` / `#718`, `1/1`) |
 
 ---
 
