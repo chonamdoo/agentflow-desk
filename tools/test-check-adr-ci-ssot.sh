@@ -621,6 +621,41 @@ if [ "$TMPFILE_LEFTOVER_BEFORE" != "$TMPFILE_LEFTOVER_AFTER" ]; then
   exit 1
 fi
 
+GENFAIL_LEFTOVER_BEFORE="$(ls "${TMPDIR:-/tmp}" | grep -c '^af-stage10-completion-report\.' || true)"
+set +e
+GENFAIL_OUT="$(
+  PATH="$POS_BOX/bin:/usr/bin:/bin" \
+    CI=true \
+    MOCK_DIRTY_TREE=1 \
+    MOCK_FAIL_STAGE=10_completion_report \
+    MOCK_LOG="$TMP_DIR/genfail.log" \
+    env -u CARGO_TARGET_DIR \
+    /bin/bash "$POS_BOX/tools/check-adr-ci.sh" --base main --stage 10 2>&1
+)"
+GENFAIL_RC=$?
+set -e
+GENFAIL_LEFTOVER_AFTER="$(ls "${TMPDIR:-/tmp}" | grep -c '^af-stage10-completion-report\.' || true)"
+if [ "$GENFAIL_RC" -eq 0 ]; then
+  echo "FAIL: Stage 10 completion-report generation failure must exit non-zero" >&2
+  exit 1
+fi
+case "$GENFAIL_OUT" in
+  *"git status --porcelain=v1 --untracked-files=all:"*" M docs/qa/desk-feature-map.md"*) ;;
+  *)
+    echo "FAIL: Stage 10 generation failure must print git status --porcelain=v1 --untracked-files=all output" >&2
+    printf '%s\n' "$GENFAIL_OUT" >&2
+    exit 1
+    ;;
+esac
+if ! grep -Fq "git:-C $POS_BOX status --porcelain=v1 --untracked-files=all" "$TMP_DIR/genfail.log"; then
+  echo "FAIL: Stage 10 generation failure did not run git status --porcelain=v1 --untracked-files=all" >&2
+  exit 1
+fi
+if [ "$GENFAIL_LEFTOVER_BEFORE" != "$GENFAIL_LEFTOVER_AFTER" ]; then
+  echo "FAIL: Stage 10 left a temporary completion report behind after generation failure" >&2
+  exit 1
+fi
+
 REPORT_ONLY_LOG="$TMP_DIR/report-only.log"
 : > "$REPORT_ONLY_LOG"
 REPORT_ONLY_OUT="$(

@@ -522,15 +522,35 @@ fn collect_server_capability_states(repo_root: &Path) -> Option<BTreeMap<String,
     Some(states)
 }
 
-fn git_command_output(repo_root: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
+fn git_command(repo_root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(repo_root)
         .args(args)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_COMMON_DIR");
+    command
+}
+
+fn git_command_output(repo_root: &Path, args: &[&str]) -> Result<String, String> {
+    run_git_command(git_command(repo_root, args), args)
+}
+
+fn self_test_git_output(repo_root: &Path, args: &[&str]) -> Result<String, String> {
+    let mut command = git_command(repo_root, args);
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT");
+    run_git_command(command, args)
+}
+
+fn run_git_command(mut command: Command, args: &[&str]) -> Result<String, String> {
+    let output = command
         .output()
         .map_err(|err| format!("failed to run git {}: {err}", args.join(" ")))?;
     if !output.status.success() {
@@ -1689,14 +1709,14 @@ pub fn run_ledger_self_test_probes() -> Result<usize, String> {
     let git_tmp = SelfTestTempDir::new()?;
     seed_self_test_probe_repo(&git_tmp)?;
     let git_map = git_tmp.write("docs/qa/desk-feature-map.md", &valid_map_body)?;
-    git_command_output(&git_tmp.path, &["init", "-q"])?;
-    git_command_output(
+    self_test_git_output(&git_tmp.path, &["init", "-q"])?;
+    self_test_git_output(
         &git_tmp.path,
         &["config", "user.email", "probe@example.com"],
     )?;
-    git_command_output(&git_tmp.path, &["config", "user.name", "Probe"])?;
-    git_command_output(&git_tmp.path, &["add", "."])?;
-    git_command_output(
+    self_test_git_output(&git_tmp.path, &["config", "user.name", "Probe"])?;
+    self_test_git_output(&git_tmp.path, &["add", "."])?;
+    self_test_git_output(
         &git_tmp.path,
         &[
             "-c",
