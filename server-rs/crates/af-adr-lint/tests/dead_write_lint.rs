@@ -79,9 +79,7 @@ fn seed_clean_repo(tmp: &TempRepo) {
     tmp.write(
         "server-rs/crates/af-desk-db/src/settings.rs",
         concat!(
-            "use af_adr_lint::dead_write::{DEAD_WRITE_BASELINE_PATH, DEAD_WRITE_RULE, DeadWriteMode, check_dead_writes};
-use af_adr_lint::lint_diff_text_with_files;
-use serde_json::{Value, json};\n",
+            "use serde_json::{Value, json};\n",
             "pub fn default_settings_json() -> Value {\n",
             "    json!({ \"sessions\": { \"autoRetry\": true } })\n",
             "}\n",
@@ -143,9 +141,7 @@ fn detects_injected_setting_key_db_column_and_test_only_pub_fn_with_mode_parity(
     tmp.write(
         "server-rs/crates/af-desk-db/src/settings.rs",
         concat!(
-            "use af_adr_lint::dead_write::{DEAD_WRITE_BASELINE_PATH, DEAD_WRITE_RULE, DeadWriteMode, check_dead_writes};
-use af_adr_lint::lint_diff_text_with_files;
-use serde_json::{Value, json};\n",
+            "use serde_json::{Value, json};\n",
             "pub fn default_settings_json() -> Value {\n",
             "    json!({ \"sessions\": { \"autoRetry\": true } })\n",
             "}\n",

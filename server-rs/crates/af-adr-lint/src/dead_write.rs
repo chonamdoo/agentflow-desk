@@ -1501,15 +1501,28 @@ fn select_body<'a>(tokens: &'a [&'a str]) -> &'a [&'a str] {
 
 fn select_tokens_with_depth<'a>(
     body: &'a [&'a str],
-) -> impl Iterator<Item = (usize, &'a str, usize)> {
-    let mut depth = 0usize;
+) -> impl Iterator<Item = (usize, &'a str, usize, usize)> {
+    let mut paren_stack: Vec<bool> = Vec::new();
+    let mut subquery_depth = 0usize;
     body.iter().enumerate().map(move |(pos, &word)| {
         match word {
-            "(" => depth += 1,
-            ")" => depth = depth.saturating_sub(1),
+            "(" => {
+                let is_subquery = body.get(pos + 1).is_some_and(|next| {
+                    next.eq_ignore_ascii_case("SELECT") || next.eq_ignore_ascii_case("WITH")
+                });
+                paren_stack.push(is_subquery);
+                if is_subquery {
+                    subquery_depth += 1;
+                }
+            }
+            ")" => {
+                if paren_stack.pop().unwrap_or(false) {
+                    subquery_depth = subquery_depth.saturating_sub(1);
+                }
+            }
             _ => {}
         }
-        (pos, word, depth)
+        (pos, word, paren_stack.len(), subquery_depth)
     })
 }
 
@@ -1527,7 +1540,7 @@ fn extract_select_reads(
         let body = select_body(&tokens[i + 1..]);
         let mut sources = Vec::new();
         let mut in_from = false;
-        for (pos, word, depth) in select_tokens_with_depth(body) {
+        for (pos, word, depth, _) in select_tokens_with_depth(body) {
             if depth != 0 {
                 continue;
             }
@@ -1563,7 +1576,7 @@ fn extract_select_reads(
             };
             sources.push((table, name, alias));
         }
-        for (pos, word, depth) in select_tokens_with_depth(body) {
+        for (pos, word, _, subquery_depth) in select_tokens_with_depth(body) {
             let previous = pos.checked_sub(1).map(|index| body[index]);
             if word.starts_with('\'')
                 || matches!(body.get(pos + 1), Some(&"." | &"("))
@@ -1579,7 +1592,7 @@ fn extract_select_reads(
                 .checked_sub(2)
                 .filter(|_| previous == Some("."))
                 .map(|index| strip_sql_ident_quotes(body[index]));
-            if depth != 0 && qualifier.is_none() {
+            if subquery_depth != 0 && qualifier.is_none() {
                 continue;
             }
             let wildcard = word == "*"
@@ -2466,5 +2479,14 @@ mod tests {
             strip_sql_comments("SELECT '한글'/*주석*/ FROM café --끝\n"),
             "SELECT '한글'  FROM café \n"
         );
+    }
+
+    #[test]
+    fn function_calls_and_parenthesized_where_predicates_still_count_as_reads() {
+        let reads = select_reads(
+            "SELECT COALESCE(dead_notes, '') FROM sample_items WHERE (?1 IS NULL OR id = ?1)",
+        );
+        assert!(reads.contains(&("sample_items".into(), "dead_notes".into())));
+        assert!(reads.contains(&("sample_items".into(), "id".into())));
     }
 }
