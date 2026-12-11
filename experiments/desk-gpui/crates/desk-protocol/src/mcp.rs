@@ -26,13 +26,7 @@ const SECRET_KEY_MARKERS: [&str; 12] = [
 ];
 
 const TOKEN_PREFIXES: [&str; 7] = [
-    "sk-ant-",
-    "sk-proj-",
-    "sk-",
-    "ghp_",
-    "gho_",
-    "xoxb-",
-    "xoxp-",
+    "sk-ant-", "sk-proj-", "sk-", "ghp_", "gho_", "xoxb-", "xoxp-",
 ];
 
 /// Normalizes an MCP server or tool name to lowercase ASCII `[a-z0-9_-]` without consecutive underscores.
@@ -70,7 +64,16 @@ pub fn mcp_tool_name(server_name: &str, tool_name: &str) -> String {
     } else {
         normalized_tool.as_str()
     };
-    format!("{prefix}{tool}")
+    let qualified = format!("{prefix}{tool}");
+    if qualified.len() <= 64 {
+        return qualified;
+    }
+    let digest = sha256_hex(qualified.as_bytes());
+    let server = &prefix[5..prefix.len() - 2];
+    let server = &server[..server.len().min(24)];
+    let tool_budget = 64 - "mcp____".len() - server.len() - 17;
+    let tool = &tool[..tool.len().min(tool_budget)];
+    format!("mcp__{server}__{tool}_{}", &digest[..16])
 }
 
 /// Strips userinfo and query/fragment secrets from an MCP endpoint URL for safe display and hashing.
@@ -136,7 +139,11 @@ fn default_enabled() -> bool {
 pub fn mcp_server_signature(config: &McpServerConfig) -> String {
     let normalized_name = normalize_name_for_mcp(&config.name);
     let scope = config.scope.trim().to_ascii_lowercase();
-    let state = if config.enabled { "enabled" } else { "disabled" };
+    let state = if config.enabled {
+        "enabled"
+    } else {
+        "disabled"
+    };
     match &config.transport {
         McpTransportConfig::Stdio {
             command,
@@ -501,7 +508,8 @@ fn redact_urls_in_text(input: &str) -> String {
     let mut out = Vec::new();
     for token in input.split_whitespace() {
         if token.contains("://") {
-            let trimmed = token.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | '"' | '\''));
+            let trimmed =
+                token.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | '"' | '\''));
             out.push(redact_mcp_url(trimmed));
         } else {
             out.push(token.to_string());
@@ -641,8 +649,14 @@ mod tests {
 
     #[test]
     fn normalize_and_tool_naming_handle_edge_cases() {
-        assert_eq!(normalize_name_for_mcp("GitHub Enterprise"), "github_enterprise");
-        assert_eq!(normalize_name_for_mcp("  my.server/v2__beta "), "my_server_v2_beta");
+        assert_eq!(
+            normalize_name_for_mcp("GitHub Enterprise"),
+            "github_enterprise"
+        );
+        assert_eq!(
+            normalize_name_for_mcp("  my.server/v2__beta "),
+            "my_server_v2_beta"
+        );
         assert_eq!(normalize_name_for_mcp("linear-mcp"), "linear-mcp");
         assert_eq!(normalize_name_for_mcp("..."), "");
 
@@ -687,7 +701,8 @@ mod tests {
     #[test]
     fn error_surface_redacts_credentials_and_preserves_utf8() {
         let raw = "connect failed: Authorization: Bearer sk-ant-SECRET999 to https://bob:pw@api.example.com/mcp?token=abc OPENAI_API_KEY=sk-1234567890";
-        let surface = McpErrorSurface::new(McpLifecyclePhase::Initialize, "auth_failed", raw, false);
+        let surface =
+            McpErrorSurface::new(McpLifecyclePhase::Initialize, "auth_failed", raw, false);
 
         assert!(!surface.message.contains("SECRET999"));
         assert!(!surface.message.contains("bob"));

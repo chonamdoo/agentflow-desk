@@ -2757,3 +2757,6 @@ async fn provider_disable_path_divergence_red_list_on_legacy_settings() {
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&alias_root);
 }
+
+#[path = "property/routes.rs"]
+mod property_routes;

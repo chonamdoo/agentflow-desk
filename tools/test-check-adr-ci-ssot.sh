@@ -31,7 +31,7 @@ STAGE|6|gate_g1|run_stage_6|Gate G1: Rust release sizes, Rust < Bun/Node bench, 
 STAGE|7|repo_guards|run_stage_7|Rust repo guards|tools/lint-diff.sh
 STAGE|8|provider_conformance|run_stage_8|provider conformance + bot permission e2e suites|server-rs/Cargo.toml:af-desk-server::provider_conformance+agy_ro_failclosed_e2e+bot_resume_reseed_e2e+bot_write_scope_e2e+af_delegation_and_room_reply_target_e2e+af_delegation_completion_seal+fix_rust_sessions_audit+mcp_codemode_contract_e2e+pm_swarm_home_routing_e2e+pm_swarm_mcp_e2e+room_skill_mcp_e2e+agy_pm_sandbox_e2e+dc3_grounding_wiring_e2e+dc4_session_turn_origin+dc4_decision_metrics_e2e+policy_shadow_e2e+policy_stop_enforce_e2e+policy_provider_model_enforce_e2e+policy_api_e2e+policy_autonomy_enforce_e2e+policy_reject_and_protected_path_e2e+qa_lease_evidence_session_approver_e2e+af_projection_recovery_e2e+response_style_redelivery_e2e+turn_error_retryable_e2e+setup_status_auth_invalidation_e2e+mcp_filesystem_risk_tier_e2e+git_dir_isolation+af_start_model_selection::resolve_bot_turn_permission+resolved_permission_for_bot_turn+classify_bot_cwd+classify_executed_cwd+repo_cwd+turn_failover_history+ensure_provider_supports_permission+bot_workspace_write+decision_grounding+session_genui+file_line_check+owner_input+decision_metrics+conversation_grounding+prompt_compaction+policy_shadow
 STAGE|9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|server-rs/Cargo.toml:af-arch-lint,.agent-flow/arch-rules.toml
-STAGE|10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,server-rs/Cargo.toml:af-desk-tools+af-journey-runner+af-policy+af-protocol+af-desk-db+af-tamper-verdict+af-arch-lint+af-desk-server,app/apps/web/src/generated/contracts,design/model/Cargo.toml:check_model_drift
+STAGE|10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,server-rs/Cargo.toml:af-desk-tools+af-journey-runner+af-policy+af-protocol+af-desk-db+af-desk-server+af-tamper-verdict+af-arch-lint,experiments/desk-gpui/Cargo.toml:desk-protocol::property_client,app/apps/web/test/property-client.test.ts,app/apps/web/e2e/property-marketplace.journey.ts,app/apps/web/src/generated/contracts,design/model/Cargo.toml:check_model_drift
 STAGE|11|release_wiring_ratchet|run_stage_11|Release wiring & audit ratchet (G1/G3/G5 --release) + desk-protocol real-server e2e|server-rs/Cargo.toml:af-desk-server::g1_wiring_gate+af-desk-tools,experiments/desk-gpui/Cargo.toml:desk-protocol::bots_write_scope_real_server_e2e+setup_broken_real_server_e2e
 STAGE|12|journeys_and_redlist|run_stage_12|Journeys (report-only) & red-list --expect-fail gate|server-rs/Cargo.toml:af-journey-runner+af-desk-server,tests/journeys,tests/journeys-redlist
 EXPLICIT_STAGE|pinned-af|server-rs/Cargo.toml:af-desk-server::pinned_af_capability_contract
@@ -43,10 +43,12 @@ TEST|server-rs/Cargo.toml|af-desk-tools|flags:
 TEST|server-rs/Cargo.toml|af-journey-runner|flags:--lib+--bins
 TEST|server-rs/Cargo.toml|af-policy|flags:
 TEST|server-rs/Cargo.toml|af-protocol|flags:
-TEST|server-rs/Cargo.toml|af-desk-db|flags:--test+pm_swarm_db+--test+af_delegate_tool_gate+--test+project_brief_read+--test+dc4_conversation_refs+--test+provider_allowlist_seed
+TEST|server-rs/Cargo.toml|af-desk-db|flags:--test+pm_swarm_db+--test+af_delegate_tool_gate+--test+project_brief_read+--test+dc4_conversation_refs+--test+provider_allowlist_seed+--test+property_storage
+TEST|server-rs/Cargo.toml|af-desk-server|flags:--test+property_suite+--test+provider_conformance
 TEST|server-rs/Cargo.toml|af-tamper-verdict|flags:
 TEST|server-rs/Cargo.toml|af-arch-lint|flags:--test+execution_sites_policy_matrix
 TEST|server-rs/Cargo.toml|af-desk-server|flags:--test+room_runner_e2e+--test+triangulation_e2e+--test+qa_codemode_mcp_e2e
+TEST|experiments/desk-gpui/Cargo.toml|desk-protocol|flags:--test+property_client
 TEST|server-rs/Cargo.toml|af-desk-server|flags:--test+g1_wiring_gate
 TEST|experiments/desk-gpui/Cargo.toml|desk-protocol|flags:--test+bots_write_scope_real_server_e2e+--test+setup_broken_real_server_e2e
 EOF
@@ -133,6 +135,9 @@ node -e '
     [hasTarget(serverMeta, "af-desk-server", "pm_swarm_mcp_e2e", "test"), "af-desk-server::pm_swarm_mcp_e2e test"],
     [hasTarget(serverMeta, "af-desk-server", "room_skill_mcp_e2e", "test"), "af-desk-server::room_skill_mcp_e2e test"],
     [hasTarget(serverMeta, "af-desk-server", "agy_pm_sandbox_e2e", "test"), "af-desk-server::agy_pm_sandbox_e2e test"],
+    [hasTarget(serverMeta, "af-desk-db", "property_storage", "test"), "property_storage test"],
+    [hasTarget(serverMeta, "af-desk-server", "property_suite", "test"), "property_suite test"],
+    [hasTarget(gpuiMeta, "desk-protocol", "property_client", "test"), "property_client test"],
     [hasPkg(serverMeta, "af-desk-db"), "server-rs package af-desk-db"],
     [hasTarget(serverMeta, "af-desk-db", "pm_swarm_db", "test"), "af-desk-db::pm_swarm_db test"],
     [hasTarget(serverMeta, "af-desk-db", "af_delegate_tool_gate", "test"), "af-desk-db::af_delegate_tool_gate test"],
@@ -386,6 +391,8 @@ EOF
 
   cat > "$box/bin/pnpm" <<'EOF'
 #!/bin/sh
+echo "pnpm:$*" >> "${MOCK_LOG:?}"
+[ "${MOCK_FAIL_STAGE:-}" != "10_web_property" ] || exit 42
 exit 0
 EOF
 
@@ -524,7 +531,11 @@ for shell_bin in bash /bin/bash; do
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-journey-runner --lib --bins" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-policy" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-protocol" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-db --test pm_swarm_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs --test provider_allowlist_seed" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-db --test pm_swarm_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs --test provider_allowlist_seed --test property_storage" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --test property_suite --test provider_conformance" \
+    "cargo:test --locked --manifest-path $POS_BOX/experiments/desk-gpui/Cargo.toml -p desk-protocol --test property_client" \
+    "pnpm:--dir $POS_BOX/app/apps/web exec vitest run test/property-client.test.ts" \
+    "pnpm:--dir $POS_BOX/app/apps/web exec tsx e2e/property-marketplace.journey.ts" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-tamper-verdict" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --test room_runner_e2e --test triangulation_e2e --test qa_codemode_mcp_e2e" \
     "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- contract-parity-gate --repo-root $POS_BOX --base main" \
@@ -895,6 +906,7 @@ assert_fails "neg_stage_10_desk_tools" "$MUT_BOX" "10_desk_tools" "10" "11" "[st
 assert_fails "neg_stage_10_journey" "$MUT_BOX" "10_journey" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_policy" "$MUT_BOX" "10_policy" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_protocol" "$MUT_BOX" "10_protocol" "10" "11" "[stage 10/12]" --base main
+assert_fails "neg_stage_10_web_property" "$MUT_BOX" "10_web_property" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_desk_db" "$MUT_BOX" "10_desk_db" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_tamper" "$MUT_BOX" "10_tamper" "10" "11" "[stage 10/12]" --base main
 assert_fails "neg_stage_10_parity" "$MUT_BOX" "10_parity" "10" "11" "[stage 10/12]" --base main

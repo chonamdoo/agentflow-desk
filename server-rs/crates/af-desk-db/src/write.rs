@@ -4755,7 +4755,18 @@ pub fn normalize_mcp_catalog_entry_effective_surface(entry: &Value) -> Value {
     let Some(obj) = cloned.as_object_mut() else {
         return cloned;
     };
-    let tier = if mutating_filesystem {
+    let mutating_actions = obj
+        .get("defaultActionClasses")
+        .and_then(Value::as_array)
+        .is_some_and(|classes| {
+            classes.iter().any(|class| {
+                !matches!(
+                    class.as_str(),
+                    Some("read_local" | "read_remote" | "read_remote_verified" | "browser_read")
+                )
+            })
+        });
+    let tier = if mutating_filesystem || mutating_actions {
         "mutating_requires_approval"
     } else {
         effective_mcp_install_risk_tier(
