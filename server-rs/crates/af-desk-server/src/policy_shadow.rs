@@ -27,7 +27,6 @@ use serde_json::{Value, json};
 pub const POLICY_SHADOW_MISMATCH_EVENT_TYPE: &str = "policy.shadow_mismatch";
 pub use af_desk_db::{DefaultProviderKind, resolve_default_provider_for_kind};
 
-pub const IMPLICIT_DEFAULT_MODEL: &str = "__provider_default__";
 pub const IMPLICIT_DEFAULT_ACCOUNT: &str = "__default_account__";
 const MAX_PARENT_SESSION_HOPS: usize = 8;
 
@@ -1076,9 +1075,7 @@ pub fn compare_policy_vs_actual(
                 fn norm_shadow_model(raw: Option<&str>) -> &str {
                     match non_empty_trimmed(raw) {
                         None => af_desk_db::CLI_DEFAULT_MODEL_TOKEN,
-                        Some(s)
-                            if s == IMPLICIT_DEFAULT_MODEL || s.eq_ignore_ascii_case("default") =>
-                        {
+                        Some(s) if s.eq_ignore_ascii_case(af_desk_db::CLI_DEFAULT_MODEL_TOKEN) => {
                             af_desk_db::CLI_DEFAULT_MODEL_TOKEN
                         }
                         Some(s) => s,
@@ -1496,10 +1493,7 @@ pub fn normalize_policy_account_key(raw: Option<&str>) -> String {
 
 pub fn resolved_model_for_cli(resolved: &ResolvedModel) -> Option<String> {
     let trimmed = resolved.model.trim();
-    if trimmed.is_empty()
-        || trimmed == IMPLICIT_DEFAULT_MODEL
-        || trimmed.eq_ignore_ascii_case(af_desk_db::CLI_DEFAULT_MODEL_TOKEN)
-    {
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(af_desk_db::CLI_DEFAULT_MODEL_TOKEN) {
         None
     } else {
         Some(trimmed.to_string())
@@ -1512,10 +1506,6 @@ pub fn resolved_account_for_cli(resolved: &ResolvedModel) -> Option<String> {
     } else {
         Some(resolved.account.clone())
     }
-}
-
-pub fn read_default_provider_from_settings(settings: &Value) -> String {
-    af_desk_db::read_default_provider_from_settings(settings)
 }
 
 pub fn build_model_resolution_input(
@@ -1588,6 +1578,41 @@ pub struct ProviderShadowParams<'a> {
     pub actual: ActualExecution,
 }
 
+pub fn seed_provider_policy_logged(db: &DeskDb, data_dir: &Path, site: &str) -> Option<Value> {
+    log_provider_policy_seed(site, db.ensure_initial_provider_policy_seeded(data_dir))
+}
+
+pub fn log_provider_policy_seed(
+    site: &str,
+    seeded: Result<af_desk_db::ProviderPolicySeed, DbError>,
+) -> Option<Value> {
+    match seeded {
+        Ok(seed) => {
+            log_provider_allowlist_truncation(site, &seed.truncated);
+            Some(seed.settings)
+        }
+        Err(err) => {
+            eprintln!("policy_shadow: provider allowlist seed failed at site={site}: {err}");
+            None
+        }
+    }
+}
+
+pub fn log_provider_allowlist_truncation(
+    site: &str,
+    truncated: &[af_desk_db::ProviderAllowlistTruncation],
+) {
+    for cut in truncated {
+        eprintln!(
+            "policy_shadow: providers.allowlist reached {} entries at site={site}: provider={} kept={} dropped={}",
+            af_desk_db::PROVIDER_ALLOWLIST_MAX_ENTRIES,
+            cut.provider,
+            cut.kept,
+            cut.dropped
+        );
+    }
+}
+
 pub fn evaluate_provider_site_shadow(params: ProviderShadowParams<'_>) -> Option<ShadowDiff> {
     let site = params.site;
     let outcome = catch_unwind(AssertUnwindSafe(move || {
@@ -1595,10 +1620,8 @@ pub fn evaluate_provider_site_shadow(params: ProviderShadowParams<'_>) -> Option
         if norm_provider.is_empty() {
             return None;
         }
-        let settings = params
-            .db
-            .ensure_initial_provider_policy_seeded(params.data_dir)
-            .unwrap_or_else(|_| read_settings_json(params.data_dir));
+        let settings = seed_provider_policy_logged(params.db, params.data_dir, site)
+            .unwrap_or_else(|| read_settings_json(params.data_dir));
         let disabled = read_disabled_providers(params.data_dir);
         let estop = read_estop_fail_closed(params.db);
         let model_input = build_model_resolution_input(
@@ -1669,10 +1692,8 @@ pub struct AfStartShadowParams<'a> {
 pub fn evaluate_af_start_site_shadow(params: AfStartShadowParams<'_>) -> Option<ShadowDiff> {
     let site = params.site;
     let outcome = catch_unwind(AssertUnwindSafe(move || {
-        let settings = params
-            .db
-            .ensure_initial_provider_policy_seeded(params.data_dir)
-            .unwrap_or_else(|_| read_settings_json(params.data_dir));
+        let settings = seed_provider_policy_logged(params.db, params.data_dir, site)
+            .unwrap_or_else(|| read_settings_json(params.data_dir));
         let disabled = read_disabled_providers(params.data_dir);
         let estop = read_estop_fail_closed(params.db);
         let explicit_provider =
@@ -1891,6 +1912,32 @@ pub fn bot_requested_harness_and_model(
     }
 }
 
+pub fn bot_requested_provider_target(
+    db: &DeskDb,
+    bot_id: Option<&str>,
+) -> Result<(String, Option<String>, Option<String>, bool), DbError> {
+    match bot_id {
+        Some(bid) => {
+            let bot_paused = is_bot_scope_paused(db, bid);
+            let (provider, model, account) =
+                crate::bot_chat_runner::resolve_bot_provider_target(db, bid)?;
+            Ok((provider, model, account, bot_paused))
+        }
+        None => {
+            let settings = db
+                .data_dir()
+                .map(read_settings_json)
+                .unwrap_or_else(|| json!({}));
+            Ok((
+                resolve_default_provider_for_kind(DefaultProviderKind::Bot, &settings),
+                None,
+                None,
+                false,
+            ))
+        }
+    }
+}
+
 pub fn enforce_stop_with_input(stop: StopInput) -> Result<(), PolicyDenyReason> {
     let input = PolicyInput {
         stop,
@@ -2013,9 +2060,7 @@ pub fn enforce_provider_policy_with_stop(
 pub fn enforce_provider_policy(
     params: ProviderPolicyParams<'_>,
 ) -> Result<EnforcedProviderPolicy, PolicyDenyReason> {
-    let _ = params
-        .db
-        .ensure_initial_provider_policy_seeded(params.data_dir);
+    seed_provider_policy_logged(params.db, params.data_dir, "provider_policy");
     enforce_provider_policy_with_stop(ProviderPolicyStopParams {
         stop: StopInput {
             host_mode: params.host_mode,
@@ -2099,9 +2144,7 @@ pub fn enforce_af_start_policy_with_stop(
 pub fn enforce_af_start_policy(
     params: AfStartPolicyParams<'_>,
 ) -> Result<Option<ResolvedModel>, PolicyDenyReason> {
-    let _ = params
-        .db
-        .ensure_initial_provider_policy_seeded(params.data_dir);
+    seed_provider_policy_logged(params.db, params.data_dir, "af_start_policy");
     enforce_af_start_policy_with_stop(
         StopInput {
             host_mode: params.host_mode,
@@ -2279,6 +2322,26 @@ pub fn stop_deny_http_response(
     )
 }
 
+pub const ESTOP_TURN_FLUSH_GRACE: std::time::Duration = std::time::Duration::from_millis(600);
+
+pub fn estop_turn_exit_budget(cancel_timeout: std::time::Duration) -> std::time::Duration {
+    cancel_timeout.saturating_add(ESTOP_TURN_FLUSH_GRACE)
+}
+
+pub async fn await_cancelled_turn_exits(
+    waiters: Vec<(String, tokio::sync::oneshot::Receiver<()>)>,
+    budget: std::time::Duration,
+) -> Vec<String> {
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut unfinished = Vec::new();
+    for (sid, done_rx) in waiters {
+        if tokio::time::timeout_at(deadline, done_rx).await.is_err() {
+            unfinished.push(sid);
+        }
+    }
+    unfinished
+}
+
 pub async fn activate_estop_and_sweep(
     db: &Arc<DeskDb>,
     state: &crate::routes_batch3::Batch3State,
@@ -2291,13 +2354,11 @@ pub async fn activate_estop_and_sweep(
     crate::bot_chat_runner::cancel_all_active_bot_turns(state);
     crate::room_runner::cancel_all_active_room_runs(state);
     realtime.computer_use.terminate_all_helpers().await;
-    if !done_waiters.is_empty() {
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(1200), async {
-            for rx in done_waiters {
-                let _ = rx.await;
-            }
-        })
-        .await;
+    let exit_budget = estop_turn_exit_budget(crate::session_runner::cancel_timeout_duration());
+    for sid in await_cancelled_turn_exits(done_waiters, exit_budget).await {
+        eprintln!(
+            "policy_shadow: estop sweep interrupts session {sid} before its cancelled turn exited within {exit_budget:?}"
+        );
     }
 
     let res = set_res?;
@@ -2389,6 +2450,54 @@ mod tests {
         assert_eq!(
             last_turn_provenance_key("s-1"),
             format!("{LAST_TURN_PROVENANCE_PREFIX}s-1")
+        );
+    }
+
+    #[tokio::test]
+    async fn estop_sweep_waits_for_a_cancelled_turn_that_exits_within_its_cancel_timeout() {
+        let cancel_timeout = std::time::Duration::from_millis(1500);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let exited_task = Arc::clone(&exited);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
+            exited_task.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(done_tx);
+        });
+        let unfinished = await_cancelled_turn_exits(
+            vec![("s-slow".to_string(), done_rx)],
+            estop_turn_exit_budget(cancel_timeout),
+        )
+        .await;
+        assert!(unfinished.is_empty(), "{unfinished:?}");
+        assert!(exited.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn estop_sweep_reports_a_cancelled_turn_that_never_exits_after_the_budget() {
+        let budget = estop_turn_exit_budget(std::time::Duration::from_millis(50));
+        assert_eq!(
+            budget,
+            std::time::Duration::from_millis(50) + ESTOP_TURN_FLUSH_GRACE
+        );
+        let (_held_tx, stuck_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        drop(done_tx);
+        let started = tokio::time::Instant::now();
+        let unfinished = await_cancelled_turn_exits(
+            vec![
+                ("s-done".to_string(), done_rx),
+                ("s-stuck".to_string(), stuck_rx),
+            ],
+            budget,
+        )
+        .await;
+        let waited = started.elapsed();
+        assert_eq!(unfinished, vec!["s-stuck".to_string()]);
+        assert!(waited >= budget, "{waited:?}");
+        assert!(
+            waited < budget + std::time::Duration::from_millis(500),
+            "{waited:?}"
         );
     }
 

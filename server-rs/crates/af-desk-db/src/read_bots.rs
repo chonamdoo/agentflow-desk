@@ -299,7 +299,7 @@ pub fn bot_write_mode(raw: Option<&str>) -> &'static str {
     }
 }
 
-fn parse_bot_subagent_config_str(raw: Option<&str>) -> Option<BotSubagentConfig> {
+pub(crate) fn parse_bot_subagent_config_str(raw: Option<&str>) -> Option<BotSubagentConfig> {
     raw.and_then(|s| serde_json::from_str::<BotSubagentConfig>(s).ok())
         .map(|mut cfg| {
             cfg.max_concurrency = cfg.max_concurrency.clamp(1, SUBAGENT_MAX_SLOTS as u8);

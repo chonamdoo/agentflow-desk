@@ -981,6 +981,39 @@ async fn r2_unspecified_provider_and_default_model_match_main_and_refuse_disable
         invs_after_sess_codex[3]
     );
 
+    let (st, auto_run_after_default) = fx
+        .req(
+            Method::POST,
+            &format!("/api/automations/{auto_id}/run"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{auto_run_after_default}");
+    let auto_sid_after_default = auto_run_after_default["sessionId"]
+        .as_str()
+        .expect("automation sessionId")
+        .to_string();
+    let auto_settled_after_default = fx.wait_session_terminal(&auto_sid_after_default).await;
+    assert_eq!(
+        auto_settled_after_default["turns"][0]["status"], "completed",
+        "{auto_settled_after_default}"
+    );
+    assert_eq!(
+        auto_settled_after_default["session"]["provider"], "claude",
+        "unspecified automation must keep its fixed claude default after providers.default changes: {auto_settled_after_default}"
+    );
+    let invs_after_auto_default = fx.invocation_lines();
+    assert_eq!(
+        invs_after_auto_default.len(),
+        5,
+        "{invs_after_auto_default:?}"
+    );
+    assert!(
+        !invs_after_auto_default[4].contains("exec "),
+        "unspecified automation must not follow providers.default (codex): {}",
+        invs_after_auto_default[4]
+    );
+
     let (st, _) = fx
         .req(
             Method::PATCH,
@@ -1004,7 +1037,7 @@ async fn r2_unspecified_provider_and_default_model_match_main_and_refuse_disable
         bot_disabled_msg["reasonCode"], "provider_disabled",
         "{bot_disabled_msg}"
     );
-    assert_eq!(fx.invocation_lines().len(), 4);
+    assert_eq!(fx.invocation_lines().len(), 5);
 
     let (st, sess_codex_disabled) = fx
         .req(
@@ -1018,7 +1051,7 @@ async fn r2_unspecified_provider_and_default_model_match_main_and_refuse_disable
         .await;
     assert_eq!(st, StatusCode::CONFLICT, "{sess_codex_disabled}");
     assert_eq!(sess_codex_disabled["error"]["code"], "provider_disabled");
-    assert_eq!(fx.invocation_lines().len(), 4);
+    assert_eq!(fx.invocation_lines().len(), 5);
 
     let (st, _) = fx
         .req(
@@ -1038,7 +1071,7 @@ async fn r2_unspecified_provider_and_default_model_match_main_and_refuse_disable
         .await;
     assert_eq!(st, StatusCode::CONFLICT, "{auto_claude_disabled}");
     assert_eq!(auto_claude_disabled["error"]["code"], "provider_disabled");
-    assert_eq!(fx.invocation_lines().len(), 4);
+    assert_eq!(fx.invocation_lines().len(), 5);
 
     let (st, sess_claude_disabled) = fx
         .req(
@@ -1052,7 +1085,7 @@ async fn r2_unspecified_provider_and_default_model_match_main_and_refuse_disable
         .await;
     assert_eq!(st, StatusCode::CONFLICT, "{sess_claude_disabled}");
     assert_eq!(sess_claude_disabled["error"]["code"], "provider_disabled");
-    assert_eq!(fx.invocation_lines().len(), 4);
+    assert_eq!(fx.invocation_lines().len(), 5);
 
     fx.shutdown().await;
 }

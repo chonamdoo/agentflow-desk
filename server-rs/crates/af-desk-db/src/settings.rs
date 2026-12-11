@@ -34,37 +34,30 @@ pub enum DefaultProviderKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DefaultProviderSource {
-    SettingsDefault,
+    SettingsDefault { fallback: &'static str },
     Fixed(&'static str),
 }
 
-const DEFAULT_PROVIDER_TABLE: &[(DefaultProviderKind, DefaultProviderSource)] = &[
-    (
-        DefaultProviderKind::Session,
-        DefaultProviderSource::SettingsDefault,
-    ),
-    (
-        DefaultProviderKind::Bot,
-        DefaultProviderSource::Fixed("codex"),
-    ),
-    (
-        DefaultProviderKind::Automation,
-        DefaultProviderSource::Fixed("claude"),
-    ),
-];
+const fn default_provider_source(kind: DefaultProviderKind) -> DefaultProviderSource {
+    match kind {
+        DefaultProviderKind::Session => {
+            DefaultProviderSource::SettingsDefault { fallback: "claude" }
+        }
+        DefaultProviderKind::Bot => DefaultProviderSource::Fixed("codex"),
+        DefaultProviderKind::Automation => DefaultProviderSource::Fixed("claude"),
+    }
+}
 
 pub fn resolve_default_provider_for_kind(kind: DefaultProviderKind, settings: &Value) -> String {
-    let source = DEFAULT_PROVIDER_TABLE
-        .iter()
-        .find_map(|(k, src)| (*k == kind).then_some(*src))
-        .unwrap_or(DefaultProviderSource::SettingsDefault);
-    match source {
-        DefaultProviderSource::SettingsDefault => read_default_provider_from_settings(settings),
+    match default_provider_source(kind) {
+        DefaultProviderSource::SettingsDefault { fallback } => {
+            read_settings_default_provider(settings).unwrap_or_else(|| fallback.to_string())
+        }
         DefaultProviderSource::Fixed(id) => id.to_string(),
     }
 }
 
-pub fn read_default_provider_from_settings(settings: &Value) -> String {
+fn read_settings_default_provider(settings: &Value) -> Option<String> {
     settings
         .get("providers")
         .and_then(|p| p.get("default"))
@@ -73,7 +66,6 @@ pub fn read_default_provider_from_settings(settings: &Value) -> String {
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
         .map(|s| normalize_provider_id(&s.to_ascii_lowercase()).to_string())
         .filter(|s| is_known_provider_id(s))
-        .unwrap_or_else(|| "claude".to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +74,85 @@ pub struct ProviderAllowlistEntry {
     pub provider: String,
     pub model: String,
     pub account: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderAllowlistTruncation {
+    pub provider: String,
+    pub kept: usize,
+    pub dropped: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderPolicySeed {
+    pub settings: Value,
+    pub truncated: Vec<ProviderAllowlistTruncation>,
+}
+
+pub fn fair_share_provider_allowlist(
+    groups: Vec<(String, Vec<ProviderAllowlistEntry>)>,
+    cap: usize,
+) -> (
+    Vec<ProviderAllowlistEntry>,
+    Vec<ProviderAllowlistTruncation>,
+) {
+    let mut quotas = vec![0usize; groups.len()];
+    let mut remaining = cap;
+    loop {
+        let open: Vec<usize> = (0..groups.len())
+            .filter(|&i| quotas[i] < groups[i].1.len())
+            .collect();
+        if open.is_empty() || remaining == 0 {
+            break;
+        }
+        let share = (remaining / open.len()).max(1);
+        for i in open {
+            if remaining == 0 {
+                break;
+            }
+            let take = share.min(groups[i].1.len() - quotas[i]).min(remaining);
+            quotas[i] += take;
+            remaining -= take;
+        }
+    }
+    let mut kept_entries = Vec::new();
+    let mut truncated = Vec::new();
+    for ((provider, entries), quota) in groups.into_iter().zip(quotas) {
+        if quota < entries.len() {
+            truncated.push(ProviderAllowlistTruncation {
+                provider,
+                kept: quota,
+                dropped: entries.len() - quota,
+            });
+        }
+        kept_entries.extend(keep_default_combinations_first(entries, quota));
+    }
+    (kept_entries, truncated)
+}
+
+fn keep_default_combinations_first(
+    entries: Vec<ProviderAllowlistEntry>,
+    quota: usize,
+) -> Vec<ProviderAllowlistEntry> {
+    if quota >= entries.len() {
+        return entries;
+    }
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by_key(|&i| {
+        (
+            entries[i].model != CLI_DEFAULT_MODEL_TOKEN,
+            entries[i].account != "default",
+        )
+    });
+    let mut keep = vec![false; entries.len()];
+    for &i in order.iter().take(quota) {
+        keep[i] = true;
+    }
+    entries
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(entry, kept)| kept.then_some(entry))
+        .collect()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,7 +189,7 @@ impl AccountFailoverSettingsData {
             .is_some_and(|policy| policy.auto_switch_on_limit)
     }
 
-    pub fn is_auto_downgrade_model_enabled(&self, _provider: &str) -> bool {
+    pub fn is_auto_downgrade_model_enabled(&self) -> bool {
         false
     }
 }
@@ -3557,11 +3628,7 @@ mod tests {
                 ..
             })
         ));
-        assert!(
-            ACCOUNT_FAILOVER_PROVIDERS
-                .iter()
-                .all(|p| !after.is_auto_downgrade_model_enabled(p))
-        );
+        assert!(!after.is_auto_downgrade_model_enabled());
         let model_patched = db
             .patch_settings_json(
                 &dir,
@@ -3583,9 +3650,7 @@ mod tests {
         );
         let model_cfg = read_account_failover_settings(&model_patched);
         assert!(!model_cfg.claude.auto_downgrade_model_on_limit);
-        assert!(!model_cfg.is_auto_downgrade_model_enabled("claude"));
-        assert!(!model_cfg.is_auto_downgrade_model_enabled("codex"));
-        assert!(!model_cfg.is_auto_downgrade_model_enabled("agy"));
+        assert!(!model_cfg.is_auto_downgrade_model_enabled());
         assert_eq!(
             model_cfg.claude.fallback_models,
             vec![

@@ -983,6 +983,55 @@ mod tests {
         assert!(port.deliveries.lock().unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn role_wake_without_data_dir_fails_as_data_dir_unavailable_not_provider_disabled() {
+        let dir =
+            std::env::temp_dir().join(format!("af-role-wake-no-dir-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        assert!(db.data_dir().is_none());
+        let (record, _) = db
+            .create_project(&serde_json::json!({
+                "name": "no-data-dir",
+                "path": dir.to_string_lossy(),
+            }))
+            .expect("project");
+        let (pm_session, _, _) = db
+            .ensure_role_session_with_archived(
+                "pm",
+                Some(&record.id),
+                false,
+                &serde_json::json!({}),
+            )
+            .expect("pm session");
+        let port = RecordingPort::new(pm_session.id);
+        let request = RoleWakeRequest {
+            target: RoleTarget::Pm(record.id.clone()),
+            provenance: WakeProvenance::TransitionNotice,
+            binding_id: None,
+            raw_sha256: None,
+            shared_turn: false,
+            body: serde_json::json!({ "input": { "text": "wake" } }),
+        };
+        let err = wake_role(&port, &db, request)
+            .await
+            .expect_err("wake without data dir must fail closed");
+        assert!(
+            matches!(
+                err,
+                DbError::Conflict {
+                    code: "data_dir_unavailable",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(port.deliveries.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn poll_live(rt: &OrchestrationRuntime, project_id: &str, live: usize) {
         let now = Instant::now();
         rt.fleet.with_projector(|p| {

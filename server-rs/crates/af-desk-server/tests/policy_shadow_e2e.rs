@@ -519,3 +519,86 @@ async fn policy_shadow_records_exact_mismatch_payloads_and_stays_silent_on_norma
 
     fx.shutdown().await;
 }
+
+#[tokio::test]
+async fn workflow_step_shadow_uses_the_bot_default_provider_and_records_no_false_mismatch_e2e() {
+    let fx = ShadowFx::start().await;
+
+    let (st, _) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "disabled": ["claude"] } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, bot) = fx
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "wf-default-bot",
+                "slug": "wf-default-bot",
+                "displayName": "Workflow Default Bot"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot}");
+
+    let (st, wf) = fx
+        .req(
+            Method::POST,
+            "/api/bots/wf-default-bot/workflows",
+            Some(json!({
+                "workflowId": "wf-default",
+                "name": "Default Provider Workflow",
+                "enabled": true,
+                "steps": [
+                    {
+                        "stepName": "gate-1",
+                        "kind": "ask_owner",
+                        "question": "Proceed?",
+                        "outputKey": "d1"
+                    },
+                    {
+                        "stepName": "gate-2",
+                        "kind": "ask_owner",
+                        "question": "Finish?",
+                        "outputKey": "d2"
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{wf}");
+
+    let (st, started) = fx
+        .req(
+            Method::POST,
+            "/api/bots/wf-default-bot/workflows/wf-default/run",
+            Some(json!({ "workflowRunId": "wf-default-run" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{started}");
+    let hid = started["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .expect("handoffId")
+        .to_string();
+
+    let (st, advanced) = fx
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/wf-default-run/handoffs/{hid}/complete"),
+            Some(json!({ "approved": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{advanced}");
+
+    fx.assert_no_shadow_events_for(
+        "workflow start and advance on the bot default provider",
+        QUIET_WINDOW,
+    )
+    .await;
+    fx.shutdown().await;
+}

@@ -170,7 +170,7 @@ pub async fn handle(
                                 .and_then(Value::as_str)
                                 .map(ToString::to_string);
                             let allowlist_data_dir = ctx.data_dir.to_path_buf();
-                            let _ = run_db(ctx.db, move |db| {
+                            match run_db(ctx.db, move |db| {
                                 db.append_account_to_provider_allowlist(
                                     &allowlist_data_dir,
                                     &prov_kind,
@@ -178,7 +178,18 @@ pub async fn handle(
                                     acc_default_model.as_deref(),
                                 )
                             })
-                            .await;
+                            .await
+                            {
+                                Ok(truncated) => {
+                                    crate::policy_shadow::log_provider_allowlist_truncation(
+                                        "provider_account_create",
+                                        &truncated,
+                                    );
+                                }
+                                Err(err) => eprintln!(
+                                    "policy_shadow: provider allowlist account append failed at site=provider_account_create: {err}"
+                                ),
+                            }
                         }
                         let status_ctx =
                             AccountStatusContext::with_secrets_and_probes(ctx.data_dir, secrets);
