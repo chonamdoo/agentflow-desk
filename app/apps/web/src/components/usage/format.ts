@@ -12,6 +12,20 @@ export function money(n: number, estimated = false): string {
   return estimated && n > 0 ? `≈ ${text}` : text;
 }
 
+export function nullableCostText(
+  costUsd: number | null,
+  knownCostUsd: number,
+  estimatedCostUsd = 0,
+): string {
+  if (costUsd === null) {
+    if (knownCostUsd > 0) {
+      return `Unpriced (${money(knownCostUsd, estimatedCostUsd > 0)} known)`;
+    }
+    return "Unpriced";
+  }
+  return money(costUsd, estimatedCostUsd > 0);
+}
+
 /** Axis ticks: "$0", "$12", "$1.2k". */
 export function axisMoney(n: number): string {
   if (n >= 1000) return `$${(n / 1000).toFixed(n >= 10_000 ? 0 : 1)}k`;

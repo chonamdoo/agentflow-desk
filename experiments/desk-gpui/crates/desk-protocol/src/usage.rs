@@ -1,3 +1,4 @@
+pub use af_protocol::{AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow};
 use reqwest::Method;
 use serde::{Deserialize, Deserializer, Serialize};
 use url::Url;
@@ -81,7 +82,9 @@ impl ServerTranscriptSearchQuery {
             ));
         }
         if let Some(cursor) = self.cursor.as_deref()
-            && (cursor.is_empty() || cursor.len() > 16 || !cursor.bytes().all(|b| b.is_ascii_digit()))
+            && (cursor.is_empty()
+                || cursor.len() > 16
+                || !cursor.bytes().all(|b| b.is_ascii_digit()))
         {
             return Err(DeskError::InvalidConfig(
                 "search cursor must be 1..=16 ASCII digits".to_string(),
@@ -130,11 +133,7 @@ pub fn highlight_snippet_parts(snippet: &str, query: &str) -> Vec<SnippetPart> {
     if snippet.is_empty() {
         return Vec::new();
     }
-    let needle_chars: Vec<char> = query
-        .trim()
-        .chars()
-        .flat_map(char::to_lowercase)
-        .collect();
+    let needle_chars: Vec<char> = query.trim().chars().flat_map(char::to_lowercase).collect();
     if needle_chars.is_empty() {
         return vec![SnippetPart {
             text: snippet.to_string(),
@@ -148,7 +147,9 @@ pub fn highlight_snippet_parts(snippet: &str, query: &str) -> Vec<SnippetPart> {
     let mut char_pos = 0usize;
 
     while char_pos < boundaries.len() {
-        if let Some(match_end_byte) = match_case_folded_prefix(snippet, &boundaries, char_pos, &needle_chars) {
+        if let Some(match_end_byte) =
+            match_case_folded_prefix(snippet, &boundaries, char_pos, &needle_chars)
+        {
             let match_start_byte = boundaries[char_pos];
             if match_start_byte > plain_start {
                 parts.push(SnippetPart {
@@ -330,6 +331,10 @@ pub struct TokenCountsSummary {
     pub total_tokens: i64,
     #[serde(default, deserialize_with = "null_to_default")]
     pub cost_usd: f64,
+    #[serde(default)]
+    pub known_cost_usd: Option<f64>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub unpriced_turns: i64,
     #[serde(default, deserialize_with = "null_to_default")]
     pub turns: i64,
 }
@@ -372,7 +377,11 @@ pub struct UsageReportQuery {
 
 impl UsageReportQuery {
     pub(crate) fn write_query_pairs(&self, url: &mut Url) {
-        let from = self.from.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let from = self
+            .from
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let to = self.to.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let project_id = self
             .project_id
@@ -660,29 +669,39 @@ pub enum UsageBreakdownDimension {
     Model,
     Project,
     Day,
+    AfRun,
+    AfTask,
 }
 
 impl UsageBreakdownDimension {
-    /// All breakdown dimensions supported by `server-rs`.
-    pub const ALL: [Self; 4] = [Self::Provider, Self::Model, Self::Project, Self::Day];
+    pub const ALL: [Self; 6] = [
+        Self::Provider,
+        Self::Model,
+        Self::Project,
+        Self::Day,
+        Self::AfRun,
+        Self::AfTask,
+    ];
 
-    /// Returns the wire `groupBy` field value expected by `POST /api/usage/breakdown`.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Provider => "provider",
             Self::Model => "model",
             Self::Project => "project",
             Self::Day => "day",
+            Self::AfRun => "af_run",
+            Self::AfTask => "af_task",
         }
     }
 
-    /// Returns the Korean UI label for this breakdown dimension.
     pub const fn label_ko(self) -> &'static str {
         match self {
             Self::Provider => "프로바이더",
             Self::Model => "모델",
             Self::Project => "프로젝트",
             Self::Day => "일별",
+            Self::AfRun => "실행",
+            Self::AfTask => "작업",
         }
     }
 }
@@ -717,6 +736,12 @@ pub struct UsageBreakdownResponse {
     pub totals: TokenCountsSummary,
     #[serde(default, deserialize_with = "null_to_default")]
     pub buckets: Vec<UsageBucket>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub af_runs: Vec<AfRunUsageRow>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub af_tasks: Vec<AfTaskUsageRow>,
+    #[serde(default)]
+    pub af_run_summary: Option<AfRunUsageSummary>,
 }
 
 impl DeskClient {
@@ -753,10 +778,7 @@ impl DeskClient {
             .map_err(|err| DeskError::Transport(err.to_string()))?;
         let status = response.status();
         if !status.is_success() {
-            let body = response
-                .text()
-                .await
-                .unwrap_or_else(|_| status.to_string());
+            let body = response.text().await.unwrap_or_else(|_| status.to_string());
             return Err(DeskError::HttpStatus {
                 status: status.as_u16(),
                 message: body,
@@ -1047,7 +1069,9 @@ mod tests {
         assert_eq!(report.totals.turns, 4);
         assert_eq!(report.by_project[0].label, "Alpha");
         let req = req_rx.await.unwrap();
-        assert!(req.starts_with("GET /api/usage/report?from=2026-11-01&to=2026-11-30&projectId=p-1&tzOffsetMinutes=540 "));
+        assert!(req.starts_with(
+            "GET /api/usage/report?from=2026-11-01&to=2026-11-30&projectId=p-1&tzOffsetMinutes=540 "
+        ));
 
         let (csv_url, csv_rx) = spawn_one_shot_server(
             "text/csv; charset=utf-8",
@@ -1060,7 +1084,12 @@ mod tests {
             .await
             .unwrap();
         assert!(csv.contains("ts,sessionId,cost"));
-        assert!(csv_rx.await.unwrap().starts_with("GET /api/usage/export.csv "));
+        assert!(
+            csv_rx
+                .await
+                .unwrap()
+                .starts_with("GET /api/usage/export.csv ")
+        );
 
         let (bd_url, bd_rx) = spawn_one_shot_server(
             "application/json",
@@ -1084,7 +1113,12 @@ mod tests {
             .unwrap();
         assert_eq!(bd.group_by, "model");
         assert_eq!(bd.buckets[0].key, "gpt-5.4");
-        assert!(bd_rx.await.unwrap().starts_with("POST /api/usage/breakdown "));
+        assert!(
+            bd_rx
+                .await
+                .unwrap()
+                .starts_with("POST /api/usage/breakdown ")
+        );
 
         let (put_url, put_rx) = spawn_one_shot_server(
             "application/json",
@@ -1101,7 +1135,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(saved.settings.rate_limit_warn_percent, 85);
-        assert!(put_rx.await.unwrap().starts_with("PUT /api/usage/settings "));
+        assert!(
+            put_rx
+                .await
+                .unwrap()
+                .starts_with("PUT /api/usage/settings ")
+        );
 
         let (sess_url, sess_rx) = spawn_one_shot_server(
             "application/json",
@@ -1114,7 +1153,12 @@ mod tests {
         let sess = sess_client.get_usage_session("s-9").await.unwrap();
         assert_eq!(sess.session_id, "s-9");
         assert_eq!(sess.turns, 2);
-        assert!(sess_rx.await.unwrap().starts_with("GET /api/usage/sessions/s-9 "));
+        assert!(
+            sess_rx
+                .await
+                .unwrap()
+                .starts_with("GET /api/usage/sessions/s-9 ")
+        );
 
         let (proj_url, proj_rx) = spawn_one_shot_server(
             "application/json",
@@ -1126,7 +1170,12 @@ mod tests {
             DeskClient::new(DeskConfig::new(&proj_url, "tok-123456").unwrap()).unwrap();
         let proj = proj_client.get_usage_project("p-9").await.unwrap();
         assert_eq!(proj.project_id, "p-9");
-        assert!(proj_rx.await.unwrap().starts_with("GET /api/usage/projects/p-9 "));
+        assert!(
+            proj_rx
+                .await
+                .unwrap()
+                .starts_with("GET /api/usage/projects/p-9 ")
+        );
 
         let (lim_url, lim_rx) = spawn_one_shot_server(
             "application/json",
@@ -1146,8 +1195,7 @@ mod tests {
             .to_string(),
         )
         .await;
-        let lim_client =
-            DeskClient::new(DeskConfig::new(&lim_url, "tok-123456").unwrap()).unwrap();
+        let lim_client = DeskClient::new(DeskConfig::new(&lim_url, "tok-123456").unwrap()).unwrap();
         let lim = lim_client.get_usage_rate_limits().await.unwrap();
         assert_eq!(lim.windows[0].window_id, "5h");
         assert_eq!(lim.windows[0].used_percent, Some(32.0));
@@ -1186,7 +1234,12 @@ mod tests {
             .unwrap();
         assert_eq!(found.hits.len(), 1);
         assert!(found.hits[0].snippet_parts[1].is_match);
-        assert!(search_rx.await.unwrap().starts_with("GET /api/search/transcripts?q=panic&projectId=p-1&limit=25 "));
+        assert!(
+            search_rx
+                .await
+                .unwrap()
+                .starts_with("GET /api/search/transcripts?q=panic&projectId=p-1&limit=25 ")
+        );
 
         let (tz_sess_url, tz_sess_rx) = spawn_one_shot_server(
             "application/json",
@@ -1209,12 +1262,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tz_sess.session_id, "s-10");
-        assert!(
-            tz_sess_rx
-                .await
-                .unwrap()
-                .starts_with("GET /api/usage/sessions/s-10?from=2026-11-24&to=2026-11-30&tzOffsetMinutes=-300 ")
-        );
+        assert!(tz_sess_rx.await.unwrap().starts_with(
+            "GET /api/usage/sessions/s-10?from=2026-11-24&to=2026-11-30&tzOffsetMinutes=-300 "
+        ));
 
         let (tz_bud_url, tz_bud_rx) = spawn_one_shot_server(
             "application/json",
@@ -1234,7 +1284,10 @@ mod tests {
         .await;
         let tz_bud_client =
             DeskClient::new(DeskConfig::new(&tz_bud_url, "tok-123456").unwrap()).unwrap();
-        let tz_bud = tz_bud_client.get_usage_budgets_with_tz(Some(540)).await.unwrap();
+        let tz_bud = tz_bud_client
+            .get_usage_budgets_with_tz(Some(540))
+            .await
+            .unwrap();
         assert_eq!(tz_bud.budgets[0].spent_usd, Some(2.5));
         assert!(
             tz_bud_rx

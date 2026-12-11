@@ -17,6 +17,59 @@ pub enum ProjectionPrShaLookup {
     NoPrForRun,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedRunCompletion {
+    pub completed: bool,
+    pub state: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProjectedRunCompletionMap {
+    by_project_and_run: HashMap<(String, String), ProjectedRunCompletion>,
+    projection_projects: Vec<(String, String)>,
+}
+
+impl ProjectedRunCompletionMap {
+    pub fn lookup(
+        &self,
+        project_id: Option<&str>,
+        project_path: Option<&str>,
+        af_run: &str,
+    ) -> Option<&ProjectedRunCompletion> {
+        let run_key = af_run.trim();
+        if run_key.is_empty() {
+            return None;
+        }
+        let mut candidate_ids: Vec<&str> = Vec::new();
+        if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            candidate_ids.push(pid);
+        }
+        if let Some(raw_path) = project_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let canonical_target = fs::canonicalize(raw_path).ok();
+            for (proj_id, proj_path) in &self.projection_projects {
+                let path_matches = proj_path == raw_path
+                    || canonical_target.as_ref().is_some_and(|target| {
+                        fs::canonicalize(proj_path)
+                            .ok()
+                            .is_some_and(|cand| &cand == target)
+                    });
+                if path_matches && !candidate_ids.contains(&proj_id.as_str()) {
+                    candidate_ids.push(proj_id.as_str());
+                }
+            }
+        }
+        for cand_pid in candidate_ids {
+            if let Some(entry) = self
+                .by_project_and_run
+                .get(&(cand_pid.to_string(), run_key.to_string()))
+            {
+                return Some(entry);
+            }
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProjectionReader {
     db_path: std::path::PathBuf,
@@ -44,6 +97,39 @@ impl ProjectionReader {
             return false;
         };
         has_projection_tables(&conn)
+    }
+
+    pub fn read_run_completion_map(&self) -> ProjectedRunCompletionMap {
+        let Some(conn) = self.open_readonly() else {
+            return ProjectedRunCompletionMap::default();
+        };
+        let mut map = ProjectedRunCompletionMap::default();
+        if has_table(&conn, "projects") {
+            for (id, path, _) in read_projection_projects(&conn) {
+                let proj_id = id.trim().to_string();
+                let proj_path = path.trim().to_string();
+                if !proj_id.is_empty() && !proj_path.is_empty() {
+                    map.projection_projects.push((proj_id, proj_path));
+                }
+            }
+        }
+        if has_table(&conn, "runs") {
+            for (_, project, run, _, desired, _) in read_projection_runs(&conn) {
+                let proj_key = project.trim().to_string();
+                let run_key = run.trim().to_string();
+                if proj_key.is_empty() || run_key.is_empty() {
+                    continue;
+                }
+                let desired_norm = desired.trim();
+                let completed = desired_norm == "done";
+                let state = non_empty_trimmed(desired_norm).map(ToString::to_string);
+                map.by_project_and_run.insert(
+                    (proj_key, run_key),
+                    ProjectedRunCompletion { completed, state },
+                );
+            }
+        }
+        map
     }
 
     pub fn lookup_pr_commit_sha(
@@ -499,4 +585,21 @@ fn read_projection_cards(conn: &Connection) -> Vec<ProjectionCard> {
         return Vec::new();
     };
     rows.flatten().collect()
+}
+
+fn has_table(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        [table],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+fn non_empty_trimmed(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
 }

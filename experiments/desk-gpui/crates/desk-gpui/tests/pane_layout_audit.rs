@@ -6219,6 +6219,7 @@ fn measure_all_secondary_screens(
             total_tokens: 260_000,
             cost_usd: 8.42,
             turns: 24,
+            ..Default::default()
         },
         by_day: vec![UsageBucket {
             key: "2026-12-04".to_string(),
@@ -6250,6 +6251,9 @@ fn measure_all_secondary_screens(
         projects: &report_projects,
         report: &report,
         buckets: &report.by_provider,
+        af_runs: &[],
+        af_tasks: &[],
+        af_run_summary: None,
         limits: &[],
         quota_accounts: &[],
         budgets: &[],
