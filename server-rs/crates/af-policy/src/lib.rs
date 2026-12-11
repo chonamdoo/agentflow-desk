@@ -4,7 +4,9 @@
 extern crate alloc;
 
 mod host_mode;
+mod scalars;
 pub use host_mode::{HostMode, ParseHostModeError};
+pub use scalars::{policy_scalars, swarm_scalars};
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -99,7 +101,7 @@ impl StepApprovalDecision {
 }
 
 pub const fn step_approval_decision(approved: bool) -> StepApprovalDecision {
-    if approved {
+    if policy_scalars::approval_advances(!approved) != 0 {
         StepApprovalDecision::Advance
     } else {
         StepApprovalDecision::Reject
@@ -110,8 +112,8 @@ pub const fn step_approval_decision(approved: bool) -> StepApprovalDecision {
 #[serde(rename_all = "snake_case")]
 pub enum AutonomyLevel {
     ReadOnly = 0,
-    Supervised = 1,
-    WorkspaceAuto = 2,
+    Supervised = swarm_scalars::SUPERVISED as isize,
+    WorkspaceAuto = policy_scalars::WORKSPACE_AUTO as isize,
     Full = 3,
 }
 
@@ -289,19 +291,26 @@ pub fn normalize_provider_key(raw: &str) -> String {
 }
 
 pub fn stop_decision(input: &StopInput) -> Option<PolicyDenyReason> {
-    if input.host_mode != HostMode::Normal {
-        return Some(PolicyDenyReason::HostBootHold);
+    let normal = input.host_mode == HostMode::Normal;
+    if policy_scalars::policy_access(
+        normal,
+        input.estop,
+        input.scope_paused,
+        input.project_paused,
+        false,
+    ) != 0
+    {
+        return None;
     }
-    if input.estop {
-        return Some(PolicyDenyReason::EstopActive);
-    }
-    if input.scope_paused {
-        return Some(PolicyDenyReason::ScopePaused);
-    }
-    if input.project_paused {
-        return Some(PolicyDenyReason::ProjectPaused);
-    }
-    None
+    Some(if !normal {
+        PolicyDenyReason::HostBootHold
+    } else if input.estop {
+        PolicyDenyReason::EstopActive
+    } else if input.scope_paused {
+        PolicyDenyReason::ScopePaused
+    } else {
+        PolicyDenyReason::ProjectPaused
+    })
 }
 
 pub fn provider_decision(
@@ -309,13 +318,11 @@ pub fn provider_decision(
     disabled_providers: &[String],
 ) -> Result<String, PolicyDenyReason> {
     let norm = normalize_provider_key(requested_provider);
-    if norm.is_empty() {
-        return Err(PolicyDenyReason::ProviderDisabled);
-    }
-    if disabled_providers
-        .iter()
-        .any(|entry| normalize_provider_key(entry) == norm)
-    {
+    let disabled = norm.is_empty()
+        || disabled_providers
+            .iter()
+            .any(|entry| normalize_provider_key(entry) == norm);
+    if policy_scalars::policy_access(true, false, false, false, disabled) == 0 {
         return Err(PolicyDenyReason::ProviderDisabled);
     }
     Ok(norm)
@@ -453,18 +460,25 @@ pub fn has_protected_write_target(input: &ProtectedPathInput) -> bool {
 }
 
 pub fn effective_autonomy(input: &AutonomyInput) -> (AutonomyLevel, ApprovalAskPolicy) {
-    let mut level = input.requested.min(input.shape_cap);
-    level = level.min(input.owner_cap);
-    level = level.min(input.parent_cap);
-    if !input.attended {
-        level = level.min(input.unattended_cap);
-    }
-    if input.grant != ElevationGrant::Owner {
-        level = level.min(AutonomyLevel::Supervised);
-    }
-    if input.is_blackbox {
-        level = level.min(AutonomyLevel::WorkspaceAuto);
-    }
+    let ceiling = policy_scalars::execution_ceiling(
+        input.owner_cap.rank(),
+        input.unattended_cap.rank(),
+        input.attended,
+        input.is_blackbox,
+    );
+    let rank = policy_scalars::effective_autonomy_rank(
+        input.requested.rank(),
+        input.shape_cap.rank(),
+        ceiling,
+        input.parent_cap.rank(),
+        input.grant == ElevationGrant::Owner,
+    );
+    let level = match rank {
+        n if n == AutonomyLevel::Full.rank() => AutonomyLevel::Full,
+        n if n == AutonomyLevel::WorkspaceAuto.rank() => AutonomyLevel::WorkspaceAuto,
+        swarm_scalars::SUPERVISED => AutonomyLevel::Supervised,
+        _ => AutonomyLevel::ReadOnly,
+    };
     let ask = if input.attended {
         ApprovalAskPolicy::Owner
     } else {
