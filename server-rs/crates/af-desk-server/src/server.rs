@@ -1570,6 +1570,7 @@ pub async fn spawn_server_with_isolated_discovery(
         SpawnServerExtras {
             isolated_discovery: Some((home, bin_dir, disable_live_discovery)),
             af_attach_config: Some(AfAttachConfig::default()),
+            disable_af_projector: true,
             ..SpawnServerExtras::default()
         },
     )
