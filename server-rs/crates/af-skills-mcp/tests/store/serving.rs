@@ -13,6 +13,28 @@ fn tool(server: &mut StdioServer, name: &str, arguments: Value) -> Value {
 }
 
 #[test]
+fn standard_manifest_is_closed_and_the_verified_file_retains_custom_frontmatter() {
+    let dir = TestDir::new("custom-frontmatter");
+    let markdown = "---\nname: demo\ndescription: Custom manifest\nmetadata:\n  origin: fixture\n  custom:\n    nested: value\n---\nBody\n";
+    publish(
+        &dir,
+        "demo",
+        "1.0.0",
+        "",
+        &[("SKILL.md", markdown.as_bytes())],
+    );
+    activate(&dir, "demo", "1.0.0", 0);
+    let mut server = StdioServer::start(&dir, &[]);
+    let listed = tool(&mut server, "skills_list", json!({}));
+    let got = tool(&mut server, "skills_get", json!({"id":"demo"}));
+    let manifest = json!({"name":"demo","description":"Custom manifest","license":null,
+                          "metadata":{"author":null,"version":null,"origin":"fixture"}});
+    assert_eq!(listed["skills"][0]["manifest"], manifest);
+    assert_eq!(got["skill"]["manifest"], manifest);
+    assert_eq!(got["skill"]["files"][0]["text"], markdown);
+}
+
+#[test]
 fn standard_tools_prompts_and_legacy_uris_follow_the_active_versions() {
     let dir = TestDir::new("legacy");
     publish(

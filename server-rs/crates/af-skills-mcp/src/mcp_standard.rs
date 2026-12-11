@@ -148,6 +148,83 @@ pub fn handle_resources_read(catalog: &SkillCatalog, params: &Value) -> Result<V
     }))
 }
 
+fn closed_object(fields: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
+    let properties: Map<String, Value> = fields
+        .into_iter()
+        .map(|(name, schema)| (name.to_owned(), schema))
+        .collect();
+    let required: Vec<_> = properties.keys().collect();
+    json!({"type":"object", "properties":properties, "required":required, "additionalProperties":false})
+}
+
+fn array_of(items: Value) -> Value {
+    json!({"type":"array","items":items})
+}
+
+fn skill_output_schema(inline: bool) -> Value {
+    let string = json!({"type":"string"});
+    let nullable = json!({"type":["string","null"]});
+    let file_fields = [
+        ("uri", string.clone()),
+        ("relPath", string.clone()),
+        ("mimeType", string.clone()),
+        ("bytes", json!({"type":"integer"})),
+        ("digest", string.clone()),
+    ];
+    let text = inline.then(|| ("text", string.clone()));
+    let file = closed_object(file_fields.into_iter().chain(text));
+    let mut manifest = closed_object([
+        ("name", string.clone()),
+        ("description", string.clone()),
+        ("license", nullable.clone()),
+        (
+            "metadata",
+            closed_object([
+                ("version", nullable.clone()),
+                ("author", nullable.clone()),
+                ("origin", nullable),
+            ]),
+        ),
+    ]);
+    manifest["description"] = json!(
+        "Standard frontmatter fields. The verified SKILL.md returned by skills_get retains all original fields."
+    );
+    closed_object([
+        ("uri", string.clone()),
+        ("id", string.clone()),
+        ("name", string.clone()),
+        ("version", string.clone()),
+        ("description", string),
+        ("manifest", manifest),
+        ("files", array_of(file)),
+    ])
+}
+
+fn search_output_schema() -> Value {
+    let string = json!({"type":"string"});
+    let strings = array_of(string.clone());
+    let hit = closed_object([
+        ("uri", string.clone()),
+        ("id", string.clone()),
+        ("name", string.clone()),
+        ("version", string.clone()),
+        ("description", string.clone()),
+        ("digest", string.clone()),
+        ("treeDigest", string.clone()),
+        ("pinnedRef", string.clone()),
+        ("bytes", json!({"type":"integer"})),
+        ("score", json!({"type":"integer"})),
+        ("reasons", strings.clone()),
+        ("matchedStacks", strings.clone()),
+    ]);
+    closed_object([
+        ("taskKind", string),
+        ("stacks", strings),
+        ("query", json!({"type":["string","null"]})),
+        ("skills", array_of(hit)),
+    ])
+}
+
 /// Handles standard MCP `tools/list` with strictly read-only skill discovery and fetch tools.
 pub fn handle_tools_list() -> Value {
     let annotations = json!({
@@ -171,6 +248,10 @@ pub fn handle_tools_list() -> Value {
                     },
                     "additionalProperties": false
                 },
+                "outputSchema": closed_object([
+                    ("skills", array_of(skill_output_schema(false))),
+                    ("nextCursor", json!({"type":["string","null"]})),
+                ]),
                 "annotations": annotations
             },
             {
@@ -198,6 +279,12 @@ pub fn handle_tools_list() -> Value {
                     },
                     "additionalProperties": false
                 },
+                "outputSchema": closed_object([
+                    ("resultType", json!({"type":"string","const":"inline"})),
+                    ("ttlMs", json!({"type":"integer"})),
+                    ("cacheScope", json!({"type":"string"})),
+                    ("skill", skill_output_schema(true)),
+                ]),
                 "annotations": annotations
             },
             {
@@ -229,6 +316,7 @@ pub fn handle_tools_list() -> Value {
                     },
                     "additionalProperties": false
                 },
+                "outputSchema": search_output_schema(),
                 "annotations": annotations
             }
         ]
@@ -345,12 +433,7 @@ fn call_skills_list(catalog: &SkillCatalog, args: &Map<String, Value>) -> Result
     let cursor = args.get("cursor").and_then(Value::as_str);
     let (entries, next_cursor) = catalog.paginate(cursor)?;
     let skills: Vec<Value> = entries.into_iter().map(skill_summary_json).collect();
-    let mut structured = Map::new();
-    structured.insert("skills".to_string(), Value::Array(skills));
-    if let Some(nc) = next_cursor {
-        structured.insert("nextCursor".to_string(), Value::String(nc));
-    }
-    wrap_tool_result(Value::Object(structured))
+    wrap_tool_result(json!({"skills":skills, "nextCursor":next_cursor}))
 }
 
 fn call_skills_get(catalog: &SkillCatalog, args: &Map<String, Value>) -> Result<Value, RpcErr> {
@@ -452,7 +535,9 @@ fn call_search_skills(catalog: &SkillCatalog, args: &Map<String, Value>) -> Resu
             let Some(n) = val.as_u64() else {
                 return Err((
                     -32602,
-                    format!("Argument 'limit' must be an integer between 1 and {MAX_AUTO_SKILLS_LIMIT}"),
+                    format!(
+                        "Argument 'limit' must be an integer between 1 and {MAX_AUTO_SKILLS_LIMIT}"
+                    ),
                 ));
             };
             let n_usize = usize::try_from(n).unwrap_or(usize::MAX);
@@ -522,14 +607,12 @@ fn call_search_skills(catalog: &SkillCatalog, args: &Map<String, Value>) -> Resu
         })
         .collect();
 
-    let mut structured = Map::new();
-    structured.insert("taskKind".to_string(), json!(resolution.task_kind));
-    structured.insert("stacks".to_string(), json!(resolution.detected_stacks));
-    if let Some(q) = query {
-        structured.insert("query".to_string(), Value::String(q));
-    }
-    structured.insert("skills".to_string(), Value::Array(skills));
-    wrap_tool_result(Value::Object(structured))
+    wrap_tool_result(json!({
+        "taskKind": resolution.task_kind,
+        "stacks": resolution.detected_stacks,
+        "query": query,
+        "skills": skills
+    }))
 }
 
 fn wrap_tool_result(structured: Value) -> Result<Value, RpcErr> {

@@ -362,6 +362,21 @@ pub fn parse_optional_cursor(params: &Value) -> Result<Option<&str>, RpcErr> {
     }
 }
 
+fn tool_manifest(entry: &PublishedSkillEntry) -> Value {
+    let metadata = entry.manifest.get("metadata").and_then(Value::as_object);
+    let field = |key: &str| metadata?.get(key)?.as_str();
+    json!({
+        "name": entry.name,
+        "description": entry.description,
+        "license": entry.manifest.get("license").and_then(Value::as_str),
+        "metadata": {
+            "version": field("version"),
+            "author": field("author"),
+            "origin": field("origin")
+        }
+    })
+}
+
 /// Renders the shared progressive-disclosure summary object for one skill.
 pub fn skill_summary_json(entry: &PublishedSkillEntry) -> Value {
     let files: Vec<Value> = entry
@@ -375,7 +390,7 @@ pub fn skill_summary_json(entry: &PublishedSkillEntry) -> Value {
         "name": entry.name,
         "version": entry.version,
         "description": entry.description,
-        "manifest": entry.manifest,
+        "manifest": tool_manifest(entry),
         "files": files
     })
 }
@@ -397,7 +412,7 @@ pub fn skill_inline_payload_json(entry: &PublishedSkillEntry) -> Value {
             "name": entry.name,
             "version": entry.version,
             "description": entry.description,
-            "manifest": entry.manifest,
+            "manifest": tool_manifest(entry),
             "files": files
         }
     })

@@ -852,7 +852,7 @@ async fn macos_default_sandbox_config_blocks_desk_db_wal_shm_home_creds_and_pres
     let lock_secret = fake_lock.join("desk.server.lock");
 
     let my_attachment = my_att_dir.join("sample.txt");
-    let skill_manifest = my_skill_mcp_dir.join("manifest.json");
+    let skill_manifest = my_skill_mcp_dir.join("pin-manifest.json");
     let staged_skill = fake_desk_data.join("skills-readonly/skill.md");
     let my_agy_settings = my_agy_profile.join("settings.json");
 
@@ -1005,7 +1005,7 @@ done
         args: vec![
             "skill".to_string(),
             "mcp".to_string(),
-            "--manifest".to_string(),
+            "--pin-manifest".to_string(),
             skill_manifest.display().to_string(),
         ],
         allowed_tool_names: vec!["skills_get".to_string()],

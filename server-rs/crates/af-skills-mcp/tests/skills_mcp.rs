@@ -21,6 +21,9 @@ use af_skills_mcp::transport::{MAX_STDIO_LINE_BYTES, serve_stdio};
 use af_skills_mcp::wire::{ProtocolMode, SkillsWireState};
 use serde_json::{Value, json};
 
+#[path = "../../af-desk-server/src/mcp_contract.rs"]
+pub mod mcp_contract;
+
 const QA_SUMMARY_URI: &str = "skill://desk/qa-summary/1.0.0/SKILL.md";
 #[cfg(feature = "sep2640-beta")]
 const QA_SUMMARY_NATIVE_URI: &str = "skill://desk/releases/1.0.0/qa-summary/SKILL.md";
@@ -580,6 +583,8 @@ fn unified_mode_gives_claude_codex_and_agy_identical_verified_skills() {
     let tools = tools_list["result"]["tools"].as_array().expect("tools");
     assert_eq!(tools.len(), 3);
     for tool in tools {
+        mcp_contract::validate_codemode_tool_descriptor(tool, tool["name"].as_str().expect("name"))
+            .expect("strict skill tool descriptor");
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
         assert_eq!(tool["annotations"]["destructiveHint"], false);
         assert_eq!(tool["annotations"]["idempotentHint"], true);
@@ -768,6 +773,50 @@ fn standard_tools_and_prompts_reject_invalid_inputs_and_ambiguous_ids() {
 }
 
 #[test]
+fn published_tool_results_match_the_advertised_strict_schemas() {
+    let wire = two_skill_wire(ProtocolMode::StandardOnly, 1);
+    let request = |method, params| {
+        let reply = wire
+            .dispatch_request(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+            .expect("reply");
+        reply
+            .get("result")
+            .unwrap_or_else(|| panic!("{reply}"))
+            .clone()
+    };
+    let descriptors = request("tools/list", json!({}));
+    let call = |name: &str, arguments| {
+        let tool = descriptors["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .expect(name);
+        mcp_contract::validate_codemode_tool_descriptor(tool, name).expect("descriptor");
+        let result = request("tools/call", json!({"name":name,"arguments":arguments}));
+        mcp_contract::validate_dual_payload_tool_call_result(&result, &tool["outputSchema"], name)
+            .expect("matching result");
+        result["structuredContent"].clone()
+    };
+    let first = call("skills_list", json!({}));
+    let cursor = first["nextCursor"].as_str().expect("second page");
+    let last = call("skills_list", json!({"cursor":cursor}));
+    assert_eq!(last.get("nextCursor"), Some(&Value::Null));
+    let skill = call("skills_get", json!({"uri":last["skills"][0]["uri"]}));
+    assert!(
+        skill["skill"]["files"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("# QA Audit")
+    );
+    assert_eq!(
+        call("search_skills", json!({})).get("query"),
+        Some(&Value::Null)
+    );
+    assert_eq!(call("search_skills", json!({"query":"qa"}))["query"], "qa");
+}
+
+#[test]
 fn pagination_works_uniformly_across_standard_and_beta_endpoints() {
     let wire = two_skill_wire(ProtocolMode::compile_default(), 1);
 
@@ -817,10 +866,9 @@ fn pagination_works_uniformly_across_standard_and_beta_endpoints() {
         tool_p2["result"]["structuredContent"]["skills"][0]["name"],
         "qa-audit"
     );
-    assert!(
-        tool_p2["result"]["structuredContent"]
-            .get("nextCursor")
-            .is_none()
+    assert_eq!(
+        tool_p2["result"]["structuredContent"].get("nextCursor"),
+        Some(&Value::Null)
     );
 
     let prompt_p1 = wire
