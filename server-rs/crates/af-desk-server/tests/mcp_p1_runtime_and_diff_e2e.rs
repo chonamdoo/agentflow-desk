@@ -745,30 +745,31 @@ srv.serve_forever()
         fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
     }
 
-    let mut desk_child = Command::new(env!("CARGO_BIN_EXE_af-desk-server"))
-        .env("AFDESK_TEST", "1")
-        .env("CURL_CA_BUNDLE", &cert_path)
-        .env(
-            "AFDESK_MIGRATIONS_DIR",
-            af_desk_db::test_support::migrations_dir(),
-        )
-        .args([
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--token-file",
-            token_path.to_str().expect("token path"),
-            "--lock-home",
-            lock_home.to_str().expect("lock path"),
-            "--data-dir",
-            data_dir.to_str().expect("data path"),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn af-desk-server");
+    let mut desk_child =
+        af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"))
+            .env("AFDESK_TEST", "1")
+            .env("CURL_CA_BUNDLE", &cert_path)
+            .env(
+                "AFDESK_MIGRATIONS_DIR",
+                af_desk_db::test_support::migrations_dir(),
+            )
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--token-file",
+                token_path.to_str().expect("token path"),
+                "--lock-home",
+                lock_home.to_str().expect("lock path"),
+                "--data-dir",
+                data_dir.to_str().expect("data path"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn af-desk-server");
     let desk_stdout = desk_child.stdout.take().expect("desk stdout");
     let mut ready_line = String::new();
     BufReader::new(desk_stdout)

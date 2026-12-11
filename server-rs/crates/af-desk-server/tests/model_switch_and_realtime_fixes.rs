@@ -3,7 +3,6 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -634,32 +633,32 @@ async fn realtime_events_for_session_archive_bot_archive_conv_delete_and_github_
     fs::create_dir_all(&data_dir).expect("data");
     fs::create_dir_all(&repo_dir).expect("repo");
 
-    let init = Command::new("git")
+    let init = af_desk_server::git_env::git_std_command()
         .args(["init", "-q"])
         .current_dir(&repo_dir)
         .status()
         .expect("git init");
     assert!(init.success());
-    let cfg_name = Command::new("git")
+    let cfg_name = af_desk_server::git_env::git_std_command()
         .args(["config", "user.name", "Test"])
         .current_dir(&repo_dir)
         .status()
         .expect("git config name");
     assert!(cfg_name.success());
-    let cfg_email = Command::new("git")
+    let cfg_email = af_desk_server::git_env::git_std_command()
         .args(["config", "user.email", "test@example.com"])
         .current_dir(&repo_dir)
         .status()
         .expect("git config email");
     assert!(cfg_email.success());
-    let commit = Command::new("git")
+    let commit = af_desk_server::git_env::git_std_command()
         .args(["commit", "--allow-empty", "-q", "-m", "init"])
         .current_dir(&repo_dir)
         .status()
         .expect("git commit");
     assert!(commit.success());
     let wt_dir = root.join("wt-session-1");
-    let wt_add = Command::new("git")
+    let wt_add = af_desk_server::git_env::git_std_command()
         .args([
             "worktree",
             "add",
@@ -1262,7 +1261,7 @@ async fn queue_attachments_send_now_untracked_diff_and_bot_stop_work_end_to_end(
     fs::create_dir_all(&isolated_bin).expect("isolated bin");
     fs::create_dir_all(&repo_dir).expect("repo dir");
 
-    let git_init = std::process::Command::new("git")
+    let git_init = af_desk_server::git_env::git_std_command()
         .args(["init", "-q"])
         .current_dir(&repo_dir)
         .status()
@@ -1270,7 +1269,7 @@ async fn queue_attachments_send_now_untracked_diff_and_bot_stop_work_end_to_end(
     assert!(git_init.success());
     fs::write(repo_dir.join("README.md"), "# initial\n").expect("write readme");
     assert!(
-        std::process::Command::new("git")
+        af_desk_server::git_env::git_std_command()
             .args([
                 "-c",
                 "user.name=Test",
@@ -1285,7 +1284,7 @@ async fn queue_attachments_send_now_untracked_diff_and_bot_stop_work_end_to_end(
             .success()
     );
     assert!(
-        std::process::Command::new("git")
+        af_desk_server::git_env::git_std_command()
             .args([
                 "-c",
                 "user.name=Test",

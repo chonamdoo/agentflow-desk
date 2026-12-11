@@ -400,7 +400,6 @@ mod tests {
     use crate::swarm_scope_core::ScopeDriftKind;
     use af_desk_db::{NewPmSwarmSlice, SliceMode, SliceProvenance};
     use std::fs;
-    use std::process::Command;
     use uuid::Uuid;
 
     struct FakeResolver(Result<BTreeMap<String, PathBuf>, String>);
@@ -425,11 +424,8 @@ mod tests {
     }
 
     fn git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
+        let out = crate::git_env::git_std_command()
             .env("GIT_OPTIONAL_LOCKS", "0")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
             .arg("-C")
             .arg(dir)
             .args(args)

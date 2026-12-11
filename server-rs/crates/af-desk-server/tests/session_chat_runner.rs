@@ -80,7 +80,7 @@ async fn spawn_server_subprocess(root: &Path, fake_provider_bin: &Path) -> Child
     fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
 
     let bin = env!("CARGO_BIN_EXE_af-desk-server");
-    let mut child = Command::new(bin)
+    let mut child = af_desk_server::git_env::command_std_without_git_env(bin)
         .env("AFDESK_TEST_PROVIDER_BIN", fake_provider_bin)
         .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
         .args([
@@ -1833,29 +1833,30 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
     fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("write token");
     fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_af-desk-server"))
-        .env("AFDESK_TEST_PROVIDER_BIN", &fake_cli)
-        .env("OPENAI_API_KEY", "synthetic-api-key")
-        .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
-        .env("HOME", &home_dir)
-        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
-        .args([
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--token-file",
-            token_path.to_str().expect("utf8 token path"),
-            "--lock-home",
-            lock_home.to_str().expect("utf8 lock path"),
-            "--data-dir",
-            data_dir.to_str().expect("utf8 data path"),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn af-desk-server subprocess");
+    let mut child =
+        af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"))
+            .env("AFDESK_TEST_PROVIDER_BIN", &fake_cli)
+            .env("OPENAI_API_KEY", "synthetic-api-key")
+            .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
+            .env("HOME", &home_dir)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--token-file",
+                token_path.to_str().expect("utf8 token path"),
+                "--lock-home",
+                lock_home.to_str().expect("utf8 lock path"),
+                "--data-dir",
+                data_dir.to_str().expect("utf8 data path"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn af-desk-server subprocess");
 
     let stdout = child.stdout.take().expect("stdout pipe");
     let mut srv = ChildServer { child, port: 0 };
@@ -2958,7 +2959,7 @@ async fn worktree_subdir_cwd_preserved_and_root_subdir_writes_serialized_e2e() {
     fs::create_dir_all(&repo_sub).expect("repo sub");
 
     let run_git = |cwd: &Path, args: &[&str]| {
-        let out = Command::new("git")
+        let out = af_desk_server::git_env::git_std_command()
             .current_dir(cwd)
             .args(args)
             .output()

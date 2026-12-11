@@ -88,7 +88,7 @@ async fn http_req(
 }
 
 fn run_git_sync(dir: &Path, args: &[&str]) {
-    let out = StdCommand::new("git")
+    let out = af_desk_server::git_env::git_std_command()
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())
@@ -108,7 +108,7 @@ async fn standalone_home_flag_install_token_and_server_json_lifecycle() {
     let home_dir = temp.join("home");
     let bin_path = env!("CARGO_BIN_EXE_af-desk-server");
 
-    let mut child = StdCommand::new(bin_path)
+    let mut child = af_desk_server::git_env::command_std_without_git_env(bin_path)
         .args([
             "--home",
             home_dir.to_str().expect("utf8 home"),

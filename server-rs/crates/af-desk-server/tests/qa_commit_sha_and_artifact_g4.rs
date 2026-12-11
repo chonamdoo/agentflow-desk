@@ -3,7 +3,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use http::StatusCode;
@@ -98,7 +98,7 @@ async fn send_json(
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = af_desk_server::git_env::git_std_command()
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -141,7 +141,7 @@ async fn real_server_rejects_zero_or_missing_commit_sha_and_serves_qa_artifact_b
 
     let migrations_dir = af_desk_db::test_support::migrations_dir();
     let bin = env!("CARGO_BIN_EXE_af-desk-server");
-    let mut child = Command::new(bin)
+    let mut child = af_desk_server::git_env::command_std_without_git_env(bin)
         .args([
             "--host",
             "127.0.0.1",

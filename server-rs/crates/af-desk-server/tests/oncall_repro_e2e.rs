@@ -1489,7 +1489,7 @@ async fn hill_climb_packaged_app_bundle_resolves_runner_without_env_and_scripts_
     #[cfg(unix)]
     fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod token");
 
-    let mut cmd = Command::new(&bundled_server);
+    let mut cmd = af_desk_server::git_env::command_std_without_git_env(&bundled_server);
     cmd.env_remove("AF_SKILL_EVAL_LOOP_BIN")
         .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
         .args([

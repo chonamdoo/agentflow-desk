@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -309,7 +309,9 @@ impl ChildServerFixture {
 
     fn spawn(&mut self) {
         let stderr_file = fs::File::create(self.root.join("server.stderr")).expect("stderr log");
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
+        let mut cmd = af_desk_server::git_env::command_std_without_git_env(env!(
+            "CARGO_BIN_EXE_af-desk-server"
+        ));
         cmd.env("AFDESK_MIGRATIONS_DIR", migrations_dir())
             .env("HOME", &self.home_dir)
             .env("PATH", self.bin_dir.display().to_string())

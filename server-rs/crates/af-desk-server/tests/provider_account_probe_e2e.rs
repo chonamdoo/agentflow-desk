@@ -92,7 +92,7 @@ fn spawn_isolated_server(
     let lock_home = root.join("lock");
     fs::create_dir_all(&lock_home).expect("mkdir lock");
     let migrations_dir = af_desk_db::test_support::migrations_dir();
-    let child = Command::new(server_bin)
+    let child = af_desk_server::git_env::command_std_without_git_env(server_bin)
         .args([
             "--host",
             "127.0.0.1",

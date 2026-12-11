@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -545,7 +545,7 @@ async fn turn_diff_keeps_recorded_patches_separate_from_the_dirty_worktree() {
     fs::write(&path, "baseline\n").unwrap();
     for args in [&["init"][..], &["add", "shared.txt"]] {
         assert!(
-            Command::new("git")
+            af_desk_server::git_env::git_std_command()
                 .args(args)
                 .current_dir(&repo)
                 .output()
@@ -825,7 +825,7 @@ async fn spawn_server_subprocess(root: &Path, extra_env: &[(&str, String)]) -> S
     fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod token");
 
     let bin = env!("CARGO_BIN_EXE_af-desk-server");
-    let mut cmd = Command::new(bin);
+    let mut cmd = af_desk_server::git_env::command_std_without_git_env(bin);
     cmd.env("HOME", &home_dir)
         .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
         .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1");

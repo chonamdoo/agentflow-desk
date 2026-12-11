@@ -87,7 +87,7 @@ impl AfInvokerPort {
         project: &ProjectRef,
         args: &[&str],
     ) -> Command {
-        let mut cmd = Command::new("git");
+        let mut cmd = crate::git_env::git_tokio_command();
         strip_publish_credential_env_with_isolation(&mut cmd, self.publish_credential.is_some());
         cmd.arg("-C")
             .arg(&project.repo_path)

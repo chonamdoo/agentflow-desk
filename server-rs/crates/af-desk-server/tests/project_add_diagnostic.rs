@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -112,7 +112,8 @@ async fn spawn_isolated_server(
     let xdg_state = root.join("xdg-state");
     fs::create_dir_all(&xdg_state).expect("xdg state dir");
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
+    let mut cmd =
+        af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"));
     cmd.env("HOME", home_dir)
         .env("XDG_STATE_HOME", &xdg_state)
         .env_remove("AF_BIN")

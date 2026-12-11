@@ -147,7 +147,7 @@ fn configure_isolated_git_cmd(cmd: &mut Command, workdir: &Path) {
 }
 
 async fn run_isolated_git(workdir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::git_env::git_tokio_command();
     configure_isolated_git_cmd(&mut cmd, workdir);
     cmd.args(args)
         .output()
@@ -161,7 +161,7 @@ async fn run_isolated_git_env(
     envs: &[(&str, &str)],
     stdin_bytes: Option<&[u8]>,
 ) -> Result<std::process::Output, String> {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::git_env::git_tokio_command();
     configure_isolated_git_cmd(&mut cmd, workdir);
     if stdin_bytes.is_some() {
         cmd.stdin(Stdio::piped());

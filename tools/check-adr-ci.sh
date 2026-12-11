@@ -150,6 +150,7 @@ SERVER_TEST_TARGETS=(
   "turn_error_retryable_e2e"
   "setup_status_auth_invalidation_e2e"
   "mcp_filesystem_risk_tier_e2e"
+  "git_dir_isolation"
 )
 
 SERVER_LIB_TEST_FILTERS=(

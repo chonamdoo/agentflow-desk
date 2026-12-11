@@ -1190,7 +1190,7 @@ fn config_startup_guards_and_token_file() {
     );
 
     let bin = env!("CARGO_BIN_EXE_af-desk-server");
-    let mut no_lock_cmd = Command::new(bin);
+    let mut no_lock_cmd = af_desk_server::git_env::command_std_without_git_env(bin);
     no_lock_cmd
         .env_remove("AFDESK_HOME")
         .env_remove("AFDESK_LOCK_HOME")
@@ -1200,7 +1200,7 @@ fn config_startup_guards_and_token_file() {
     assert!(!no_lock_out.status.success());
     assert!(String::from_utf8_lossy(&no_lock_out.stderr).contains("missing required lock home"));
 
-    let mut strangler_no_lock_cmd = Command::new(bin);
+    let mut strangler_no_lock_cmd = af_desk_server::git_env::command_std_without_git_env(bin);
     strangler_no_lock_cmd
         .env("AFDESK_HOME", "/tmp/ts-afdesk-home")
         .env("CODEDEN_HOME", "/tmp/ts-codeden-home")
@@ -1221,7 +1221,7 @@ fn config_startup_guards_and_token_file() {
             .contains("--legacy-upstream requires dedicated --lock-home or AFDESK_LOCK_HOME")
     );
 
-    let mut shared_cli_cmd = Command::new(bin);
+    let mut shared_cli_cmd = af_desk_server::git_env::command_std_without_git_env(bin);
     shared_cli_cmd
         .env("AFDESK_HOME", "/tmp/ts-afdesk-shared")
         .env("CODEDEN_HOME", "/tmp/ts-codeden-shared")
@@ -1243,7 +1243,7 @@ fn config_startup_guards_and_token_file() {
             .contains("--legacy-upstream cannot share lock home with TS data home")
     );
 
-    let mut shared_env_cmd = Command::new(bin);
+    let mut shared_env_cmd = af_desk_server::git_env::command_std_without_git_env(bin);
     shared_env_cmd
         .env("AFDESK_HOME", "/tmp/ts-afdesk-shared")
         .env("CODEDEN_HOME", "/tmp/ts-codeden-shared")
@@ -1263,7 +1263,7 @@ fn config_startup_guards_and_token_file() {
             .contains("--legacy-upstream cannot share lock home with TS data home")
     );
 
-    let mut shared_legacy_flag_cmd = Command::new(bin);
+    let mut shared_legacy_flag_cmd = af_desk_server::git_env::command_std_without_git_env(bin);
     shared_legacy_flag_cmd
         .env_remove("AFDESK_HOME")
         .env_remove("CODEDEN_HOME")
@@ -1289,7 +1289,7 @@ fn config_startup_guards_and_token_file() {
             .contains("--legacy-upstream cannot share lock home with TS data home")
     );
 
-    let mut shared_legacy_env_cmd = Command::new(bin);
+    let mut shared_legacy_env_cmd = af_desk_server::git_env::command_std_without_git_env(bin);
     shared_legacy_env_cmd
         .env_remove("AFDESK_HOME")
         .env_remove("CODEDEN_HOME")
@@ -1311,7 +1311,7 @@ fn config_startup_guards_and_token_file() {
             .contains("--legacy-upstream cannot share lock home with TS data home")
     );
 
-    let mut dual_legacy_env_match_cmd = Command::new(bin);
+    let mut dual_legacy_env_match_cmd = af_desk_server::git_env::command_std_without_git_env(bin);
     dual_legacy_env_match_cmd
         .env_remove("AFDESK_HOME")
         .env_remove("CODEDEN_HOME")
@@ -1339,7 +1339,7 @@ fn config_startup_guards_and_token_file() {
 
     let fake_home = temp_path("fake-home-env", "dir");
     let default_ts_dir = fake_home.join(".agentflow-desk");
-    let mut default_cmd = Command::new(bin);
+    let mut default_cmd = af_desk_server::git_env::command_std_without_git_env(bin);
     default_cmd
         .env_remove("AFDESK_HOME")
         .env_remove("CODEDEN_HOME")
@@ -1367,7 +1367,7 @@ fn config_startup_guards_and_token_file() {
     let cwd_home_dir = temp_path("cwd-empty-home", "dir");
     std::fs::create_dir_all(&cwd_home_dir).expect("create cwd_home_dir");
     let empty_home_ts_dir = cwd_home_dir.join(".agentflow-desk");
-    let mut empty_home_cmd = Command::new(bin);
+    let mut empty_home_cmd = af_desk_server::git_env::command_std_without_git_env(bin);
     empty_home_cmd
         .current_dir(&cwd_home_dir)
         .env_remove("AFDESK_HOME")
@@ -1444,7 +1444,7 @@ fn config_startup_guards_and_token_file() {
         resolve_startup_host_mode(true, None, Some(&padded_explicit)).expect("resolve bom mode"),
         HostMode::BootHold
     );
-    let mut env_bom_path_cmd = Command::new(bin);
+    let mut env_bom_path_cmd = af_desk_server::git_env::command_std_without_git_env(bin);
     let env_bom_lock = temp_path("env-bom-lock", "dir");
     env_bom_path_cmd
         .env("AFDESK_HEADLESS_HOST", "1")
@@ -1472,7 +1472,7 @@ fn config_startup_guards_and_token_file() {
     let quarantine_mode_path = temp_path("quarantine-mode", "txt");
     std::fs::write(&quarantine_mode_path, "quarantine\n").expect("write quarantine mode");
     let env_headless_lock = temp_path("env-headless-lock", "dir");
-    let mut env_headless_cmd = Command::new(bin);
+    let mut env_headless_cmd = af_desk_server::git_env::command_std_without_git_env(bin);
     env_headless_cmd
         .env("AFDESK_HEADLESS_HOST", "1")
         .env("AFDESK_HOST_MODE_FILE", &quarantine_mode_path)
@@ -2540,7 +2540,7 @@ async fn wave0_routes_boot_hold_and_resume_shutdown() {
         std::fs::write(&mode_path, "boot-hold\n").expect("write drop mode file");
         let drop_lock_home = temp_path("drop-lock", "dir");
         let bin = env!("CARGO_BIN_EXE_af-desk-server");
-        let mut drop_child = Command::new(bin)
+        let mut drop_child = af_desk_server::git_env::command_std_without_git_env(bin)
             .args([
                 "--port",
                 "0",
@@ -3676,7 +3676,7 @@ async fn cli_prints_ready_json_locks_home_and_exits_zero_on_resume() {
     let lock_home = temp_path("cli-lock", "dir");
 
     let bin = env!("CARGO_BIN_EXE_af-desk-server");
-    let mut child = Command::new(bin)
+    let mut child = af_desk_server::git_env::command_std_without_git_env(bin)
         .args([
             "--port",
             "0",
@@ -3740,7 +3740,7 @@ async fn cli_prints_ready_json_locks_home_and_exits_zero_on_resume() {
     #[cfg(unix)]
     {
         let term_lock_home = temp_path("cli-term-lock", "dir");
-        let mut term_child = Command::new(bin)
+        let mut term_child = af_desk_server::git_env::command_std_without_git_env(bin)
             .args([
                 "--port",
                 "0",

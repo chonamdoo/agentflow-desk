@@ -256,7 +256,7 @@ pub fn is_real_git_repo(path: &Path) -> bool {
     if path.join(".git").exists() {
         return true;
     }
-    let mut cmd = std::process::Command::new("git");
+    let mut cmd = crate::git_env::git_std_command();
     crate::vault::scrub_std_command_env(&mut cmd);
     cmd.arg("-C")
         .arg(path)

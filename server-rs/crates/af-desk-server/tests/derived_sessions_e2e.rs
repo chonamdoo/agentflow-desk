@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command as StdCommand;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -190,7 +189,7 @@ impl Drop for DerivedHarness {
 }
 
 fn run_git_sync(dir: &Path, args: &[&str]) -> String {
-    let out = StdCommand::new("git")
+    let out = af_desk_server::git_env::git_std_command()
         .current_dir(dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")

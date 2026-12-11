@@ -2605,7 +2605,7 @@ async fn room_delegate_af_enforces_membership_active_bot_and_tainted_confirmatio
     let fixture = Fixture::start().await;
     let repo_dir = fixture.root.join("repo-1ae");
     fs::create_dir_all(&repo_dir).expect("create repo dir");
-    let git_ok = std::process::Command::new("git")
+    let git_ok = af_desk_server::git_env::git_std_command()
         .args(["init", "-q"])
         .current_dir(&repo_dir)
         .status()

@@ -11,7 +11,6 @@ use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
-use tokio::process::Command;
 
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::{db_error_response, resolve_contained_path, run_db};
@@ -788,7 +787,7 @@ async fn run_non_interactive_git_clone(
     if let Some(parent) = target_dir.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let mut git_cmd = Command::new("git");
+    let mut git_cmd = crate::git_env::git_tokio_command();
     crate::publish_credential::strip_publish_credential_env(&mut git_cmd);
     git_cmd
         .env("CI", "true")
@@ -939,7 +938,7 @@ fn empty_project_detection() -> Value {
 const REMOTE_DEFAULT_BRANCH_TIMEOUT: Duration = Duration::from_secs(2);
 
 async fn run_git_trim(dir: &Path, args: &[&str]) -> Option<String> {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::git_env::git_tokio_command();
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
     let out = cmd
         .current_dir(dir)
@@ -1131,11 +1130,10 @@ async fn detect_project_folder(folder: &Path) -> Value {
 mod tests {
     use super::{detect_default_branch, detect_project_folder, parse_ls_remote_symref_head};
     use std::path::Path;
-    use std::process::Command as StdCommand;
     use std::time::{Duration, Instant};
 
     fn git_sync(dir: &Path, args: &[&str]) {
-        let out = StdCommand::new("git")
+        let out = crate::git_env::git_std_command()
             .current_dir(dir)
             .args(args)
             .output()

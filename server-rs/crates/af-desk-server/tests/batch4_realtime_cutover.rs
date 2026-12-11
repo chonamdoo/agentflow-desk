@@ -656,7 +656,8 @@ async fn g4_real_interactive_pty_ws_session() {
 
     let vault_key_sentinel = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
+    let mut cmd =
+        af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"));
     cmd.env_clear()
         .env("PATH", path_env)
         .env("HOME", &home_dir)

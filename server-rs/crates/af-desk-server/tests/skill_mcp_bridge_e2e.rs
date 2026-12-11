@@ -1205,7 +1205,8 @@ async fn spawn_real_desk_server(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
     }
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
+    let mut cmd =
+        af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"));
     cmd.env("AFDESK_TEST_PROVIDER_BIN", fake_claude_bin)
         .env("AF_BIN", af_bin)
         .env(

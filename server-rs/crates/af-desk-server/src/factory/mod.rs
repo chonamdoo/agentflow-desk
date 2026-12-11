@@ -28,7 +28,6 @@ use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
-use tokio::process::Command;
 
 use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_autonomy_mode};
 use crate::config::HostMode;
@@ -1750,7 +1749,7 @@ async fn run_scorecard_git_ro(
     args: &[&str],
     timeout: Duration,
 ) -> Result<std::process::Output, &'static str> {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::git_env::git_tokio_command();
     strip_publish_credential_env(&mut cmd);
     cmd.arg("--no-pager")
         .arg("-C")
@@ -2018,7 +2017,6 @@ pub(crate) fn parse_git_log_reverts(raw: &str) -> (Vec<RevertCommit>, usize) {
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::process::Command as StdCommand;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use af_desk_db::factory::FactoryRevertScan;
@@ -2061,7 +2059,7 @@ mod tests {
         let mut isolated = Vec::with_capacity(args.len() + 4);
         isolated.extend(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]);
         isolated.extend(args.iter().copied());
-        let mut cmd = StdCommand::new("git");
+        let mut cmd = crate::git_env::git_std_command();
         cmd.args(&isolated)
             .current_dir(dir)
             .env("LC_ALL", "C")

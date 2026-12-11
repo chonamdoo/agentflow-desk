@@ -3172,7 +3172,7 @@ impl WorktreeRemovalOutcome {
 }
 
 fn git_command() -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::git_env::git_tokio_command();
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
     cmd
 }
@@ -3336,7 +3336,6 @@ pub(crate) async fn remove_session_worktree_safely(
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::process::Command as StdCommand;
 
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
@@ -3350,7 +3349,7 @@ mod tests {
     use crate::orchestration::role_wake::authorize_role_wake;
 
     fn run_git_sync(dir: &Path, args: &[&str]) {
-        let out = StdCommand::new("git")
+        let out = crate::git_env::git_std_command()
             .arg("-C")
             .arg(dir)
             .args(args)

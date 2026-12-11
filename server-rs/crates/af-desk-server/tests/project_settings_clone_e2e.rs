@@ -6,7 +6,7 @@ use std::net::TcpListener;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -72,7 +72,7 @@ fn find_real_git() -> PathBuf {
 }
 
 fn run_git_ok(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = af_desk_server::git_env::git_std_command()
         .current_dir(dir)
         .args(args)
         .env("GIT_AUTHOR_NAME", "Test User")
@@ -442,41 +442,42 @@ async fn subprocess_server_expands_owner_repo_and_injects_ci_non_interactive_env
     joined_paths.extend(std::env::split_paths(&orig_path));
     let test_path = std::env::join_paths(joined_paths).expect("join PATH");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_af-desk-server"))
-        .args([
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--lock-home",
-            lock_home.to_str().expect("lock utf8"),
-            "--data-dir",
-            data_dir.to_str().expect("data utf8"),
-            "--migrations-dir",
-            migrations_dir().to_str().expect("migrations utf8"),
-        ])
-        .env("PATH", test_path)
-        .env("AFDESK_TOKEN", TEST_TOKEN)
-        .env("AFDESK_HOME", &root)
-        .env("AF_DESK_HOME", &root)
-        .env("HOME", &fake_home)
-        .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
-        .env("GIT_ASKPASS", &askpass_hang)
-        .env("SSH_ASKPASS", &askpass_hang)
-        .env("AF_PUBLISH_GIT_USERNAME", "forbidden-user")
-        .env("AF_PUBLISH_GIT_PASSWORD", "forbidden-pass")
-        .env_remove("CODEDEN_GIT_CREDENTIAL_FILE")
-        .env("GIT_CONFIG_COUNT", "1")
-        .env(
-            "GIT_CONFIG_KEY_0",
-            format!("url.file://{}/.insteadOf", remotes_root.display()),
-        )
-        .env("GIT_CONFIG_VALUE_0", "https://github.com/")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn af-desk-server");
+    let mut child =
+        af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"))
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--lock-home",
+                lock_home.to_str().expect("lock utf8"),
+                "--data-dir",
+                data_dir.to_str().expect("data utf8"),
+                "--migrations-dir",
+                migrations_dir().to_str().expect("migrations utf8"),
+            ])
+            .env("PATH", test_path)
+            .env("AFDESK_TOKEN", TEST_TOKEN)
+            .env("AFDESK_HOME", &root)
+            .env("AF_DESK_HOME", &root)
+            .env("HOME", &fake_home)
+            .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
+            .env("GIT_ASKPASS", &askpass_hang)
+            .env("SSH_ASKPASS", &askpass_hang)
+            .env("AF_PUBLISH_GIT_USERNAME", "forbidden-user")
+            .env("AF_PUBLISH_GIT_PASSWORD", "forbidden-pass")
+            .env_remove("CODEDEN_GIT_CREDENTIAL_FILE")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env(
+                "GIT_CONFIG_KEY_0",
+                format!("url.file://{}/.insteadOf", remotes_root.display()),
+            )
+            .env("GIT_CONFIG_VALUE_0", "https://github.com/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn af-desk-server");
 
     let stdout = child.stdout.take().expect("capture stdout");
     let _child_guard = ChildGuard(Some(child));

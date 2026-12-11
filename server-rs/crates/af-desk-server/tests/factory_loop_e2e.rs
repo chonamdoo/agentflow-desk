@@ -2167,8 +2167,6 @@ async fn vision_missing_or_empty_at_gates_and_empty_put_while_autonomous_fail_cl
 
 #[tokio::test]
 async fn vision_protected_paths_real_git_diff_and_http_vision_put_e2e() {
-    use std::process::Command as StdCommand;
-
     let root = unique_temp_dir("vision-real-git");
     let home = root.join("af-home");
     fs::create_dir_all(&home).expect("mkdir home");
@@ -2191,7 +2189,7 @@ async fn vision_protected_paths_real_git_diff_and_http_vision_put_e2e() {
     let repo_dir = env.root.join("repo");
     fs::remove_dir_all(repo_dir.join(".git")).expect("remove placeholder .git");
     let git = |args: &[&str]| -> String {
-        let out = StdCommand::new("git")
+        let out = af_desk_server::git_env::git_std_command()
             .arg("-C")
             .arg(&repo_dir)
             .args(args)
@@ -2297,13 +2295,11 @@ async fn get_inbox(env: &BuildEnv, status: &str) -> Vec<Value> {
 
 #[tokio::test]
 async fn ready_t1_trusted_issue_full_flow_manifest_ci_ready_inbox_and_merge() {
-    use std::process::Command as StdCommand;
-
     let root = unique_temp_dir("ready-t1");
     let repo_dir = root.join("repo");
     fs::create_dir_all(&repo_dir).expect("mkdir repo");
     let git = |args: &[&str]| -> String {
-        let out = StdCommand::new("git")
+        let out = af_desk_server::git_env::git_std_command()
             .arg("-C")
             .arg(&repo_dir)
             .args(args)
@@ -2928,13 +2924,11 @@ async fn ready_verifying_pr_merged_transitions_to_merged_without_leaking_open_pr
 
 #[tokio::test]
 async fn ready_t11_missing_local_head_holds_diff_incomplete_and_real_head_raises_typed_pr_inbox() {
-    use std::process::Command as StdCommand;
-
     let root = unique_temp_dir("ready-t11");
     let repo_dir = root.join("repo");
     fs::create_dir_all(&repo_dir).expect("mkdir repo");
     let git = |args: &[&str]| -> String {
-        let out = StdCommand::new("git")
+        let out = af_desk_server::git_env::git_std_command()
             .arg("-C")
             .arg(&repo_dir)
             .args(args)

@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -338,31 +338,32 @@ printf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n",
     fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("write token");
     fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_af-desk-server"))
-        .env("AFDESK_B_OFF", "1")
-        .env(
-            "AFDESK_MIGRATIONS_DIR",
-            af_desk_db::test_support::migrations_dir(),
-        )
-        .env("HOME", &home_dir)
-        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
-        .args([
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--token-file",
-            token_path.to_str().expect("token path"),
-            "--lock-home",
-            lock_home.to_str().expect("lock path"),
-            "--data-dir",
-            data_dir.to_str().expect("data path"),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn af-desk-server");
+    let mut child =
+        af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"))
+            .env("AFDESK_B_OFF", "1")
+            .env(
+                "AFDESK_MIGRATIONS_DIR",
+                af_desk_db::test_support::migrations_dir(),
+            )
+            .env("HOME", &home_dir)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--token-file",
+                token_path.to_str().expect("token path"),
+                "--lock-home",
+                lock_home.to_str().expect("lock path"),
+                "--data-dir",
+                data_dir.to_str().expect("data path"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn af-desk-server");
     let stdout = child.stdout.take().expect("stdout pipe");
     let _guard = ChildServerGuard { child };
     let mut reader = BufReader::new(stdout);

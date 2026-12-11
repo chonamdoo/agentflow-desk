@@ -1438,10 +1438,9 @@ async fn factory_scorecard_aggregates_events_14d_git_reverts_and_interventions()
         CiStatus, DiffIntegrity, GateReport, InboxKind, IssueRef, ItemEvent, PrRef, WorkType,
         admit_issue,
     };
-    use std::process::Command as StdCommand;
 
     fn run_git(dir: &Path, args: &[&str]) -> String {
-        let out = StdCommand::new("git")
+        let out = af_desk_server::git_env::git_std_command()
             .args(args)
             .current_dir(dir)
             .env("LC_ALL", "C")
@@ -1863,7 +1862,7 @@ async fn factory_scorecard_aggregates_events_14d_git_reverts_and_interventions()
     let revert_old_ts = now_ts - 18 * 86_400;
     let run_git_at = |dir: &Path, args: &[&str], ts: i64| -> String {
         let ts_s = ts.to_string();
-        let out = StdCommand::new("git")
+        let out = af_desk_server::git_env::git_std_command()
             .args(args)
             .current_dir(dir)
             .env("LC_ALL", "C")
