@@ -163,6 +163,24 @@ impl Fixture {
         }
     }
 
+    async fn hold_turn(&self, content: &str) {
+        let (status, response) = self
+            .request(
+                Method::POST,
+                "/api/bots/rooms/room-summary-1/messages",
+                json!({ "content": content }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        tokio::time::timeout(TIMEOUT, async {
+            while !self.root.join("holding").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("provider started holding");
+    }
+
     async fn finish(self) {
         self.server.shutdown().await;
         let _ = fs::remove_dir_all(self.root);
@@ -196,6 +214,10 @@ for arg in "$@"; do
 done
 if [ "$provider" = "codex" ]; then
     for arg do prompt="$arg"; done
+fi
+
+if [ -f "$root/capacity-check" ]; then
+    prompt="HOLD_FOR_QUEUE_TEST"
 fi
 
 case "$prompt" in
@@ -342,23 +364,7 @@ async fn room_summary_pass_queue_and_new_chain_e2e() {
         "pass turn leaked into summary: {summary_text}"
     );
 
-    let (st, active_send) = fixture
-        .request(
-            Method::POST,
-            "/api/bots/rooms/room-summary-1/messages",
-            json!({ "content": "HOLD_FOR_QUEUE_TEST first turn" }),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{active_send}");
-
-    let hold_file = fixture.root.join("holding");
-    tokio::time::timeout(TIMEOUT, async {
-        while !hold_file.exists() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("provider started holding");
+    fixture.hold_turn("HOLD_FOR_QUEUE_TEST first turn").await;
 
     let (st, conflict_chain) = fixture
         .request(
@@ -538,6 +544,10 @@ async fn room_summary_pass_queue_and_new_chain_e2e() {
         "{after_chain}"
     );
 
+    fs::remove_file(fixture.root.join("holding")).expect("reset provider readiness");
+    fs::remove_file(fixture.root.join("release")).expect("reset provider release");
+    fs::write(fixture.root.join("capacity-check"), b"hold").expect("hold capacity turn");
+    fixture.hold_turn("Check the queue capacity").await;
     for idx in 0..50 {
         let (st_q, q_res) = fixture
             .request(
@@ -558,6 +568,7 @@ async fn room_summary_pass_queue_and_new_chain_e2e() {
     assert_eq!(st_full, StatusCode::CONFLICT, "{q_full}");
     assert_eq!(q_full["error"]["code"], "room_queue_full");
 
+    fs::write(fixture.root.join("release"), b"go").expect("release capacity turn");
     let (st_arc, arc_resp) = fixture
         .request(Method::POST, "/api/rooms/room-summary-1/archive", json!({}))
         .await;
