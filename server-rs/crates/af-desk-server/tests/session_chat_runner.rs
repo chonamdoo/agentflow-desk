@@ -2520,7 +2520,8 @@ async fn pm_and_orchestrator_codex_turns_inject_role_prompt_and_skip_git_check_w
     assert!(call3.contains("ARG:--skip-git-repo-check\n"));
     assert!(call3.contains("[Role & Workspace Context]"));
     assert!(call3.contains("Home Orchestrator"));
-    assert!(call3.contains(&format!("TradingBot ({})", repo_dir.display())));
+    assert!(call3.contains("Registered projects: 1 (TradingBot)."));
+    assert!(call3.contains("Use get_project_brief for details."));
     assert!(call3.contains("[User Message]\n전체 프로젝트 현황 보여줘"));
 
     srv.shutdown().await;

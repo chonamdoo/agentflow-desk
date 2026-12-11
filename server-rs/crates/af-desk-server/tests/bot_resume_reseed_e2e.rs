@@ -882,18 +882,18 @@ async fn b05_e2e_instruction_change_forces_clean_reseed() {
 }
 
 #[test]
-fn b06_threshold_boundary_table_uses_gte_and_min_90k_half_window() {
+fn b06_threshold_boundary_table_uses_gte_and_three_quarters_of_window() {
     let cases = [
-        (200_000, 89_999, false),
-        (200_000, 90_000, true),
-        (180_000, 90_000, true),
-        (128_000, 63_999, false),
-        (128_000, 64_000, true),
-        (1_000_000, 449_999, false),
-        (1_000_000, 450_000, true),
+        (200_000, 149_999, false),
+        (200_000, 150_000, true),
+        (180_000, 135_000, true),
+        (128_000, 95_999, false),
+        (128_000, 96_000, true),
+        (1_000_000, 749_999, false),
+        (1_000_000, 750_000, true),
         (
             model_context_window_for_id(Some("unknown-model")),
-            90_000,
+            150_000,
             true,
         ),
         (200_000, 0, false),
@@ -946,7 +946,7 @@ fn b06_threshold_boundary_table_uses_gte_and_min_90k_half_window() {
             conversation_id: "conv-b06",
             before_seq,
             incoming_resume_token: Some("tok-1"),
-            last_input_tokens: 89_999,
+            last_input_tokens: 149_999,
             model_context_window: 200_000,
             estop_active: false,
         },
@@ -962,7 +962,7 @@ fn b06_threshold_boundary_table_uses_gte_and_min_90k_half_window() {
             conversation_id: "conv-b06",
             before_seq,
             incoming_resume_token: Some("tok-1"),
-            last_input_tokens: 90_000,
+            last_input_tokens: 150_000,
             model_context_window: 200_000,
             estop_active: false,
         },
@@ -973,7 +973,7 @@ fn b06_threshold_boundary_table_uses_gte_and_min_90k_half_window() {
 }
 
 #[tokio::test]
-async fn b06_e2e_threshold_at_exact_90k_drops_resume_and_reseeds() {
+async fn b06_e2e_threshold_at_exact_150k_drops_resume_and_reseeds() {
     let logs = std::env::temp_dir().join(format!("b06-e2e-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&logs).expect("create logs");
     let harness = DirectHarness::new(
@@ -982,9 +982,9 @@ async fn b06_e2e_threshold_at_exact_90k_drops_resume_and_reseeds() {
         &mock_acp_script(
             &logs,
             "normal",
-            "sess-90k",
+            "sess-150k",
             None,
-            &[(1, 89_999), (2, 90_000), (3, 100)],
+            &[(1, 149_999), (2, 150_000), (3, 100)],
         ),
     );
 
@@ -992,7 +992,7 @@ async fn b06_e2e_threshold_at_exact_90k_drops_resume_and_reseeds() {
         let (_, turn) = prepare_bot_chat_turn_with_registry(
             &harness.db,
             "bot-1",
-            &json!({ "conversationId": "conv-90k", "content": prompt }),
+            &json!({ "conversationId": "conv-150k", "content": prompt }),
             BotChatOrigin::Direct,
             Arc::clone(&harness.registry),
         )
@@ -1010,13 +1010,13 @@ async fn b06_e2e_threshold_at_exact_90k_drops_resume_and_reseeds() {
     let rpc2 = fs::read_to_string(logs.join("rpc-2.jsonl")).expect("rpc 2");
     assert!(
         rpc2.contains(r#""method":"session/resume""#)
-            && rpc2.contains(r#""sessionId":"sess-90k-1""#),
-        "89_999 tokens must resume: {rpc2}"
+            && rpc2.contains(r#""sessionId":"sess-150k-1""#),
+        "149_999 tokens must resume: {rpc2}"
     );
     let rpc3 = fs::read_to_string(logs.join("rpc-3.jsonl")).expect("rpc 3");
     assert!(
         !rpc3.contains(r#""method":"session/resume""#),
-        "90_000 tokens must trigger >= reseed: {rpc3}"
+        "150_000 tokens must trigger >= reseed: {rpc3}"
     );
     assert!(
         rpc3.contains("[Previous Conversation Handoff]"),

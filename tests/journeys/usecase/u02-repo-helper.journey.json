@@ -24,7 +24,18 @@
         "provider": "claude",
         "promptContains": "U2_WATCH_EVENT",
         "action": "ok",
-        "responseText": "U2_WATCHER_SUMMARY: Detected committed version bump and untracked notes/todo.md.\n<handoff to=\"u2-reviewer\" brief=\"U2_HANDOFF_REPO_DIFF: Review committed src/app.rs and untracked notes/todo.md\"/>"
+        "responseText": "U2_WATCHER_SUMMARY: Detected committed version bump and untracked notes/todo.md.",
+        "mcpCalls": [
+          {
+            "server": "afdesk",
+            "tool": "room_route",
+            "arguments": {
+              "action": "handoff",
+              "to": "u2-reviewer",
+              "brief": "U2_HANDOFF_REPO_DIFF: Review committed src/app.rs and untracked notes/todo.md"
+            }
+          }
+        ]
       },
       {
         "provider": "codex",

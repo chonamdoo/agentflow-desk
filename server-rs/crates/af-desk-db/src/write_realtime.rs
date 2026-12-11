@@ -573,7 +573,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let deleted = tx.execute(
-                    "DELETE FROM mcp_tokens WHERE role = 'session_work_items'",
+                    "DELETE FROM mcp_tokens WHERE role IN ('session_work_items','session_harness_report','session_work_items_and_report')",
                     [],
                 )?;
                 Ok(deleted)

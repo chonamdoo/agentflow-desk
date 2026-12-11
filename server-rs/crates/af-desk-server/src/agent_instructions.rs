@@ -1585,13 +1585,13 @@ pub fn resolve_token_saver_prompt(level: TokenSaverLevel) -> Option<&'static str
     match level {
         TokenSaverLevel::Off => None,
         TokenSaverLevel::Lite => Some(
-            "Use terse answers, the least code needed, and narrow searches. Keep exact technical terms, 'not', 'never', 'no', 'only', and full sentences for security warnings, irreversible steps, and external text.",
+            "Use terse answers. Keep exact technical terms, 'not', 'never', 'no', 'only', and full sentences for security warnings, irreversible steps, and external text.",
         ),
         TokenSaverLevel::Full => Some(
-            "Use terse answers, drop filler words, allow sentence fragments, write the least code needed, and run narrow searches. Keep exact technical terms, 'not', 'never', 'no', 'only', and full sentences for security warnings, irreversible steps, and external text.",
+            "Use terse answers, drop filler words, and allow sentence fragments. Keep exact technical terms, 'not', 'never', 'no', 'only', and full sentences for security warnings, irreversible steps, and external text.",
         ),
         TokenSaverLevel::Ultra => Some(
-            "One point per line, favor code over prose, drop filler words, allow sentence fragments, write minimal code, and run narrow searches. Keep exact technical terms, 'not', 'never', 'no', 'only', and full sentences for security warnings, irreversible steps, and external text.",
+            "One point per line, favor code over prose, drop filler words, and allow sentence fragments. Keep exact technical terms, 'not', 'never', 'no', 'only', and full sentences for security warnings, irreversible steps, and external text.",
         ),
     }
 }

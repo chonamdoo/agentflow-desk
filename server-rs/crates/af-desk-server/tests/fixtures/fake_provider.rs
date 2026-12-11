@@ -17,7 +17,7 @@ fn emit(value: Value) {
     println!("{value}");
 }
 
-fn skill_server(provider: &str, record: &Value) -> Result<Value> {
+fn server_entry(provider: &str, record: &Value, name: &str) -> Result<Value> {
     match provider {
         "agy" => {
             for line in record["stdin"].as_array().unwrap().iter().rev() {
@@ -27,7 +27,7 @@ fn skill_server(provider: &str, record: &Value) -> Result<Value> {
                         .as_array()
                         .unwrap()
                         .iter()
-                        .find(|s| s["name"] == "af_skills")
+                        .find(|s| s["name"] == name)
                         .cloned()
                         .unwrap_or_default());
                 }
@@ -36,18 +36,19 @@ fn skill_server(provider: &str, record: &Value) -> Result<Value> {
         "claude" => {
             for config in record["mcpConfigs"].as_array().unwrap() {
                 let cfg: Value = serde_json::from_str(config["content"].as_str().unwrap())?;
-                if !cfg["mcpServers"]["af_skills"].is_null() {
-                    return Ok(cfg["mcpServers"]["af_skills"].clone());
+                if !cfg["mcpServers"][name].is_null() {
+                    return Ok(cfg["mcpServers"][name].clone());
                 }
             }
         }
         _ => {
             let mut server = Value::Null;
+            let prefix = format!("mcp_servers.{name}.");
             for arg in record["argv"].as_array().unwrap() {
                 if let Some((key, value)) = arg
                     .as_str()
                     .unwrap()
-                    .strip_prefix("mcp_servers.af_skills.")
+                    .strip_prefix(&prefix)
                     .and_then(|s| s.split_once('='))
                 {
                     server[key] = serde_json::from_str(value)?;
@@ -93,7 +94,7 @@ async fn fetch_skill(server: &Value) -> Result<String> {
 fn save_record(config: &Value, provider: &str, record: &mut Value) -> Result<()> {
     if config["fetch"] == true {
         let mut fetch = || -> Result<()> {
-            record["skillServer"] = skill_server(provider, record)?;
+            record["skillServer"] = server_entry(provider, record, "af_skills")?;
             if !record["skillServer"].is_null() {
                 record["fetchedDigest"] = json!(fetch_skill(&record["skillServer"])?);
             }
@@ -107,6 +108,135 @@ fn save_record(config: &Value, provider: &str, record: &mut Value) -> Result<()>
     fs::write(path.with_extension("tmp"), serde_json::to_vec(record)?)?;
     fs::rename(path.with_extension("tmp"), path)?;
     Ok(())
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn probe_rpc(url: &str, authorization: &str, method: &str, params: Value) -> Result<Value> {
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
+    let uri: http::Uri = url.parse()?;
+    let port = uri.port_u16().ok_or("missing port")?;
+    let socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(TokioIo::new(socket)).await?;
+    tokio::spawn(connection);
+    let request = http::Request::post(uri.path())
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", "2025-06-18")
+        .header("authorization", authorization)
+        .body(Full::new(bytes::Bytes::from(serde_json::to_vec(&json!({
+            "jsonrpc":"2.0", "id":1, "method":method, "params":params
+        }))?)))?;
+    let response = sender.send_request(request).await?;
+    assert!(response.status().is_success());
+    Ok(serde_json::from_slice(
+        &response.into_body().collect().await?.to_bytes(),
+    )?)
+}
+
+fn provider_reply(
+    config: &Value,
+    provider: &str,
+    record: &mut Value,
+    prompt: &str,
+) -> Result<String> {
+    let Some(name) = config["probe"].as_str() else {
+        save_record(config, provider, record)?;
+        return Ok(format!("ok-from-fake-{provider}"));
+    };
+    let server = server_entry(provider, record, name)?;
+    let mut observed = json!({"provider":provider});
+    if let Some(url) = server["url"].as_str() {
+        let auth = match provider {
+            "codex" => {
+                if name == "afdesk_harness" {
+                    assert_eq!(server["enabled_tools"], json!(["report_harness_issue"]));
+                }
+                format!(
+                    "Bearer {}",
+                    std::env::var(
+                        server["bearer_token_env_var"]
+                            .as_str()
+                            .ok_or("missing token variable")?
+                    )?
+                )
+            }
+            "claude" => {
+                if name == "afdesk_harness" {
+                    let args = record["argv"].as_array().unwrap();
+                    assert!(args.windows(2).any(|pair| {
+                        pair[0] == "--allowedTools"
+                            && pair[1]
+                                .as_str()
+                                .unwrap()
+                                .split(',')
+                                .any(|t| t == "mcp__afdesk_harness__report_harness_issue")
+                    }));
+                }
+                match server["headers"]["Authorization"]
+                    .as_str()
+                    .ok_or("missing authorization")?
+                {
+                    "Bearer ${AFDESK_ROOM_ROUTE_TOKEN}" => {
+                        format!("Bearer {}", std::env::var("AFDESK_ROOM_ROUTE_TOKEN")?)
+                    }
+                    auth => auth.to_owned(),
+                }
+            }
+            _ => server["headers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|h| {
+                    h["name"]
+                        .as_str()
+                        .unwrap()
+                        .eq_ignore_ascii_case("authorization")
+                })
+                .and_then(|h| h["value"].as_str())
+                .ok_or("missing ACP authorization")?
+                .to_owned(),
+        };
+        let rpc = |method, params| probe_rpc(url, &auth, method, params);
+        let tools = rpc("tools/list", json!({}))?["result"]["tools"].clone();
+        if name == "afdesk" {
+            assert!(prompt.contains("room_route"));
+            assert!(
+                ["<room_control", "<handoff", "<action_proposal"]
+                    .iter()
+                    .all(|tag| !prompt.contains(tag))
+            );
+            let proposal = tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == "propose_next_actions")
+                .ok_or("missing propose_next_actions")?;
+            observed["proposalGuidance"] = proposal["description"].clone();
+            observed["descriptor"] = tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == "room_route")
+                .ok_or("missing room_route")?
+                .clone();
+            observed["result"] = rpc("tools/call", json!({"name":"room_route","arguments":{"action":"ask_owner","reason":"Review routing"}}))?["result"].clone();
+        } else {
+            observed["tools"] = tools;
+            observed["denied"] = rpc("tools/call", json!({"name":"desk.snapshot","arguments":{}}))?
+                ["error"]["data"]["code"]
+                .clone();
+            let args = json!({"category":"environment","summary":"CLI unavailable","tool_name":"provider_probe",
+                "evidence":format!("missing binary {} {}", config["testToken"].as_str().unwrap(), auth.strip_prefix("Bearer ").unwrap())});
+            observed["call"] = rpc(
+                "tools/call",
+                json!({"name":"report_harness_issue","arguments":args}),
+            )?;
+        }
+    }
+    Ok(observed.to_string())
 }
 
 fn agy(config: &Value, record: &mut Value) -> Result<()> {
@@ -124,11 +254,18 @@ fn agy(config: &Value, record: &mut Value) -> Result<()> {
             continue;
         }
         let result = match method {
+            "session/set_mode" if config["probe"].is_string() => {
+                json!({"modeId":msg["params"]["modeId"]})
+            }
+            "session/set_config_option" if config["probe"].is_string() => json!({"configOptions":[{
+                "id":msg["params"]["configId"], "type":"select", "currentValue":msg["params"]["value"]
+            }]}),
             "session/prompt" => {
+                let reply =
+                    provider_reply(config, "agy", record, &msg["params"]["prompt"].to_string())?;
                 emit(json!({"jsonrpc":"2.0","method":"session/update","params":{
                     "sessionId":msg["params"]["sessionId"],"update":{"sessionUpdate":"agent_message_chunk",
-                    "content":{"type":"text","text":"ok-from-fake-agy"}}}}));
-                save_record(config, "agy", record)?;
+                    "content":{"type":"text","text":reply}}}}));
                 json!({"stopReason":"end_turn"})
             }
             _ => config["responses"]
@@ -150,6 +287,15 @@ fn main() -> Result<()> {
     let mut provider = config["provider"].as_str().unwrap();
     let argv: Vec<_> = std::env::args().skip(1).collect();
     let mut record = json!({"argv":argv,"stdin":[],"mcpConfigs":[]});
+    if provider == "probe" {
+        provider = if argv.iter().any(|arg| arg == "acp") {
+            "agy"
+        } else if argv.iter().any(|arg| arg == "exec") {
+            "codex"
+        } else {
+            "claude"
+        };
+    }
     if provider == "planner" && !argv.iter().any(|s| s == "-p") {
         emit(json!({"type":"thread.started","thread_id":"planner"}));
         emit(
@@ -190,23 +336,28 @@ fn main() -> Result<()> {
         emit(json!({"type":"result","subtype":"success","result":"ok"}));
         return Ok(());
     }
-    if let Some(line) = io::stdin().lock().lines().next() {
+    if config["probe"].is_null()
+        && let Some(line) = io::stdin().lock().lines().next()
+    {
         record["stdin"] = json!([line?]);
     }
     for pair in argv.windows(2).filter(|p| p[0] == "--mcp-config") {
+        let content = if pair[1].starts_with('{') {
+            pair[1].clone()
+        } else {
+            fs::read_to_string(&pair[1])?
+        };
         record["mcpConfigs"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"path":pair[1],"content":fs::read_to_string(&pair[1])?}));
+            .push(json!({"path":pair[1],"content":content}));
     }
-    save_record(&config, provider, &mut record)?;
+    let reply = provider_reply(&config, provider, &mut record, &argv.join(" "))?;
     if provider == "claude" {
-        emit(json!({"type":"result","subtype":"success","result":"ok-from-fake-claude"}));
+        emit(json!({"type":"result","subtype":"success","result":reply}));
     } else {
         emit(json!({"type":"thread.started","thread_id":"fake-codex-thread-1"}));
-        emit(
-            json!({"type":"item.completed","item":{"type":"agent_message","text":"ok-from-fake-codex"}}),
-        );
+        emit(json!({"type":"item.completed","item":{"type":"agent_message","text":reply}}));
         emit(
             json!({"type":"turn.completed","usage":{"input_tokens":120,"cached_input_tokens":0,"output_tokens":12}}),
         );

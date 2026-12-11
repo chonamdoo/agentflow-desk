@@ -128,6 +128,7 @@ impl ProviderAdapter for AgyAdapter {
             startup_timeout: StartupTimeout::Standard,
         },
         capabilities: Capabilities {
+            room_routing: BotRouting::DeskMcpTools,
             bot_routing: BotRouting::DeskMcpTools,
             auto_fallback: false,
             auto_fallback_priority: None,
@@ -227,7 +228,9 @@ impl TurnLauncher for AgyAdapter {
                 .then(|| request.readonly_mcp.clone().map(Box::new))
                 .flatten(),
             session_work_items_mcp: (matches!(request.isolation, IsolationScope::Session)
-                && request.permission.allows_session_work_items_mcp())
+                && request.session_work_items_mcp.as_ref().is_some_and(|wi| {
+                    wi.is_report_only() || request.permission.allows_session_work_items_mcp()
+                }))
             .then(|| request.session_work_items_mcp.clone().map(Box::new))
             .flatten(),
             skill_mcp: (matches!(

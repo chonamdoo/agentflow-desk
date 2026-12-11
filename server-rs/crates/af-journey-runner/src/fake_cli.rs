@@ -607,10 +607,14 @@ fn call_mcp_tool(
 fn extract_claude_mcp_endpoints(paths: &[String]) -> BTreeMap<String, (String, Option<String>)> {
     let mut out = BTreeMap::new();
     for p in paths {
-        let Ok(raw) = fs::read_to_string(p) else {
-            continue;
+        let config = if p.trim_start().starts_with('{') {
+            serde_json::from_str::<Value>(p).ok()
+        } else {
+            fs::read_to_string(p)
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
         };
-        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        let Some(val) = config else {
             continue;
         };
         let Some(map) = val["mcpServers"].as_object() else {
@@ -623,7 +627,13 @@ fn extract_claude_mcp_endpoints(paths: &[String]) -> BTreeMap<String, (String, O
             let token = cfg["headers"]["Authorization"]
                 .as_str()
                 .and_then(|h| h.strip_prefix("Bearer "))
-                .map(str::to_string);
+                .and_then(|token| {
+                    if name == "afdesk" && token == "${AFDESK_ROOM_ROUTE_TOKEN}" {
+                        std::env::var("AFDESK_ROOM_ROUTE_TOKEN").ok()
+                    } else {
+                        Some(token.to_owned())
+                    }
+                });
             out.insert(name.clone(), (url.to_string(), token));
         }
     }

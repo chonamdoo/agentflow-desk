@@ -52,8 +52,6 @@ pub const SESSION_DECISION_EVIDENCE_PROSE_GUIDANCE: &str = prose_guidance!(
 
 pub const ROOM_MCP_PROPOSAL_EVIDENCE_GUIDANCE: &str = "Every option in `propose_next_actions` should carry evidence-backed `impact`, `pros`, and `cons`; put anything you could not verify in `unverified`.";
 
-pub const ROOM_TAG_PROPOSAL_EVIDENCE_GUIDANCE: &str = "Each option may also carry \"impact\", \"pros\", and \"cons\" arrays of {\"text\":\"...\",\"evidence\":[...]}, and the proposal may carry \"recommendation\":{\"optionId\":\"opt-1\",\"reason\":\"...\",\"evidence\":[...]} and \"unverified\":[{\"text\":\"...\"}]. Evidence items are one of {\"kind\":\"file_line\",\"path\":\"...\",\"line\":1}, {\"kind\":\"command_output\",\"command\":\"...\",\"output\":\"...\"}, {\"kind\":\"measured_value\",\"metric\":\"...\",\"value\":\"...\"}, {\"kind\":\"link\",\"url\":\"https://...\"}, {\"kind\":\"conversation_ref\",\"quote\":\"...\"} (the owner's exact words from this conversation; add \"messageId\" only if you saw it in the conversation record). Attach evidence to each claim; the host moves a claim without evidence to [미확인]. Options without \"optionId\" are opt-1, opt-2, ... in order. Unknown keys or oversize evidence arrays strip the evidence fields to [미확인] (unknown top-level keys still reject the proposal).";
-
 pub const ROOM_RESPONSE_DECISION_EVIDENCE_SENTENCE: &str =
     "When you present choices to the owner, follow the decision-card evidence rules.";
 

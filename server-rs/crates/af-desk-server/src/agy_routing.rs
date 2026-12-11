@@ -360,15 +360,15 @@ fn room_route_tool_definition(spec: &RoomRouteSpec) -> Value {
         "properties": properties,
         "additionalProperties": false,
     });
-    if spec.allow_summary {
-        schema["minProperties"] = json!(1);
-    } else {
+    if !spec.allow_summary {
         schema["required"] = json!(["action"]);
     }
     json!({
         "name": ROOM_ROUTE_TOOL,
         "description": "Tell AgentFlow how this group room continues after your reply.",
         "inputSchema": schema,
+        "outputSchema": {"type":"object","properties":{"message":{"type":"string"}},"required":["message"],"additionalProperties":false},
+        "annotations": crate::mcp_contract::ToolAnnotations::local_write(false).to_json(),
     })
 }
 
@@ -1385,6 +1385,42 @@ impl RoutingMcpServer {
         })
     }
 
+    pub(crate) fn attach_one_shot(
+        &self,
+        spawn: &mut crate::providers::ProcessSpec,
+        dialect: crate::providers::StreamDialect,
+    ) {
+        let url = format!("http://127.0.0.1:{}{MCP_PATH}", self.port());
+        let names = self
+            .shared
+            .toolset
+            .allowed_tool_names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        const TOKEN_ENV: &str = "AFDESK_ROOM_ROUTE_TOKEN";
+        match dialect {
+            crate::providers::StreamDialect::ClaudeStreamJson => {
+                crate::providers::claude::attach_room_routing(
+                    spawn,
+                    &url,
+                    TOKEN_ENV,
+                    &self.shared.token,
+                    &names,
+                );
+            }
+            crate::providers::StreamDialect::CodexJsonl => {
+                crate::providers::codex::attach_room_routing(
+                    spawn,
+                    &url,
+                    TOKEN_ENV,
+                    &self.shared.token,
+                    &names,
+                );
+            }
+        }
+    }
+
     pub(crate) fn port(&self) -> u16 {
         self.shared.port
     }
@@ -1726,21 +1762,31 @@ impl RoutingShared {
         let arguments = params.get("arguments").unwrap_or(&Value::Null);
         match name {
             DELEGATE_SUBAGENTS_TOOL | ROOM_ROUTE_TOOL | SUBMIT_TRIANGULATION_VOTE_TOOL => {
+                let result = |message: &str, error| {
+                    if name == ROOM_ROUTE_TOOL {
+                        crate::mcp_contract::dual_payload_tool_result(
+                            json!({"message": message}),
+                            error,
+                        )
+                    } else {
+                        tool_result(message, error)
+                    }
+                };
                 let call = match self.toolset.validate_routing(arguments) {
                     Ok(call) => call,
-                    Err(problem) => return Ok(tool_result(&problem, true)),
+                    Err(problem) => return Ok(result(&problem, true)),
                 };
                 let mut decision = self.decision.lock().expect("routing decision");
                 match &mut *decision {
-                    DecisionSlot::Pending => Ok(tool_result(TURN_NOT_STARTED, true)),
-                    DecisionSlot::Closed => Ok(tool_result(TURN_ENDED, true)),
+                    DecisionSlot::Pending => Ok(result(TURN_NOT_STARTED, true)),
+                    DecisionSlot::Closed => Ok(result(TURN_ENDED, true)),
                     DecisionSlot::Open(open) if open.routing.is_some() => {
-                        Ok(tool_result(ALREADY_RECORDED, true))
+                        Ok(result(ALREADY_RECORDED, true))
                     }
                     DecisionSlot::Open(open) => {
                         let acknowledgement = self.toolset.acknowledgement(&call);
                         open.routing = Some(call);
-                        Ok(tool_result(&acknowledgement, false))
+                        Ok(result(&acknowledgement, false))
                     }
                 }
             }
@@ -2138,6 +2184,14 @@ mod tests {
 
     #[tokio::test]
     async fn room_route_requires_the_fields_each_action_needs() {
+        for pipeline in [false, true] {
+            let tools = room_spec(pipeline).tool_definitions();
+            let tool = tools
+                .iter()
+                .find(|tool| tool["name"] == ROOM_ROUTE_TOOL)
+                .unwrap();
+            crate::mcp_contract::validate_codemode_tool_descriptor(tool, ROOM_ROUTE_TOOL).unwrap();
+        }
         let coordinator = RoutingMcpServer::start(room_spec(false))
             .await
             .expect("start");

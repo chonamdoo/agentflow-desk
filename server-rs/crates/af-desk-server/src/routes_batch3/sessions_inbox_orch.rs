@@ -3793,7 +3793,7 @@ mod tests {
         assert!(
             second_before_compact
                 .effective_prompt
-                .starts_with(crate::session_runner::UNCHANGED_TURN_CONTEXT_MARKER),
+                .starts_with("[Turn Context]\nCurrent UTC date:"),
             "{}",
             second_before_compact.effective_prompt
         );
@@ -3834,13 +3834,6 @@ mod tests {
             "Turn 3 after idle compact",
         )
         .await;
-        assert!(
-            !after_idle_compact
-                .effective_prompt
-                .starts_with(crate::session_runner::UNCHANGED_TURN_CONTEXT_MARKER),
-            "idle /compact must invalidate [Turn Context] dedup cache: {}",
-            after_idle_compact.effective_prompt
-        );
         assert!(
             after_idle_compact
                 .effective_prompt

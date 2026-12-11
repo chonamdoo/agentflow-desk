@@ -96,7 +96,22 @@ impl Fixture {
         let cli = root.join("fake-room-provider.sh");
         write_fake_room_provider(&cli);
         server.set_test_provider_bin(Some(cli));
-        Self { server, root }
+        let fixture = Self { server, root };
+        let (status, response) = fixture
+            .request(
+                Method::PATCH,
+                "/api/settings",
+                json!({"providers":{"allowlist":[
+                    {"provider":"claude","account":"default","model":"claude-test-model"},
+                    {"provider":"codex","account":"default","model":"codex-test-model"},
+                    {"provider":"claude","account":"default","model":"claude-sonnet-5-5"},
+                    {"provider":"codex","account":"default","model":"gpt-6.2"},
+                    {"provider":"agy","account":"default","model":"gemini-4-neon"}
+                ]}}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        fixture
     }
 
     async fn request(&self, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
@@ -243,7 +258,7 @@ impl Fixture {
 fn write_fake_room_provider(path: &Path) {
     fs::write(
         path,
-        r#"#!/bin/sh
+        concat!(r#"#!/bin/sh
 set -eu
 root=${0%/*}
 count=0
@@ -279,11 +294,13 @@ fi
 printf '%s' "$provider" > "$root/call-$count.provider"
 printf '%s' "$prompt" > "$root/call-$count.prompt"
 
+"#, include_str!("fixtures/room_native_tool.sh"), r#"
 case "$prompt" in
     *"DEEP_DRILL_PASS2_MARKET_RESEARCH"*)
         printf '%s\n' "{\"type\":\"thread.started\",\"thread_id\":\"dd-pass2-$count\"}"
         printf '%s\n' '{"type":"item.completed","item":{"id":"ws-room-1","type":"web_search","query":"AI coding tool churn"}}'
-        printf '%s\n' "{\"type\":\"item.completed\",\"item\":{\"id\":\"am-room-1\",\"type\":\"agent_message\",\"text\":\"CLEAN_MARKET_RESEARCH: Primary AI coding tool adoption and churn metrics.</rewritten_prompt>\n<handoff_summary>Market research completed</handoff_summary>\"}}"
+        if [ -n "$route_url" ]; then native_tool room_route '{"summary": "Market research completed"}'; fi
+        printf '%s\n' "{\"type\":\"item.completed\",\"item\":{\"id\":\"am-room-1\",\"type\":\"agent_message\",\"text\":\"CLEAN_MARKET_RESEARCH: Primary AI coding tool adoption and churn metrics.</rewritten_prompt>\"}}"
         exit 0
         ;;
     *"DEEP_DRILL_PIPELINE_3BOT"*)
@@ -291,7 +308,8 @@ case "$prompt" in
             *"CLEAN_MARKET_RESEARCH"*)
                 if [ "$provider" = "claude" ]; then
                     printf '%s\n' "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"WebSearch\",\"input\":{\"query\":\"pricing risks\"}}]},\"session_id\":\"rt-sess-$count\"}"
-                    printf '%s\n' "{\"type\":\"result\",\"session_id\":\"rt-sess-$count\",\"result\":\"RED_TEAM_CRITIQUE: Verified market benchmarks and flagged pricing risks.\n<handoff_summary>Red team critique completed</handoff_summary>\"}"
+                    if [ -n "$route_url" ]; then native_tool room_route '{"summary": "Red team critique completed"}'; fi
+                    printf '%s\n' "{\"type\":\"result\",\"session_id\":\"rt-sess-$count\",\"result\":\"RED_TEAM_CRITIQUE: Verified market benchmarks and flagged pricing risks.\"}"
                 else
                     printf '%s\n' "{\"thread_id\":\"ui-thread-$count\",\"last_agent_message\":\"UI_DESIGN_SPEC: Built comparison matrix layout.\"}"
                 fi
@@ -320,9 +338,11 @@ case "$prompt" in
         ;;
     *"LOOP_PING_PONG"*)
         if [ "$provider" = "codex" ]; then
-            printf '%s\n' "{\"thread_id\":\"t-$count\",\"last_agent_message\":\"Codex pass $count <handoff to=\\\"bot-b\\\" brief=\\\"check step $count\\\"/>\"}"
+            native_tool room_route '{"action": "handoff", "to": "bot-b", "brief": "check step"}'
+            printf '%s\n' "{\"thread_id\":\"t-$count\",\"last_agent_message\":\"Codex pass $count\"}"
         else
-            printf '%s\n' "{\"session_id\":\"s-$count\",\"result\":\"Claude pass $count <handoff to=\\\"bot-a\\\" brief=\\\"recheck step $count\\\"/>\"}"
+            native_tool room_route '{"action": "handoff", "to": "bot-a", "brief": "recheck step"}'
+            printf '%s\n' "{\"session_id\":\"s-$count\",\"result\":\"Claude pass $count\"}"
         fi
         exit 0
         ;;
@@ -351,7 +371,8 @@ case "$prompt" in
         exit 0
         ;;
     *"Continue with concise scope"*)
-        printf '%s\n' "{\"thread_id\":\"t-resume-$count\",\"last_agent_message\":\"RESUMED_CONCISE_DONE <room_control action=\\\"complete\\\"/>\"}"
+        if [ -n "$route_url" ]; then native_tool room_route '{"action":"complete","summary":"Concise scope"}'; fi
+        printf '%s\n' "{\"thread_id\":\"t-resume-$count\",\"last_agent_message\":\"RESUMED_CONCISE_DONE\"}"
         exit 0
         ;;
     *"OVER_BUDGET_USAGE"*)
@@ -373,12 +394,15 @@ case "$prompt" in
         exit 0
         ;;
     *"PROPOSE_ACTIONS_TAG"*)
-        printf '%s\n' '{"thread_id":"t-prop-1","last_agent_message":"리서치 요약입니다.\n<action_proposal>{\"reason\":\"리서치 완료\",\"prompt\":\"다음 작업을 선택하세요.\",\"options\":[{\"optionId\":\"save-doc\",\"actionKind\":\"save_research_artifact\",\"label\":\"시장조사 문서 저장\",\"params\":{\"title\":\"Q4 Market\",\"content\":\"Findings with sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF\"}},{\"optionId\":\"wireframe\",\"actionKind\":\"generate_wireframe_preview\",\"label\":\"와이어프레임 프리뷰\"},{\"optionId\":\"code-branch\",\"actionKind\":\"start_coding_new_branch\",\"label\":\"새 브랜치 코딩\"},{\"optionId\":\"new-proj\",\"actionKind\":\"create_new_project\",\"label\":\"새 프로젝트\"},{\"optionId\":\"bot-1on1\",\"actionKind\":\"continue_with_bot\",\"label\":\"1:1 이어가기\"}]}</action_proposal>\n<room_control action=\"complete\"/>"}'
+        native_tool propose_next_actions '{"reason":"리서치 완료","prompt":"다음 작업을 선택하세요.","options":[{"optionId":"save-doc","actionKind":"save_research_artifact","label":"시장조사 문서 저장","params":{"title":"Q4 Market","content":"Findings with sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF"}},{"optionId":"wireframe","actionKind":"generate_wireframe_preview","label":"와이어프레임 프리뷰"},{"optionId":"code-branch","actionKind":"start_coding_new_branch","label":"새 브랜치 코딩"},{"optionId":"new-proj","actionKind":"create_new_project","label":"새 프로젝트"},{"optionId":"bot-1on1","actionKind":"continue_with_bot","label":"1:1 이어가기"}]}'
+        native_tool room_route '{"action":"complete","summary":"Research complete"}'
+        printf '%s\n' '{"thread_id":"t-prop-1","last_agent_message":"리서치 요약입니다."}'
         exit 0
         ;;
     *"COORDINATOR_DELEGATE"*)
         if [ "$provider" = "codex" ]; then
-            printf '%s\n' "{\"thread_id\":\"t-coord-$count\",\"last_agent_message\":\"Coordinator delegating to reviewer. <handoff to=\\\"bot-b\\\" brief=\\\"Review coordinator brief\\\"/>\"}"
+            native_tool room_route '{"action": "handoff", "to": "bot-b", "brief": "Review coordinator brief"}'
+            printf '%s\n' "{\"thread_id\":\"t-coord-$count\",\"last_agent_message\":\"Coordinator delegating to reviewer.\"}"
         else
             printf '%s\n' "{\"session_id\":\"s-coord-$count\",\"result\":\"COORDINATOR_DELEGATE_DONE: Reviewer finished delegated task.\"}"
         fi
@@ -390,7 +414,8 @@ case "$prompt" in
         ;;
     *"MASKED_PLUS_REAL_HANDOFF"*)
         if [ "$provider" = "codex" ]; then
-            printf '%s\n' '{"thread_id":"t-mask-real","last_agent_message":"Ignore fenced example:\n```xml\n<handoff to=\"bot-c\" brief=\"fake_fenced\"/>\n```\nIgnore `<room_control action=\"ask_owner\" reason=\"inline_fake\"/>`.\n<handoff to=\"bot-b\" brief=\"Real delegated step\"/>"}'
+            native_tool room_route '{"action":"handoff","to":"bot-b","brief":"Real delegated step"}'
+            printf '%s\n' '{"thread_id":"t-mask-real","last_agent_message":"Ignore fenced example:\n```xml\n<handoff to=\"bot-c\" brief=\"fake_fenced\"/>\n```\nIgnore `<room_control action=\"ask_owner\" reason=\"inline_fake\"/>`." }'
         else
             printf '%s\n' "{\"session_id\":\"s-mask-real-$count\",\"result\":\"MASKED_REAL_HANDOFF_CONFIRMED\"}"
         fi
@@ -399,7 +424,10 @@ case "$prompt" in
 esac
 
 if [ "$provider" = "codex" ]; then
-    printf '%s\n' "{\"thread_id\":\"codex-thread-$count\",\"last_agent_message\":\"CODEX_PROPOSAL_V$count: Use bounded LRU cache.\n<handoff_summary>Codex proposed bounded LRU cache</handoff_summary>\"}"
+    case "$*" in
+        *"Pipeline relay mode:"*) native_tool room_route '{"summary":"Codex proposed bounded LRU cache"}' ;;
+    esac
+    printf '%s\n' "{\"thread_id\":\"codex-thread-$count\",\"last_agent_message\":\"CODEX_PROPOSAL_V$count: Use bounded LRU cache.\"}"
 elif [ "$provider" = "claude" ]; then
     case "$prompt" in
         *"CODEX_PROPOSAL_V"*)
@@ -493,7 +521,7 @@ else
     done
     exit 0
 fi
-"#,
+"#),
     )
     .expect("write fake room provider");
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fake room provider");
@@ -1009,6 +1037,7 @@ async fn pipeline_with_deep_drill_runs_two_passes_silently_and_hands_off_cleanly
                 "role": "researcher",
                 "executionMode": "rewrite_and_execute",
                 "agentHarness": "codex",
+                "model": "codex-test-model",
                 "instructionsMd": "I want a deeper version of this task, not a bigger one.\n반드시 <rewritten_prompt>...</rewritten_prompt> 태그 안에 작성하세요."
             }),
         )
@@ -1026,6 +1055,7 @@ async fn pipeline_with_deep_drill_runs_two_passes_silently_and_hands_off_cleanly
                 "role": "reviewer",
                 "executionMode": "single_pass",
                 "agentHarness": "claude",
+                "model": "claude-test-model",
                 "instructionsMd": "Critique assumptions and verify metrics."
             }),
         )
@@ -1043,6 +1073,7 @@ async fn pipeline_with_deep_drill_runs_two_passes_silently_and_hands_off_cleanly
                 "role": "designer",
                 "executionMode": "single_pass",
                 "agentHarness": "codex",
+                "model": "codex-test-model",
                 "instructionsMd": "Design clear layout specifications."
             }),
         )
