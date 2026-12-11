@@ -320,8 +320,6 @@ public struct BotLiveRunView: View {
     private let failedSubmissions: [String: String]
     private let pendingSubmissions: Set<String>
     private let mcpInstalls: [McpInstallSummary]
-    private let canToggleMcp: Bool
-    private let mcpBusyInstallIds: Set<String>
     private let mcpError: String?
     private let mcpPreviewServers: [McpPreviewServer]
     private let mcpPreviewError: String?
@@ -356,7 +354,6 @@ public struct BotLiveRunView: View {
     private let onDiscardQa: ((QaRequest) -> Void)?
     private let onRerunQaPlatform: ((QaRequest, QaPlatform) -> Void)?
     private let onOpenQaDetail: ((QaRequest, QaPlatform?) -> Void)?
-    private let onToggleMcp: ((String, Bool) -> Void)?
     private let onToggleBotState: ((Bool) -> Void)?
     private let onDeleteBot: (() -> Void)?
     private let onToggleRoutine: ((String, Bool) -> Void)?
@@ -419,8 +416,6 @@ public struct BotLiveRunView: View {
         failedSubmissions: [String: String] = [:],
         pendingSubmissions: Set<String> = [],
         mcpInstalls: [McpInstallSummary] = [],
-        canToggleMcp: Bool = false,
-        mcpBusyInstallIds: Set<String> = [],
         mcpError: String? = nil,
         mcpPreviewServers: [McpPreviewServer] = [],
         mcpPreviewError: String? = nil,
@@ -455,7 +450,6 @@ public struct BotLiveRunView: View {
         onDiscardQa: ((QaRequest) -> Void)? = nil,
         onRerunQaPlatform: ((QaRequest, QaPlatform) -> Void)? = nil,
         onOpenQaDetail: ((QaRequest, QaPlatform?) -> Void)? = nil,
-        onToggleMcp: ((String, Bool) -> Void)? = nil,
         onToggleBotState: ((Bool) -> Void)? = nil,
         onDeleteBot: (() -> Void)? = nil,
         onToggleRoutine: ((String, Bool) -> Void)? = nil,
@@ -494,8 +488,6 @@ public struct BotLiveRunView: View {
         self.failedSubmissions = failedSubmissions
         self.pendingSubmissions = pendingSubmissions
         self.mcpInstalls = mcpInstalls
-        self.canToggleMcp = canToggleMcp
-        self.mcpBusyInstallIds = mcpBusyInstallIds
         self.mcpError = mcpError
         self.mcpPreviewServers = mcpPreviewServers
         self.mcpPreviewError = mcpPreviewError
@@ -530,7 +522,6 @@ public struct BotLiveRunView: View {
         self.onDiscardQa = onDiscardQa
         self.onRerunQaPlatform = onRerunQaPlatform
         self.onOpenQaDetail = onOpenQaDetail
-        self.onToggleMcp = onToggleMcp
         self.onToggleBotState = onToggleBotState
         self.onDeleteBot = onDeleteBot
         self.onToggleRoutine = onToggleRoutine
@@ -794,12 +785,10 @@ public struct BotLiveRunView: View {
                 if !mcpInstalls.isEmpty || mcpError != nil {
                     SectionHeading(text: "연결된 MCP 도구")
                     if let mcpError {
-                        RefusalNoticeBanner(title: "MCP 연결 변경 실패", detail: mcpError)
+                        RefusalNoticeBanner(title: "MCP 목록 불러오기 실패", detail: mcpError)
                     }
                     VStack(spacing: AgentFlowSpace.u2) {
                         ForEach(mcpInstalls) { install in
-                            let attached = install.isAttached(toBot: botId)
-                            let busy = mcpBusyInstallIds.contains(install.installId)
                             HStack(spacing: AgentFlowSpace.u2) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
@@ -815,24 +804,13 @@ public struct BotLiveRunView: View {
                                         .foregroundStyle(palette.fg3)
                                 }
                                 Spacer(minLength: 0)
-                                Toggle(install.titleKo, isOn: Binding(
-                                    get: { attached },
-                                    set: { next in
-                                        onToggleMcp?(install.installId, next)
-                                    }
-                                ))
-                                .labelsHidden()
-                                .tint(palette.action)
-                                .disabled(!canToggleMcp || busy || onToggleMcp == nil)
                             }
                             .padding(AgentFlowSpace.u3)
                             .agentFlowCard()
                         }
-                        if !canToggleMcp {
-                            Text("읽기 전용 기기에서는 MCP 연결을 변경할 수 없습니다.")
-                                .font(AgentFlowFont.xxs)
-                                .foregroundStyle(palette.fg3)
-                        }
+                        Text("MCP 연결은 데스크톱에서 바꿀 수 있습니다.")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
                     }
                 }
 

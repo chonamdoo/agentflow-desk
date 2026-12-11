@@ -68,7 +68,6 @@ import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
 import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
-import com.agentflow.mobile.core.designsystem.components.DsSwitch
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.GenUiFormFields
 import com.agentflow.mobile.core.designsystem.components.GenUiFrame
@@ -450,8 +449,6 @@ fun BotThreadScreen(
     onToggleDeepDrill: () -> Unit = {},
     onLoadModels: suspend (String) -> Result<List<ChatModelOption>>,
     onSelectModel: (ChatModelOption?) -> Unit,
-    canToggleMcp: Boolean = false,
-    onToggleMcpInstall: (String, Boolean) -> Unit = { _, _ -> },
     onOpenApproval: (String) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
@@ -593,10 +590,7 @@ fun BotThreadScreen(
             onOpenFormSheet = onOpenFormSheet,
             onOpenApproval = onOpenApproval,
             mcpInstalls = live.mcpInstalls,
-            mcpBusyInstallIds = live.mcpBusyInstallIds,
             mcpError = live.mcpError,
-            canToggleMcp = canToggleMcp,
-            onToggleMcpInstall = onToggleMcpInstall,
             scope = scope,
             estopActive = estopActive,
             hostMode = hostMode,
@@ -740,10 +734,7 @@ private fun BotThreadMessageList(
     onOpenFormSheet: (String) -> Unit,
     onOpenApproval: (String) -> Unit,
     mcpInstalls: ImmutableList<McpInstallSummary>,
-    mcpBusyInstallIds: Set<String>,
     mcpError: String?,
-    canToggleMcp: Boolean,
-    onToggleMcpInstall: (String, Boolean) -> Unit,
     scope: String,
     estopActive: Boolean,
     hostMode: HostMode,
@@ -1062,7 +1053,7 @@ private fun BotThreadMessageList(
             item(key = "mcp-section", contentType = "section") { SectionLabel("연결된 MCP 도구") }
             if (mcpError != null) {
                 item(key = "mcp-error", contentType = "notice") {
-                    NoticeBox("MCP 연결 변경 실패", mcpError, tone = NoticeTone.DANGER)
+                    NoticeBox("MCP 목록 불러오기 실패", mcpError, tone = NoticeTone.DANGER)
                 }
             }
             items(
@@ -1070,41 +1061,26 @@ private fun BotThreadMessageList(
                 key = { "mcp-" + it.installId },
                 contentType = { "mcp-row" },
             ) { install ->
-                val attached = install.isAttached(bot.botId)
-                val busy = install.installId in mcpBusyInstallIds
                 DsCard {
-                    Row(
+                    Column(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Text(install.titleKo, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                            Text(
-                                "${install.transport} · ${install.healthLabelKo}",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = tokens.fg3,
-                            )
-                        }
-                        DsSwitch(
-                            checked = attached,
-                            onCheckedChange = { next -> onToggleMcpInstall(install.installId, next) },
-                            enabled = canToggleMcp && !busy,
+                        Text(install.titleKo, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                        Text(
+                            "${install.transport} · ${install.healthLabelKo}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg3,
                         )
                     }
                 }
             }
-            if (!canToggleMcp) {
-                item(key = "mcp-readonly-hint", contentType = "notice") {
-                    Text(
-                        "읽기 전용 기기에서는 MCP 연결을 바꿀 수 없습니다.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.fg3,
-                    )
-                }
+            item(key = "mcp-readonly-hint", contentType = "notice") {
+                Text(
+                    "MCP 연결은 데스크톱에서 바꿀 수 있습니다.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.fg3,
+                )
             }
         }
         if (integrations.isNotEmpty()) {

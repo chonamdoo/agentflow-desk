@@ -291,7 +291,6 @@ data class BotLiveUiState(
     val isLoadingHistory: Boolean = false,
     val historyError: String? = null,
     val mcpInstalls: ImmutableList<McpInstallSummary> = persistentListOf(),
-    val mcpBusyInstallIds: Set<String> = emptySet(),
     val mcpError: String? = null,
     val mcpPreviewServers: ImmutableList<McpPreviewServer> = persistentListOf(),
     val browserCapability: BotBrowserCapabilityState = BotBrowserCapabilityState(),
@@ -333,8 +332,6 @@ sealed interface BotLiveUiIntent {
         val appended: List<BotChatMessage>,
     ) : BotLiveUiIntent
     @Immutable data class McpInstallsLoaded(val installs: List<McpInstallSummary>) : BotLiveUiIntent
-    @Immutable data class McpToggleStarted(val installId: String) : BotLiveUiIntent
-    @Immutable data class McpToggled(val install: McpInstallSummary) : BotLiveUiIntent
     @Immutable data class McpFailed(val message: String) : BotLiveUiIntent
     @Immutable data class McpPreviewLoaded(val servers: List<McpPreviewServer>) : BotLiveUiIntent
     @Immutable data class DetailLoaded(
@@ -406,24 +403,8 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
                     mcpError = null,
                 ),
             )
-            is BotLiveUiIntent.McpToggleStarted -> Reduction(
-                state.copy(
-                    mcpBusyInstallIds = state.mcpBusyInstallIds + intent.installId,
-                    mcpError = null,
-                ),
-            )
-            is BotLiveUiIntent.McpToggled -> Reduction(
-                state.copy(
-                    mcpBusyInstallIds = state.mcpBusyInstallIds - intent.install.installId,
-                    mcpInstalls = state.mcpInstalls
-                        .map { if (it.installId == intent.install.installId) intent.install else it }
-                        .toImmutableList(),
-                    mcpError = null,
-                ),
-            )
             is BotLiveUiIntent.McpFailed -> Reduction(
                 state.copy(
-                    mcpBusyInstallIds = emptySet(),
                     mcpError = intent.message,
                 ),
             )

@@ -4,7 +4,7 @@ import Foundation
 import XCTest
 
 final class McpMarketplaceTests: XCTestCase {
-    func testMcpReducerLoadsAndTogglesPerBot() {
+    func testMcpReducerLoadsReadOnlyInstalls() {
         let reducer = BotsReducer()
         let install = McpInstallSummary(
             installId: "github",
@@ -23,27 +23,8 @@ final class McpMarketplaceTests: XCTestCase {
         XCTAssertFalse(loaded.state.mcpInstalls[0].isAttached(toBot: "bot-2"))
         XCTAssertEqual(loaded.state.mcpInstalls[0].healthLabelKo, "정상 · 5도구")
 
-        let toggling = reducer.reduce(
-            state: loaded.state,
-            intent: .toggleMcpForBot(installId: "github", botId: "bot-2", enabled: true)
-        )
-        XCTAssertTrue(toggling.state.mcpBusyInstallIds.contains("github"))
-        XCTAssertEqual(toggling.effects, [.patchMcpInstall(installId: "github", botId: "bot-2", enabled: true)])
-
-        let updatedInstall = McpInstallSummary(
-            installId: "github",
-            titleKo: "GitHub",
-            transport: "streamable-http",
-            riskTier: "mutating_requires_approval",
-            pinnedVersion: "https://api.githubcopilot.com/mcp/",
-            enabled: true,
-            targetBotIds: ["bot-1", "bot-2"],
-            lastTestOk: true,
-            lastToolCount: 5
-        )
-        let toggled = reducer.reduce(state: toggling.state, intent: .mcpToggled(updatedInstall))
-        XCTAssertTrue(toggled.state.mcpBusyInstallIds.isEmpty)
-        XCTAssertTrue(toggled.state.mcpInstalls[0].isAttached(toBot: "bot-2"))
+        let failed = reducer.reduce(state: loaded.state, intent: .mcpFailed("불러오기 실패"))
+        XCTAssertEqual(failed.state.mcpError, "불러오기 실패")
     }
 
     func testMcpInstallDtoDecodesGracefully() throws {

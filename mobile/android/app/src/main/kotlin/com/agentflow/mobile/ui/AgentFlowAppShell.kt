@@ -858,12 +858,6 @@ fun AgentFlowAppShell(
                     val onOpenApproval = remember(backStack) {
                         { approvalId: String -> push(AppDestination.Approval(approvalId)) }
                     }
-                    val canToggleMcp = homeState.activeHost?.scope == "mobile:standard"
-                    val onToggleMcp = remember(botLiveViewModel, key.botId) {
-                        { installId: String, enabled: Boolean ->
-                            botLiveViewModel.toggleBotMcpInstall(installId, key.botId, enabled)
-                        }
-                    }
                     val onLoadBrowserShot = remember(botLiveViewModel) {
                         { botId: String, artifactId: String ->
                             botLiveViewModel.loadBrowserScreenshot(botId, artifactId)
@@ -934,8 +928,6 @@ fun AgentFlowAppShell(
                         onToggleDeepDrill = botLiveViewModel::toggleDeepDrill,
                         onLoadModels = botLiveViewModel::loadChatModels,
                         onSelectModel = botLiveViewModel::selectChatModel,
-                        canToggleMcp = canToggleMcp,
-                        onToggleMcpInstall = onToggleMcp,
                         onOpenApproval = onOpenApproval,
                         onBack = ::pop,
                         scope = qaState.activeScope,

@@ -11,7 +11,7 @@ import org.junit.Test
 
 class McpMarketplaceMobileTest {
     @Test
-    fun mcpInstallsLoadAndTogglePerBotInReducer() {
+    fun mcpInstallsLoadReadOnlyInReducer() {
         val initial = McpInstallSummary(
             installId = "github",
             titleKo = "GitHub",
@@ -32,18 +32,10 @@ class McpMarketplaceMobileTest {
         assertFalse(loaded.mcpInstalls[0].isAttached("bot-2"))
         assertEquals("정상 · 4도구", loaded.mcpInstalls[0].healthLabelKo)
 
-        val starting = BotLiveReducer.reduce(
+        val failed = BotLiveReducer.reduce(
             loaded,
-            BotLiveUiIntent.McpToggleStarted("github"),
+            BotLiveUiIntent.McpFailed("불러오기 실패"),
         ).state
-        assertTrue("github" in starting.mcpBusyInstallIds)
-
-        val updated = initial.copy(targetBotIds = listOf("bot-1", "bot-2"))
-        val finished = BotLiveReducer.reduce(
-            starting,
-            BotLiveUiIntent.McpToggled(updated),
-        ).state
-        assertFalse("github" in finished.mcpBusyInstallIds)
-        assertTrue(finished.mcpInstalls[0].isAttached("bot-2"))
+        assertEquals("불러오기 실패", failed.mcpError)
     }
 }

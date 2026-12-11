@@ -188,6 +188,18 @@
 | `prFeedback` 설정 | `sessions.pr_feedback` | `gpui-id:settings-pr-feedback-row` (hidden: `sessions.pr_feedback`) | ADR-0035 §5.1 (L201) | `hidden` |
 | 보조 모델 설정 (`utilityModel`) | `settings.utility_model` | `gpui-id:settings-utility-model-section` (hidden: `settings.utility_model`) | ADR-0035 §5.1 (L202) | `hidden` |
 
+### 10.3 모바일(Android·iOS) 숨김·제거 및 해당 없음 (ADR-0035 §5, PR11)
+
+소유자 결정(#707)에 따라 서버 `auth.rs:1053`이 모바일 범위의 `/api/mcp-marketplace` 쓰기 요청을 항상 HTTP 403으로 차단하는 MCP 토글과 그 전용 호출 사슬을 Android·iOS에서 제거하고, MCP 목록(이름·전송·상태)은 읽기 전용으로 유지합니다. 나머지 ADR-0035 §5 숨김 항목은 모바일에 화면이 없거나 런타임에 미노출되어 해당 없음으로 기록합니다.
+
+| 항목 | 플랫폼·범위 | 처리·근거 (`파일:라인`) | ADR §5 근거 | 상태 |
+|---|---|---|---|---|
+| 봇별 MCP 연결 토글 | Android · iOS | `ThreadsScreens.kt:1052-1084` `DsSwitch`·`ThreadsView.swift:785-814` `Toggle` 및 전용 호출 사슬(`toggleBotMcpInstall`·`toggleMcpForBot`·`mcpToggled`·`canToggleMcp`) 제거. 서버 `server-rs/crates/af-desk-server/src/auth.rs:1053`이 모바일 `/api/mcp-marketplace` 비-GET을 항상 403 차단. MCP 목록(이름·전송·상태)은 읽기 전용 유지, `"MCP 연결은 데스크톱에서 바꿀 수 있습니다."` 상시 안내 | ADR-0035 §5.2 (L227) | `removed` (읽기 전용 유지) |
+| 노력 수준 `max` (`af.effort_max`) | Android · iOS | 모바일에는 `af start`·워크플로 노력 수준 선택 화면 없음. `max` 라벨은 채팅 입력창 선택기(`ChatModelPicker.kt:72`, `ComposerModelPicker.swift:36`)에만 존재 | ADR-0035 §5.1 (L199) | `해당 없음` |
+| `af start` 거부·미검증 모델 (`af.unverified_start_models`) | Android · iOS | 모바일 `af` 요청은 모델 선택 필드가 없음(Android `ApiDtos.kt:900-905` `AfOperationRequestDto`는 `mode`·`project`·`run`만 전송; iOS `SurfaceRepository.swift:145-149`는 `/api/af/act`로 `project`·`run`·`op`·`index`만 전송) | ADR-0035 §5.2 (L225) | `해당 없음` |
+| iOS `"범위를 좁혀 승인"` | iOS | `ApprovalDetailView.swift:166,192-198`·`ApprovalModels.swift:6,167,234-239`·`RepositoriesImpl.swift:1033-1034,1071`에 `.narrowScope` 분기가 코드상 존재하나, 서버 매퍼 `Dtos.swift:613-634`·`:672-691`가 `narrowerOptionLabel`을 채우지 않아 런타임 `orderedActionButtons`는 항상 `[.deny, .approve]`만 반환해 화면 미노출 | ADR-0035 §5.2 (L227) | `해당 없음` (런타임 미노출) |
+| 그 외 §5.1·§5.2 숨김 항목 9종 (`workflow_handoff_steps`, `workflow_triggers_skills`, `routine_run_once_on_wake`, `automations.extended_guards`, `stage_models`, `parallel_review`, `pr_feedback`, `utility_model`, `webhook_bot_wake`) | Android · iOS | 모바일에 해당 편집·설정 화면 없음(Android `SettingsScreens.kt:154`·iOS `SettingsViews.swift:462`의 `quietHours`는 자동화 가드가 아니라 기기 로컬 알림 방해 금지 설정) | ADR-0035 §5.1 (L186–L208), §5.2 (L224) | `해당 없음` |
+
 ---
 
 ## 11. 정적 검증 포인터
