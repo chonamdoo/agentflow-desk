@@ -111,13 +111,22 @@ export type ProviderInfo = z.infer<typeof ProviderInfo>;
  * A copy of a tool that exists on disk but does not run, e.g. an npm shim whose package was
  * removed. Reported so the user can reinstall it or delete the leftover file (§14).
  */
+export const BrokenExecutableCode = z.enum([
+  "dangling_link",
+  "not_executable",
+  "shim_target_missing",
+  "unknown",
+]);
+export type BrokenExecutableCode = z.infer<typeof BrokenExecutableCode>;
+
 export const BrokenExecutable = z.object({
   /** The file that was found, e.g. `C:\Users\x\AppData\Roaming\npm\claude.cmd`. */
   path: z.string(),
+  code: BrokenExecutableCode.optional().catch("unknown"),
   /** What is wrong, as a phrase that follows the path: "points at a missing package". */
   reason: z.string(),
   /** The file a shim or link points at, when that is what is missing. */
-  target: z.string().optional(),
+  target: z.string().nullable().optional(),
 });
 export type BrokenExecutable = z.infer<typeof BrokenExecutable>;
 

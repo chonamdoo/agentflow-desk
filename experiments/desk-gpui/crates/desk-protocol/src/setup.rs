@@ -41,10 +41,22 @@ pub struct SetupCommand {
     pub url: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrokenExecutableCode {
+    DanglingLink,
+    NotExecutable,
+    ShimTargetMissing,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrokenExecutable {
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<BrokenExecutableCode>,
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
@@ -96,6 +108,14 @@ impl SetupCheck {
             SetupCheckState::Warning => self.logged_in == Some(true),
             SetupCheckState::Missing | SetupCheckState::Error | SetupCheckState::Unknown => false,
         }
+    }
+
+    pub fn is_broken_install(&self) -> bool {
+        !self.installed && !self.broken.is_empty()
+    }
+
+    pub fn shadowed_broken_count(&self) -> usize {
+        if self.installed { self.broken.len() } else { 0 }
     }
 
     pub fn is_neutral_unverified(&self) -> bool {
@@ -403,6 +423,76 @@ mod tests {
         assert!(!parsed.checks[2].is_provider_ready());
         assert!(parsed.checks[2].is_neutral_unverified());
         assert_eq!(parsed.checks[2].state, SetupCheckState::Unknown);
+    }
+
+    #[test]
+    fn broken_copies_round_trip_server_bytes_and_tolerate_unknown_codes() {
+        let server_bytes = concat!(
+            r#"[{"path":"/fake/bin/claude","code":"dangling_link","reason":"없는 파일을 가리킵니다","target":"/fake/bin/../lib/cli.js"},"#,
+            r#"{"path":"/fake/bin/codex","code":"not_executable","reason":"실행 권한이 없습니다"},"#,
+            r#"{"path":"C:\\npm\\agy.cmd","code":"shim_target_missing","reason":"없는 패키지 파일을 가리킵니다","target":"C:\\npm\\node_modules\\cli.js"}]"#,
+        );
+        let parsed: Vec<BrokenExecutable> = serde_json::from_str(server_bytes).expect("broken");
+        assert_eq!(
+            parsed.iter().map(|b| b.code).collect::<Vec<_>>(),
+            vec![
+                Some(BrokenExecutableCode::DanglingLink),
+                Some(BrokenExecutableCode::NotExecutable),
+                Some(BrokenExecutableCode::ShimTargetMissing),
+            ]
+        );
+        assert_eq!(parsed[1].target, None);
+        assert_eq!(
+            serde_json::to_string(&parsed).expect("serialize"),
+            server_bytes
+        );
+
+        let lenient: Vec<BrokenExecutable> = serde_json::from_value(json!([
+            {"path": "/a/claude", "code": "future_code", "reason": "r"},
+            {"path": "/b/claude", "reason": "r", "target": null}
+        ]))
+        .expect("lenient");
+        assert_eq!(lenient[0].code, Some(BrokenExecutableCode::Unknown));
+        assert_eq!(lenient[1].code, None);
+        assert_eq!(lenient[1].target, None);
+
+        let broken_install: SetupCheck = serde_json::from_value(json!({
+            "id": "claude",
+            "label": "Claude Code",
+            "state": "error",
+            "installed": false,
+            "version": null,
+            "executablePath": null,
+            "loggedIn": null,
+            "authMethod": null,
+            "account": null,
+            "loginExpiresAt": null,
+            "message": "Claude Code가 설치되어 있지만 깨졌습니다",
+            "broken": [{"path": "/fake/bin/claude", "code": "dangling_link", "reason": "없는 파일을 가리킵니다"}],
+            "fix": {"kind": "install", "command": "npm install -g @anthropic-ai/claude-code"},
+            "durationMs": 1
+        }))
+        .expect("broken install");
+        assert!(broken_install.is_broken_install());
+        assert_eq!(broken_install.shadowed_broken_count(), 0);
+        assert!(!broken_install.is_provider_ready());
+
+        let shadowed = SetupCheck {
+            installed: true,
+            state: SetupCheckState::Ok,
+            logged_in: Some(true),
+            ..broken_install.clone()
+        };
+        assert!(!shadowed.is_broken_install());
+        assert_eq!(shadowed.shadowed_broken_count(), 1);
+
+        let missing = SetupCheck {
+            broken: Vec::new(),
+            state: SetupCheckState::Missing,
+            ..broken_install
+        };
+        assert!(!missing.is_broken_install());
+        assert_eq!(missing.shadowed_broken_count(), 0);
     }
 
     #[test]

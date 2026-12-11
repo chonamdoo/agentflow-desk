@@ -210,6 +210,59 @@ describe("api schemas", () => {
     expect(RefreshModelsResponse.safeParse({}).success).toBe(false);
   });
 
+  it("parses §31 broken copies with closed codes and tolerates unknown or missing codes", () => {
+    const base = {
+      id: "claude",
+      label: "Claude Code",
+      state: "error",
+      installed: false,
+      version: null,
+      executablePath: null,
+      loggedIn: null,
+      authMethod: null,
+      account: null,
+      loginExpiresAt: null,
+      message: "Claude Code가 설치되어 있지만 깨졌습니다",
+      fix: { kind: "install", command: "npm install -g @anthropic-ai/claude-code" },
+      durationMs: 3,
+    };
+    const check = roundTrip(SetupCheck, {
+      ...base,
+      broken: [
+        {
+          path: "/bin/claude",
+          code: "dangling_link",
+          reason: "없는 파일을 가리킵니다",
+          target: "/lib/cli.js",
+        },
+        { path: "/usr/bin/claude", code: "not_executable", reason: "실행 권한이 없습니다" },
+        {
+          path: "C:\\npm\\claude.cmd",
+          code: "shim_target_missing",
+          reason: "없는 패키지 파일을 가리킵니다",
+          target: "C:\\npm\\node_modules\\cli.js",
+        },
+      ],
+    });
+    expect(check.broken?.map((b) => b.code)).toEqual([
+      "dangling_link",
+      "not_executable",
+      "shim_target_missing",
+    ]);
+    expect(check.broken?.[1]).not.toHaveProperty("target");
+    const lenient = SetupCheck.parse({
+      ...base,
+      broken: [
+        { path: "/a/claude", code: "future_code", reason: "r" },
+        { path: "/b/claude", reason: "r", target: null },
+      ],
+    });
+    expect(lenient.broken?.[0]?.code).toBe("unknown");
+    expect(lenient.broken?.[1]?.code).toBeUndefined();
+    expect(lenient.broken?.[1]?.target).toBeNull();
+    expect(SetupCheck.parse(base).broken).toBeUndefined();
+  });
+
   it("round-trips Cursor's setup check and sign-in command", () => {
     expect(SetupToolId.options).toContain("cursor");
     const check = roundTrip(SetupCheck, {

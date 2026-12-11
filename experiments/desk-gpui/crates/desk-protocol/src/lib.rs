@@ -333,9 +333,9 @@ pub use settings_ext::{
     is_valid_http_endpoint_host, validate_network_password, validate_secret_key,
 };
 pub use setup::{
-    BrokenExecutable, SetupCheck, SetupCheckState, SetupCommand, SetupCompleteResponse,
-    SetupLoginCommandResponse, SetupSettings, SetupStatusResponse, SetupWarning,
-    is_setup_completed_in_settings,
+    BrokenExecutable, BrokenExecutableCode, SetupCheck, SetupCheckState, SetupCommand,
+    SetupCompleteResponse, SetupLoginCommandResponse, SetupSettings, SetupStatusResponse,
+    SetupWarning, is_setup_completed_in_settings,
 };
 pub use state::{AppliedEvent, ConnectionState, DeskState, apply_domain_event, sort_projects};
 pub use tool_search::{

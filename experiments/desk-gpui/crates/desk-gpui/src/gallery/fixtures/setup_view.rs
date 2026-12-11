@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use desk_protocol::{
-    ProviderDescriptorDto, ProviderRegistry, SetupCheck, SetupCheckState, SetupCommand,
-    SetupStatusResponse, SetupWarning,
+    BrokenExecutable, BrokenExecutableCode, ProviderDescriptorDto, ProviderRegistry, SetupCheck,
+    SetupCheckState, SetupCommand, SetupStatusResponse, SetupWarning,
 };
 use gpui::{IntoElement, ScrollHandle};
 
@@ -19,7 +19,60 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(SetupView, SOURCES;
     "loading", Busy, loading, || sv(&["확인 중…", "설치된 CLI 상태를 확인하고 있습니다. 지금 건너뛰고 나중에 설정해도 됩니다."]), None;
     "error", Blocked, error, || sv(&["다시 확인", "CLI 상태 점검에 실패했습니다."]), None;
     "long-text", LongText, long_text, || sv(&["다시 확인", "매우긴커스텀도구이름-사내인증게이트웨이CLI-01"]), None;
+    "broken-install", Blocked, broken_install, || sv(&["깨진 설치", "터미널에서 설치", "[끊긴 링크] /Users/dev/.npm-global/bin/claude — 없는 파일을 가리킵니다 (/Users/dev/.npm-global/bin/../lib/node_modules/@anthropic-ai/claude-code/cli.js)", "준비 완료 · PATH 앞쪽에서 찾은 깨진 사본 1개를 건너뛰었습니다", "[실행 권한 없음] /opt/homebrew/bin/codex — 실행 권한이 없습니다"]), None;
 );
+
+fn broken_install(fx: &mut FixtureCx) -> GalleryView {
+    let mut claude = check(
+        "claude",
+        "Claude Code",
+        SetupCheckState::Error,
+        false,
+        None,
+        "Claude Code가 설치되어 있지만 깨졌습니다: `/Users/dev/.npm-global/bin/claude` 없는 파일을 가리킵니다. 다시 설치하거나 남은 shim을 지우세요",
+    );
+    claude.broken = vec![BrokenExecutable {
+        path: "/Users/dev/.npm-global/bin/claude".into(),
+        code: Some(BrokenExecutableCode::DanglingLink),
+        reason: "없는 파일을 가리킵니다".into(),
+        target: Some(
+            "/Users/dev/.npm-global/bin/../lib/node_modules/@anthropic-ai/claude-code/cli.js"
+                .into(),
+        ),
+    }];
+    claude.fix = Some(SetupCommand {
+        kind: "install".into(),
+        command: "npm install -g @anthropic-ai/claude-code".into(),
+        args: Vec::new(),
+        hint: None,
+        url: None,
+    });
+    let mut codex = check(
+        "codex",
+        "Codex CLI",
+        SetupCheckState::Ok,
+        true,
+        Some(true),
+        "준비 완료",
+    );
+    codex.broken = vec![BrokenExecutable {
+        path: "/opt/homebrew/bin/codex".into(),
+        code: Some(BrokenExecutableCode::NotExecutable),
+        reason: "실행 권한이 없습니다".into(),
+        target: None,
+    }];
+    let mut state = SetupViewState {
+        registry: sample_registry(),
+        status: Some(SetupStatusResponse {
+            checks: vec![claude, codex],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    state.expanded_details.insert("claude".into());
+    state.expanded_details.insert("codex".into());
+    view_from_state(fx, state)
+}
 
 fn typical(fx: &mut FixtureCx) -> GalleryView {
     let mut state = SetupViewState {

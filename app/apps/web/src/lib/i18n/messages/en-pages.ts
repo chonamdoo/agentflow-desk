@@ -358,6 +358,16 @@ export const enPages = {
   "setup.fix.upgrade": "Upgrade",
   "setup.fix.configure": "Set up",
   "setup.details": "Troubleshooting details",
+  "setup.brokenBadge": "Installed but broken",
+  "setup.brokenShadowed": "Broken copies skipped earlier on PATH: {count}",
+  "setup.brokenGuide":
+    "Reinstall it so the installer overwrites these files, or delete the leftover shims listed below. AgentFlow does not change them.",
+  "setup.brokenShadowedGuide":
+    "A working copy is in use. You can delete these leftover files so they do not shadow it later.",
+  "setup.brokenCode.dangling_link": "Dangling link",
+  "setup.brokenCode.not_executable": "Not executable",
+  "setup.brokenCode.shim_target_missing": "Shim target missing",
+  "setup.brokenCode.unknown": "Broken copy",
   "setup.readyToast": "{label} is ready",
   "setup.recheckError": "Couldn't re-check",
   "setup.loginCommandError": "Couldn't get the sign-in command",

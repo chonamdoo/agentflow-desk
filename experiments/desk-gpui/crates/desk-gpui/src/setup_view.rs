@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
-    ProviderRegistry, SetupCheck, SetupCheckState, SetupCommand, SetupStatusResponse,
+    BrokenExecutable, BrokenExecutableCode, ProviderRegistry, SetupCheck, SetupCheckState,
+    SetupCommand, SetupStatusResponse,
 };
 use gpui::{
     Div, FontWeight, Hsla, InteractiveElement, ParentElement, ScrollHandle, Styled, div,
@@ -152,6 +153,9 @@ pub fn setup_row_badge(
         }
         return ("○", "미확인", StatusTone::Idle);
     };
+    if c.is_broken_install() {
+        return ("✕", "깨진 설치", StatusTone::Failed);
+    }
     if c.login_deferred_to_session || login_deferred_to_session {
         if !c.installed {
             return ("○", "미설치", StatusTone::Idle);
@@ -215,12 +219,57 @@ pub fn resolve_tool_command(spec: &SetupToolSpec, check: Option<&SetupCheck>) ->
     (spec.default_login_command.clone(), use_login_api)
 }
 
+pub fn broken_code_label(code: Option<BrokenExecutableCode>) -> &'static str {
+    match code {
+        Some(BrokenExecutableCode::DanglingLink) => "끊긴 링크",
+        Some(BrokenExecutableCode::NotExecutable) => "실행 권한 없음",
+        Some(BrokenExecutableCode::ShimTargetMissing) => "shim 대상 없음",
+        Some(BrokenExecutableCode::Unknown) | None => "깨진 사본",
+    }
+}
+
+pub fn broken_copy_line(broken: &BrokenExecutable) -> String {
+    let label = broken_code_label(broken.code);
+    match &broken.target {
+        Some(target) => format!("[{label}] {} — {} ({})", broken.path, broken.reason, target),
+        None => format!("[{label}] {} — {}", broken.path, broken.reason),
+    }
+}
+
+pub fn broken_copies_guidance(check: &SetupCheck) -> Option<&'static str> {
+    if check.is_broken_install() {
+        return Some(
+            "다시 설치하면 설치 관리자가 이 파일을 덮어씁니다. 또는 아래 남은 shim을 직접 지우세요. 앱은 이 파일을 바꾸지 않습니다.",
+        );
+    }
+    if check.shadowed_broken_count() > 0 {
+        return Some(
+            "실행 가능한 사본을 쓰고 있습니다. 나중에 가리지 않도록 아래 남은 파일을 지워도 됩니다.",
+        );
+    }
+    None
+}
+
+pub fn setup_row_message(
+    spec: &SetupToolSpec,
+    check: Option<&SetupCheck>,
+    loading: bool,
+) -> String {
+    let message = resolve_tool_message(spec, check, loading);
+    match check.map(SetupCheck::shadowed_broken_count) {
+        Some(count) if count > 0 => {
+            format!("{message} · PATH 앞쪽에서 찾은 깨진 사본 {count}개를 건너뛰었습니다")
+        }
+        _ => message,
+    }
+}
+
 fn resolve_tool_message(spec: &SetupToolSpec, check: Option<&SetupCheck>, loading: bool) -> String {
     if loading && check.is_none() {
         return "설치 및 로그인 상태를 확인하고 있습니다.".to_string();
     }
-    let deferred = spec.login_deferred_to_session
-        || check.is_some_and(|c| c.login_deferred_to_session);
+    let deferred =
+        spec.login_deferred_to_session || check.is_some_and(|c| c.login_deferred_to_session);
     if let Some(c) = check {
         let trimmed = c.message.trim();
         if !trimmed.is_empty() {
@@ -230,7 +279,8 @@ fn resolve_tool_message(spec: &SetupToolSpec, check: Option<&SetupCheck>, loadin
             return "세션 시작 시 로그인 상태를 확인합니다.".to_string();
         }
         if !c.installed {
-            return "CLI가 설치되어 있지 않습니다. 설치 후 로그인 명령을 실행해 주세요.".to_string();
+            return "CLI가 설치되어 있지 않습니다. 설치 후 로그인 명령을 실행해 주세요."
+                .to_string();
         }
         if c.is_provider_ready() {
             return "바로 사용할 수 있습니다.".to_string();
@@ -289,7 +339,9 @@ pub fn build_terminal_shell_line(
             return Err(format!("올바르지 않은 환경 변수 이름입니다: {k}"));
         }
         if v.contains('\0') || v.contains('\n') || v.contains('\r') {
-            return Err(format!("환경 변수 값에 허용되지 않은 문자가 포함되어 있습니다: {k}"));
+            return Err(format!(
+                "환경 변수 값에 허용되지 않은 문자가 포함되어 있습니다: {k}"
+            ));
         }
         segments.push(format!("{k}={}", shell_single_quote(v)));
     }
@@ -380,7 +432,9 @@ where
                 .code()
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "알 수 없음".to_string());
-            Err(format!("Terminal.app을 열지 못했습니다 (종료 코드: {code})."))
+            Err(format!(
+                "Terminal.app을 열지 못했습니다 (종료 코드: {code})."
+            ))
         }
         Err(err) => {
             let _ = std::fs::remove_file(&script_path);
@@ -399,7 +453,10 @@ pub fn open_command_in_external_terminal(
     {
         let dir = std::env::temp_dir().join("agentflow-desk-terminal");
         launch_macos_terminal_script_with(&dir, &shell_line, |script| {
-            Command::new("open").args(["-a", "Terminal"]).arg(script).status()
+            Command::new("open")
+                .args(["-a", "Terminal"])
+                .arg(script)
+                .status()
         })
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -421,7 +478,10 @@ pub fn open_command_in_external_terminal(
                 return Ok(());
             }
         }
-        Err("외부 터미널을 찾지 못했습니다. 복사한 명령을 터미널에 붙여 넣어 실행해 주세요.".to_string())
+        Err(
+            "외부 터미널을 찾지 못했습니다. 복사한 명령을 터미널에 붙여 넣어 실행해 주세요."
+                .to_string(),
+        )
     }
     #[cfg(target_os = "windows")]
     {
@@ -522,12 +582,9 @@ fn render_setup_tool_row(
     on_action: impl Fn(SetupAction) + Clone + 'static,
     probe: Option<LayoutProbe>,
 ) -> Div {
-    let (badge_glyph, badge_label, badge_tone) = setup_row_badge(
-        spec.login_deferred_to_session,
-        check,
-        state.loading,
-    );
-    let message = resolve_tool_message(spec, check, state.loading);
+    let (badge_glyph, badge_label, badge_tone) =
+        setup_row_badge(spec.login_deferred_to_session, check, state.loading);
+    let message = setup_row_message(spec, check, state.loading);
     let (command, use_login_api) = resolve_tool_command(spec, check);
     let is_opening = state.opening_terminal_tool.as_deref() == Some(spec.id.as_str());
     let has_details = check.is_some_and(|c| c.detail.is_some() || !c.broken.is_empty());
@@ -535,10 +592,20 @@ fn render_setup_tool_row(
 
     let meta_chip = check.and_then(|c| {
         let mut parts: Vec<String> = Vec::new();
-        if let Some(account) = c.account.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(account) = c
+            .account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             parts.push(account.to_string());
         }
-        if let Some(ver) = c.version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(ver) = c
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             parts.push(ver.to_string());
         }
         if parts.is_empty() {
@@ -713,6 +780,8 @@ fn render_setup_tool_row(
                     ("setup-open-term", idx),
                     if is_opening {
                         "열고 있음…"
+                    } else if check.is_some_and(SetupCheck::is_broken_install) {
+                        "터미널에서 설치"
                     } else {
                         "터미널에서 열기"
                     },
@@ -746,7 +815,8 @@ fn render_setup_tool_row(
                     if let Some(msg) = children.get(1).copied() {
                         map.insert(message_key, msg);
                     }
-                    if show_details && let Some(details) = children.get(details_child_idx).copied() {
+                    if show_details && let Some(details) = children.get(details_child_idx).copied()
+                    {
                         map.insert(details_key, details);
                     }
                 }
@@ -815,11 +885,18 @@ fn render_setup_tool_row(
                         }
                     })
                 });
+            if let Some(guidance) = broken_copies_guidance(c) {
+                details_col = details_col.child(
+                    div()
+                        .w_full()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.text_secondary))
+                        .child(guidance),
+                );
+            }
             for broken in &c.broken {
-                let line = match &broken.target {
-                    Some(target) => format!("{} — {} ({})", broken.path, broken.reason, target),
-                    None => format!("{} — {}", broken.path, broken.reason),
-                };
+                let line = broken_copy_line(broken);
                 details_col = details_col.child(
                     div()
                         .w_full()
@@ -878,8 +955,7 @@ pub fn render_setup_body_observed(
     } else if let Some(label) = deferred_label {
         format!("{label} CLI가 감지되었습니다. 로그인 상태는 첫 세션 시작 시 확인합니다.")
     } else {
-        "준비된 프로바이더 0개 · 지금 로그인하거나 나중에 설정에서 다시 열 수 있습니다."
-            .to_string()
+        "준비된 프로바이더 0개 · 지금 로그인하거나 나중에 설정에서 다시 열 수 있습니다.".to_string()
     };
 
     let refresh_cb = on_action.clone();
@@ -1005,7 +1081,9 @@ pub fn render_setup_body_observed(
                     if has_err && let Some(err_b) = children.get(1).copied() {
                         map.insert("setup-error-banner", err_b);
                     }
-                    if has_notice && let Some(notice_b) = children.get(1 + usize::from(has_err)).copied() {
+                    if has_notice
+                        && let Some(notice_b) = children.get(1 + usize::from(has_err)).copied()
+                    {
                         map.insert("setup-notice-banner", notice_b);
                     }
                     if let Some(last) = children.last().copied() {
@@ -1074,10 +1152,7 @@ pub fn render_setup_body_observed(
         );
     } else {
         for (idx, spec) in specs.iter().enumerate() {
-            let check = state
-                .status
-                .as_ref()
-                .and_then(|s| s.check_by_id(&spec.id));
+            let check = state.status.as_ref().and_then(|s| s.check_by_id(&spec.id));
             list = list.child(render_setup_tool_row(
                 idx,
                 spec,
@@ -1277,40 +1352,121 @@ mod tests {
             setup: None,
             ready: false,
             checks: vec![
-                make_check("claude", SetupCheckState::Missing, true, Some(false), false, "로그인 필요"),
-                make_check("codex", SetupCheckState::Missing, false, None, false, "미설치"),
+                make_check(
+                    "claude",
+                    SetupCheckState::Missing,
+                    true,
+                    Some(false),
+                    false,
+                    "로그인 필요",
+                ),
+                make_check(
+                    "codex",
+                    SetupCheckState::Missing,
+                    false,
+                    None,
+                    false,
+                    "미설치",
+                ),
                 make_check("agy", SetupCheckState::Missing, false, None, true, "미설치"),
             ],
             warnings: Vec::new(),
         };
-        assert!(should_auto_enter_setup(&none_ready, &registry, false, false, false));
-        assert!(!should_auto_enter_setup(&none_ready, &registry, true, false, false));
-        assert!(!should_auto_enter_setup(&none_ready, &registry, false, true, false));
-        assert!(!should_auto_enter_setup(&none_ready, &registry, false, false, true));
+        assert!(should_auto_enter_setup(
+            &none_ready,
+            &registry,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_auto_enter_setup(
+            &none_ready,
+            &registry,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_auto_enter_setup(
+            &none_ready,
+            &registry,
+            false,
+            true,
+            false
+        ));
+        assert!(!should_auto_enter_setup(
+            &none_ready,
+            &registry,
+            false,
+            false,
+            true
+        ));
 
         let completed = SetupStatusResponse {
             setup_completed: true,
             ..none_ready.clone()
         };
-        assert!(!should_auto_enter_setup(&completed, &registry, false, false, false));
+        assert!(!should_auto_enter_setup(
+            &completed, &registry, false, false, false
+        ));
 
         let claude_ready = SetupStatusResponse {
             ready: true,
             checks: vec![
-                make_check("claude", SetupCheckState::Ok, true, Some(true), false, "준비됨"),
-                make_check("codex", SetupCheckState::Missing, false, None, false, "미설치"),
+                make_check(
+                    "claude",
+                    SetupCheckState::Ok,
+                    true,
+                    Some(true),
+                    false,
+                    "준비됨",
+                ),
+                make_check(
+                    "codex",
+                    SetupCheckState::Missing,
+                    false,
+                    None,
+                    false,
+                    "미설치",
+                ),
                 make_check("agy", SetupCheckState::Missing, false, None, true, "미설치"),
             ],
             ..none_ready.clone()
         };
-        assert!(!should_auto_enter_setup(&claude_ready, &registry, false, false, false));
+        assert!(!should_auto_enter_setup(
+            &claude_ready,
+            &registry,
+            false,
+            false,
+            false
+        ));
 
         let agy_installed_neutral = SetupStatusResponse {
             ready: true,
             checks: vec![
-                make_check("claude", SetupCheckState::Missing, false, None, false, "미설치"),
-                make_check("codex", SetupCheckState::Missing, false, None, false, "미설치"),
-                make_check("agy", SetupCheckState::Unknown, true, None, true, "세션 시작 시 확인"),
+                make_check(
+                    "claude",
+                    SetupCheckState::Missing,
+                    false,
+                    None,
+                    false,
+                    "미설치",
+                ),
+                make_check(
+                    "codex",
+                    SetupCheckState::Missing,
+                    false,
+                    None,
+                    false,
+                    "미설치",
+                ),
+                make_check(
+                    "agy",
+                    SetupCheckState::Unknown,
+                    true,
+                    None,
+                    true,
+                    "세션 시작 시 확인",
+                ),
             ],
             ..none_ready
         };
@@ -1337,19 +1493,39 @@ mod tests {
         assert_eq!(label, "세션 시작 시 확인");
         assert_eq!(tone, StatusTone::Idle);
 
-        let claude_ok = make_check("claude", SetupCheckState::Ok, true, Some(true), false, "준비됨");
+        let claude_ok = make_check(
+            "claude",
+            SetupCheckState::Ok,
+            true,
+            Some(true),
+            false,
+            "준비됨",
+        );
         assert_eq!(
             setup_row_badge(false, Some(&claude_ok), false).2,
             StatusTone::Done
         );
 
-        let codex_login =
-            make_check("codex", SetupCheckState::Missing, true, Some(false), false, "로그인 필요");
+        let codex_login = make_check(
+            "codex",
+            SetupCheckState::Missing,
+            true,
+            Some(false),
+            false,
+            "로그인 필요",
+        );
         let (_, label, tone) = setup_row_badge(false, Some(&codex_login), false);
         assert_eq!(label, "로그인 필요");
         assert_eq!(tone, StatusTone::Needs);
 
-        let missing = make_check("claude", SetupCheckState::Missing, false, None, false, "미설치");
+        let missing = make_check(
+            "claude",
+            SetupCheckState::Missing,
+            false,
+            None,
+            false,
+            "미설치",
+        );
         let (_, label, tone) = setup_row_badge(false, Some(&missing), false);
         assert_eq!(label, "미설치");
         assert_eq!(tone, StatusTone::Idle);
@@ -1358,7 +1534,10 @@ mod tests {
     #[test]
     fn terminal_shell_line_escapes_env_and_rejects_control_chars() {
         let mut env = BTreeMap::new();
-        env.insert("CLAUDE_CONFIG_DIR".to_string(), "/tmp/user's profile".to_string());
+        env.insert(
+            "CLAUDE_CONFIG_DIR".to_string(),
+            "/tmp/user's profile".to_string(),
+        );
         env.insert("AGY_HOME".to_string(), "/tmp/agy home".to_string());
         let line = build_terminal_shell_line("claude login", &env, Some("/tmp/my repo"))
             .expect("valid line");
@@ -1458,5 +1637,138 @@ mod tests {
         assert!(ok_res.is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broken_install_badge_lines_guidance_and_shadowed_notice_follow_contract_31() {
+        let registry = sample_registry();
+        let spec = SetupViewState {
+            registry: registry.clone(),
+            ..Default::default()
+        }
+        .setup_tool_specs()
+        .into_iter()
+        .find(|s| s.id == "claude")
+        .expect("claude spec");
+        let mut broken = make_check(
+            "claude",
+            SetupCheckState::Error,
+            false,
+            None,
+            false,
+            "Claude Code가 설치되어 있지만 깨졌습니다: `/fake/bin/claude` 없는 파일을 가리킵니다. 다시 설치하거나 남은 shim을 지우세요",
+        );
+        broken.executable_path = None;
+        broken.broken = vec![
+            BrokenExecutable {
+                path: "/fake/bin/claude".to_string(),
+                code: Some(BrokenExecutableCode::DanglingLink),
+                reason: "없는 파일을 가리킵니다".to_string(),
+                target: Some("/fake/bin/../lib/cli.js".to_string()),
+            },
+            BrokenExecutable {
+                path: "/fake/bin/claude.next".to_string(),
+                code: Some(BrokenExecutableCode::Unknown),
+                reason: "알 수 없음".to_string(),
+                target: None,
+            },
+        ];
+        broken.fix = Some(SetupCommand {
+            kind: "install".to_string(),
+            command: "npm install -g @anthropic-ai/claude-code".to_string(),
+            args: Vec::new(),
+            hint: None,
+            url: None,
+        });
+        assert_eq!(
+            setup_row_badge(false, Some(&broken), false),
+            ("✕", "깨진 설치", StatusTone::Failed)
+        );
+        assert_eq!(
+            setup_row_badge(true, Some(&broken), false),
+            ("✕", "깨진 설치", StatusTone::Failed)
+        );
+        let missing = make_check(
+            "claude",
+            SetupCheckState::Missing,
+            false,
+            None,
+            false,
+            "미설치",
+        );
+        assert_eq!(
+            setup_row_badge(false, Some(&missing), false),
+            ("○", "미설치", StatusTone::Idle)
+        );
+        assert_eq!(
+            broken_copy_line(&broken.broken[0]),
+            "[끊긴 링크] /fake/bin/claude — 없는 파일을 가리킵니다 (/fake/bin/../lib/cli.js)"
+        );
+        assert_eq!(
+            broken_copy_line(&broken.broken[1]),
+            "[깨진 사본] /fake/bin/claude.next — 알 수 없음"
+        );
+        assert!(
+            broken_copies_guidance(&broken)
+                .expect("broken guidance")
+                .contains("남은 shim을 직접 지우세요")
+        );
+        assert_eq!(broken_copies_guidance(&missing), None);
+        let message = setup_row_message(&spec, Some(&broken), false);
+        assert!(message.contains("`/fake/bin/claude` 없는 파일을 가리킵니다"));
+        assert!(!message.contains("로그인"));
+        let (command, use_login_api) = resolve_tool_command(&spec, Some(&broken));
+        assert_eq!(command, "npm install -g @anthropic-ai/claude-code");
+        assert!(!use_login_api);
+
+        let mut shadowed = make_check(
+            "codex",
+            SetupCheckState::Ok,
+            true,
+            Some(true),
+            false,
+            "준비됨",
+        );
+        shadowed.broken = vec![BrokenExecutable {
+            path: "/early/bin/codex".to_string(),
+            code: Some(BrokenExecutableCode::NotExecutable),
+            reason: "실행 권한이 없습니다".to_string(),
+            target: None,
+        }];
+        assert_eq!(
+            setup_row_badge(false, Some(&shadowed), false),
+            ("✓", "준비됨", StatusTone::Done)
+        );
+        assert_eq!(
+            setup_row_message(&spec, Some(&shadowed), false),
+            "준비됨 · PATH 앞쪽에서 찾은 깨진 사본 1개를 건너뛰었습니다"
+        );
+        assert!(
+            broken_copies_guidance(&shadowed)
+                .expect("shadowed guidance")
+                .contains("실행 가능한 사본")
+        );
+        assert_eq!(
+            broken_copy_line(&shadowed.broken[0]),
+            "[실행 권한 없음] /early/bin/codex — 실행 권한이 없습니다"
+        );
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let state = SetupViewState {
+                registry: registry.clone(),
+                status: Some(SetupStatusResponse {
+                    checks: vec![broken.clone(), shadowed.clone()],
+                    ..Default::default()
+                }),
+                expanded_details: ["claude".to_string()].into_iter().collect(),
+                ..Default::default()
+            };
+            let _ = render_setup_body(
+                &state,
+                &ScrollHandle::new(),
+                ThemePalette::for_mode(mode),
+                |_| {},
+            );
+        }
     }
 }
