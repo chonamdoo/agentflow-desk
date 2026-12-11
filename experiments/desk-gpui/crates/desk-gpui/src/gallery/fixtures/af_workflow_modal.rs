@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use desk_protocol::{
@@ -7,6 +8,7 @@ use desk_protocol::{
 use gpui::{AppContext, IntoElement};
 
 use super::{gallery_entries, sv};
+use crate::features::workflows::af_workflow_codec::{AfStepModelOverride, AfWorkflowModelDefault};
 use crate::features::workflows::af_workflow_modal::{
     AfWorkflowModal, AfWorkflowModalCallbacks, AfWorkflowTab,
 };
@@ -19,8 +21,9 @@ const DENSE_YAML: &str = "id: custom-dense\nversion: 2\nentry: plan\nnodes:\n  p
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(AfWorkflowModal, SOURCES;
     "typical", Typical, typical, || sv(&["작업 흐름 편집", "기본 템플릿에서 복제:", "단계 구성", "Claude Sonnet 4.5"]), None;
-    "capability-hidden", Typical, capability_hidden, || sv(&["작업 흐름 편집", "기본 템플릿에서 복제:", "단계 구성", "!id:af-wf-model-default-card", "!id:af-step-model-section", "!id:af-review-panel", "!id:af-review-stage-summary"]), None;
-    "review-enabled", Typical, review_enabled, || sv(&["작업 흐름 편집", "기본 템플릿에서 복제:", "단계 구성", "id:af-wf-model-default-card", "id:af-step-model-section", "id:af-review-panel", "id:af-review-stage-summary"]), None;
+    "capability-hidden", Typical, capability_hidden, || sv(&["작업 흐름 편집", "기본 템플릿에서 복제:", "단계 구성", "!id:af-wf-model-default-card", "!id:af-step-model-section", "!id:af-review-panel", "!id:af-review-stage-summary", "기본 1단계", "custom-dense ✓", "!text:기본 1단계 · Claude · Claude Sonnet 4.5", "!text:custom-dense ✓ · Claude · Claude Sonnet 4.5", "!text:기본값 · Claude · Claude Sonnet 4.5", "!text:개별 · Claude · Claude Sonnet 4.5 · 높음"]), None;
+    "review-enabled", Typical, review_enabled, || sv(&["작업 흐름 편집", "기본 템플릿에서 복제:", "단계 구성", "id:af-wf-model-default-card", "id:af-step-model-section", "id:af-review-panel", "id:af-review-stage-summary", "기본 1단계 · Claude · Claude Sonnet 4.5", "custom-dense ✓ · Claude · Claude Sonnet 4.5", "기본값 · Claude · Claude Sonnet 4.5", "개별 · Claude · Claude Sonnet 4.5 · 높음"]), None;
+    "stage-model-unsaved", Typical, stage_model_unsaved, || sv(&["작업 흐름 편집", "단계 구성", "저장 전 · 개별 · Claude · Claude Sonnet 4.5", "저장 전 · 기본값 · Claude · Claude Sonnet 4.5 · 중간", "개별 · Claude · Claude Sonnet 4.5 · 높음"]), None;
     "loading", Empty, loading, || sv(&["작업 흐름 편집", "불러오는 중…", "아직 저장된 사용자 정의 흐름이 없습니다. 위에서 기본 템플릿을 복제해 시작하세요."]), None;
     "edit-dense", Dense, edit_dense, || sv(&["작업 흐름 편집", "1. plan", "2. build", "3. review", "4. done"]), None;
     "yaml-raw", Typical, yaml_raw, || sv(&["작업 흐름 편집", "YAML 원문", "편집 가능"]), None;
@@ -87,6 +90,49 @@ fn list_response(supports_custom: bool, has_live: bool) -> AfCompositionListResp
     }
 }
 
+fn stage_model_defaults() -> HashMap<String, AfWorkflowModelDefault> {
+    let sonnet = || Some("claude-sonnet-4-5".to_string());
+    let steps = HashMap::from([(
+        "build".to_string(),
+        AfStepModelOverride {
+            provider: Some("claude".into()),
+            model: sonnet(),
+            effort: Some("high".into()),
+        },
+    )]);
+    HashMap::from([
+        (
+            "core-stage1".to_string(),
+            AfWorkflowModelDefault {
+                provider: Some("claude".into()),
+                model: sonnet(),
+                effort: None,
+                steps: HashMap::new(),
+            },
+        ),
+        (
+            "custom-dense".to_string(),
+            AfWorkflowModelDefault {
+                provider: Some("claude".into()),
+                model: sonnet(),
+                effort: None,
+                steps,
+            },
+        ),
+    ])
+}
+
+fn stage_model_dense_item() -> AfCompositionItem {
+    let mut item = flow_item(
+        "custom-dense",
+        "다단계 검증 흐름",
+        AfCompositionSource::Custom,
+        DENSE_YAML,
+    );
+    item.rel_path = Some(".agent-flow/compositions/custom-dense.yaml".into());
+    item
+}
+
 fn typical(fx: &mut FixtureCx) -> GalleryView {
     modal_view(fx, |m| {
         m.state.apply_list_response(list_response(true, false));
@@ -98,12 +144,8 @@ fn capability_hidden(fx: &mut FixtureCx) -> GalleryView {
         m.state
             .set_capabilities(Some(super::adr35_section5_disabled_caps()));
         let mut resp = list_response(true, false);
-        resp.customs.push(flow_item(
-            "custom-dense",
-            "다단계 검증 흐름",
-            AfCompositionSource::Custom,
-            DENSE_YAML,
-        ));
+        resp.customs.push(stage_model_dense_item());
+        m.state.sync_workflow_defaults(stage_model_defaults());
         m.state.apply_list_response(resp);
         m.state.select_flow_by_key("custom-dense");
         m.state.selected_stage_idx = 2;
@@ -117,18 +159,27 @@ fn review_enabled(fx: &mut FixtureCx) -> GalleryView {
     modal_view(fx, |m| {
         m.state.set_capabilities(Some(super::all_available_caps()));
         let mut resp = list_response(true, false);
-        resp.customs.push(flow_item(
-            "custom-dense",
-            "다단계 검증 흐름",
-            AfCompositionSource::Custom,
-            DENSE_YAML,
-        ));
+        resp.customs.push(stage_model_dense_item());
+        m.state.sync_workflow_defaults(stage_model_defaults());
         m.state.apply_list_response(resp);
         m.state.select_flow_by_key("custom-dense");
         m.state.selected_stage_idx = 2;
         m.state
             .review
             .apply_status_result(Ok(super::sample_review_status()));
+    })
+}
+
+fn stage_model_unsaved(fx: &mut FixtureCx) -> GalleryView {
+    modal_view(fx, |m| {
+        let mut resp = list_response(true, false);
+        resp.customs.push(stage_model_dense_item());
+        m.state.sync_workflow_defaults(stage_model_defaults());
+        m.state.apply_list_response(resp);
+        m.state.select_flow_by_key("custom-dense");
+        m.state
+            .select_step_model("plan", Some("claude-sonnet-4-5".into()));
+        m.state.select_default_effort(Some("medium".into()));
     })
 }
 

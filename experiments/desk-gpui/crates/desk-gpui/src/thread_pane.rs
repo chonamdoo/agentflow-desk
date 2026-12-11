@@ -9046,9 +9046,11 @@ pub(crate) fn build_thread_working_card_data(
                 push_compact_working_step(&mut steps, step);
             }
             ThreadRoleKind::Error => {
-                let reason = compact_single_line(item.body.trim(), 96);
-                turn_error = Some(reason);
-                if !matches!(item.badge.as_str(), "훅 실패" | "훅 차단") {
+                let is_hook_error = matches!(item.badge.as_str(), "훅 실패" | "훅 차단");
+                if !is_hook_error || turn_error.is_none() {
+                    turn_error = Some(compact_single_line(item.body.trim(), 96));
+                }
+                if !is_hook_error {
                     turn_error_code = item
                         .meta
                         .as_deref()
@@ -12446,5 +12448,51 @@ mod tests {
             note.lead.as_deref(),
             Some("프로바이더 로그인이 만료되었습니다.")
         );
+        assert!(note.body.contains("(unauthorized)"));
+        assert!(!note.body.contains("post-turn hook failed"));
+    }
+
+    #[test]
+    fn working_card_keeps_hook_failure_reason_when_it_is_the_only_turn_error() {
+        let now = Instant::now();
+        let items = vec![
+            ThreadItemView {
+                id: "u1".to_string(),
+                badge: "나".to_string(),
+                role_kind: ThreadRoleKind::User,
+                body: "hello".to_string(),
+                meta: None,
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+            ThreadItemView {
+                id: "h1".to_string(),
+                badge: "훅 차단".to_string(),
+                role_kind: ThreadRoleKind::Error,
+                body: "pre-turn hook blocked".to_string(),
+                meta: Some("auth_required".to_string()),
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+        ];
+        let card = build_thread_working_card_data(
+            "sess-hook-only",
+            "idle",
+            false,
+            &items,
+            None,
+            Some(now),
+            Some(now),
+            Some(1200),
+            false,
+            false,
+            now + Duration::from_secs(2),
+        )
+        .expect("failed hook-only turn builds working card");
+        let note = card.note.expect("failed note present");
+        assert_eq!(note.lead.as_deref(), Some("명령이 실패했습니다."));
+        assert!(note.body.contains("pre-turn hook blocked"));
     }
 }

@@ -6883,7 +6883,27 @@ impl BackendController {
         });
     }
 
-    pub fn load_af_review_status(&self, connection: u64, project_id: String, refresh: bool) {
+    pub fn open_af_review_status(
+        &self,
+        capabilities: Option<&desk_protocol::Capabilities>,
+        connection: u64,
+        project_id: String,
+    ) -> bool {
+        if !desk_protocol::is_capability_available(
+            capabilities,
+            desk_protocol::CapabilityId::AfParallelReview,
+        ) {
+            return false;
+        }
+        self.load_af_review_status(connection, project_id, false);
+        true
+    }
+
+    pub fn refresh_af_review_status(&self, connection: u64, project_id: String) {
+        self.load_af_review_status(connection, project_id, true);
+    }
+
+    fn load_af_review_status(&self, connection: u64, project_id: String, refresh: bool) {
         let Some(client) = self.client_for_view(connection) else {
             let _ = self.ui_tx.try_send(BackendMsg::AfReviewStatusLoaded {
                 connection,
@@ -10938,6 +10958,50 @@ mod tests {
             assert!(message.from_previous_quota_connection(4));
             assert!(!message.from_previous_quota_connection(3));
         }
+    }
+
+    #[test]
+    fn open_af_review_status_dispatches_only_when_parallel_review_capability_available() {
+        use desk_protocol::{
+            CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState,
+            CapabilityUnavailableReason,
+        };
+        use std::collections::BTreeMap;
+
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        );
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(runtime, tx);
+        let connection = backend.connection_generation();
+        let with_parallel_review = |state: CapabilityState| Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([(CapabilityId::AfParallelReview.id().to_string(), state)]),
+        };
+        let disabled = with_parallel_review(CapabilityState::Unavailable {
+            reason: CapabilityUnavailableReason::Disabled,
+        });
+        let enabled = with_parallel_review(CapabilityState::Available);
+
+        assert!(!backend.open_af_review_status(None, connection, "p-none".into()));
+        assert!(!backend.open_af_review_status(Some(&disabled), connection, "p-off".into()));
+        assert!(rx.try_recv().is_err());
+
+        assert!(backend.open_af_review_status(Some(&enabled), connection, "p-on".into()));
+        match rx.try_recv() {
+            Ok(BackendMsg::AfReviewStatusLoaded {
+                connection: got_connection,
+                project_id,
+                result: Err(_),
+            }) => {
+                assert_eq!(got_connection, connection);
+                assert_eq!(project_id, "p-on");
+            }
+            _ => panic!("enabled parallel review must dispatch a review status load"),
+        }
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

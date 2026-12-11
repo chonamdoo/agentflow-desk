@@ -488,6 +488,7 @@ pub fn clamp_af_effort_for_model(
     provider_id: &str,
     model_id: Option<&str>,
     requested_effort: Option<&str>,
+    allow_effort_max: bool,
 ) -> Option<String> {
     let target = model_id.map(str::trim).filter(|s| !s.is_empty())?;
     let req = requested_effort.map(str::trim).filter(|s| !s.is_empty())?;
@@ -504,7 +505,9 @@ pub fn clamp_af_effort_for_model(
     if matched.efforts.iter().any(|e| e == req) {
         return Some(req.to_string());
     }
+    let selectable = |e: &str| allow_effort_max || e != "max";
     if let Some(def) = matched.default_effort.as_deref()
+        && selectable(def)
         && matched.efforts.iter().any(|e| e == def)
     {
         return Some(def.to_string());
@@ -512,7 +515,7 @@ pub fn clamp_af_effort_for_model(
     if matched.efforts.iter().any(|e| e == "medium") {
         return Some("medium".to_string());
     }
-    matched.efforts.first().cloned()
+    matched.efforts.iter().find(|e| selectable(e)).cloned()
 }
 
 pub const BUILTIN_TEMPLATE_CORE_STAGE1: &str = r#"id: core-stage1
@@ -1810,6 +1813,61 @@ fn format_yaml_scalar(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn effort_fallback_providers(
+        efforts: &[&str],
+        default_effort: Option<&str>,
+    ) -> Vec<PickerProvider> {
+        vec![PickerProvider {
+            id: "claude".into(),
+            display_name: "Claude".into(),
+            supports_effort: true,
+            discovery_status: None,
+            discovery_error: None,
+            models: vec![PickerModelOption {
+                id: "sonnet".into(),
+                label: "Sonnet".into(),
+                resolved_id: None,
+                description: None,
+                efforts: efforts.iter().map(|e| e.to_string()).collect(),
+                default_effort: default_effort.map(str::to_string),
+                is_default: false,
+            }],
+        }]
+    }
+
+    #[test]
+    fn clamp_af_effort_fallback_excludes_max_when_effort_max_disabled() {
+        let registry = ProviderRegistry::new(Vec::new());
+        let clamp = |providers: &[PickerProvider], requested: &str, allow_max: bool| {
+            clamp_af_effort_for_model(
+                &registry,
+                providers,
+                "claude",
+                Some("sonnet"),
+                Some(requested),
+                allow_max,
+            )
+        };
+
+        let default_max = effort_fallback_providers(&["low", "high", "max"], Some("max"));
+        assert_eq!(clamp(&default_max, "xhigh", false).as_deref(), Some("low"));
+        assert_eq!(clamp(&default_max, "xhigh", true).as_deref(), Some("max"));
+
+        let max_first = effort_fallback_providers(&["max", "high"], None);
+        assert_eq!(clamp(&max_first, "low", false).as_deref(), Some("high"));
+        assert_eq!(clamp(&max_first, "low", true).as_deref(), Some("max"));
+
+        let only_max = effort_fallback_providers(&["max"], Some("max"));
+        assert_eq!(clamp(&only_max, "low", false), None);
+        assert_eq!(clamp(&only_max, "low", true).as_deref(), Some("max"));
+
+        let with_medium = effort_fallback_providers(&["medium", "max"], Some("max"));
+        assert_eq!(clamp(&with_medium, "low", false).as_deref(), Some("medium"));
+
+        assert_eq!(clamp(&default_max, "max", false).as_deref(), Some("max"));
+        assert_eq!(clamp(&default_max, "high", false).as_deref(), Some("high"));
+    }
 
     #[test]
     fn parses_and_round_trips_builtin_v2_yaml_templates() {
