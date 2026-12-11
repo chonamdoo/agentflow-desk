@@ -272,11 +272,11 @@ if [ "$VERB" = "--project" ]; then
   VERB="${{3:-unknown}}"
 fi
 if [ "$VERB" = "state-root" ]; then
-  env > "$CAPTURE_DIR/state-root-env.txt"
+  env > "$CAPTURE_DIR/state-root-env.$$" && mv -f "$CAPTURE_DIR/state-root-env.$$" "$CAPTURE_DIR/state-root-env.txt"
   printf '{{"resolved":"%s"}}\n' "{state_root}"
   exit 0
 fi
-env > "$CAPTURE_DIR/${{VERB}}-env.txt"
+env > "$CAPTURE_DIR/${{VERB}}-env.$$" && mv -f "$CAPTURE_DIR/${{VERB}}-env.$$" "$CAPTURE_DIR/${{VERB}}-env.txt"
 if [ "$VERB" = "host" ]; then
   printf '0190a1b2-c3d4-7e5f-8a9b-00000000f00d\n'
   exit 0
@@ -1054,11 +1054,11 @@ set -u
 CAPTURE_DIR="{capture_dir}"
 VERB="${{1:-unknown}}"
 if [ "$VERB" = "state-root" ]; then
-  env > "$CAPTURE_DIR/state-root-env.txt"
+  env > "$CAPTURE_DIR/state-root-env.$$" && mv -f "$CAPTURE_DIR/state-root-env.$$" "$CAPTURE_DIR/state-root-env.txt"
   printf '{{"resolved":"%s"}}\n' "{state_root}"
   exit 0
 fi
-env > "$CAPTURE_DIR/${{VERB}}-env.txt"
+env > "$CAPTURE_DIR/${{VERB}}-env.$$" && mv -f "$CAPTURE_DIR/${{VERB}}-env.$$" "$CAPTURE_DIR/${{VERB}}-env.txt"
 if [ "$VERB" = "host" ]; then
   printf '0190a1b2-c3d4-7e5f-8a9b-00000000f00d\n'
   exit 0
@@ -1391,11 +1391,11 @@ set -u
 CAPTURE_DIR="{capture_dir}"
 VERB="${{1:-unknown}}"
 if [ "$VERB" = "state-root" ]; then
-  env > "$CAPTURE_DIR/state-root-env.txt"
+  env > "$CAPTURE_DIR/state-root-env.$$" && mv -f "$CAPTURE_DIR/state-root-env.$$" "$CAPTURE_DIR/state-root-env.txt"
   printf '{{"resolved":"%s"}}\n' "{state_root}"
   exit 0
 fi
-env > "$CAPTURE_DIR/${{VERB}}-env.txt"
+env > "$CAPTURE_DIR/${{VERB}}-env.$$" && mv -f "$CAPTURE_DIR/${{VERB}}-env.$$" "$CAPTURE_DIR/${{VERB}}-env.txt"
 if [ "$VERB" = "status" ]; then
   printf '{{"schema":"af-board/1","state_root":"%s","global":{{"hold":null,"roles":[]}},"self":{{"version":"0.1.0"}},"projects":[]}}\n' "{state_root}"
   exit 0
