@@ -199,44 +199,6 @@ async fn spawn_server_subprocess(
     srv
 }
 
-fn write_recording_fake_codex(root: &Path) -> (PathBuf, PathBuf) {
-    let args_file = root.join("codex-argv.txt");
-    let script_path = root.join("bin/codex");
-    let script = format!(
-        r#"#!/bin/sh
-set -eu
-ARGS_FILE="{args_file}"
-: > "$ARGS_FILE.tmp"
-for arg in "$@"; do
-  printf '%s\n' "$arg" >> "$ARGS_FILE.tmp"
-done
-mv "$ARGS_FILE.tmp" "$ARGS_FILE"
-printf '{{"type":"thread.started","thread_id":"fake-codex-thread-1"}}\n'
-printf '{{"type":"item.completed","item":{{"type":"agent_message","text":"ok-from-fake-codex"}}}}\n'
-printf '{{"type":"turn.completed","usage":{{"input_tokens":120,"cached_input_tokens":0,"output_tokens":12}}}}\n'
-"#,
-        args_file = args_file.display()
-    );
-    write_executable(&script_path, &script);
-    (script_path, args_file)
-}
-
-async fn wait_for_args_file(path: &Path) -> Vec<String> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        if path.is_file() {
-            let content = fs::read_to_string(path).expect("read argv file");
-            return content.lines().map(ToString::to_string).collect();
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for recorded argv file {}",
-            path.display()
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-}
-
 #[tokio::test]
 async fn live_server_work_items_mcp_satisfies_triprovider_codemode_contract() {
     let root = unique_temp_dir("live-work-items");
@@ -721,31 +683,375 @@ fn class_a_six_disable_to_fail_mutation_proofs() {
     );
 }
 
-fn normalize_codex_turn_argv(argv: &[String], cwd: &Path) -> Vec<String> {
-    let cwd_str = cwd.to_str().unwrap_or_default();
-    argv.iter()
-        .map(|arg| {
-            let mut s = if cwd_str.is_empty() {
-                arg.clone()
-            } else {
-                arg.replace(cwd_str, "<CWD>")
-            };
-            if let Some(prefix_idx) = s.find("http://127.0.0.1:")
-                && let Some(slash_rel) = s[prefix_idx + "http://127.0.0.1:".len()..].find('/')
-            {
-                let start = prefix_idx + "http://127.0.0.1:".len();
-                let end = start + slash_rel;
-                s.replace_range(start..end, "<PORT>");
-            }
-            s
-        })
+const RECORDING_FAKE_PROVIDER_TEMPLATE: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+PROVIDER = __PROVIDER__
+RECORD = __RECORD__
+RESPONSES = __RESPONSES__
+
+def write_record(record):
+    tmp = RECORD + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(record, f)
+    os.replace(tmp, RECORD)
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+argv = sys.argv[1:]
+record = {"argv": argv, "stdin": [], "mcpConfigs": []}
+if PROVIDER == "agy":
+    with open(RESPONSES, "r", encoding="utf-8") as f:
+        responses = json.load(f)
+    for raw in sys.stdin:
+        line = raw.rstrip("\n")
+        if not line.strip():
+            continue
+        record["stdin"].append(line)
+        msg = json.loads(line)
+        method = msg.get("method")
+        req_id = msg.get("id")
+        if method is None or req_id is None:
+            continue
+        if method == "session/prompt":
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": msg["params"]["sessionId"],
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "ok-from-fake-agy"},
+                    },
+                },
+            })
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+            write_record(record)
+        elif method == "session/close":
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+            break
+        else:
+            emit({"jsonrpc": "2.0", "id": req_id, "result": responses.get(method, {})})
+    sys.exit(0)
+
+first = sys.stdin.readline()
+if first:
+    record["stdin"].append(first.rstrip("\n"))
+for idx, arg in enumerate(argv[:-1]):
+    if arg == "--mcp-config":
+        with open(argv[idx + 1], "r", encoding="utf-8") as f:
+            record["mcpConfigs"].append({"path": argv[idx + 1], "content": f.read()})
+write_record(record)
+if PROVIDER == "claude":
+    emit({"type": "result", "subtype": "success", "result": "ok-from-fake-claude"})
+else:
+    emit({"type": "thread.started", "thread_id": "fake-codex-thread-1"})
+    emit({"type": "item.completed", "item": {"type": "agent_message", "text": "ok-from-fake-codex"}})
+    emit({"type": "turn.completed", "usage": {"input_tokens": 120, "cached_input_tokens": 0, "output_tokens": 12}})
+"#;
+
+fn agy_probe_measurement() -> Value {
+    let evidence_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../docs/evidence/w7c-tier2-live/agy-probe-measurement.json");
+    let raw = fs::read_to_string(&evidence_path).expect("read agy probe measurement");
+    serde_json::from_str(&raw).expect("parse agy probe measurement")
+}
+
+fn agy_measured_acp_responses() -> Value {
+    let evidence = agy_probe_measurement();
+    let messages = evidence["acp_promptless"]["messages"]
+        .as_array()
+        .expect("measured acp messages");
+    let initialize = messages[0]["result"].clone();
+    assert_eq!(
+        initialize["agentCapabilities"]["mcpCapabilities"]["http"],
+        json!(true),
+        "measured agy agentCapabilities must advertise http MCP: {initialize}"
+    );
+    json!({
+        "initialize": initialize,
+        "session/new": messages[1]["result"].clone(),
+        "session/set_config_option": messages[2]["result"].clone(),
+    })
+}
+
+fn write_recording_fake_provider(root: &Path, provider: &str) -> (PathBuf, PathBuf) {
+    let record_path = root.join(format!("{provider}-record.json"));
+    let responses_path = root.join("agy-acp-responses.json");
+    if provider == "agy" {
+        fs::write(
+            &responses_path,
+            serde_json::to_vec(&agy_measured_acp_responses()).expect("encode agy responses"),
+        )
+        .expect("write agy responses");
+    }
+    let encode = |s: &str| serde_json::to_string(s).expect("encode python literal");
+    let script = RECORDING_FAKE_PROVIDER_TEMPLATE
+        .replace("__PROVIDER__", &encode(provider))
+        .replace("__RECORD__", &encode(&record_path.display().to_string()))
+        .replace(
+            "__RESPONSES__",
+            &encode(&responses_path.display().to_string()),
+        );
+    let script_path = root.join(format!("bin/{provider}"));
+    write_executable(&script_path, &script);
+    (script_path, record_path)
+}
+
+async fn wait_for_record_file(path: &Path) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if path.is_file() {
+            let content = fs::read_to_string(path).expect("read provider record");
+            return serde_json::from_str(&content).expect("parse provider record");
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for recorded provider payload {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+const WORK_ITEMS_MCP_SERVER: &str = "afdesk_work_items";
+const CODE_MODE_ARGS: [&str; 3] = ["--no-daemon", "code_mode", "code_mode_only"];
+
+#[derive(Debug, PartialEq, Eq)]
+struct ProviderTurnPayload {
+    argv: Vec<String>,
+    stdin: Vec<String>,
+    mcp_configs: Vec<String>,
+}
+
+fn work_item_tool_names() -> [&'static str; 3] {
+    [
+        MCP_TOOL_WORK_ITEMS_LIST,
+        MCP_TOOL_WORK_ITEMS_UPSERT,
+        MCP_TOOL_WORK_ITEMS_TRANSITION,
+    ]
+}
+
+fn record_strings(record: &Value, key: &str) -> Vec<String> {
+    record[key]
+        .as_array()
+        .unwrap_or_else(|| panic!("record {key} array: {record}"))
+        .iter()
+        .map(|v| v.as_str().expect("record string").to_string())
         .collect()
 }
 
-async fn capture_codex_turn_argv(tag: &str, extra_env: &[(&str, Option<&str>)]) -> Vec<String> {
-    let root = unique_temp_dir(&format!("p5-unship-{tag}"));
-    let (fake_codex, args_file) = write_recording_fake_codex(&root);
-    let srv = spawn_server_subprocess(&root, Some(&fake_codex), extra_env).await;
+fn bearer_tokens(text: &str) -> Vec<String> {
+    text.match_indices("Bearer ")
+        .map(|(idx, marker)| {
+            text[idx + marker.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect::<String>()
+        })
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+fn normalize_provider_record(
+    record: &Value,
+    root: &Path,
+    port: u16,
+    session_id: &str,
+) -> ProviderTurnPayload {
+    let configs = record["mcpConfigs"].as_array().expect("record mcpConfigs");
+    let mut replacements: Vec<(String, String)> = configs
+        .iter()
+        .enumerate()
+        .map(|(idx, cfg)| {
+            (
+                cfg["path"].as_str().expect("mcp config path").to_string(),
+                format!("<MCP_CONFIG_{idx}>"),
+            )
+        })
+        .collect();
+    let canonical_root = fs::canonicalize(root).expect("canonicalize root");
+    replacements.push((canonical_root.display().to_string(), "<ROOT>".to_string()));
+    replacements.push((root.display().to_string(), "<ROOT>".to_string()));
+    replacements.push((format!("127.0.0.1:{port}"), "127.0.0.1:<PORT>".to_string()));
+    replacements.push((session_id.to_string(), "<SESSION_ID>".to_string()));
+    let raw = record.to_string();
+    for token in bearer_tokens(&raw) {
+        replacements.push((token, "<TOKEN>".to_string()));
+    }
+    let normalize = |text: &str| {
+        replacements
+            .iter()
+            .fold(text.to_string(), |acc, (from, to)| acc.replace(from, to))
+    };
+    ProviderTurnPayload {
+        argv: record_strings(record, "argv")
+            .iter()
+            .map(|a| normalize(a))
+            .collect(),
+        stdin: record_strings(record, "stdin")
+            .iter()
+            .map(|l| normalize(l))
+            .collect(),
+        mcp_configs: configs
+            .iter()
+            .map(|cfg| normalize(cfg["content"].as_str().expect("mcp config content")))
+            .collect(),
+    }
+}
+
+fn flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
+    argv.windows(2)
+        .find(|pair| pair[0] == flag)
+        .map(|pair| pair[1].as_str())
+}
+
+fn assert_claude_receives_work_items_mcp(tag: &str, record: &Value) {
+    let argv = record_strings(record, "argv");
+    assert!(
+        argv.iter().any(|a| a == "--strict-mcp-config"),
+        "{tag}: claude must run with --strict-mcp-config: {argv:?}"
+    );
+    let config_path = flag_value(&argv, "--mcp-config")
+        .unwrap_or_else(|| panic!("{tag}: claude must receive --mcp-config: {argv:?}"));
+    let config_entry = record["mcpConfigs"]
+        .as_array()
+        .expect("mcpConfigs")
+        .iter()
+        .find(|cfg| cfg["path"] == config_path)
+        .unwrap_or_else(|| panic!("{tag}: recorded config for {config_path}: {record}"));
+    let config: Value = serde_json::from_str(config_entry["content"].as_str().expect("content"))
+        .expect("parse claude mcp config");
+    let server = &config["mcpServers"][WORK_ITEMS_MCP_SERVER];
+    assert_eq!(server["type"], json!("http"), "{tag}: {config}");
+    assert!(
+        server["url"]
+            .as_str()
+            .is_some_and(|url| url.starts_with("http://127.0.0.1:") && url.ends_with("/mcp")),
+        "{tag}: claude work items MCP url: {config}"
+    );
+    assert!(
+        server["headers"]["Authorization"]
+            .as_str()
+            .is_some_and(|auth| auth.starts_with("Bearer ")),
+        "{tag}: claude work items MCP bearer header: {config}"
+    );
+    let allowed = flag_value(&argv, "--allowedTools")
+        .unwrap_or_else(|| panic!("{tag}: claude must receive --allowedTools: {argv:?}"));
+    for tool in work_item_tool_names() {
+        let qualified = format!("mcp__{WORK_ITEMS_MCP_SERVER}__{}", tool.replace('.', "_"));
+        assert!(
+            allowed.split(',').any(|entry| entry == qualified),
+            "{tag}: claude --allowedTools must include {qualified}: {allowed}"
+        );
+    }
+}
+
+fn assert_codex_receives_work_items_mcp(tag: &str, record: &Value) {
+    let argv = record_strings(record, "argv");
+    let url_key = format!("mcp_servers.{WORK_ITEMS_MCP_SERVER}.url=");
+    assert!(
+        argv.iter().any(|a| a.starts_with(&url_key)),
+        "{tag}: codex must receive {url_key}: {argv:?}"
+    );
+    let tools_key = format!("mcp_servers.{WORK_ITEMS_MCP_SERVER}.enabled_tools=");
+    let enabled = argv
+        .iter()
+        .find(|a| a.starts_with(&tools_key))
+        .unwrap_or_else(|| panic!("{tag}: codex must receive {tools_key}: {argv:?}"));
+    for tool in work_item_tool_names() {
+        assert!(
+            enabled.contains(&format!("\"{tool}\"")),
+            "{tag}: codex enabled_tools must include {tool}: {enabled}"
+        );
+    }
+}
+
+fn acp_requests(record: &Value) -> Vec<Value> {
+    record_strings(record, "stdin")
+        .iter()
+        .map(|line| serde_json::from_str(line).expect("parse acp line"))
+        .collect()
+}
+
+fn assert_agy_receives_work_items_mcp(tag: &str, record: &Value) {
+    let requests = acp_requests(record);
+    let session_new = requests
+        .iter()
+        .find(|msg| msg["method"] == "session/new")
+        .unwrap_or_else(|| panic!("{tag}: agy must receive session/new: {record}"));
+    let servers = session_new["params"]["mcpServers"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{tag}: session/new mcpServers: {session_new}"));
+    let server = servers
+        .iter()
+        .find(|s| s["name"] == WORK_ITEMS_MCP_SERVER)
+        .unwrap_or_else(|| {
+            panic!("{tag}: agy must receive {WORK_ITEMS_MCP_SERVER}: {session_new}")
+        });
+    assert_eq!(server["type"], json!("http"), "{tag}: {server}");
+    assert!(
+        server["url"]
+            .as_str()
+            .is_some_and(|url| url.starts_with("http://127.0.0.1:") && url.ends_with("/mcp")),
+        "{tag}: agy work items MCP url: {server}"
+    );
+    assert!(
+        server["headers"]
+            .as_array()
+            .is_some_and(
+                |headers| headers.iter().any(|h| h["name"] == "Authorization"
+                    && h["value"]
+                        .as_str()
+                        .is_some_and(|v| v.starts_with("Bearer ")))
+            ),
+        "{tag}: agy work items MCP bearer header: {server}"
+    );
+    let eager = session_new["params"]["_meta"]["antigravity"]["eagerMcpServers"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{tag}: eagerMcpServers: {session_new}"));
+    assert!(
+        eager.iter().any(|name| name == WORK_ITEMS_MCP_SERVER),
+        "{tag}: agy eagerMcpServers must include {WORK_ITEMS_MCP_SERVER}: {session_new}"
+    );
+    assert!(
+        requests.iter().any(|msg| msg["method"] == "session/prompt"),
+        "{tag}: agy must receive session/prompt: {record}"
+    );
+}
+
+fn assert_no_code_mode_args(tag: &str, payload: &ProviderTurnPayload) {
+    for pair in payload.argv.windows(2) {
+        assert!(
+            !(pair[0] == "--enable" && pair[1].starts_with("code_mode")),
+            "{tag}: --enable code mode must never be injected: {:?}",
+            payload.argv
+        );
+    }
+    for arg in &payload.argv {
+        assert!(
+            !CODE_MODE_ARGS.contains(&arg.as_str()),
+            "{tag}: code mode argument {arg} must never be injected: {:?}",
+            payload.argv
+        );
+    }
+    for line in payload.stdin.iter().chain(&payload.mcp_configs) {
+        assert!(
+            !line.contains("code_mode") && !line.contains("--no-daemon"),
+            "{tag}: code mode must never reach the provider payload: {line}"
+        );
+    }
+}
+
+async fn capture_provider_turn(
+    provider: &str,
+    tag: &str,
+    extra_env: &[(&str, Option<&str>)],
+) -> ProviderTurnPayload {
+    let root = unique_temp_dir(&format!("p2-{provider}-{tag}"));
+    let (fake_provider, record_path) = write_recording_fake_provider(&root, provider);
+    let srv = spawn_server_subprocess(&root, Some(&fake_provider), extra_env).await;
 
     let (st_sess, sess) = http_req_with_bearer(
         srv.port,
@@ -753,15 +1059,19 @@ async fn capture_codex_turn_argv(tag: &str, extra_env: &[(&str, Option<&str>)]) 
         "/api/sessions",
         TEST_TOKEN,
         Some(json!({
-            "provider": "codex",
+            "provider": provider,
             "role": "worker",
             "cwd": root.to_str().expect("utf8 root"),
         })),
     )
     .await
-    .expect("create codex session");
-    assert_eq!(st_sess, StatusCode::CREATED, "{tag}: sess={sess}");
-    let sid = sess["sessionId"].as_str().expect("sid");
+    .expect("create provider session");
+    assert_eq!(
+        st_sess,
+        StatusCode::CREATED,
+        "{provider} {tag}: sess={sess}"
+    );
+    let sid = sess["sessionId"].as_str().expect("sid").to_string();
 
     let (st_msg, msg) = http_req_with_bearer(
         srv.port,
@@ -774,28 +1084,24 @@ async fn capture_codex_turn_argv(tag: &str, extra_env: &[(&str, Option<&str>)]) 
     .expect("send message");
     assert!(
         st_msg.is_success(),
-        "{tag}: send message failed: {st_msg} {msg}"
+        "{provider} {tag}: send message failed: {st_msg} {msg}"
     );
-    let argv = wait_for_args_file(&args_file).await;
-    assert!(
-        argv.iter()
-            .any(|a| a.starts_with("mcp_servers.afdesk_work_items.url=")),
-        "{tag}: expected afdesk_work_items MCP attachment: {argv:?}"
-    );
-    assert!(
-        !argv
-            .iter()
-            .any(|a| a == "--no-daemon" || a == "code_mode" || a == "code_mode_only"),
-        "{tag}: code mode arguments must never be injected: {argv:?}"
-    );
-    let normalized = normalize_codex_turn_argv(&argv, &root);
+    let record = wait_for_record_file(&record_path).await;
+    let label = format!("{provider} {tag}");
+    match provider {
+        "claude" => assert_claude_receives_work_items_mcp(&label, &record),
+        "codex" => assert_codex_receives_work_items_mcp(&label, &record),
+        "agy" => assert_agy_receives_work_items_mcp(&label, &record),
+        other => panic!("unsupported provider {other}"),
+    }
+    let normalized = normalize_provider_record(&record, &root, srv.port, &sid);
+    assert_no_code_mode_args(&label, &normalized);
     drop(srv);
     let _ = fs::remove_dir_all(&root);
     normalized
 }
 
-#[tokio::test]
-async fn codex_turn_argv_matches_baseline_regardless_of_removed_code_mode_env() {
+async fn assert_provider_payload_ignores_removed_code_mode_env(provider: &str) {
     let env_key = ["AFDESK", "CODEX", "CODE", "MODE"].join("_");
     let class_b_off_env = af_desk_server::mcp_schema_compat::CLASS_B_OFF_ENV;
     for class_b_off in [None, Some("1")] {
@@ -804,11 +1110,15 @@ async fn codex_turn_argv_matches_baseline_regardless_of_removed_code_mode_env() 
         } else {
             "b-on"
         };
-        let baseline =
-            capture_codex_turn_argv(&format!("{group}-unset"), &[(class_b_off_env, class_b_off)])
-                .await;
+        let baseline = capture_provider_turn(
+            provider,
+            &format!("{group}-unset"),
+            &[(class_b_off_env, class_b_off), (env_key.as_str(), None)],
+        )
+        .await;
         for env_val in ["code_mode", "code_mode_only"] {
-            let argv = capture_codex_turn_argv(
+            let payload = capture_provider_turn(
+                provider,
                 &format!("{group}-{env_val}"),
                 &[
                     (class_b_off_env, class_b_off),
@@ -817,9 +1127,37 @@ async fn codex_turn_argv_matches_baseline_regardless_of_removed_code_mode_env() 
             )
             .await;
             assert_eq!(
-                argv, baseline,
-                "{group}: codex argv with {env_key}={env_val} must equal the unset baseline"
+                payload, baseline,
+                "{provider} {group}: payload with {env_key}={env_val} must be byte-identical to the unset baseline"
             );
         }
     }
+}
+
+#[tokio::test]
+async fn claude_turn_argv_matches_baseline_regardless_of_removed_code_mode_env() {
+    assert_provider_payload_ignores_removed_code_mode_env("claude").await;
+}
+
+#[tokio::test]
+async fn codex_turn_argv_matches_baseline_regardless_of_removed_code_mode_env() {
+    assert_provider_payload_ignores_removed_code_mode_env("codex").await;
+}
+
+#[tokio::test]
+async fn agy_acp_payload_matches_baseline_regardless_of_removed_code_mode_env() {
+    assert_provider_payload_ignores_removed_code_mode_env("agy").await;
+}
+
+#[test]
+fn agy_fake_replays_measured_agent_capabilities() {
+    let evidence = agy_probe_measurement();
+    let measured = &evidence["acp_promptless"]["messages"][0]["result"]["agentCapabilities"];
+    let replayed = agy_measured_acp_responses();
+    assert_eq!(
+        &replayed["initialize"]["agentCapabilities"], measured,
+        "fake agy must replay the measured agentCapabilities verbatim"
+    );
+    assert_eq!(evidence["version"]["stdout"], json!("1.5.26\n"));
+    assert_eq!(measured["mcpCapabilities"]["http"], json!(true));
 }
