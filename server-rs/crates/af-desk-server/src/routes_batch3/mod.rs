@@ -1084,6 +1084,7 @@ pub async fn try_handle_batch3_with_headers(
         || trimmed.starts_with("/sessions/")
         || trimmed == "/inbox"
         || trimmed.starts_with("/inbox/")
+        || (trimmed.starts_with("/projects/") && trimmed.contains("/swarm/batches"))
         || trimmed.starts_with("/orchestration")
         || trimmed == "/conflicts"
         || trimmed.starts_with("/conflicts/"))

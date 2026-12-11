@@ -304,7 +304,6 @@
     "test_only_pub_fn:server-rs/crates/af-desk-server/src/providers/agy_model_discovery.rs::with_class_b_off",
     "test_only_pub_fn:server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs::build_seatbelt_profile",
     "test_only_pub_fn:server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs::is_agy_pm_sandbox_opted_in",
-    "test_only_pub_fn:server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs::is_supported",
     "test_only_pub_fn:server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs::wrap_std_command_with_support",
     "test_only_pub_fn:server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs::wrap_tokio_command",
     "test_only_pub_fn:server-rs/crates/af-desk-server/src/providers/agy_usage_probe.rs::for_test",

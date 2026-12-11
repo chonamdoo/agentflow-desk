@@ -172,6 +172,28 @@ fn adapter_extracts_real_edges_and_ignores_comments_strings_and_cfg_test() {
 }
 
 #[test]
+fn policy_fixture_blocks_each_host_module() {
+    let root = workspace_repo_root();
+    let config = load_repo_config(&root);
+    let rule = config
+        .rules
+        .iter()
+        .find(|rule| rule.id == "af-policy-pure-core")
+        .expect("policy rule");
+    let graph = run_rust_graph_adapter(&root, &root.join(&rule.fixtures.negative));
+    let fingerprints: BTreeSet<_> = evaluate_graph_rule(rule, &graph)
+        .into_iter()
+        .map(|violation| violation.fingerprint)
+        .collect();
+    for module in ["env", "fs", "io", "net", "process", "thread", "time"] {
+        assert!(
+            fingerprints.contains(&format!("layer_deny:af_policy->std::{module}")),
+            "{module}: {fingerprints:?}"
+        );
+    }
+}
+
+#[test]
 fn paired_fixtures_verify_and_disable_to_fail_catches_weakened_rules() {
     let repo_root = workspace_repo_root();
     let config = load_repo_config(&repo_root);

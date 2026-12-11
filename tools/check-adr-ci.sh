@@ -121,6 +121,7 @@ ARCH_LINT_PKG="af-arch-lint"
 DESK_TOOLS_PKG="af-desk-tools"
 JOURNEY_RUNNER_PKG="af-journey-runner"
 PROTOCOL_PKG="af-protocol"
+POLICY_PKG="af-policy"
 DESK_PROTOCOL_E2E_TEST_TARGETS=(bots_write_scope_real_server_e2e setup_broken_real_server_e2e)
 MODEL_MANIFEST_REL="design/model/Cargo.toml"
 MODEL_MANIFEST="$REPO_ROOT/$MODEL_MANIFEST_REL"
@@ -144,6 +145,7 @@ SERVER_TEST_TARGETS=(
   "policy_shadow_e2e"
   "policy_stop_enforce_e2e"
   "policy_provider_model_enforce_e2e"
+  "policy_api_e2e"
   "policy_autonomy_enforce_e2e"
   "policy_reject_and_protected_path_e2e"
   "qa_lease_evidence_session_approver_e2e"
@@ -183,6 +185,7 @@ G1_SERVER_PKGS=(
 STAGE10_CARGO_TEST_SPECS=(
   "$DESK_TOOLS_PKG|"
   "$JOURNEY_RUNNER_PKG|--lib --bins"
+  "$POLICY_PKG|"
   "$PROTOCOL_PKG|"
   "af-desk-db|--test pm_swarm_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs --test provider_allowlist_seed"
   "af-tamper-verdict|"

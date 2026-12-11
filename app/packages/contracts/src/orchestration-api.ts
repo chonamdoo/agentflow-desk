@@ -9,6 +9,35 @@ import { UserInput } from "./input";
 import { ConflictRecord, NoticeTarget } from "./orchestration";
 import { ConflictDecision } from "./work";
 
+export const ProposedSwarmBatches = z.object({
+  batches: z.array(
+    z.object({
+      batchId: Id,
+      planSha: z.string(),
+      state: z.literal("proposed"),
+      baseOid: z.string(),
+      slices: z.array(
+        z.object({
+          ref: z.string(),
+          task: z.string().min(1).optional(),
+          ownedPaths: z.array(z.string()),
+          provider: z.string(),
+          model: z.string(),
+          effort: z.string().nullable(),
+          acceptanceCommand: z.string(),
+        }),
+      ),
+    }),
+  ),
+});
+export type ProposedSwarmBatches = z.infer<typeof ProposedSwarmBatches>;
+
+export const SwarmBatchDecision = z.object({
+  slices: z.array(z.object({ sliceId: Id, state: z.string(), afRunId: z.string().nullable() })),
+  dispatchError: z.object({ code: z.string(), message: z.string() }).optional(),
+});
+export type SwarmBatchDecision = z.infer<typeof SwarmBatchDecision>;
+
 /** HTTP shapes for the orchestrator and PM chats, notices and conflicts (`/api/orchestration`). */
 
 /** `GET|POST /api/orchestration/orchestrator` and `.../projects/:id/pm`. */

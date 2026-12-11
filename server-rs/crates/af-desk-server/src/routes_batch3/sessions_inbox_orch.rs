@@ -113,7 +113,11 @@ fn session_turn_error_response(
             ctx.err(att_err.status, att_err.code, &att_err.message)
         }
         SessionTurnDispatchError::CapabilityUnavailable => {
-            crate::providers::agy_read_only_unavailable_response(ctx.csp_host, ctx.skip_csp)
+            crate::providers::agy_read_only_unavailable_response(
+                Some(ctx.data_dir),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
         }
     }
 }
@@ -131,7 +135,10 @@ pub(crate) fn session_violates_agy_read_only(
     session: &SessionRecord,
     provider_override: Option<&str>,
 ) -> bool {
-    if crate::providers::read_only_supported(crate::providers::SupportedProvider::Agy) {
+    if crate::providers::read_only_supported(
+        Some(data_dir),
+        crate::providers::SupportedProvider::Agy,
+    ) {
         return false;
     }
     let settings = af_desk_db::read_settings_json(data_dir);
@@ -149,6 +156,7 @@ pub(crate) fn session_violates_agy_read_only(
             permission.profile(),
             permission.policy(),
         ) || crate::providers::is_agy_read_only_session_input(
+            data_dir,
             effective_provider,
             &session.role,
             Some(enforced_autonomy.as_str()),
@@ -370,7 +378,7 @@ pub(crate) async fn deliver_user_message_to_session(
     .map_err(dispatch_error_pair)
 }
 
-fn dispatch_error_pair(err: SessionTurnDispatchError) -> (String, String) {
+pub(crate) fn dispatch_error_pair(err: SessionTurnDispatchError) -> (String, String) {
     match err {
         SessionTurnDispatchError::Db(DbError::Conflict { code, message })
         | SessionTurnDispatchError::Db(DbError::NotFound { code, message })
@@ -562,8 +570,8 @@ async fn dispatch_session_turn_action_locked(
                 .unwrap_or_default()
                 .to_string();
             let turn_wake = turn_grant.map(|grant| TurnWake {
+                user_turn_id: grant.user_turn_id(&turn_id).to_string(),
                 grant,
-                user_turn_id: turn_id.clone(),
             });
             Ok((
                 val,
@@ -707,6 +715,10 @@ fn ensure_role_session_with_enabled_provider(
         let (session, seq, archived) =
             db.ensure_role_session_with_archived(role, project_id, false, body)?;
         if is_write_request
+            && !crate::providers::read_only_supported(
+                Some(data_dir),
+                crate::providers::SupportedProvider::Agy,
+            )
             && crate::providers::SupportedProvider::from_id(&session.provider).ok()
                 == Some(crate::providers::SupportedProvider::Agy)
         {
@@ -716,7 +728,9 @@ fn ensure_role_session_with_enabled_provider(
     }
     let resolved =
         resolve_session_body_with_enabled_provider(db, data_dir, role, project_id, None, body)?;
-    if crate::providers::is_agy_read_only_resolved_session_body_with_default_role(&resolved, role) {
+    if crate::providers::is_agy_read_only_resolved_session_body_with_default_role(
+        data_dir, &resolved, role,
+    ) {
         return Err(agy_ro_conflict_err());
     }
     db.ensure_role_session_with_archived(role, project_id, force_new, &resolved)
@@ -1120,6 +1134,91 @@ pub async fn handle(
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let b1 = ctx.as_batch1();
+    if *method == Method::GET
+        && let ["", "projects", project, "swarm", "batches"] =
+            path.split('/').collect::<Vec<_>>().as_slice()
+    {
+        let id = project.to_string();
+        let result = run_db(ctx.db, move |db| {
+            db.proposed_pm_batches(&id)?.into_iter().map(|plan| {
+                let body:Value = serde_json::from_str(&plan.body_json)?;
+                Ok(json!({"batchId":plan.plan_id,"planSha":plan.plan_sha,"state":"proposed","baseOid":body["baseOid"],"slices":body["slices"]}))
+            }).collect::<Result<Vec<_>,DbError>>()
+        }).await;
+        return Some(match result {
+            Ok(batches) => json_response_opts(
+                StatusCode::OK,
+                &json!({"batches":batches}),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+    if *method == Method::POST
+        && let [
+            "",
+            "projects",
+            project,
+            "swarm",
+            "batches",
+            batch,
+            action @ ("approve" | "reject"),
+        ] = path.split('/').collect::<Vec<_>>().as_slice()
+    {
+        if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+            return Some(ctx.err(
+                StatusCode::FORBIDDEN,
+                "owner_required",
+                "Only a human owner can decide a batch",
+            ));
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct BatchDecision {
+            plan_sha: String,
+        }
+        let Ok(body) = serde_json::from_slice::<BatchDecision>(ctx.body) else {
+            return Some(ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Expected planSha",
+            ));
+        };
+        let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
+            Arc::clone(ctx.db),
+            Arc::clone(ctx.state),
+            Arc::clone(ctx.realtime),
+            ctx.data_dir.to_owned(),
+            project.to_string(),
+            None,
+        );
+        let batch_id = batch.to_string();
+        let approve = *action == "approve";
+        let decision =
+            tokio::spawn(
+                async move { backend.decide_batch(batch_id, body.plan_sha, approve).await },
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(crate::orchestration::pm_mcp::PmToolError::new(
+                    "db_error",
+                    "Batch decision task failed",
+                ))
+            });
+        return Some(match decision {
+            Ok(result) => json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp),
+            Err(err) => ctx.err(
+                match err.code.as_str() {
+                    "plan_not_found" => StatusCode::NOT_FOUND,
+                    "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
+                    _ => StatusCode::CONFLICT,
+                },
+                &err.code,
+                &err.message,
+            ),
+        });
+    }
     if path == "/sessions" && *method == Method::POST {
         let body = match ctx.parse_json_or_empty() {
             Ok(v) => v,
@@ -1245,6 +1344,7 @@ pub async fn handle(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if crate::providers::is_agy_read_only_session_input(
+                &data_dir,
                 req_provider_check,
                 role,
                 Some(enforced_autonomy.as_str()),
@@ -1270,6 +1370,7 @@ pub async fn handle(
                 if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
             {
                 return Some(crate::providers::agy_read_only_unavailable_response(
+                    Some(ctx.data_dir),
                     ctx.csp_host,
                     ctx.skip_csp,
                 ));
@@ -1612,6 +1713,7 @@ pub async fn handle(
                     )
                 };
                 if crate::providers::is_agy_read_only_session_input(
+                    &data_dir_patch,
                     &next_provider,
                     &next_role,
                     Some(&next_autonomy),
@@ -1632,7 +1734,11 @@ pub async fn handle(
                 Err(DbError::Conflict { code, .. })
                     if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
                 {
-                    crate::providers::agy_read_only_unavailable_response(ctx.csp_host, ctx.skip_csp)
+                    crate::providers::agy_read_only_unavailable_response(
+                        Some(ctx.data_dir),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
                 }
                 Err(err) => db_error_response(err, &b1),
             });
@@ -1802,6 +1908,7 @@ pub async fn handle(
                         if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
                     {
                         crate::providers::agy_read_only_unavailable_response(
+                            Some(ctx.data_dir),
                             ctx.csp_host,
                             ctx.skip_csp,
                         )
@@ -1899,6 +2006,7 @@ pub async fn handle(
                         .and_then(Value::as_bool)
                         .unwrap_or(source.plan_mode);
                     if crate::providers::is_agy_read_only_session_input(
+                        &data_dir,
                         &next_provider,
                         &next_role,
                         Some(&next_autonomy),
@@ -1920,6 +2028,7 @@ pub async fn handle(
                         if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
                     {
                         crate::providers::agy_read_only_unavailable_response(
+                            Some(ctx.data_dir),
                             ctx.csp_host,
                             ctx.skip_csp,
                         )
@@ -2449,6 +2558,7 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
             norm_provider
         };
         if crate::providers::is_agy_read_only_session_input(
+            &data_dir_side,
             &norm_provider,
             "agent",
             Some("read_only"),
@@ -2474,6 +2584,7 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
             if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
         {
             return crate::providers::agy_read_only_unavailable_response(
+                Some(ctx.data_dir),
                 ctx.csp_host,
                 ctx.skip_csp,
             );
@@ -2683,6 +2794,7 @@ async fn handle_queue(
                 if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
             {
                 return Some(crate::providers::agy_read_only_unavailable_response(
+                    Some(ctx.data_dir),
                     ctx.csp_host,
                     ctx.skip_csp,
                 ));
@@ -2915,7 +3027,11 @@ async fn handle_orchestration(
             Err(DbError::Conflict { code, .. })
                 if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
             {
-                crate::providers::agy_read_only_unavailable_response(ctx.csp_host, ctx.skip_csp)
+                crate::providers::agy_read_only_unavailable_response(
+                    Some(ctx.data_dir),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )
             }
             Err(err) => db_error_response(err, &b1),
         });
@@ -3025,7 +3141,11 @@ async fn handle_orchestration(
                 Err(DbError::Conflict { code, .. })
                     if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
                 {
-                    crate::providers::agy_read_only_unavailable_response(ctx.csp_host, ctx.skip_csp)
+                    crate::providers::agy_read_only_unavailable_response(
+                        Some(ctx.data_dir),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
                 }
                 Err(err) => db_error_response(err, &b1),
             });

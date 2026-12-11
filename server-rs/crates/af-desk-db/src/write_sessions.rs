@@ -2141,7 +2141,7 @@ impl DeskDb {
             with_write_tx(conn, |tx| {
                 let session = ensure_session_mutable(tx, &sid)?;
                 if !matches!(act.as_str(), "interrupt" | "stop" | "compact") {
-                    crate::pm_swarm::guard_role_turn_on_conn(tx, &session.role, role_guard)?;
+                    crate::pm_swarm::guard_role_turn_on_conn(tx, &sid, &session.role, role_guard)?;
                 }
                 let thread_id = payload
                     .get("threadId")

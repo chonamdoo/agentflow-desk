@@ -1103,7 +1103,7 @@ impl FleetProjector {
                         category,
                         project_id: state.project_id.clone(),
                         run_id: "_project".to_string(),
-                        summary,
+                        summary: af_redact::redact_sensitive_text_untruncated(&summary),
                         truncated: false,
                     };
                     keyed.insert(sort_key_for_row(&row), row);
@@ -1121,8 +1121,15 @@ impl FleetProjector {
                     let row = TriageRow {
                         category: item.category,
                         project_id: state.project_id.clone(),
-                        run_id: item.run_id.clone(),
-                        summary: item.summary.clone(),
+                        run_id: if item.run_id.len() > 128
+                            || af_redact::redact_sensitive_text_untruncated(&item.run_id)
+                                != item.run_id
+                        {
+                            format!("run-{}", short_sha256_hex(&item.run_id, 16))
+                        } else {
+                            item.run_id.clone()
+                        },
+                        summary: af_redact::redact_sensitive_text_untruncated(&item.summary),
                         truncated: false,
                     };
                     keyed.insert(sort_key_for_row(&row), row);

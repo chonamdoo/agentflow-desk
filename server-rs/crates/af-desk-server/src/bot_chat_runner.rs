@@ -949,6 +949,7 @@ pub struct BotTurnGate {
 }
 
 pub fn gate_bot_turn(
+    data_dir: Option<&Path>,
     bot: &Value,
     provider_id: Option<&str>,
     context: BotTurnContext,
@@ -963,7 +964,7 @@ pub fn gate_bot_turn(
         });
     let rejection = provider_id
         .and_then(|id| SupportedProvider::from_id(id).ok())
-        .and_then(|provider| crate::providers::bot_turn_rejection(provider, &turn));
+        .and_then(|provider| crate::providers::bot_turn_rejection(data_dir, provider, &turn));
     let blocked_by = rejection.as_ref().and_then(ProviderError::capability);
     BotTurnGate {
         turn,
@@ -1015,7 +1016,7 @@ fn bot_provider_rejection_for_bot(
         },
     };
     let cwd_kind = precheck_cwd_kind(db, bid, context, room_id)?;
-    Ok(gate_bot_turn(bot, Some(&provider_id), context, cwd_kind).rejection)
+    Ok(gate_bot_turn(db.data_dir(), bot, Some(&provider_id), context, cwd_kind).rejection)
 }
 
 pub fn bot_turn_provider_rejection(
@@ -2450,8 +2451,12 @@ impl BotCliTurn {
                         cwd_kind,
                     },
                 );
-                crate::providers::ensure_provider_supports_bot_turn(provider, &turn)
-                    .map_err(|err| CliTurnError::new(err.code(), err.message()))?;
+                crate::providers::ensure_provider_supports_bot_turn(
+                    Some(&runtime.data_dir),
+                    provider,
+                    &turn,
+                )
+                .map_err(|err| CliTurnError::new(err.code(), err.message()))?;
                 ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, spec.cwd)?
             }
             Err(_) => {
@@ -2970,7 +2975,11 @@ impl BotCliTurn {
             .clamp_bot_turn_with_policy(enforced_bot_autonomy, enforced_bot_ask);
         let effective_permission = turn.permission;
         if let Ok(provider) = SupportedProvider::from_id(&self.provider)
-            && let Err(err) = crate::providers::ensure_provider_supports_bot_turn(provider, &turn)
+            && let Err(err) = crate::providers::ensure_provider_supports_bot_turn(
+                Some(&cancel_ctx.runtime.data_dir),
+                provider,
+                &turn,
+            )
         {
             return Err((
                 CliTurnError::new(err.code(), err.message()),
@@ -3060,29 +3069,32 @@ impl BotCliTurn {
                         .with_section(&active.compact_index_section),
                     _ => pass.instructions.clone(),
                 };
-                let transport = match provider.try_launch(&TurnRequest {
-                    prompt: &effective_prompt,
-                    resume_token: pass.resume_token,
-                    model: effective_model,
-                    effort: self.effort.as_deref(),
-                    instructions: &effective_instructions,
-                    handoff_context: effective_context,
-                    permission: effective_permission,
-                    isolation: IsolationScope::Bot,
-                    account_env: &account_env,
-                    routing,
-                    readonly_mcp: session.as_ref().map(|item| item.attachment.clone()),
-                    session_work_items_mcp: None,
-                    skill_mcp: skill_mcp_session
-                        .as_ref()
-                        .map(|item| item.attachment.clone()),
-                    external_mcp: external_mcp_session
-                        .as_ref()
-                        .map(|item| item.attachment.clone()),
-                    attachments: launch_attachments,
-                    extra_readable_dirs: launch_extra_dirs,
-                    cwd: Some(self.cli.cwd.as_path()),
-                }) {
+                let transport = match provider.try_launch_in(
+                    Some(&cancel_ctx.runtime.data_dir),
+                    &TurnRequest {
+                        prompt: &effective_prompt,
+                        resume_token: pass.resume_token,
+                        model: effective_model,
+                        effort: self.effort.as_deref(),
+                        instructions: &effective_instructions,
+                        handoff_context: effective_context,
+                        permission: effective_permission,
+                        isolation: IsolationScope::Bot,
+                        account_env: &account_env,
+                        routing,
+                        readonly_mcp: session.as_ref().map(|item| item.attachment.clone()),
+                        session_work_items_mcp: None,
+                        skill_mcp: skill_mcp_session
+                            .as_ref()
+                            .map(|item| item.attachment.clone()),
+                        external_mcp: external_mcp_session
+                            .as_ref()
+                            .map(|item| item.attachment.clone()),
+                        attachments: launch_attachments,
+                        extra_readable_dirs: launch_extra_dirs,
+                        cwd: Some(self.cli.cwd.as_path()),
+                    },
+                ) {
                     Ok(t) => t.with_trace(&self.trace),
                     Err(err) => {
                         if let Some(mcp_session) = session {
@@ -4120,6 +4132,7 @@ impl SubagentPoolResolution {
     }
 
     fn candidate_supports_turn_context(
+        data_dir: Option<&Path>,
         bot: &Value,
         pass_context: BotTurnContext,
         cwd_kind: BotCwdKind,
@@ -4136,18 +4149,21 @@ impl SubagentPoolResolution {
                 cwd_kind,
             },
         );
-        crate::providers::ensure_provider_supports_bot_turn(provider, &turn).is_ok()
+        crate::providers::ensure_provider_supports_bot_turn(data_dir, provider, &turn).is_ok()
     }
 
     fn eligible_candidates_for_turn(
         &self,
+        data_dir: Option<&Path>,
         cursor: &FailoverCursor,
         bot: &Value,
         pass_context: BotTurnContext,
         cwd_kind: BotCwdKind,
     ) -> Vec<ResolvedSubagentSlot> {
         let mut out = self.eligible_candidates(cursor);
-        out.retain(|cand| Self::candidate_supports_turn_context(bot, pass_context, cwd_kind, cand));
+        out.retain(|cand| {
+            Self::candidate_supports_turn_context(data_dir, bot, pass_context, cwd_kind, cand)
+        });
         out
     }
 
@@ -5494,6 +5510,7 @@ async fn run_pass_with_failover_and_evidence(
         .and_then(|o| o.resets_at.as_deref())
         .or(primary_resets_at.as_deref());
     let candidates = pool.eligible_candidates_for_turn(
+        Some(&runtime.data_dir),
         &cursor,
         &turn.bot,
         req.pass_context,
@@ -5872,6 +5889,7 @@ async fn run_single_subagent_task(
                 let mut attempt_idx = 0usize;
                 let sub_cwd_kind = turn.origin.executed_cwd_kind(&cwd);
                 for candidate in pool.eligible_candidates_for_turn(
+                    Some(&runtime.data_dir),
                     &cursor,
                     &turn.bot,
                     BotTurnContext::Subagent,
@@ -6450,6 +6468,7 @@ async fn run_bot_passes(
             turn.origin.turn_context()
         };
         for candidate in pool.eligible_candidates_for_turn(
+            Some(&runtime.data_dir),
             &cursor,
             &turn.bot,
             proactive_pass_context,
@@ -8576,6 +8595,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         assert!(
             agy_pool
                 .eligible_candidates_for_turn(
+                    None,
                     &cursor,
                     &ww_bot,
                     BotTurnContext::Direct,
@@ -8590,7 +8610,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         ] {
             assert!(
                 agy_pool
-                    .eligible_candidates_for_turn(&cursor, &ww_bot, ctx, BotCwdKind::Isolated)
+                    .eligible_candidates_for_turn(None, &cursor, &ww_bot, ctx, BotCwdKind::Isolated)
                     .is_empty(),
                 "{ctx:?}"
             );
@@ -8598,6 +8618,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         assert!(
             agy_pool
                 .eligible_candidates_for_turn(
+                    None,
                     &cursor,
                     &ro_bot,
                     BotTurnContext::Direct,
@@ -8608,7 +8629,13 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         for kind in [BotCwdKind::RepoTree, BotCwdKind::Unverified] {
             assert!(
                 agy_pool
-                    .eligible_candidates_for_turn(&cursor, &ww_bot, BotTurnContext::Direct, kind)
+                    .eligible_candidates_for_turn(
+                        None,
+                        &cursor,
+                        &ww_bot,
+                        BotTurnContext::Direct,
+                        kind
+                    )
                     .is_empty(),
                 "{kind:?}"
             );
@@ -8634,6 +8661,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         assert_eq!(
             agy_same_pool
                 .eligible_candidates_for_turn(
+                    None,
                     &agy_cursor,
                     &ww_bot,
                     BotTurnContext::Direct,
@@ -8647,6 +8675,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         assert!(
             agy_same_pool
                 .eligible_candidates_for_turn(
+                    None,
                     &agy_cursor,
                     &ro_bot,
                     BotTurnContext::Direct,

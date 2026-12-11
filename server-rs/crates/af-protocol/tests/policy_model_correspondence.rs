@@ -258,6 +258,17 @@ mod canonical_model {
                     "model mismatch for {g:?}"
                 );
 
+                let mut locked = base_input.clone();
+                locked.target = PolicyModelTarget::ProviderWithoutReadOnly(model_in.clone());
+                for k in &corner_caps {
+                    locked.autonomy = to_autonomy_input(g, k);
+                    assert_eq!(
+                        project_decision(&af_protocol::policy::effective_policy(&locked)),
+                        super::effective_policy_for_host(&cfg, g, k, false),
+                        "host capability mismatch for {g:?} {k:?}"
+                    );
+                }
+
                 let is_allow_gate = super::stop_decision(&cfg, g).is_none()
                     && super::provider_decision(&cfg, g).is_ok()
                     && super::resolve_model(&cfg, g, Pair::Requested).is_ok()

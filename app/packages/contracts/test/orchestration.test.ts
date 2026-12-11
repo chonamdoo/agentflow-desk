@@ -12,6 +12,7 @@ import {
   Overview,
   PROVIDER_SWITCH_CODE,
   ProjectStatus,
+  ProposedSwarmBatches,
   ProviderCapabilities,
   ProviderSwitchData,
   RoleMessageRequest,
@@ -567,4 +568,23 @@ describe("session archive and worktree cleanup (§9)", () => {
     });
     expect(snap.turns[0]?.kind).toBe("work");
   });
+});
+
+it("preserves approved task text and reads older proposals missing the task", () => {
+  const slice = {
+    ref: "a",
+    ownedPaths: ["a.ts"],
+    provider: "codex",
+    model: "default",
+    effort: null,
+    acceptanceCommand: "pnpm test",
+  };
+  const proposal = {
+    batchId: "plan-1",
+    planSha: "sha",
+    state: "proposed",
+    baseOid: "base",
+    slices: [slice, { ...slice, ref: "b", task: "\uFEFFUpdate reports" }],
+  };
+  expect(ProposedSwarmBatches.parse({ batches: [proposal] }).batches).toEqual([proposal]);
 });

@@ -587,25 +587,28 @@ impl TextOnlyModelExecutor for HostTextOnlyModelExecutor {
                 );
             });
             let transport = provider
-                .try_launch(&TurnRequest {
-                    prompt: &request.user_prompt,
-                    resume_token: None,
-                    model: resolved_model.as_deref(),
-                    effort: None,
-                    instructions: &instructions,
-                    handoff_context: None,
-                    permission,
-                    isolation: IsolationScope::Bot,
-                    account_env: &acc_env,
-                    routing: None,
-                    readonly_mcp: None,
-                    session_work_items_mcp: None,
-                    skill_mcp: None,
-                    external_mcp: None,
-                    attachments: &[],
-                    extra_readable_dirs: &[],
-                    cwd: Some(&cli.cwd),
-                })
+                .try_launch_in(
+                    Some(&self.data_dir),
+                    &TurnRequest {
+                        prompt: &request.user_prompt,
+                        resume_token: None,
+                        model: resolved_model.as_deref(),
+                        effort: None,
+                        instructions: &instructions,
+                        handoff_context: None,
+                        permission,
+                        isolation: IsolationScope::Bot,
+                        account_env: &acc_env,
+                        routing: None,
+                        readonly_mcp: None,
+                        session_work_items_mcp: None,
+                        skill_mcp: None,
+                        external_mcp: None,
+                        attachments: &[],
+                        extra_readable_dirs: &[],
+                        cwd: Some(&cli.cwd),
+                    },
+                )
                 .map_err(|_| "capability_unavailable")?;
 
             let (acp_cancel_tx, acp_cancel_rx) = tokio::sync::oneshot::channel::<()>();

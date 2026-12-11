@@ -19,7 +19,7 @@
 - `delegation_output.txt`: `delegation_model`의 출력이다.
 - `src/bin/swarm_board_model.rs`: PM 중심 멀티 프로바이더 스웜 보드 모델이다. 하위 모델 셋(17a 보드·소유권·입장 `B1`–`B9`, 17b 전역 스케줄러 `G1`–`G5`·`FL-L1`, 17c 홈 1:1 결속 `R1`–`R5`), 변이 47개, 겹침 확인 1개다.
 - `swarm_board_output.txt`: `swarm_board_model`의 출력이다.
-- `src/bin/policy_model.rs`: 유효 정책 결정 함수 모델(모델 18, `ADR-0035`)이다. 정지·프로바이더 끄기·모델 해석·권한 축소를 한 함수로 합친 결정표를 입력 전수(75,497,566개)로 검사한다(성질 `P1`–`P10`, 변이 27개).
+- `src/bin/policy_model.rs`: 유효 정책 결정 함수 모델(모델 18, `ADR-0035`)이다. 정지·프로바이더 끄기·모델 해석·권한 축소를 한 함수로 합친 결정표를 입력 전수(75,497,566개)로 검사한다(성질 `P1`–`P10`, 변이 28개).
 - `policy_model`의 `P4`는 소유자가 프로바이더를 켜거나 계정 기본 모델을 변경할 때 허용 목록을 갱신하는 경로를 포함한다. `1c4f682e0`에서 `write.rs`의 `apply_settings_patch_on_conn`·`append_account_default_model_on_conn`, `projects_settings.rs`·`providers_secrets.rs`의 HTTP 경로, `policy_provider_model_enforce_e2e.rs`의 소유자·비소유자 시험을 대조했다.
 - `policy_output.txt`: `policy_model`의 출력이다.
 - `coverage.tsv`: 전체 13개 모델의 `sync_commit`, 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트 기록을 담는 기계 판독 커버리지 사이드카다.
@@ -355,6 +355,12 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin swarm_board_mo
 - 슬롯 배정(`SUBMITTING`)과 `af start` 사이의 estop: 모델은 estop 재확인을 슬롯 배정 걸음에서만 하고, `SUBMITTING`에서 `af start`까지 남는 시간 창에 켜진 estop은 보지 않는다. `af start` 직전 재확인과 `af` 7단계 hold 검사는 WP-S2 시험이 본다.
 - 17b의 `last_seq`는 세 프로젝트의 최근 입장 순서(순열 하나)로 줄였다. WP-S3 구현은 프로젝트별 단조 `last_admitted_seq[p]`를 쓴다. 동률 경합이 셋을 넘는 경우는 WP-S3 시험이 본다.
 - 17a의 AGY 읽기 잠금 판정은 턴이 돌지 않을 때만 바뀐다. 턴 도중 잠금을 잃는 경우는 WP-S5 시험이 본다.
+
+### #754 단계 ④ 승인과 홈 도구 검증
+
+`aee1ff13b`에서 `swarm_board_model`의 승인·출처·경로 임대 불변식을 검증했다. 설계에서 반례 0건, 변이 47개 중 47개를 검출했다. `decide_pm_batch`가 승인과 계획 소비를 한 트랜잭션에 기록한다. `dispatch_batch_slice`는 슬롯을 확보한 뒤 기존 `af start` 경로를 호출한다. `relay_to_existing_pm`은 원문과 대상 PM을 턴 기록에 결속한다. 같은 커밋에서 `session_failover_model`과 `policy_model`도 설계 반례 0건을 확인했다.
+
+`3fe2c8cd4`에서 슬라이스 작업 지시의 승인 해시 결속, 첫 시작 실패의 결과 반환, Home의 전역 보류 차단을 검증했다. `swarm_board_model`은 변이 47개를 모두 검출했다. 같은 구현을 덮는 `abort_model`, `gates_model`, `delegation_model`, `session_failover_model`, `policy_model`도 설계와 변이 검사를 통과했다.
 
 ## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)
 

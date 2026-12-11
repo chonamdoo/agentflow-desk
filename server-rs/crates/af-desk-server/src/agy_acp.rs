@@ -1979,9 +1979,12 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                 .is_some_and(|tool| allowed_tool_names.iter().any(|allowed| allowed == tool))
     }
 
-    fn is_readonly_mcp_permission(&self, params: &Value) -> bool {
+    fn is_role_or_brief_mcp_permission(&self, params: &Value) -> bool {
         self.readonly_mcp.as_ref().is_some_and(|ro| {
             self.matches_allowed_mcp_tool(params, &ro.server_name, &ro.allowed_tool_names)
+                || ro.pm_swarm.as_ref().is_some_and(|pm| {
+                    self.matches_allowed_mcp_tool(params, &pm.server_name, &pm.allowed_tool_names)
+                })
         })
     }
 
@@ -2104,6 +2107,10 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         {
             servers.push(ro.acp_server_entry());
             eager.push(Value::String(ro.server_name.clone()));
+            if let Some(pm) = &ro.pm_swarm {
+                servers.push(pm.acp_server_entry());
+                eager.push(Value::String(pm.server_name.clone()));
+            }
         }
         if let Some(wi) = &self.session_work_items_mcp
             && http_supported
@@ -2224,7 +2231,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             && self.capture_updates
             && self.matches_active_session(params)
             && !self.is_routing_permission(params)
-            && !self.is_readonly_mcp_permission(params)
+            && !self.is_role_or_brief_mcp_permission(params)
             && !self.is_session_work_items_mcp_permission(params)
             && !self.is_skill_mcp_permission(params)
             && !self.is_readable_dir_read_permission(params)
@@ -2297,7 +2304,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                         select_permission(params, &REJECT_ONCE_ONLY)
                     }
                 } else if self.is_routing_permission(params)
-                    || self.is_readonly_mcp_permission(params)
+                    || self.is_role_or_brief_mcp_permission(params)
                     || self.is_session_work_items_mcp_permission(params)
                     || self.is_skill_mcp_permission(params)
                     || self.is_external_readonly_bot_mcp_permission(params)
@@ -3864,14 +3871,12 @@ pub(crate) async fn run_agy_acp_turn<F>(
 where
     F: FnMut(CliProgressSignal),
 {
-    run_agy_acp_turn_with_sandbox(
-        command,
-        request,
-        None,
-        crate::providers::agy_sandbox_profile::agy_pm_sandbox_effective_support(),
-        on_progress,
-    )
-    .await
+    let support = crate::providers::agy_sandbox_profile::agy_pm_sandbox_support_for_desk(
+        request
+            .sandbox_host
+            .and_then(|host| host.data_dir.as_deref()),
+    );
+    run_agy_acp_turn_with_sandbox(command, request, None, support, on_progress).await
 }
 
 fn filter_sandbox_work_items_mcp(
@@ -4038,6 +4043,17 @@ where
     state.evidence_sink = request.evidence_sink;
     state.routing = routing_server.as_ref().map(RoutingAttachment::new);
     state.readonly_mcp = request.plan.readonly_mcp.as_deref().cloned();
+    if let Some(ro) = &mut state.readonly_mcp {
+        ro.pm_swarm = ro.pm_swarm.take().filter(|pm| {
+            crate::providers::agy_sandbox_profile::extract_loopback_http_port(&pm.url).is_some_and(
+                |port| {
+                    sandbox_session
+                        .as_ref()
+                        .is_some_and(|session| session.allows_loopback_port(port))
+                },
+            )
+        });
+    }
     state.session_work_items_mcp = filter_sandbox_work_items_mcp(
         request.plan.session_work_items_mcp.as_deref(),
         sandbox_session.as_ref(),
