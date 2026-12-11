@@ -3025,6 +3025,24 @@ impl DeskDb {
 
     /// Appends a message to a room with `turn_seq` CAS check, `sendMode` interruption handling, follow-up round reactivation, and optional handoff routing.
     pub fn send_p4_room_message(&self, room_id: &str, body: &Value) -> Result<Value, DbError> {
+        self.send_p4_room_message_inner(room_id, body, None)
+    }
+
+    pub fn send_p4_room_message_recording(
+        &self,
+        room_id: &str,
+        body: &Value,
+        grant_flags: &crate::room_summary::RoomGrantFlags,
+    ) -> Result<Value, DbError> {
+        self.send_p4_room_message_inner(room_id, body, Some(grant_flags))
+    }
+
+    fn send_p4_room_message_inner(
+        &self,
+        room_id: &str,
+        body: &Value,
+        grant_flags: Option<&crate::room_summary::RoomGrantFlags>,
+    ) -> Result<Value, DbError> {
         let send_mode = match body.get("sendMode") {
             None | Some(Value::Null) => RoomSendMode::Default,
             Some(Value::String(raw)) => match raw.trim() {
@@ -3157,6 +3175,9 @@ impl DeskDb {
                         deep_drill,
                         now,
                     )?;
+                    if let Some(flags) = grant_flags {
+                        crate::room_summary::record_room_queue_flag_tx(tx, flags, &q_item, now)?;
+                    }
                     emit_room_updated_event_tx(tx, room_id)?;
                     queued_item_opt = Some(q_item);
                     return Ok((Value::Null, false));
@@ -3360,6 +3381,9 @@ impl DeskDb {
                             next_turn_seq,
                             inserted,
                         )?;
+                    }
+                    if let Some(flags) = grant_flags {
+                        crate::room_summary::record_room_steer_flag_tx(tx, flags, now)?;
                     }
                     emit_room_updated_event_tx(tx, room_id)?;
                     return Ok((msg.unwrap_or(Value::Null), true));

@@ -1,4 +1,4 @@
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
@@ -7,7 +7,7 @@ use crate::rooms::{
     insert_room_message_tx, load_room_members, load_room_meta, load_room_row, open_fresh_chain_tx,
     serialize_room_summary, set_room_meta_tx,
 };
-use crate::write::{new_uuid, now_millis, with_write_tx};
+use crate::write::{new_uuid, now_millis, set_policy_flag_on_tx, with_write_tx};
 
 const ROOM_QUEUE_META_KEY: &str = "queued_messages";
 const MAX_ROOM_QUEUE_LEN: usize = 50;
@@ -68,6 +68,49 @@ pub(crate) fn push_room_queue_tx(
     Ok((item, items))
 }
 
+pub type RoomSteerGrantFn = Box<dyn Fn(Option<&str>) -> String>;
+
+pub struct RoomGrantFlags {
+    pub queue_key_prefix: String,
+    pub queue_value: String,
+    pub steer_key: String,
+    pub steer_value: RoomSteerGrantFn,
+}
+
+pub(crate) fn record_room_queue_flag_tx(
+    tx: &rusqlite::Connection,
+    flags: &RoomGrantFlags,
+    queue_item: &Value,
+    now_ms: i64,
+) -> Result<(), DbError> {
+    let queue_id = queue_item
+        .get("queueId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    set_policy_flag_on_tx(
+        tx,
+        &format!("{}{queue_id}", flags.queue_key_prefix),
+        &flags.queue_value,
+        now_ms,
+    )
+}
+
+pub(crate) fn record_room_steer_flag_tx(
+    tx: &rusqlite::Connection,
+    flags: &RoomGrantFlags,
+    now_ms: i64,
+) -> Result<(), DbError> {
+    let previous: Option<String> = tx
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = ?1",
+            [&flags.steer_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let next = (flags.steer_value)(previous.as_deref());
+    set_policy_flag_on_tx(tx, &flags.steer_key, &next, now_ms)
+}
+
 pub(crate) fn count_room_messages_and_passes(
     conn: &rusqlite::Connection,
     room_id: &str,
@@ -97,6 +140,24 @@ impl DeskDb {
     }
 
     pub fn enqueue_p4_room_queue(&self, room_id: &str, body: &Value) -> Result<Value, DbError> {
+        self.enqueue_p4_room_queue_inner(room_id, body, None)
+    }
+
+    pub fn enqueue_p4_room_queue_recording(
+        &self,
+        room_id: &str,
+        body: &Value,
+        grant_flags: &RoomGrantFlags,
+    ) -> Result<Value, DbError> {
+        self.enqueue_p4_room_queue_inner(room_id, body, Some(grant_flags))
+    }
+
+    fn enqueue_p4_room_queue_inner(
+        &self,
+        room_id: &str,
+        body: &Value,
+        grant_flags: Option<&RoomGrantFlags>,
+    ) -> Result<Value, DbError> {
         let content = body
             .get("content")
             .or_else(|| body.get("text"))
@@ -144,6 +205,9 @@ impl DeskDb {
                     deep_drill,
                     now,
                 )?;
+                if let Some(flags) = grant_flags {
+                    record_room_queue_flag_tx(tx, flags, &pair.0, now)?;
+                }
                 emit_room_updated_event_tx(tx, room_id)?;
                 Ok(pair)
             })?;

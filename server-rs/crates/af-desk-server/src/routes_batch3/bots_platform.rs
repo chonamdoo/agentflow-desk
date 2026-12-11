@@ -2702,24 +2702,11 @@ async fn handle_rooms_route(
                         Some(&rid_for_db),
                     )?;
                 }
-                let out = db.send_p4_room_message(&rid_for_db, &body)?;
-                if out["queued"].as_bool() == Some(true)
-                    && let Some(qid) = out.pointer("/queueItem/queueId").and_then(Value::as_str)
-                {
-                    crate::policy_shadow::record_room_queue_grant_db(
-                        db,
-                        &rid_for_db,
-                        qid,
-                        room_msg_grant,
-                    )?;
-                } else if out["steered"].as_bool() == Some(true) {
-                    crate::policy_shadow::record_room_steer_grant_db(
-                        db,
-                        &rid_for_db,
-                        room_msg_grant,
-                    )?;
-                }
-                Ok(out)
+                db.send_p4_room_message_recording(
+                    &rid_for_db,
+                    &body,
+                    &crate::policy_shadow::room_turn_grant_flags(&rid_for_db, room_msg_grant),
+                )
             })
             .await;
             Some(match res {
@@ -4346,7 +4333,12 @@ pub async fn handle(
             Err(r) => return Some(*r),
         };
         let bid = binding_id.to_string();
-        let res = run_db(ctx.db, move |db| db.upsert_provider_binding(&bid, &body)).await;
+        let binding_actor = (!crate::oncall_repro::is_owner_approval_actor(ctx.actor))
+            .then(|| ctx.actor.trim().to_string());
+        let res = run_db(ctx.db, move |db| {
+            db.upsert_provider_binding_as(&bid, &body, binding_actor.as_deref())
+        })
+        .await;
         return Some(match res {
             Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, &b1),

@@ -313,6 +313,20 @@ pub const fn narrow_turn_provenance(a: TurnProvenance, b: TurnProvenance) -> Tur
     }
 }
 
+pub const fn derived_turn_provenance(
+    actor: TurnProvenance,
+    effective_grant: ElevationGrant,
+    attended: bool,
+) -> TurnProvenance {
+    narrow_turn_provenance(
+        actor,
+        TurnProvenance {
+            grant: effective_grant,
+            attended,
+        },
+    )
+}
+
 pub fn strip_client_policy_start_meta(body: &mut Value) {
     let Some(obj) = body.as_object_mut() else {
         return;
@@ -520,14 +534,27 @@ pub fn get_last_turn_provenance_db(db: &DeskDb, session_id: &str) -> Option<Turn
         .and_then(TurnProvenance::decode)
 }
 
-pub fn record_room_queue_grant_db(
-    db: &DeskDb,
+pub fn room_turn_grant_flags(
     room_id: &str,
-    queue_item_id: &str,
     grant: ElevationGrant,
-) -> Result<(), DbError> {
-    let key = format!("{ROOM_QUEUE_GRANT_PREFIX}{room_id}:{queue_item_id}");
-    db.set_policy_flag(&key, elevation_grant_as_str(grant))
+) -> af_desk_db::room_summary::RoomGrantFlags {
+    af_desk_db::room_summary::RoomGrantFlags {
+        queue_key_prefix: format!("{ROOM_QUEUE_GRANT_PREFIX}{room_id}:"),
+        queue_value: elevation_grant_as_str(grant).to_string(),
+        steer_key: format!("{ROOM_STEER_GRANT_PREFIX}{room_id}"),
+        steer_value: Box::new(move |previous| narrow_encoded_room_steer_grant(previous, grant)),
+    }
+}
+
+pub fn narrow_encoded_room_steer_grant(previous: Option<&str>, grant: ElevationGrant) -> String {
+    let effective = match previous {
+        Some(prev) => narrow_elevation_grant(
+            elevation_grant_from_str(Some(prev)).unwrap_or(ElevationGrant::Absent),
+            grant,
+        ),
+        None => grant,
+    };
+    elevation_grant_as_str(effective).to_string()
 }
 
 pub fn delete_room_queue_grant_db(db: &DeskDb, room_id: &str, queue_item_id: &str) {
@@ -546,24 +573,6 @@ pub fn take_room_queue_grant_db(db: &DeskDb, room_id: &str, queue_item_id: &str)
     raw.as_deref()
         .and_then(|s| elevation_grant_from_str(Some(s)))
         .unwrap_or(ElevationGrant::Absent)
-}
-
-pub fn record_room_steer_grant_db(
-    db: &DeskDb,
-    room_id: &str,
-    grant: ElevationGrant,
-) -> Result<(), DbError> {
-    let key = format!("{ROOM_STEER_GRANT_PREFIX}{room_id}");
-    let effective = match db.get_policy_flag(&key) {
-        Ok(Some(prev)) => {
-            let prev_grant =
-                elevation_grant_from_str(Some(&prev)).unwrap_or(ElevationGrant::Absent);
-            narrow_elevation_grant(prev_grant, grant)
-        }
-        Ok(None) => grant,
-        Err(_) => ElevationGrant::Absent,
-    };
-    db.set_policy_flag(&key, elevation_grant_as_str(effective))
 }
 
 pub fn take_room_steer_grant_db(db: &DeskDb, room_id: &str) -> ElevationGrant {
@@ -2498,6 +2507,59 @@ mod tests {
         assert!(
             waited < budget + std::time::Duration::from_millis(500),
             "{waited:?}"
+        );
+    }
+
+    #[test]
+    fn derived_sessions_created_by_bot_or_session_actors_record_unattended_provenance() {
+        for actor in ["bot:bot-derived", "session:s-derived"] {
+            let recorded = derived_turn_provenance(
+                TurnProvenance::for_actor(actor),
+                ElevationGrant::Owner,
+                true,
+            );
+            assert!(
+                recorded.encode().ends_with(":0"),
+                "{actor} must record an unattended derived turn: {}",
+                recorded.encode()
+            );
+        }
+        let owner = derived_turn_provenance(
+            TurnProvenance::for_actor("desktop_owner:local-human"),
+            ElevationGrant::Owner,
+            true,
+        );
+        assert_eq!(owner.encode(), "owner:1");
+        let unattended_body = derived_turn_provenance(
+            TurnProvenance::for_actor("desktop_owner:local-human"),
+            ElevationGrant::Owner,
+            false,
+        );
+        assert_eq!(unattended_body.encode(), "owner:0");
+    }
+
+    #[test]
+    fn room_turn_grant_flags_key_queue_and_steer_by_room_and_narrow_the_steer_grant() {
+        let flags = room_turn_grant_flags("room-1", ElevationGrant::MobileStandard);
+        assert_eq!(
+            flags.queue_key_prefix,
+            format!("{ROOM_QUEUE_GRANT_PREFIX}room-1:")
+        );
+        assert_eq!(flags.queue_value, "mobile_standard");
+        assert_eq!(flags.steer_key, format!("{ROOM_STEER_GRANT_PREFIX}room-1"));
+        assert_eq!((flags.steer_value)(None), "mobile_standard");
+        assert_eq!((flags.steer_value)(Some("owner")), "mobile_standard");
+        assert_eq!(
+            narrow_encoded_room_steer_grant(Some("mobile_standard"), ElevationGrant::Owner),
+            "mobile_standard"
+        );
+        assert_eq!(
+            narrow_encoded_room_steer_grant(Some("garbage"), ElevationGrant::Owner),
+            "absent"
+        );
+        assert_eq!(
+            narrow_encoded_room_steer_grant(None, ElevationGrant::Owner),
+            "owner"
         );
     }
 
