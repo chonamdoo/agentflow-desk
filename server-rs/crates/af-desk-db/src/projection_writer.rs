@@ -160,6 +160,13 @@ pub struct ProjectionApplyReport {
     pub committed_projects: usize,
     pub pruned_projects: usize,
     pub validation_errors: Vec<String>,
+    pub project_errors: Vec<String>,
+}
+
+impl ProjectionApplyReport {
+    pub fn is_complete(&self) -> bool {
+        self.validation_errors.is_empty() && self.project_errors.is_empty()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -189,61 +196,83 @@ impl ProjectionWriter {
 
     pub fn apply_snapshot_value(&self, snapshot: &Value) -> Result<ProjectionApplyReport, DbError> {
         let validated = parse_and_validate_snapshot(snapshot)?;
-        let (mut conn, mut rebuilt) = self.open_or_rebuild()?;
-        match apply_validated_snapshot(&conn, &validated) {
-            Ok((committed_projects, pruned_projects, mut write_errors)) => {
-                let mut validation_errors = validated.validation_errors;
-                validation_errors.append(&mut write_errors);
-                Ok(ProjectionApplyReport {
-                    rebuilt,
-                    committed_projects,
-                    pruned_projects,
-                    validation_errors,
-                })
+        if let Some(conn) = self.try_open_valid_existing()? {
+            match apply_validated_snapshot(&conn, &validated) {
+                Ok((committed_projects, pruned_projects, mut write_errors)) => {
+                    let mut validation_errors = validated.validation_errors;
+                    validation_errors.append(&mut write_errors);
+                    return Ok(ProjectionApplyReport {
+                        rebuilt: false,
+                        committed_projects,
+                        pruned_projects,
+                        validation_errors,
+                        project_errors: validated.project_errors,
+                    });
+                }
+                Err(err) if is_corruption_or_schema_db_error(&err) => {
+                    drop(conn);
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) if is_corruption_or_schema_db_error(&err) => {
-                drop(conn);
-                conn = self.rebuild_fresh()?;
-                rebuilt = true;
-                let (committed_projects, pruned_projects, mut write_errors) =
-                    apply_validated_snapshot(&conn, &validated)?;
-                let mut validation_errors = validated.validation_errors;
-                validation_errors.append(&mut write_errors);
-                Ok(ProjectionApplyReport {
-                    rebuilt,
-                    committed_projects,
-                    pruned_projects,
-                    validation_errors,
-                })
-            }
-            Err(err) => Err(err),
         }
+        let (committed_projects, pruned_projects, mut write_errors) =
+            self.rebuild_and_apply_atomically(&validated)?;
+        let mut validation_errors = validated.validation_errors;
+        validation_errors.append(&mut write_errors);
+        Ok(ProjectionApplyReport {
+            rebuilt: true,
+            committed_projects,
+            pruned_projects,
+            validation_errors,
+            project_errors: validated.project_errors,
+        })
     }
 
-    fn open_or_rebuild(&self) -> Result<(Connection, bool), DbError> {
+    fn try_open_valid_existing(&self) -> Result<Option<Connection>, DbError> {
         if let Some(parent) = self.db_path.parent() {
             fs::create_dir_all(parent)?;
         }
         if self.db_path.exists() && has_valid_sqlite_header(&self.db_path) {
             if let Ok(conn) = Connection::open(&self.db_path) {
                 if configure_connection(&conn).is_ok() && has_valid_schema(&conn) {
-                    return Ok((conn, false));
+                    return Ok(Some(conn));
                 }
             }
         }
-        let conn = self.rebuild_fresh()?;
-        Ok((conn, true))
+        Ok(None)
     }
 
-    fn rebuild_fresh(&self) -> Result<Connection, DbError> {
-        remove_db_files(&self.db_path)?;
+    fn rebuild_and_apply_atomically(
+        &self,
+        validated: &ValidatedSnapshot,
+    ) -> Result<(usize, usize, Vec<String>), DbError> {
         if let Some(parent) = self.db_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(&self.db_path)?;
-        configure_connection(&conn)?;
-        conn.execute_batch(SCHEMA_DDL)?;
-        Ok(conn)
+        let temp_path = sibling_temp_db_path(&self.db_path);
+        let mut guard = TempDbCleanupGuard::new(temp_path.clone());
+        let conn = Connection::open(&temp_path)?;
+        configure_temp_rebuild_connection(&conn)?;
+        let (committed_projects, write_errors) = run_in_immediate_tx(&conn, || {
+            conn.execute_batch(SCHEMA_DDL)?;
+            let mut committed = 0usize;
+            let mut errors = Vec::new();
+            for proj in &validated.projects {
+                match write_project_to_db(&conn, proj, true) {
+                    Ok(()) => committed += 1,
+                    Err(err) if is_constraint_db_error(&err) => {
+                        errors.push(format!("{}: {err}", proj.id));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            write_snapshot_meta(&conn, validated, false, &errors)?;
+            Ok((committed, errors))
+        })?;
+        conn.close().map_err(|(_, err)| DbError::Sqlite(err))?;
+        fs::rename(&temp_path, &self.db_path)?;
+        guard.disarm();
+        Ok((committed_projects, 0, write_errors))
     }
 }
 
@@ -283,11 +312,11 @@ struct ValidatedSnapshot {
     self_json: String,
     project_order: Vec<String>,
     active_ids: HashSet<String>,
-    duplicate_ids: HashSet<String>,
     registry_complete: bool,
     complete_worktrees: bool,
     projects: Vec<ValidatedProject>,
     validation_errors: Vec<String>,
+    project_errors: Vec<String>,
 }
 
 fn parse_and_validate_snapshot(snapshot: &Value) -> Result<ValidatedSnapshot, DbError> {
@@ -314,11 +343,24 @@ fn parse_and_validate_snapshot(snapshot: &Value) -> Result<ValidatedSnapshot, Db
         });
     };
 
+    let mut id_counts: HashMap<String, usize> = HashMap::new();
+    for raw_entry in raw_projects {
+        if let Some(id) = raw_entry
+            .as_object()
+            .and_then(|o| o.get("id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            *id_counts.entry(id.to_string()).or_insert(0) += 1;
+        }
+    }
+
     let mut active_ids = HashSet::new();
-    let mut duplicate_ids = HashSet::new();
+    let mut reported_duplicates = HashSet::new();
     let mut project_order = Vec::new();
     let mut projects = Vec::new();
     let mut validation_errors = Vec::new();
+    let mut project_errors = Vec::new();
     let mut registry_complete = true;
     let mut complete_worktrees = true;
 
@@ -334,27 +376,31 @@ fn parse_and_validate_snapshot(snapshot: &Value) -> Result<ValidatedSnapshot, Db
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
         if let Some(id) = entry_id {
-            if !active_ids.insert(id.to_string()) {
-                duplicate_ids.insert(id.to_string());
+            active_ids.insert(id.to_string());
+            if id_counts.get(id).copied().unwrap_or(0) > 1 {
+                complete_worktrees = false;
+                if reported_duplicates.insert(id.to_string()) {
+                    validation_errors.push(format!("Duplicate snapshot project id '{id}'"));
+                }
+                continue;
             }
             project_order.push(id.to_string());
         } else {
             registry_complete = false;
         }
-        if entry_obj
+        if let Some(err_val) = entry_obj
             .get("error")
-            .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()))
+            .filter(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()))
         {
             registry_complete = false;
             complete_worktrees = false;
+            let label = entry_id.unwrap_or("<unknown>");
+            project_errors.push(format!("Snapshot project '{label}' error: {err_val}"));
             continue;
         }
 
         match validate_project_entry(entry_obj, idx) {
-            Ok((proj, proj_worktrees_ok)) => {
-                if !proj_worktrees_ok {
-                    complete_worktrees = false;
-                }
+            Ok(proj) => {
                 projects.push(proj);
             }
             Err(err_msg) => {
@@ -379,18 +425,18 @@ fn parse_and_validate_snapshot(snapshot: &Value) -> Result<ValidatedSnapshot, Db
         self_json,
         project_order,
         active_ids,
-        duplicate_ids,
         registry_complete,
         complete_worktrees,
         projects,
         validation_errors,
+        project_errors,
     })
 }
 
 fn validate_project_entry(
     entry: &Map<String, Value>,
     idx: usize,
-) -> Result<(ValidatedProject, bool), String> {
+) -> Result<ValidatedProject, String> {
     let Some(id) = entry
         .get("id")
         .and_then(Value::as_str)
@@ -423,7 +469,6 @@ fn validate_project_entry(
 
     let mut seen_runs = HashSet::new();
     let mut runs = Vec::with_capacity(raw_runs.len());
-    let mut worktrees_complete = true;
     for (j, item) in raw_runs.iter().enumerate() {
         let Some(run_obj) = item.as_object() else {
             return Err(format!("Invalid snapshot run at index {j} for {id}"));
@@ -447,16 +492,18 @@ fn validate_project_entry(
         match run_obj.get("worktree") {
             Some(Value::String(wt)) => {
                 if !is_valid_worktree_path(wt) {
-                    worktrees_complete = false;
+                    return Err(format!("Invalid snapshot worktree path for {id}/{run_id}"));
                 }
             }
             Some(Value::Null) | None => {
                 if card_state == "WORKING" {
-                    worktrees_complete = false;
+                    return Err(format!(
+                        "Missing snapshot worktree for WORKING run {id}/{run_id}"
+                    ));
                 }
             }
             Some(_) => {
-                worktrees_complete = false;
+                return Err(format!("Invalid snapshot worktree type for {id}/{run_id}"));
             }
         }
         let origin = run_obj
@@ -579,17 +626,14 @@ fn validate_project_entry(
         board.get("project").cloned().unwrap_or(Value::Null),
     );
 
-    Ok((
-        ValidatedProject {
-            id: id.to_string(),
-            path: path.to_string(),
-            kit_json,
-            runs,
-            cards,
-            board_meta_base,
-        },
-        worktrees_complete,
-    ))
+    Ok(ValidatedProject {
+        id: id.to_string(),
+        path: path.to_string(),
+        kit_json,
+        runs,
+        cards,
+        board_meta_base,
+    })
 }
 
 fn validate_pr_rows(prs: &[Value], project_id: &str) -> Result<(), String> {
@@ -650,12 +694,8 @@ fn apply_validated_snapshot(
     let mut committed_projects = 0usize;
     let mut write_errors = Vec::new();
     for proj in &snapshot.projects {
-        let snapshot_verified = !snapshot.duplicate_ids.contains(&proj.id);
         match run_in_immediate_tx(conn, || {
-            if !snapshot_verified && has_stored_project_verification(conn, &proj.id)? {
-                return Ok(false);
-            }
-            write_project_to_db(conn, proj, snapshot_verified)?;
+            write_project_to_db(conn, proj, true)?;
             Ok(true)
         }) {
             Ok(true) => committed_projects += 1,
@@ -673,38 +713,34 @@ fn apply_validated_snapshot(
         } else {
             0
         };
-        let mut upsert_meta = conn.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)")?;
-        if was_initialized
-            || (snapshot.complete_worktrees
-                && snapshot.validation_errors.is_empty()
-                && write_errors.is_empty())
-        {
-            upsert_meta.execute(params!["board_schema", snapshot.schema])?;
-        }
-        upsert_meta.execute(params!["state_root", snapshot.state_root])?;
-        upsert_meta.execute(params!["global_json", snapshot.global_json])?;
-        upsert_meta.execute(params!["self_json", snapshot.self_json])?;
-        let order_json = serde_json::to_string(&snapshot.project_order)?;
-        upsert_meta.execute(params!["project_order_json", order_json])?;
+        write_snapshot_meta(conn, snapshot, was_initialized, &write_errors)?;
         Ok(pruned)
     })?;
 
     Ok((committed_projects, pruned_projects, write_errors))
 }
 
-fn has_stored_project_verification(conn: &Connection, project_id: &str) -> Result<bool, DbError> {
-    let key = format!("{PROJECT_BOARD_PREFIX}{project_id}");
-    let raw: Option<String> = conn
-        .query_row("SELECT v FROM meta WHERE k = ?1 LIMIT 1", [&key], |r| {
-            r.get(0)
-        })
-        .optional()?;
-    let verified = raw
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        .and_then(|v| v.get("snapshot_verified").and_then(Value::as_bool))
-        .unwrap_or(false);
-    Ok(verified)
+fn write_snapshot_meta(
+    conn: &Connection,
+    snapshot: &ValidatedSnapshot,
+    was_initialized: bool,
+    write_errors: &[String],
+) -> Result<(), DbError> {
+    let mut upsert_meta = conn.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)")?;
+    if was_initialized
+        || (snapshot.complete_worktrees
+            && snapshot.validation_errors.is_empty()
+            && snapshot.project_errors.is_empty()
+            && write_errors.is_empty())
+    {
+        upsert_meta.execute(params!["board_schema", snapshot.schema])?;
+    }
+    upsert_meta.execute(params!["state_root", snapshot.state_root])?;
+    upsert_meta.execute(params!["global_json", snapshot.global_json])?;
+    upsert_meta.execute(params!["self_json", snapshot.self_json])?;
+    let order_json = serde_json::to_string(&snapshot.project_order)?;
+    upsert_meta.execute(params!["project_order_json", order_json])?;
+    Ok(())
 }
 
 fn write_project_to_db(
@@ -895,7 +931,57 @@ fn has_valid_schema(conn: &Connection) -> bool {
         == Some("ok")
 }
 
-fn remove_db_files(db_path: &Path) -> Result<(), DbError> {
+fn configure_temp_rebuild_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = DELETE;
+         PRAGMA synchronous = FULL;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA cache_size = -1024;
+         PRAGMA mmap_size = 0;
+         PRAGMA temp_store = FILE;",
+    )
+}
+
+fn sibling_temp_db_path(db_path: &Path) -> PathBuf {
+    let file_name = db_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("projection.db");
+    let temp_name = format!(
+        "{file_name}.rebuild.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    );
+    match db_path.parent() {
+        Some(parent) => parent.join(temp_name),
+        None => PathBuf::from(temp_name),
+    }
+}
+
+struct TempDbCleanupGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempDbCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempDbCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = remove_temp_db_files(&self.path);
+        }
+    }
+}
+
+fn remove_temp_db_files(db_path: &Path) -> Result<(), DbError> {
     let base = db_path.display().to_string();
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let candidate = PathBuf::from(format!("{base}{suffix}"));
@@ -1052,6 +1138,134 @@ mod tests {
             .expect_err("wrong schema must fail");
         assert!(matches!(err, DbError::InvalidInput { .. }));
         assert!(!dir.join("projection.db").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_invalid_and_missing_working_worktrees_preserving_prior_state() {
+        let dir = temp_dir("invalid-wt");
+        let writer = ProjectionWriter::for_data_dir(&dir);
+        let reader = ProjectionReader::for_data_dir(&dir);
+        let sha = "1234567890abcdef1234567890abcdef12345678";
+        let initial = writer
+            .apply_snapshot_value(&sample_snapshot(
+                "proj-w",
+                "/tmp/repo-w",
+                "/tmp/wt-good",
+                sha,
+            ))
+            .expect("initial apply");
+        assert!(initial.is_complete());
+        assert_eq!(initial.committed_projects, 1);
+
+        let relative_wt = sample_snapshot("proj-w", "/tmp/repo-w", "relative/wt", sha);
+        let report_rel = writer
+            .apply_snapshot_value(&relative_wt)
+            .expect("apply with relative wt");
+        assert!(!report_rel.is_complete());
+        assert_eq!(report_rel.committed_projects, 0);
+        assert!(!report_rel.validation_errors.is_empty());
+
+        let mut missing_working = sample_snapshot("proj-w", "/tmp/repo-w", "/tmp/wt-good", sha);
+        missing_working["projects"][0]["board"]["runs"][0]["card_state"] = json!("WORKING");
+        missing_working["projects"][0]["board"]["runs"][0]["worktree"] = Value::Null;
+        let report_missing = writer
+            .apply_snapshot_value(&missing_working)
+            .expect("apply with missing WORKING wt");
+        assert!(!report_missing.is_complete());
+        assert_eq!(report_missing.committed_projects, 0);
+        assert!(!report_missing.validation_errors.is_empty());
+
+        let state = reader.build_af_state_json(None);
+        assert_eq!(state["runs"][0]["worktree"], "/tmp/wt-good");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skips_duplicate_project_ids_and_reports_project_errors() {
+        let dir = temp_dir("dup-and-err");
+        let writer = ProjectionWriter::for_data_dir(&dir);
+        let reader = ProjectionReader::for_data_dir(&dir);
+        let sha = "abcdef1234567890abcdef1234567890abcdef12";
+
+        let mut dup_snap = sample_snapshot("proj-dup", "/tmp/repo-1", "/tmp/wt-1", sha);
+        let second = dup_snap["projects"][0].clone();
+        dup_snap["projects"]
+            .as_array_mut()
+            .expect("projects")
+            .push(second);
+        let dup_report = writer
+            .apply_snapshot_value(&dup_snap)
+            .expect("apply duplicate project ids");
+        assert!(!dup_report.is_complete());
+        assert_eq!(dup_report.committed_projects, 0);
+        assert!(
+            dup_report
+                .validation_errors
+                .iter()
+                .any(|e| e.contains("Duplicate snapshot project id 'proj-dup'"))
+        );
+        let state = reader.build_af_state_json(None);
+        assert_eq!(state["projects"].as_array().map(Vec::len), Some(0));
+
+        let err_snap = json!({
+            "schema": "af-board/1",
+            "state_root": "/tmp/state",
+            "global": { "hold": null, "roles": [] },
+            "self": { "version": "0.1.0" },
+            "projects": [
+                { "id": "proj-err", "path": "/tmp/repo-err", "error": "af board failed" }
+            ]
+        });
+        let err_report = writer
+            .apply_snapshot_value(&err_snap)
+            .expect("apply project error");
+        assert!(!err_report.is_complete());
+        assert_eq!(err_report.project_errors.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_rebuild_under_concurrent_readers_never_returns_error_or_fail_open() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = temp_dir("atomic-concurrent");
+        let writer = ProjectionWriter::for_data_dir(&dir);
+        let sha = "fedcba9876543210fedcba9876543210fedcba98";
+        let snap = sample_snapshot("proj-live", "/tmp/repo-live", "/tmp/wt-live", sha);
+        let init = writer.apply_snapshot_value(&snap).expect("initial write");
+        assert!(init.is_complete());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader_dir = dir.clone();
+        let reader_stop = Arc::clone(&stop);
+        let expected_sha = sha.to_string();
+        let reader_thread = std::thread::spawn(move || {
+            let reader = ProjectionReader::for_data_dir(&reader_dir);
+            let mut reads = 0usize;
+            while !reader_stop.load(Ordering::Relaxed) || reads < 50 {
+                let res =
+                    reader.lookup_pr_commit_sha("proj-live", Some("/tmp/repo-live"), Some("run-1"));
+                assert_eq!(
+                    res.expect("concurrent reader must not fail"),
+                    ProjectionPrShaLookup::Found(expected_sha.clone()),
+                    "concurrent rebuild must never fail open to ProjectionUnavailable"
+                );
+                reads += 1;
+            }
+            reads
+        });
+
+        let validated = parse_and_validate_snapshot(&snap).expect("validate");
+        for _ in 0..25 {
+            writer
+                .rebuild_and_apply_atomically(&validated)
+                .expect("atomic rebuild");
+        }
+        stop.store(true, Ordering::Relaxed);
+        let total_reads = reader_thread.join().expect("reader thread");
+        assert!(total_reads >= 50);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -969,6 +969,7 @@ async fn blocks_publish_in_boot_hold_and_refuses_quarantine_with_valid_credentia
         Some(PublishCredentialOptions {
             file: Some(cred_file),
             data_volume_root: Some(data_vol),
+            env_override: Some(BTreeMap::new()),
             ..PublishCredentialOptions::default()
         }),
     )
@@ -1274,6 +1275,7 @@ async fn refuses_startup_when_projection_db_is_corrupt_and_credential_is_configu
         Some(PublishCredentialOptions {
             file: Some(cred_file),
             data_volume_root: Some(data_vol),
+            env_override: Some(BTreeMap::new()),
             ..PublishCredentialOptions::default()
         }),
     )
@@ -1334,6 +1336,7 @@ conn.close()
         Some(PublishCredentialOptions {
             file: Some(cred_file),
             data_volume_root: Some(data_vol),
+            env_override: Some(BTreeMap::new()),
             ..PublishCredentialOptions::default()
         }),
     )
@@ -1624,6 +1627,7 @@ printf '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}
         Some(PublishCredentialOptions {
             file: Some(cred_file),
             data_volume_root: Some(data_vol),
+            env_override: Some(BTreeMap::new()),
             ..PublishCredentialOptions::default()
         }),
     )

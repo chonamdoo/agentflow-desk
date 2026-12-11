@@ -1,32 +1,32 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use af_desk_db::{ProjectionApplyReport, ProjectionWriter};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::{Mutex, Notify, watch};
 use tokio::task::JoinHandle;
 
 use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, default_xdg_af_state_root_if_locked_from, invoke_af_with_env,
     invoke_af_with_options, resolve_af_executable_with_default_xdg, resolve_af_executable_with_env,
+    spawn_af_streaming,
 };
-use crate::publish_credential::{
-    PublishCredentialHandle, strip_publish_credential_env_with_isolation,
-};
+use crate::publish_credential::PublishCredentialHandle;
 
 pub const DEFAULT_PROJECTION_POLL_INTERVAL: Duration = Duration::from_secs(10);
 const DEFAULT_BOARD_TIMEOUT: Duration = Duration::from_secs(15);
 const WATCH_BACKOFF_BASE: Duration = Duration::from_secs(2);
 const WATCH_BACKOFF_MAX: Duration = Duration::from_secs(30);
+const WATCH_NO_PROGRESS_BACKOFF_BASE: Duration = Duration::from_millis(1000);
 const WATCH_NO_PROGRESS_BACKOFF_MAX: Duration = Duration::from_secs(60);
-const WATCH_HEALTHY_AFTER: Duration = Duration::from_secs(5);
+const WATCH_TIMEOUT_WINDOW: Duration = Duration::from_secs(3600);
+const WATCH_STDERR_MAX_BYTES: usize = 128 * 1024;
+const MAX_WATCH_CURSOR_BYTES: usize = 65_536;
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,16 +81,28 @@ pub async fn refresh_projection_once_with_env(
                 None
             };
             let state_root_env = explicit_sr.or(fallback_sr.as_deref());
-            if resolve_af_executable_with_env(data_dir, None, af_bin_env, state_root_env).is_err() {
-                return Ok(ProjectionRefreshOutcome::AfUnavailable);
+            match resolve_af_executable_with_env(data_dir, None, af_bin_env, state_root_env) {
+                Ok(_) => {}
+                Err(err) if err.code == "tools_lock_missing" => {
+                    return Ok(ProjectionRefreshOutcome::AfUnavailable);
+                }
+                Err(err) => {
+                    return Err(format!("{}: {}", err.code, err.message));
+                }
             }
             invoke_af_with_env(opts, af_bin_env, state_root_env)
                 .await
                 .map_err(|err| format!("{}: {}", err.code, err.message))?
         }
         None => {
-            if resolve_af_executable_with_default_xdg(data_dir, None).is_err() {
-                return Ok(ProjectionRefreshOutcome::AfUnavailable);
+            match resolve_af_executable_with_default_xdg(data_dir, None) {
+                Ok(_) => {}
+                Err(err) if err.code == "tools_lock_missing" => {
+                    return Ok(ProjectionRefreshOutcome::AfUnavailable);
+                }
+                Err(err) => {
+                    return Err(format!("{}: {}", err.code, err.message));
+                }
             }
             invoke_af_with_options(opts)
                 .await
@@ -132,7 +144,7 @@ pub struct AfProjector {
     pending_refresh: AtomicBool,
     refresh_notify: Arc<Notify>,
     refresh_lock: Mutex<()>,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    tasks: StdMutex<Vec<JoinHandle<()>>>,
 }
 
 impl AfProjector {
@@ -153,11 +165,15 @@ impl AfProjector {
             pending_refresh: AtomicBool::new(false),
             refresh_notify: Arc::new(Notify::new()),
             refresh_lock: Mutex::new(()),
-            tasks: Mutex::new(Vec::new()),
+            tasks: StdMutex::new(Vec::new()),
         })
     }
 
     pub fn start(self: &Arc<Self>) {
+        let mut guard = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.stopping.load(Ordering::SeqCst) || self.started.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -169,17 +185,8 @@ impl AfProjector {
         let watch_handle = tokio::spawn(async move {
             watch_owner.run_watch_loop().await;
         });
-        let tasks_ref = Arc::clone(self);
-        tokio::spawn(async move {
-            let mut guard = tasks_ref.tasks.lock().await;
-            if tasks_ref.stopping.load(Ordering::SeqCst) {
-                poll_handle.abort();
-                watch_handle.abort();
-                return;
-            }
-            guard.push(poll_handle);
-            guard.push(watch_handle);
-        });
+        guard.push(poll_handle);
+        guard.push(watch_handle);
     }
 
     pub fn notify_refresh(&self) {
@@ -195,17 +202,34 @@ impl AfProjector {
         if self.is_stopping() {
             return Ok(ProjectionRefreshOutcome::AfUnavailable);
         }
-        refresh_projection_once(&self.data_dir, None, self.publish_credential.as_deref()).await
+        let outcome =
+            refresh_projection_once(&self.data_dir, None, self.publish_credential.as_deref()).await;
+        match &outcome {
+            Err(err) => {
+                eprintln!("af projection refresh failed: {err}");
+            }
+            Ok(ProjectionRefreshOutcome::Applied(report)) if !report.is_complete() => {
+                eprintln!(
+                    "af projection refresh incomplete: project_errors={:?} validation_errors={:?}",
+                    report.project_errors, report.validation_errors
+                );
+            }
+            _ => {}
+        }
+        outcome
     }
 
     pub async fn shutdown(&self) {
-        self.stopping.store(true, Ordering::SeqCst);
-        let _ = self.local_stop_tx.send(true);
-        self.refresh_notify.notify_waiters();
         let handles: Vec<JoinHandle<()>> = {
-            let mut guard = self.tasks.lock().await;
+            let mut guard = self
+                .tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.stopping.store(true, Ordering::SeqCst);
             std::mem::take(&mut *guard)
         };
+        let _ = self.local_stop_tx.send(true);
+        self.refresh_notify.notify_waiters();
         for handle in handles {
             let mut handle = handle;
             if tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, &mut handle)
@@ -265,67 +289,54 @@ impl AfProjector {
     async fn run_watch_loop(self: Arc<Self>) {
         let mut shutdown_rx = self.shutdown_rx.clone();
         let mut local_stop_rx = self.local_stop_tx.subscribe();
-        let mut watch_cursor: Option<String> = None;
-        let mut watch_since_seq: Option<u64> = None;
-        let mut cursor_flag_supported = true;
-        let mut since_seq_flag_supported = true;
-        let mut error_streak: u32 = 0;
-        let mut no_progress_streak: u32 = 0;
+        let mut state = WatchLoopState::default();
 
         loop {
             if self.is_stopping() {
                 break;
             }
-            let Ok(exe_path) = resolve_af_executable_with_default_xdg(&self.data_dir, None) else {
-                if sleep_interruptible(self.poll_interval, &mut local_stop_rx, &mut shutdown_rx)
-                    .await
-                {
-                    break;
-                }
-                continue;
-            };
-
-            let probed_state_root = self.probe_state_root_if_needed().await;
             let mut argv = vec![
                 "status".to_string(),
                 "--all".to_string(),
                 "--watch".to_string(),
                 "--events".to_string(),
             ];
-            if let Some(ref cursor) = watch_cursor
-                && cursor_flag_supported
+            if let Some(ref cursor) = state.watch_cursor
+                && state.cursor_flag_supported
             {
                 argv.push("--cursor".to_string());
                 argv.push(cursor.clone());
-            } else if let Some(seq) = watch_since_seq
-                && since_seq_flag_supported
+            } else if let Some(seq) = state.watch_since_seq
+                && state.since_seq_flag_supported
             {
                 argv.push("--since-seq".to_string());
                 argv.push(seq.to_string());
             }
 
-            let mut cmd = Command::new(&exe_path);
-            cmd.args(&argv)
-                .current_dir(&self.data_dir)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            strip_publish_credential_env_with_isolation(
-                &mut cmd,
-                self.publish_credential.is_some(),
-            );
-            cmd.env_remove("AF_HUMAN_SURFACE");
-            if let Some(ref sr) = probed_state_root {
-                cmd.env("AGENT_FLOW_STATE_ROOT", sr);
-            }
-
             let started_at = Instant::now();
-            let mut child = match cmd.spawn() {
-                Ok(child) => child,
+            let mut stream = match spawn_af_streaming(
+                &self.data_dir,
+                &self.data_dir,
+                &argv,
+                AfCallKind::Read,
+                false,
+                self.publish_credential.clone(),
+            )
+            .await
+            {
+                Ok(stream) => stream,
+                Err(err) if err.code == "tools_lock_missing" => {
+                    if sleep_interruptible(self.poll_interval, &mut local_stop_rx, &mut shutdown_rx)
+                        .await
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 Err(_) => {
-                    error_streak = error_streak.saturating_add(1);
-                    let delay = exp_backoff(WATCH_BACKOFF_BASE, WATCH_BACKOFF_MAX, error_streak);
+                    state.error_streak = state.error_streak.saturating_add(1);
+                    let delay =
+                        exp_backoff(WATCH_BACKOFF_BASE, WATCH_BACKOFF_MAX, state.error_streak);
                     if sleep_interruptible(delay, &mut local_stop_rx, &mut shutdown_rx).await {
                         break;
                     }
@@ -333,14 +344,13 @@ impl AfProjector {
                 }
             };
 
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
+            let stdout = stream.child.stdout.take();
+            let stderr = stream.child.stderr.take();
             let stderr_task = tokio::spawn(async move {
-                let mut buf = Vec::new();
-                if let Some(mut pipe) = stderr {
-                    let _ = pipe.read_to_end(&mut buf).await;
+                match stderr {
+                    Some(pipe) => read_bounded_tail(pipe, WATCH_STDERR_MAX_BYTES).await,
+                    None => String::new(),
                 }
-                String::from_utf8_lossy(&buf).into_owned()
             });
 
             let mut valid_lines: u64 = 0;
@@ -358,23 +368,25 @@ impl AfProjector {
                                     if trimmed.is_empty() {
                                         continue;
                                     }
-                                    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                                    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+                                        && parsed.is_object()
+                                    {
                                         valid_lines += 1;
                                         if let Some(seq) = extract_watch_seq(&parsed)
                                             && max_seq_this_run.is_none_or(|prev| seq > prev)
                                         {
                                             max_seq_this_run = Some(seq);
                                         }
-                                        error_streak = 0;
+                                        state.error_streak = 0;
+                                        self.notify_refresh();
                                     }
-                                    self.notify_refresh();
                                 }
                                 Ok(None) | Err(_) => break,
                             }
                         }
                         _ = wait_for_stop(&mut local_stop_rx, &mut shutdown_rx) => {
                             stopped = true;
-                            let _ = child.kill().await;
+                            let _ = stream.child.kill().await;
                             break;
                         }
                     }
@@ -382,132 +394,244 @@ impl AfProjector {
             }
 
             let exit_code = if stopped {
-                let _ = child.wait().await;
+                let status = stream.child.wait().await.ok();
+                let code = status.and_then(|s| s.code());
+                let _ = stream.record_audit(code);
                 let _ = stderr_task.await;
                 break;
             } else {
                 tokio::select! {
-                    status = child.wait() => status.ok().and_then(|s| s.code()),
+                    status = stream.child.wait() => status.ok().and_then(|s| s.code()),
                     _ = wait_for_stop(&mut local_stop_rx, &mut shutdown_rx) => {
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
+                        let _ = stream.child.kill().await;
+                        let status = stream.child.wait().await.ok();
+                        let code = status.and_then(|s| s.code());
+                        let _ = stream.record_audit(code);
                         let _ = stderr_task.await;
                         break;
                     }
                 }
             };
+            let _ = stream.record_audit(exit_code);
 
             let stderr_text = stderr_task.await.unwrap_or_default();
-            let prev_cursor = watch_cursor.clone();
-            let prev_seq = watch_since_seq;
-            let resumed_cursor = parse_resume_cursor(&stderr_text);
-            let cursor_advanced = resumed_cursor.is_some() && resumed_cursor != prev_cursor;
-            let seq_advanced = max_seq_this_run.is_some_and(|s| prev_seq.is_none_or(|p| s > p));
-
-            if cursor_advanced {
-                watch_cursor = resumed_cursor;
-            } else if seq_advanced && resumed_cursor.is_none() {
-                watch_cursor = None;
-            }
-            if seq_advanced && let Some(seq) = max_seq_this_run {
-                watch_since_seq = Some(seq);
-            }
-
-            let mut use_no_progress_backoff = false;
-            if exit_code == Some(2) {
-                let lower = stderr_text.to_ascii_lowercase();
-                if lower.contains("--cursor")
-                    && (lower.contains("unexpected") || lower.contains("unknown"))
-                {
-                    cursor_flag_supported = false;
-                    watch_cursor = None;
-                    use_no_progress_backoff = true;
-                } else if lower.contains("--since-seq")
-                    && (lower.contains("unexpected") || lower.contains("unknown"))
-                {
-                    since_seq_flag_supported = false;
-                    watch_since_seq = None;
-                    use_no_progress_backoff = true;
-                } else if lower.contains("cursor") {
-                    watch_cursor = None;
-                    use_no_progress_backoff = true;
-                } else if lower.contains("since-seq") || lower.contains("since_seq") {
-                    watch_since_seq = None;
-                    use_no_progress_backoff = true;
-                }
-            }
-
-            let healthy_window = started_at.elapsed() >= WATCH_HEALTHY_AFTER;
-            let made_progress = valid_lines > 0
-                && (cursor_advanced
-                    || seq_advanced
-                    || (prev_cursor.is_none() && max_seq_this_run.is_none()));
-
-            let delay = if exit_code == Some(0) && made_progress {
-                error_streak = 0;
-                no_progress_streak = 0;
-                Duration::from_millis(100)
-            } else if use_no_progress_backoff || (exit_code == Some(0) && !made_progress) {
-                no_progress_streak = no_progress_streak.saturating_add(1);
-                exp_backoff(
-                    WATCH_BACKOFF_BASE,
-                    WATCH_NO_PROGRESS_BACKOFF_MAX,
-                    no_progress_streak,
-                )
-            } else if healthy_window && made_progress {
-                error_streak = 0;
-                no_progress_streak = 0;
-                WATCH_BACKOFF_BASE
-            } else {
-                error_streak = error_streak.saturating_add(1);
-                exp_backoff(WATCH_BACKOFF_BASE, WATCH_BACKOFF_MAX, error_streak)
-            };
-
-            if sleep_interruptible(delay, &mut local_stop_rx, &mut shutdown_rx).await {
+            let delay = decide_watch_restart(
+                &mut state,
+                exit_code,
+                &stderr_text,
+                valid_lines,
+                max_seq_this_run,
+                started_at.elapsed(),
+                WATCH_TIMEOUT_WINDOW,
+            );
+            if !delay.is_zero()
+                && sleep_interruptible(delay, &mut local_stop_rx, &mut shutdown_rx).await
+            {
                 break;
             }
         }
     }
+}
 
-    async fn probe_state_root_if_needed(&self) -> Option<PathBuf> {
-        if std::env::var("AGENT_FLOW_STATE_ROOT")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
-        {
-            return None;
+#[derive(Debug, Clone)]
+struct WatchLoopState {
+    watch_cursor: Option<String>,
+    watch_since_seq: Option<u64>,
+    cursor_flag_supported: bool,
+    since_seq_flag_supported: bool,
+    error_streak: u32,
+    no_progress_streak: u32,
+}
+
+impl Default for WatchLoopState {
+    fn default() -> Self {
+        Self {
+            watch_cursor: None,
+            watch_since_seq: None,
+            cursor_flag_supported: true,
+            since_seq_flag_supported: true,
+            error_streak: 0,
+            no_progress_streak: 0,
         }
-        let argv = vec!["state-root".to_string()];
-        let out = invoke_af_with_options(AfInvokeOptions {
-            home_dir: &self.data_dir,
-            cwd: &self.data_dir,
-            argv: &argv,
-            kind: AfCallKind::Read,
-            human: false,
-            timeout_override: Some(Duration::from_secs(5)),
-            kill_grace_override: None,
-            state_root_override: None,
-            publish_credential: self.publish_credential.as_deref(),
-        })
-        .await
-        .ok()?;
-        if out.timed_out || out.code != Some(0) {
-            return None;
-        }
-        let parsed: Value = serde_json::from_str(out.stdout.trim()).ok()?;
-        parsed
-            .get("resolved")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedWatchCursor {
+    stream_seq: u64,
+    global_seq: u64,
+    runs: BTreeMap<(String, String), u64>,
+}
+
+fn parse_watch_cursor_parts(token: &str) -> Option<ParsedWatchCursor> {
+    if token.is_empty() || token.len() > MAX_WATCH_CURSOR_BYTES {
+        return None;
+    }
+    if token
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let body = token.strip_prefix("v1:")?;
+    let (header, runs_part) = match body.split_once(';') {
+        Some((h, r)) => (h, Some(r)),
+        None => (body, None),
+    };
+    let (stream_str, global_str) = header.split_once(':')?;
+    let stream_seq = stream_str.parse::<u64>().ok()?;
+    let global_seq = global_str.parse::<u64>().ok()?;
+    let mut runs = BTreeMap::new();
+    if let Some(raw_runs) = runs_part
+        && !raw_runs.is_empty()
+    {
+        for entry in raw_runs.split(',') {
+            let (key, seq_str) = entry.split_once('=')?;
+            let (project_id, run_id) = key.split_once('/')?;
+            if project_id.is_empty() || run_id.is_empty() {
+                return None;
+            }
+            let seq = seq_str.parse::<u64>().ok()?;
+            runs.insert((project_id.to_string(), run_id.to_string()), seq);
+        }
+    }
+    Some(ParsedWatchCursor {
+        stream_seq,
+        global_seq,
+        runs,
+    })
+}
+
+fn cursor_progressed(prev: Option<&str>, next: Option<&str>) -> bool {
+    let Some(next_raw) = next else {
+        return false;
+    };
+    let Some(next_parsed) = parse_watch_cursor_parts(next_raw) else {
+        return false;
+    };
+    let Some(prev_parsed) = prev.and_then(parse_watch_cursor_parts) else {
+        return next_parsed.stream_seq > 0
+            || next_parsed.global_seq > 0
+            || !next_parsed.runs.is_empty();
+    };
+    if next_parsed.global_seq > prev_parsed.global_seq {
+        return true;
+    }
+    for (k, next_seq) in &next_parsed.runs {
+        match prev_parsed.runs.get(k) {
+            Some(prev_seq) if next_seq > prev_seq => return true,
+            None => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn decide_watch_restart(
+    state: &mut WatchLoopState,
+    exit_code: Option<i32>,
+    stderr_text: &str,
+    valid_lines: u64,
+    max_seq_this_run: Option<u64>,
+    elapsed: Duration,
+    timeout_window: Duration,
+) -> Duration {
+    let prev_cursor = state.watch_cursor.clone();
+    let prev_seq = state.watch_since_seq;
+    let resumed_cursor = parse_resume_cursor(stderr_text);
+    let cursor_advanced = cursor_progressed(prev_cursor.as_deref(), resumed_cursor.as_deref());
+    let seq_advanced = max_seq_this_run.is_some_and(|s| prev_seq.is_none_or(|p| s > p));
+    let lower_stderr = stderr_text.to_ascii_lowercase();
+    let cursor_omitted_for_size = resumed_cursor.is_none()
+        && (lower_stderr.contains("65536")
+            || lower_stderr.contains("65,536")
+            || lower_stderr.contains("omitted"));
+
+    if let Some(ref cur) = resumed_cursor {
+        if let Some(parsed) = parse_watch_cursor_parts(cur)
+            && parsed.stream_seq > 0
+            && state
+                .watch_since_seq
+                .is_none_or(|prev| parsed.stream_seq > prev)
+        {
+            state.watch_since_seq = Some(parsed.stream_seq);
+        }
+        state.watch_cursor = Some(cur.clone());
+    } else if cursor_omitted_for_size {
+        state.watch_cursor = None;
+    }
+    if seq_advanced && let Some(seq) = max_seq_this_run {
+        state.watch_since_seq = Some(seq);
+    }
+
+    if exit_code == Some(2) {
+        let lower = stderr_text.to_ascii_lowercase();
+        if lower.contains("--cursor") && (lower.contains("unexpected") || lower.contains("unknown"))
+        {
+            state.cursor_flag_supported = false;
+            state.watch_cursor = None;
+        } else if lower.contains("--since-seq")
+            && (lower.contains("unexpected") || lower.contains("unknown"))
+        {
+            state.since_seq_flag_supported = false;
+            state.watch_since_seq = None;
+        } else if lower.contains("cursor") {
+            state.watch_cursor = None;
+        } else if lower.contains("since-seq") || lower.contains("since_seq") {
+            state.watch_since_seq = None;
+        }
+        state.no_progress_streak = state.no_progress_streak.saturating_add(1);
+        return exp_backoff(
+            WATCH_NO_PROGRESS_BACKOFF_BASE,
+            WATCH_NO_PROGRESS_BACKOFF_MAX,
+            state.no_progress_streak,
+        );
+    }
+
+    let progressed = cursor_advanced || valid_lines > 0 || seq_advanced;
+    if exit_code == Some(1) {
+        if progressed || elapsed >= timeout_window {
+            state.error_streak = 0;
+            state.no_progress_streak = 0;
+            if resumed_cursor.is_none() && prev_cursor.is_none() {
+                state.watch_cursor = None;
+            }
+            return Duration::ZERO;
+        }
+        state.no_progress_streak = state.no_progress_streak.saturating_add(1);
+        return exp_backoff(
+            WATCH_NO_PROGRESS_BACKOFF_BASE,
+            WATCH_NO_PROGRESS_BACKOFF_MAX,
+            state.no_progress_streak,
+        );
+    }
+
+    if exit_code == Some(0) {
+        if progressed {
+            state.error_streak = 0;
+            state.no_progress_streak = 0;
+            return Duration::ZERO;
+        }
+        state.no_progress_streak = state.no_progress_streak.saturating_add(1);
+        return exp_backoff(
+            WATCH_NO_PROGRESS_BACKOFF_BASE,
+            WATCH_NO_PROGRESS_BACKOFF_MAX,
+            state.no_progress_streak,
+        );
+    }
+
+    state.error_streak = state.error_streak.saturating_add(1);
+    exp_backoff(WATCH_BACKOFF_BASE, WATCH_BACKOFF_MAX, state.error_streak)
 }
 
 fn extract_watch_seq(parsed: &Value) -> Option<u64> {
     parsed
-        .get("seq")
+        .get("watch_seq")
+        .or_else(|| parsed.get("global_seq"))
+        .or_else(|| parsed.get("seq"))
         .or_else(|| parsed.get("sequence"))
         .and_then(Value::as_u64)
+        .filter(|&seq| seq > 0)
 }
 
 fn parse_resume_cursor(stderr: &str) -> Option<String> {
@@ -515,12 +639,33 @@ fn parse_resume_cursor(stderr: &str) -> Option<String> {
         if let Some(idx) = line.find("--cursor ") {
             let rest = line[idx + "--cursor ".len()..].trim();
             let token = rest.split_whitespace().next()?;
-            if !token.is_empty() {
+            if parse_watch_cursor_parts(token).is_some() {
                 return Some(token.to_string());
             }
         }
     }
     None
+}
+
+async fn read_bounded_tail<R: tokio::io::AsyncRead + Unpin>(
+    mut pipe: R,
+    max_bytes: usize,
+) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > max_bytes {
+                    let drop_len = buf.len() - max_bytes;
+                    buf.drain(..drop_len);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 fn exp_backoff(base: Duration, max: Duration, streak: u32) -> Duration {
@@ -561,5 +706,140 @@ async fn sleep_interruptible(
     tokio::select! {
         _ = tokio::time::sleep(duration) => false,
         _ = wait_for_stop(local_stop_rx, shutdown_rx) => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extract_watch_seq_prefers_watch_seq_and_global_seq_and_rejects_zero() {
+        assert_eq!(
+            extract_watch_seq(&json!({"watch_seq": 42, "global_seq": 10, "seq": 3})),
+            Some(42)
+        );
+        assert_eq!(
+            extract_watch_seq(&json!({"global_seq": 19, "seq": 3})),
+            Some(19)
+        );
+        assert_eq!(extract_watch_seq(&json!({"seq": 7})), Some(7));
+        assert_eq!(extract_watch_seq(&json!({"watch_seq": 0})), None);
+        assert_eq!(extract_watch_seq(&json!({"seq": 0})), None);
+    }
+
+    #[test]
+    fn parse_resume_cursor_validates_v1_grammar_and_rejects_malformed_or_oversized() {
+        assert_eq!(
+            parse_resume_cursor(
+                "rotated; resume with --cursor v1:1000:12;proj-a/run-1=45,proj-b/run-2=9"
+            ),
+            Some("v1:1000:12;proj-a/run-1=45,proj-b/run-2=9".to_string())
+        );
+        assert_eq!(
+            parse_resume_cursor("resume --cursor v1:10:0"),
+            Some("v1:10:0".to_string())
+        );
+        assert_eq!(parse_resume_cursor("invalid --cursor value"), None);
+        assert_eq!(parse_resume_cursor("error --cursor v2:1:2"), None);
+        assert_eq!(parse_resume_cursor("error --cursor v1:1:2;badentry"), None);
+        let huge = format!(
+            "resume --cursor v1:1:1;p/{}=1",
+            "a".repeat(MAX_WATCH_CURSOR_BYTES)
+        );
+        assert_eq!(parse_resume_cursor(&huge), None);
+    }
+
+    #[test]
+    fn decide_watch_restart_implements_section_10_exit_1_rotation_timeout_and_backoff() {
+        let mut state = WatchLoopState::default();
+        let d1 = decide_watch_restart(
+            &mut state,
+            Some(1),
+            "max events; resume with --cursor v1:1000:5;p1/r1=10",
+            1000,
+            Some(1000),
+            Duration::from_secs(1),
+            WATCH_TIMEOUT_WINDOW,
+        );
+        assert_eq!(d1, Duration::ZERO);
+        assert_eq!(state.watch_cursor.as_deref(), Some("v1:1000:5;p1/r1=10"));
+        assert_eq!(state.watch_since_seq, Some(1000));
+        assert_eq!(state.no_progress_streak, 0);
+
+        let d2 = decide_watch_restart(
+            &mut state,
+            Some(1),
+            "watch timed out at watch_seq=1000",
+            0,
+            None,
+            WATCH_TIMEOUT_WINDOW,
+            WATCH_TIMEOUT_WINDOW,
+        );
+        assert_eq!(d2, Duration::ZERO);
+        assert_eq!(
+            state.watch_cursor.as_deref(),
+            Some("v1:1000:5;p1/r1=10"),
+            "3600s timeout must retain last --cursor"
+        );
+
+        let d3 = decide_watch_restart(
+            &mut state,
+            Some(1),
+            "exited early without progress",
+            0,
+            None,
+            Duration::from_secs(2),
+            WATCH_TIMEOUT_WINDOW,
+        );
+        assert_eq!(d3, Duration::from_millis(1000));
+        let d4 = decide_watch_restart(
+            &mut state,
+            Some(1),
+            "exited early without progress",
+            0,
+            None,
+            Duration::from_secs(2),
+            WATCH_TIMEOUT_WINDOW,
+        );
+        assert_eq!(d4, Duration::from_millis(2000));
+
+        let d5 = decide_watch_restart(
+            &mut state,
+            Some(1),
+            "cursor omitted (>65,536 B), resume with --since-seq 2000",
+            1000,
+            Some(2000),
+            Duration::from_secs(3),
+            WATCH_TIMEOUT_WINDOW,
+        );
+        assert_eq!(d5, Duration::ZERO);
+        assert_eq!(state.watch_cursor, None);
+        assert_eq!(state.watch_since_seq, Some(2000));
+        assert_eq!(state.no_progress_streak, 0);
+    }
+
+    #[tokio::test]
+    async fn start_followed_immediately_by_shutdown_drains_all_handles_without_race() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-proj-lifecycle-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let (_tx, rx) = watch::channel(false);
+        let projector = AfProjector::new(dir.clone(), None, rx);
+        projector.start();
+        {
+            let guard = projector.tasks.lock().expect("lock tasks");
+            assert_eq!(guard.len(), 2);
+        }
+        projector.shutdown().await;
+        {
+            let guard = projector.tasks.lock().expect("lock tasks");
+            assert!(guard.is_empty());
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

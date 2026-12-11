@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use af_desk_db::rusqlite::Connection;
 use af_desk_db::test_support::migrations_dir;
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::publish_credential::PublishCredentialOptions;
+use af_desk_server::publish_credential::{
+    PublishCredentialError, PublishCredentialErrorCode, PublishCredentialOptions,
+};
 use af_desk_server::server::{spawn_server, spawn_server_with_publish_credential};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -19,14 +21,28 @@ use tokio::net::TcpStream;
 const TEST_TOKEN: &str = "proj-recovery-token-0123456789abcdef";
 const SYNTHETIC_PUBLISH_TOKEN: &str = "ghp_synthetic_projection_recovery_0123456789";
 
-fn unique_temp_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "af-proj-rec-{label}-{}-{}",
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    ));
-    fs::create_dir_all(&dir).expect("create temp root");
-    dir
+struct TempGuard(PathBuf);
+
+impl TempGuard {
+    fn new(label: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "af-proj-rec-{label}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).expect("create temp root");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
@@ -196,7 +212,8 @@ where
 #[tokio::test]
 async fn publish_credential_rejects_worktree_and_project_reported_by_live_af_without_seeded_projection_db()
  {
-    let root = unique_temp_dir("pubcred-live");
+    let guard = TempGuard::new("pubcred-live");
+    let root = guard.path().to_path_buf();
     let data_dir = root.join("data");
     let lock_dir = root.join("lock");
     let state_root = root.join("state");
@@ -308,7 +325,7 @@ async fn publish_credential_rejects_worktree_and_project_reported_by_live_af_wit
         env_override: Some(BTreeMap::new()),
         ..PublishCredentialOptions::default()
     };
-    match spawn_server_with_publish_credential(
+    let repo_err = match spawn_server_with_publish_credential(
         test_config(&data_dir, &lock_dir),
         None,
         Some(repo_opts),
@@ -319,8 +336,14 @@ async fn publish_credential_rejects_worktree_and_project_reported_by_live_af_wit
             srv.shutdown().await;
             panic!("startup must reject publish credential inside fake af project path");
         }
-        Err(_) => {}
-    }
+        Err(err) => err.to_string(),
+    };
+    assert!(
+        repo_err.to_ascii_lowercase().contains("forbidden")
+            || repo_err.to_ascii_lowercase().contains("prohibited")
+            || repo_err.to_ascii_lowercase().contains("inside"),
+        "unexpected startup error for project path credential: {repo_err}"
+    );
 
     let cred_outside =
         write_credential_file(&etc_dir.join("pub.token"), SYNTHETIC_PUBLISH_TOKEN, 0o400);
@@ -371,7 +394,8 @@ async fn publish_credential_rejects_worktree_and_project_reported_by_live_af_wit
 
 #[tokio::test]
 async fn qa_request_commit_sha_enforced_from_live_af_projection_and_web_body_without_sha() {
-    let root = unique_temp_dir("qa-live");
+    let guard = TempGuard::new("qa-live");
+    let root = guard.path().to_path_buf();
     let data_dir = root.join("data");
     let lock_dir = root.join("lock");
     let state_root = root.join("state");
@@ -543,7 +567,8 @@ async fn qa_request_commit_sha_enforced_from_live_af_projection_and_web_body_wit
 
 #[tokio::test]
 async fn snapshot_and_af_state_populated_from_live_af_projection_and_updates_on_watch_event() {
-    let root = unique_temp_dir("snap-watch");
+    let guard = TempGuard::new("snap-watch");
+    let root = guard.path().to_path_buf();
     let data_dir = root.join("data");
     let lock_dir = root.join("lock");
     let state_root = root.join("state");
@@ -711,7 +736,8 @@ async fn snapshot_and_af_state_populated_from_live_af_projection_and_updates_on_
 
 #[tokio::test]
 async fn harness_progress_includes_live_af_runs_without_seeded_projection_db() {
-    let root = unique_temp_dir("harness-live");
+    let guard = TempGuard::new("harness-live");
+    let root = guard.path().to_path_buf();
     let data_dir = root.join("data");
     let lock_dir = root.join("lock");
     let state_root = root.join("state");
@@ -787,7 +813,8 @@ async fn harness_progress_includes_live_af_runs_without_seeded_projection_db() {
 
 #[tokio::test]
 async fn ts_era_stale_and_corrupt_projection_db_recovered_by_live_af_projector() {
-    let root = unique_temp_dir("ts-legacy");
+    let guard = TempGuard::new("ts-legacy");
+    let root = guard.path().to_path_buf();
     let data_dir = root.join("data");
     let lock_dir = root.join("lock");
     let state_root = root.join("state");
@@ -938,4 +965,178 @@ async fn ts_era_stale_and_corrupt_projection_db_recovered_by_live_af_projector()
     )
     .await;
     srv2.shutdown().await;
+}
+
+#[tokio::test]
+async fn publish_credential_fails_closed_when_locked_af_fails_or_returns_incomplete_snapshot() {
+    let guard = TempGuard::new("pubcred-fail-closed");
+    let root = guard.path();
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let state_root = root.join("state");
+    let data_vol = root.join("data-vol");
+    let etc_dir = root.join("etc-secrets");
+    let bin_dir = root.join("bin");
+    for d in [
+        &data_dir,
+        &lock_dir,
+        &state_root,
+        &data_vol,
+        &etc_dir,
+        &bin_dir,
+    ] {
+        fs::create_dir_all(d).expect("mkdir");
+    }
+
+    let cred_file =
+        write_credential_file(&etc_dir.join("pub.token"), SYNTHETIC_PUBLISH_TOKEN, 0o400);
+    let make_opts = || PublishCredentialOptions {
+        file: Some(cred_file.clone()),
+        data_volume_root: Some(data_vol.clone()),
+        forbidden_roots: vec![],
+        env_override: Some(BTreeMap::new()),
+        ..PublishCredentialOptions::default()
+    };
+
+    let failing_af = bin_dir.join("af-fail");
+    fs::write(&failing_af, "#!/bin/sh\necho 'boom' >&2\nexit 1\n").expect("write failing af");
+    fs::set_permissions(&failing_af, fs::Permissions::from_mode(0o755)).expect("chmod");
+    fs::write(
+        data_dir.join("tools.lock.json"),
+        json!({ "schema": 1, "af": { "path": failing_af.display().to_string(), "version": "0.1.0" } })
+            .to_string(),
+    )
+    .expect("write lock");
+
+    let err_exit = match spawn_server_with_publish_credential(
+        test_config(&data_dir, &lock_dir),
+        None,
+        Some(make_opts()),
+    )
+    .await
+    {
+        Ok(srv) => {
+            srv.shutdown().await;
+            panic!("startup must fail closed when locked af exits non-zero");
+        }
+        Err(err) => err,
+    };
+    let cred_err = err_exit
+        .downcast_ref::<PublishCredentialError>()
+        .unwrap_or_else(|| panic!("expected PublishCredentialError, got {err_exit}"));
+    assert_eq!(cred_err.code, PublishCredentialErrorCode::Unreadable);
+
+    let board_file = root.join("err-board.json");
+    fs::write(
+        &board_file,
+        json!({
+            "schema": "af-board/1",
+            "state_root": state_root.display().to_string(),
+            "global": { "hold": null, "roles": [] },
+            "self": { "version": "0.1.0" },
+            "projects": [
+                { "id": "proj-broken", "path": "/tmp/repo-broken", "error": "cannot read repo" }
+            ]
+        })
+        .to_string(),
+    )
+    .expect("write error board");
+    install_fake_af(&bin_dir, &data_dir, &state_root, &board_file, None);
+
+    let err_incomplete = match spawn_server_with_publish_credential(
+        test_config(&data_dir, &lock_dir),
+        None,
+        Some(make_opts()),
+    )
+    .await
+    {
+        Ok(srv) => {
+            srv.shutdown().await;
+            panic!("startup must fail closed when snapshot contains project error");
+        }
+        Err(err) => err,
+    };
+    let cred_err2 = err_incomplete
+        .downcast_ref::<PublishCredentialError>()
+        .unwrap_or_else(|| panic!("expected PublishCredentialError, got {err_incomplete}"));
+    assert_eq!(cred_err2.code, PublishCredentialErrorCode::Unreadable);
+
+    fs::write(data_dir.join("tools.lock.json"), b"{not-valid-json").expect("corrupt lock");
+    let err_tampered = match spawn_server_with_publish_credential(
+        test_config(&data_dir, &lock_dir),
+        None,
+        Some(make_opts()),
+    )
+    .await
+    {
+        Ok(srv) => {
+            srv.shutdown().await;
+            panic!("startup must fail closed when tools.lock.json is invalid");
+        }
+        Err(err) => err,
+    };
+    let cred_err3 = err_tampered
+        .downcast_ref::<PublishCredentialError>()
+        .unwrap_or_else(|| panic!("expected PublishCredentialError, got {err_tampered}"));
+    assert_eq!(cred_err3.code, PublishCredentialErrorCode::Unreadable);
+}
+
+#[tokio::test]
+async fn watch_loop_records_af_calls_jsonl_via_single_spawner() {
+    let guard = TempGuard::new("watch-audit");
+    let root = guard.path();
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let state_root = root.join("state");
+    let bin_dir = root.join("bin");
+    for d in [&data_dir, &lock_dir, &state_root, &bin_dir] {
+        fs::create_dir_all(d).expect("mkdir");
+    }
+
+    let board_file = root.join("board.json");
+    fs::write(
+        &board_file,
+        json!({
+            "schema": "af-board/1",
+            "state_root": state_root.display().to_string(),
+            "global": { "hold": null, "roles": [] },
+            "self": { "version": "0.1.0" },
+            "projects": []
+        })
+        .to_string(),
+    )
+    .expect("write board");
+    let watch_trigger = root.join("watch.trigger");
+    fs::write(&watch_trigger, "{\"watch_seq\":1,\"type\":\"run.state\"}\n").expect("write trigger");
+    install_fake_af(
+        &bin_dir,
+        &data_dir,
+        &state_root,
+        &board_file,
+        Some(&watch_trigger),
+    );
+
+    let srv = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    wait_until_async(
+        "watch invocation recorded in af-calls.jsonl",
+        Duration::from_secs(5),
+        || async {
+            let Ok(raw) = fs::read_to_string(data_dir.join("af-calls.jsonl")) else {
+                return false;
+            };
+            raw.lines().filter(|l| !l.trim().is_empty()).any(|line| {
+                serde_json::from_str::<Value>(line).is_ok_and(|v| {
+                    v["kind"] == "read"
+                        && v["human"] == false
+                        && v["argv"]
+                            .as_array()
+                            .is_some_and(|a| a.iter().any(|x| x == "--watch"))
+                })
+            })
+        },
+    )
+    .await;
+    srv.shutdown().await;
 }

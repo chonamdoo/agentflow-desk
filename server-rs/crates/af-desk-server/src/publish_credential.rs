@@ -76,6 +76,10 @@ pub struct PublishCredentialError {
 }
 
 impl PublishCredentialError {
+    pub(crate) fn unreadable(message: impl Into<String>) -> Self {
+        Self::new(PublishCredentialErrorCode::Unreadable, message)
+    }
+
     fn new(code: PublishCredentialErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,

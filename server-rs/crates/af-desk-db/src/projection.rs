@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
+use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
@@ -33,20 +34,16 @@ impl ProjectionReader {
             return None;
         }
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        Connection::open_with_flags(&self.db_path, flags).ok()
+        let conn = Connection::open_with_flags(&self.db_path, flags).ok()?;
+        let _ = conn.busy_timeout(Duration::from_millis(5000));
+        Some(conn)
     }
 
     pub fn is_initialized(&self) -> bool {
         let Some(conn) = self.open_readonly() else {
             return false;
         };
-        let mut stmt = match conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'projects'")
-        {
-            Ok(s) => s,
-            Err(_) => return false,
-        };
-        stmt.exists([]).unwrap_or(false)
+        has_projection_tables(&conn)
     }
 
     pub fn lookup_pr_commit_sha(
@@ -70,6 +67,7 @@ impl ProjectionReader {
 
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(&self.db_path, flags)?;
+        conn.busy_timeout(Duration::from_millis(5000))?;
         let mut table_stmt = conn.prepare(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('projects', 'runs', 'meta')",
         )?;

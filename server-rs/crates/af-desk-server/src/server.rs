@@ -498,13 +498,42 @@ impl ServerState {
             if config.legacy_upstream.is_none()
                 && let Some(ref dir) = data_dir
             {
-                let _ = refresh_projection_once_with_env(
+                let refresh_res = refresh_projection_once_with_env(
                     dir,
                     None,
                     Some(cred),
                     cred_opts.env_override.as_ref(),
                 )
                 .await;
+                let refresh_err = match refresh_res {
+                    Ok(
+                        crate::features::af_cli::projector::ProjectionRefreshOutcome::AfUnavailable,
+                    ) => None,
+                    Ok(crate::features::af_cli::projector::ProjectionRefreshOutcome::Applied(
+                        report,
+                    )) if report.is_complete() => None,
+                    Ok(crate::features::af_cli::projector::ProjectionRefreshOutcome::Applied(
+                        report,
+                    )) => {
+                        let mut reasons = report.project_errors;
+                        reasons.extend(report.validation_errors);
+                        Some(format!(
+                            "Startup af projection snapshot was incomplete before publish credential validation: {}",
+                            reasons.join("; ")
+                        ))
+                    }
+                    Err(err) => Some(format!(
+                        "Startup af projection refresh failed before publish credential validation: {err}"
+                    )),
+                };
+                if let Some(msg) = refresh_err {
+                    if let Some(ref opened_db) = db {
+                        let _ = opened_db.close();
+                    }
+                    return Err(Box::new(
+                        crate::publish_credential::PublishCredentialError::unreadable(msg),
+                    ));
+                }
             }
             let validation =
                 (|| -> Result<(), crate::publish_credential::PublishCredentialError> {
