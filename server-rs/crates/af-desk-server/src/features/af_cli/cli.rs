@@ -1136,16 +1136,15 @@ fn build_af_op_argv_with_mode(
             if non_empty_body_str(body, &["project"]).is_none() {
                 return Err(("invalid_request", "Project is required".to_string()));
             }
-            let Some(run) = non_empty_body_str(body, &["run"]) else {
+            let Some(run) = body.get("run").and_then(Value::as_str) else {
                 return Err(("invalid_request", "Run is required".to_string()));
             };
-            if run.starts_with('-')
+            if run.is_empty()
+                || run.starts_with('-')
                 || run.contains("..")
                 || run.contains('/')
                 || run.contains('\\')
-                || run
-                    .bytes()
-                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                || run.chars().any(|c| c.is_whitespace() || c.is_control())
             {
                 return Err(("invalid_request", format!("Invalid run: {run}")));
             }
@@ -4768,7 +4767,11 @@ mod tests {
         for bad in [
             json!({ "run": "run-1" }),
             json!({ "project": "/tmp/demo" }),
+            json!({ "project": "/tmp/demo", "run": "" }),
             json!({ "project": "/tmp/demo", "run": "   " }),
+            json!({ "project": "/tmp/demo", "run": " run-1" }),
+            json!({ "project": "/tmp/demo", "run": "run-1\n" }),
+            json!({ "project": "/tmp/demo", "run": "run\u{00a0}1" }),
             json!({ "project": "/tmp/demo", "run": "--all" }),
             json!({ "project": "/tmp/demo", "run": "run 1" }),
             json!({ "project": "/tmp/demo", "run": "../escape" }),

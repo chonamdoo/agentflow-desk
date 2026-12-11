@@ -3747,6 +3747,10 @@ async fn dispatch_authenticated(
             {
                 sync_db_events_and_notify(db, &state.batch4_state).await;
                 if decoded_path.starts_with("/api/af/")
+                    && !matches!(
+                        decoded_path.as_str(),
+                        "/api/af/cost" | "/api/af/board" | "/api/af/doctor"
+                    )
                     && let Some(projector) = &state.af_projector
                 {
                     projector.notify_refresh();
@@ -3791,6 +3795,10 @@ async fn dispatch_authenticated(
             {
                 sync_db_events_and_notify(db, &state.batch4_state).await;
                 if decoded_path.starts_with("/api/af/")
+                    && !matches!(
+                        decoded_path.as_str(),
+                        "/api/af/cost" | "/api/af/board" | "/api/af/doctor"
+                    )
                     && let Some(projector) = &state.af_projector
                 {
                     projector.notify_refresh();

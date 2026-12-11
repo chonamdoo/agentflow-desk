@@ -1812,6 +1812,12 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ## 변경 기록
 
+### 2026-12-12, 설계 변경 (읽기 전용 `POST /api/af/cost` 화면 조작 추가 — §7.2 개정, 소유자 결정 D5③=A, #700 / #667 P8)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§7.2` 변환표에 읽기 전용 `POST /api/af/cost` 조작(본문 `{"project","run"}` → `af cost --run <run> --by task`, `kind: "read"`, 기한 10초, `human: false` 고정으로 `AF_HUMAN_SURFACE` 미부착, 투영기 강제 갱신 제외, 원문 그대로 전달, `af-calls.jsonl` 기록)을 추가하고 `M1.md` §4·C5와 동기화했다 | `#667 P8` 작업당 토큰 표시를 위해 닫힌 화면 조작 목록에 읽기 전용 `cost` 단발 호출 하나를 소유자 결정 D5③=A(`#700`, `IMPLEMENTER-GUIDE §8`)에 따라 추가한다. 원장·중단·정책 전이를 바꾸지 않아 정형 모델은 무변경 | `design/SPEC/CONTRACTS.md`, `design/SPEC/M1.md`, `design/DESIGN.md`, `af-desk-server`(`features/af_cli/cli.rs`, `server.rs`) |
+
 ### 2026-12-12, 그룹 룸 제안과 라우팅 통합 (#754)
 
 | 무엇을 | 왜 | 닿는 패키지 |
