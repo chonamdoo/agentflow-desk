@@ -3864,14 +3864,12 @@ pub(crate) async fn run_agy_acp_turn<F>(
 where
     F: FnMut(CliProgressSignal),
 {
-    run_agy_acp_turn_with_sandbox(
-        command,
-        request,
-        None,
-        crate::providers::agy_sandbox_profile::agy_pm_sandbox_effective_support(),
-        on_progress,
-    )
-    .await
+    let support = crate::providers::agy_sandbox_profile::agy_pm_sandbox_support_for_desk(
+        request
+            .sandbox_host
+            .and_then(|host| host.data_dir.as_deref()),
+    );
+    run_agy_acp_turn_with_sandbox(command, request, None, support, on_progress).await
 }
 
 fn filter_sandbox_work_items_mcp(

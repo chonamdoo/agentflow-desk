@@ -861,7 +861,7 @@ async fn handle_triage_route(
                     None,
                     &body,
                 )?;
-                if crate::providers::is_agy_read_only_resolved_session_body(&resolved) {
+                if crate::providers::is_agy_read_only_resolved_session_body(&data_dir, &resolved) {
                     return Err(af_desk_db::DbError::Conflict {
                         code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
                         message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
@@ -922,7 +922,7 @@ async fn handle_triage_route(
                     None,
                     &body,
                 )?;
-                if crate::providers::is_agy_read_only_resolved_session_body(&resolved) {
+                if crate::providers::is_agy_read_only_resolved_session_body(&data_dir, &resolved) {
                     return Err(af_desk_db::DbError::Conflict {
                         code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
                         message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),

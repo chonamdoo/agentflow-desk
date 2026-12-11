@@ -77,6 +77,8 @@ pub trait ComputerUseHelper {
 
 #[derive(Clone, Copy, Default)]
 pub struct ProbeCtx<'a> {
+    data_dir: Option<&'a std::path::Path>,
+    settings: Option<&'a serde_json::Value>,
     computer_use: Option<&'a (dyn ComputerUseHelper + Sync)>,
     qa_browser: Option<&'a QaBrowserManager>,
     live_browser: Option<&'a LiveBrowserManager>,
@@ -85,9 +87,22 @@ pub struct ProbeCtx<'a> {
 impl<'a> ProbeCtx<'a> {
     pub fn new(computer_use: Option<&'a (dyn ComputerUseHelper + Sync)>) -> Self {
         Self {
+            data_dir: None,
+            settings: None,
             computer_use,
             qa_browser: None,
             live_browser: None,
+        }
+    }
+
+    pub(crate) fn with_data_dir(self, data_dir: Option<&'a std::path::Path>) -> Self {
+        Self { data_dir, ..self }
+    }
+
+    pub(crate) fn with_settings(self, settings: &'a serde_json::Value) -> Self {
+        Self {
+            settings: Some(settings),
+            ..self
         }
     }
 

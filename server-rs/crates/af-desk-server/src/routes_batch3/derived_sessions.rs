@@ -912,6 +912,7 @@ async fn run_handoff_or_review(
 
     if kind == DerivedKind::Review
         && crate::providers::is_agy_read_only_session_input(
+            ctx.data_dir,
             target_provider.id(),
             "agent",
             Some("read_only"),

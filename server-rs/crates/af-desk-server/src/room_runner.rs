@@ -1818,7 +1818,11 @@ async fn run_room_cli_pass(
         .permission
         .clamp_bot_turn_with_policy(enforced_room_autonomy, enforced_room_ask);
     let effective_permission = turn.permission;
-    if let Err(err) = crate::providers::ensure_provider_supports_bot_turn(params.provider, &turn) {
+    if let Err(err) = crate::providers::ensure_provider_supports_bot_turn(
+        Some(&params.runtime.data_dir),
+        params.provider,
+        &turn,
+    ) {
         return TurnExecutionResult::Failed(BotTurnFailure {
             error: CliTurnError::new(err.code(), err.message()),
             provider: Some(params.provider.id().to_string()),
@@ -1914,31 +1918,34 @@ async fn run_room_cli_pass(
         _ => params.instructions.clone(),
     };
     let build_transport = |model_override: Option<&str>| {
-        params.provider.try_launch(&TurnRequest {
-            prompt: params.prompt,
-            resume_token: None,
-            model: model_override,
-            effort: params.effort,
-            instructions: &effective_instructions,
-            handoff_context: params.transcript_context,
-            permission: effective_permission,
-            isolation: IsolationScope::Bot,
-            account_env: params.account_env,
-            routing: params.routing.cloned(),
-            readonly_mcp: readonly_mcp_session
-                .as_ref()
-                .map(|session| session.attachment.clone()),
-            session_work_items_mcp: None,
-            skill_mcp: skill_mcp_session
-                .as_ref()
-                .map(|session| session.attachment.clone()),
-            external_mcp: external_mcp_session
-                .as_ref()
-                .map(|session| session.attachment.clone()),
-            attachments: launch_attachments,
-            extra_readable_dirs: launch_extra_dirs,
-            cwd: Some(params.cli.cwd.as_path()),
-        })
+        params.provider.try_launch_in(
+            Some(&params.runtime.data_dir),
+            &TurnRequest {
+                prompt: params.prompt,
+                resume_token: None,
+                model: model_override,
+                effort: params.effort,
+                instructions: &effective_instructions,
+                handoff_context: params.transcript_context,
+                permission: effective_permission,
+                isolation: IsolationScope::Bot,
+                account_env: params.account_env,
+                routing: params.routing.cloned(),
+                readonly_mcp: readonly_mcp_session
+                    .as_ref()
+                    .map(|session| session.attachment.clone()),
+                session_work_items_mcp: None,
+                skill_mcp: skill_mcp_session
+                    .as_ref()
+                    .map(|session| session.attachment.clone()),
+                external_mcp: external_mcp_session
+                    .as_ref()
+                    .map(|session| session.attachment.clone()),
+                attachments: launch_attachments,
+                extra_readable_dirs: launch_extra_dirs,
+                cwd: Some(params.cli.cwd.as_path()),
+            },
+        )
     };
     let shadow_db = Arc::clone(&params.runtime.db);
     let shadow_data_dir = params.runtime.data_dir.clone();

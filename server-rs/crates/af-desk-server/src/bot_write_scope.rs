@@ -32,8 +32,13 @@ fn effective_write_scope_for_bot(
         };
     let bot_id = bot.get("botId").and_then(Value::as_str).unwrap_or_default();
     let cwd_kind = crate::bot_chat_runner::precheck_cwd_kind(db, bot_id, context, None)?;
-    let gate =
-        crate::bot_chat_runner::gate_bot_turn(bot, provider_id.as_deref(), context, cwd_kind);
+    let gate = crate::bot_chat_runner::gate_bot_turn(
+        db.data_dir(),
+        bot,
+        provider_id.as_deref(),
+        context,
+        cwd_kind,
+    );
     let direct = match (gate.blocked_by, &gate.turn.write_scope) {
         (Some(capability), af_protocol::bots::BotDirectWriteScope::ReadOnly { reason }) => {
             af_protocol::bots::BotDirectWriteScope::unavailable(*reason, capability)

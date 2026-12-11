@@ -484,6 +484,26 @@ async fn p3_p4_p5_enforces_disabled_allowlist_default_model_no_fallback_and_owne
         .expect("mobile sessionToken")
         .to_string();
 
+    let (st, mobile_sandbox) = fx
+        .req_with_token(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({"providers":{"agyReadOnlySandbox":true}})),
+            &mobile_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{mobile_sandbox}");
+    assert_eq!(mobile_sandbox["error"]["code"], "owner_required");
+    let (st, preflight) = fx
+        .req_with_token(
+            Method::POST,
+            "/api/policy/evaluate",
+            Some(json!({"surface":"session","provider":"claude","model":"not-listed"})),
+            &mobile_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{preflight}");
+    assert_eq!(preflight["code"], "model_not_allowed");
     let (st, mobile_allowlist_deny) = fx
         .req_with_token(
             Method::PATCH,
@@ -1624,5 +1644,172 @@ async fn mc_owner_only_allowlist_auto_enroll_on_provider_enable_and_account_defa
     );
     assert_eq!(fx.invocation_lines().len(), 5);
 
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn snapshot_and_preflight_match_policy_for_all_execution_slots() {
+    use af_policy::{
+        AccountCandidate, AllowlistEntry, AutonomyInput, AutonomyLevel, ElevationGrant,
+        ModelResolutionInput, PolicyDecision, PolicyInput, PolicyModelTarget, StopInput,
+    };
+    let providers = ["claude", "codex", "agy"];
+    let model = "matrix-model";
+    let account = af_desk_server::policy_shadow::IMPLICIT_DEFAULT_ACCOUNT;
+    let allowlist: Vec<_> = providers
+        .iter()
+        .map(|p| AllowlistEntry {
+            provider: p.to_string(),
+            model: model.into(),
+            account: account.into(),
+        })
+        .collect();
+    let fx = ProviderPolicyFx::start_with_settings(DEFAULT_FAKE_SCRIPT, Some(json!({
+        "providers": {"allowlist": allowlist, "defaultModels": {"claude":model,"codex":model,"agy":model}},
+        "autonomy": {"default":"auto","ownerCap":"auto"},
+        "automations":{"enabled":true}
+    }))).await;
+    let protected = fx.repo.join(".git");
+    let (status, preview) = fx
+        .req(
+            Method::POST,
+            "/api/policy/evaluate",
+            Some(json!({"provider":"codex","surface":"session","cwd":protected})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let (status, blocked) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({"provider":"codex","cwd":protected,"text":"check protected cwd"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{blocked}");
+    assert_eq!(preview["code"], "protected_path");
+    assert_eq!(preview["code"], blocked["error"]["code"]);
+    for (estop, disabled) in [(false, false), (false, true), (true, true)] {
+        if disabled && !estop {
+            let (status, body) = fx
+                .req(
+                    Method::PATCH,
+                    "/api/settings",
+                    Some(json!({"providers":{"disabled":["codex"]}})),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        if estop {
+            let (status, body) = fx
+                .req(
+                    Method::POST,
+                    "/api/bots/estop",
+                    Some(json!({"active":true})),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let (status, snapshot) = fx.req(Method::GET, "/api/snapshot", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let matrix = &snapshot["executionMatrix"];
+        assert_eq!(matrix.as_object().expect("matrix").len(), 3);
+        let seq = fx.db().head_seq().expect("read sequence");
+        let settings_path = fx.root.join("data/settings.json");
+        let settings_before = fs::read(&settings_path).expect("read settings");
+        for provider in providers {
+            assert_eq!(
+                matrix[provider].as_object().expect("provider slots").len(),
+                6
+            );
+            for (surface, requested) in [
+                ("session", AutonomyLevel::WorkspaceAuto),
+                ("bot", AutonomyLevel::ReadOnly),
+                ("room", AutonomyLevel::ReadOnly),
+                ("automation", AutonomyLevel::Supervised),
+                ("workflow", AutonomyLevel::ReadOnly),
+                ("swarm", AutonomyLevel::ReadOnly),
+            ] {
+                let model_input = ModelResolutionInput {
+                    provider: provider.into(),
+                    requested_model: None,
+                    default_model: Some(model.into()),
+                    requested_account: AccountCandidate {
+                        account: account.into(),
+                        ready: true,
+                    },
+                    allowlist: allowlist.clone(),
+                    backup_accounts: Vec::new(),
+                    backup_switch_enabled: false,
+                };
+                let target = if provider == "agy"
+                    && snapshot["capabilities"]["items"]["providers.agy_read_only"]["state"]
+                        != "available"
+                {
+                    PolicyModelTarget::ProviderWithoutReadOnly(model_input)
+                } else {
+                    PolicyModelTarget::Provider(model_input)
+                };
+                let decision = af_policy::effective_policy(&PolicyInput {
+                    stop: StopInput {
+                        estop,
+                        ..StopInput::default()
+                    },
+                    disabled_providers: if disabled {
+                        vec!["codex".into()]
+                    } else {
+                        Vec::new()
+                    },
+                    target,
+                    protected_paths: Default::default(),
+                    autonomy: AutonomyInput {
+                        requested,
+                        owner_cap: AutonomyLevel::WorkspaceAuto,
+                        unattended_cap: AutonomyLevel::Full,
+                        shape_cap: requested,
+                        parent_cap: AutonomyLevel::Full,
+                        grant: ElevationGrant::Owner,
+                        attended: matches!(surface, "session" | "bot" | "room"),
+                        is_blackbox: false,
+                    },
+                });
+                let expected = match decision {
+                    PolicyDecision::Deny(reason) => {
+                        json!({"allowed":false,"code":reason.as_str(),"reason":af_desk_server::policy_shadow::stop_deny_message(reason),"effectiveAutonomy":null})
+                    }
+                    PolicyDecision::Allow { autonomy, .. } => {
+                        json!({"allowed":true,"code":null,"reason":null,"effectiveAutonomy":autonomy.as_str()})
+                    }
+                };
+                assert_eq!(matrix[provider][surface], expected, "{provider}/{surface}");
+                let (status, evaluated) = fx
+                    .req(
+                        Method::POST,
+                        "/api/policy/evaluate",
+                        Some(json!({"provider":provider,"surface":surface})),
+                    )
+                    .await;
+                assert_eq!(status, StatusCode::OK, "{evaluated}");
+                assert_eq!(evaluated, expected);
+            }
+        }
+        assert_eq!(fx.db().head_seq().expect("read sequence"), seq);
+        assert_eq!(
+            fs::read(&settings_path).expect("read settings"),
+            settings_before
+        );
+        let requested_model = if estop || disabled { model } else { "unlisted" };
+        let (_, evaluated) = fx
+            .req(
+                Method::POST,
+                "/api/policy/evaluate",
+                Some(json!({"provider":"codex","surface":"session","model":requested_model})),
+            )
+            .await;
+        let (status, denied) = fx.req(Method::POST, "/api/sessions", Some(json!({"provider":"codex","model":requested_model,"text":"check policy","cwd":fx.repo}))).await;
+        assert!(status.is_client_error(), "{denied}");
+        assert_eq!(evaluated["code"], denied["error"]["code"]);
+        assert_eq!(evaluated["allowed"], false);
+    }
+    assert!(fx.invocation_lines().is_empty());
     fx.shutdown().await;
 }

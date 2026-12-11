@@ -830,6 +830,9 @@ fn stop_block_cause(
         StopEnforceError::Denied(PolicyDenyReason::AccountUnavailable) => {
             "사용할 수 있는 계정이 없어"
         }
+        StopEnforceError::Denied(PolicyDenyReason::ReadOnlyUnavailable) => {
+            "프로바이더가 읽기 전용 실행을 지원하지 않아"
+        }
         StopEnforceError::Denied(PolicyDenyReason::ProtectedPath) => "대상 경로가 보호 경로라",
         StopEnforceError::StateUnavailable(db_err) => {
             crate::policy_shadow::log_stop_state_unavailable(db_err);

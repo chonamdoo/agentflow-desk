@@ -302,6 +302,18 @@ export const Snapshot = z.object({
   hostMode: HostMode.optional(),
   features: z.object({ automations: z.boolean().optional() }).optional(),
   capabilities: Capabilities.optional().catch(undefined),
+  executionMatrix: z.record(
+    z.enum(["claude", "codex", "agy"]),
+    z.record(
+      z.enum(["session", "bot", "room", "automation", "workflow", "swarm"]),
+      z.object({
+        allowed: z.boolean(),
+        code: z.string().nullable(),
+        reason: z.string().nullable(),
+        effectiveAutonomy: z.enum(["read_only", "supervised", "auto", "full"]).nullable(),
+      }),
+    ),
+  ).optional().catch(undefined),
 });
 export type Snapshot = z.infer<typeof Snapshot>;
 

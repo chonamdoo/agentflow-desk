@@ -131,7 +131,10 @@ pub(crate) fn session_violates_agy_read_only(
     session: &SessionRecord,
     provider_override: Option<&str>,
 ) -> bool {
-    if crate::providers::read_only_supported(crate::providers::SupportedProvider::Agy) {
+    if crate::providers::read_only_supported(
+        Some(data_dir),
+        crate::providers::SupportedProvider::Agy,
+    ) {
         return false;
     }
     let settings = af_desk_db::read_settings_json(data_dir);
@@ -149,6 +152,7 @@ pub(crate) fn session_violates_agy_read_only(
             permission.profile(),
             permission.policy(),
         ) || crate::providers::is_agy_read_only_session_input(
+            data_dir,
             effective_provider,
             &session.role,
             Some(enforced_autonomy.as_str()),
@@ -716,7 +720,9 @@ fn ensure_role_session_with_enabled_provider(
     }
     let resolved =
         resolve_session_body_with_enabled_provider(db, data_dir, role, project_id, None, body)?;
-    if crate::providers::is_agy_read_only_resolved_session_body_with_default_role(&resolved, role) {
+    if crate::providers::is_agy_read_only_resolved_session_body_with_default_role(
+        data_dir, &resolved, role,
+    ) {
         return Err(agy_ro_conflict_err());
     }
     db.ensure_role_session_with_archived(role, project_id, force_new, &resolved)
@@ -1245,6 +1251,7 @@ pub async fn handle(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if crate::providers::is_agy_read_only_session_input(
+                &data_dir,
                 req_provider_check,
                 role,
                 Some(enforced_autonomy.as_str()),
@@ -1612,6 +1619,7 @@ pub async fn handle(
                     )
                 };
                 if crate::providers::is_agy_read_only_session_input(
+                    &data_dir_patch,
                     &next_provider,
                     &next_role,
                     Some(&next_autonomy),
@@ -1899,6 +1907,7 @@ pub async fn handle(
                         .and_then(Value::as_bool)
                         .unwrap_or(source.plan_mode);
                     if crate::providers::is_agy_read_only_session_input(
+                        &data_dir,
                         &next_provider,
                         &next_role,
                         Some(&next_autonomy),
@@ -2449,6 +2458,7 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
             norm_provider
         };
         if crate::providers::is_agy_read_only_session_input(
+            &data_dir_side,
             &norm_provider,
             "agent",
             Some("read_only"),

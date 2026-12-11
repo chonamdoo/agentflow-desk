@@ -1063,15 +1063,15 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
     if scope == "mobile:readonly" && matches_path_prefix(path, "/ws/browser") {
         return true;
     }
-    if scope == "mobile:readonly"
-        && !is_read
-        && !matches!(
-            path,
-            "/api/auth/ws-ticket" | "/api/auth/sign-out" | "/api/auth/pair/exchange"
-        )
-        && (*method != Method::DELETE || path != "/api/mobile/devices/current")
-    {
-        return true;
+    if scope == "mobile:readonly" {
+        let readonly_action = is_read
+            || (*method == Method::POST && path == "/api/policy/evaluate")
+            || matches!(
+                path,
+                "/api/auth/ws-ticket" | "/api/auth/sign-out" | "/api/auth/pair/exchange"
+            )
+            || (*method == Method::DELETE && path == "/api/mobile/devices/current");
+        return !readonly_action;
     }
     scope != "mobile:standard" && scope != "mobile:readonly"
 }

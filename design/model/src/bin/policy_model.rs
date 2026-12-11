@@ -233,6 +233,10 @@ fn effective_autonomy(c: &Cfg, g: &Gate, k: &Caps) -> (u8, Ask) {
 }
 
 fn effective_policy(c: &Cfg, g: &Gate, k: &Caps) -> Decision {
+    effective_policy_for_host(c, g, k, true)
+}
+
+fn effective_policy_for_host(c: &Cfg, g: &Gate, k: &Caps, read_only_supported: bool) -> Decision {
     if let Some(reason) = stop_decision(c, g) {
         return Decision::Deny(reason);
     }
@@ -248,6 +252,9 @@ fn effective_policy(c: &Cfg, g: &Gate, k: &Caps) -> Decision {
         return Decision::Deny("protected_path");
     }
     let (autonomy, ask) = effective_autonomy(c, g, k);
+    if (autonomy == READ_ONLY || (!g.attended && autonomy != FULL)) && !read_only_supported {
+        return Decision::Deny("capability_unavailable");
+    }
     Decision::Allow {
         pair,
         account,

@@ -1532,7 +1532,7 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
         http_req(fresh_srv.port(), Method::GET, "/api/snapshot", None).await;
     assert_eq!(fresh_st, StatusCode::OK);
     assert_eq!(fresh_snapshot["providers"], golden["providers"]);
-    let dtos_value = serde_json::to_value(all_provider_dtos(&[])).expect("serialize dtos");
+    let dtos_value = serde_json::to_value(all_provider_dtos(None, &[])).expect("serialize dtos");
     assert_eq!(dtos_value, golden["providers"]);
 
     let (setup_st, setup_status) = http_req(port, Method::GET, "/api/setup/status", None).await;

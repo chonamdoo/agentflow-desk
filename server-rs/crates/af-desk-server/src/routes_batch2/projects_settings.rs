@@ -378,7 +378,8 @@ pub async fn handle(
         let modifies_owner_provider_policy = match body.get("providers") {
             None => false,
             Some(Value::Object(p)) => {
-                p.contains_key("allowlist")
+                p.contains_key("agyReadOnlySandbox")
+                    || p.contains_key("allowlist")
                     || p.contains_key("defaultModels")
                     || p.contains_key("blackboxModels")
             }
