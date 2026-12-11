@@ -13,6 +13,7 @@ use af_review_gate::attribute::{AttributeOptions, attribute_repo, is_class_b_dis
 use af_review_gate::breaker::{
     BreakerEvent, BreakerGuards, BreakerState, evaluate_breaker, parse_breaker_events_json,
 };
+use af_review_gate::calibrate::{CalibrateOptions, calibrate_repo};
 use af_review_gate::conform::check_trace_conformance;
 use af_review_gate::eligibility::{
     EligibilityGuards, EligibilityInput, HumanSlotEvidence, MergeEligibility, evaluate_eligibility,
@@ -60,6 +61,7 @@ fn main() -> ExitCode {
         "conform" => cmd_conform(&args[1..]),
         "eval" => cmd_eval(&args[1..]),
         "attribute" => cmd_attribute(&args[1..]),
+        "calibrate" => cmd_calibrate(&args[1..]),
         other => {
             eprintln!("af-review-gate: unknown subcommand '{other}'");
             print_usage();
@@ -2606,6 +2608,91 @@ fn cmd_attribute(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_calibrate(args: &[String]) -> ExitCode {
+    let mut repo_root = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut opts = CalibrateOptions::default();
+    opts.attribute.class_b_disabled = is_class_b_disabled_from_env();
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo-root" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate calibrate: --repo-root requires a path");
+                    return ExitCode::from(2);
+                };
+                repo_root = PathBuf::from(val);
+                i += 2;
+            }
+            "--head" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate calibrate: --head requires a git ref");
+                    return ExitCode::from(2);
+                };
+                opts.attribute.head_ref = val.clone();
+                i += 2;
+            }
+            "--max-commits" => {
+                let Some(val) = args
+                    .get(i + 1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|n| *n >= 1)
+                else {
+                    eprintln!(
+                        "af-review-gate calibrate: --max-commits requires a positive integer"
+                    );
+                    return ExitCode::from(2);
+                };
+                opts.attribute.max_commits = val;
+                i += 2;
+            }
+            "--min-samples" => {
+                let Some(val) = args
+                    .get(i + 1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|n| *n >= 1)
+                else {
+                    eprintln!(
+                        "af-review-gate calibrate: --min-samples requires a positive integer"
+                    );
+                    return ExitCode::from(2);
+                };
+                opts.min_samples = val;
+                i += 2;
+            }
+            "--seed" => {
+                let Some(val) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
+                    eprintln!("af-review-gate calibrate: --seed requires an integer");
+                    return ExitCode::from(2);
+                };
+                opts.attribute.seed = val;
+                i += 2;
+            }
+            "--out" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate calibrate: --out requires a path");
+                    return ExitCode::from(2);
+                };
+                out_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            other => {
+                eprintln!("af-review-gate calibrate: unknown argument '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    match calibrate_repo(&repo_root, &opts) {
+        Ok(report) => write_json_output(&report, out_path.as_ref()),
+        Err(err) => {
+            eprintln!("af-review-gate calibrate: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn print_usage() {
     eprintln!("Usage:");
     eprintln!(
@@ -2638,6 +2725,9 @@ fn print_usage() {
     );
     eprintln!(
         "  af-review-gate attribute [--repo-root <dir>] [--head <ref>] [--max-commits <N>] [--window-days <N>] [--null-window-days <N>] [--seed <N>] [--out <json>]"
+    );
+    eprintln!(
+        "  af-review-gate calibrate [--repo-root <dir>] [--head <ref>] [--max-commits <N>] [--min-samples <N>] [--seed <N>] [--out <json>]"
     );
 }
 
