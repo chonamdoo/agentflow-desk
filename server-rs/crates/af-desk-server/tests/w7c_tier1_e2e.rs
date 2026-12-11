@@ -476,7 +476,7 @@ if [ "$cmd" = "start" ]; then
   printf '{{"ok":true,"run":"run-w7c-1a","requestId":"req-w7c-1a","status":"started"}}\n'
   exit 0
 fi
-if [ "$cmd" = "status" ] || [ "$cmd" = "board" ]; then
+if [ "$cmd" = "status" ]; then
   if [ -f "$STATE_DIR/run-done" ]; then
     card_state="DONE"
     desired="done"

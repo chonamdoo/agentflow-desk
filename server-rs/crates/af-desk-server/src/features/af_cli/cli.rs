@@ -984,7 +984,8 @@ fn build_af_op_argv_with_mode(
                 vec!["install".to_string()]
             }
         }
-        "reconcile" | "doctor" | "board" => {
+        "board" => vec!["status".to_string(), "--board".to_string()],
+        "reconcile" | "doctor" => {
             needs_project = false;
             vec![op.to_string()]
         }

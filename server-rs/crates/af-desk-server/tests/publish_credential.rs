@@ -276,7 +276,11 @@ if [ "$VERB" = "state-root" ]; then
   printf '{{"resolved":"%s"}}\n' "{state_root}"
   exit 0
 fi
-env > "$CAPTURE_DIR/${{VERB}}-env.$$" && mv -f "$CAPTURE_DIR/${{VERB}}-env.$$" "$CAPTURE_DIR/${{VERB}}-env.txt"
+CAPTURE="$VERB"
+if [ "$*" = "status --board" ]; then
+  CAPTURE="status-board"
+fi
+env > "$CAPTURE_DIR/${{CAPTURE}}-env.$$" && mv -f "$CAPTURE_DIR/${{CAPTURE}}-env.$$" "$CAPTURE_DIR/${{CAPTURE}}-env.txt"
 if [ "$VERB" = "host" ]; then
   printf '0190a1b2-c3d4-7e5f-8a9b-00000000f00d\n'
   exit 0
@@ -397,7 +401,7 @@ printf '{{"ok":true,"verb":"%s"}}\n' "$VERB"
             "abort",
             json!({ "project": repo_dir.display().to_string(), "run": "019a1b2c-3d4e-7f80-9123-456789abcdef" }),
         ),
-        ("/api/af/board", "board", json!({})),
+        ("/api/af/board", "status-board", json!({})),
         (
             "/api/af/start",
             "start",

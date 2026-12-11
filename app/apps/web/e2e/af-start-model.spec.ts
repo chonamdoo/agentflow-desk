@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
@@ -40,6 +40,27 @@ test("a discovered Claude model starts a managed worker and Codex keeps its host
         ],
       }),
     );
+    appendFileSync(join(server.afStateDir, "events.log"), '{"event":"fixture_seeded"}\n');
+    const kitDir = join(server.repo, ".git", "agent-flow", "kit");
+    mkdirSync(kitDir, { recursive: true });
+    writeFileSync(
+      join(kitDir, "kit.json"),
+      JSON.stringify({ kit: { version: "installed", capabilities: ["afdesk/1"] } }),
+    );
+    await expect
+      .poll(async () => {
+        const response = await page.request.get(
+          `${server.url}/api/af/compositions?project=${projectId}`,
+          { headers },
+        );
+        return (await response.json()).kit;
+      })
+      .toEqual({
+        version: "installed",
+        capabilities: ["afdesk/1"],
+        supportsCustomWorkflows: false,
+        differsFromMachine: false,
+      });
     const compositions = join(server.repo, ".agent-flow", "compositions");
     mkdirSync(compositions, { recursive: true });
     writeFileSync(join(compositions, "team-flow.yaml"), "id: team-flow\nversion: 1\n");
@@ -51,7 +72,10 @@ test("a discovered Claude model starts a managed worker and Codex keeps its host
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/projects/${projectId}?tab=work`);
     await page.getByTestId("af-action-new-task").click();
-    await expect(page.getByText(/afdesk\/5를 지원하는 프로젝트 엔진/)).toBeVisible();
+    await expect(
+      page.getByText("이 프로젝트 엔진 버전에서는 사용자 정의 작업 흐름을 시작할 수 없습니다."),
+    ).toBeVisible();
+    await expect(page.getByRole("button", { name: "프로젝트 엔진 업데이트" })).toHaveCount(0);
     await expect(page.getByRole("option", { name: /team-flow/ })).toHaveCount(0);
     await expect(page.getByTestId("af-start-flow-chip-team-flow")).toHaveCount(0);
     const provider = page.getByTestId("af-task-provider-select");

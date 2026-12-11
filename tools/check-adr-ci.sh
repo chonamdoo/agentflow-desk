@@ -60,7 +60,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: bash tools/check-adr-ci.sh [--base <git-ref>] [--allow-legacy-ts] [--allow-policy-update] [--strict] [--print-ssot] [--stage <num|id>] [--completion-report <file>]"
+      echo "Usage: bash tools/check-adr-ci.sh [--base <git-ref>] [--allow-legacy-ts] [--allow-policy-update] [--strict] [--print-ssot] [--stage <num|id|pinned-af>] [--completion-report <file>]"
       exit 0
       ;;
     *)
@@ -115,6 +115,7 @@ GENERATED_CONTRACTS_DIR="$REPO_ROOT/$GENERATED_CONTRACTS_REL"
 ADR_LINT_PKG="af-adr-lint"
 DESK_PROTOCOL_PKG="desk-protocol"
 DESK_SERVER_PKG="af-desk-server"
+PINNED_AF_TEST_TARGET="pinned_af_capability_contract"
 G1_WIRING_TEST_TARGET="g1_wiring_gate"
 ARCH_LINT_PKG="af-arch-lint"
 DESK_TOOLS_PKG="af-desk-tools"
@@ -153,7 +154,6 @@ SERVER_TEST_TARGETS=(
   "mcp_filesystem_risk_tier_e2e"
   "git_dir_isolation"
   "af_start_model_selection"
-  "pinned_af_capability_contract"
 )
 
 SERVER_LIB_TEST_FILTERS=(
@@ -218,6 +218,7 @@ build_ci_test_args() {
   ci_test_run "$SERVER_MANIFEST_REL" "$ADR_LINT_PKG"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${SERVER_TEST_ARGS[@]}"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${SERVER_LIB_TEST_ARGS[@]}"
+  ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" --test "$PINNED_AF_TEST_TARGET"
   for spec in "${STAGE10_CARGO_TEST_SPECS[@]}"; do
     IFS='|' read -r pkg extra_flags <<< "$spec"
     flag_arr=()
@@ -754,11 +755,18 @@ main() {
     for entry in "${CI_STAGE_INVENTORY[@]}"; do
       echo "STAGE|${entry}"
     done
+    echo "EXPLICIT_STAGE|pinned-af|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${PINNED_AF_TEST_TARGET}"
     local run
     for run in "${CI_TEST_RUNS[@]}"; do
       echo "TEST|${run}"
     done
     exit 0
+  fi
+
+  if [ "$ONLY_STAGE" = "pinned-af" ]; then
+    echo "[pinned-af] Verifying the pinned host binary"
+    cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" --test "$PINNED_AF_TEST_TARGET"
+    return
   fi
 
   local executed_stages=0

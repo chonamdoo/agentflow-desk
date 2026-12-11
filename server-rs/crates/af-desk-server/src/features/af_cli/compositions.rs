@@ -612,21 +612,19 @@ fn read_kit_and_active_runs(
     project_root: &Path,
 ) -> (Value, u32) {
     let reader = ProjectionReader::for_data_dir(data_dir);
-    let mut disk_kit = read_kit_from_disk(project_root);
+    let disk_kit = read_kit_from_disk(project_root);
+    let mut projected_kit = Value::Null;
     let mut active_count = 0u32;
 
     if let Some(conn) = reader.open_readonly() {
-        if disk_kit.is_none()
-            && let Ok(raw_kit) = conn.query_row(
-                "SELECT kit_json FROM projects WHERE id = ?1 LIMIT 1",
-                [project_id],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            && let Some(raw) = raw_kit
-            && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        if let Ok(Some(raw)) = conn.query_row(
+            "SELECT kit_json FROM projects WHERE id = ?1 LIMIT 1",
+            [project_id],
+            |r| r.get::<_, Option<String>>(0),
+        ) && let Ok(val) = serde_json::from_str::<Value>(&raw)
             && val.is_object()
         {
-            disk_kit = Some(val);
+            projected_kit = val;
         }
         if let Ok(mut stmt) = conn.prepare("SELECT row_json FROM runs WHERE project = ?1")
             && let Ok(rows) = stmt.query_map([project_id], |r| r.get::<_, String>(0))
@@ -641,11 +639,11 @@ fn read_kit_and_active_runs(
         }
     }
 
-    let kit_val = disk_kit.unwrap_or(Value::Null);
+    let kit_val = disk_kit.as_ref().unwrap_or(&projected_kit);
     let kit_obj = kit_val
         .get("kit")
         .filter(|v| v.is_object())
-        .unwrap_or(&kit_val);
+        .unwrap_or(kit_val);
     let version = kit_obj
         .get("version")
         .or_else(|| kit_val.get("version"))
@@ -663,9 +661,9 @@ fn read_kit_and_active_runs(
         })
         .unwrap_or_default();
     let supports_custom = capabilities.iter().any(|c| c == CUSTOM_WORKFLOW_CAPABILITY);
-    let differs = kit_obj
-        .get("differs_from_machine")
-        .or_else(|| kit_val.get("differs_from_machine"))
+    let differs = projected_kit
+        .pointer("/kit/differs_from_machine")
+        .or_else(|| projected_kit.get("differs_from_machine"))
         .and_then(Value::as_bool);
 
     let kit = json!({

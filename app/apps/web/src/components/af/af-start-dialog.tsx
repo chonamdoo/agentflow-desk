@@ -282,6 +282,7 @@ export function AfStartDialog({
     : null;
 
   const list = compositionsQuery.data;
+  const canUpgradeKit = list?.kit.differsFromMachine === true && !list.hasLiveRuns;
   const builtins = list?.builtins ?? FALLBACK_COMPOSITIONS;
   const customs = list?.kit.supportsCustomWorkflows ? list.customs : [];
   const allCompositions = useMemo(() => [...builtins, ...customs], [builtins, customs]);
@@ -537,7 +538,7 @@ export function AfStartDialog({
                     작업 흐름 편집
                   </Button>
                 )}
-                {formattedRefusal.actionKind === "upgrade_kit" && (
+                {formattedRefusal.actionKind === "upgrade_kit" && canUpgradeKit && (
                   <Button
                     type="button"
                     size="sm"
@@ -678,9 +679,9 @@ export function AfStartDialog({
             {list && !list.kit.supportsCustomWorkflows && list.customs.length > 0 && (
               <div className="flex items-center gap-2">
                 <p role="status" className="text-2xs text-[var(--fg3)]">
-                  사용자 정의 작업 흐름을 시작하려면 afdesk/5를 지원하는 프로젝트 엔진이 필요합니다.
+                  이 프로젝트 엔진 버전에서는 사용자 정의 작업 흐름을 시작할 수 없습니다.
                 </p>
-                {!list.hasLiveRuns && list.kit.differsFromMachine !== false && (
+                {canUpgradeKit && (
                   <Button
                     type="button"
                     size="sm"

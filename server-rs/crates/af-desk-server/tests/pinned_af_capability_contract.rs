@@ -27,6 +27,10 @@ use sha2::{Digest, Sha256};
 
 const BASELINE: [&str; 4] = ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4"];
 const PINNED_CAPABILITIES: [&str; 5] = ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4", "afdesk/5"];
+const PINNED_VERSION: &str = "2.0.0-alpha.2";
+const PINNED_MACOS_ARM64_SHA256: &str =
+    "acb0c4f586e9a615ca030090017f3e39fdb041fa8f36c77109f6195984642a7f";
+
 fn verified_af(dir: &Path) -> (PathBuf, String, String) {
     let state = env::var_os("AGENT_FLOW_STATE_ROOT")
         .map(PathBuf::from)
@@ -44,9 +48,16 @@ fn verified_af(dir: &Path) -> (PathBuf, String, String) {
     let copy = dir.join("af");
     fs::copy(path, &copy).expect("copy pinned af");
     let digest = format!("{:x}", Sha256::digest(fs::read(&copy).unwrap()));
-    assert_eq!(lock["af"]["sha256"], digest, "pinned af digest mismatch");
+    assert_eq!(
+        lock["af"]["sha256"], digest,
+        "tools.lock.json af digest mismatch"
+    );
+    assert_eq!(
+        digest, PINNED_MACOS_ARM64_SHA256,
+        "pinned macOS arm64 af digest mismatch"
+    );
     let version = lock["af"]["version"].as_str().expect("locked af.version");
-    assert_eq!(version, "2.0.0-alpha.2", "unexpected locked af.version");
+    assert_eq!(version, PINNED_VERSION, "unexpected locked af.version");
     (copy, digest, version.to_owned())
 }
 
@@ -71,7 +82,11 @@ fn run(h: &SandboxHarness, program: impl AsRef<OsStr>, args: &[&str], code: i32)
         Some(code),
         "{args:?}: {stdout}{stderr}"
     );
-    if code == 0 { stdout } else { stderr }
+    if code == 0 {
+        stdout
+    } else {
+        format!("{stderr}{stdout}")
+    }
 }
 
 fn require_usage(help: &str, command: &str, flags: &[&str]) -> Result<(), String> {
@@ -265,13 +280,91 @@ async fn pinned_cli_advertises_desk_commands_and_flags() {
     ] {
         require_usage(&help, command, flags).unwrap();
     }
-    let install = run(&h, &af, &["install", "--help"], 0);
-    require_usage(
-        &install,
-        "install",
-        &["--root", "--remove-v1-registrations"],
-    )
-    .unwrap();
+    run(&h, &af, &["install"], 0);
+    let run_id = "019a1b2c-3d4e-7f80-9123-456789abcdef";
+    let target = json!({"project": ".", "run": run_id});
+    for (op, body, code, expected) in [
+        ("project-add", json!({"path":"."}), 0, r#""added":true"#),
+        ("board", json!({}), 0, r#""cards":[]"#),
+        ("reconcile", json!({}), 0, r#""converged":true"#),
+        (
+            "hold-global",
+            json!({"mode":"clear"}),
+            2,
+            "needs_human: global hold",
+        ),
+        ("hold", json!({"mode":"clear"}), 2, "needs_human: hold"),
+        (
+            "claim",
+            json!({"project":".","card":"test"}),
+            0,
+            r#""verb":"host.claim""#,
+        ),
+        (
+            "abort",
+            json!({"project":".","requestId":run_id}),
+            2,
+            "request_not_found:",
+        ),
+        (
+            "abort",
+            json!({"project":".","card":"test"}),
+            2,
+            "origin_not_found:",
+        ),
+        ("abort-run", target.clone(), 2, "no such run:"),
+        ("close", target.clone(), 4, r#""why":"run_not_found""#),
+        ("publish", target.clone(), 2, "no such run:"),
+        ("pause", target.clone(), 2, "needs_human: pause"),
+        ("resume", target.clone(), 2, "needs_human: resume"),
+        (
+            "merge",
+            json!({"run":run_id,"argv":["--expect","deadbeef"]}),
+            2,
+            "merge: active merge requires a human principal",
+        ),
+        ("retro", target.clone(), 2, "cannot open run"),
+        ("project-remove", json!({"id":"."}), 0, r#""removed":true"#),
+    ] {
+        let (argv, _) = build_screen_af_op_argv(op, &body, &|_, _| None)
+            .unwrap()
+            .unwrap();
+        let args: Vec<_> = argv.iter().map(String::as_str).collect();
+        let result = run(&h, &af, &args, code);
+        assert!(result.contains(expected), "{op} {args:?}: {result}");
+    }
+    for op in ["pm-start", "unhold", "approve", "decide", "act"] {
+        let (argv, _) = build_screen_af_op_argv(op, &target, &|_, _| None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(argv[0], op);
+        let args: Vec<_> = argv.iter().map(String::as_str).collect();
+        let refusal = run(&h, &af, &args, 2);
+        assert_eq!(
+            refusal.lines().next(),
+            Some(format!("af: unknown or unsupported command: \"{}\"", args.join(" ")).as_str())
+        );
+    }
+    for (op, body, usage, expected) in [
+        (
+            "install",
+            json!({"path":"."}),
+            run(&h, &af, &["install", "--help"], 0),
+            vec!["install", "--root", ".", "--remove-v1-registrations"],
+        ),
+        ("doctor", json!({}), help.clone(), vec!["doctor"]),
+    ] {
+        let (argv, _) = build_screen_af_op_argv(op, &body, &|_, _| None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(argv, expected);
+        let flags: Vec<_> = argv
+            .iter()
+            .map(String::as_str)
+            .filter(|a| a.starts_with("--"))
+            .collect();
+        require_usage(&usage, op, &flags).unwrap();
+    }
     let start = run(&h, &af, &["start", "--help"], 2);
     let composition = json!({
         "composition": "core-stage1", "route": "route.json", "provider": "claude",
@@ -338,29 +431,41 @@ async fn pinned_cli_advertises_desk_commands_and_flags() {
 
 #[tokio::test]
 async fn desk_diagnostics_argv_reads_pinned_board() {
-    use std::os::unix::fs::PermissionsExt;
-
     let h = SandboxHarness::start("pinned-board").await;
     let (af, _, _) = verified_af(&h.root);
     run(&h, "git", &["init", "-q"], 0);
-    run(&h, &af, &["install"], 0);
-    let recorder = h.bin_dir.join("record-argv");
-    fs::write(&recorder, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
-    fs::set_permissions(&recorder, fs::Permissions::from_mode(0o700)).unwrap();
+    let registration: Value =
+        serde_json::from_str(&run(&h, &af, &["project", "add", "."], 0)).unwrap();
+    let id = registration["project"]["id"].as_str().unwrap();
+    let snapshot = run(&h, &af, &["status", "--all", "--board"], 0);
+    assert!(
+        af_desk_db::ProjectionWriter::for_data_dir(&h.data_dir)
+            .apply_snapshot_json(&snapshot)
+            .unwrap()
+            .is_complete()
+    );
     fs::write(
         h.data_dir.join("tools.lock.json"),
-        json!({"schema":1,"af":{"path":recorder}}).to_string(),
+        json!({"schema":1,"af":{"path":af}}).to_string(),
     )
     .unwrap();
-    let (status, response) = h
-        .request(Method::POST, "/api/af/diagnostics/compare", Some(json!({})))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    assert_eq!(response["code"], 0, "{response}");
-    let argv: Vec<_> = response["stdout"].as_str().unwrap().lines().collect();
-    assert_eq!(argv, ["status", "--board"]);
-    let stdout = run(&h, af, &argv, 0);
-    let board: Value = serde_json::from_str(&stdout).unwrap();
-    assert!(board["cards"].is_array(), "{board}");
+    for (endpoint, body) in [
+        ("/api/af/diagnostics/compare", json!({"projectId":id})),
+        ("/api/af/board", json!({"project":id})),
+    ] {
+        let (status, response) = h.request(Method::POST, endpoint, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["code"], 0, "{response}");
+        let board: Value = serde_json::from_str(response["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(board["project"]["id"], id);
+        assert_eq!(
+            board["project"]["path"],
+            json!(h.repo_dir.canonicalize().unwrap())
+        );
+        assert!(board["cards"].is_array(), "{board}");
+        let audit = fs::read_to_string(h.data_dir.join("af-calls.jsonl")).unwrap();
+        let call: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
+        assert_eq!(call["argv"], json!(["status", "--board"]));
+    }
     h.shutdown().await;
 }
