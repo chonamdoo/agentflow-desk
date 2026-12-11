@@ -303,7 +303,11 @@ pub struct WorkingStep {
 }
 
 impl WorkingStep {
-    pub fn running(kind: WorkingStepKind, label: impl Into<String>, detail: Option<String>) -> Self {
+    pub fn running(
+        kind: WorkingStepKind,
+        label: impl Into<String>,
+        detail: Option<String>,
+    ) -> Self {
         Self {
             kind,
             label: label.into(),
@@ -321,7 +325,11 @@ impl WorkingStep {
         }
     }
 
-    pub fn skipped(kind: WorkingStepKind, label: impl Into<String>, detail: Option<String>) -> Self {
+    pub fn skipped(
+        kind: WorkingStepKind,
+        label: impl Into<String>,
+        detail: Option<String>,
+    ) -> Self {
         Self {
             kind,
             label: label.into(),
@@ -575,6 +583,8 @@ pub fn default_stopped_note() -> WorkingNote {
     }
 }
 
+pub const AUTH_REQUIRED_ERROR_CODE: &str = "auth_required";
+
 pub fn is_auth_expired_error_message(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
     lower.contains("oauth session expired")
@@ -587,17 +597,30 @@ pub fn is_auth_expired_error_message(raw: &str) -> bool {
         || lower.contains("login required")
 }
 
-pub fn default_failed_note(reason: Option<&str>) -> WorkingNote {
+pub fn is_auth_expired_error(code: Option<&str>, reason: Option<&str>) -> bool {
+    if let Some(code) = code.map(str::trim).filter(|s| !s.is_empty()) {
+        return code.eq_ignore_ascii_case(AUTH_REQUIRED_ERROR_CODE);
+    }
+    reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(is_auth_expired_error_message)
+}
+
+pub fn default_failed_note_with_code(code: Option<&str>, reason: Option<&str>) -> WorkingNote {
     let trimmed = reason.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(raw) = trimmed
-        && is_auth_expired_error_message(raw)
-    {
+    if is_auth_expired_error(code, trimmed) {
+        let body = match trimmed {
+            Some(raw) => format!(
+                "OAuth 세션이 만료되어 자동 갱신에 실패했습니다. 설정 → 연결에서 다시 로그인한 뒤 다시 시도해 주세요. ({raw})"
+            ),
+            None => "OAuth 세션이 만료되어 자동 갱신에 실패했습니다. 설정 → 연결에서 다시 로그인한 뒤 다시 시도해 주세요."
+                .to_string(),
+        };
         return WorkingNote {
             kind: WorkingNoteKind::Bad,
             lead: Some("프로바이더 로그인이 만료되었습니다.".to_string()),
-            body: format!(
-                "OAuth 세션이 만료되어 자동 갱신에 실패했습니다. 설정 → 연결에서 다시 로그인한 뒤 다시 시도해 주세요. ({raw})"
-            ),
+            body,
         };
     }
     let detail = trimmed
@@ -611,6 +634,10 @@ pub fn default_failed_note(reason: Option<&str>) -> WorkingNote {
         lead: Some("명령이 실패했습니다.".to_string()),
         body: detail,
     }
+}
+
+pub fn default_failed_note(reason: Option<&str>) -> WorkingNote {
+    default_failed_note_with_code(None, reason)
 }
 
 pub fn room_active_count(entries: &[WorkingRoomEntry]) -> usize {
@@ -1040,12 +1067,7 @@ fn render_note_bar(
         );
     }
     if !note.body.trim().is_empty() {
-        text_col = text_col.child(
-            div()
-                .w_full()
-                .max_w_full()
-                .child(note.body.clone()),
-        );
+        text_col = text_col.child(div().w_full().max_w_full().child(note.body.clone()));
     }
 
     div()
@@ -1061,7 +1083,10 @@ fn render_note_bar(
         .child(text_col)
 }
 
-fn render_detail_section_label(text: impl Into<SharedString>, palette: &'static ThemePalette) -> Div {
+fn render_detail_section_label(
+    text: impl Into<SharedString>,
+    palette: &'static ThemePalette,
+) -> Div {
     div()
         .text_size(px(type_scale::XS3))
         .line_height(px(type_scale::LH_XS3))
@@ -1241,7 +1266,13 @@ fn render_expanded_details(
                 continue;
             }
             let ratio = (ms as f32 / total).max(0.04);
-            bar = bar.child(div().h_full().flex_grow().w(gpui::relative(ratio)).bg(color));
+            bar = bar.child(
+                div()
+                    .h_full()
+                    .flex_grow()
+                    .w(gpui::relative(ratio))
+                    .bg(color),
+            );
             legend = legend.child(
                 div()
                     .flex()
@@ -1886,8 +1917,12 @@ mod tests {
             WorkingVisualState::Stopped.header_status_label(None),
             WorkingVisualState::Failed.header_status_label(None),
             WorkingVisualState::Done.header_status_label(format_done_summary(1, 3).as_deref()),
-            WorkingVisualState::Active.action_label_ko(false).to_string(),
-            WorkingVisualState::Stopped.action_label_ko(false).to_string(),
+            WorkingVisualState::Active
+                .action_label_ko(false)
+                .to_string(),
+            WorkingVisualState::Stopped
+                .action_label_ko(false)
+                .to_string(),
             WorkingVisualState::Done.action_label_ko(false).to_string(),
             WorkingVisualState::Done.action_label_ko(true).to_string(),
             room_count_label_ko(0),
@@ -2064,5 +2099,26 @@ mod tests {
         );
         assert!(note.body.contains("다시 로그인"));
         assert!(!note.body.contains("같은 자리에서 이어서 합니다"));
+    }
+
+    #[test]
+    fn failed_note_prefers_structured_error_code_over_message_text() {
+        let auth = default_failed_note_with_code(Some("auth_required"), Some("unauthorized"));
+        assert_eq!(auth.kind, WorkingNoteKind::Bad);
+        assert_eq!(
+            auth.lead.as_deref(),
+            Some("프로바이더 로그인이 만료되었습니다.")
+        );
+        assert!(auth.body.contains("다시 로그인"));
+        assert!(auth.body.contains("unauthorized"));
+
+        let auth_no_reason = default_failed_note_with_code(Some("auth_required"), None);
+        assert_eq!(
+            auth_no_reason.lead.as_deref(),
+            Some("프로바이더 로그인이 만료되었습니다.")
+        );
+
+        let non_auth = default_failed_note_with_code(Some("cli_error"), Some("token expired"));
+        assert_eq!(non_auth.lead.as_deref(), Some("명령이 실패했습니다."));
     }
 }

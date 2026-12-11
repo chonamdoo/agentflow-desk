@@ -146,6 +146,12 @@ pub enum RealtimeNotice {
         phase: Option<String>,
         heartbeat: bool,
     },
+    SessionTurnFailed {
+        session_id: String,
+        turn_id: Option<String>,
+        error_code: Option<String>,
+        error_message: Option<String>,
+    },
     InboxUpdated {
         open_count: usize,
     },
@@ -1165,6 +1171,7 @@ pub fn classify_realtime_event_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNo
     let payload = &raw.payload;
     match raw.event_type.as_str() {
         "agent.turn.progress" => parse_session_turn_progress(raw).into_iter().collect(),
+        "agent.turn.failed" => parse_session_turn_failed(raw).into_iter().collect(),
         "provider.limit_reached" => ProviderLimitReachedNotice::deserialize(payload)
             .ok()
             .filter(|notice| {
@@ -1359,6 +1366,32 @@ fn parse_session_turn_progress(raw: &RawEventEnvelope) -> Option<RealtimeNotice>
         label,
         phase,
         heartbeat,
+    })
+}
+
+fn parse_session_turn_failed(raw: &RawEventEnvelope) -> Option<RealtimeNotice> {
+    let payload = &raw.payload;
+    let session_id =
+        extract_non_empty_str(payload, &["sessionId", "session_id"]).or_else(|| {
+            raw.session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })?;
+    let turn_id = extract_non_empty_str(payload, &["turnId", "turn_id"]);
+    let err_obj = payload.get("error");
+    let error_code = err_obj
+        .and_then(|e| extract_non_empty_str(e, &["code"]))
+        .or_else(|| extract_non_empty_str(payload, &["code", "errorCode", "error_code"]));
+    let error_message = err_obj
+        .and_then(|e| extract_non_empty_str(e, &["message"]))
+        .or_else(|| extract_non_empty_str(payload, &["message", "errorMessage", "error_message"]));
+    Some(RealtimeNotice::SessionTurnFailed {
+        session_id,
+        turn_id,
+        error_code,
+        error_message,
     })
 }
 
@@ -1924,5 +1957,35 @@ mod tests {
             [RealtimeNotice::BotChatUpdated { bot_id, conversation_id: Some(cid), event_type, .. }]
                 if bot_id == "bot-3" && cid == "conv-old" && event_type == "bot.chat.conversation_deleted"
         ));
+    }
+
+    #[test]
+    fn agent_turn_failed_emits_session_turn_failed_with_error_code() {
+        let env = RawEventEnvelope {
+            seq: 401,
+            session_id: Some("sess-auth-1".into()),
+            event_type: "agent.turn.failed".into(),
+            payload: serde_json::json!({
+                "type": "turn.failed",
+                "sessionId": "sess-auth-1",
+                "threadId": "th-1",
+                "turnId": "turn-1",
+                "error": {
+                    "code": "auth_required",
+                    "message": "unauthorized",
+                    "retryable": false
+                }
+            }),
+            ts: String::new(),
+        };
+        assert_eq!(
+            classify_realtime_event_notices(&env),
+            vec![RealtimeNotice::SessionTurnFailed {
+                session_id: "sess-auth-1".into(),
+                turn_id: Some("turn-1".into()),
+                error_code: Some("auth_required".into()),
+                error_message: Some("unauthorized".into()),
+            }]
+        );
     }
 }

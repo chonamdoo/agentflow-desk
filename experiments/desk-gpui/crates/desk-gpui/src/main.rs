@@ -1765,6 +1765,33 @@ pub(crate) fn apply_session_model_patch_failed(
     true
 }
 
+pub(crate) fn apply_turn_failure_auth_expiry(
+    accounts: &mut ProviderAccountsViewState,
+    provider: &str,
+    error_code: Option<&str>,
+) -> bool {
+    let is_auth_required = error_code
+        .map(str::trim)
+        .is_some_and(|code| code.eq_ignore_ascii_case(working_card::AUTH_REQUIRED_ERROR_CODE));
+    let trimmed_provider = provider.trim();
+    if !is_auth_required || trimmed_provider.is_empty() {
+        return false;
+    }
+    accounts.mark_provider_auth_expired(trimmed_provider);
+    true
+}
+
+pub(crate) fn clear_recovered_provider_auth_expiry(
+    accounts: &mut ProviderAccountsViewState,
+    status: &desk_protocol::SetupStatusResponse,
+) {
+    for check in &status.checks {
+        if check.state == desk_protocol::SetupCheckState::Ok && check.logged_in == Some(true) {
+            accounts.clear_provider_auth_expired(&check.id);
+        }
+    }
+}
+
 pub(crate) fn home_start_fresh_button_label(starting_fresh: bool) -> &'static str {
     if starting_fresh {
         "초기화 중…"
@@ -7394,6 +7421,26 @@ impl DeskApp {
                     pane.apply_turn_progress(&session_id, &turn_id, label, phase, heartbeat, cx);
                 });
             }
+            BackendMsg::SessionTurnFailed {
+                session_id,
+                error_code,
+            } => {
+                if let Some(provider) = self
+                    .sessions_meta
+                    .get(&session_id)
+                    .map(|meta| meta.provider.clone())
+                    && apply_turn_failure_auth_expiry(
+                        &mut self.provider_accounts_state,
+                        &provider,
+                        error_code.as_deref(),
+                    )
+                {
+                    self.sync_picker_auth_needed(cx);
+                    let generation = self.quota_connection_generation.load(Ordering::Acquire);
+                    self.backend.fetch_setup_status(generation, false);
+                    cx.notify();
+                }
+            }
             BackendMsg::ThreadLoaded {
                 session_id,
                 generation,
@@ -7429,6 +7476,8 @@ impl DeskApp {
                             payload.project_id.as_deref(),
                             &self.archived_project_ids,
                         );
+                        let payload_provider = payload.provider;
+                        let payload_latest_turn_error_code = payload.latest_turn_error_code;
                         self.thread_pane.update(cx, |pane, cx| {
                             pane.session_id = Some(session_id.clone());
                             pane.session_title = clean_title;
@@ -7447,6 +7496,14 @@ impl DeskApp {
                             pane.error_message = None;
                             cx.notify();
                         });
+                        if apply_turn_failure_auth_expiry(
+                            &mut self.provider_accounts_state,
+                            &payload_provider,
+                            payload_latest_turn_error_code.as_deref(),
+                        ) {
+                            self.sync_picker_auth_needed(cx);
+                            cx.notify();
+                        }
                         if prev_running && !now_running {
                             self.refresh_active_workspace_inspector(&session_id, cx);
                         }
@@ -10311,6 +10368,10 @@ impl DeskApp {
                             user_navigated_away,
                         );
                         self.setup_state.auto_entry_evaluated = true;
+                        clear_recovered_provider_auth_expiry(
+                            &mut self.provider_accounts_state,
+                            &status,
+                        );
                         self.setup_state.status = Some(status);
                         self.setup_state.error_message = None;
                         if should_enter {
@@ -12171,7 +12232,7 @@ fn build_bot_sidebar_items(views: &[BotListItemView], estop: bool) -> Vec<BotSid
         .collect()
 }
 
-fn bot_mention_candidate(bot: &BotListItemView) -> BotMentionCandidate {
+pub(crate) fn bot_mention_candidate(bot: &BotListItemView) -> BotMentionCandidate {
     BotMentionCandidate {
         bot_id: bot.bot_id.clone(),
         display_name: display_bot_title(bot).to_string(),
@@ -21015,5 +21076,121 @@ mod tests {
         host_guard.advance_resync_epoch(2, 1);
         assert!(!host_guard.accept_strict(RevisionStamp::new(2, 0, 2)));
         assert!(host_guard.accept_strict(RevisionStamp::new(2, 1, 1)));
+    }
+
+    #[test]
+    fn turn_failure_auth_required_marks_provider_expired_and_setup_ok_clears_it() {
+        let mut state = ProviderAccountsViewState {
+            registry: desk_protocol::ProviderRegistry::new(vec![
+                desk_protocol::ProviderDescriptorDto {
+                    id: "claude".to_string(),
+                    display_name: "Claude Code".to_string(),
+                    ..Default::default()
+                },
+            ]),
+            accounts: vec![desk_protocol::ProviderAccountWithStatus {
+                account: desk_protocol::ProviderAccount {
+                    id: "acct-claude".to_string(),
+                    provider_kind: "claude".to_string(),
+                    label: "Claude".to_string(),
+                    auth_mode: desk_protocol::ProviderAccountAuthMode::SubscriptionCli,
+                    profile_isolation: desk_protocol::ProfileIsolation::IsolatedDir,
+                    profile_dir: None,
+                    vault_secret_ref: None,
+                    endpoint_url: None,
+                    enabled: true,
+                    priority: 0,
+                    default_model: None,
+                    default_effort: None,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                    archived_at: None,
+                },
+                status: desk_protocol::ProviderAccountStatus {
+                    account_id: "acct-claude".to_string(),
+                    auth_state: desk_protocol::AccountAuthState::Ready,
+                    account_email: Some("dev@example.com".to_string()),
+                    login_expires_at: None,
+                    quota_snapshot: desk_protocol::AccountQuotaSnapshot {
+                        windows: Vec::new(),
+                        worst_remaining_percent: Some(50.0),
+                        status: "ok".to_string(),
+                        resets_at: None,
+                    },
+                    cooldown_until: None,
+                    last_checked_at: None,
+                    host_compatibility: desk_protocol::HostCompatibility::LocalOnly,
+                    error_message: None,
+                },
+            }],
+            ..Default::default()
+        };
+
+        assert!(
+            !state
+                .provider_toggle_rows()
+                .iter()
+                .find(|row| row.id == "claude")
+                .expect("claude row")
+                .needs_login
+        );
+        assert!(!apply_turn_failure_auth_expiry(
+            &mut state,
+            "claude",
+            Some("cli_error"),
+        ));
+        assert!(
+            !state
+                .provider_toggle_rows()
+                .iter()
+                .find(|row| row.id == "claude")
+                .expect("claude row")
+                .needs_login
+        );
+
+        assert!(apply_turn_failure_auth_expiry(
+            &mut state,
+            "claude",
+            Some("auth_required"),
+        ));
+        let expired_row = state
+            .provider_toggle_rows()
+            .into_iter()
+            .find(|row| row.id == "claude")
+            .expect("claude row");
+        assert!(expired_row.needs_login);
+
+        let recovered_status = desk_protocol::SetupStatusResponse {
+            setup_completed: true,
+            ready: true,
+            checks: vec![desk_protocol::SetupCheck {
+                id: "claude".to_string(),
+                label: "Claude Code".to_string(),
+                state: desk_protocol::SetupCheckState::Ok,
+                installed: true,
+                version: Some("2.1.300".to_string()),
+                executable_path: None,
+                logged_in: Some(true),
+                auth_method: Some("oauth".to_string()),
+                account: Some("dev@example.com".to_string()),
+                login_expires_at: None,
+                login_deferred_to_session: false,
+                message: "로그인됨".to_string(),
+                detail: None,
+                fix: None,
+                broken: Vec::new(),
+                duration_ms: 1,
+            }],
+            ..Default::default()
+        };
+        clear_recovered_provider_auth_expiry(&mut state, &recovered_status);
+        assert!(
+            !state
+                .provider_toggle_rows()
+                .iter()
+                .find(|row| row.id == "claude")
+                .expect("claude row")
+                .needs_login
+        );
     }
 }

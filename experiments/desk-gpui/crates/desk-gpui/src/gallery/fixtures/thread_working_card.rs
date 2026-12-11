@@ -36,10 +36,25 @@ pub const ENTRIES: &[GalleryEntry] = &[
         expect: Some(expected_elapsed),
         min_nodes: Some(12),
     },
+    GalleryEntry {
+        screen: ScreenId::ThreadWorkingCard,
+        state: "auth-expired",
+        class: StateClass::Blocked,
+        build: auth_expired,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(expected_auth_expired),
+        min_nodes: Some(12),
+    },
 ];
 
 fn expected_elapsed() -> Vec<String> {
     vec![format_elapsed_ko(ELAPSED_MS, false)]
+}
+
+fn expected_auth_expired() -> Vec<String> {
+    vec!["프로바이더 로그인이 만료되었습니다.".to_string()]
 }
 
 fn item(id: &str, role_kind: ThreadRoleKind, body: &str) -> ThreadItemView {
@@ -69,6 +84,17 @@ fn done(fx: &mut FixtureCx) -> GalleryView {
 
 fn sending(fx: &mut FixtureCx) -> GalleryView {
     card(fx, true, None, &[])
+}
+
+fn auth_expired(fx: &mut FixtureCx) -> GalleryView {
+    let mut err_item = item("item-error", ThreadRoleKind::Error, "unauthorized");
+    err_item.badge = "오류".to_string();
+    err_item.meta = Some("auth_required".to_string());
+    let items = [
+        item("item-user", ThreadRoleKind::User, "상태를 확인해 주세요."),
+        err_item,
+    ];
+    card(fx, false, Some(ELAPSED_MS), &items)
 }
 
 fn card(

@@ -121,6 +121,8 @@ pub struct NetworkStateBundle {
 pub struct ThreadLoadedPayload {
     pub title: String,
     pub status: String,
+    pub provider: String,
+    pub latest_turn_error_code: Option<String>,
     pub items: Vec<ThreadItemView>,
     pub item_thread_ids: HashMap<String, String>,
     pub raw_item_count: usize,
@@ -296,6 +298,10 @@ pub enum BackendMsg {
         label: String,
         phase: Option<String>,
         heartbeat: bool,
+    },
+    SessionTurnFailed {
+        session_id: String,
+        error_code: Option<String>,
     },
     ThreadLoaded {
         session_id: String,
@@ -2271,6 +2277,8 @@ impl BackendController {
                             item_thread_ids.insert(format!("hooks-{id}"), rec.thread_id.clone());
                         }
                     }
+                    let provider = snap.session.provider.clone();
+                    let latest_turn_error_code = latest_session_turn_error_code(&snap);
                     let views = build_thread_items(&snap);
                     let work_items = snap.work_items;
                     let seq = snap.seq;
@@ -2284,6 +2292,8 @@ impl BackendController {
                     Ok(ThreadLoadedPayload {
                         title,
                         status,
+                        provider,
+                        latest_turn_error_code,
                         items: views,
                         item_thread_ids,
                         raw_item_count,
@@ -9256,6 +9266,14 @@ pub fn map_realtime_notice_to_backend_msg(
             phase,
             heartbeat,
         }),
+        RealtimeNotice::SessionTurnFailed {
+            session_id,
+            error_code,
+            ..
+        } => Some(BackendMsg::SessionTurnFailed {
+            session_id,
+            error_code,
+        }),
         RealtimeNotice::BotGenUiBlock { bot_id, .. } => {
             Some(BackendMsg::BotGenUiBlockChanged(bot_id))
         }
@@ -9978,6 +9996,36 @@ impl PendingHookBatch {
         });
         *self = Self::default();
     }
+}
+
+pub fn latest_session_turn_error_code(snap: &SessionSnapshot) -> Option<String> {
+    if let Some(last_turn) = snap.turns.last() {
+        return last_turn
+            .error
+            .as_ref()
+            .and_then(|err| err.code.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    let last_user_ix = snap
+        .items
+        .iter()
+        .rposition(|rec| matches!(&rec.item, Item::UserMessage(_)));
+    let trailing = match last_user_ix {
+        Some(ix) => &snap.items[ix + 1..],
+        None => &snap.items,
+    };
+    trailing.iter().rev().find_map(|rec| match &rec.item {
+        Item::Error(err) => err
+            .error
+            .code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        _ => None,
+    })
 }
 
 pub fn build_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
