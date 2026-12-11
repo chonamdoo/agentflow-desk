@@ -22,6 +22,7 @@ use af_factory_core::{
     classify_by_labels, counts_as_consecutive_failure, evaluate_ci, is_issue_eligible_for_intake,
     is_transient_start_code, is_trusted_author, plan as plan_factory_effects, sort_queued_items,
 };
+use af_protocol::{FactoryStartThrottle, FactoryThrottleReason};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -350,30 +351,6 @@ struct MidPassStopArgs<'a> {
     progress: PassProgress,
     loop_state: &'a mut LoopState,
     resume: &'a mut ResumeCursor,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CostUnverifiedThrottle {
-    CostUnknown(String),
-    CostReadFailed(String),
-}
-
-impl CostUnverifiedThrottle {
-    fn to_json(&self) -> Value {
-        let (reason, detail) = match self {
-            Self::CostUnknown(detail) => ("cost_unknown", detail),
-            Self::CostReadFailed(detail) => ("cost_read_failed", detail),
-        };
-        let detail = detail.trim();
-        json!({
-            "reason": reason,
-            "detail": if detail.is_empty() { Value::Null } else { Value::String(detail.to_string()) },
-        })
-    }
-}
-
-fn start_throttle_json(throttle: Option<&CostUnverifiedThrottle>) -> Value {
-    throttle.map_or(Value::Null, CostUnverifiedThrottle::to_json)
 }
 
 enum StartCallResult {
@@ -1831,7 +1808,7 @@ impl FactorySupervisor {
         });
         let should_check_cost = (limits.item_budget_usd.is_some() && has_budget_checkable_item)
             || limits.has_valid_daily_budget();
-        let mut cost_unverified_throttle: Option<CostUnverifiedThrottle> = None;
+        let mut cost_unverified_throttle: Option<FactoryStartThrottle> = None;
         if should_check_cost {
             if let Some(report) = self
                 .check_mid_pass_or_stop(MidPassStopArgs {
@@ -1861,16 +1838,21 @@ impl FactorySupervisor {
                         }
                         CostAmount::Unknown { reason } => {
                             record_error(&mut last_gh_error, format!("cost_unknown: {reason}"));
-                            cost_unverified_throttle =
-                                Some(CostUnverifiedThrottle::CostUnknown(reason.clone()));
+                            cost_unverified_throttle = Some(FactoryStartThrottle::new(
+                                FactoryThrottleReason::CostUnknown,
+                                reason,
+                            ));
                         }
                     }
                     Some(snap)
                 }
                 Err(err) => {
-                    record_error(&mut last_gh_error, err.to_string());
-                    cost_unverified_throttle =
-                        Some(CostUnverifiedThrottle::CostReadFailed(err.to_string()));
+                    let detail = err.to_string();
+                    cost_unverified_throttle = Some(FactoryStartThrottle::new(
+                        FactoryThrottleReason::CostReadFailed,
+                        &detail,
+                    ));
+                    record_error(&mut last_gh_error, detail);
                     None
                 }
             };
@@ -2192,7 +2174,7 @@ impl FactorySupervisor {
             .as_ref()
             .map_or(Value::Null, |err_msg| Value::String(err_msg.clone()));
         next_loop.insert("lastError".to_string(), err_val.clone());
-        let start_throttle_val = start_throttle_json(cost_unverified_throttle.as_ref());
+        let start_throttle_val = json!(cost_unverified_throttle);
         next_loop.insert("startThrottle".to_string(), start_throttle_val.clone());
 
         let mut resumed_loop_state = loop_state.apply_resume();
