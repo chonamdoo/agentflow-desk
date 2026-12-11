@@ -235,8 +235,8 @@ impl ProjectionWriter {
         if self.db_path.exists()
             && has_valid_sqlite_header(&self.db_path)
             && let Ok(conn) = Connection::open(&self.db_path)
-            && configure_connection(&conn).is_ok()
             && has_valid_schema(&conn)
+            && configure_connection(&conn).is_ok()
         {
             return Ok(Some(conn));
         }
@@ -259,18 +259,31 @@ impl ProjectionWriter {
             let mut committed = 0usize;
             let mut errors = Vec::new();
             for proj in &validated.projects {
+                conn.execute_batch("SAVEPOINT proj_write;")?;
                 match write_project_to_db(&conn, proj, true) {
-                    Ok(()) => committed += 1,
+                    Ok(()) => {
+                        conn.execute_batch("RELEASE SAVEPOINT proj_write;")?;
+                        committed += 1;
+                    }
                     Err(err) if is_constraint_db_error(&err) => {
+                        let _ = conn.execute_batch(
+                            "ROLLBACK TO SAVEPOINT proj_write; RELEASE SAVEPOINT proj_write;",
+                        );
                         errors.push(format!("{}: {err}", proj.id));
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        let _ = conn.execute_batch(
+                            "ROLLBACK TO SAVEPOINT proj_write; RELEASE SAVEPOINT proj_write;",
+                        );
+                        return Err(err);
+                    }
                 }
             }
             write_snapshot_meta(&conn, validated, false, &errors)?;
             Ok((committed, errors))
         })?;
         conn.close().map_err(|(_, err)| DbError::Sqlite(err))?;
+        prepare_existing_db_for_atomic_replace(&self.db_path)?;
         fs::rename(&temp_path, &self.db_path)?;
         guard.disarm();
         Ok((committed_projects, 0, write_errors))
@@ -851,15 +864,46 @@ fn run_in_immediate_tx<T>(
 
 fn configure_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
+        "PRAGMA busy_timeout = 5000;
          PRAGMA synchronous = NORMAL;
-         PRAGMA busy_timeout = 5000;
          PRAGMA cache_size = -1024;
-         PRAGMA wal_autocheckpoint = 1000;
-         PRAGMA journal_size_limit = 8388608;
          PRAGMA mmap_size = 0;
          PRAGMA temp_store = FILE;",
-    )
+    )?;
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    let mode: String = conn.query_row("PRAGMA journal_mode = DELETE;", [], |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("delete") {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some(format!("journal_mode remained {mode}")),
+        ));
+    }
+    Ok(())
+}
+
+fn prepare_existing_db_for_atomic_replace(db_path: &Path) -> Result<(), DbError> {
+    if db_path.exists()
+        && has_valid_sqlite_header(db_path)
+        && let Ok(conn) = Connection::open(db_path)
+    {
+        let _ = conn.execute_batch(
+            "PRAGMA busy_timeout = 200;
+             PRAGMA wal_checkpoint(TRUNCATE);
+             PRAGMA journal_mode = DELETE;",
+        );
+        let _ = conn.close();
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut s = db_path.as_os_str().to_os_string();
+        s.push(suffix);
+        let sidecar = PathBuf::from(s);
+        match fs::remove_file(&sidecar) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(DbError::Io(err)),
+        }
+    }
+    Ok(())
 }
 
 fn has_valid_sqlite_header(db_path: &Path) -> bool {

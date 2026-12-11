@@ -1652,7 +1652,14 @@ fn append_af_call_audit_with_limit(
             };
             (len, seq)
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (0, 0),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let rotated = opts.home_dir.join("af-calls.jsonl.1");
+            let backup_seq = match fs::metadata(&rotated) {
+                Ok(meta) if meta.is_file() => read_existing_audit_last_seq(&rotated)?,
+                _ => 0,
+            };
+            (0, backup_seq)
+        }
         Err(err) => {
             return Err(AfInvokeError {
                 code: "af_audit_log_failed",

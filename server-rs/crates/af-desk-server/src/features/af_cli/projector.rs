@@ -202,21 +202,7 @@ impl AfProjector {
         if self.is_stopping() {
             return Ok(ProjectionRefreshOutcome::AfUnavailable);
         }
-        let outcome =
-            refresh_projection_once(&self.data_dir, None, self.publish_credential.as_deref()).await;
-        match &outcome {
-            Err(err) => {
-                eprintln!("af projection refresh failed: {err}");
-            }
-            Ok(ProjectionRefreshOutcome::Applied(report)) if !report.is_complete() => {
-                eprintln!(
-                    "af projection refresh incomplete: project_errors={:?} validation_errors={:?}",
-                    report.project_errors, report.validation_errors
-                );
-            }
-            _ => {}
-        }
-        outcome
+        refresh_projection_once(&self.data_dir, None, self.publish_credential.as_deref()).await
     }
 
     pub async fn shutdown(&self) {
@@ -908,6 +894,18 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         fs::create_dir_all(&dir).expect("mkdir");
+        let fake_af = dir.join("fake-af");
+        fs::write(&fake_af, "#!/bin/sh\nexit 1\n").expect("write fake af");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        fs::write(
+            dir.join("tools.lock.json"),
+            json!({ "schema": 1, "af": { "path": fake_af.display().to_string() } }).to_string(),
+        )
+        .expect("write tools.lock.json");
         let (_tx, rx) = watch::channel(false);
         let projector = AfProjector::new(dir.clone(), None, rx);
         projector.start();
