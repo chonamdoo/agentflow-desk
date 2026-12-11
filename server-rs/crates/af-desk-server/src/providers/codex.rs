@@ -35,8 +35,8 @@ use crate::session_runner::{
     upsert_rate_limit_entry,
 };
 use crate::setup_status::{
-    SetupCheck, SetupProbeEnv, base_provider_check, contains_ascii_ci, elapsed_ms, find_executable,
-    fix_cmd, format_run_detail, parse_codex_login, parse_version, run_cli_command,
+    SetupCheck, SetupProbeEnv, base_provider_check, contains_ascii_ci, elapsed_ms, fix_cmd,
+    format_run_detail, locate_provider_binary, parse_codex_login, parse_version, run_cli_command,
 };
 use crate::turn_files::FileEvidence;
 
@@ -745,14 +745,7 @@ impl SetupProbe for CodexAdapter {
         let started = Instant::now();
         let desc = &Self::DESCRIPTOR;
         let mut check = base_provider_check(desc);
-        let Some(bin) = find_executable(desc.binary_name, env) else {
-            check.message = format!("{}가 설치되지 않았습니다", desc.setup.label);
-            check.fix = Some(fix_cmd(
-                "install",
-                desc.setup.install.command,
-                desc.setup.install.docs_url,
-            ));
-            check.duration_ms = elapsed_ms(started);
+        let Some(bin) = locate_provider_binary(desc, env, &mut check, started) else {
             return check;
         };
 

@@ -31,8 +31,8 @@ use crate::session_runner::{
 };
 use crate::setup_status::{
     LOGIN_EXPIRY_WARNING_DAYS, SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms,
-    expires_within, find_executable, fix_cmd, format_run_detail, parse_claude_auth, parse_version,
-    run_cli_command,
+    expires_within, fix_cmd, format_run_detail, locate_provider_binary, parse_claude_auth,
+    parse_version, run_cli_command,
 };
 
 pub const CLAUDE_SESSION_ISOLATION_ARGS: &[&str] = &[
@@ -1393,14 +1393,7 @@ impl SetupProbe for ClaudeAdapter {
         let started = Instant::now();
         let desc = &Self::DESCRIPTOR;
         let mut check = base_provider_check(desc);
-        let Some(bin) = find_executable(desc.binary_name, env) else {
-            check.message = format!("{}가 설치되지 않았습니다", desc.setup.label);
-            check.fix = Some(fix_cmd(
-                "install",
-                desc.setup.install.command,
-                desc.setup.install.docs_url,
-            ));
-            check.duration_ms = elapsed_ms(started);
+        let Some(bin) = locate_provider_binary(desc, env, &mut check, started) else {
             return check;
         };
 

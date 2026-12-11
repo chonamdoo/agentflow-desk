@@ -53,7 +53,7 @@ use crate::session_runner::{
 };
 use crate::setup_status::{
     CommandRun, DEFAULT_COMMAND_TIMEOUT, SetupCheck, SetupProbeEnv, base_provider_check,
-    elapsed_ms, find_executable, fix_cmd, parse_version,
+    elapsed_ms, find_executable, fix_cmd, locate_provider_binary, parse_version,
 };
 use crate::turn_files::FileEvidence;
 
@@ -320,14 +320,7 @@ pub async fn probe_agy_setup_for_account(
     let started = Instant::now();
     let desc = &AgyAdapter::DESCRIPTOR;
     let mut check = base_provider_check(desc);
-    let Some(bin) = find_executable(desc.binary_name, env) else {
-        check.message = format!("{}가 설치되지 않았습니다", desc.setup.label);
-        check.fix = Some(fix_cmd(
-            "install",
-            desc.setup.install.command,
-            desc.setup.install.docs_url,
-        ));
-        check.duration_ms = elapsed_ms(started);
+    let Some(bin) = locate_provider_binary(desc, env, &mut check, started) else {
         return check;
     };
 
