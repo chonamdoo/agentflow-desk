@@ -226,6 +226,17 @@ impl SecondVoteRunner for HostSecondVoteRunner {
                     ));
                 }
             };
+            let _provider_turn_guard = self
+                .state
+                .provider_update
+                .try_acquire_turn_guard(checker.provider)
+                .map_err(|_| {
+                    format!(
+                        "{}: {}",
+                        crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE,
+                        crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_MESSAGE
+                    )
+                })?;
             let mut effective_checker = checker.clone();
             effective_checker.default_model = resolved_model.clone();
             let shadow_db = Arc::clone(&self.db);

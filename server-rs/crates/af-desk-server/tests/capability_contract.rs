@@ -78,6 +78,7 @@ const EXPECTED_IDS: &[&str] = &[
     "settings.utility_model",
     "channels.webhook_bot_wake",
     "af.unverified_start_models",
+    "providers.cli_update",
 ];
 
 const RUNTIME_PROBED_IDS: &[&str] = &[
@@ -205,6 +206,16 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
         "POST",
         "/api/providers/codex/history/hide",
         "providers.history",
+    ),
+    (
+        "GET",
+        "/api/providers/unknown-cap-probe/update",
+        "providers.cli_update",
+    ),
+    (
+        "POST",
+        "/api/providers/unknown-cap-probe/update",
+        "providers.cli_update",
     ),
     (
         "POST",

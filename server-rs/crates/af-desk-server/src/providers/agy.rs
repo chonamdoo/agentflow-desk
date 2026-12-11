@@ -10,9 +10,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufRead
 use tokio::process::{ChildStdin, Command};
 
 use crate::agy_account::{AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV, resolve_agy_account_env};
-use crate::agy_acp::{
-    AGY_ACP_ARGS, AGY_ACP_ENV_DEFAULTS, AGY_ACP_STRIP_ENV_KEYS, AcpTurnPlan, MAX_ACP_LINE_BYTES,
-};
+use crate::agy_acp::{AGY_ACP_ARGS, AGY_ACP_STRIP_ENV_KEYS, AcpTurnPlan, MAX_ACP_LINE_BYTES};
 use crate::chat_attachments::{append_attachments_prompt_block, collect_attachment_parent_dirs};
 use crate::model_discovery::{
     ChildDiscoveryEnv, apply_child_discovery_env, resolve_discovery_binary,
@@ -37,10 +35,10 @@ use crate::providers::drivers::{
     parse_single_json_payload, reap_child_process_group,
 };
 use crate::providers::{
-    AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec, DiscoveryContext,
-    ExternalMcpAttachment, InstallHint, InstructionChannel, InstructionPolicy, IsolationScope,
-    LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy, PermissionMapping,
-    ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
+    AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec, CliUpdateSpec,
+    DiscoveryContext, ExternalMcpAttachment, InstallHint, InstructionChannel, InstructionPolicy,
+    IsolationScope, LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy,
+    PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
     QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout,
     SupportedProvider, TurnLauncher, TurnRequest, TurnSpec, TurnTransport, UsageMode,
 };
@@ -142,6 +140,11 @@ impl ProviderAdapter for AgyAdapter {
                 },
             ),
             usage_mode: UsageMode::DeduplicatedAcpSession,
+        },
+        cli_update: CliUpdateSpec {
+            update_argv: &["update"],
+            disable_auto_update_env: Some(("AGY_CLI_DISABLE_AUTO_UPDATE", "true")),
+            latest_version_source: None,
         },
     };
 }
@@ -273,7 +276,7 @@ impl TurnLauncher for AgyAdapter {
         };
 
         let mut env = request.account_env.env.clone();
-        for (key, value) in AGY_ACP_ENV_DEFAULTS {
+        if let Some((key, value)) = Self::DESCRIPTOR.cli_update.disable_auto_update_env {
             env.insert(key.to_string(), value.to_string());
         }
         let mut args: Vec<String> = AGY_ACP_ARGS.iter().map(ToString::to_string).collect();
@@ -574,7 +577,7 @@ pub fn build_agy_probe_child_env(
     }
     child_env.insert("PATH".to_string(), search_path.to_string());
     child_env.insert("HOME".to_string(), home.display().to_string());
-    for (key, value) in AGY_ACP_ENV_DEFAULTS {
+    if let Some((key, value)) = AgyAdapter::DESCRIPTOR.cli_update.disable_auto_update_env {
         child_env.insert(key.to_string(), value.to_string());
     }
     for (key, value) in account_env {
@@ -1049,7 +1052,7 @@ fn apply_agy_discovery_env(
     for key in agy_discovery_env_removals(inherited_keys.iter().map(String::as_str), extra_env) {
         cmd.env_remove(&key);
     }
-    for (key, value) in AGY_ACP_ENV_DEFAULTS {
+    if let Some((key, value)) = AgyAdapter::DESCRIPTOR.cli_update.disable_auto_update_env {
         cmd.env(key, value);
     }
     if let Some(env_map) = extra_env {

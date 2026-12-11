@@ -168,6 +168,7 @@ pub struct ServerState {
     pub af_projector: Option<Arc<AfProjector>>,
     pub factory_supervisor: Option<Arc<FactorySupervisor>>,
     pub power_gate: Arc<crate::power_gate::PowerGate>,
+    pub provider_update: Arc<crate::provider_update::ProviderUpdateManager>,
     qa_browser: Option<Arc<QaBrowserManager>>,
     live_browser: Option<Arc<LiveBrowserManager>>,
     pub executed_startup_steps: Vec<StartupStep>,
@@ -597,7 +598,15 @@ impl ServerState {
         } else {
             None
         };
-        let batch2_state = Arc::new(Batch2State::default());
+        let provider_update = Arc::new(crate::provider_update::ProviderUpdateManager::new());
+        if config.legacy_upstream.is_none()
+            && let Some(dir) = &data_dir
+        {
+            provider_update.recover_stale_active_updates(dir);
+        }
+        let mut batch2_inner = Batch2State::default();
+        batch2_inner.provider_update = Arc::clone(&provider_update);
+        let batch2_state = Arc::new(batch2_inner);
         let batch4_state = Arc::new(Batch4State::default());
         let local_mcp_active = config.legacy_upstream.is_none() && db.is_some() && bound_port > 0;
         let batch3_state = Arc::new(Batch3State {
@@ -608,6 +617,7 @@ impl ServerState {
                     version: config.version.clone(),
                 })
             }),
+            provider_update: Arc::clone(&provider_update),
             ..Default::default()
         });
         batch3_state.set_host_mode(Some(host_state.mode_handle()));
@@ -883,6 +893,7 @@ impl ServerState {
             af_projector,
             factory_supervisor: None,
             power_gate,
+            provider_update,
             qa_browser,
             live_browser,
             executed_startup_steps,
@@ -1390,6 +1401,10 @@ impl RunningServer {
             .configure_for_test(env, ttl);
     }
 
+    pub fn set_test_provider_update_timeout(&self, timeout: Option<Duration>) {
+        self.state.provider_update.set_timeout_override(timeout);
+    }
+
     /// Returns the number of currently active turns tracked by the server.
     pub fn active_turn_count(&self) -> usize {
         self.state
@@ -1824,6 +1839,7 @@ where
     }
     state.batch4_state.pty_sessions.shutdown_all().await;
     state.computer_use.terminate_all_helpers().await;
+    state.provider_update.shutdown().await;
     state.ssh_attach.shutdown().await;
     state.tailscale_serve.shutdown().await;
     state.release_lock();

@@ -252,6 +252,17 @@ impl SetupStatusCache {
         guard.stale_providers.clear();
     }
 
+    pub(crate) fn probe_env(&self, data_dir: &Path) -> SetupProbeEnv {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .test_env
+            .clone()
+            .unwrap_or_else(|| SetupProbeEnv::for_production(data_dir))
+    }
+
     pub fn invalidate_provider(&self, provider_id: &str) {
         let Ok(provider) = SupportedProvider::from_id(provider_id) else {
             return;

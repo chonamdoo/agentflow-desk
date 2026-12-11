@@ -163,6 +163,7 @@ pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
                 "pm",
                 "messages" | "start-fresh"
             ]
+            | ["providers", _, "update"]
     )
 }
 
@@ -338,6 +339,15 @@ mod tests {
                 !is_boot_hold_blocked_start_path("POST", allowed),
                 "expected POST {allowed} allowed in boot-hold"
             );
+        }
+    }
+
+    #[test]
+    fn provider_cli_update_post_blocked_in_boot_hold_and_get_allowed() {
+        for provider in ["claude", "codex", "agy"] {
+            let path = format!("/api/providers/{provider}/update");
+            assert!(is_boot_hold_blocked_start_path("POST", &path));
+            assert!(!is_boot_hold_blocked_start_path("GET", &path));
         }
     }
 }

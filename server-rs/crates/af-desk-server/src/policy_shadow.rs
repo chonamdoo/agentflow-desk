@@ -2382,6 +2382,10 @@ pub async fn activate_estop_and_sweep(
     crate::bot_chat_runner::cancel_all_active_bot_turns(state);
     crate::room_runner::cancel_all_active_room_runs(state);
     realtime.computer_use.terminate_all_helpers().await;
+    state
+        .provider_update
+        .terminate_all_active_updates_for_estop()
+        .await;
     let exit_budget = estop_turn_exit_budget(crate::session_runner::cancel_timeout_duration());
     for sid in await_cancelled_turn_exits(done_waiters, exit_budget).await {
         eprintln!(

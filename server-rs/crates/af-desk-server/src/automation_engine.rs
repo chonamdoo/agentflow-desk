@@ -50,6 +50,7 @@ impl AutomationSchedulerState {
 
 pub enum AutomationExecuteError {
     PolicyDenied(af_protocol::policy::PolicyDenyReason),
+    ProviderUpdateInProgress,
     Conflict(Vec<Value>),
     Db(DbError),
 }
@@ -1118,6 +1119,7 @@ pub async fn execute_manual_automation_run(
             let wait_host_mode = runtime.state.current_host_mode();
             let wait_db = Arc::clone(&runtime.db);
             let wait_data_dir_for_db = wait_data_dir.clone();
+            let wait_provider_update = Arc::clone(&runtime.state.provider_update);
             let wait_res = run_db_err(&runtime.db, move |db| {
                 let auto = db.get_automation(&aid)?;
                 let eff = resolve_effective_project_id(db, &auto, pid_opt.as_deref());
@@ -1167,6 +1169,9 @@ pub async fn execute_manual_automation_run(
                     Err(reason) => return Ok(Err(reason)),
                 };
                 let policy_resolved = policy_enforced.resolved_model;
+                if wait_provider_update.is_provider_id_updating(&policy_resolved.provider) {
+                    return Err(crate::provider_update::provider_update_in_progress_db_error());
+                }
                 let effective_model =
                     crate::policy_shadow::resolved_model_for_cli(&policy_resolved);
                 let wk = normalize_work_key(auto.work_key.as_deref(), &auto.id);
@@ -1353,6 +1358,7 @@ async fn execute_automation_run_inner(
     );
     let check_overlap = opts.check_overlap;
     let actor_grant = opts.actor_grant;
+    let provider_update_exec = Arc::clone(&runtime.state.provider_update);
     let prepared = tokio::task::spawn_blocking(move || {
         let auto = db.get_automation(&aid)?;
         let eff_pid = resolve_effective_project_id(&db, &auto, pid_opt.as_deref());
@@ -1404,6 +1410,10 @@ async fn execute_automation_run_inner(
         let effective_model = crate::policy_shadow::resolved_model_for_cli(&policy_resolved);
         let resolved_account = crate::policy_shadow::resolved_account_for_cli(&policy_resolved);
         let resolved_provider = policy_resolved.provider;
+        let update_in_progress = provider_update_exec.is_provider_id_updating(&resolved_provider);
+        if update_in_progress && trig == "manual" {
+            return Err(AutomationExecuteError::ProviderUpdateInProgress);
+        }
         let rendered_wk = wk_clone.clone().or_else(|| {
             ctx_clone.as_ref().zip(auto.work_key.as_deref()).and_then(|(ctx, raw)| {
                 raw.contains("{{").then(|| render_template_placeholders(raw, ctx))
@@ -1497,8 +1507,30 @@ async fn execute_automation_run_inner(
         if let Some(ref pid) = eff_pid {
             session_input["projectId"] = json!(pid);
         }
-        let (session, _) = db.create_session(&session_input)?;
-        let run = db.create_automation_run_with_details(run_spec(&auto.id, eff_pid.as_deref(), &trig, "running", Some(&session.id), None, rendered_wk.as_deref()))?;
+        let (session_opt, run_status) = if update_in_progress {
+            (None, "failed")
+        } else {
+            let (session, _) = db.create_session(&session_input)?;
+            (Some(session), "running")
+        };
+        let run = db.create_automation_run_with_details(run_spec(
+            &auto.id,
+            eff_pid.as_deref(),
+            &trig,
+            run_status,
+            session_opt.as_ref().map(|s| s.id.as_str()),
+            None,
+            rendered_wk.as_deref(),
+        ))?;
+        let Some(session) = session_opt else {
+            let err_val = json!({
+                "code": crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE,
+                "message": crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_MESSAGE,
+            });
+            let failed_run =
+                db.update_automation_run_state(&run.id, "failed", None, Some(&err_val), true)?;
+            return Ok(Err(failed_run));
+        };
         let prompt = build_automation_prompt(&auto, ctx_clone.as_ref());
         let turn_model = effective_model.as_ref().map(|model| {
             af_desk_db::write_sessions::ChatTurnModel {

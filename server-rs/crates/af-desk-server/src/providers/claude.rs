@@ -18,7 +18,7 @@ use crate::providers::drivers::{
 };
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, ClaudeControlStdioSpec,
-    CliSyncSpec, ConfigRootSpec, DiscoveryContext, InstallHint, InstructionChannel,
+    CliSyncSpec, CliUpdateSpec, ConfigRootSpec, DiscoveryContext, InstallHint, InstructionChannel,
     InstructionPolicy, IsolationScope, LoginVerification, ModelDiscoverer, ModelPolicy,
     ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
     ProviderDescriptor, ProviderError, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission,
@@ -832,6 +832,11 @@ impl ProviderAdapter for ClaudeAdapter {
             read_only: crate::providers::ReadOnlySupport::Native,
             usage_mode: UsageMode::PerTurnDelta,
         },
+        cli_update: CliUpdateSpec {
+            update_argv: &["update"],
+            disable_auto_update_env: None,
+            latest_version_source: None,
+        },
     };
 }
 
@@ -1398,10 +1403,14 @@ impl ClaudeAdapter {
             .to_string(),
         });
 
+        let mut env = request.account_env.env.clone();
+        if let Some((key, value)) = Self::DESCRIPTOR.cli_update.disable_auto_update_env {
+            env.insert(key.to_string(), value.to_string());
+        }
         Ok(TurnTransport::OneShotCli {
             spawn: ProcessSpec {
                 args,
-                env: request.account_env.env.clone(),
+                env,
                 env_remove: request.account_env.env_remove.clone(),
             },
             dialect: StreamDialect::ClaudeStreamJson,

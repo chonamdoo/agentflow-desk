@@ -524,6 +524,16 @@ pub async fn handle(
             publish_credential: publish_cred,
         })
         .await;
+        if op == "install"
+            && let Ok(out) = &res
+            && !out.timed_out
+            && out.code == Some(0)
+            && let Some(root) = crate::policy_shadow::extract_explicit_flag_value(&argv, "--root")
+        {
+            ctx.state
+                .provider_update
+                .record_af_install_success(ctx.data_dir, root);
+        }
         if op == "start"
             && let Ok(ref out) = res
             && !out.timed_out

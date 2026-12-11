@@ -814,7 +814,62 @@ pub async fn handle(
 
     if let Some(rest) = path.strip_prefix("/providers/") {
         let mut parts = rest.splitn(2, '/');
-        let id = parts.next().unwrap_or_default().to_string();
+        let raw_id = parts.next().unwrap_or_default().to_string();
+        let subpath = parts.next();
+        if subpath == Some("update") && matches!(*method, Method::GET | Method::POST) {
+            let Ok(provider) = SupportedProvider::from_id(&raw_id) else {
+                return Some(json_error_opts(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "Unknown provider",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            };
+            let publish_cred = ctx
+                .server_state
+                .as_ref()
+                .and_then(|s| s.publish_credential.clone());
+            return match *method {
+                Method::GET => {
+                    let payload = ctx
+                        .state
+                        .provider_update
+                        .get_status(
+                            provider,
+                            ctx.data_dir,
+                            &ctx.state.setup_status_cache,
+                            publish_cred.as_deref(),
+                        )
+                        .await;
+                    Some(json_response_opts(
+                        StatusCode::OK,
+                        &payload,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ))
+                }
+                Method::POST => {
+                    let resp = ctx
+                        .state
+                        .provider_update
+                        .start_update(crate::provider_update::StartUpdateRequest {
+                            provider,
+                            db: ctx.db,
+                            data_dir: ctx.data_dir,
+                            host_mode: ctx.host_state.current_mode(),
+                            setup_cache: &ctx.state.setup_status_cache,
+                            publish_credential: publish_cred,
+                            csp_host: ctx.csp_host,
+                            skip_csp: ctx.skip_csp,
+                        })
+                        .await;
+                    Some(resp)
+                }
+                _ => None,
+            };
+        }
+        let id = raw_id;
         if !is_known_provider_id(&id) {
             return Some(json_error_opts(
                 StatusCode::BAD_REQUEST,
@@ -824,7 +879,7 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
-        match (method, parts.next()) {
+        match (method, subpath) {
             (&Method::GET, None) => {
                 let disabled_list = read_disabled_providers(ctx.data_dir);
                 let is_disabled = is_provider_disabled(&id, &disabled_list);

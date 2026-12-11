@@ -267,6 +267,10 @@ pub trait RoleWakePort {
     ) -> impl Future<Output = Result<Value, Self::Error>> + Send;
 
     fn host_mode(&self) -> af_protocol::host_mode::HostMode;
+
+    fn provider_update(&self) -> Option<&crate::provider_update::ProviderUpdateManager> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -391,7 +395,7 @@ async fn deliver_granted_role<P: RoleWakePort + Sync>(
 ) -> Result<WakeOutcome, P::Error> {
     let wake_host_mode = port.host_mode();
     let gate_sid = session_id.clone();
-    run_db(db, move |db| {
+    let wake_provider = run_db(db, move |db| {
         let data_dir = db
             .data_dir()
             .map(std::path::Path::to_path_buf)
@@ -413,24 +417,32 @@ async fn deliver_granted_role<P: RoleWakePort + Sync>(
                 session.model.as_deref(),
             ),
         );
-        crate::policy_shadow::enforce_provider_policy(crate::policy_shadow::ProviderPolicyParams {
-            db,
-            data_dir: &data_dir,
-            host_mode: wake_host_mode,
-            scope_paused: false,
-            project_paused: false,
-            requested_provider: &session.provider,
-            requested_model: session.model.as_deref(),
-            requested_account: session.account_id.as_deref(),
-            account_ready: true,
-            backup_accounts: Vec::new(),
-            write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
-            autonomy: wake_autonomy,
-        })
+        let enforced = crate::policy_shadow::enforce_provider_policy(
+            crate::policy_shadow::ProviderPolicyParams {
+                db,
+                data_dir: &data_dir,
+                host_mode: wake_host_mode,
+                scope_paused: false,
+                project_paused: false,
+                requested_provider: &session.provider,
+                requested_model: session.model.as_deref(),
+                requested_account: session.account_id.as_deref(),
+                account_ready: true,
+                backup_accounts: Vec::new(),
+                write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
+                autonomy: wake_autonomy,
+            },
+        )
         .map_err(crate::policy_shadow::stop_deny_db_error)?;
-        Ok(())
+        Ok(enforced.resolved_model.provider)
     })
     .await?;
+    if port
+        .provider_update()
+        .is_some_and(|mgr| mgr.is_provider_id_updating(&wake_provider))
+    {
+        return Err(crate::provider_update::provider_update_in_progress_db_error().into());
+    }
     let shadow_db = Arc::clone(db);
     let shadow_sid = session_id.clone();
     let shadow_host_mode = port.host_mode();

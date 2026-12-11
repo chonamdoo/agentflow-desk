@@ -1237,6 +1237,7 @@ async fn run_handoff_or_review(
     let data_dir_derived = ctx.data_dir.to_path_buf();
     let derived_provenance = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
     let source_id_for_cap = source.id.clone();
+    let provider_update_derived = std::sync::Arc::clone(&ctx.state.provider_update);
     let (created, turn_info) = run_db(ctx.db, move |db| {
         let mut create_input = create_input;
         let req_provider = create_input
@@ -1285,6 +1286,10 @@ async fn run_handoff_or_review(
             },
         )
         .map_err(crate::policy_shadow::stop_deny_db_error)?;
+        if provider_update_derived.is_provider_id_updating(&policy_enforced.resolved_model.provider)
+        {
+            return Err(crate::provider_update::provider_update_in_progress_db_error());
+        }
         if let Some(obj) = create_input.as_object_mut() {
             if let Some(model) =
                 crate::policy_shadow::resolved_model_for_cli(&policy_enforced.resolved_model)

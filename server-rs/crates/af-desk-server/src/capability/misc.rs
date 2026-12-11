@@ -145,6 +145,14 @@ pub(super) const ROWS: &[Row] = &[
         state: available,
     },
     Row {
+        capability: Capability::ProvidersCliUpdate,
+        routes: &[
+            route(Verb::Get, "/api/providers/*/update"),
+            route(Verb::Post, "/api/providers/*/update"),
+        ],
+        state: available,
+    },
+    Row {
         capability: Capability::QaHeadlessBrowser,
         routes: &[],
         state: qa_headless_browser,

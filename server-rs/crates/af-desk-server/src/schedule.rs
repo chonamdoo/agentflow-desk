@@ -2637,6 +2637,7 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
     let source_owned = trigger_source.to_string();
     let host_mode_dispatch = runtime.state.current_host_mode();
     let data_dir_dispatch = runtime.data_dir.clone();
+    let provider_update_dispatch = Arc::clone(&runtime.state.provider_update);
     let (run, bid, resolved_rid, prompt, deep_drill, workflow_id, workflow_run_id) =
         run_db(&db_ref, move |db| {
             if let Err(reason) =
@@ -2686,6 +2687,9 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                 },
             ) {
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));
+            }
+            if provider_update_dispatch.is_provider_id_updating(&req_provider) {
+                return Err(crate::provider_update::provider_update_in_progress_db_error());
             }
             let meta = routine.get("meta").cloned().unwrap_or_else(|| json!({}));
             let overlap_policy =

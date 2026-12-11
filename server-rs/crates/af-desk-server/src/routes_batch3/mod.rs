@@ -126,6 +126,7 @@ pub struct Batch3State {
     pub mobile_parity: Arc<crate::routes_batch3::mobile_parity::MobileParityState>,
     pub orchestration: crate::orchestration::fleet_runtime::OrchestrationRuntime,
     pub estop_sweep: EstopSweepSignal,
+    pub provider_update: Arc<crate::provider_update::ProviderUpdateManager>,
 }
 
 impl Batch3State {

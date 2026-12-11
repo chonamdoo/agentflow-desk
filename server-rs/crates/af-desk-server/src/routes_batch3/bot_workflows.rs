@@ -155,6 +155,7 @@ pub async fn handle_bot_workflows_subroute(
         let bid_stop = bid.clone();
         let data_dir_stop = ctx.data_dir.to_path_buf();
         let actor_grant_stop = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
+        let provider_update_stop = std::sync::Arc::clone(&ctx.state.provider_update);
         let stop_check = run_db(ctx.db, move |db| {
             let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bid_stop);
             let (req_provider, pref_model, pref_account) =
@@ -170,7 +171,7 @@ pub async fn handle_bot_workflows_subroute(
                     pref_model.as_deref(),
                 ),
             );
-            Ok(crate::policy_shadow::enforce_provider_policy(
+            match crate::policy_shadow::enforce_provider_policy(
                 crate::policy_shadow::ProviderPolicyParams {
                     db,
                     data_dir: &data_dir_stop,
@@ -185,10 +186,29 @@ pub async fn handle_bot_workflows_subroute(
                     write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
                     autonomy: wf_autonomy,
                 },
-            )
-            .map(|_| ()))
+            ) {
+                Ok(enforced) => {
+                    if provider_update_stop
+                        .is_provider_id_updating(&enforced.resolved_model.provider)
+                    {
+                        return Err(crate::provider_update::provider_update_in_progress_db_error());
+                    }
+                    Ok(Ok(()))
+                }
+                Err(reason) => Ok(Err(reason)),
+            }
         })
         .await;
+        if let Err(DbError::Conflict { code, .. }) = &stop_check
+            && *code == crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE
+        {
+            return Some(
+                crate::provider_update::provider_update_in_progress_response(
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+            );
+        }
         if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
             return Some(stop_err.http_response(ctx.csp_host, ctx.skip_csp));
         }
@@ -323,6 +343,7 @@ pub async fn handle_workflow_handoff_complete(
     let rid_stop = rid.clone();
     let data_dir_adv = ctx.data_dir.to_path_buf();
     let actor_grant_adv = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
+    let provider_update_adv = std::sync::Arc::clone(&ctx.state.provider_update);
     let stop_check = run_db(ctx.db, move |db| {
         let bot_id = db.get_workflow_run_bot_id(&rid_stop).ok().flatten();
         let settings_adv = af_desk_db::read_settings_json(&data_dir_adv);
@@ -338,7 +359,7 @@ pub async fn handle_workflow_handoff_complete(
                 pref_model.as_deref(),
             ),
         );
-        Ok(crate::policy_shadow::enforce_provider_policy(
+        match crate::policy_shadow::enforce_provider_policy(
             crate::policy_shadow::ProviderPolicyParams {
                 db,
                 data_dir: &data_dir_adv,
@@ -353,10 +374,25 @@ pub async fn handle_workflow_handoff_complete(
                 write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
                 autonomy: wf_autonomy,
             },
-        )
-        .map(|_| ()))
+        ) {
+            Ok(enforced) => {
+                if provider_update_adv.is_provider_id_updating(&enforced.resolved_model.provider) {
+                    return Err(crate::provider_update::provider_update_in_progress_db_error());
+                }
+                Ok(Ok(()))
+            }
+            Err(reason) => Ok(Err(reason)),
+        }
     })
     .await;
+    if let Err(DbError::Conflict { code, .. }) = &stop_check
+        && *code == crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE
+    {
+        return crate::provider_update::provider_update_in_progress_response(
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
     if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
         return stop_err.http_response(ctx.csp_host, ctx.skip_csp);
     }

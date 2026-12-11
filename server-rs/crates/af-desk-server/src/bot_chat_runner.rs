@@ -2557,6 +2557,7 @@ impl BotCliTurn {
         let explicit_subscription = has_explicit_selection && model_override.subscription_only;
         let policy_data_dir = runtime.data_dir.clone();
         let policy_host_mode = runtime.state.current_host_mode();
+        let policy_provider_update = Arc::clone(&runtime.state.provider_update);
         let (provider, model, account_id, effort, instructions, skill_events) =
             run_db(&runtime.db, move |db| {
                 db.ensure_bot_exec_host_local_ready(&bot_id_for_db)?;
@@ -2604,6 +2605,10 @@ impl BotCliTurn {
                     },
                 )
                 .map_err(crate::policy_shadow::stop_deny_db_error)?;
+                if policy_provider_update.is_provider_id_updating(&resolved.resolved_model.provider)
+                {
+                    return Err(crate::provider_update::provider_update_in_progress_db_error());
+                }
                 let model = crate::policy_shadow::resolved_model_for_cli(&resolved.resolved_model);
                 let mut skill_events = Vec::new();
                 collect_pinned_skill_events_from_db(db, &bot_id_for_db, &mut skill_events);
@@ -3281,6 +3286,29 @@ impl BotCliTurn {
                 ));
             }
         }
+        let _provider_turn_guard = match cancel_ctx
+            .runtime
+            .state
+            .provider_update
+            .try_acquire_turn_guard_for_id(&self.provider)
+        {
+            Ok(guard) => guard,
+            Err(_) => {
+                if let Some(session) = readonly_mcp_session {
+                    session.server.close_and_record_evidence(&evidence_sink);
+                }
+                if let Ok(mut guard) = self.pending_usage.lock() {
+                    *guard = None;
+                }
+                return Err((
+                    CliTurnError::new(
+                        crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE,
+                        crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_MESSAGE,
+                    ),
+                    snapshot_evidence(&evidence_sink),
+                ));
+            }
+        };
         {
             let shadow_db = Arc::clone(&self.db);
             let shadow_data_dir = cancel_ctx.runtime.data_dir.clone();

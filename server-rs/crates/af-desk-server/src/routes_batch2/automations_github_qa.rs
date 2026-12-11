@@ -1724,6 +1724,12 @@ async fn handle_automations(
                                     ctx.skip_csp,
                                 )
                             }
+                            Err(AutomationExecuteError::ProviderUpdateInProgress) => {
+                                crate::provider_update::provider_update_in_progress_response(
+                                    ctx.csp_host,
+                                    ctx.skip_csp,
+                                )
+                            }
                             Err(AutomationExecuteError::Db(err)) => db_error_response(err, &b1),
                         },
                     );
