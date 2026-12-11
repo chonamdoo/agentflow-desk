@@ -20,6 +20,7 @@ pub mod factory_stop;
 pub mod failover_toast;
 pub mod global_search_modal;
 pub mod health_studio;
+pub mod home_project_request;
 pub mod icons;
 pub mod inbox_pane;
 pub mod limit_switch_modal;
