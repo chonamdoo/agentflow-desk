@@ -17,7 +17,7 @@ use af_desk_server::{
     model_discovery::ModelDiscoveryCache,
     routes_batch3::Batch3Context,
     routes_wave0::HostRuntimeState,
-    server::{RunningServer, spawn_server},
+    server::{RunningServer, spawn_server_with_isolated_discovery},
     triangulation::{handle_bot_genui_triangulate, handle_room_card_triangulate},
 };
 use bytes::Bytes;
@@ -92,7 +92,10 @@ impl Fx {
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };
-        let srv = spawn_server(cfg, None).await.expect("spawn");
+        let srv =
+            spawn_server_with_isolated_discovery(cfg, root.join("home"), root.join("bin"), true)
+                .await
+                .expect("spawn");
         let cli = root.join("fake-tri-cli.sh");
         write_fake_cli(&cli);
         srv.set_test_provider_bin(Some(cli));
@@ -106,10 +109,11 @@ impl Fx {
         let m = af_desk_db::test_support::migrations_dir();
         DeskDb::open(&self.root.join("data/agentflow.db"), Some(&m)).expect("db")
     }
-    fn seed_sub(&self, p: &str) -> String {
+    async fn seed_sub(&self, p: &str) -> String {
         let k = "subscription_cli";
         let b = json!({"providerKind": p, "label": p, "authMode": k, "enabled": true});
-        let a = self.db().create_provider_account(&b).expect("acc");
+        let (status, a) = self.post("/api/provider-accounts", b).await;
+        assert_eq!(status, S::CREATED, "{a}");
         a["id"].as_str().expect("id").into()
     }
     fn seed_quota(&self, acc: &str, provider: &str, used_percent: Option<f64>) {
@@ -325,7 +329,7 @@ fi"#,
 #[tokio::test]
 async fn room_auto_triangulation_split_quota_fail_closed_and_proposer_non_voting_e2e() {
     let fx = Fx::start().await;
-    let (_c, x) = (fx.seed_sub("claude"), fx.seed_sub("codex"));
+    let (_c, x) = (fx.seed_sub("claude").await, fx.seed_sub("codex").await);
     fx.seed_quota(&x, "codex", Some(30.0));
     let mut ws = fx.ws().await;
     let rooms = ["r-auto", "r-low", "r-norec", "r-quota"];
@@ -391,7 +395,7 @@ async fn room_auto_triangulation_split_quota_fail_closed_and_proposer_non_voting
 #[tokio::test]
 async fn manual_genui_single_sub_unknown_proposer_abstain_and_owner_guards_e2e() {
     let fx = Fx::start().await;
-    let c_id = fx.seed_sub("claude");
+    let c_id = fx.seed_sub("claude").await;
     fx.seed_quota(&c_id, "claude", Some(10.0));
     let mut ws = fx.ws().await;
     fx.setup_room("bot-g", "claude", &["r-single", "r-off"])
@@ -408,7 +412,7 @@ async fn manual_genui_single_sub_unknown_proposer_abstain_and_owner_guards_e2e()
     assert!(p_single.contains("skeptical refuter stance"));
     no_leak(&p_single);
 
-    let x_id = fx.seed_sub("codex");
+    let x_id = fx.seed_sub("codex").await;
     let cid_anon = fx.card("r-single", None, "Anon", Some("opt-1"), 60_000);
     let r_anon = ok_json(fx.tri_card("r-single", &cid_anon).await);
     assert_eq!(r_anon["triangulation"]["independence"], "same_provider");
@@ -518,7 +522,7 @@ async fn manual_genui_single_sub_unknown_proposer_abstain_and_owner_guards_e2e()
     fx.set_mode("split");
     let dis = json!({ "enabled": false });
     fx.db().update_provider_account(&x_id, &dis).expect("dis");
-    let _g = fx.seed_sub("agy");
+    let _g = fx.seed_sub("agy").await;
     let cid_mcp = mc("Evaluate https://example.com/spec");
     let agy_blocked = &ok_json(fx.tri_card("r-single", &cid_mcp).await)["triangulation"];
     assert!(

@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "common/provider_models.rs"]
+mod provider_models;
+
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -209,6 +212,7 @@ async fn spawn_real_desk_server(
         af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"));
     cmd.env("AFDESK_TEST_PROVIDER_BIN", fake_claude_bin)
         .env("AF_BIN", af_bin)
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
         .env(
             "AFDESK_MIGRATIONS_DIR",
             af_desk_db::test_support::migrations_dir(),
@@ -295,6 +299,7 @@ async fn run_room_turn_and_capture(
     let fake_claude = create_capturing_fake_claude(case_root, &capture_path);
 
     let srv = spawn_real_desk_server(case_root, &data_dir, &fake_claude, af_bin, extra_env).await;
+    provider_models::seed(&data_dir, &[("claude", "claude-test-model")]);
     let bot_id = "bot-room-skill-mcp";
     let (st, bot) = http_json_req(
         srv.port,

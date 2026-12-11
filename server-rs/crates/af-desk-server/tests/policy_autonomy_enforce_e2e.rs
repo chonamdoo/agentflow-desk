@@ -2614,7 +2614,14 @@ async fn room_queue_endpoint_owner_queue_and_steer_record_their_grants_with_the_
     let room_script = format!(
         r#"#!/bin/sh
 ARGS_FLAT=$(printf '%s' "$*" | tr '\n' ' ')
-printf 'ARGS=%s\n' "$ARGS_FLAT" >> '{log}'
+case "$ARGS_FLAT" in
+  *'[User Message] C3_ROOM_OWNER_QUEUED '*) record='{root}/owner.args' ;;
+  *'[User Message] C3_ROOM_MOBILE_QUEUED '*) record='{root}/mobile.args' ;;
+  *) record='' ;;
+esac
+if [ -n "$record" ]; then
+  printf '%s\n' "$ARGS_FLAT" > "$record.$$" && mv "$record.$$" "$record" || exit 1
+fi
 case "$*" in
   *C3_ROOM_HOLD*)
     i=0
@@ -2628,7 +2635,7 @@ printf '{{"type":"thread.started","thread_id":"codex-c3-tid"}}\n'
 printf '{{"type":"item.completed","item":{{"id":"item-1","type":"agent_message","text":"ok"}}}}\n'
 printf '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tokens":5}}}}\n'
 "#,
-        log = fx.invoke_log.display(),
+        root = fx.root.display(),
         gate = gate_file.display(),
     );
     write_executable(&room_cli, &room_script);
@@ -2740,17 +2747,13 @@ printf '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tokens":5}
     fs::write(&gate_file, "go").expect("release gate");
     let deadline = Instant::now() + POLL_TIMEOUT;
     let (owner_line, mobile_line) = loop {
-        let lines = fx.invocation_lines();
-        let find = |marker: &str| lines.iter().find(|l| l.contains(marker)).cloned();
-        if let (Some(owner), Some(mobile)) =
-            (find("C3_ROOM_OWNER_QUEUED"), find("C3_ROOM_MOBILE_QUEUED"))
-        {
+        if let (Ok(owner), Ok(mobile)) = (
+            fs::read_to_string(fx.root.join("owner.args")),
+            fs::read_to_string(fx.root.join("mobile.args")),
+        ) {
             break (owner, mobile);
         }
-        assert!(
-            Instant::now() < deadline,
-            "queued room turns did not run: {lines:?}"
-        );
+        assert!(Instant::now() < deadline, "queued room turns did not run");
         tokio::time::sleep(Duration::from_millis(40)).await;
     };
     assert!(

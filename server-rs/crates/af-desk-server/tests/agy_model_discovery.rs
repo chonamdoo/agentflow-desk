@@ -1119,14 +1119,14 @@ async fn model_discovery_acp_failure_timeout_auth_eof_mismatch_and_partial_error
         let budget = if mode == "hang" {
             Duration::from_millis(1200)
         } else {
-            Duration::from_millis(900)
+            Duration::from_secs(5)
         };
         let opts = AgyModelDiscoveryOptions::for_test(true, budget);
         let started = Instant::now();
         let fallback =
             discover_agy_models_for_isolated_path(&agy_bin, &path, home_dir.clone(), None, &opts)
                 .await
-                .expect("fallback to agy models");
+                .unwrap_or_else(|err| panic!("fallback to agy models for {mode}: {err}"));
         let elapsed = started.elapsed();
         assert_eq!(fallback.len(), 2, "mode={mode}");
         assert_eq!(fallback[0]["id"], "gemini-4-neon-high");

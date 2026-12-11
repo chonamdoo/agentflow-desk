@@ -2097,7 +2097,7 @@ async fn attach_shutdown_terms_supervisor_only() {
            sleep 0.02\n\
            i=$((i + 1))\n\
          done\n\
-         printf 'clean_exit\\n' > \"{done}\"\n\
+         printf 'clean_exit\\n' > \"{done}.tmp\" && mv \"{done}.tmp\" \"{done}\"\n\
          exit 0",
         sigs = worker_signals_file.display(),
         pid = worker_pid_file.display(),

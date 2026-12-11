@@ -511,12 +511,9 @@ fn is_agy_session_blocked(
     provider: SupportedProvider,
     role: SessionRoleAxis,
     autonomy: SessionAutonomy,
-    trigger: SessionTrigger,
 ) -> bool {
     provider == SupportedProvider::Agy
-        && (role == SessionRoleAxis::Orchestrator
-            || autonomy == SessionAutonomy::ReadOnly
-            || (trigger == SessionTrigger::Unattended && autonomy != SessionAutonomy::Full))
+        && (role == SessionRoleAxis::Orchestrator || autonomy == SessionAutonomy::ReadOnly)
 }
 
 fn is_agy_bot_blocked(
@@ -525,7 +522,11 @@ fn is_agy_bot_blocked(
     write_mode: BotWriteMode,
 ) -> bool {
     provider == SupportedProvider::Agy
-        && (write_mode == BotWriteMode::ReadOnly || origin == BotOriginAxis::Routine)
+        && (write_mode == BotWriteMode::ReadOnly
+            || matches!(
+                origin,
+                BotOriginAxis::Routine | BotOriginAxis::SessionMention
+            ))
 }
 
 async fn wait_for_pid_file(path: &Path, label: &str) -> u32 {
@@ -1099,14 +1100,27 @@ async fn verify_bot_origin_row(
                     })),
                 )
                 .await;
-            assert_eq!(
-                st_s,
-                StatusCode::CREATED,
-                "{tag} mention host session: {created}"
-            );
-            let sid = created["sessionId"].as_str().expect("sid");
-            let snap = harness.wait_for_session_terminal(sid).await;
+            if estop {
+                assert_eq!(st_s, StatusCode::FORBIDDEN, "{tag}: {created}");
+                assert_eq!(created["error"]["code"], "estop_active");
+                assert!(created.get("sessionId").is_none());
+            } else {
+                assert_eq!(
+                    st_s,
+                    StatusCode::CREATED,
+                    "{tag} mention host session: {created}"
+                );
+            }
             if estop || agy_blocked {
+                if agy_blocked && !estop {
+                    let sid = created["sessionId"].as_str().expect("sid");
+                    let snap = harness.wait_for_session_terminal(sid).await;
+                    assert_eq!(snap["turns"][0]["status"], "failed", "{tag}: {snap}");
+                    assert_eq!(
+                        snap["turns"][0]["error"]["code"], "capability_unavailable",
+                        "{tag}: {snap}"
+                    );
+                }
                 if provider != SupportedProvider::Claude {
                     assert!(
                         !mention_spawn_log.exists(),
@@ -1126,6 +1140,8 @@ async fn verify_bot_origin_row(
                     "{tag} blocked mention must never produce completed bot turn: {msgs}"
                 );
             } else {
+                let sid = created["sessionId"].as_str().expect("sid");
+                let snap = harness.wait_for_session_terminal(sid).await;
                 let items_text = snap["items"].to_string();
                 if expect_fail && provider != SupportedProvider::Claude {
                     assert!(
@@ -1152,7 +1168,7 @@ async fn matrix_d1_pairwise_session_chat_e2e() {
     let mut child_boff: Option<ChildSandbox> = None;
 
     for (idx, row) in d1_pairwise_rows().into_iter().enumerate() {
-        let agy_blocked = is_agy_session_blocked(row.provider, row.role, row.autonomy, row.trigger);
+        let agy_blocked = is_agy_session_blocked(row.provider, row.role, row.autonomy);
 
         if row.fault == D1Fault::ClassBOff {
             let child = child_boff.get_or_insert_with(|| {
@@ -1760,7 +1776,7 @@ async fn matrix_class_a_safety_pins_e2e() {
                         })),
                     )
                     .await;
-                if provider == SupportedProvider::Agy && expected_clamped {
+                if provider == SupportedProvider::Agy && autonomy == SessionAutonomy::ReadOnly {
                     assert_eq!(
                         st,
                         StatusCode::SERVICE_UNAVAILABLE,

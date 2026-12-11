@@ -1,12 +1,15 @@
 #![forbid(unsafe_code)]
 
+#[path = "common/provider_models.rs"]
+mod provider_models;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http::{Method, Request, StatusCode};
@@ -70,7 +73,7 @@ impl Fixture {
         let root = std::env::temp_dir().join(format!("room-runner-e2e-{}", uuid::Uuid::new_v4()));
         let lock_home = root.join("lock");
         fs::create_dir_all(&lock_home).expect("create server lock directory");
-        let server = spawn_server(
+        let server = spawn_server_with_isolated_discovery(
             Config {
                 port: 0,
                 host: "127.0.0.1".to_string(),
@@ -89,13 +92,23 @@ impl Fixture {
                 host_mode: HostMode::Normal,
                 resume_cmd: None,
             },
-            None,
+            root.join("home"),
+            root.join("bin"),
+            true,
         )
         .await
         .expect("start server");
         let cli = root.join("fake-room-provider.sh");
         write_fake_room_provider(&cli);
         server.set_test_provider_bin(Some(cli));
+        provider_models::seed(
+            &root.join("data"),
+            &[
+                ("claude", "claude-test-model"),
+                ("codex", "codex-test-model"),
+                ("agy", "gemini-4-neon"),
+            ],
+        );
         Self { server, root }
     }
 
