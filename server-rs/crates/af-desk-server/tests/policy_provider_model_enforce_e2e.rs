@@ -27,6 +27,10 @@ struct ProviderPolicyFx {
 
 impl ProviderPolicyFx {
     async fn start(script_body: &str) -> Self {
+        Self::start_with_settings(script_body, None).await
+    }
+
+    async fn start_with_settings(script_body: &str, initial_settings: Option<Value>) -> Self {
         let root = std::env::temp_dir().join(format!(
             "af-policy-provider-model-e2e-{}",
             uuid::Uuid::new_v4()
@@ -38,6 +42,13 @@ impl ProviderPolicyFx {
         let discovery_bin = root.join("discovery-bin");
         for dir in [&data, &lock, &repo, &home, &discovery_bin] {
             fs::create_dir_all(dir).expect("mkdir");
+        }
+        if let Some(settings) = initial_settings {
+            fs::write(
+                data.join("settings.json"),
+                serde_json::to_vec_pretty(&settings).expect("encode initial settings"),
+            )
+            .expect("write initial settings.json");
         }
         fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
         fs::write(repo.join("README.md"), "# PR6 Policy E2E\n").expect("write readme");
@@ -1199,6 +1210,419 @@ async fn r3_unknown_provider_bot_keeps_listing_200_and_refuses_execution_with_ze
     let good_msg = fx.wait_bot_terminal("r3-good-bot").await;
     assert_eq!(good_msg["phase"], "done", "{good_msg}");
     assert_eq!(fx.invocation_lines().len(), 1);
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn mc_owner_only_allowlist_auto_enroll_on_provider_enable_and_account_default_model_patch() {
+    let fx = ProviderPolicyFx::start_with_settings(
+        DEFAULT_FAKE_SCRIPT,
+        Some(json!({ "providers": { "disabled": ["codex"] } })),
+    )
+    .await;
+
+    let (st, issued) = fx
+        .req(
+            Method::POST,
+            "/api/network/mobile-pair",
+            Some(json!({ "allowLoopback": true, "scope": "mobile:standard" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{issued}");
+    let (st, exchanged) = fx
+        .req_with_token(
+            Method::POST,
+            "/api/auth/pair/exchange",
+            Some(json!({
+                "code": issued["code"],
+                "env": issued["environmentId"],
+                "deviceId": "mc-mobile-device",
+                "deviceName": "MC Mobile",
+                "platform": "ios"
+            })),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{exchanged}");
+    let mobile_token = exchanged["sessionToken"]
+        .as_str()
+        .expect("mobile sessionToken")
+        .to_string();
+
+    let (st, seed_sess) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "text": "MC_TRIGGER_INITIAL_SEED",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{seed_sess}");
+    let seed_sid = seed_sess["sessionId"].as_str().expect("sid").to_string();
+    let seed_settled = fx.wait_session_terminal(&seed_sid).await;
+    assert_eq!(
+        seed_settled["turns"][0]["status"], "completed",
+        "{seed_settled}"
+    );
+    assert_eq!(fx.invocation_lines().len(), 1);
+
+    let (st, off_acc) = fx
+        .req(
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id": "acc-mc-codex-off",
+                "providerKind": "codex",
+                "label": "MC Codex Off Account",
+                "authMode": "subscription_cli",
+                "defaultModel": "codex-off-model-1"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{off_acc}");
+    let (st, off_patch_acc) = fx
+        .req(
+            Method::PATCH,
+            "/api/provider-accounts/acc-mc-codex-off",
+            Some(json!({ "defaultModel": "codex-off-model-2" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{off_patch_acc}");
+    let settings_while_off = af_desk_db::read_settings_json(&fx.root.join("data"));
+    let allowlist_while_off =
+        af_desk_db::read_provider_allowlist(&settings_while_off).expect("seeded allowlist");
+    assert!(
+        !allowlist_while_off.iter().any(|e| e.provider == "codex"),
+        "disabled provider must not auto-enroll on account creation or defaultModel patch: {allowlist_while_off:?}"
+    );
+
+    let (st, non_owner_toggle) = fx
+        .req_with_token(
+            Method::PATCH,
+            "/api/providers/codex",
+            Some(json!({ "enabled": true })),
+            &mobile_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{non_owner_toggle}");
+    let (st, codex_after_non_owner_toggle) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "codex",
+                "text": "MC_NON_OWNER_TOGGLE_NO_ENROLL",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "non-owner PATCH /api/providers/:id must not enroll allowlist: {codex_after_non_owner_toggle}"
+    );
+    assert_eq!(
+        codex_after_non_owner_toggle["error"]["code"],
+        "model_not_allowed"
+    );
+
+    let (st, _) = fx
+        .req(
+            Method::PATCH,
+            "/api/providers/codex",
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, non_owner_settings_enable) = fx
+        .req_with_token(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "disabled": [] } })),
+            &mobile_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{non_owner_settings_enable}");
+    let (st, codex_after_non_owner_settings) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "codex",
+                "text": "MC_NON_OWNER_SETTINGS_NO_ENROLL",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "non-owner PATCH /api/settings disabled removal must not enroll allowlist: {codex_after_non_owner_settings}"
+    );
+    assert_eq!(
+        codex_after_non_owner_settings["error"]["code"],
+        "model_not_allowed"
+    );
+
+    let (st, _) = fx
+        .req(
+            Method::PATCH,
+            "/api/providers/codex",
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, owner_toggle) = fx
+        .req(
+            Method::PATCH,
+            "/api/providers/codex",
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{owner_toggle}");
+    let (st, codex_owner_ok) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "codex",
+                "model": "codex-off-model-2",
+                "accountId": "acc-mc-codex-off",
+                "text": "MC_OWNER_TOGGLE_ENROLLED_OK",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "owner PATCH /api/providers/:id enable must auto-enroll allowlist: {codex_owner_ok}"
+    );
+    let codex_ok_sid = codex_owner_ok["sessionId"]
+        .as_str()
+        .expect("sid")
+        .to_string();
+    let codex_ok_settled = fx.wait_session_terminal(&codex_ok_sid).await;
+    assert_eq!(
+        codex_ok_settled["turns"][0]["status"], "completed",
+        "{codex_ok_settled}"
+    );
+    assert_eq!(fx.invocation_lines().len(), 2);
+
+    let (st, _) = fx
+        .req(
+            Method::PATCH,
+            "/api/providers/codex",
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, explicit) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({
+                "providers": {
+                    "disabled": [],
+                    "allowlist": [
+                        { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" }
+                    ]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{explicit}");
+    assert_eq!(
+        explicit["providers"]["allowlist"],
+        json!([
+            { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" }
+        ])
+    );
+    let (st, owner_noop_enable) = fx
+        .req(
+            Method::PATCH,
+            "/api/providers/codex",
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{owner_noop_enable}");
+    let (st, codex_noop_deny) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "codex",
+                "text": "MC_NOOP_ENABLE_MUST_NOT_REENROLL",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{codex_noop_deny}");
+    assert_eq!(codex_noop_deny["error"]["code"], "model_not_allowed");
+
+    let (st, _) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "disabled": ["codex"] } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, owner_settings_enable) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "disabled": [] } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{owner_settings_enable}");
+    let (st, codex_settings_ok) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "codex",
+                "text": "MC_OWNER_SETTINGS_ENABLE_OK",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "owner PATCH /api/settings disabled removal must auto-enroll allowlist: {codex_settings_ok}"
+    );
+    let codex_settings_sid = codex_settings_ok["sessionId"]
+        .as_str()
+        .expect("sid")
+        .to_string();
+    let codex_settings_settled = fx.wait_session_terminal(&codex_settings_sid).await;
+    assert_eq!(
+        codex_settings_settled["turns"][0]["status"], "completed",
+        "{codex_settings_settled}"
+    );
+    assert_eq!(fx.invocation_lines().len(), 3);
+
+    let (st, created_claude_acc) = fx
+        .req(
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id": "acc-mc-patch",
+                "providerKind": "claude",
+                "label": "MC Patch Target",
+                "authMode": "subscription_cli"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_claude_acc}");
+
+    let (st, non_owner_patch_acc) = fx
+        .req_with_token(
+            Method::PATCH,
+            "/api/provider-accounts/acc-mc-patch",
+            Some(json!({ "defaultModel": "claude-mobile-unlisted-1" })),
+            &mobile_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{non_owner_patch_acc}");
+    let (st, owner_same_model) = fx
+        .req(
+            Method::PATCH,
+            "/api/provider-accounts/acc-mc-patch",
+            Some(json!({ "defaultModel": "claude-mobile-unlisted-1" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{owner_same_model}");
+    let (st, non_owner_model_deny) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "model": "claude-mobile-unlisted-1",
+                "accountId": "acc-mc-patch",
+                "text": "MC_NON_OWNER_PATCH_MODEL_DENY",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "non-owner PATCH defaultModel must not enroll allowlist: {non_owner_model_deny}"
+    );
+    assert_eq!(non_owner_model_deny["error"]["code"], "model_not_allowed");
+
+    let (st, owner_patch_acc) = fx
+        .req(
+            Method::PATCH,
+            "/api/provider-accounts/acc-mc-patch",
+            Some(json!({ "defaultModel": "claude-owner-patched-1" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{owner_patch_acc}");
+    let (st, owner_patched_acc_sess) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "model": "claude-owner-patched-1",
+                "accountId": "acc-mc-patch",
+                "text": "MC_OWNER_PATCHED_MODEL_ACC_OK",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "owner PATCH defaultModel must enroll (provider, model, account): {owner_patched_acc_sess}"
+    );
+    let patched_acc_sid = owner_patched_acc_sess["sessionId"]
+        .as_str()
+        .expect("sid")
+        .to_string();
+    let patched_acc_settled = fx.wait_session_terminal(&patched_acc_sid).await;
+    assert_eq!(
+        patched_acc_settled["turns"][0]["status"], "completed",
+        "{patched_acc_settled}"
+    );
+    assert_eq!(fx.invocation_lines().len(), 4);
+
+    let (st, owner_patched_default_sess) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "model": "claude-owner-patched-1",
+                "text": "MC_OWNER_PATCHED_MODEL_DEFAULT_ACCT_OK",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "owner PATCH defaultModel must also enroll (provider, model, default): {owner_patched_default_sess}"
+    );
+    let patched_def_sid = owner_patched_default_sess["sessionId"]
+        .as_str()
+        .expect("sid")
+        .to_string();
+    let patched_def_settled = fx.wait_session_terminal(&patched_def_sid).await;
+    assert_eq!(
+        patched_def_settled["turns"][0]["status"], "completed",
+        "{patched_def_settled}"
+    );
+    assert_eq!(fx.invocation_lines().len(), 5);
 
     fx.shutdown().await;
 }

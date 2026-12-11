@@ -118,16 +118,41 @@ fn account_append_persists_through_settings_updated_event() {
     let events = settings_updated_events(&db);
     assert_eq!(events.len(), before + 1, "{events:?}");
     let last = events.last().expect("append event");
-    let has_entry = last["settings"]["providers"]["allowlist"]
+    let entries = last["settings"]["providers"]["allowlist"]
         .as_array()
-        .expect("allowlist")
-        .iter()
-        .any(|e| {
-            e["provider"] == "codex"
-                && e["model"] == "gpt-x-append"
-                && e["account"] == "acc-append-event"
-        });
-    assert!(has_entry, "{last}");
+        .expect("allowlist");
+    for account in ["acc-append-event", "default"] {
+        assert!(
+            entries.contains(&json!({"provider":"codex","model":"gpt-x-append","account":account})),
+            "{last}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn owner_enable_seeds_missing_allowlist_using_current_account_models() {
+    let dir = temp_dir("owner-enable-unseeded");
+    let db = open_db(&dir);
+    write_settings(&dir, &json!({"providers":{"disabled":["codex", "agy"]}}));
+    db.create_provider_account(&json!({"id":"acc-off", "providerKind":"codex", "label":"Off"}))
+        .expect("account");
+    db.update_provider_account("acc-off", &json!({"defaultModel":"stored-model"}))
+        .expect("patch without owner enrollment");
+    assert!(read_provider_allowlist(&af_desk_db::read_settings_json(&dir)).is_none());
+    db.patch_settings_json_for_actor(&dir, &json!({"providers":{"disabled":["agy"]}}), true)
+        .expect("owner enables codex");
+    let entries = seeded_allowlist(&dir);
+    for account in ["acc-off", "default"] {
+        assert!(entries.contains(&ProviderAllowlistEntry {
+            provider: "codex".into(),
+            model: "stored-model".into(),
+            account: account.into()
+        }));
+    }
+    assert!(entries.iter().any(|entry| entry.provider == "claude"));
+    assert!(entries.iter().all(|entry| entry.provider != "agy"));
+    assert_eq!(settings_updated_events(&db).len(), 1);
     let _ = fs::remove_dir_all(&dir);
 }
 

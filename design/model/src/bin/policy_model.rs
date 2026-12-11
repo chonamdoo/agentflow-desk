@@ -143,6 +143,9 @@ struct Cfg {
     sweep_signals_af: bool,
     read_git_open: bool,
     mobile_agent_config_open: bool,
+    non_owner_auto_enrolls: bool,
+    enable_skips_allowlist_sync: bool,
+    patch_default_model_skips_allowlist_sync: bool,
 }
 
 fn stop_decision(c: &Cfg, g: &Gate) -> Option<&'static str> {
@@ -566,6 +569,50 @@ fn config_read_allowed(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AllowlistSyncActor {
+    Owner,
+    NonOwner,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AllowlistSyncTrigger {
+    ProviderEnabledFromOff,
+    ProviderAlreadyEnabled,
+    AccountCreated,
+    AccountDefaultModelPatched,
+    ExplicitAllowlistPatch,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ProviderState {
+    Enabled,
+    Disabled,
+}
+
+fn allowlist_auto_enroll(
+    c: &Cfg,
+    actor: AllowlistSyncActor,
+    trigger: AllowlistSyncTrigger,
+    provider: ProviderState,
+) -> bool {
+    if actor == AllowlistSyncActor::NonOwner {
+        return c.non_owner_auto_enrolls;
+    }
+    if provider == ProviderState::Disabled {
+        return false;
+    }
+    match trigger {
+        AllowlistSyncTrigger::ProviderEnabledFromOff => !c.enable_skips_allowlist_sync,
+        AllowlistSyncTrigger::AccountCreated => true,
+        AllowlistSyncTrigger::AccountDefaultModelPatched => {
+            !c.patch_default_model_skips_allowlist_sync
+        }
+        AllowlistSyncTrigger::ProviderAlreadyEnabled
+        | AllowlistSyncTrigger::ExplicitAllowlistPatch => false,
+    }
+}
+
 fn check_tables(c: &Cfg, f: &mut Found) {
     let b = [false, true];
     for kind in KINDS {
@@ -645,6 +692,37 @@ fn check_tables(c: &Cfg, f: &mut Found) {
                     f.hit("P8", || {
                         format!(
                             "config_read scope={scope:?} api={api:?} target={target:?} => {got}"
+                        )
+                    });
+                }
+            }
+        }
+    }
+    for actor in [AllowlistSyncActor::Owner, AllowlistSyncActor::NonOwner] {
+        for trigger in [
+            AllowlistSyncTrigger::ProviderEnabledFromOff,
+            AllowlistSyncTrigger::ProviderAlreadyEnabled,
+            AllowlistSyncTrigger::AccountCreated,
+            AllowlistSyncTrigger::AccountDefaultModelPatched,
+            AllowlistSyncTrigger::ExplicitAllowlistPatch,
+        ] {
+            for provider in [ProviderState::Enabled, ProviderState::Disabled] {
+                f.inputs += 1;
+                let got = allowlist_auto_enroll(c, actor, trigger, provider);
+                let want = matches!(
+                    (actor, trigger, provider),
+                    (
+                        AllowlistSyncActor::Owner,
+                        AllowlistSyncTrigger::ProviderEnabledFromOff
+                            | AllowlistSyncTrigger::AccountCreated
+                            | AllowlistSyncTrigger::AccountDefaultModelPatched,
+                        ProviderState::Enabled
+                    )
+                );
+                if got != want {
+                    f.hit("P4", || {
+                        format!(
+                            "allowlist_auto_enroll actor={actor:?} trigger={trigger:?} provider={provider:?} => {got}"
                         )
                     });
                 }
@@ -761,6 +839,33 @@ fn variants() -> Vec<(&'static str, &'static str, Cfg, &'static [&'static str])>
             "허용 목록에 없는 예비 계정으로 전환",
             Cfg {
                 backup_skips_allowlist: true,
+                ..d()
+            },
+            &["P4"],
+        ),
+        (
+            "non_owner_auto_enrolls",
+            "비소유자의 프로바이더 켜기·계정 변경이 허용 목록에 자동 편입",
+            Cfg {
+                non_owner_auto_enrolls: true,
+                ..d()
+            },
+            &["P4"],
+        ),
+        (
+            "enable_skips_allowlist_sync",
+            "소유자가 꺼져 있던 프로바이더를 켜도 허용 목록에 편입하지 않음",
+            Cfg {
+                enable_skips_allowlist_sync: true,
+                ..d()
+            },
+            &["P4"],
+        ),
+        (
+            "patch_default_model_skips_allowlist_sync",
+            "소유자가 계정 defaultModel을 변경해도 허용 목록에 편입하지 않음",
+            Cfg {
+                patch_default_model_skips_allowlist_sync: true,
                 ..d()
             },
             &["P4"],

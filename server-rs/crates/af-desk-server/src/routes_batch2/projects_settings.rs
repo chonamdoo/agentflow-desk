@@ -410,7 +410,11 @@ pub async fn handle(
             ));
         }
         let data_dir = ctx.data_dir.to_path_buf();
-        let res = run_db(ctx.db, move |db| db.patch_settings_json(&data_dir, &body)).await;
+        let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
+        let res = run_db(ctx.db, move |db| {
+            db.patch_settings_json_for_actor(&data_dir, &body, is_owner)
+        })
+        .await;
         return Some(match res {
             Ok(settings) => {
                 json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp)

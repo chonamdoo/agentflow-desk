@@ -669,9 +669,20 @@ impl DeskDb {
     }
 
     pub fn patch_settings_json(&self, data_dir: &Path, patch: &Value) -> Result<Value, DbError> {
+        self.patch_settings_json_for_actor(data_dir, patch, false)
+    }
+
+    pub fn patch_settings_json_for_actor(
+        &self,
+        data_dir: &Path,
+        patch: &Value,
+        is_owner: bool,
+    ) -> Result<Value, DbError> {
         crate::settings::validate_settings_patch(patch)?;
         self.with_conn(|conn| {
-            with_write_tx(conn, |tx| apply_settings_patch_on_conn(tx, data_dir, patch))
+            with_write_tx(conn, |tx| {
+                apply_settings_patch_on_conn(tx, data_dir, patch, is_owner)
+            })
         })
     }
 
@@ -717,68 +728,54 @@ impl DeskDb {
         if !crate::settings::TRANSIT_PROVIDER_IDS.contains(&norm_prov) || acct.is_empty() {
             return Ok(Vec::new());
         }
+        let acc_dm = default_model.and_then(normalize_account_default_model_for_allowlist);
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let seed = ensure_initial_provider_policy_seeded_on_conn(
+                let mut seed = ensure_initial_provider_policy_seeded_on_conn(
                     tx,
                     data_dir,
                     SeedAnnounce::Event,
                 )?;
-                let mut truncated = seed.truncated;
-                let mut base = seed.settings;
-                let mut entries =
-                    crate::settings::read_provider_allowlist(&base).unwrap_or_default();
+                if crate::settings::is_provider_disabled(
+                    norm_prov,
+                    &disabled_providers_from_settings(&seed.settings),
+                ) {
+                    return Ok(seed.truncated);
+                }
+                let base = &mut seed.settings;
                 let mut models =
-                    collect_existing_source_models_for_provider(data_dir, &base, norm_prov);
+                    collect_existing_source_models_for_provider(data_dir, base, norm_prov);
                 models.insert(crate::settings::CLI_DEFAULT_MODEL_TOKEN.to_string());
-                if let Some(dm) = crate::settings::read_provider_default_model(&base, norm_prov) {
+                if let Some(dm) = crate::settings::read_provider_default_model(base, norm_prov) {
                     models.insert(dm);
                 }
-                if let Some(acc_dm) = default_model
-                    .map(str::trim)
-                    .filter(|m| crate::settings::is_valid_fallback_model_id(m))
-                {
-                    models.insert(acc_dm.to_string());
+                if let Some(ref dm) = acc_dm {
+                    models.insert(dm.clone());
                 }
-                let mut kept = 0usize;
-                let mut dropped = 0usize;
-                for model in models {
-                    let entry = crate::settings::ProviderAllowlistEntry {
+                let mut additions: Vec<_> = models
+                    .into_iter()
+                    .map(|model| crate::settings::ProviderAllowlistEntry {
                         provider: norm_prov.to_string(),
                         model,
                         account: acct.to_string(),
-                    };
-                    if entries.contains(&entry) {
-                        continue;
-                    }
-                    if entries.len() >= crate::settings::PROVIDER_ALLOWLIST_MAX_ENTRIES {
-                        dropped += 1;
-                        continue;
-                    }
-                    entries.push(entry);
-                    kept += 1;
-                }
-                if dropped > 0 {
-                    truncated.push(crate::settings::ProviderAllowlistTruncation {
+                    })
+                    .collect();
+                if let Some(model) = acc_dm
+                    && acct != "default"
+                {
+                    additions.push(crate::settings::ProviderAllowlistEntry {
                         provider: norm_prov.to_string(),
-                        kept,
-                        dropped,
+                        model,
+                        account: "default".into(),
                     });
                 }
-                if kept > 0 {
-                    if !base.get("providers").is_some_and(Value::is_object) {
-                        base["providers"] = json!({});
-                    }
-                    if let Some(providers) =
-                        base.get_mut("providers").and_then(Value::as_object_mut)
-                        && let Ok(val) = serde_json::to_value(&entries)
-                    {
-                        providers.insert("allowlist".to_string(), val);
-                    }
-                    crate::settings::normalize_provider_policy_in_place(&mut base);
-                    persist_settings_on_conn(tx, data_dir, &base)?;
+                let (changed, truncated) =
+                    append_allowlist_groups(base, vec![(norm_prov.to_string(), additions)]);
+                if changed {
+                    persist_settings_on_conn(tx, data_dir, base)?;
                 }
-                Ok(truncated)
+                seed.truncated.extend(truncated);
+                Ok(seed.truncated)
             })
         })
     }
@@ -828,6 +825,16 @@ impl DeskDb {
         provider_id: &str,
         enabled: bool,
     ) -> Result<Value, DbError> {
+        self.toggle_provider_disabled_for_actor(data_dir, provider_id, enabled, false)
+    }
+
+    pub fn toggle_provider_disabled_for_actor(
+        &self,
+        data_dir: &Path,
+        provider_id: &str,
+        enabled: bool,
+        is_owner: bool,
+    ) -> Result<Value, DbError> {
         let canonical = crate::settings::normalize_provider_id(provider_id).to_string();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -841,6 +848,7 @@ impl DeskDb {
                     tx,
                     data_dir,
                     &json!({ "providers": { "disabled": disabled } }),
+                    is_owner,
                 )?;
                 let _ = append_providers_updated_on_conn(
                     tx,
@@ -876,21 +884,7 @@ impl DeskDb {
     }
 
     pub fn get_provider_account(&self, id: &str) -> Result<Value, DbError> {
-        self.with_conn(|conn| {
-            conn.query_row(
-                "SELECT id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
-                        vault_secret_ref, endpoint_url, enabled, priority, default_model,
-                        default_effort, created_at, updated_at, archived_at
-                 FROM provider_accounts WHERE id = ?1 LIMIT 1",
-                [id],
-                row_to_provider_account_json,
-            )
-            .optional()?
-            .ok_or_else(|| DbError::NotFound {
-                code: "provider_account_not_found",
-                message: format!("No provider account {id}"),
-            })
-        })
+        self.with_conn(|conn| get_provider_account_on_conn(conn, id))
     }
 
     pub fn create_provider_account(&self, input: &Value) -> Result<Value, DbError> {
@@ -1046,26 +1040,35 @@ impl DeskDb {
     }
 
     pub fn update_provider_account(&self, id: &str, patch: &Value) -> Result<Value, DbError> {
-        let existing = self.get_provider_account(id)?;
-        let provider_kind = existing
-            .get("providerKind")
-            .and_then(Value::as_str)
-            .unwrap_or("all")
-            .to_string();
-        let auth_mode = existing
-            .get("authMode")
-            .and_then(Value::as_str)
-            .unwrap_or("subscription_cli")
-            .to_string();
-        let prev_enabled = existing
-            .get("enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+        self.update_provider_account_for_actor(id, patch, None)
+    }
+
+    pub fn update_provider_account_for_actor(
+        &self,
+        id: &str,
+        patch: &Value,
+        owner_data_dir: Option<&Path>,
+    ) -> Result<Value, DbError> {
         let now = now_iso();
         let aid = id.to_string();
         let patch_clone = patch.clone();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let existing = get_provider_account_on_conn(tx, id)?;
+                let provider_kind = existing
+                    .get("providerKind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("all")
+                    .to_string();
+                let auth_mode = existing
+                    .get("authMode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("subscription_cli")
+                    .to_string();
+                let prev_enabled = existing
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 if let Some(label) = patch_clone.get("label").and_then(Value::as_str) {
                     tx.execute(
                         "UPDATE provider_accounts SET label = ?1, updated_at = ?2 WHERE id = ?3",
@@ -1124,6 +1127,12 @@ impl DeskDb {
                             false,
                         )?;
                     }
+                }
+                if let Some(data_dir) = owner_data_dir
+                    && let Some(model) = patch_clone.get("defaultModel").and_then(Value::as_str).and_then(normalize_account_default_model_for_allowlist)
+                    && existing.get("defaultModel").and_then(Value::as_str).and_then(normalize_account_default_model_for_allowlist).as_ref() != Some(&model)
+                {
+                    append_account_default_model_on_conn(tx, data_dir, &provider_kind, &aid, model)?;
                 }
                 Ok(())
             })
@@ -4252,18 +4261,7 @@ fn ensure_initial_provider_policy_seeded_on_conn(
             continue;
         }
         if let (Some(ms), Some(accs)) = (models_by_provider.get(*p), accounts_by_provider.get(*p)) {
-            let entries = ms
-                .iter()
-                .flat_map(|m| {
-                    accs.iter()
-                        .map(move |a| crate::settings::ProviderAllowlistEntry {
-                            provider: (*p).to_string(),
-                            model: m.clone(),
-                            account: a.clone(),
-                        })
-                })
-                .collect();
-            groups.push(((*p).to_string(), entries));
+            groups.push(provider_allowlist_group(p, ms, accs));
         }
     }
     let (allowlist, truncated) = crate::settings::fair_share_provider_allowlist(
@@ -4291,10 +4289,124 @@ fn ensure_initial_provider_policy_seeded_on_conn(
     })
 }
 
+fn get_provider_account_on_conn(conn: &Connection, id: &str) -> Result<Value, DbError> {
+    conn.query_row(
+        "SELECT id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
+                        vault_secret_ref, endpoint_url, enabled, priority, default_model,
+                        default_effort, created_at, updated_at, archived_at
+                 FROM provider_accounts WHERE id = ?1 LIMIT 1",
+        [id],
+        row_to_provider_account_json,
+    )
+    .optional()?
+    .ok_or_else(|| DbError::NotFound {
+        code: "provider_account_not_found",
+        message: format!("No provider account {id}"),
+    })
+}
+
+fn append_account_default_model_on_conn(
+    tx: &Connection,
+    data_dir: &Path,
+    provider_kind: &str,
+    account: &str,
+    model: String,
+) -> Result<(), DbError> {
+    let lower = provider_kind.trim().to_ascii_lowercase();
+    let provider = crate::settings::normalize_provider_id(&lower);
+    if !crate::settings::TRANSIT_PROVIDER_IDS.contains(&provider) {
+        return Ok(());
+    }
+    let mut seed =
+        ensure_initial_provider_policy_seeded_on_conn(tx, data_dir, SeedAnnounce::Event)?;
+    if !crate::settings::is_provider_disabled(
+        provider,
+        &disabled_providers_from_settings(&seed.settings),
+    ) {
+        let group = provider_allowlist_group(
+            provider,
+            &BTreeSet::from([model]),
+            &BTreeSet::from([account.to_string(), "default".into()]),
+        );
+        let (changed, truncated) = append_allowlist_groups(&mut seed.settings, vec![group]);
+        log_allowlist_truncation("owner_account_default_model", &truncated);
+        if changed {
+            persist_settings_on_conn(tx, data_dir, &seed.settings)?;
+        }
+    }
+    log_allowlist_truncation("initial_seed", &seed.truncated);
+    Ok(())
+}
+
+fn normalize_account_default_model_for_allowlist(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("default") {
+        return Some(crate::settings::CLI_DEFAULT_MODEL_TOKEN.to_string());
+    }
+    crate::settings::is_valid_fallback_model_id(trimmed).then(|| trimmed.to_string())
+}
+
+fn log_allowlist_truncation(
+    site: &str,
+    truncated: &[crate::settings::ProviderAllowlistTruncation],
+) {
+    for cut in truncated {
+        eprintln!(
+            "policy_shadow: providers.allowlist reached {} entries at site={site}: provider={} kept={} dropped={}",
+            crate::settings::PROVIDER_ALLOWLIST_MAX_ENTRIES,
+            cut.provider,
+            cut.kept,
+            cut.dropped
+        );
+    }
+}
+
+fn append_allowlist_groups(
+    settings: &mut Value,
+    mut groups: Vec<(String, Vec<crate::settings::ProviderAllowlistEntry>)>,
+) -> (bool, Vec<crate::settings::ProviderAllowlistTruncation>) {
+    let mut entries = crate::settings::read_provider_allowlist(settings).unwrap_or_default();
+    for (_, candidates) in &mut groups {
+        candidates.retain(|entry| !entries.contains(entry));
+    }
+    let remaining = crate::settings::PROVIDER_ALLOWLIST_MAX_ENTRIES - entries.len();
+    let (additions, truncated) = crate::settings::fair_share_provider_allowlist(groups, remaining);
+    let changed = !additions.is_empty();
+    if changed {
+        entries.extend(additions);
+        settings["providers"]["allowlist"] = json!(entries);
+    }
+    (changed, truncated)
+}
+
+fn provider_allowlist_group(
+    provider: &str,
+    models: &BTreeSet<String>,
+    accounts: &BTreeSet<String>,
+) -> (String, Vec<crate::settings::ProviderAllowlistEntry>) {
+    let entries = models
+        .iter()
+        .flat_map(|model| {
+            accounts
+                .iter()
+                .map(move |account| crate::settings::ProviderAllowlistEntry {
+                    provider: provider.to_string(),
+                    model: model.clone(),
+                    account: account.clone(),
+                })
+        })
+        .collect();
+    (provider.to_string(), entries)
+}
+
 fn apply_settings_patch_on_conn(
     tx: &rusqlite::Connection,
     data_dir: &Path,
     patch: &Value,
+    auto_allowlist_for_owner: bool,
 ) -> Result<Value, DbError> {
     crate::settings::validate_response_style_patch(patch)?;
     crate::settings::validate_account_failover_patch(patch)?;
@@ -4319,6 +4431,38 @@ fn apply_settings_patch_on_conn(
             &next_disabled,
             &newly_disabled,
         )?;
+    }
+    let explicit_allowlist = patch
+        .get("providers")
+        .and_then(Value::as_object)
+        .is_some_and(|p| p.contains_key("allowlist"));
+    if auto_allowlist_for_owner && !explicit_allowlist {
+        let newly_enabled: Vec<_> = crate::settings::TRANSIT_PROVIDER_IDS
+            .iter()
+            .copied()
+            .filter(|p| {
+                crate::settings::is_provider_disabled(p, &prev_disabled)
+                    && !crate::settings::is_provider_disabled(p, &next_disabled)
+            })
+            .collect();
+        if !newly_enabled.is_empty() {
+            let providers = if crate::settings::read_provider_allowlist(&base).is_some() {
+                newly_enabled
+            } else {
+                crate::settings::TRANSIT_PROVIDER_IDS
+                    .iter()
+                    .copied()
+                    .filter(|p| !crate::settings::is_provider_disabled(p, &next_disabled))
+                    .collect()
+            };
+            let (models, accounts) = collect_seed_models_and_accounts_on_conn(tx, data_dir, &base);
+            let groups = providers
+                .into_iter()
+                .map(|p| provider_allowlist_group(p, &models[p], &accounts[p]))
+                .collect();
+            let (_, truncated) = append_allowlist_groups(&mut base, groups);
+            log_allowlist_truncation("owner_provider_enable", &truncated);
+        }
     }
     persist_settings_on_conn(tx, data_dir, &base)?;
     Ok(base)
