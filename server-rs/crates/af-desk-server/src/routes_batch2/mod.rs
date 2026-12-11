@@ -1037,6 +1037,7 @@ pub struct Batch2Context<'a> {
 impl<'a> Batch2Context<'a> {
     pub fn as_batch1(&self) -> Batch1Context<'a> {
         Batch1Context {
+            grant: crate::policy_shadow::elevation_grant_for_actor(self.actor),
             db: self.db,
             af_attach: self
                 .server_state
@@ -1115,6 +1116,37 @@ pub fn parse_json_body_or_empty_obj(
     parse_json_body(body, ctx)
 }
 
+async fn evaluate_policy(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    let target = match serde_json::from_slice::<crate::policy_api::Target>(ctx.body) {
+        Ok(target) => target,
+        Err(err) => {
+            return json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                &err.to_string(),
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+    };
+    let data_dir = ctx.data_dir.to_path_buf();
+    let grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
+    let mode = ctx.host_state.current_mode();
+    let res = crate::routes_batch1::run_db(ctx.db, move |db| {
+        crate::policy_api::evaluate(db, &data_dir, mode, grant, &target)
+    })
+    .await;
+    match res {
+        Ok(slot) => crate::routes_wave0::json_response_opts(
+            StatusCode::OK,
+            &slot,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Err(err) => crate::routes_batch1::db_error_response(err, &ctx.as_batch1()),
+    }
+}
+
 pub async fn try_handle_batch2(
     method: &Method,
     decoded_path: &str,
@@ -1122,6 +1154,9 @@ pub async fn try_handle_batch2(
 ) -> Option<Response<Full<Bytes>>> {
     let trimmed = decoded_path.strip_prefix("/api")?;
 
+    if trimmed == "/policy/evaluate" && *method == Method::POST {
+        return Some(evaluate_policy(ctx).await);
+    }
     if trimmed == "/af/review" || trimmed.starts_with("/af/review/") {
         return crate::features::af_cli::review::handle(method, trimmed, ctx).await;
     }

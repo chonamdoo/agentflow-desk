@@ -1595,6 +1595,12 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - **다시 시작.** 한도 재시도, 예약 재개, 재기동 뒤 이어 하기는 새 시작이다. 그때의 입력으로 함수를 다시 부른다.
 - **`af start`.** 정지 판정은 그대로 적용한다. 프로바이더·모델 판정은 Desk가 `--provider`, `--model`을 넘길 때 그 값에 적용하고, 넘기지 않으면 `af`의 pin이 정한다. 권한 결과는 `af`에 넘기지 않는다(코딩 run 안의 권한은 §4). `af status`, `af abort`, `af hold`와 보드의 `actions[].argv`(§7.2)는 실행 지점이 아니며 정지 중에도 그대로 부른다.
 
+인증된 호출자는 `POST /api/policy/evaluate`로 실행 전 결정을 조회한다. 필수 필드는 `provider`와 `surface`다. 선택 필드는 `model`, `accountId`, `autonomy`, `projectId`, `cwd`, `worktreePath`, `writeTarget`, `role`, `parentSessionId`, `planMode`, `automationId`다. 서버가 인증 정보에서 권한을 결정한다. 조회는 실행을 시작하거나 설정·원장을 쓰지 않는다.
+
+`GET /api/snapshot`의 `executionMatrix[provider][surface]`는 선택 필드를 생략한 조회와 같다. 공급자는 `claude`, `codex`, `agy`다. 실행 표면은 `session`, `bot`, `room`, `automation`, `workflow`, `swarm`이다. 허용 시 `allowed=true`와 `effectiveAutonomy`를 반환한다. 거부 시 `allowed=false`, `code`, `reason`을 반환한다. 해당하지 않는 필드는 `null`이다.
+
+§30.2 판정을 통과한 실행의 유효 권한이 `read_only`이면 §28의 호스트 기능 잠금을 적용한다. 도구를 차단한 `UnattendedReject`도 이 권한에 해당한다. 무인 쓰기 작업의 `supervised`와 `auto`에는 §30.5의 승인 질문 거절 규칙을 적용한다. 필요한 기능이 없으면 조회 결과는 `capability_unavailable`이다. macOS 소유자는 `providers.agyReadOnlySandbox=true`로 Seatbelt를 켤 수 있다. 기존 `AFDESK_AGY_PM_SANDBOX=1`도 지원한다. 두 경로 모두 실행 가능한 `/usr/bin/sandbox-exec`가 필요하며 Class B 차단을 따른다.
+
 ### 30.2 판정 순서와 거부 코드
 
 판정은 아래 순서로 하고 첫 거부에서 멈춘다. 거부는 프로바이더 프로세스 0개, `af start` 호출 0건으로 닫는다.

@@ -575,6 +575,16 @@ async fn f1_readonly_session_disconnects_itself_but_nothing_else() {
     let server = TestServer::start("f1-readonly").await;
     let port = server.port();
     let viewer = pair_device_with_scope(port, "dev-viewer", None, "mobile:readonly").await;
+    let (st, preflight) = send_http(
+        port,
+        "POST",
+        "/api/policy/evaluate",
+        Some(&viewer.token),
+        Some(&json!({"provider":"codex","surface":"session"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{preflight}");
+    assert!(preflight["allowed"].is_boolean());
     let phone_b = pair_device(port, "dev-phone-b", None).await;
 
     let (st, refused) = send_http(

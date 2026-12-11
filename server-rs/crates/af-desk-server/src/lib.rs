@@ -41,6 +41,7 @@ pub mod model_discovery;
 pub mod oncall_repro;
 pub mod oncall_repro_switch;
 pub mod orchestration;
+mod policy_api;
 pub mod policy_shadow;
 pub mod power_gate;
 pub mod prompt_compaction;

@@ -1809,6 +1809,7 @@ async fn check_bot_agy_read_only(
     .await
     {
         Ok(Some(err)) => Err(crate::providers::capability_error_response(
+            Some(ctx.data_dir),
             &err,
             ctx.csp_host,
             ctx.skip_csp,
@@ -2455,6 +2456,7 @@ async fn handle_rooms_route(
                         if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
                     {
                         crate::providers::agy_read_only_unavailable_response_with_message(
+                            Some(ctx.data_dir),
                             &message,
                             ctx.csp_host,
                             ctx.skip_csp,
@@ -2753,6 +2755,7 @@ async fn handle_rooms_route(
                     if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
                 {
                     crate::providers::agy_read_only_unavailable_response_with_message(
+                        Some(ctx.data_dir),
                         &message,
                         ctx.csp_host,
                         ctx.skip_csp,
@@ -2888,6 +2891,7 @@ async fn handle_rooms_route(
                 {
                     Some(
                         crate::providers::agy_read_only_unavailable_response_with_message(
+                            Some(ctx.data_dir),
                             &message,
                             ctx.csp_host,
                             ctx.skip_csp,
@@ -5226,6 +5230,7 @@ async fn handle_bot_subroute(
             {
                 Ok(Some(err)) => {
                     return Some(crate::providers::capability_error_response(
+                        Some(ctx.data_dir),
                         &err,
                         ctx.csp_host,
                         ctx.skip_csp,
@@ -6451,6 +6456,7 @@ async fn handle_bot_subroute(
                     if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
                 {
                     crate::providers::agy_read_only_unavailable_response_with_message(
+                        Some(ctx.data_dir),
                         &message,
                         ctx.csp_host,
                         ctx.skip_csp,

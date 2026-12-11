@@ -960,7 +960,7 @@ pub fn validate_trigger_spec(trigger: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_effective_project_id(
+pub(crate) fn resolve_effective_project_id(
     db: &DeskDb,
     auto: &AutomationRecord,
     explicit: Option<&str>,

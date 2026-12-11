@@ -128,6 +128,7 @@ struct Cfg {
     pair_substitute: bool,
     backup_skips_allowlist: bool,
     weak_grant_accepted: bool,
+    lock_unattended_writes: bool,
     unattended_cap_off: bool,
     unattended_keeps_ask: bool,
     parent_cap_off: bool,
@@ -233,6 +234,10 @@ fn effective_autonomy(c: &Cfg, g: &Gate, k: &Caps) -> (u8, Ask) {
 }
 
 fn effective_policy(c: &Cfg, g: &Gate, k: &Caps) -> Decision {
+    effective_policy_for_host(c, g, k, true)
+}
+
+fn effective_policy_for_host(c: &Cfg, g: &Gate, k: &Caps, read_only_supported: bool) -> Decision {
     if let Some(reason) = stop_decision(c, g) {
         return Decision::Deny(reason);
     }
@@ -248,6 +253,11 @@ fn effective_policy(c: &Cfg, g: &Gate, k: &Caps) -> Decision {
         return Decision::Deny("protected_path");
     }
     let (autonomy, ask) = effective_autonomy(c, g, k);
+    let needs_lock =
+        autonomy == READ_ONLY || (c.lock_unattended_writes && !g.attended && autonomy != FULL);
+    if needs_lock && !read_only_supported {
+        return Decision::Deny("capability_unavailable");
+    }
     Decision::Allow {
         pair,
         account,
@@ -432,6 +442,17 @@ fn check_launch(c: &Cfg, gates: &[Gate], caps: &[Caps], monotone: bool) -> Found
             else {
                 continue;
             };
+            let locked = effective_policy_for_host(c, g, k, false);
+            let expected = if autonomy == READ_ONLY {
+                Decision::Deny("capability_unavailable")
+            } else {
+                d
+            };
+            if locked != expected {
+                f.hit("P6", || {
+                    format!("{g:?} {k:?} locked={locked:?} expected={expected:?}")
+                });
+            }
             if stopped {
                 f.hit("P1", show);
             }
@@ -875,6 +896,15 @@ fn variants() -> Vec<(&'static str, &'static str, Cfg, &'static [&'static str])>
             "요청 본문·모바일 표준 권한의 승격을 소유자 승인으로 취급",
             Cfg {
                 weak_grant_accepted: true,
+                ..d()
+            },
+            &["P6"],
+        ),
+        (
+            "lock_unattended_writes",
+            "무인 쓰기 작업에 읽기 전용 잠금을 적용",
+            Cfg {
+                lock_unattended_writes: true,
                 ..d()
             },
             &["P6"],

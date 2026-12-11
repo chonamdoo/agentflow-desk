@@ -398,6 +398,14 @@ pub(crate) fn validate_provider_policy_patch(patch: &Value) -> Result<(), DbErro
     let Some(providers) = patch.get("providers").and_then(Value::as_object) else {
         return Ok(());
     };
+    if providers
+        .get("agyReadOnlySandbox")
+        .is_some_and(|v| !v.is_boolean() && !v.is_null())
+    {
+        return Err(invalid_account_failover(
+            "providers.agyReadOnlySandbox must be a boolean or null",
+        ));
+    }
     if let Some(allowlist_val) = providers.get("allowlist")
         && !allowlist_val.is_null()
     {
@@ -1681,7 +1689,10 @@ pub fn dedup_disabled_providers(settings: &mut Value) {
 }
 
 pub fn read_disabled_providers(data_dir: &Path) -> Vec<String> {
-    let settings = read_settings_json(data_dir);
+    disabled_providers_from_settings(&read_settings_json(data_dir))
+}
+
+pub fn disabled_providers_from_settings(settings: &Value) -> Vec<String> {
     settings
         .get("providers")
         .and_then(|p| p.get("disabled"))
@@ -1840,7 +1851,27 @@ pub fn resolve_session_body_with_enabled_provider(
     body: &Value,
 ) -> Result<Value, DbError> {
     let settings = read_settings_json(data_dir);
-    let disabled = read_disabled_providers(data_dir);
+    let disabled = disabled_providers_from_settings(&settings);
+    resolve_session_body_from_settings(
+        db,
+        &settings,
+        &disabled,
+        role,
+        project_id,
+        preferred_provider,
+        body,
+    )
+}
+
+pub fn resolve_session_body_from_settings(
+    db: &crate::DeskDb,
+    settings: &Value,
+    disabled: &[String],
+    role: &str,
+    project_id: Option<&str>,
+    preferred_provider: Option<&str>,
+    body: &Value,
+) -> Result<Value, DbError> {
     let requested = body.get("provider").and_then(Value::as_str);
     if let Some(req) = requested
         .map(str::trim)
@@ -1900,7 +1931,7 @@ pub fn resolve_session_body_with_enabled_provider(
         push_unique(def);
     }
     let settings_project_entry =
-        project_id.and_then(|pid| read_project_settings_entry(&settings, pid));
+        project_id.and_then(|pid| read_project_settings_entry(settings, pid));
     if let Some(proj_prov) = settings_project_entry.and_then(|entry| {
         entry
             .get("defaultProvider")
@@ -1925,10 +1956,10 @@ pub fn resolve_session_body_with_enabled_provider(
     }
     push_unique(&resolve_default_provider_for_kind(
         DefaultProviderKind::Session,
-        &settings,
+        settings,
     ));
     let fallback_refs: Vec<&str> = fallback.iter().map(String::as_str).collect();
-    let chosen = resolve_enabled_provider(requested, &disabled, &fallback_refs)?;
+    let chosen = resolve_enabled_provider(requested, disabled, &fallback_refs)?;
 
     let mut out = if body.is_object() {
         body.clone()

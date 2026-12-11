@@ -69,6 +69,40 @@ fn count_by_provider(entries: &[af_desk_db::ProviderAllowlistEntry]) -> BTreeMap
 }
 
 #[test]
+fn non_owner_cannot_replace_provider_settings() {
+    let dir = temp_dir("sandbox-owner");
+    let db = open_db(&dir);
+    let initial = json!({"providers":{"agyReadOnlySandbox":true}});
+    write_settings(&dir, &initial);
+    for providers in [
+        json!([]),
+        json!("off"),
+        Value::Null,
+        json!(false),
+        json!(0),
+        json!({"agyReadOnlySandbox":null}),
+    ] {
+        let result =
+            db.patch_settings_json_for_actor(&dir, &json!({"providers": providers}), false);
+        assert!(
+            matches!(
+                result,
+                Err(af_desk_db::DbError::Forbidden {
+                    code: "owner_required",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+    let stored: Value =
+        serde_json::from_slice(&fs::read(dir.join("settings.json")).expect("read settings"))
+            .expect("settings JSON");
+    assert_eq!(stored, initial);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
 fn initial_seed_persists_through_settings_updated_event() {
     let dir = temp_dir("seed-event");
     let db = open_db(&dir);

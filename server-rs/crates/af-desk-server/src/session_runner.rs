@@ -7059,13 +7059,21 @@ pub fn spawn_session_turn_with_provenance(
             enforced_ask,
         );
         if let Err(err) = crate::providers::ensure_provider_supports_permission(
-            provider, permission,
+            Some(&data_dir),
+            provider,
+            permission,
         )
         .and_then(|()| {
             if provider == SupportedProvider::Agy
-                && crate::providers::is_agy_read_only_session_record(&session, &effective_autonomy)
+                && crate::providers::is_agy_read_only_session_record(
+                    &data_dir,
+                    &session,
+                    &effective_autonomy,
+                )
             {
-                Err(crate::providers::agy_read_only_capability_error())
+                Err(crate::providers::agy_read_only_capability_error(Some(
+                    &data_dir,
+                )))
             } else {
                 Ok(())
             }
@@ -7438,33 +7446,36 @@ pub fn spawn_session_turn_with_provenance(
             will_start: true,
             deny_reason: None,
         });
-        let launched_transport = match provider.try_launch(&TurnRequest {
-            prompt: &effective_prompt,
-            resume_token: session.resume_token.as_deref(),
-            model: effective_session_model.as_deref(),
-            effort: session.effort.as_deref(),
-            instructions: &instructions,
-            handoff_context: handoff_context.as_deref(),
-            permission,
-            isolation: IsolationScope::Session,
-            account_env: &runtime_account_env,
-            routing: None,
-            readonly_mcp: session_readonly_mcp
-                .as_ref()
-                .map(|active| active.attachment.clone()),
-            session_work_items_mcp: session_work_items_mcp
-                .as_ref()
-                .map(|active| active.attachment.clone()),
-            skill_mcp: session_skill_mcp
-                .as_ref()
-                .map(|active| active.attachment.clone()),
-            external_mcp: session_external_mcp
-                .as_ref()
-                .map(|active| active.attachment.clone()),
-            attachments: &attachments,
-            extra_readable_dirs: &extra_readable_dirs,
-            cwd: Some(cli.cwd.as_path()),
-        }) {
+        let launched_transport = match provider.try_launch_in(
+            Some(&data_dir),
+            &TurnRequest {
+                prompt: &effective_prompt,
+                resume_token: session.resume_token.as_deref(),
+                model: effective_session_model.as_deref(),
+                effort: session.effort.as_deref(),
+                instructions: &instructions,
+                handoff_context: handoff_context.as_deref(),
+                permission,
+                isolation: IsolationScope::Session,
+                account_env: &runtime_account_env,
+                routing: None,
+                readonly_mcp: session_readonly_mcp
+                    .as_ref()
+                    .map(|active| active.attachment.clone()),
+                session_work_items_mcp: session_work_items_mcp
+                    .as_ref()
+                    .map(|active| active.attachment.clone()),
+                skill_mcp: session_skill_mcp
+                    .as_ref()
+                    .map(|active| active.attachment.clone()),
+                external_mcp: session_external_mcp
+                    .as_ref()
+                    .map(|active| active.attachment.clone()),
+                attachments: &attachments,
+                extra_readable_dirs: &extra_readable_dirs,
+                cwd: Some(cli.cwd.as_path()),
+            },
+        ) {
             Ok(transport) => transport.with_trace(&trace),
             Err(err) => {
                 if let Some(active_mcp) = session_work_items_mcp {
@@ -7773,33 +7784,36 @@ pub fn spawn_session_turn_with_provenance(
                     will_start: true,
                     deny_reason: None,
                 });
-                if let Ok(reseed_base) = provider.try_launch(&TurnRequest {
-                    prompt: &effective_prompt,
-                    resume_token: None,
-                    model: effective_session_model.as_deref(),
-                    effort: session.effort.as_deref(),
-                    instructions: &instructions,
-                    handoff_context: reseed_handoff.as_deref(),
-                    permission,
-                    isolation: IsolationScope::Session,
-                    account_env: &runtime_account_env,
-                    routing: None,
-                    readonly_mcp: session_readonly_mcp
-                        .as_ref()
-                        .map(|active| active.attachment.clone()),
-                    session_work_items_mcp: session_work_items_mcp
-                        .as_ref()
-                        .map(|active| active.attachment.clone()),
-                    skill_mcp: session_skill_mcp
-                        .as_ref()
-                        .map(|active| active.attachment.clone()),
-                    external_mcp: session_external_mcp
-                        .as_ref()
-                        .map(|active| active.attachment.clone()),
-                    attachments: &attachments,
-                    extra_readable_dirs: &extra_readable_dirs,
-                    cwd: Some(cli.cwd.as_path()),
-                }) {
+                if let Ok(reseed_base) = provider.try_launch_in(
+                    Some(&data_dir),
+                    &TurnRequest {
+                        prompt: &effective_prompt,
+                        resume_token: None,
+                        model: effective_session_model.as_deref(),
+                        effort: session.effort.as_deref(),
+                        instructions: &instructions,
+                        handoff_context: reseed_handoff.as_deref(),
+                        permission,
+                        isolation: IsolationScope::Session,
+                        account_env: &runtime_account_env,
+                        routing: None,
+                        readonly_mcp: session_readonly_mcp
+                            .as_ref()
+                            .map(|active| active.attachment.clone()),
+                        session_work_items_mcp: session_work_items_mcp
+                            .as_ref()
+                            .map(|active| active.attachment.clone()),
+                        skill_mcp: session_skill_mcp
+                            .as_ref()
+                            .map(|active| active.attachment.clone()),
+                        external_mcp: session_external_mcp
+                            .as_ref()
+                            .map(|active| active.attachment.clone()),
+                        attachments: &attachments,
+                        extra_readable_dirs: &extra_readable_dirs,
+                        cwd: Some(cli.cwd.as_path()),
+                    },
+                ) {
                     let reseed_launched = reseed_base.with_trace(&trace);
                     let (reseed_transport, _) =
                         crate::providers::claude::ClaudeAutoFallbackSession::prepare(
@@ -7882,33 +7896,36 @@ pub fn spawn_session_turn_with_provenance(
                     will_start: true,
                     deny_reason: None,
                 });
-                let Ok(retry_base) = provider.try_launch(&TurnRequest {
-                    prompt: &effective_prompt,
-                    resume_token: session.resume_token.as_deref(),
-                    model: effective_session_model.as_deref(),
-                    effort: session.effort.as_deref(),
-                    instructions: &instructions,
-                    handoff_context: handoff_context.as_deref(),
-                    permission,
-                    isolation: IsolationScope::Session,
-                    account_env: &runtime_account_env,
-                    routing: None,
-                    readonly_mcp: session_readonly_mcp
-                        .as_ref()
-                        .map(|active| active.attachment.clone()),
-                    session_work_items_mcp: session_work_items_mcp
-                        .as_ref()
-                        .map(|active| active.attachment.clone()),
-                    skill_mcp: session_skill_mcp
-                        .as_ref()
-                        .map(|active| active.attachment.clone()),
-                    external_mcp: session_external_mcp
-                        .as_ref()
-                        .map(|active| active.attachment.clone()),
-                    attachments: &attachments,
-                    extra_readable_dirs: &extra_readable_dirs,
-                    cwd: Some(cli.cwd.as_path()),
-                }) else {
+                let Ok(retry_base) = provider.try_launch_in(
+                    Some(&data_dir),
+                    &TurnRequest {
+                        prompt: &effective_prompt,
+                        resume_token: session.resume_token.as_deref(),
+                        model: effective_session_model.as_deref(),
+                        effort: session.effort.as_deref(),
+                        instructions: &instructions,
+                        handoff_context: handoff_context.as_deref(),
+                        permission,
+                        isolation: IsolationScope::Session,
+                        account_env: &runtime_account_env,
+                        routing: None,
+                        readonly_mcp: session_readonly_mcp
+                            .as_ref()
+                            .map(|active| active.attachment.clone()),
+                        session_work_items_mcp: session_work_items_mcp
+                            .as_ref()
+                            .map(|active| active.attachment.clone()),
+                        skill_mcp: session_skill_mcp
+                            .as_ref()
+                            .map(|active| active.attachment.clone()),
+                        external_mcp: session_external_mcp
+                            .as_ref()
+                            .map(|active| active.attachment.clone()),
+                        attachments: &attachments,
+                        extra_readable_dirs: &extra_readable_dirs,
+                        cwd: Some(cli.cwd.as_path()),
+                    },
+                ) else {
                     break;
                 };
                 active_transport = retry_base.with_trace(&trace);
@@ -9278,31 +9295,34 @@ async fn execute_session_failover_attempt(
         will_start: true,
         deny_reason: None,
     });
-    let transport = match ctx.provider.try_launch(&TurnRequest {
-        prompt: &effective_prompt,
-        resume_token: None,
-        model: attempt_model,
-        effort: attempt_session.effort.as_deref(),
-        instructions: &prepared.instructions,
-        handoff_context: handoff_context.as_deref(),
-        permission: attempt_permission,
-        isolation: IsolationScope::Session,
-        account_env: &runtime_account_env,
-        routing: None,
-        readonly_mcp: backup_readonly_mcp
-            .as_ref()
-            .map(|active| active.attachment.clone()),
-        session_work_items_mcp: mcp.as_ref().map(|active| active.attachment.clone()),
-        skill_mcp: backup_skill_mcp
-            .as_ref()
-            .map(|active| active.attachment.clone()),
-        external_mcp: backup_external_mcp
-            .as_ref()
-            .map(|active| active.attachment.clone()),
-        attachments: ctx.attachments,
-        extra_readable_dirs: &backup_extra_readable_dirs,
-        cwd: Some(ctx.cli.cwd.as_path()),
-    }) {
+    let transport = match ctx.provider.try_launch_in(
+        Some(ctx.data_dir),
+        &TurnRequest {
+            prompt: &effective_prompt,
+            resume_token: None,
+            model: attempt_model,
+            effort: attempt_session.effort.as_deref(),
+            instructions: &prepared.instructions,
+            handoff_context: handoff_context.as_deref(),
+            permission: attempt_permission,
+            isolation: IsolationScope::Session,
+            account_env: &runtime_account_env,
+            routing: None,
+            readonly_mcp: backup_readonly_mcp
+                .as_ref()
+                .map(|active| active.attachment.clone()),
+            session_work_items_mcp: mcp.as_ref().map(|active| active.attachment.clone()),
+            skill_mcp: backup_skill_mcp
+                .as_ref()
+                .map(|active| active.attachment.clone()),
+            external_mcp: backup_external_mcp
+                .as_ref()
+                .map(|active| active.attachment.clone()),
+            attachments: ctx.attachments,
+            extra_readable_dirs: &backup_extra_readable_dirs,
+            cwd: Some(ctx.cli.cwd.as_path()),
+        },
+    ) {
         Ok(t) => t.with_trace(ctx.trace),
         Err(err) => {
             if let Some(m) = mcp {

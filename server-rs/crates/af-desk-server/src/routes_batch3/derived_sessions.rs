@@ -912,6 +912,7 @@ async fn run_handoff_or_review(
 
     if kind == DerivedKind::Review
         && crate::providers::is_agy_read_only_session_input(
+            ctx.data_dir,
             target_provider.id(),
             "agent",
             Some("read_only"),
@@ -919,7 +920,11 @@ async fn run_handoff_or_review(
         )
     {
         return Err(RouteErr::Raw(Box::new(
-            crate::providers::agy_read_only_unavailable_response(ctx.csp_host, ctx.skip_csp),
+            crate::providers::agy_read_only_unavailable_response(
+                Some(ctx.data_dir),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
         )));
     }
 
@@ -1161,7 +1166,11 @@ async fn run_handoff_or_review(
     {
         let _ = run_isolated_git(&repo_top, &["worktree", "remove", "--force", &wt_str]).await;
         return Err(RouteErr::Raw(Box::new(
-            crate::providers::agy_read_only_unavailable_response(ctx.csp_host, ctx.skip_csp),
+            crate::providers::agy_read_only_unavailable_response(
+                Some(ctx.data_dir),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
         )));
     }
 

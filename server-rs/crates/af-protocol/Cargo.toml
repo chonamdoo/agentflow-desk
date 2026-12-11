@@ -12,9 +12,10 @@ all = { level = "warn", priority = -1 }
 
 [features]
 default = []
-ts-gen = ["dep:ts-rs"]
+ts-gen = ["dep:ts-rs", "af-policy/ts-gen"]
 
 [dependencies]
+af-policy = { path = "../af-policy" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", default-features = false, features = ["v5"] }

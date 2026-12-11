@@ -63,7 +63,11 @@ macro_rules! supported_providers {
             }
 
             pub fn try_launch(self, request: &TurnRequest<'_>) -> Result<TurnTransport, ProviderError> {
-                ensure_provider_supports_permission(self, request.permission)?;
+                self.try_launch_in(None, request)
+            }
+
+            pub(crate) fn try_launch_in(self, data_dir: Option<&Path>, request: &TurnRequest<'_>) -> Result<TurnTransport, ProviderError> {
+                ensure_provider_supports_permission(data_dir, self, request.permission)?;
                 match self {
                     SupportedProvider::Claude => ClaudeAdapter.try_launch(request),
                     SupportedProvider::Codex | SupportedProvider::Agy => Ok(self.launch(request)),
@@ -130,17 +134,17 @@ pub const fn is_read_only_or_unattended_permission(
     )
 }
 
-pub fn agy_read_only_lock_reason() -> crate::capability::Reason {
-    match read_only_lock_state(SupportedProvider::Agy) {
+pub fn agy_read_only_lock_reason(data_dir: Option<&Path>) -> crate::capability::Reason {
+    match read_only_lock_state(SupportedProvider::Agy, data_dir) {
         Some((_, crate::capability::State::Unavailable(reason))) => reason,
         _ => crate::capability::Reason::Disabled,
     }
 }
 
-pub fn agy_read_only_capability_error() -> ProviderError {
+pub fn agy_read_only_capability_error(data_dir: Option<&Path>) -> ProviderError {
     ProviderError::CapabilityUnavailable {
         capability: af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly,
-        reason: agy_read_only_lock_reason(),
+        reason: agy_read_only_lock_reason(data_dir),
         message: AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
     }
 }
@@ -153,8 +157,11 @@ pub struct ReadOnlyLockSpec {
 
 pub type ReadOnlyLockState = (ReadOnlyLockSpec, crate::capability::State);
 
-pub fn read_only_lock_state(provider: SupportedProvider) -> Option<ReadOnlyLockState> {
-    lock_state_for_support(provider.descriptor().capabilities.read_only)
+pub fn read_only_lock_state(
+    provider: SupportedProvider,
+    data_dir: Option<&Path>,
+) -> Option<ReadOnlyLockState> {
+    lock_state_for_support(provider.descriptor().capabilities.read_only, data_dir)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,13 +170,26 @@ pub enum ReadOnlySupport {
     Locked(ReadOnlyLockSpec),
 }
 
-pub fn lock_state_for_support(support: ReadOnlySupport) -> Option<ReadOnlyLockState> {
+fn lock_state_for_support(
+    support: ReadOnlySupport,
+    data_dir: Option<&Path>,
+) -> Option<ReadOnlyLockState> {
+    lock_state_for_probe(
+        support,
+        &crate::capability::ProbeCtx::default().with_data_dir(data_dir),
+    )
+}
+
+pub(crate) fn lock_state_for_probe(
+    support: ReadOnlySupport,
+    probe: &crate::capability::ProbeCtx<'_>,
+) -> Option<ReadOnlyLockState> {
     let ReadOnlySupport::Locked(spec) = support else {
         return None;
     };
     let row_state = crate::capability::rows()
         .find(|row| row.capability == spec.capability)
-        .map(|row| (row.state)(&crate::capability::ProbeCtx::default()));
+        .map(|row| (row.state)(probe));
     Some((spec, lock_state_for_row(row_state)))
 }
 
@@ -177,8 +197,11 @@ pub fn read_only_supported_for_lock(lock: Option<ReadOnlyLockState>) -> bool {
     !matches!(lock, Some((_, crate::capability::State::Unavailable(_))))
 }
 
-pub fn read_only_supported(provider: SupportedProvider) -> bool {
-    read_only_supported_for_lock(read_only_lock_state(provider))
+pub fn read_only_supported(data_dir: Option<&Path>, provider: SupportedProvider) -> bool {
+    read_only_supported_for_lock(lock_state_for_support(
+        provider.descriptor().capabilities.read_only,
+        data_dir,
+    ))
 }
 
 pub fn lock_state_for_row(row_state: Option<crate::capability::State>) -> crate::capability::State {
@@ -188,6 +211,7 @@ pub fn lock_state_for_row(row_state: Option<crate::capability::State>) -> crate:
 }
 
 pub fn capability_error_response(
+    data_dir: Option<&Path>,
     err: &ProviderError,
     csp_host: Option<&str>,
     skip_csp: bool,
@@ -207,7 +231,12 @@ pub fn capability_error_response(
         ProviderError::Unsupported { .. }
         | ProviderError::SessionNotFound { .. }
         | ProviderError::IsolationRejected { .. } => {
-            agy_read_only_unavailable_response_with_message(&err.message(), csp_host, skip_csp)
+            agy_read_only_unavailable_response_with_message(
+                data_dir,
+                &err.message(),
+                csp_host,
+                skip_csp,
+            )
         }
     }
 }
@@ -230,10 +259,14 @@ pub fn read_only_lock_rejection(
 }
 
 pub fn ensure_provider_supports_permission(
+    data_dir: Option<&Path>,
     provider: SupportedProvider,
     permission: ResolvedPermission,
 ) -> Result<(), ProviderError> {
-    match read_only_lock_rejection(read_only_lock_state(provider), permission) {
+    match read_only_lock_rejection(
+        lock_state_for_support(provider.descriptor().capabilities.read_only, data_dir),
+        permission,
+    ) {
         Some(err) => Err(err),
         None => Ok(()),
     }
@@ -282,10 +315,15 @@ pub fn bot_turn_rejection_with_lock(
 }
 
 pub fn bot_turn_rejection(
+    data_dir: Option<&Path>,
     provider: SupportedProvider,
     turn: &BotTurnPermission,
 ) -> Option<ProviderError> {
-    bot_turn_rejection_with_lock(provider, read_only_lock_state(provider), turn)
+    bot_turn_rejection_with_lock(
+        provider,
+        lock_state_for_support(provider.descriptor().capabilities.read_only, data_dir),
+        turn,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -333,10 +371,11 @@ pub fn resolve_bot_turn_permission(input: BotTurnPermissionInput) -> BotTurnPerm
 }
 
 pub fn ensure_provider_supports_bot_turn(
+    data_dir: Option<&Path>,
     provider: SupportedProvider,
     turn: &BotTurnPermission,
 ) -> Result<(), ProviderError> {
-    match bot_turn_rejection(provider, turn) {
+    match bot_turn_rejection(data_dir, provider, turn) {
         Some(err) => Err(err),
         None => Ok(()),
     }
@@ -356,12 +395,14 @@ pub fn is_read_only_or_pm_session_role(role: &str) -> bool {
 }
 
 pub fn is_agy_read_only_session_input(
+    data_dir: &Path,
     provider: &str,
     role: &str,
     autonomy: Option<&str>,
     plan_mode: bool,
 ) -> bool {
-    if !is_agy_provider_str(provider) || read_only_supported(SupportedProvider::Agy) {
+    if !is_agy_provider_str(provider) || read_only_supported(Some(data_dir), SupportedProvider::Agy)
+    {
         return false;
     }
     if is_read_only_or_pm_session_role(role) || plan_mode {
@@ -370,8 +411,13 @@ pub fn is_agy_read_only_session_input(
     af_desk_db::normalize_autonomy_level(autonomy) == Some("read_only")
 }
 
-pub fn is_agy_read_only_session_record(session: &SessionRecord, effective_autonomy: &str) -> bool {
+pub fn is_agy_read_only_session_record(
+    data_dir: &Path,
+    session: &SessionRecord,
+    effective_autonomy: &str,
+) -> bool {
     is_agy_read_only_session_input(
+        data_dir,
         &session.provider,
         &session.role,
         Some(effective_autonomy),
@@ -406,6 +452,7 @@ pub fn is_unattended_session_body(input: &Value) -> bool {
 }
 
 pub fn is_agy_read_only_resolved_session_body_with_default_role(
+    data_dir: &Path,
     resolved: &Value,
     default_role: &str,
 ) -> bool {
@@ -427,15 +474,23 @@ pub fn is_agy_read_only_resolved_session_body_with_default_role(
         .or_else(|| resolved.get("plan_mode"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    is_agy_read_only_session_input(provider, role, autonomy, plan_mode)
+    is_agy_read_only_session_input(data_dir, provider, role, autonomy, plan_mode)
 }
 
-pub fn is_agy_read_only_resolved_session_body(resolved: &Value) -> bool {
-    is_agy_read_only_resolved_session_body_with_default_role(resolved, "worker")
+pub fn is_agy_read_only_resolved_session_body(data_dir: &Path, resolved: &Value) -> bool {
+    is_agy_read_only_resolved_session_body_with_default_role(data_dir, resolved, "worker")
 }
 
 pub fn is_agy_read_only_patch_settings(data_dir: &Path, body: &Value) -> bool {
-    if read_only_supported(SupportedProvider::Agy) {
+    let current = af_desk_db::read_settings_json(data_dir);
+    let opted_in = match body.get("providers") {
+        Some(p) if p.is_null() => None,
+        Some(p) if p.get("agyReadOnlySandbox").is_some() => p["agyReadOnlySandbox"].as_bool(),
+        _ => current
+            .pointer("/providers/agyReadOnlySandbox")
+            .and_then(Value::as_bool),
+    };
+    if agy_sandbox_profile::agy_pm_sandbox_support_for_opt_in(opted_in).is_supported() {
         return false;
     }
     if let Some(providers) = body.get("providers").and_then(Value::as_object) {
@@ -455,7 +510,6 @@ pub fn is_agy_read_only_patch_settings(data_dir: &Path, body: &Value) -> bool {
             return true;
         }
     }
-    let current = af_desk_db::read_settings_json(data_dir);
     let eff_default = body
         .get("providers")
         .and_then(|p| p.get("default"))
@@ -481,10 +535,12 @@ pub fn is_agy_read_only_patch_settings(data_dir: &Path, body: &Value) -> bool {
 }
 
 pub fn agy_read_only_unavailable_response(
+    data_dir: Option<&Path>,
     csp_host: Option<&str>,
     skip_csp: bool,
 ) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
     agy_read_only_unavailable_response_with_message(
+        data_dir,
         AGY_READ_ONLY_UNAVAILABLE_MESSAGE,
         csp_host,
         skip_csp,
@@ -492,13 +548,14 @@ pub fn agy_read_only_unavailable_response(
 }
 
 pub fn agy_read_only_unavailable_response_with_message(
+    data_dir: Option<&Path>,
     message: &str,
     csp_host: Option<&str>,
     skip_csp: bool,
 ) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
     crate::capability::unavailable_response_with_message(
         crate::capability::Capability::ProvidersAgyReadOnly,
-        agy_read_only_lock_reason(),
+        agy_read_only_lock_reason(data_dir),
         message,
         csp_host,
         skip_csp,
@@ -648,7 +705,10 @@ impl ProviderDescriptor {
 
     /// Converts this static descriptor and live enabled flag into the `/api/snapshot` wire DTO.
     pub fn to_dto(&self, enabled: bool) -> ProviderDescriptorDto {
-        self.to_dto_with_lock(enabled, lock_state_for_support(self.capabilities.read_only))
+        self.to_dto_with_lock(
+            enabled,
+            lock_state_for_support(self.capabilities.read_only, None),
+        )
     }
 
     fn to_dto_with_lock(
@@ -982,13 +1042,19 @@ pub struct ProviderCapabilitiesDto {
 }
 
 /// Returns the ordered wire DTO list for all supported providers using the current disabled list.
-pub fn all_provider_dtos(disabled: &[String]) -> Vec<ProviderDescriptorDto> {
+pub fn all_provider_dtos(
+    data_dir: Option<&Path>,
+    disabled: &[String],
+) -> Vec<ProviderDescriptorDto> {
     SupportedProvider::ALL
         .into_iter()
         .map(|provider| {
             let desc = provider.descriptor();
             let enabled = !af_desk_db::is_provider_disabled(desc.id, disabled);
-            desc.to_dto(enabled)
+            desc.to_dto_with_lock(
+                enabled,
+                lock_state_for_support(desc.capabilities.read_only, data_dir),
+            )
         })
         .collect()
 }
@@ -2419,7 +2485,7 @@ mod tests {
                     "{context:?} {provider:?}"
                 );
                 assert_eq!(isolated.write_scope, BotDirectWriteScope::WorkspaceWrite);
-                assert!(ensure_provider_supports_bot_turn(provider, &isolated).is_ok());
+                assert!(ensure_provider_supports_bot_turn(None, provider, &isolated).is_ok());
 
                 for (kind, reason) in [
                     (BotCwdKind::RepoTree, BotWriteScopeReason::RepoTree),
@@ -2437,7 +2503,7 @@ mod tests {
                     );
                     assert!(!turn.permission.is_workspace_writable(), "{cell}");
                     assert_eq!(turn.write_scope, BotDirectWriteScope::ReadOnly { reason });
-                    let verdict = ensure_provider_supports_bot_turn(provider, &turn);
+                    let verdict = ensure_provider_supports_bot_turn(None, provider, &turn);
                     if provider == SupportedProvider::Agy {
                         let err = verdict.expect_err(&cell);
                         assert_eq!(err.code(), CAPABILITY_UNAVAILABLE_CODE, "{cell}");
@@ -2497,20 +2563,26 @@ mod tests {
         );
 
         assert_eq!(
-            read_only_lock_state(SupportedProvider::Agy),
+            read_only_lock_state(SupportedProvider::Agy, None),
             Some((spec, State::Unavailable(Reason::Disabled)))
         );
-        assert_eq!(read_only_lock_state(SupportedProvider::Claude), None);
+        assert_eq!(read_only_lock_state(SupportedProvider::Claude, None), None);
         assert_eq!(
             lock_state_for_row(None),
             State::Unavailable(Reason::Disabled),
             "a declared lock whose capability row is missing must reject"
         );
         assert_eq!(lock_state_for_row(Some(State::Available)), State::Available);
-        assert_eq!(read_only_lock_state(SupportedProvider::Codex), None);
-        assert!(ensure_provider_supports_permission(SupportedProvider::Agy, read_only).is_err());
-        assert!(ensure_provider_supports_permission(SupportedProvider::Claude, read_only).is_ok());
-        assert!(ensure_provider_supports_permission(SupportedProvider::Codex, read_only).is_ok());
+        assert_eq!(read_only_lock_state(SupportedProvider::Codex, None), None);
+        assert!(
+            ensure_provider_supports_permission(None, SupportedProvider::Agy, read_only).is_err()
+        );
+        assert!(
+            ensure_provider_supports_permission(None, SupportedProvider::Claude, read_only).is_ok()
+        );
+        assert!(
+            ensure_provider_supports_permission(None, SupportedProvider::Codex, read_only).is_ok()
+        );
     }
 
     #[test]
@@ -2530,15 +2602,15 @@ mod tests {
 
     #[test]
     fn provider_dtos_expose_read_only_capability() {
-        let dtos = all_provider_dtos(&[]);
+        let dtos = all_provider_dtos(None, &[]);
         let claude = dtos.iter().find(|d| d.id == "claude").expect("claude");
         let codex = dtos.iter().find(|d| d.id == "codex").expect("codex");
         let agy = dtos.iter().find(|d| d.id == "agy").expect("agy");
         assert!(claude.capabilities.read_only);
         assert!(codex.capabilities.read_only);
         assert!(!agy.capabilities.read_only);
-        assert!(read_only_supported(SupportedProvider::Claude));
-        assert!(!read_only_supported(SupportedProvider::Agy));
+        assert!(read_only_supported(None, SupportedProvider::Claude));
+        assert!(!read_only_supported(None, SupportedProvider::Agy));
         let agy_json = serde_json::to_value(agy).expect("serialize agy dto");
         assert_eq!(agy_json["capabilities"]["readOnly"], false);
         let claude_json = serde_json::to_value(claude).expect("serialize claude dto");

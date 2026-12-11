@@ -1197,6 +1197,23 @@ done
         }
     };
 
+    if std::env::var_os(AGY_PM_SANDBOX_OPT_IN_ENV).is_none() {
+        let (status, invalid) = req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({"providers":{"agyReadOnlySandbox":"yes"}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+        let (status, stored) = req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({"providers":{"agyReadOnlySandbox":true}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{stored}");
+        assert_eq!(stored["providers"]["agyReadOnlySandbox"], true);
+    }
     let (st, snap) = req(Method::GET, "/api/snapshot", None).await;
     assert_eq!(st, StatusCode::OK, "{snap}");
     if expect_enabled {
@@ -1372,7 +1389,7 @@ async fn macos_real_server_g4_opt_in_runs_sandboxed_turn_and_class_b_off_blocks(
         let root =
             PathBuf::from(std::env::var("AF_TEST_AGY_G4_ROOT").expect("AF_TEST_AGY_G4_ROOT env"));
         match mode.as_str() {
-            "enabled" => run_real_server_g4_child(true, root).await,
+            "enabled" | "settings" => run_real_server_g4_child(true, root).await,
             "b_off" => run_real_server_g4_child(false, root).await,
             other => panic!("unexpected G4 server child mode: {other}"),
         }
@@ -1381,7 +1398,7 @@ async fn macos_real_server_g4_opt_in_runs_sandboxed_turn_and_class_b_off_blocks(
 
     let exe = std::env::current_exe().expect("current test binary");
     let test_name = "macos_real_server_g4_opt_in_runs_sandboxed_turn_and_class_b_off_blocks";
-    for (mode, b_off) in [("enabled", None), ("b_off", Some("1"))] {
+    for (mode, b_off) in [("enabled", None), ("settings", None), ("b_off", Some("1"))] {
         let root = std::env::temp_dir().join(format!(
             "af-agy-sb-g4-{mode}-{}-{}",
             std::process::id(),
@@ -1401,6 +1418,9 @@ async fn macos_real_server_g4_opt_in_runs_sandboxed_turn_and_class_b_off_blocks(
             .env(AGY_PM_SANDBOX_OPT_IN_ENV, "1")
             .env_remove(CLASS_B_OFF_ENV)
             .env_remove(LEGACY_B_OFF_KEY);
+        if mode == "settings" || mode == "b_off" {
+            cmd.env_remove(AGY_PM_SANDBOX_OPT_IN_ENV);
+        }
         if let Some(val) = b_off {
             cmd.env(CLASS_B_OFF_ENV, val);
         }

@@ -1,0 +1,288 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use af_desk_db::{DbError, DeskDb, settings};
+use af_policy::{AutonomyLevel, ElevationGrant, HostMode, PolicyDecision, StopInput};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::policy_shadow::{self, ExecutionAutonomyKind, ProviderPolicyStopParams};
+use crate::providers::SupportedProvider;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Surface {
+    Session,
+    Bot,
+    Room,
+    Automation,
+    Workflow,
+    Swarm,
+}
+
+impl Surface {
+    const ALL: [Self; 6] = [
+        Self::Session,
+        Self::Bot,
+        Self::Room,
+        Self::Automation,
+        Self::Workflow,
+        Self::Swarm,
+    ];
+
+    fn autonomy_kind(self) -> ExecutionAutonomyKind {
+        match self {
+            Self::Session => ExecutionAutonomyKind::SessionTurn,
+            Self::Bot => ExecutionAutonomyKind::BotTurn,
+            Self::Room => ExecutionAutonomyKind::RoomTurn,
+            Self::Automation => ExecutionAutonomyKind::Automation,
+            Self::Workflow => ExecutionAutonomyKind::WorkflowStep,
+            Self::Swarm => ExecutionAutonomyKind::RoleWake,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Target {
+    provider: String,
+    surface: Surface,
+    model: Option<String>,
+    account_id: Option<String>,
+    autonomy: Option<String>,
+    project_id: Option<String>,
+    write_target: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+    worktree_path: Option<PathBuf>,
+    role: Option<String>,
+    parent_session_id: Option<String>,
+    plan_mode: Option<bool>,
+    automation_id: Option<String>,
+}
+
+struct Context<'a> {
+    db: &'a DeskDb,
+    data_dir: &'a Path,
+    settings: &'a Value,
+    read_only_support: [bool; SupportedProvider::ALL.len()],
+    stop: StopInput,
+    grant: ElevationGrant,
+}
+
+impl Context<'_> {
+    fn evaluate(&self, target: &Target) -> Result<Value, DbError> {
+        let provider =
+            SupportedProvider::from_id(&target.provider).map_err(|_| DbError::InvalidInput {
+                code: "unknown_provider",
+                message: "Unknown provider".into(),
+            })?;
+        let mut body = serde_json::to_value(target)?;
+        let project_id = target
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        body["projectId"] = json!(project_id);
+        let automation = if let Some(id) = target.automation_id.as_deref() {
+            if target.surface != Surface::Automation {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_request",
+                    message: "automationId requires the automation surface".into(),
+                });
+            }
+            let auto = self.db.get_automation(id)?;
+            body["projectId"] = json!(crate::automation_engine::resolve_effective_project_id(
+                self.db, &auto, project_id
+            ));
+            for key in ["model", "accountId"] {
+                if body[key].is_null() {
+                    body[key] = auto.action[key].clone();
+                }
+            }
+            Some(auto)
+        } else {
+            None
+        };
+        let requested = target
+            .autonomy
+            .as_deref()
+            .map(|raw| {
+                AutonomyLevel::from_str_lossy(Some(raw)).ok_or_else(|| DbError::InvalidInput {
+                    code: "invalid_autonomy",
+                    message: "Unknown autonomy level".into(),
+                })
+            })
+            .transpose()?;
+        let default_role = if target.surface == Surface::Session && project_id.is_some() {
+            "pm"
+        } else {
+            "worker"
+        };
+        let role = target
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|role| !role.is_empty())
+            .unwrap_or(default_role);
+        if target.surface == Surface::Session {
+            body = settings::resolve_session_body_from_settings(
+                self.db,
+                self.settings,
+                &[],
+                role,
+                project_id,
+                None,
+                &body,
+            )?;
+        }
+        let (mut autonomy, _) = policy_shadow::build_session_body_autonomy_input(
+            self.db,
+            self.settings,
+            &body,
+            role,
+            self.grant,
+            None,
+        );
+        if target.surface != Surface::Session {
+            let defaults = if let Some(auto) = automation.as_ref() {
+                policy_shadow::build_automation_autonomy_input(
+                    self.db,
+                    self.settings,
+                    auto,
+                    self.grant,
+                    provider.id(),
+                    body["model"].as_str(),
+                )
+                .0
+            } else {
+                policy_shadow::autonomy_input_for_kind(
+                    target.surface.autonomy_kind(),
+                    self.settings,
+                    self.grant,
+                    false,
+                )
+            };
+            autonomy.requested = requested.unwrap_or(defaults.requested);
+            autonomy.shape_cap = autonomy.shape_cap.min(autonomy.requested);
+            autonomy.attended = defaults.attended;
+            autonomy.grant = defaults.grant;
+        }
+        let mut write_targets =
+            policy_shadow::resolve_session_body_write_targets_on_db(self.db, &body, &autonomy);
+        if let Some(path) = &target.write_target {
+            write_targets.push_path(path.clone());
+        }
+        let stop = StopInput {
+            scope_paused: matches!(target.surface, Surface::Automation)
+                && policy_shadow::read_automations_globally_paused(self.settings),
+            project_paused: match (target.surface, body["projectId"].as_str()) {
+                (Surface::Automation, Some(id)) => self
+                    .db
+                    .automation_project_pause_for_target(target.automation_id.as_deref(), id)?,
+                _ => false,
+            },
+            ..self.stop
+        };
+        let model_target = if self.read_only_support[provider.ordinal()] {
+            af_policy::PolicyModelTarget::Provider
+        } else {
+            af_policy::PolicyModelTarget::ProviderWithoutReadOnly
+        };
+        let input = policy_shadow::provider_policy_input(
+            self.settings,
+            ProviderPolicyStopParams {
+                stop,
+                data_dir: self.data_dir,
+                requested_provider: provider.id(),
+                requested_model: body["model"].as_str(),
+                requested_account: body["accountId"].as_str(),
+                account_ready: true,
+                backup_accounts: Vec::new(),
+                write_targets,
+                autonomy,
+            },
+            model_target,
+        );
+        Ok(match af_policy::effective_policy(&input) {
+            PolicyDecision::Allow { autonomy, .. } => {
+                json!({"allowed": true, "code": null, "reason": null, "effectiveAutonomy": autonomy.as_str()})
+            }
+            PolicyDecision::Deny(reason) => {
+                json!({"allowed": false, "code": reason.as_str(), "reason": policy_shadow::stop_deny_message(reason), "effectiveAutonomy": null})
+            }
+        })
+    }
+}
+
+fn context<'a>(
+    db: &'a DeskDb,
+    data_dir: &'a Path,
+    settings: &'a Value,
+    mode: HostMode,
+    grant: ElevationGrant,
+) -> Context<'a> {
+    Context {
+        db,
+        data_dir,
+        settings,
+        read_only_support: SupportedProvider::ALL.map(|provider| {
+            let probe = crate::capability::ProbeCtx::default().with_settings(settings);
+            crate::providers::read_only_supported_for_lock(crate::providers::lock_state_for_probe(
+                provider.descriptor().capabilities.read_only,
+                &probe,
+            ))
+        }),
+        stop: StopInput {
+            host_mode: mode,
+            estop: policy_shadow::read_estop_fail_closed(db),
+            ..StopInput::default()
+        },
+        grant,
+    }
+}
+
+pub(crate) fn execution_matrix(
+    db: &DeskDb,
+    data_dir: &Path,
+    settings: &Value,
+    mode: HostMode,
+    grant: ElevationGrant,
+) -> Result<Value, DbError> {
+    let ctx = context(db, data_dir, settings, mode, grant);
+    let mut matrix = BTreeMap::new();
+    for provider in SupportedProvider::ALL {
+        let id = provider.descriptor().id;
+        let mut slots = BTreeMap::new();
+        for surface in Surface::ALL {
+            let target = Target {
+                provider: id.into(),
+                surface,
+                model: None,
+                account_id: None,
+                autonomy: None,
+                project_id: None,
+                write_target: None,
+                cwd: None,
+                worktree_path: None,
+                role: None,
+                parent_session_id: None,
+                plan_mode: None,
+                automation_id: None,
+            };
+            slots.insert(surface, ctx.evaluate(&target)?);
+        }
+        matrix.insert(id, slots);
+    }
+    Ok(serde_json::to_value(matrix)?)
+}
+
+pub(crate) fn evaluate(
+    db: &DeskDb,
+    data_dir: &Path,
+    mode: HostMode,
+    grant: ElevationGrant,
+    target: &Target,
+) -> Result<Value, DbError> {
+    let settings = settings::try_read_settings_json(data_dir)?;
+    context(db, data_dir, &settings, mode, grant).evaluate(target)
+}
