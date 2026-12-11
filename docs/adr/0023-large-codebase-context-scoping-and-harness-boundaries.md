@@ -51,7 +51,7 @@
 |---|---|---|---|---|
 | **1. 지침 계층화** (`CLAUDE.md` / `AGENTS.md`) | 2단 심볼릭 안전 `INSTRUCTIONS.md` SSOT(`agent_instructions.rs:23-40, 528-685`), Claude 정적 `StaticSystemPrompt`(`ADR-0015`) | 하위 디렉터리 `CLAUDE.md`/`AGENTS.md` 계층 탐색 | `/sync-cli` 기본 프로필 중복 안내 UI 정직화(`agent_config_pane.rs:42-43, 2275-2282, 4338`) | `/sync-cli` 쓰기 경로(`agent_instructions.rs:980-1204`) Unship 검토(`ADR-0012 §1 결정 3항` 개정 필요) |
 | **2. Hooks 및 결정론적 강제** | `tools/check-adr-ci.sh`(11단계), `tools/lint-diff.sh`, `af-arch-lint`(`ADR-0014`), `ADR-0001` 5단계 강제 계층, 읽기 전용 훅 API(`501 read_only_config`, `network_mobile_config.rs:1135-1150`) | 프로바이더 CLI 런타임 훅 실행기(Claude settings/plugin 훅, Codex `hooks: stable true`) | — | (관측 참고: 읽기 전용 훅 인스펙터의 Codex·격리 프로필 미탐지는 경미한 관측 격차로 별도 추적) |
-| **3. Skills** (경로 스코프·점진적 공개) | `providers/mod.rs:931-955` `isolation_binding_args`(`--disable-slash-commands`, `--disable skill_search`, `--enable skip_host_skill_discovery`, `skills.config`), `ADR-0010` `skills.lock.json` Ed25519 서명 불변 배포 | CLI 네이티브 온디맨드 스킬 로딩 메커니즘 | ① `ADR-0015 §2.2` PR-5 Claude system 층 auto-skills 제거 + `prompt_dispatched` 후 영수증 기록 + `channel: "user_message"` + `compact_boundary`/`/compact` 영수증 리셋<br>② Desk 24 KiB 예산 일치 및 `truncated_by_budget` 정직화(`af-skill-bundle` 64 KiB `verify.rs` 보존)<br>③ `skill_scan_dir` `session.cwd` 분리<br>④ `comment-authoring-discipline` 기본 자동 주입 Unship(`auto_resolve.rs`, 키워드 온디맨드 유지) | 호스트 24 KiB 선제 스킬 덤프·75개 정적 `AFFINITIES`(`auto_resolve.rs:247-1148`) 축소/Unship |
+| **3. Skills** (경로 스코프·점진적 공개) | `providers/mod.rs:931-955` `isolation_binding_args`(`--disable-slash-commands`, `--disable skill_search`, `--enable skip_host_skill_discovery`, `skills.config`), `ADR-0010` `skills.lock.json` SHA-256 digest 불변 배포(Ed25519 서명은 계획, 미구현 — §5) | CLI 네이티브 온디맨드 스킬 로딩 메커니즘 | ① `ADR-0015 §2.2` PR-5 Claude system 층 auto-skills 제거 + `prompt_dispatched` 후 영수증 기록 + `channel: "user_message"` + `compact_boundary`/`/compact` 영수증 리셋<br>② Desk 24 KiB 예산 일치 및 `truncated_by_budget` 정직화(`af-skill-bundle` 64 KiB `verify.rs` 보존)<br>③ `skill_scan_dir` `session.cwd` 분리<br>④ `comment-authoring-discipline` 기본 자동 주입 Unship(`auto_resolve.rs`, 키워드 온디맨드 유지) | 호스트 24 KiB 선제 스킬 덤프·75개 정적 `AFFINITIES`(`auto_resolve.rs:247-1148`) 축소/Unship |
 | **4. Plugins / 조직 배포** | 무인 `af` run용 서명 불변 스킬 배포(`ADR-0010`), 내장 확장 경계(`ADR-0002 §2.2`), Codex 세션 격리(`plugins={}`) | 범용 독자 플러그인 마켓플레이스·매니저(Claude·Codex·Agy 3종 모두 네이티브 `plugin` CLI 보유) | — | — |
 | **5. MCP 서버** | 내부 스코프 MCP(`afdesk_work_items` `ADR-0022 §1.7`, 봇 `afdesk_ro` `ADR-0016`) 및 외부 `sess.mcp_servers` 차단 보안 불변식(`--strict-mcp-config`, `mcp_servers={}`, `session_runner.rs:7895-7985` 부정 시험) | 외부 MCP 프로토콜 런타임(`claude mcp`, `codex mcp`, `agy mcp`) | `agent-config` MCP 탭 보안 격리 정직성 배너(`MCP_SESSION_ISOLATION_NOTICE`, `agent_config_pane.rs:39, 3135-3142`) · `afdesk_ro`/`afdesk_pm` `_meta["com.agentflow.desk/budget"]` 읽기 예산/경과 시간 힌트 | 외부 MCP 명시 허용목록 패스스루(Class A 보안 불변식 변경이므로 별도 ADR 개정·소유자 승인 필수) · 프로바이더 런타임이 네이티브 턴 예산·경과 시간 텔레메트리를 모델에 직접 노출하면 `_meta` 예산 힌트 Unship |
 | **6. LSP** (언어 서버 통합) | 언어 중립 호스트 경계(`ADR-0014 §1.2`; `server-rs/` 내 LSP 참조 0건) | 다국어 LSP 데몬 내장 및 실행(프로바이더 CLI·플러그인 계층 위임) | — | — |
@@ -66,7 +66,7 @@
 
 1. **결정론적 CI·린트 게이트**: `tools/check-adr-ci.sh`(11단계), `tools/lint-diff.sh`, `af-arch-lint`(`ADR-0014`), `ADR-0001` 5단계 강제 계층(주석 금지·`#[allow(...)]` 금지·스킵 테스트 금지·외부 경쟁 제품명 0건).
 2. **리뷰 수렴 상한 및 듀얼 리뷰**: `REVIEW.md`(`MAX_REVIEW_ROUNDS = 3`)와 `AGENTS.md §9` 듀얼 병렬 리뷰 규율.
-3. **서명 불변 스킬 배포**: `skills.lock.json` 기반 Ed25519 서명·철회 검증(`ADR-0010`).
+3. **불변 스킬 배포**: `skills.lock.json` 기반 `desk-tree-v1` SHA-256 digest 자가 검증과 철회 판정(`server-rs/crates/af-skill-bundle/src/registry.rs:181-194`, `server-rs/crates/af-skill-bundle/src/lock.rs:312-318`). Ed25519 서명 검증은 **계획, 미구현**이다(`ADR-0010`, §5 개정 기록).
 4. **권한·세션 격리 경계**: `providers/mod.rs:931-955`의 `isolation_binding_args`(`providers/claude.rs:37-45` `--disable-slash-commands`, `providers/codex.rs:38-80` `mcp_servers={}`·`--disable skill_search`·`--enable skip_host_skill_discovery`·`skills.config`), `ADR-0012` 권한 상한, `ADR-0016` 봇 격리, `session_runner.rs:7895-7985`의 외부 `sess.mcp_servers` 유출 차단 부정 시험. 이 격리 인자들은 Class B 보완이 아니므로 Unship 대상에 넣지 않는다.
 5. **작업 원장 액터 분리**: `ADR-0022 §1.7`의 `WorkItemActor::UserHost`(완료 확정·원문 제약 수정·종결 재개방)와 `WorkItemActor::AgentMcp`(비종결 상태 전용, 교차 세션·`user_confirmed`·`verified_done`·원문 덮어쓰기 차단) 분리 및 로컬 스코프 MCP `afdesk_work_items` 경계.
 6. **Class A/B 격리 스위치**: `ADR-0002 §2.3` 및 `AFDESK_B_OFF=1` 패스스루 경계.
@@ -157,3 +157,11 @@
 2. **`sh tools/lint-diff.sh --staged`**: 종료 코드 `0`, 위반 `0건`.
 3. **외부 경쟁 제품명 0건 (`ADR-0008`)**: 본 ADR 문서와 변경 diff 전체에서 외부 경쟁 제품명 매칭 `0건`(지원 프로바이더 `Claude`·`Codex`·`Antigravity`/`agy` 및 `ADR-0002 C-2` 코드 식별자 `LegacySubagentHarness::Cursor`·`cursor`만 허용).
 4. **주기적 Unship 추적**: 메이저 모델·CLI 업그레이드 또는 3~6개월 점검 시 §2.5 표의 각 Class B 항목에 대해 실측 발동률·바이트 절감량을 기록하고, 트리거 충족 항목은 단일 diff로 삭제한다.
+
+## 5. 개정 기록
+
+- **2026-12-11 ([#669](https://github.com/chonamdoo/agentflow-desk/issues/669) Q5)**: §2.1 표(3번 축)와 §2.2 3항의 "`skills.lock.json` 기반 Ed25519 서명·철회 검증"을 "계획, 미구현"으로 고쳤다.
+  - `reviewed_releases()`(`server-rs/crates/af-skill-bundle/src/registry.rs:181-194`)는 내장 락을 파싱하고 `verify_release_files`(`server-rs/crates/af-skill-bundle/src/lock.rs:312-318`)로 SHA-256 digest만 확인한다.
+  - `skills/skills.lock.json`에 `signature` 필드는 0건이다.
+  - Ed25519 서명 코드는 중앙 스킬 스토어(`server-rs/crates/af-skill-bundle/src/store/signing.rs:1-12`, `server-rs/crates/af-skills-mcp/src/admin.rs:6`)에만 있고, 내장 락·스테이징 경로에는 연결되지 않았다.
+  - 서명 검증을 이 경로에 붙이기 전까지 이 항목은 digest 무결성만 Class A로 본다. 문서는 지우지 않았다(#669 결정 3).
