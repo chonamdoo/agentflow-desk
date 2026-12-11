@@ -11,7 +11,7 @@ use super::{gallery_entries, sv};
 use crate::features::workflows::af_start_modal::{
     AfStartModalCallbacks, AfStartProviderChoice, AfStartTaskModal,
 };
-use crate::features::workflows::af_workflow_codec::AfWorkflowModelDefault;
+use crate::features::workflows::af_workflow_codec::{AfStepModelOverride, AfWorkflowModelDefault};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::model_picker::{PickerModelOption, PickerProvider};
 
@@ -20,10 +20,12 @@ const LONG_REFUSAL_ERR: &str = "https://ci.internal.example.com/projects/platfor
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(AfStartModal, SOURCES;
     "typical", Typical, typical, || sv(&["새 작업 시작", "기본 1단계", "Claude Sonnet 4.5", "시작하기"]), None;
-    "capability-hidden", Typical, capability_hidden, || sv(&["새 작업 시작", "기본 1단계", "Sonnet", "시작하기", "!id:af-review-preflight-banner", "!id:af-start-model-source-badge", "!text:최대", "!text:Haiku"]), None;
-    "review-enabled", Typical, review_enabled, || sv(&["새 작업 시작", "Sonnet", "최대", "Haiku", "시작하기", "id:af-review-preflight-banner", "id:af-start-model-source-badge"]), None;
+    "capability-hidden", Typical, capability_hidden, || sv(&["새 작업 시작", "기본 1단계", "Sonnet", "시작하기", "!id:af-review-preflight-banner", "!id:af-start-model-source-badge", "!text:최대", "!text:Haiku", "!text:기본 1단계 · Claude · Sonnet", "!text:1개 단계 개별 모델", "!text:이 실행에서 직접 변경됨"]), None;
+    "review-enabled", Typical, review_enabled, || sv(&["새 작업 시작", "Sonnet", "최대", "Haiku", "시작하기", "id:af-review-preflight-banner", "id:af-start-model-source-badge", "기본 1단계 · Claude · Sonnet", "1개 단계 개별 모델", "흐름 기본값 적용됨"]), None;
     "loading", Empty, loading, || sv(&["새 작업 시작", "기본 개발 흐름", "버그 수정"]), None;
-    "dense", Dense, dense, || sv(&["새 작업 시작", "Claude", "Claude Sonnet 4.5", "높음", "이 실행에서 직접 변경됨"]), None;
+    "loading-model-badge", Empty, loading_model_badge, || sv(&["새 작업 시작", "기본 개발 흐름 · Claude · Claude Sonnet 4.5", "버그 수정"]), None;
+    "loading-model-badge-hidden", Empty, loading_model_badge_hidden, || sv(&["새 작업 시작", "기본 개발 흐름", "버그 수정", "!text:기본 개발 흐름 · Claude · Claude Sonnet 4.5"]), None;
+    "dense", Dense, dense, || sv(&["새 작업 시작", "Claude", "Claude Sonnet 4.5", "높음", "이 실행에서 직접 변경됨", "custom-release (이 저장소) · Claude · Claude Sonnet 4.5"]), None;
     "blocked", Blocked, blocked, || sv(&["새 작업 시작", "실행 구성을 불러오지 못해 새 작업을 시작할 수 없습니다."]), None;
     "long-text", LongText, long_text, || sv(&["새 작업 시작", "작업을 시작하지 못했습니다. 연결 상태와 프로젝트 설정을 확인해 주세요.", LONG_REFUSAL_ERR]), None;
 );
@@ -113,6 +115,26 @@ fn sample_list(customs: Vec<AfCompositionItem>) -> AfCompositionListResponse {
     }
 }
 
+fn one_step_override() -> std::collections::HashMap<String, AfStepModelOverride> {
+    std::collections::HashMap::from([(
+        "work".to_string(),
+        AfStepModelOverride {
+            provider: Some("claude".into()),
+            model: Some("haiku".into()),
+            effort: Some("low".into()),
+        },
+    )])
+}
+
+fn flow_model_default() -> AfWorkflowModelDefault {
+    AfWorkflowModelDefault {
+        provider: Some("claude".into()),
+        model: Some("claude-sonnet-4-5".into()),
+        effort: Some("medium".into()),
+        steps: Default::default(),
+    }
+}
+
 fn typical(fx: &mut FixtureCx) -> GalleryView {
     modal_view(fx, "데모 저장소", |m| {
         m.state.apply_compositions(sample_list(Vec::new()));
@@ -161,7 +183,7 @@ fn capability_hidden(fx: &mut FixtureCx) -> GalleryView {
             provider: Some("claude".into()),
             model: Some("sonnet".into()),
             effort: Some("max".into()),
-            steps: Default::default(),
+            steps: one_step_override(),
         };
         m.state
             .sync_workflow_defaults([("core-stage1".into(), def)].into());
@@ -206,7 +228,7 @@ fn review_enabled(fx: &mut FixtureCx) -> GalleryView {
             provider: Some("claude".into()),
             model: Some("sonnet".into()),
             effort: Some("max".into()),
-            steps: Default::default(),
+            steps: one_step_override(),
         };
         m.state
             .sync_workflow_defaults([("core-stage1".into(), def)].into());
@@ -218,6 +240,22 @@ fn review_enabled(fx: &mut FixtureCx) -> GalleryView {
 fn loading(fx: &mut FixtureCx) -> GalleryView {
     modal_view(fx, "데모 저장소", |m| {
         m.state.loading_compositions = true;
+    })
+}
+
+fn loading_model_badge(fx: &mut FixtureCx) -> GalleryView {
+    modal_view(fx, "데모 저장소", |m| {
+        m.state
+            .sync_workflow_defaults([("core-stage1".into(), flow_model_default())].into());
+    })
+}
+
+fn loading_model_badge_hidden(fx: &mut FixtureCx) -> GalleryView {
+    modal_view(fx, "데모 저장소", |m| {
+        m.state
+            .set_capabilities(Some(super::adr35_section5_disabled_caps()));
+        m.state
+            .sync_workflow_defaults([("core-stage1".into(), flow_model_default())].into());
     })
 }
 

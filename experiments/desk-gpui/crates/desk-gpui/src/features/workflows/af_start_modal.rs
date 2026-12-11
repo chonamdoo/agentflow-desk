@@ -237,6 +237,7 @@ impl AfStartModalState {
                 &wire,
                 self.selected_model.as_deref(),
                 Some(current_effort),
+                self.effort_max_available(),
             );
             self.selected_effort =
                 if !self.effort_max_available() && clamped.as_deref() == Some("max") {
@@ -292,6 +293,7 @@ impl AfStartModalState {
                     &wire,
                     self.selected_model.as_deref(),
                     def.effort.as_deref(),
+                    self.effort_max_available(),
                 )
             } else {
                 None
@@ -425,6 +427,7 @@ impl AfStartModalState {
                 &wire,
                 self.selected_model.as_deref(),
                 Some(current_effort),
+                self.effort_max_available(),
             );
             self.selected_effort =
                 if !self.effort_max_available() && clamped.as_deref() == Some("max") {
@@ -453,6 +456,7 @@ impl AfStartModalState {
             &wire,
             self.selected_model.as_deref(),
             requested.as_deref(),
+            self.effort_max_available(),
         );
         self.selected_effort = if !self.effort_max_available() && clamped.as_deref() == Some("max")
         {

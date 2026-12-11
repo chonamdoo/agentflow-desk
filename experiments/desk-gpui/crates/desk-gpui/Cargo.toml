@@ -138,3 +138,7 @@ harness = false
 [[test]]
 name = "auth_required_real_server_journey"
 harness = false
+
+[[test]]
+name = "af_review_status_open_gate"
+harness = false

@@ -301,8 +301,10 @@ impl AfWorkflowModalState {
             &effective,
             self.model_default_model.as_deref(),
             self.model_default_effort.as_deref(),
+            self.effort_max_available(),
         );
         let default_prov = effective;
+        let allow_effort_max = self.effort_max_available();
         for ov in self.model_default_steps.values_mut() {
             if ov.model.is_some() && ov.effort.is_some() {
                 let step_prov = ov.provider.as_deref().unwrap_or(&default_prov);
@@ -312,6 +314,7 @@ impl AfWorkflowModalState {
                     step_prov,
                     ov.model.as_deref(),
                     ov.effort.as_deref(),
+                    allow_effort_max,
                 );
             }
         }
@@ -387,6 +390,7 @@ impl AfWorkflowModalState {
                 &eff_provider,
                 self.model_default_model.as_deref(),
                 def.effort.as_deref(),
+                self.effort_max_available(),
             );
         } else {
             self.model_default_provider = None;
@@ -533,6 +537,7 @@ impl AfWorkflowModalState {
             self.mark_model_default_edited();
             return;
         }
+        let allow_effort_max = self.effort_max_available();
         let entry = self.model_default_steps.entry(clean_step).or_default();
         if entry.provider.is_none() {
             entry.provider = Some(eff_provider.clone());
@@ -544,6 +549,7 @@ impl AfWorkflowModalState {
             entry.provider.as_deref().unwrap_or(&eff_provider),
             entry.model.as_deref(),
             entry.effort.as_deref(),
+            allow_effort_max,
         );
         self.mark_model_default_edited();
     }
@@ -569,6 +575,7 @@ impl AfWorkflowModalState {
             &eff_provider,
             Some(&model_id),
             effort.as_deref(),
+            self.effort_max_available(),
         );
         let entry = self.model_default_steps.entry(clean_step).or_default();
         if entry.provider.is_none() {
@@ -678,6 +685,7 @@ impl AfWorkflowModalState {
                 &eff_provider,
                 self.model_default_model.as_deref(),
                 self.model_default_effort.as_deref(),
+                self.effort_max_available(),
             );
         }
         self.mark_model_default_edited();
@@ -697,6 +705,7 @@ impl AfWorkflowModalState {
                 &eff_provider,
                 self.model_default_model.as_deref(),
                 effort.as_deref(),
+                self.effort_max_available(),
             );
         }
         self.mark_model_default_edited();
@@ -1002,6 +1011,7 @@ impl AfWorkflowModalState {
                 &eff_provider,
                 self.model_default_model.as_deref(),
                 def.effort.as_deref(),
+                self.effort_max_available(),
             );
             self.mark_model_default_edited();
         } else {

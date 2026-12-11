@@ -7,10 +7,10 @@ pub(crate) use desk_app_bin::{
     CenterMode, ConfirmedSessionModelPatch, DeskApp, EmptyProjectSessionFallback,
     PendingDeleteConfirm, ProjectOverview, ProjectSelectionTarget, ProjectTaskItem,
     SessionModelMeta, add_account_modal, add_bot_modal, add_project_modal, agent_config_pane,
-    apply_session_model_patch_confirmed, apply_session_model_patch_failed,
-    apply_turn_failure_auth_expiry, automations_pane, backend, banners, bench, bot_avatars,
-    bot_genui_skills_view, bot_import_views, bots_pane, build_delete_confirm_copy,
-    build_sidebar_project_items, channels_ops_view, clear_recovered_provider_accounts_auth_expiry,
+    apply_probed_account_recovery, apply_session_model_patch_confirmed,
+    apply_session_model_patch_failed, apply_turn_failure_auth_expiry, automations_pane, backend,
+    banners, bench, bot_avatars, bot_genui_skills_view, bot_import_views, bots_pane,
+    build_delete_confirm_copy, build_sidebar_project_items, channels_ops_view,
     clear_recovered_provider_auth_expiry, cli, composer, connect_wizard_modal, connections_pane,
     diff_pane, evidence_decision_card, factory_incidents_pane, failover_toast, features,
     genui_view, global_search_modal, health_studio, home_start_fresh_button_label, icons, ime,
@@ -485,6 +485,8 @@ fn verify_desk_app_auth_required_wiring(
     }
 
     app.update(cx, |a, cx| {
+        a.provider_accounts_state
+            .mark_provider_auth_expired("codex");
         a.handle_backend_msg(
             BackendMsg::ProviderAccountProbeStarted(gen0, 0, "acct-claude".to_string()),
             &session_slot,
@@ -496,7 +498,7 @@ fn verify_desk_app_auth_required_wiring(
             cx,
         );
         a.handle_backend_msg(
-            BackendMsg::ProviderAccountsLoaded(gen0, 0, Ok(accounts_response)),
+            BackendMsg::ProviderAccountsLoaded(gen0, 0, Ok(accounts_response.clone())),
             &session_slot,
             cx,
         );
@@ -507,6 +509,16 @@ fn verify_desk_app_auth_required_wiring(
                 .to_string(),
         );
     }
+    if !needs_login_of(cx, "codex")? {
+        return Err(
+            "probing acct-claude must not clear the unprobed codex expiry even though codex is Ready"
+                .to_string(),
+        );
+    }
+    app.update(cx, |a, _| {
+        a.provider_accounts_state
+            .clear_provider_auth_expired("codex");
+    });
 
     let thread_gen = app.read(cx).thread_gen.load(Ordering::Relaxed);
     app.update(cx, |a, cx| {
@@ -629,7 +641,7 @@ fn verify_desk_app_auth_required_wiring(
     };
     app.update(cx, |a, cx| {
         a.handle_backend_msg(
-            BackendMsg::SetupStatusLoaded(gen0, 0, Ok(setup_ok)),
+            BackendMsg::SetupStatusLoaded(gen0, 0, Ok(setup_ok.clone())),
             &session_slot,
             cx,
         );
@@ -640,10 +652,226 @@ fn verify_desk_app_auth_required_wiring(
         );
     }
 
+    let recovered_sid = "sess-auto-before-recovery".to_string();
+    app.update(cx, |a, cx| {
+        a.sessions_meta.insert(
+            recovered_sid.clone(),
+            SessionModelMeta {
+                role: "orchestrator".to_string(),
+                provider: String::new(),
+                model: None,
+                effort: None,
+                account_id: None,
+                project_id: None,
+                cwd: "/tmp".to_string(),
+                branch: None,
+                worktree_path: None,
+                status: "starting".to_string(),
+            },
+        );
+        a.handle_backend_msg(
+            BackendMsg::SessionTurnFailed {
+                connection: gen0,
+                session_id: recovered_sid.clone(),
+                error_code: Some("auth_required".to_string()),
+            },
+            &session_slot,
+            cx,
+        );
+        a.handle_backend_msg(
+            BackendMsg::ProviderAccountProbeStarted(gen0, 0, "acct-claude".to_string()),
+            &session_slot,
+            cx,
+        );
+        a.handle_backend_msg(
+            BackendMsg::ProviderAccountActionResult(gen0, 0, Ok(())),
+            &session_slot,
+            cx,
+        );
+        a.handle_backend_msg(
+            BackendMsg::ProviderAccountsLoaded(gen0, 0, Ok(accounts_response.clone())),
+            &session_slot,
+            cx,
+        );
+        a.active_session_id = Some(recovered_sid.clone());
+        a.handle_backend_msg(
+            BackendMsg::ThreadLoaded {
+                session_id: recovered_sid.clone(),
+                generation: thread_gen,
+                result: Ok(ThreadLoadedPayload {
+                    title: "Recovered Auto Session".to_string(),
+                    status: "idle".to_string(),
+                    provider: "claude".to_string(),
+                    items: Vec::new(),
+                    item_thread_ids: HashMap::new(),
+                    raw_item_count: 0,
+                    work_items: Vec::new(),
+                    seq: 3,
+                    archived: false,
+                    project_archived: false,
+                    project_id: None,
+                    last_user_prompt: None,
+                }),
+            },
+            &session_slot,
+            cx,
+        );
+    });
+    if needs_login_of(cx, "claude")? {
+        return Err(
+            "pending unresolved auth_required from before a successful probe recovery must not re-mark claude"
+                .to_string(),
+        );
+    }
+
+    let codex_sid = "sess-auto-codex-across-claude-recovery".to_string();
+    app.update(cx, |a, cx| {
+        a.sessions_meta
+            .insert(codex_sid.clone(), unresolved_session_meta());
+        a.handle_backend_msg(
+            BackendMsg::SessionTurnFailed {
+                connection: gen0,
+                session_id: codex_sid.clone(),
+                error_code: Some("auth_required".to_string()),
+            },
+            &session_slot,
+            cx,
+        );
+        a.handle_backend_msg(
+            BackendMsg::ProviderAccountProbeStarted(gen0, 0, "acct-claude".to_string()),
+            &session_slot,
+            cx,
+        );
+        a.handle_backend_msg(
+            BackendMsg::ProviderAccountActionResult(gen0, 0, Ok(())),
+            &session_slot,
+            cx,
+        );
+        a.handle_backend_msg(
+            BackendMsg::ProviderAccountsLoaded(gen0, 0, Ok(accounts_response.clone())),
+            &session_slot,
+            cx,
+        );
+        a.active_session_id = Some(codex_sid.clone());
+        a.handle_backend_msg(
+            resolved_thread_loaded(&codex_sid, thread_gen, "codex", 4),
+            &session_slot,
+            cx,
+        );
+    });
+    if !needs_login_of(cx, "codex")? {
+        return Err(
+            "claude probe recovery must not erase an unresolved pending auth_required that later resolves to codex"
+                .to_string(),
+        );
+    }
+    if needs_login_of(cx, "claude")? {
+        return Err("codex pending resolution must not mark claude".to_string());
+    }
+    app.update(cx, |a, _| {
+        a.provider_accounts_state
+            .clear_provider_auth_expired("codex");
+    });
+
+    let setup_claude_sid = "sess-auto-claude-before-setup-recovery".to_string();
+    let setup_codex_sid = "sess-auto-codex-before-setup-recovery".to_string();
+    app.update(cx, |a, cx| {
+        for sid in [&setup_claude_sid, &setup_codex_sid] {
+            a.sessions_meta
+                .insert(sid.clone(), unresolved_session_meta());
+            a.handle_backend_msg(
+                BackendMsg::SessionTurnFailed {
+                    connection: gen0,
+                    session_id: sid.clone(),
+                    error_code: Some("auth_required".to_string()),
+                },
+                &session_slot,
+                cx,
+            );
+        }
+        a.handle_backend_msg(
+            BackendMsg::SetupStatusLoaded(gen0, 0, Ok(setup_ok.clone())),
+            &session_slot,
+            cx,
+        );
+        a.active_session_id = Some(setup_claude_sid.clone());
+        a.handle_backend_msg(
+            resolved_thread_loaded(&setup_claude_sid, thread_gen, "claude", 5),
+            &session_slot,
+            cx,
+        );
+    });
+    if needs_login_of(cx, "claude")? {
+        return Err(
+            "pending auth_required resolved to claude after SetupStatusLoaded claude recovery must not re-mark claude"
+                .to_string(),
+        );
+    }
+    app.update(cx, |a, cx| {
+        a.active_session_id = Some(setup_codex_sid.clone());
+        a.handle_backend_msg(
+            resolved_thread_loaded(&setup_codex_sid, thread_gen, "codex", 6),
+            &session_slot,
+            cx,
+        );
+    });
+    if !needs_login_of(cx, "codex")? {
+        return Err(
+            "SetupStatusLoaded claude recovery must not erase pending auth_required that resolves to codex"
+                .to_string(),
+        );
+    }
+    if needs_login_of(cx, "claude")? {
+        return Err(
+            "codex pending resolution after setup recovery must not mark claude".to_string(),
+        );
+    }
+
     println!(
-        "auth_required_real_server_journey: PASSED (real /ws auth_required -> DeskApp claude needs_login=true codex=false, stale epoch ignored, ProbeAccount+ProviderAccountsLoaded recovery, historical ThreadLoaded non-replay, auto-session deferred resolution, SetupStatusLoaded recovery)"
+        "auth_required_real_server_journey: PASSED (real /ws auth_required -> DeskApp claude needs_login=true codex=false, stale epoch ignored, ProbeAccount+ProviderAccountsLoaded recovery, historical ThreadLoaded non-replay, auto-session deferred resolution, SetupStatusLoaded recovery, probe recovery scoped to probed provider, pending recovery scoped per provider for probe and SetupStatusLoaded)"
     );
     Ok(())
+}
+
+fn unresolved_session_meta() -> SessionModelMeta {
+    SessionModelMeta {
+        role: "orchestrator".to_string(),
+        provider: String::new(),
+        model: None,
+        effort: None,
+        account_id: None,
+        project_id: None,
+        cwd: "/tmp".to_string(),
+        branch: None,
+        worktree_path: None,
+        status: "starting".to_string(),
+    }
+}
+
+fn resolved_thread_loaded(
+    session_id: &str,
+    generation: u64,
+    provider: &str,
+    seq: u64,
+) -> BackendMsg {
+    BackendMsg::ThreadLoaded {
+        session_id: session_id.to_string(),
+        generation,
+        result: Ok(ThreadLoadedPayload {
+            title: "Resolved Auto Session".to_string(),
+            status: "idle".to_string(),
+            provider: provider.to_string(),
+            items: Vec::new(),
+            item_thread_ids: HashMap::new(),
+            raw_item_count: 0,
+            work_items: Vec::new(),
+            seq,
+            archived: false,
+            project_archived: false,
+            project_id: None,
+            last_user_prompt: None,
+        }),
+    }
 }
 
 struct JourneyProbeRoot {
