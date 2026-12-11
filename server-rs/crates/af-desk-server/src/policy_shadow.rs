@@ -2174,13 +2174,16 @@ impl StopEnforceError {
                         skip_csp,
                     )
                 }
-                other => crate::routes_wave0::json_error_opts(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "database_error",
-                    &other.to_string(),
-                    csp_host,
-                    skip_csp,
-                ),
+                other => {
+                    log_stop_state_unavailable(&other);
+                    crate::routes_wave0::json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "database_error",
+                        STOP_STATE_UNAVAILABLE_MESSAGE,
+                        csp_host,
+                        skip_csp,
+                    )
+                }
             },
         }
     }
@@ -2196,10 +2199,17 @@ impl StopEnforceError {
         match self {
             Self::Denied(reason) => stop_deny_message(*reason).to_string(),
             Self::StateUnavailable(err) => {
-                format!("Stop policy state unavailable: {err}")
+                log_stop_state_unavailable(err);
+                STOP_STATE_UNAVAILABLE_MESSAGE.to_string()
             }
         }
     }
+}
+
+pub const STOP_STATE_UNAVAILABLE_MESSAGE: &str = "Stop policy state unavailable.";
+
+pub fn log_stop_state_unavailable(err: &DbError) {
+    eprintln!("policy_shadow: stop policy state unavailable: {err}");
 }
 
 pub fn enforce_stop_run_db_result(
@@ -2517,6 +2527,25 @@ mod tests {
         assert_ne!(err.code("internal_error"), "estop_active");
         let resp = err.http_response(None, true);
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn stop_state_unavailable_hides_raw_db_error_from_clients() {
+        let raw = "sqlite error: disk I/O error at /private/agentflow.db";
+        let err = enforce_stop_run_db_result(Err(DbError::Io(std::io::Error::other(raw))))
+            .expect_err("must fail closed");
+        assert_eq!(err.message(), STOP_STATE_UNAVAILABLE_MESSAGE);
+        assert!(!err.message().contains("agentflow.db"));
+        let resp = err.http_response(None, true);
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .expect("collect body")
+            .to_bytes();
+        let parsed: Value = serde_json::from_slice(&body).expect("json body");
+        assert_eq!(parsed["error"]["code"], "database_error");
+        assert_eq!(parsed["error"]["message"], STOP_STATE_UNAVAILABLE_MESSAGE);
+        assert!(!String::from_utf8_lossy(&body).contains("agentflow.db"));
     }
 
     #[test]

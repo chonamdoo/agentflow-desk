@@ -2514,6 +2514,10 @@ async fn resubmit_is_blocked_when_estop_was_raised_and_cleared_after_persist() {
 
     assert_eq!(failed.status, "FAILED", "{failed:?}");
     assert_eq!(reason_code(&failed), "estop_active");
+    assert_eq!(
+        failed.receipt_json.as_ref().expect("receipt")["reason"],
+        "긴급 중지(E-STOP) 상태 또는 이력 때문에 af start를 부르지 않았습니다."
+    );
     assert!(
         read_lines(&rig.start_log).is_empty(),
         "af start must not be called after an estop epoch change"

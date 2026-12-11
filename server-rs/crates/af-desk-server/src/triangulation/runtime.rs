@@ -214,8 +214,10 @@ impl SecondVoteRunner for HostSecondVoteRunner {
                     ));
                 }
                 Err(err) => {
+                    crate::policy_shadow::log_stop_state_unavailable(&err);
                     return Err(format!(
-                        "internal_error: Stop policy state unavailable: {err}"
+                        "internal_error: {}",
+                        crate::policy_shadow::STOP_STATE_UNAVAILABLE_MESSAGE
                     ));
                 }
             };

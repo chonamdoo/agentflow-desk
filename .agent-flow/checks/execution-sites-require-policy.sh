@@ -82,12 +82,21 @@ gate_tokens = (
 
 cfg_test_re = re.compile(r"#\s*\[\s*cfg\s*\(\s*(?:test|all\s*\(\s*test\b[^\]]*)\)\s*\]")
 fn_re = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)")
-discard_stmt_re = re.compile(
-    r"(?:^|[;{}])\s*(?:let\s+_[A-Za-z0-9_]*\s*=|drop\s*\()\s*[^;{}]*$"
+discard_head = (
+    r"(?:let\s+_[A-Za-z0-9_]*\s*(?::[^=;{}]*)?="
+    r"|(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*drop\s*\()"
 )
+discard_stmt_re = re.compile(r"(?:^|[;{}])\s*" + discard_head + r"\s*[^;{}]*$")
+discard_run_db_brace_re = re.compile(
+    r"(?:^|[;{}])\s*" + discard_head + r"[^;{}]*\brun_db\s*\([^;{}]*$"
+)
+discard_run_db_paren_re = re.compile(
+    r"(?:^|[;{}])\s*" + discard_head + r"[^;{}]*\brun_db\s*$"
+)
+swallow_suffix_re = re.compile(r"^\s*(?:\.\s*await\b)?\s*\.\s*unwrap_or_default\s*\(\s*\)")
 bare_path_prefix_re = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*::|[A-Za-z_][A-Za-z0-9_]*\.)*$")
 discard_suffix_re = re.compile(
-    r"^\s*(?:\.\s*await\b)?\s*(?:\.\s*(?:ok|err|is_ok|is_err)\s*\(\s*\))?\s*;"
+    r"^\s*(?:\.\s*await\b)?\s*(?:\.\s*(?:ok|err|is_ok|is_err|unwrap_or_default)\s*\(\s*\))?\s*;"
 )
 
 
@@ -272,6 +281,8 @@ def is_discarded_gate(body, rel_pos):
     open_paren = body.find("(", rel_pos)
     if open_paren >= 0 and is_bare_stmt_discarded(body, rel_pos, open_paren):
         return True
+    if open_paren >= 0 and swallow_suffix_re.match(body[match_paren(body, open_paren):]):
+        return True
     idx = len(prefix) - 1
     brace_depth = 0
     paren_depth = 0
@@ -282,10 +293,7 @@ def is_discarded_gate(body, rel_pos):
         elif ch == "{":
             if brace_depth == 0:
                 before_brace = prefix[:idx]
-                if re.search(
-                    r"(?:^|[;{}])\s*(?:let\s+_[A-Za-z0-9_]*\s*=|drop\s*\()[^;{}]*\brun_db\s*\([^;{}]*$",
-                    before_brace,
-                ):
+                if discard_run_db_brace_re.search(before_brace):
                     return True
                 m_run = re.search(r"\brun_db\s*\([^;{}]*$", before_brace)
                 if m_run:
@@ -299,10 +307,7 @@ def is_discarded_gate(body, rel_pos):
         elif ch == "(":
             if paren_depth == 0:
                 before_paren = prefix[:idx]
-                if re.search(
-                    r"(?:^|[;{}])\s*(?:let\s+_[A-Za-z0-9_]*\s*=|drop\s*\()[^;{}]*\brun_db\s*$",
-                    before_paren,
-                ):
+                if discard_run_db_paren_re.search(before_paren):
                     return True
                 m_run = re.search(r"\brun_db\s*$", before_paren)
                 if m_run and is_bare_stmt_discarded(body, m_run.start(), idx):

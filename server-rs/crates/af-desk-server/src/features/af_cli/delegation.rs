@@ -810,6 +810,34 @@ async fn resolve_delegation_autonomy_preset(
     }
 }
 
+fn stop_block_cause(
+    err: &crate::policy_shadow::StopEnforceError,
+    estop_cause: &'static str,
+) -> &'static str {
+    use crate::policy_shadow::StopEnforceError;
+    use af_protocol::policy::PolicyDenyReason;
+    match err {
+        StopEnforceError::Denied(PolicyDenyReason::EstopActive) => estop_cause,
+        StopEnforceError::Denied(PolicyDenyReason::HostBootHold) => {
+            "호스트가 부팅 보류(boot-hold) 상태라"
+        }
+        StopEnforceError::Denied(PolicyDenyReason::ScopePaused) => "실행 범위가 일시정지되어",
+        StopEnforceError::Denied(PolicyDenyReason::ProjectPaused) => {
+            "프로젝트 실행 범위가 일시정지되어"
+        }
+        StopEnforceError::Denied(PolicyDenyReason::ProviderDisabled) => "프로바이더가 꺼져 있어",
+        StopEnforceError::Denied(PolicyDenyReason::ModelNotAllowed) => "허용 목록에 없는 모델이라",
+        StopEnforceError::Denied(PolicyDenyReason::AccountUnavailable) => {
+            "사용할 수 있는 계정이 없어"
+        }
+        StopEnforceError::Denied(PolicyDenyReason::ProtectedPath) => "대상 경로가 보호 경로라",
+        StopEnforceError::StateUnavailable(db_err) => {
+            crate::policy_shadow::log_stop_state_unavailable(db_err);
+            "정지 상태를 확인하지 못해"
+        }
+    }
+}
+
 pub async fn start_af_delegation(
     db: &Arc<DeskDb>,
     realtime: &Arc<Batch4State>,
@@ -832,7 +860,10 @@ pub async fn start_af_delegation(
     if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(start_stop_check) {
         return AfDelegationOutcome::FallbackPrefill {
             fallback_reason_code: stop_err.code("estop_state_unavailable"),
-            reason: stop_err.message(),
+            reason: format!(
+                "{} 코딩 위임을 시작할 수 없습니다.",
+                stop_block_cause(&stop_err, "긴급 중지(E-STOP)가 활성화되어")
+            ),
             tainted: params.taint,
             prefill,
         };
@@ -1210,7 +1241,10 @@ async fn submit_persisted_delegation(
     .await;
     if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(deleg_stop_check) {
         let code = not_called(stop_err.code("estop_state_unavailable"));
-        let reason_text = not_called_reason(code, &stop_err.message());
+        let reason_text = not_called_reason(
+            code,
+            stop_block_cause(&stop_err, "긴급 중지(E-STOP) 상태 또는 이력 때문에"),
+        );
         let upd = fail_pending(code, reason_text.clone());
         return fail_delegation(db, realtime, upd, code, reason_text, taint, prefill).await;
     }
@@ -1254,7 +1288,10 @@ async fn submit_persisted_delegation(
     .await;
     if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(deleg_stop_check) {
         let code = not_called(stop_err.code("estop_state_unavailable"));
-        let reason_text = not_called_reason(code, &stop_err.message());
+        let reason_text = not_called_reason(
+            code,
+            stop_block_cause(&stop_err, "긴급 중지(E-STOP) 상태 또는 이력 때문에"),
+        );
         let upd = fail_pending(code, reason_text.clone());
         return fail_delegation(db, realtime, upd, code, reason_text, taint, prefill).await;
     }
@@ -2620,6 +2657,35 @@ async fn finalize_delegation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_block_cause_keeps_korean_estop_wording_and_hides_db_errors() {
+        use crate::policy_shadow::StopEnforceError;
+        use af_protocol::policy::PolicyDenyReason;
+        let estop = StopEnforceError::Denied(PolicyDenyReason::EstopActive);
+        assert_eq!(
+            format!(
+                "{} 코딩 위임을 시작할 수 없습니다.",
+                stop_block_cause(&estop, "긴급 중지(E-STOP)가 활성화되어")
+            ),
+            "긴급 중지(E-STOP)가 활성화되어 코딩 위임을 시작할 수 없습니다."
+        );
+        assert_eq!(
+            stop_block_cause(&estop, "긴급 중지(E-STOP) 상태 또는 이력 때문에"),
+            "긴급 중지(E-STOP) 상태 또는 이력 때문에"
+        );
+        let boot = StopEnforceError::Denied(PolicyDenyReason::HostBootHold);
+        assert_eq!(
+            stop_block_cause(&boot, "긴급 중지(E-STOP)가 활성화되어"),
+            "호스트가 부팅 보류(boot-hold) 상태라"
+        );
+        let unavailable = StopEnforceError::StateUnavailable(af_desk_db::DbError::Io(
+            std::io::Error::other("sqlite error: disk I/O error at /private/agentflow.db"),
+        ));
+        let cause = stop_block_cause(&unavailable, "긴급 중지(E-STOP)가 활성화되어");
+        assert_eq!(cause, "정지 상태를 확인하지 못해");
+        assert!(!cause.contains("agentflow.db"));
+    }
 
     fn matches_core_origin_grammar(origin: &str) -> bool {
         let Some((prefix, rest)) = origin.split_once(':') else {

@@ -14,6 +14,7 @@ experiments/desk-gpui/crates/desk-protocol/tests/routine_dry_run_server_e2e.rs
 experiments/desk-gpui/crates/desk-protocol/tests/think_session_real_server_e2e.rs
 server-rs/crates/af-arch-lint/tests/agy_terms_rules_matrix.rs
 server-rs/crates/af-arch-lint/tests/arch_lint.rs
+server-rs/crates/af-arch-lint/tests/execution_sites_policy_matrix.rs
 server-rs/crates/af-arch-lint/tests/routing_boundary.rs
 server-rs/crates/af-arch-lint/tests/rust_module_graph_adapter.rs
 server-rs/crates/af-arch-lint/tests/secret_prefix_ssot_matrix.rs
