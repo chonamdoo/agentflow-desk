@@ -484,6 +484,9 @@ run_stage_10() {
   fi
 
   local -a feature_map_args=(--repo-root "$REPO_ROOT" --ledger-mode warn)
+  if [ -n "$BASE_REF" ]; then
+    feature_map_args+=(--base "$BASE_REF")
+  fi
   if [ -n "$feature_map_report" ]; then
     feature_map_args+=(--completion-report "$feature_map_report")
   fi

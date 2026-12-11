@@ -272,14 +272,15 @@ fn extract_quoted_after(
     out
 }
 
+pub(crate) fn web_testids_in_text(text: &str) -> Vec<String> {
+    extract_quoted_after(text, "data-testid=", false, "", false, is_selector_byte)
+}
+
 pub fn collect_web_testids(repo_root: &Path) -> BTreeSet<String> {
     let web_root = repo_root.join("app").join("apps").join("web").join("src");
     let mut found = BTreeSet::new();
     for path in walk_files_with_extension(&web_root, "tsx") {
-        let text = read_text_lossy(&path);
-        for val in extract_quoted_after(&text, "data-testid=", false, "", false, is_selector_byte) {
-            found.insert(val);
-        }
+        found.extend(web_testids_in_text(&read_text_lossy(&path)));
     }
     found
 }

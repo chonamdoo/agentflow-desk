@@ -134,7 +134,7 @@ fn feature_map_cli_passes_main_bundle_json_and_self_test() {
     let self_test_stdout = String::from_utf8_lossy(&self_test.stdout);
     assert!(self_test_stdout.contains("7/7 disable-to-fail drift probes"));
     assert!(
-        self_test_stdout.contains("8/8 web-control probes"),
+        self_test_stdout.contains("9/9 web-control probes"),
         "{self_test_stdout}"
     );
 
@@ -193,14 +193,14 @@ fn reverse_check_rejects_new_unmapped_action_until_feature_map_cites_it() {
 }
 
 #[test]
-fn reverse_check_rejects_baseline_growth_and_unshrunk_entries() {
+fn reverse_check_rejects_ghost_and_unshrunk_baseline_entries() {
     let fx = Fixture::new("", "", "probe-legacy-action\nprobe-zz-ghost\n");
-    let grown = fx.run(&[]);
-    assert_eq!(grown.status.code(), Some(1));
+    let ghost = fx.run(&[]);
+    assert_eq!(ghost.status.code(), Some(1));
     assert!(
-        stderr_of(&grown).contains("stale baseline entry `probe-zz-ghost`"),
+        stderr_of(&ghost).contains("stale baseline entry `probe-zz-ghost`"),
         "{}",
-        stderr_of(&grown)
+        stderr_of(&ghost)
     );
 
     fx.rewrite("", "`testid:probe-legacy-action`\n", CLEAN_BASELINE);

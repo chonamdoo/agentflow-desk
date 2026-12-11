@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::feature_map::{
     ScopedTempDir, collect_web_testids, is_ident_byte, is_selector_byte, read_text_lossy,
-    skip_ascii_ws, verify_feature_map, walk_files_with_extension,
+    skip_ascii_ws, verify_feature_map, walk_files_with_extension, web_testids_in_text,
 };
 
 pub const WEB_CONTROLS_BASELINE: &str = "tools/feature-map-unmapped-web-controls-pending.txt";
@@ -300,20 +300,33 @@ pub struct WebTestidClassification {
 pub fn classify_web_testids(repo_root: &Path) -> WebTestidClassification {
     let all = collect_web_testids(repo_root);
     let mut located: BTreeMap<String, Option<ActionRule>> = BTreeMap::new();
+    let mut partially_parsed: BTreeSet<String> = BTreeSet::new();
     for path in walk_files_with_extension(&repo_root.join(WEB_SOURCE_ROOT), "tsx") {
-        for tag in scan_jsx_opening_tags(&read_text_lossy(&path)) {
+        let text = read_text_lossy(&path);
+        let mut raw_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for testid in web_testids_in_text(&text) {
+            *raw_counts.entry(testid).or_insert(0) += 1;
+        }
+        let mut parsed_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for tag in scan_jsx_opening_tags(&text) {
             let Some(testid) = tag.testid() else {
                 continue;
             };
             if !all.contains(testid) {
                 continue;
             }
+            *parsed_counts.entry(testid.to_string()).or_insert(0) += 1;
             let rule = classify_tag(&tag);
             let slot = located.entry(testid.to_string()).or_insert(None);
             *slot = match (*slot, rule) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
+        }
+        for (testid, raw) in raw_counts {
+            if parsed_counts.get(&testid).copied().unwrap_or(0) < raw {
+                partially_parsed.insert(testid);
+            }
         }
     }
     let mut action = BTreeMap::new();
@@ -322,8 +335,8 @@ pub fn classify_web_testids(repo_root: &Path) -> WebTestidClassification {
             Some(Some(rule)) => {
                 action.insert(testid.clone(), *rule);
             }
-            Some(None) => {}
-            None => {
+            Some(None) if !partially_parsed.contains(testid) => {}
+            _ => {
                 action.insert(testid.clone(), ActionRule::Unlocated);
             }
         }
@@ -535,7 +548,7 @@ const WEB_CONTROL_FIXTURE_SOURCE: &str = r#"export function Probe() {
 const WEB_CONTROL_FIXTURE_MAP: &str =
     "`testid:probe-mapped-action` `gpui-id:probe-gpui` `ios-id:probe-ios` `api:/api/probe`\n";
 
-const WEB_CONTROL_PROBES: [WebControlProbe; 8] = [
+const WEB_CONTROL_PROBES: [WebControlProbe; 9] = [
     WebControlProbe {
         name: "clean-fixture",
         extra_source: "",
@@ -564,7 +577,7 @@ const WEB_CONTROL_PROBES: [WebControlProbe; 8] = [
         expect_stale: &[],
     },
     WebControlProbe {
-        name: "baseline-grows",
+        name: "baseline-ghost-entry",
         extra_source: "",
         extra_map: "",
         baseline: "probe-legacy-action\nprobe-zz-ghost\n",
@@ -606,6 +619,15 @@ const WEB_CONTROL_PROBES: [WebControlProbe; 8] = [
         baseline: "probe-legacy-action\n",
         expect_ok: false,
         expect_new: &["probe-handler"],
+        expect_stale: &[],
+    },
+    WebControlProbe {
+        name: "partially-parsed-occurrences",
+        extra_source: "export const P = () => <div data-testid=\"probe-partial\" />;\nexport const Q = () => <button data-testid=\"probe-partial\" onClick={go} #x />;\n",
+        extra_map: "",
+        baseline: "probe-legacy-action\n",
+        expect_ok: false,
+        expect_new: &["probe-partial"],
         expect_stale: &[],
     },
 ];
