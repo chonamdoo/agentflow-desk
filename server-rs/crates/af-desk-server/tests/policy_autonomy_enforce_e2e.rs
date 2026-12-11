@@ -2503,3 +2503,87 @@ async fn issue_676_codex_interactive_supervised_enforces_readonly_never_approval
 
     fx.shutdown().await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn mobile_binding_switch_route_narrows_the_bot_like_the_patch_route() {
+    let fx = AutonomyPolicyFx::start().await;
+    let mobile_token = fx.pair_mobile_standard().await;
+
+    for binding_id in ["bind-pr7-a", "bind-pr7-b"] {
+        let (st, res) = fx
+            .req(
+                Method::PUT,
+                &format!("/api/bots/provider-bindings/{binding_id}"),
+                Some(json!({ "harness": "codex", "model": "gpt-5", "authMode": "host_cli_login" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{res}");
+    }
+    let (st, created) = fx
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "bot-pr7-bind",
+                "slug": "bot-pr7-bind",
+                "displayName": "PR7 Binding Bot",
+                "role": "developer",
+                "agentHarness": "codex",
+                "bindingId": "bind-pr7-a",
+                "writeMode": "workspace_write",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+
+    let (st, owner_before) = fx
+        .req(
+            Method::POST,
+            "/api/bots/bot-pr7-bind/messages",
+            Some(json!({ "content": "PR7_BINDING_OWNER_BEFORE" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{owner_before}");
+    let mid = owner_before["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("owner before mid");
+    fx.wait_bot_message("bot-pr7-bind", mid).await;
+    let before_line = fx.invocation_lines().pop().expect("owner before line");
+    assert!(
+        before_line.contains("sandbox_mode=\"workspace-write\""),
+        "baseline: owner bot turn keeps workspace-write: {before_line}"
+    );
+
+    let (st, switched) = fx
+        .req_with_token(
+            Method::PUT,
+            "/api/bots/bot-pr7-bind/binding",
+            Some(json!({ "bindingId": "bind-pr7-b", "expectedBindingGeneration": 1 })),
+            &mobile_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{switched}");
+    assert_eq!(switched["bot"]["bindingId"], "bind-pr7-b");
+
+    let (st, owner_after) = fx
+        .req(
+            Method::POST,
+            "/api/bots/bot-pr7-bind/messages",
+            Some(json!({ "content": "PR7_BINDING_OWNER_AFTER" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{owner_after}");
+    let mid = owner_after["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("owner after mid");
+    fx.wait_bot_message("bot-pr7-bind", mid).await;
+    let after_line = fx.invocation_lines().pop().expect("owner after line");
+    assert!(
+        after_line.contains("--sandbox read-only")
+            && !after_line.contains("sandbox_mode=\"workspace-write\"")
+            && !after_line.contains("--dangerously-bypass-approvals-and-sandbox"),
+        "a mobile binding switch must narrow later owner turns to read-only like a mobile PATCH: {after_line}"
+    );
+
+    fx.shutdown().await;
+}

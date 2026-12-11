@@ -486,6 +486,19 @@ async fn checkpoints_restore_handoff_and_review_real_server_journey() {
     assert_eq!(handoff_sess["forkedFrom"]["kind"], "handoff");
     assert_eq!(handoff_sess["forkedFrom"]["sessionId"], sid);
     assert_eq!(handoff_sess["forkedFrom"]["checkpoint"], 3);
+    let handoff_prov = harness
+        .server()
+        .state()
+        .db
+        .as_ref()
+        .expect("server db")
+        .get_policy_flag(&format!("last_turn_prov:{handoff_id}"))
+        .expect("read handoff provenance");
+    assert_eq!(
+        handoff_prov.as_deref(),
+        Some("owner:1"),
+        "a derived session records the provenance of its first turn"
+    );
     let wt_path = PathBuf::from(
         handoff_sess["worktreePath"]
             .as_str()
