@@ -7,7 +7,7 @@ let server: E2eServer;
 let fakeBin = "";
 let loginLog = "";
 
-function writeLoggedOutClaude(bin: string, log: string): string {
+function writeRejectedClaude(bin: string, log: string): string {
   mkdirSync(bin, { recursive: true });
   const path = join(bin, "claude");
   writeFileSync(
@@ -19,7 +19,7 @@ function writeLoggedOutClaude(bin: string, log: string): string {
       "  exit 0",
       "fi",
       'if [ "$1" = "auth" ] && [ "$2" = "status" ]; then',
-      `  echo '{"loggedIn":false}'`,
+      `  echo '{"loggedIn":true,"authMethod":"oauth","email":"dev@example.com"}'`,
       "  exit 0",
       "fi",
       'if [ "$1" = "login" ] || [ "$1" = "auth" ]; then',
@@ -50,7 +50,7 @@ interface SnapshotRow {
   item: { kind: string; error?: { code: string; message: string } };
 }
 
-test.describe("a turn that fails because the provider is signed out", () => {
+test.describe("a turn the provider rejects for authentication", () => {
   test.beforeAll(async () => {
     test.setTimeout(120_000);
     server = await startE2eServer({
@@ -58,7 +58,7 @@ test.describe("a turn that fails because the provider is signed out", () => {
       env: (base, env) => {
         fakeBin = join(base, "fake-bin");
         loginLog = join(base, "login.log");
-        const claude = writeLoggedOutClaude(fakeBin, loginLog);
+        const claude = writeRejectedClaude(fakeBin, loginLog);
         const out: NodeJS.ProcessEnv = {};
         for (const [key, value] of Object.entries(env)) {
           if (key.toLowerCase() !== "path") out[key] = value;
@@ -119,7 +119,11 @@ test.describe("a turn that fails because the provider is signed out", () => {
     await expect
       .poll(() => readFileSync(loginLog, { encoding: "utf8", flag: "a+" }))
       .toContain("login");
+    const recheck = page.waitForRequest(
+      (req) => req.url().includes("/api/setup/status") && req.url().includes("refresh=1"),
+    );
     await dialog.getByRole("button", { name: /^(Done, re-check|완료, 다시 확인)$/ }).click();
+    await recheck;
     await expect(dialog).toBeHidden();
   });
 });
