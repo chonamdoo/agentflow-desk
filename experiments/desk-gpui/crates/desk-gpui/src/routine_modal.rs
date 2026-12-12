@@ -545,6 +545,11 @@ impl RoutineModalState {
             && cron.is_none()
         {
             return Err(match self.mode {
+                SchedulePresetMode::Weekly
+                    if original.is_some_and(|edit| edit.invalid_weekly_cron) =>
+                {
+                    "기존 주간 일정에서 요일을 확인할 수 없어 시간을 바꿀 수 없습니다."
+                }
                 SchedulePresetMode::Interval => "간격(분)은 1~59 사이 정수로 입력해 주세요.",
                 SchedulePresetMode::Custom => "Cron 식은 공백으로 구분된 5개 필드로 입력해 주세요.",
                 SchedulePresetMode::Monthly => {
@@ -2241,11 +2246,6 @@ mod tests {
             state.paused = false;
             assert!(state.build_payload().is_err());
         }
-        state.schedule_arg_composer.clear();
-        state
-            .schedule_arg_composer
-            .replace_text_in_range(None, "10:30");
-        assert!(state.build_payload().is_err());
         routine.cron = Some("15 9 * * 1,3".into());
         state.reset_for_bot(
             "bot".into(),
@@ -2263,6 +2263,47 @@ mod tests {
         assert_eq!(patch.critical, Some(false));
         state.editing_routine_id = None;
         assert!(state.build_payload().is_err());
+    }
+
+    #[test]
+    fn weekly_time_edit_requires_recognizable_days_outside_stop_mode() {
+        for (cron, valid) in [("0 15 9 * * 1,3", false), ("15 9 * * 1,3", true)] {
+            let routine = BotRoutineSummary {
+                routine_id: "weekly".into(),
+                title: Some("회의".into()),
+                schedule_mode: Some("weekly".into()),
+                time_of_day: Some("09:15".into()),
+                cron: Some(cron.into()),
+                paused: Some(false),
+                ..Default::default()
+            };
+            let mut state = RoutineModalState::default();
+            state.reset_for_bot(
+                "bot".into(),
+                Some(&routine),
+                vec![],
+                HostMode::Normal,
+                false,
+            );
+            state.schedule_arg_composer.clear();
+            state
+                .schedule_arg_composer
+                .replace_text_in_range(None, "10:30");
+            let payload = state.build_payload();
+            if valid {
+                let RoutineSavePayload::Patch { patch, .. } = payload.unwrap() else {
+                    panic!("expected time patch")
+                };
+                assert_eq!(patch.cron.as_deref(), Some("30 10 * * 1,3"));
+                assert_eq!(patch.time_of_day.as_deref(), Some("10:30"));
+                assert!(patch.paused.is_none());
+            } else {
+                assert_eq!(
+                    payload.err().as_deref(),
+                    Some("기존 주간 일정에서 요일을 확인할 수 없어 시간을 바꿀 수 없습니다.")
+                );
+            }
+        }
     }
 
     #[test]
