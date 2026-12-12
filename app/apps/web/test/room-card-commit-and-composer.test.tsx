@@ -231,14 +231,17 @@ describe("Group Room API clients (commitRoomCard, postBotRoomMessage, fetchBotRo
 
     expect(JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body))).toEqual({
       content: "설계 확인",
+      sendMode: "steer",
       replyTarget: { mode: "bot", botId: "bot-architect" },
     });
     expect(JSON.parse(String(fetchSpy.mock.calls[1]?.[1]?.body))).toEqual({
       content: "모두 의견 주세요",
+      sendMode: "steer",
       replyTarget: { mode: "all" },
     });
     expect(JSON.parse(String(fetchSpy.mock.calls[2]?.[1]?.body))).toEqual({
       content: "자동 라우팅",
+      sendMode: "steer",
     });
   });
 
@@ -265,6 +268,7 @@ describe("Group Room API clients (commitRoomCard, postBotRoomMessage, fetchBotRo
 
     expect(JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body))).toEqual({
       content: "첨부 확인",
+      sendMode: "steer",
       replyTarget: { mode: "bot", botId: "bot-research" },
       attachments: [
         {
@@ -758,9 +762,10 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     fireEvent.change(roomInput, { target: { value: "이 부분 조금 더 다듬어 주세요" } });
     fireEvent.submit(composerForm);
     await waitFor(() => {
-      expect(onSendRoomMessage).toHaveBeenCalledWith("room-ux-1", "이 부분 조금 더 다듬어 주세요", {
-        mode: "bot",
-        botId: "bot-architect",
+      expect(onSendRoomMessage).toHaveBeenCalledWith("room-ux-1", {
+        content: "이 부분 조금 더 다듬어 주세요",
+        sendMode: "steer",
+        replyTarget: { mode: "bot", botId: "bot-architect" },
       });
     });
 
@@ -772,8 +777,10 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     fireEvent.change(roomInput, { target: { value: "전체 의견 부탁드립니다" } });
     fireEvent.submit(composerForm);
     await waitFor(() => {
-      expect(onSendRoomMessage).toHaveBeenCalledWith("room-ux-1", "전체 의견 부탁드립니다", {
-        mode: "all",
+      expect(onSendRoomMessage).toHaveBeenCalledWith("room-ux-1", {
+        content: "전체 의견 부탁드립니다",
+        sendMode: "steer",
+        replyTarget: { mode: "all" },
       });
     });
   });
@@ -863,8 +870,8 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     });
     const firstCall = onSendRoomMessage.mock.calls[0];
     expect(firstCall?.[0]).toBe("room-attach-1");
-    expect(firstCall?.[1]).toBe("파일 검토 부탁해요");
-    expect(firstCall?.[3]).toHaveLength(3);
+    expect(firstCall?.[1].content).toBe("파일 검토 부탁해요");
+    expect(firstCall?.[1].attachments).toHaveLength(3);
 
     await screen.findByTestId("room-composer-error");
     expect((roomInput as HTMLTextAreaElement).value).toBe("파일 검토 부탁해요");
@@ -1056,7 +1063,10 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     });
     fireEvent.submit(screen.getByTestId("room-composer-form"));
     await waitFor(() => {
-      expect(onSendRoomMessage).toHaveBeenCalledWith("room-reconcile", "다시 보내기", undefined);
+      expect(onSendRoomMessage).toHaveBeenCalledWith("room-reconcile", {
+        content: "다시 보내기",
+        sendMode: "steer",
+      });
     });
   });
 
@@ -1409,6 +1419,54 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     });
   });
 
+  it("keeps Enter non-destructive, queues once and rejects replacing a stale turn without losing the draft", async () => {
+    const send = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, message: null, room: null })
+      .mockResolvedValueOnce({ ok: true, queued: true, message: null, room: null })
+      .mockResolvedValueOnce({ ok: false, code: "turn_seq_conflict", error: "턴이 바뀌었습니다." });
+    render(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[
+            {
+              roomId: "active",
+              name: "응답 중",
+              members: ["bot-research", "bot-architect"],
+              memberCount: 2,
+              state: "TURN_ACTIVE",
+              activeChainStatus: "running",
+              turnSeq: 6,
+            },
+          ]}
+          selectedRoomId="active"
+          onSendRoomMessage={send}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+    const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "추가 지시" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(input.value).toBe(""));
+    fireEvent.change(input, { target: { value: "다음 요청" } });
+    fireEvent.click(screen.getByRole("button", { name: "대기열에 추가" }));
+    await waitFor(() => expect(input.value).toBe(""));
+    fireEvent.change(input, { target: { value: "새 요청" } });
+    fireEvent.click(screen.getByRole("button", { name: "답변 중단 후 보내기" }));
+    await screen.findByTestId("room-composer-error");
+    expect(input.value).toBe("새 요청");
+    expect(send.mock.calls.map(([, payload]) => payload)).toEqual([
+      { content: "추가 지시", sendMode: "steer" },
+      { content: "다음 요청", sendMode: "queue", turnSeq: 6 },
+      { content: "새 요청", sendMode: "stop_and_send", turnSeq: 6 },
+    ]);
+  });
+
   it("unifies Group Room Stop into the composer only and omits Stop buttons on WorkingRoom", async () => {
     const onStopRoom = vi.fn();
     const onToggleBotState = vi.fn();
@@ -1419,6 +1477,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
       memberCount: 2,
       members: ["bot-research", "bot-architect"],
       activeChainStatus: "running",
+      turnSeq: 7,
     };
     const runningBots: BotRosterItem[] = SAMPLE_BOTS.map((bot, idx) => ({
       ...bot,
@@ -1429,7 +1488,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
       <ClientProvider client={createMockClient()}>
         <BotWorkspace
           bots={runningBots}
-          rooms={[runningRoom]}
+          rooms={[{ ...runningRoom, activeChainStatus: "idle" }]}
           needsYouCards={[]}
           studios={[]}
           afProjects={[]}
@@ -1465,12 +1524,20 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     expect(stopBtn.getAttribute("aria-label")).toBe("대화 멈추기");
     expect(within(composerForm).queryByTestId("room-composer-submit-btn")).toBeNull();
     fireEvent.click(stopBtn);
-    expect(onStopRoom).toHaveBeenCalledWith("room-stop-unify");
+    expect(onStopRoom).toHaveBeenCalledWith("room-stop-unify", 7);
     expect(leakedPerItemStop).not.toHaveBeenCalled();
 
     const roomInput = screen.getByTestId("room-composer-input");
     fireEvent.change(roomInput, { target: { value: "추가 지시" } });
     expect(within(composerForm).queryByTestId("room-composer-stop-btn")).toBeNull();
+    expect(
+      within(composerForm).getByRole("button", { name: "대기열에 추가" }).hasAttribute("disabled"),
+    ).toBe(false);
+    expect(
+      within(composerForm)
+        .getByRole("button", { name: "답변 중단 후 보내기" })
+        .hasAttribute("disabled"),
+    ).toBe(false);
     expect(within(composerForm).getByTestId("room-composer-submit-btn")).toBeTruthy();
 
     fireEvent.change(roomInput, { target: { value: "" } });
@@ -1481,6 +1548,12 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     fireEvent.change(fileInput, { target: { files: [attached] } });
     await screen.findByText("note.txt");
     expect(within(composerForm).queryByTestId("room-composer-stop-btn")).toBeNull();
+    expect(
+      within(composerForm).getByRole("button", { name: "대기열에 추가" }).hasAttribute("disabled"),
+    ).toBe(true);
+    expect(
+      within(composerForm).getByText("첨부 파일을 빼야 대기열에 추가할 수 있어요."),
+    ).toBeTruthy();
     expect(within(composerForm).getByTestId("room-composer-submit-btn")).toBeTruthy();
 
     const unrelatedBot: BotRosterItem = {
