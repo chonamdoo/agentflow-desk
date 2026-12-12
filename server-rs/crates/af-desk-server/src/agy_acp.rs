@@ -414,7 +414,13 @@ pub fn extract_iso_reset_timestamp(text: &str) -> Option<String> {
 }
 
 pub(crate) fn classify_acp_error_text(raw: &str) -> CliTurnError {
-    let reason = format_acp_reason(raw);
+    let redacted = redact_sensitive_text_untruncated(raw.trim());
+    let reason = truncate_utf8_chars(&redacted, MAX_ACP_ERROR_CHARS).to_string();
+    let reason = if reason.is_empty() {
+        "agy acp 실행 중 오류가 발생했습니다".to_string()
+    } else {
+        reason
+    };
     let lower = reason.to_ascii_lowercase();
     if text_indicates_acp_auth(&lower) {
         return CliTurnError::new(
@@ -442,135 +448,6 @@ pub(crate) fn classify_acp_error_text(raw: &str) -> CliTurnError {
         return CliTurnError::new("cli_timeout", reason);
     }
     CliTurnError::new("cli_failed", reason)
-}
-
-fn extract_rpc_data_http_status(data: &Value) -> Option<i64> {
-    let err_obj = data.get("error");
-    [
-        data.get("httpStatus"),
-        err_obj.and_then(|err| err.get("httpStatus")),
-        data.get("status"),
-        err_obj.and_then(|err| err.get("status")),
-        data.get("code"),
-        err_obj.and_then(|err| err.get("code")),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(Value::as_i64)
-    .find(|status| (100..=599).contains(status))
-}
-
-fn is_rpc_tag_token(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
-}
-
-fn collect_rpc_data_tags(data: &Value) -> Vec<String> {
-    let err_obj = data.get("error");
-    let candidates = [
-        data.get("reason"),
-        data.get("error"),
-        data.get("type"),
-        data.get("code"),
-        data.get("status"),
-        err_obj.and_then(|err| err.get("reason")),
-        err_obj.and_then(|err| err.get("error")),
-        err_obj.and_then(|err| err.get("type")),
-        err_obj.and_then(|err| err.get("code")),
-        err_obj.and_then(|err| err.get("status")),
-    ];
-    candidates
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| is_rpc_tag_token(s))
-        .collect()
-}
-
-fn format_acp_reason(raw: &str) -> String {
-    let redacted = redact_sensitive_text_untruncated(raw.trim());
-    let reason = truncate_utf8_chars(&redacted, MAX_ACP_ERROR_CHARS).to_string();
-    if reason.is_empty() {
-        "agy acp 실행 중 오류가 발생했습니다".to_string()
-    } else {
-        reason
-    }
-}
-
-fn classify_acp_rpc_error_with_raw(code: i64, raw: &str, data: Option<&Value>) -> CliTurnError {
-    let data_status = data.and_then(extract_rpc_data_http_status);
-    let data_tags = data.map(collect_rpc_data_tags).unwrap_or_default();
-
-    let has_structured_quota = code == 429
-        || data_status == Some(429)
-        || data_tags.iter().any(|t| {
-            t == "resource_exhausted"
-                || t == "usage_limit_reached"
-                || t == "too_many_requests"
-                || t.contains("rate_limit")
-                || t.contains("quota")
-        });
-    if has_structured_quota {
-        let reason = format_acp_reason(raw);
-        let mut error = CliTurnError::new(
-            "usage_limit_reached",
-            format_usage_limit_message(ACP_PROVIDER, &reason),
-        );
-        error.resets_at = extract_iso_reset_timestamp(raw);
-        return error;
-    }
-
-    let has_structured_auth = matches!(code, 401 | 403)
-        || matches!(data_status, Some(401 | 403))
-        || data_tags.iter().any(|t| {
-            t.contains("auth")
-                || t.contains("unauthorized")
-                || t == "permission_error"
-                || t == "invalid_api_key"
-                || t == "token_expired"
-                || t == "login_required"
-        });
-    if has_structured_auth {
-        let reason = format_acp_reason(raw);
-        return CliTurnError::new(
-            "auth_required",
-            format_auth_required_message(ACP_PROVIDER, &reason),
-        );
-    }
-
-    classify_acp_error_text(raw)
-}
-
-#[cfg(test)]
-pub(crate) fn classify_acp_rpc_error(
-    code: i64,
-    message: &str,
-    data: Option<&Value>,
-) -> CliTurnError {
-    let detail = extract_rpc_error_data_text(data).unwrap_or_default();
-    let raw = [message.trim(), detail.trim()]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    classify_acp_rpc_error_with_raw(code, &raw, data)
-}
-
-fn classify_acp_failure_with_raw(failure: &AcpFailure, raw: &str) -> CliTurnError {
-    match failure {
-        AcpFailure::Rpc { code, data, .. } => {
-            classify_acp_rpc_error_with_raw(*code, raw, data.as_ref())
-        }
-        _ => classify_acp_error_text(raw),
-    }
-}
-
-fn classify_acp_failure(failure: &AcpFailure, stderr: &str) -> CliTurnError {
-    classify_acp_failure_with_raw(failure, &failure.describe(stderr))
 }
 
 fn config_option_matches(option: &Value, config_id: &str) -> bool {
@@ -3197,7 +3074,7 @@ where
                     state.active_thought_levels = None;
                     let raw_detail = failure.describe("");
                     if plan.surface_session_not_found {
-                        if classify_acp_failure(&failure, "").code == "cli_failed" {
+                        if classify_acp_error_text(&raw_detail).code == "cli_failed" {
                             let sanitized_detail = raw_detail.replace(resume_id, "[session]");
                             return Err(AcpFailure::SessionNotFound {
                                 detail: sanitized_detail,
@@ -3961,7 +3838,7 @@ pub async fn probe_sandboxed_agy_acp_session_new_with_support(
         Ok(Ok(result)) => Ok(result),
         Ok(Err(failure)) => {
             let stderr = collect_stderr(stderr_task).await;
-            Err(classify_acp_failure(&failure, &stderr).into())
+            Err(classify_acp_error_text(&failure.describe(&stderr)).into())
         }
         Err(_) => {
             let _ = collect_stderr(stderr_task).await;
@@ -4259,7 +4136,7 @@ where
                     )
                 })
                 .unwrap_or(raw_desc);
-            Err(state.attach_usage(classify_acp_failure_with_raw(&failure, &attributed)))
+            Err(state.attach_usage(classify_acp_error_text(&attributed)))
         }
         Err(TurnInterrupt::Cancelled) => {
             reap_child_process_group(child_pgid, reap_grace).await;
@@ -4872,68 +4749,6 @@ mod tests {
         );
         assert_eq!(extract_iso_reset_timestamp("no timestamp"), None);
         assert_eq!(extract_iso_reset_timestamp("12026-12-01T09:30:00Z"), None);
-    }
-
-    #[test]
-    fn classify_acp_failure_preserves_rpc_code_and_structured_data() {
-        let quota_data = json!({
-            "reason": "quota exceeded for model",
-            "resetsAt": "2026-12-01T10:00:00Z"
-        });
-        let quota = classify_acp_rpc_error(-32000, "Request rejected", Some(&quota_data));
-        assert_eq!(quota.code, "usage_limit_reached");
-        assert_eq!(quota.resets_at.as_deref(), Some("2026-12-01T10:00:00.000Z"));
-
-        let structured_auth_data = json!({
-            "status": 401,
-            "reason": "UNAUTHENTICATED"
-        });
-        let structured_auth = classify_acp_failure(
-            &AcpFailure::Rpc {
-                code: -32000,
-                message: "Internal error".to_string(),
-                data: Some(structured_auth_data),
-            },
-            "",
-        );
-        assert_eq!(structured_auth.code, "auth_required");
-
-        let code_401 = classify_acp_rpc_error(401, "Request failed", None);
-        assert_eq!(code_401.code, "auth_required");
-
-        let code_403 = classify_acp_rpc_error(403, "Request failed", None);
-        assert_eq!(code_403.code, "auth_required");
-
-        let generic_32000 = classify_acp_failure(
-            &AcpFailure::Rpc {
-                code: -32000,
-                message: "Internal error".to_string(),
-                data: None,
-            },
-            "",
-        );
-        assert_eq!(generic_32000.code, "cli_failed");
-
-        let context_full_32000 =
-            classify_acp_rpc_error(-32000, "Prompt too long: token limit exceeded", None);
-        assert_eq!(context_full_32000.code, "context_full");
-
-        let auth_401_limit_text = classify_acp_rpc_error(401, "Login attempt limit exceeded", None);
-        assert_eq!(auth_401_limit_text.code, "auth_required");
-
-        let nested_status_unshadowed = classify_acp_rpc_error(
-            -32000,
-            "Request failed",
-            Some(&json!({"code": -32000, "error": {"status": 401}})),
-        );
-        assert_eq!(nested_status_unshadowed.code, "auth_required");
-
-        let http_status_beats_grpc_status = classify_acp_rpc_error(
-            -32000,
-            "Request failed",
-            Some(&json!({"status": 16, "httpStatus": 401})),
-        );
-        assert_eq!(http_status_beats_grpc_status.code, "auth_required");
     }
 
     #[test]

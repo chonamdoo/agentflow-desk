@@ -177,7 +177,6 @@ SERVER_LIB_TEST_FILTERS=(
   "conversation_grounding"
   "prompt_compaction"
   "policy_shadow"
-  "classify_acp_failure"
   "classify_cli_turn_error_auth_fixtures"
   "parses_logged_out_claude_2_1_345"
 )
