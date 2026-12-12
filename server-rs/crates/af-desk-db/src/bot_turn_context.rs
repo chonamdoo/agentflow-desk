@@ -620,7 +620,7 @@ fn build_scoped_memory_pack_on_conn(
     now: i64,
     allowed_scopes: Option<&HashSet<String>>,
     effective_cap: Option<i64>,
-    mut include: impl FnMut(&str, &mut String) -> bool,
+    prior: &[&str],
 ) -> Result<ScopedMemorySummary, DbError> {
     struct MemoryCandidate {
         note_id: String,
@@ -677,18 +677,19 @@ fn build_scoped_memory_pack_on_conn(
     let mut note_ids = Vec::new();
     let mut total_bytes = 0usize;
 
-    for mut cand in candidates {
+    let mut lines = crate::read_bots::MemoryLines::default();
+    for cand in candidates {
         if note_ids.len() >= MEMORY_INJECT_MAX_NOTES {
             break;
         }
-        if !include(&cand.title, &mut cand.body) {
+        let Some((title, body)) = lines.prepare(&cand.title, &cand.body, prior) else {
             continue;
-        }
+        };
         let entry = crate::read_bots::format_memory_pack_entry(
             &cand.note_id,
             &cand.provenance,
-            &cand.title,
-            &cand.body,
+            &title,
+            &body,
         );
         let entry_bytes = entry.len();
         let next_entries_bytes = total_bytes + entry_bytes;
@@ -705,6 +706,7 @@ fn build_scoped_memory_pack_on_conn(
         }
         total_bytes = next_entries_bytes;
         entries.push_str(&entry);
+        lines.accept(&body);
         pack_seeds.push(format!("{}:{}", cand.note_id, cand.body_sha256));
         note_ids.push(cand.note_id);
     }
@@ -828,7 +830,7 @@ impl DeskDb {
         &self,
         bot_id: &str,
         project: Option<(&str, &std::path::Path)>,
-        include: impl FnMut(&str, &mut String) -> bool,
+        prior: &[&str],
     ) -> Result<Option<String>, DbError> {
         self.with_conn(|conn| {
             let cap: Option<i64> = conn.query_row(
@@ -860,7 +862,7 @@ impl DeskDb {
                 now_millis(),
                 Some(&allowed),
                 cap,
-                include,
+                prior,
             )?;
             Ok((!pack.note_ids.is_empty()).then_some(pack.rendered_text))
         })
@@ -1036,7 +1038,7 @@ impl DeskDb {
                     now,
                     allowed_scopes.as_ref(),
                     effective_cap,
-                    |_, _| true,
+                    &[],
                 )?;
                 let (toolset_sha256, toolset_bytes) =
                     compute_toolset_sha256(tx, &meta.bot_id, input)?;

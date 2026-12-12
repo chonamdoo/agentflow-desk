@@ -2147,8 +2147,7 @@ fn sync_single_cli_target(content: &str, home: &Path, target: &str) -> CliSyncTa
     }
 }
 
-pub const CLI_SYNC_MANAGED_START: &str = "<!-- agentflow-desk:managed:start -->";
-pub const CLI_SYNC_MANAGED_END: &str = "<!-- agentflow-desk:managed:end -->";
+use af_desk_db::read_bots::{CLI_SYNC_MANAGED_END, CLI_SYNC_MANAGED_START};
 
 pub fn wrap_cli_sync_managed_section(content: &str) -> String {
     let trimmed = content.trim_end_matches('\n');

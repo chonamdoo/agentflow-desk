@@ -1903,10 +1903,28 @@ async fn g6a_e2e_http_and_ws_never_expose_resume_token_hash_or_epoch() {
         .await;
     assert_eq!(st_patch, StatusCode::OK, "{patched}");
 
+    let (created, note, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/bot-g6a-e2e/memory",
+            json!({"noteId":"first","title":"Rule","body":"MEMORY_G6A_54"}),
+        )
+        .await;
+    assert_eq!(created, StatusCode::CREATED, "{note}");
     let mut ws = fixture.connect_ws().await;
     let mut ws_frames = Vec::new();
 
-    for prompt in ["hello 1", "hello 2"] {
+    for prompt in ["hello 1", "hello 2", "hello 3"] {
+        if prompt == "hello 3" {
+            let (deleted, tombstone, _) = fixture
+                .request(
+                    Method::DELETE,
+                    "/api/bots/bot-g6a-e2e/memory/first?expectedRev=1",
+                    Value::Null,
+                )
+                .await;
+            assert_eq!(deleted, StatusCode::OK, "{tombstone}");
+        }
         let (st, sent, raw_post) = fixture
             .request(
                 Method::POST,
@@ -1964,6 +1982,13 @@ async fn g6a_e2e_http_and_ws_never_expose_resume_token_hash_or_epoch() {
             && rpc2.contains(&format!(r#""sessionId":"{sentinel}-1""#)),
         "turn 2 must actually resume stored ACP token over full HTTP server flow: {rpc2}"
     );
+    let rpc1 = fs::read_to_string(logs.join("rpc-1.jsonl")).unwrap();
+    let rpc3 = fs::read_to_string(logs.join("rpc-3.jsonl")).unwrap();
+    assert_eq!(rpc1.matches("MEMORY_G6A_54").count(), 1);
+    assert!(!rpc2.contains("MEMORY_G6A_54"));
+    assert!(rpc3.contains(r#""method":"session/new""#));
+    assert!(!rpc3.contains("session/resume"));
+    assert!(!rpc3.contains("MEMORY_G6A_54"));
 
     let (st_leg, _, raw_leg) = fixture
         .request(

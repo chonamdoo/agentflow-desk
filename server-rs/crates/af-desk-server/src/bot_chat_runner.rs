@@ -2308,6 +2308,7 @@ struct DirectMemory {
     bot_id: String,
     project: Option<(String, PathBuf)>,
     instructions: EffectiveInstructions,
+    bot_instructions: Option<String>,
 }
 
 impl DirectMemory {
@@ -2319,6 +2320,7 @@ impl DirectMemory {
                 .zip(turn.direct_cwd.as_ref())
                 .map(|(id, path)| (id.to_owned(), path.clone())),
             instructions: cli.shared_instructions.clone(),
+            bot_instructions: cli.instructions.clone(),
         })
     }
 
@@ -2327,42 +2329,20 @@ impl DirectMemory {
             .project
             .as_ref()
             .map(|(id, path)| (id.as_str(), path.as_path()));
-        let prior = self.instructions.as_deref().unwrap_or_default();
-        let mut seen = std::collections::HashSet::new();
-        let marker = |line: &str| {
-            matches!(
-                line.trim(),
-                crate::agent_instructions::CLI_SYNC_MANAGED_START
-                    | crate::agent_instructions::CLI_SYNC_MANAGED_END
-                    | "<!-- agent-flow:start -->"
-                    | "<!-- agent-flow:end -->"
-            )
-        };
-        db.direct_bot_memory(&self.bot_id, project, |title, body| {
-            if marker(title) {
-                return false;
-            }
-            if body.lines().any(marker) {
-                *body = body
-                    .lines()
-                    .filter(|line| !marker(line))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-            }
-            let text = body.trim();
-            !text.is_empty()
-                && !prior.match_indices(text).any(|(index, _)| {
-                    (index == 0 || prior[..index].ends_with('\n'))
-                        && (index + text.len() == prior.len()
-                            || prior[index + text.len()..].starts_with('\n'))
-                })
-                && seen.insert(text.to_owned())
-        })
+        db.direct_bot_memory(
+            &self.bot_id,
+            project,
+            &[
+                self.instructions.as_deref().unwrap_or_default(),
+                self.bot_instructions.as_deref().unwrap_or_default(),
+            ],
+        )
     }
 }
 
 struct BotCliTurn {
     db: Arc<DeskDb>,
+    bound_memory: Option<Option<String>>,
     bot_id: String,
     cli: ProviderCli,
     provider: String,
@@ -2830,6 +2810,7 @@ impl BotCliTurn {
             agy_env,
             context: spec.context,
             instructions: spec.instructions,
+            bound_memory: None,
             shared_instructions,
             skill_events: spec.skill_events,
             tool_profile: tool_profile_for_bot(spec.bot),
@@ -3212,24 +3193,23 @@ impl BotCliTurn {
         }
         let (thread_id, turn_id) = (pass.thread_id, pass.turn_id);
         let roster = subagent_roster.filter(|slots| !slots.is_empty());
-        let memory = if let Some(query) = cancel_ctx
+        let fresh;
+        let memory = if cancel_ctx.owner.is_none() || resume_requested {
+            None
+        } else if let Some(snapshot) = &self.bound_memory {
+            snapshot.as_deref()
+        } else if let Some(query) = cancel_ctx
             .owner
             .and_then(|turn| DirectMemory::for_turn(turn, self))
         {
-            run_db(&self.db, move |db| query.load(db))
+            fresh = run_db(&self.db, move |db| query.load(db))
                 .await
-                .map_err(|err| (bot_db_error(err), snapshot_evidence(&evidence_sink)))?
+                .map_err(|err| (bot_db_error(err), snapshot_evidence(&evidence_sink)))?;
+            fresh.as_deref()
         } else {
             None
         };
-        if resume_requested && memory.is_some() {
-            return Err((
-                CliTurnError::new("memory_changed", "기억이 변경되었습니다. 다시 시도하세요."),
-                snapshot_evidence(&evidence_sink),
-            ));
-        }
-        let effective_prompt =
-            format_bot_turn_prompt(pass.prompt, &self.provider, roster, memory.as_deref());
+        let effective_prompt = format_bot_turn_prompt(pass.prompt, &self.provider, roster, memory);
         let prefix_sha256 = compute_static_prefix_sha256(pass.instructions.as_deref());
         let mut account_env = ProviderAccountRuntimeEnv::default();
         if let Some(agy) = &self.agy_env {
@@ -3829,7 +3809,10 @@ impl BotCliTurn {
                 }
                 Ok(BotPassOutput {
                     text: output.parsed.text,
-                    resume_token: output.parsed.resume_token.filter(|_| memory.is_none()),
+                    resume_token: output
+                        .parsed
+                        .resume_token
+                        .filter(|_| self.bound_memory.is_some() || memory.is_none()),
                     tool_events: output.parsed.tool_events,
                     routing_call: output.routing_call.map(|call| *call),
                 })
@@ -6771,7 +6754,7 @@ fn build_binding_hash_for_cli(
             cwd_kind: cli.cwd_kind,
         })
         .permission;
-    Some(compute_bot_resume_binding_hash(&BotResumeBindingInput {
+    let binding = compute_bot_resume_binding_hash(&BotResumeBindingInput {
         provider: provider.id(),
         account: cli.account_id.as_deref(),
         model: cli.model.as_deref(),
@@ -6786,7 +6769,11 @@ fn build_binding_hash_for_cli(
         instructions: base_instructions.as_deref(),
         execution_mode,
         through_seq,
-    }))
+    });
+    Some(match &cli.bound_memory {
+        Some(Some(pack)) => af_redact::sha256_hex(format!("{binding}:memory:{pack}").as_bytes()),
+        _ => binding,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6997,20 +6984,20 @@ async fn run_bot_passes(
             check_bot_active(runtime, turn).await?;
             let bot_id_for_p = turn.bot_id().to_owned();
             let conv_id_for_p = turn.conversation_id.clone();
-            let query = DirectMemory::for_turn(turn, &cli);
-            let lease = run_db(&runtime.db, move |db| {
-                let mut lease =
+            let query = if turn.is_deep_drill() {
+                None
+            } else {
+                DirectMemory::for_turn(turn, &cli)
+            };
+            let (lease, snapshot) = run_db(&runtime.db, move |db| {
+                let snapshot = query.map(|q| q.load(db)).transpose()?;
+                let lease =
                     db.consume_bot_conversation_resume_token(&bot_id_for_p, &conv_id_for_p)?;
-                if lease.resume_token.is_some()
-                    && let Some(query) = query
-                    && query.load(db)?.is_some()
-                {
-                    lease.resume_token = None;
-                }
-                Ok(lease)
+                Ok((lease, snapshot))
             })
             .await
             .map_err(bot_db_error)?;
+            cli.bound_memory = snapshot;
             lease_epoch = Some(lease.resume_epoch);
 
             let can_resume_isolated = SupportedProvider::from_id(&cli.provider)

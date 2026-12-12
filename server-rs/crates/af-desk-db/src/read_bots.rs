@@ -1890,6 +1890,7 @@ impl DeskDb {
             let mut entries = String::new();
             let mut pack_seeds = Vec::new();
             let mut total_bytes = 0usize;
+            let mut lines = MemoryLines::default();
 
             for MemoryCandidate {
                 note_id,
@@ -1907,7 +1908,11 @@ impl DeskDb {
                     skipped.push(note_id);
                     continue;
                 }
-                let entry = format_memory_pack_entry(&note_id, &provenance, &title, &body);
+                let Some((clean_title, clean_body)) = lines.prepare(&title, &body, &[]) else {
+                    skipped.push(note_id);
+                    continue;
+                };
+                let entry = format_memory_pack_entry(&note_id, &provenance, &clean_title, &clean_body);
                 let entry_bytes = entry.len();
                 let next_entries_bytes = total_bytes + entry_bytes;
                 let next_wrapped_bytes =
@@ -1925,6 +1930,7 @@ impl DeskDb {
                 }
                 total_bytes = next_entries_bytes;
                 entries.push_str(&entry);
+                lines.accept(&clean_body);
                 pack_seeds.push(format!("{note_id}:{body_sha}"));
                 included.push(json!({
                     "noteId": note_id,
@@ -2649,6 +2655,74 @@ fn escape_xml_text(value: &str) -> String {
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+pub const CLI_SYNC_MANAGED_START: &str = "<!-- agentflow-desk:managed:start -->";
+pub const CLI_SYNC_MANAGED_END: &str = "<!-- agentflow-desk:managed:end -->";
+
+fn strip_instruction_markers(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut text = std::borrow::Cow::Borrowed(text);
+    for marker in [
+        CLI_SYNC_MANAGED_START,
+        CLI_SYNC_MANAGED_END,
+        "<!-- agent-flow:start -->",
+        "<!-- agent-flow:end -->",
+    ] {
+        while let Some(index) = text.find(marker) {
+            text.to_mut().replace_range(index..index + marker.len(), "");
+        }
+    }
+    text
+}
+
+#[derive(Default)]
+pub(crate) struct MemoryLines {
+    included: HashSet<String>,
+}
+
+impl MemoryLines {
+    pub(crate) fn prepare<'a>(
+        &self,
+        title: &'a str,
+        body: &'a str,
+        prior: &[&str],
+    ) -> Option<(std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)> {
+        let mut body = strip_instruction_markers(body);
+        let mut local = HashSet::new();
+        let mut filtered = None;
+        let mut offset = 0;
+        for line in body.split_inclusive('\n') {
+            let text = line.trim();
+            if !text.is_empty()
+                && (self.included.contains(text)
+                    || prior
+                        .iter()
+                        .any(|block| block.lines().any(|other| other.trim() == text))
+                    || !local.insert(text))
+            {
+                filtered.get_or_insert_with(|| body[..offset].to_owned());
+            } else if let Some(output) = filtered.as_mut() {
+                output.push_str(line);
+            }
+            offset += line.len();
+        }
+        if local.is_empty() {
+            return None;
+        }
+        if let Some(clean) = filtered {
+            body = std::borrow::Cow::Owned(clean);
+        }
+        Some((strip_instruction_markers(title), body))
+    }
+
+    pub(crate) fn accept(&mut self, body: &str) {
+        self.included.extend(
+            body.lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        );
+    }
 }
 
 pub(crate) fn format_memory_pack_entry(

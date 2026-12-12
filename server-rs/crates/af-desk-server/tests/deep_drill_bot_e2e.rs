@@ -335,7 +335,11 @@ async fn bot_configuration_is_persisted_and_validated() {
 #[tokio::test]
 async fn direct_memory_is_scoped_deduplicated_and_forgotten_across_restart() {
     let fixture = Fixture::start().await;
-    fs::write(fixture.root.join("data/INSTRUCTIONS.md"), "GLOBAL54\n").unwrap();
+    fs::write(
+        fixture.root.join("data/INSTRUCTIONS.md"),
+        "GLOBAL54  \r\nMORE54\r\nLAST54\n",
+    )
+    .unwrap();
     for (id, slug) in [("other-id", "other"), ("drill-id", "deep-drill")] {
         let (status, bot) = fixture
             .request(
@@ -348,7 +352,14 @@ async fn direct_memory_is_scoped_deduplicated_and_forgotten_across_restart() {
     }
     for (bot, id, text, scope) in [
         ("other-id", "other", "FOREIGN54", None),
-        ("drill-id", "global", "GLOBAL54", None),
+        ("drill-id", "global", "GLOBAL54\nMORE54", None),
+        (
+            "drill-id",
+            "inline",
+            "<!-- agent-flow:start --> MIXED54\nGLOBAL54\n<!-- agent-flow:end -->",
+            None,
+        ),
+        ("drill-id", "marker", "TITLE54", None),
         ("drill-id", "project", "UNBOUND54", Some("proj-alpha")),
         (
             "drill-id",
@@ -364,7 +375,12 @@ async fn direct_memory_is_scoped_deduplicated_and_forgotten_across_restart() {
         ),
     ] {
         let path = format!("/api/bots/{bot}/memory");
-        let note = json!({"noteId":id,"title":"Rule", "body":text,"scopeRef":scope});
+        let title = if id == "marker" {
+            "<!-- agent-flow:start -->"
+        } else {
+            "Rule <!-- agentflow-desk:managed:end -->"
+        };
+        let note = json!({"noteId":id,"title":title, "body":text,"scopeRef":scope});
         let (status, stored) = fixture.request(Method::POST, &path, note.clone()).await;
         assert_eq!(status, StatusCode::CREATED, "{stored}");
         assert_eq!(
@@ -391,6 +407,9 @@ async fn direct_memory_is_scoped_deduplicated_and_forgotten_across_restart() {
     let argv = fixture.invocation(1, "argv");
     assert_eq!(argv.matches("GLOBAL54").count(), 1);
     assert_eq!(argv.matches("OWN54").count(), 1);
+    for expected in ["MIXED54", "TITLE54", "MORE54"] {
+        assert_eq!(argv.matches(expected).count(), 1, "{expected}");
+    }
     assert!(
         fixture
             .invocation(1, "prompt")
@@ -404,7 +423,20 @@ async fn direct_memory_is_scoped_deduplicated_and_forgotten_across_restart() {
     ] {
         assert!(!argv.contains(excluded), "{excluded}");
     }
-    for id in ["mine", "copy"] {
+    let (status, continued) = fixture
+        .request(
+            Method::POST,
+            CHAT,
+            json!({"content":"native question two","clientMessageId":"memory-native"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{continued}");
+    read_chat_phases(&mut ws, &continued["assistantMessage"]["messageId"], "done").await;
+    let ephemeral = fixture.invocation(2, "argv");
+    assert!(ephemeral.contains("--ephemeral"));
+    assert!(!ephemeral.contains("native-thread"));
+    assert_eq!(ephemeral.matches("OWN54").count(), 1);
+    for id in ["mine", "copy", "inline", "marker"] {
         let path = format!("/api/bots/drill-id/memory/{id}?expectedRev=1");
         assert_eq!(
             fixture.request(Method::DELETE, &path, Value::Null).await.0,
@@ -425,7 +457,7 @@ async fn direct_memory_is_scoped_deduplicated_and_forgotten_across_restart() {
         .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     read_chat_phases(&mut ws, &created["assistantMessage"]["messageId"], "done").await;
-    let next = fixture.invocation(2, "argv");
+    let next = fixture.invocation(3, "argv");
     assert_eq!(next.matches("GLOBAL54").count(), 1);
     for excluded in [
         "native-thread",
