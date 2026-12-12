@@ -3904,6 +3904,15 @@ impl DeskDb {
 
     /// Halts a room immediately with optional CAS `turnSeq` check and optional `botId` target check.
     pub fn halt_p4_room(&self, room_id: &str, body: &Value) -> Result<Value, DbError> {
+        self.halt_p4_room_on_commit(room_id, body, None)
+    }
+
+    pub fn halt_p4_room_on_commit(
+        &self,
+        room_id: &str,
+        body: &Value,
+        on_commit: Option<&mut dyn FnMut()>,
+    ) -> Result<Value, DbError> {
         let now = now_millis();
         let target_state = match body.get("state").and_then(Value::as_str) {
             Some("HALTED_BUDGET") => "HALTED_BUDGET",
@@ -3932,7 +3941,7 @@ impl DeskDb {
             .map(ToString::to_string);
 
         self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
+            let mut out = with_write_tx(conn, |tx| {
                 let room = load_room_row(tx, room_id)?;
                 verify_turn_seq_cas(body, room.turn_seq)?;
                 if room.state == "ARCHIVED" {
@@ -4016,10 +4025,12 @@ impl DeskDb {
                     }),
                 )?;
                 emit_room_updated_event_tx(tx, room_id)?;
-                Ok(())
+                let row = load_room_row(tx, room_id)?;
+                serialize_room_summary(tx, &row, true)
             })?;
-            let row = load_room_row(conn, room_id)?;
-            let mut out = serialize_room_summary(conn, &row, true)?;
+            if let Some(after_halt) = on_commit {
+                after_halt();
+            }
             if let Some(map) = out.as_object_mut() {
                 map.insert("haltReason".to_string(), json!(reason));
                 map.insert("haltedReason".to_string(), json!(reason));

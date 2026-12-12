@@ -1479,6 +1479,10 @@ async fn steer_vs_stop_and_send_per_bot_halt_and_budget_resume_work_end_to_end()
             "room_chain_superseded",
         ),
         (json!({"botId": "bot-a", "turnSeq": 0}), "turn_seq_conflict"),
+        (
+            json!({"botId":"bot-a","expectedChainId":"obsolete"}),
+            "room_chain_superseded",
+        ),
     ] {
         let (st, rejected) = fixture
             .request(Method::POST, "/api/bots/rooms/room-steer-1/stop", request)
