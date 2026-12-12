@@ -308,16 +308,12 @@ pub(crate) async fn handle_restore_bot_backup(
         Err(resp) => return *resp,
     };
     if ctx.raw_query.is_some_and(|query| !query.is_empty())
-        || body.as_object().is_some_and(|fields| {
-            fields
-                .keys()
-                .any(|key| !matches!(key.as_str(), "fileName" | "backupId"))
-        })
+        || !body.as_object().is_some_and(|fields| fields.len() == 1)
     {
         return ctx.err(
             StatusCode::BAD_REQUEST,
             "invalid_restore_request",
-            "Only a full Desk database restore is supported. Specify fileName or backupId without a scope.",
+            "Full restore requires exactly one fileName or backupId and no scope.",
         );
     }
     let raw_name = trimmed_str(&body, "fileName")
