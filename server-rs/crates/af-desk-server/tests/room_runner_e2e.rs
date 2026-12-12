@@ -874,6 +874,96 @@ async fn room_queue_rechecks_after_claim_and_rolls_back_failed_launch() {
 }
 
 #[tokio::test]
+async fn room_queue_rechecks_retry_authority_and_blocks_ambiguous_replay_after_reopen() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    for case in ["retry", "commit"] {
+        let db = fixture.open_db();
+        db.update_bot("bot-b", &json!({"autonomyLevel":1})).unwrap();
+        db.create_or_upsert_p4_room(&json!({"roomId":case,"memberBotIds":["bot-a","bot-b"]}))
+            .unwrap();
+        let queued = db
+            .enqueue_p4_room_queue(case, &json!({"targetBotId":"bot-b","content":"private"}))
+            .unwrap();
+        let (_, claim) = db
+            .pop_next_p4_room_queued_item_and_open_turn(case)
+            .unwrap()
+            .unwrap();
+        let cid = claim["room"]["activeChainId"].as_str().unwrap();
+        let launched = Arc::new(AtomicBool::new(false));
+        if case == "commit" {
+            let armed = Arc::clone(&launched);
+            db.with_conn(|conn| {
+                conn.commit_hook(Some(move || armed.load(Ordering::SeqCst)));
+                Ok(())
+            })
+            .unwrap();
+        }
+        let result = db.with_room_bot_launch(
+            case,
+            Some(cid),
+            "bot-b",
+            |_| true,
+            || {
+                launched.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert!(launched.load(Ordering::SeqCst));
+        if case == "commit" {
+            assert!(matches!(result, Err(af_desk_db::DbError::Sqlite(_))));
+            drop(db);
+            let reopened = fixture.open_db();
+            assert!(
+                reopened
+                    .recover_p4_room_to_idle_on_commit_failure(case, Some(cid), "interrupted")
+                    .unwrap()
+            );
+            assert!(
+                reopened
+                    .pop_next_p4_room_queued_item_and_open_turn(case)
+                    .unwrap()
+                    .is_none()
+            );
+            let held = reopened.get_p4_room(case).unwrap();
+            assert_eq!(held["haltReason"], "room_queue_launch_uncertain");
+            assert_eq!(
+                held["queuedMessages"][0]["queueId"],
+                queued["queueItem"]["queueId"]
+            );
+        } else {
+            assert_eq!(result.unwrap(), Some(()));
+            let mut retries = 0;
+            for level in [1, 0] {
+                if level == 0 {
+                    db.update_bot("bot-b", &json!({"autonomyLevel":0})).unwrap();
+                }
+                let retry = db
+                    .with_room_bot_launch(
+                        case,
+                        Some(cid),
+                        "bot-b",
+                        |_| true,
+                        || {
+                            retries += 1;
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(retry.is_some(), level == 1);
+            }
+            assert_eq!(retries, 1);
+            assert_eq!(db.get_p4_room(case).unwrap()["queuedCount"], 0);
+        }
+    }
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn room_queue_holds_removed_recipients_until_explicit_resume_after_rejoin() {
     for case in ["patch", "replace", "pause", "tools", "write", "keep"] {
         let fixture = Fixture::start().await;

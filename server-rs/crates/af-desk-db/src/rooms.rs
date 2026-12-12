@@ -1046,6 +1046,7 @@ pub(crate) fn open_fresh_chain_tx(
     )?;
     set_room_meta_tx(tx, &room.room_id, "halt_reason", None)?;
     set_room_meta_tx(tx, &room.room_id, "queue_launch", None)?;
+    set_room_meta_tx(tx, &room.room_id, "queue_retry_scope", None)?;
     room.active_chain_id = Some(chain_id.clone());
     room.hops = 0;
     room.pending_pipeline_index = 0;
