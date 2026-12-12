@@ -292,6 +292,31 @@ async fn normal_session_turn_emits_ephemeral_turn_progress_with_monotonic_seq() 
         "no trailing agent.turn.progress may arrive after completion: {trailing:?}"
     );
 
+    let (status, next_turn) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{session_id}/messages"),
+            json!({ "text": "Second turn" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{next_turn}");
+    let next_id = next_turn["turnId"].as_str().unwrap();
+    assert_ne!(next_id, turn_id);
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let frame = ws.next().await.unwrap().unwrap();
+            let body: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            for event in body["events"].as_array().into_iter().flatten() {
+                if event["type"] == "agent.turn.progress" && event["sessionId"] == session_id {
+                    assert_eq!(event["payload"]["turnId"], next_id);
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("second turn progress");
+
     let (mut catchup_ws, _) = fixture.ws().await;
     catchup_ws
         .send(Message::Text(
@@ -308,11 +333,12 @@ async fn normal_session_turn_emits_ephemeral_turn_progress_with_monotonic_seq() 
             .expect("catchup frame")
             .expect("ws ok");
         let body: Value = serde_json::from_str(frame.to_text().expect("text")).expect("json");
-        body["events"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|ev| ev["type"] == "agent.turn.completed" && ev["sessionId"] == session_id)
+        body["events"].as_array().into_iter().flatten().any(|ev| {
+            ev["type"] == "agent.turn.completed"
+                && ev["sessionId"] == session_id
+                && ev["payload"]["turnId"] == turn_id
+                && ev["seq"] == completed_seq
+        })
     })
     .await
     .expect("catchup replay");
