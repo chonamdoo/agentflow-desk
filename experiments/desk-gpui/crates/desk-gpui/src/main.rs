@@ -49,6 +49,7 @@ pub(crate) mod provider_accounts_view;
 mod realtime_sync_regressions;
 pub(crate) mod remote_attach;
 pub(crate) mod reports_pane;
+pub(crate) mod room_outbox;
 pub(crate) mod routine_modal;
 #[cfg(feature = "test-support")]
 #[path = "../tests/scenarios/mod.rs"]
@@ -3928,8 +3929,8 @@ impl DeskApp {
                     on_open_task_qa: Arc::new(move |af_run| {
                         let _ = bot_open_qa_tx.try_send(BackendMsg::OpenTaskQa(af_run));
                     }),
-                    on_send_room_message: Arc::new(move |room_id, content, turn_seq| {
-                        backend_for_room_send.send_room_message(room_id, content, turn_seq);
+                    on_send_room_message: Arc::new(move |room_id, scope, action| {
+                        backend_for_room_send.send_room_message(room_id, scope, action);
                     }),
                     on_advance_room: Arc::new(move |room_id, turn_seq| {
                         backend_for_room_advance.advance_room(room_id, turn_seq);
@@ -3960,12 +3961,10 @@ impl DeskApp {
                     },
                 },
             );
-            let backend_for_room_send_opts = backend.clone();
             let backend_for_bot_prompt_opts = backend.clone();
             let backend_for_bot_prompt_attachments = backend.clone();
             let backend_for_bot_write_mode = backend.clone();
             let backend_for_bot_stop_conv = backend.clone();
-            let backend_for_room_send_attachments = backend.clone();
             let backend_for_room_halt_bot = backend.clone();
             let backend_for_room_card_commit = backend.clone();
             let backend_for_bot_page = backend.clone();
@@ -4016,14 +4015,6 @@ impl DeskApp {
             pane.on_stop_bot_conversation = Some(Arc::new(move |bot_id, conv_id| {
                 backend_for_bot_stop_conv.stop_bot_conversation(bot_id, conv_id);
             }));
-            pane.on_send_room_message_options = Some(Arc::new(move |room_id, req| {
-                backend_for_room_send_opts.send_room_message_with_options(room_id, req);
-            }));
-            pane.on_send_room_message_with_attachments =
-                Some(Arc::new(move |room_id, req, attachments| {
-                    backend_for_room_send_attachments
-                        .send_room_message_with_options_and_attachments(room_id, req, attachments);
-                }));
             pane.on_halt_room_bot = Some(Arc::new(move |room_id, bot_id| {
                 backend_for_room_halt_bot.halt_room_bot(room_id, bot_id);
             }));
@@ -6692,6 +6683,8 @@ impl DeskApp {
     ) {
         let generation = self.backend.connection_generation();
         if self.quota_connection_generation.load(Ordering::Acquire) != generation {
+            self.bots_pane
+                .update(cx, |pane, cx| pane.reset_room_delivery(cx));
             self.quota_connection_generation
                 .store(generation, Ordering::Release);
             self.state_revision_guard
@@ -9116,6 +9109,34 @@ impl DeskApp {
                     cx.notify();
                 }
             }
+            BackendMsg::RoomDelivery {
+                generation: issued,
+                room_id,
+                scope,
+                pending,
+                result,
+            } => {
+                if generation != issued {
+                    return;
+                }
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.room_delivery_changed(
+                        room_id,
+                        scope,
+                        pending,
+                        result.as_ref().map(|value| value.as_ref().err().cloned()),
+                        cx,
+                    );
+                });
+                if let Some(Ok(Some(detail))) = result {
+                    self.handle_backend_msg(
+                        BackendMsg::RoomActionResult(Ok(detail)),
+                        session_slot,
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
             BackendMsg::RoomDetailLoaded(result) | BackendMsg::RoomActionResult(result) => {
                 match result {
                     Ok(detail) => {
@@ -9413,6 +9434,7 @@ impl DeskApp {
                             pane.set_room_detail(detail, cx);
                             pane.select_room(Some(room_id.clone()), cx);
                         });
+                        self.backend.load_room(room_id);
                         self.sync_sidebar_selection(cx);
                     }
                     Err(err) => {

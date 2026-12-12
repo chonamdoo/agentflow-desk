@@ -267,7 +267,7 @@ async fn qa_discard_and_bounded_room_routes_roundtrip() {
             ),
             (
                 "GET /api/rooms/room-1 ",
-                r#"{"room":{"roomId":"room-1","name":"주간 리뷰","mode":"pipeline","state":"ACTIVE","turnSeq":1,"hopCount":1,"maxHops":6,"members":["b1","b2"]},"messages":[{"messageId":"m1","roomId":"room-1","senderBotId":"b1","senderRole":"assistant","content":"시작","hop":1}]}"#,
+                r#"{"roomSendScope":"sender-1","room":{"roomId":"room-1","name":"주간 리뷰","mode":"pipeline","state":"ACTIVE","turnSeq":1,"hopCount":1,"maxHops":6,"members":["b1","b2"]},"messages":[{"messageId":"m1","roomId":"room-1","senderBotId":"b1","senderRole":"assistant","content":"시작","hop":1}]}"#,
             ),
             (
                 "POST /api/rooms/room-1/messages ",
@@ -296,6 +296,13 @@ async fn qa_discard_and_bounded_room_routes_roundtrip() {
             let mut buf = vec![0u8; 8192];
             let n = sock.read(&mut buf).await.unwrap();
             let req = String::from_utf8_lossy(&buf[..n]);
+            if expected_prefix.ends_with("/messages ") {
+                let body: serde_json::Value =
+                    serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(body["clientMessageId"], "intent-1");
+                assert_eq!(body["roomSendScope"], "sender-1");
+                assert_eq!(body["turnSeq"], 1);
+            }
             assert!(
                 req.starts_with(expected_prefix),
                 "expected `{expected_prefix}`, got `{}`",
@@ -337,6 +344,8 @@ async fn qa_discard_and_bounded_room_routes_roundtrip() {
                 turn_seq: Some(1),
                 ..Default::default()
             },
+            "intent-1",
+            detail.room.room_send_scope.as_deref().unwrap(),
         )
         .await
         .expect("send_room_message");
