@@ -25,7 +25,7 @@ export function readPagePreview(
   botId: string,
   pageId: string,
   serverTime: number,
-  requestedAt: number,
+  requestedAt: { monotonic: number; wall: number },
 ) {
   const parsed = envelope.safeParse(value);
   if (!parsed.success) return null;
@@ -38,7 +38,12 @@ export function readPagePreview(
   )
     return null;
   const displayDeadline =
-    page.expiresAt === null ? null : requestedAt + (page.expiresAt - serverTime) - 999;
+    page.expiresAt === null
+      ? null
+      : {
+          ...requestedAt,
+          lifetime: page.expiresAt - serverTime - 999,
+        };
   const decoded =
     page.compilerVersion === "v1"
       ? stored.safeParse(bundle)

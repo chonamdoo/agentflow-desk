@@ -730,7 +730,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
 
     expect(screen.queryByTestId("walkthrough-svg")).toBeNull();
     expect(calls.some((c) => c.path.endsWith("/walkthrough"))).toBe(false);
-    vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+    vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
     try {
       await act(async () => {
         fireEvent.click(screen.getByText("Daily Ops Report"));
@@ -738,6 +738,18 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       });
       expect(screen.getByTestId("sandboxed-page-iframe").getAttribute("sandbox")).toBe("");
       await act(async () => vi.advanceTimersByTimeAsync(9001));
+      expect(screen.queryByTestId("bot-pages-viewer")).toBeNull();
+      await act(async () => {
+        fireEvent.click(screen.getByText("Daily Ops Report"));
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(screen.getByTestId("bot-pages-viewer")).toBeTruthy();
+      const before = performance.now();
+      await act(async () => {
+        vi.setSystemTime(Date.now() + 60000);
+        document.dispatchEvent(new Event("resume"));
+      });
+      expect(performance.now()).toBe(before);
       expect(screen.queryByTestId("bot-pages-viewer")).toBeNull();
     } finally {
       vi.useRealTimers();

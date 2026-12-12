@@ -37,9 +37,9 @@ it("rejects expired, revoked, mismatched and incomplete previews before renderin
       bundle.botId,
       bundle.pageId,
       123000,
-      50,
+      { monotonic: 50, wall: 700000 },
     );
-  expect(preview({ expiresAt: 133000 })?.displayDeadline).toBe(9051);
+  expect(preview({ expiresAt: 133000 })?.displayDeadline?.lifetime).toBe(9001);
   expect(preview({})?.dataSnapshot.columns.map((x) => x.key)).toEqual(["date", "item", "amount"]);
   expect(preview({}, { dataSnapshot: {} })?.dataSnapshot.columns).toEqual([]);
   for (const override of [

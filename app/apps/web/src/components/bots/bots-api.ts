@@ -747,7 +747,7 @@ export async function fetchBotPageBundle(
   signal?: AbortSignal,
 ): Promise<{ ok: true; bundle: PagePreview } | { ok: false; error: string }> {
   try {
-    const requestedAt = performance.now();
+    const requestedAt = { monotonic: performance.now(), wall: Date.now() };
     const res = await fetch(
       `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/pages/${encodeURIComponent(pageId)}/bundle`,
       { credentials: "include", signal, cache: "no-store" },
