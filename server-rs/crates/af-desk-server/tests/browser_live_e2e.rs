@@ -571,6 +571,93 @@ async fn workbench_browser_live_ws_and_http_e2e() {
     h.shutdown().await;
 }
 
+async fn assert_browser_run_blocked(
+    h: &TestHarness,
+    fixture: &FixtureServer,
+    bot_id: &str,
+    run_id: &str,
+    open: bool,
+) {
+    use sha2::{Digest, Sha256};
+
+    let base = format!("/api/bots/{bot_id}/browser");
+    let (status, before) = h
+        .json_req(Method::GET, &format!("{base}/state"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(before["open"], open);
+    let artifacts = || {
+        fs::read_dir(h.root.join("data/bot-browser-artifacts").join(bot_id))
+            .expect("bot artifacts")
+            .map(|entry| {
+                let entry = entry.expect("artifact");
+                let bytes = fs::read(entry.path()).expect("read artifact");
+                (entry.file_name(), Sha256::digest(bytes))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let files = artifacts();
+    assert!(!files.is_empty());
+    let calls = fixture.clicked_green.load(Ordering::Relaxed);
+    let assert_unchanged = async || {
+        let (status, after) = h
+            .json_req(Method::GET, &format!("{base}/state"), None)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(before, after);
+        assert_eq!(artifacts(), files);
+        assert_eq!(fixture.clicked_green.load(Ordering::Relaxed), calls);
+    };
+    for tool in [
+        "browser_open",
+        "browser_close",
+        "browser_click",
+        "browser_type",
+        "browser_snapshot",
+        "browser_extract",
+        "browser_screenshot",
+    ] {
+        let (st, err) = h
+            .json_req(
+                Method::POST,
+                &format!("{base}/action"),
+                Some(json!({
+                    "tool": tool,
+                    "url": fixture.url("/clicked-green"),
+                    "selector": "form",
+                    "text": "late",
+                    "runId": run_id
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{tool}: {err}");
+        assert_eq!(err["error"]["code"], "blocked_by_human_wall");
+        assert_unchanged().await;
+    }
+    if !before["activeWall"].is_null() {
+        let (st, err) = h
+            .json_req(
+                Method::POST,
+                &format!("{base}/action"),
+                Some(json!({ "tool": "browser_open", "url": fixture.url("/clicked-green") })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{err}");
+        assert_eq!(err["error"]["code"], "blocked_by_human_wall");
+        assert_unchanged().await;
+    }
+    let (st, err) = h
+        .json_req(
+            Method::POST,
+            &format!("{base}/action"),
+            Some(json!({ "tool": "browser_upload", "runId": run_id, "files": ["late.txt"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["error"]["code"], "unknown_browser_tool");
+    assert_unchanged().await;
+}
+
 #[tokio::test]
 async fn bots_browser_live_w14_redaction_wall_and_fail_closed_e2e() {
     let h = TestHarness::start("bots").await;
@@ -868,15 +955,7 @@ async fn bots_browser_live_w14_redaction_wall_and_fail_closed_e2e() {
         .await;
     assert!(st_trav == StatusCode::BAD_REQUEST || st_trav == StatusCode::NOT_FOUND);
 
-    let (st_blocked_click, blocked_click) = h
-        .json_req(
-            Method::POST,
-            &format!("/api/bots/{bot_id}/browser/action"),
-            Some(json!({ "tool": "browser_click", "runId": run_id, "selector": "form" })),
-        )
-        .await;
-    assert_eq!(st_blocked_click, StatusCode::CONFLICT, "{blocked_click}");
-    assert_eq!(blocked_click["error"]["code"], "blocked_by_human_wall");
+    assert_browser_run_blocked(&h, &fixture, &bot_id, &run_id, true).await;
 
     let (st_bad_resolve, bad_resolve) = h
         .json_req(
@@ -913,6 +992,7 @@ async fn bots_browser_live_w14_redaction_wall_and_fail_closed_e2e() {
     assert_eq!(resolved["ok"], true);
     assert_eq!(resolved["runId"], run_id);
     assert_eq!(resolved["runState"], "DONE");
+    assert_browser_run_blocked(&h, &fixture, &bot_id, &run_id, false).await;
 
     let (st_second, second_err) = h
         .json_req(
@@ -926,6 +1006,52 @@ async fn bots_browser_live_w14_redaction_wall_and_fail_closed_e2e() {
         second_err["error"]["code"],
         "run_state_not_waiting_human_wall"
     );
+
+    let (st, next) = h
+        .json_req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/runs"),
+            Some(json!({ "domain": "browser_ops", "prompt": "inspect new fixture" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{next}");
+    let next_id = next["runId"].as_str().expect("new runId");
+    assert_ne!(next_id, run_id);
+    let (st, reopened) = h
+        .json_req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/browser/action"),
+            Some(json!({
+                "tool": "browser_open",
+                "runId": next_id,
+                "url": fixture.url("/adversarial")
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{reopened}");
+    assert_eq!(reopened["title"], "Adversarial Fixture");
+    assert_browser_run_blocked(&h, &fixture, &bot_id, &run_id, true).await;
+
+    let (st, handed_off) = h
+        .json_req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/browser/action"),
+            Some(json!({ "tool": "browser_click", "runId": next_id, "selector": "#go-login" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{handed_off}");
+    assert_eq!(handed_off["runState"], "WAITING_HUMAN_WALL");
+    assert_browser_run_blocked(&h, &fixture, &bot_id, next_id, true).await;
+    let (st, aborted) = h
+        .json_req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/browser/wall/resolve"),
+            Some(json!({ "action": "abort", "runId": next_id })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{aborted}");
+    assert_eq!(aborted["runState"], "CANCELLED");
+    assert_browser_run_blocked(&h, &fixture, &bot_id, next_id, false).await;
 
     let mut seen_events = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
