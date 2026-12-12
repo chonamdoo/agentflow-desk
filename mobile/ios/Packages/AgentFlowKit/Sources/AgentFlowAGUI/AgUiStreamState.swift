@@ -159,6 +159,7 @@ public enum AgUiStateReducer {
         var next = state
         switch event {
         case .runStarted(_, let runId, let timestamp):
+            guard !state.progressGuard.isRunTerminal(runId) else { return state }
             next.activeRunId = runId
             next.isRunning = true
             next.lastRunError = nil
@@ -171,6 +172,7 @@ public enum AgUiStateReducer {
             next.lastHeartbeatSequence += 1
 
         case .runFinished(_, let runId, _, let outcome, let interrupt, _):
+            guard !state.progressGuard.isRunTerminal(runId) else { return state }
             next.activeRunId = runId
             next.isRunning = false
             next.liveProgressLabel = nil
@@ -184,6 +186,9 @@ public enum AgUiStateReducer {
             }
 
         case .runError(_, let runId, _, let message, let code):
+            guard !state.progressGuard.isRunTerminal(runId)
+                || (state.activeRunId == runId && state.activeInterrupt != nil && state.lastRunError == nil)
+            else { return state }
             next.activeRunId = runId
             next.isRunning = false
             next.liveProgressLabel = nil
@@ -193,12 +198,14 @@ public enum AgUiStateReducer {
             next.lastRunError = code.map { "[\($0)] \(message)" } ?? message
 
         case .stepStarted(_, let runId, let stepName, _):
+            guard !state.progressGuard.isRunTerminal(runId) else { return state }
             next.activeRunId = runId
             if !next.activeSteps.contains(stepName) {
                 next.activeSteps.append(stepName)
             }
 
         case .stepFinished(_, let runId, let stepName, _):
+            guard !state.progressGuard.isRunTerminal(runId) else { return state }
             next.activeRunId = runId
             next.activeSteps.removeAll { $0 == stepName }
             if !next.completedSteps.contains(stepName) {
@@ -206,13 +213,13 @@ public enum AgUiStateReducer {
             }
 
         case .textMessageStart(let messageId, let role, let timestamp):
+            guard !state.progressGuard.isMessageTerminal(messageId) else { return state }
             if role == .assistant, let normalizedId = BotMessageMergePolicy.normalizedId(messageId) {
                 next.activeStreamMessageId = normalizedId
             }
             if let index = next.messages.firstIndex(where: { $0.id == messageId }) {
-                // A replayed start (reconnect) restarts the message instead of appending to it twice.
+                guard !next.messages[index].isFinished else { return state }
                 next.messages[index].text = ""
-                next.messages[index].isFinished = false
             } else {
                 next.messages.append(
                     AgUiTranscriptMessage(
@@ -227,6 +234,7 @@ public enum AgUiStateReducer {
 
         case .textMessageContent(let messageId, let delta, let timestamp):
             if let index = next.messages.firstIndex(where: { $0.id == messageId }) {
+                guard !next.messages[index].isFinished else { return state }
                 next.messages[index].text += delta
             } else {
                 next.messages.append(

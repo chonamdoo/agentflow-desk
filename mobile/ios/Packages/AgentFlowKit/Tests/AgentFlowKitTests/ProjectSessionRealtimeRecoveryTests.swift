@@ -285,6 +285,125 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
         XCTAssertEqual(tieDetail.messages[2].content, "output fallback")
     }
 
+    func testProgressSequenceRejectsStaleAndDuplicateEnvelopesButAllowsNextTurn() {
+        let frame = """
+        {"type":"events","events":[
+          {"seq":89,"type":"agent.turn.progress","payload":{"sessionId":"\(sessionId)","turnId":"a","label":"2/4"}},
+          {"seq":88,"type":"agent.turn.progress","payload":{"sessionId":"\(sessionId)","turnId":"a","label":"1/4"}},
+          {"seq":89,"type":"agent.turn.progress","payload":{"sessionId":"\(sessionId)","turnId":"a","label":"2/4"}},
+          {"seq":90,"type":"agent.turn.progress","payload":{"sessionId":"\(sessionId)","turnId":"a","label":"3/4"}},
+          {"seq":91,"type":"agent.turn.progress","payload":{"sessionId":"\(sessionId)","turnId":"b","label":"1/4"}}
+        ]}
+        """
+        let data = Data(frame.utf8)
+        let expected: [DeskSessionEvent] = [
+            .progress(sessionId: sessionId, turnId: "a", label: "2/4"),
+            .progress(sessionId: sessionId, turnId: "a", label: "3/4"),
+            .progress(sessionId: sessionId, turnId: "b", label: "1/4")
+        ]
+        XCTAssertEqual(DeskRealtimeFrameParser.parseSessionEvents(from: data, sessionId: sessionId), expected)
+        var cursor = DeskRealtimeFrameParser.SessionCursor(sequence: 89)
+        XCTAssertEqual(DeskRealtimeFrameParser.parseSessionEvents(from: data, sessionId: sessionId, cursor: &cursor), expected)
+        XCTAssertEqual(DeskRealtimeFrameParser.parseSessionEvents(from: data, sessionId: sessionId, cursor: &cursor), [])
+        let heartbeat = """
+        {"type":"events","events":[
+          {"seq":91,"type":"agent.turn.progress","payload":{"sessionId":"\(sessionId)","turnId":"b","label":"2/4"},"ts":500},
+          {"seq":91,"type":"agent.turn.progress","payload":{"sessionId":"\(sessionId)","turnId":"b","label":"1/4"},"ts":400}
+        ]}
+        """
+        XCTAssertEqual(DeskRealtimeFrameParser.parseSessionEvents(from: Data(heartbeat.utf8), sessionId: sessionId, cursor: &cursor), [
+            .progress(sessionId: sessionId, turnId: "b", label: "2/4")
+        ])
+    }
+
+    func testServerFractionalTimestampPreservesProgressAndDurableCompletionInSameFrame() {
+        let frame = """
+        {"type":"events","events":[
+          {"seq":7,"ts":"2026-12-12T15:05:36.570878+00:00","type":"agent.turn.progress","payload":{"sessionId":"\(sessionId)","turnId":"t","label":"2/4"}},
+          {"seq":7,"ts":100,"type":"agent.turn.progress","payload":{"sessionId":"\(sessionId)","turnId":"t","label":"1/4"}},
+          {"seq":8,"ts":"2026-12-12T15:05:38+00:00","type":"agent.turn.completed","payload":{"sessionId":"\(sessionId)","turnId":"t"}}
+        ]}
+        """
+        var cursor = DeskRealtimeFrameParser.SessionCursor()
+        XCTAssertEqual(DeskRealtimeFrameParser.parseSessionEvents(from: Data(frame.utf8), sessionId: sessionId, cursor: &cursor), [
+            .progress(sessionId: sessionId, turnId: "t", label: "2/4"),
+            .terminal(sessionId: sessionId, turnId: "t")
+        ])
+        XCTAssertEqual(cursor.lastActivity, 1_797_087_936_570)
+    }
+
+    func testSameTurnStepCannotRegressWhenCursorOrClockAdvances() {
+        for (sequence, time) in [(89, 110), (90, 90)] {
+            let frame = """
+            {"type":"events","events":[
+              {"seq":89,"ts":100,"type":"agent.turn.progress","payload":{"sessionId":"\(sessionId)","turnId":"a","label":"2/4"}},
+              {"seq":88,"ts":90,"type":"agent.turn.progress","payload":{"sessionId":"\(sessionId)","turnId":"a","label":"1/4"}},
+              {"seq":\(sequence),"ts":\(time),"type":"agent.turn.progress","payload":{"sessionId":"\(sessionId)","turnId":"a","label":"1/4"}},
+              {"seq":90,"ts":120,"type":"agent.turn.progress","payload":{"sessionId":"\(sessionId)","turnId":"a","label":"3/4"}}
+            ]}
+            """
+            XCTAssertEqual(DeskRealtimeFrameParser.parseSessionEvents(from: Data(frame.utf8), sessionId: sessionId), [
+                .progress(sessionId: sessionId, turnId: "a", label: "2/4"),
+                .progress(sessionId: sessionId, turnId: "a", label: "3/4")
+            ])
+        }
+    }
+
+    func testPartialClocksDoNotReviveATerminatedTurnOrRegressTheCurrentStep() {
+        var cursor = DeskRealtimeFrameParser.SessionCursor()
+        func feed(_ turn: String, _ label: String, _ seq: Int?, _ ts: Int?, terminal: Bool = false) -> [DeskSessionEvent] {
+            let frame = """
+            {"seq":\(seq.map(String.init) ?? "null"),"ts":\(ts.map(String.init) ?? "null"),
+             "type":"agent.turn.\(terminal ? "completed" : "progress")",
+             "payload":{"sessionId":"\(sessionId)","turnId":"\(turn)","label":"\(label)"}}
+            """
+            return DeskRealtimeFrameParser.parseSessionEvents(from: Data(frame.utf8), sessionId: sessionId, cursor: &cursor)
+        }
+        func step(_ turn: String, _ label: String) -> [DeskSessionEvent] {
+            [.progress(sessionId: sessionId, turnId: turn, label: label)]
+        }
+        XCTAssertEqual(feed("a", "1/4", nil, nil), step("a", "1/4"))
+        XCTAssertEqual(feed("a", "1/4", nil, nil), [])
+        XCTAssertEqual(feed("a", "2/4", 89, nil), step("a", "2/4"))
+        XCTAssertEqual(feed("a", "1/4", 89, 100), [])
+        XCTAssertEqual(feed("a", "3/4", 89, nil), step("a", "3/4"))
+        XCTAssertEqual(feed("a", "", 89, 150, terminal: true), [.terminal(sessionId: sessionId, turnId: "a")])
+        XCTAssertEqual(feed("b", "1/4", 90, 200), step("b", "1/4"))
+        XCTAssertEqual(feed("a", "4/4", 90, 300), [])
+        XCTAssertEqual(feed("a", "4/4", nil, nil), [])
+        XCTAssertEqual(feed("b", "1/4", 90, 230), [])
+        XCTAssertEqual(cursor.lastActivity, 230)
+        XCTAssertEqual(feed("b", "2/4", 90, 200), step("b", "2/4"))
+        XCTAssertEqual(feed("b", "3/4", 90, 210), step("b", "3/4"))
+        XCTAssertEqual(cursor.lastActivity, 230)
+        XCTAssertEqual(feed("b", "1/4", 91, 210), [])
+        XCTAssertEqual(feed("b", "1/5", 91, 300), step("b", "1/5"))
+        cursor.resume(from: 100, subscribingFrom: 95, previous: 95)
+        XCTAssertEqual(feed("b", "2/4", 96, 400), [])
+        XCTAssertEqual(feed("b", "4/4", 96, 200), step("b", "4/4"))
+        XCTAssertEqual(feed("c", "1/4", 96, nil), step("c", "1/4"))
+        XCTAssertEqual(feed("b", "4/4", 97, 420), [])
+    }
+
+    func testSameCursorRejectsAmbiguousReplayWithoutConsumingDurableEvents() {
+        var cursor = DeskRealtimeFrameParser.SessionCursor()
+        func parse(_ seq: Int, _ turn: String, _ label: String, session: String, type: String = "agent.turn.progress") -> [DeskSessionEvent] {
+            let frame = """
+            {"seq":\(seq),"type":"\(type)","payload":{"sessionId":"\(session)","turnId":"\(turn)","label":"\(label)"}}
+            """
+            return DeskRealtimeFrameParser.parseSessionEvents(from: Data(frame.utf8), sessionId: sessionId, cursor: &cursor)
+        }
+        XCTAssertEqual(parse(99, "x", "1/4", session: "other"), [])
+        XCTAssertEqual(parse(89, "a", "2/4", session: sessionId), [.progress(sessionId: sessionId, turnId: "a", label: "2/4")])
+        XCTAssertEqual(parse(89, "a", "1/4", session: sessionId), [])
+        XCTAssertEqual(parse(89, "a", "2/4", session: sessionId), [])
+        XCTAssertEqual(parse(89, "b", "1/4", session: sessionId), [.progress(sessionId: sessionId, turnId: "b", label: "1/4")])
+        XCTAssertEqual(parse(89, "a", "3/4", session: sessionId), [])
+        XCTAssertEqual(parse(89, "a", "", session: sessionId, type: "agent.turn.completed"), [.terminal(sessionId: sessionId, turnId: "a")])
+        XCTAssertEqual(parse(89, "a", "", session: sessionId, type: "agent.turn.completed"), [])
+        XCTAssertEqual(parse(89, "a", "4/4", session: sessionId), [])
+    }
+
     func testParseSessionEventsPreservesEnvelopeOrderWhenTerminalPrecedesNextTurnProgress() {
         let frame = """
         {"type":"events","events":[
@@ -341,6 +460,12 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
         ])
         let socket2 = ProjectSessionScriptedSocket(steps: [
             .receive(#"{"type":"hello","protocolVersion":1,"seq":924}"#),
+            .receive("""
+            {"type":"events","events":[
+              {"seq":920,"type":"agent.turn.progress","payload":{"sessionId":"\(sessionId)","turnId":"\(turnId)","label":"과거"}},
+              {"seq":921,"type":"agent.turn.progress","payload":{"sessionId":"\(sessionId)","turnId":"\(turnId)","label":"명령 실행 중...","phase":"executing","heartbeat":true,"hasOutput":false},"ts":1000}
+            ]}
+            """),
             .receive(#"{"type":"resync_required","reason":"retention_gap","requestedFromSeq":921,"minAvailableSeq":923,"headSeq":924}"#),
             .receive("""
             {"type":"events","events":[
