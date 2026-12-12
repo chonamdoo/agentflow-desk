@@ -170,7 +170,7 @@ public enum RoomDetailIntent: Sendable, Equatable {
     case deliveryLoaded(roomId: String, context: RoomDeliveryContext?, pending: PendingRoomDelivery?)
     case deliveryDeferred(RoomDeliveryContext, PendingRoomDelivery, message: String)
     case deliveryInvalidated(RoomDeliveryContext)
-    case retryRejected(RoomDeliveryContext, RoomComposerDraft, message: String)
+    case retryRejected(RoomDeliveryContext, PendingRoomDelivery, RoomComposerDraft, message: String)
     case retryDelivery(PendingRoomDelivery)
     case discardDelivery(PendingRoomDelivery)
     case deliveryDiscarded(RoomDeliveryContext, PendingRoomDelivery)
@@ -565,16 +565,18 @@ public struct RoomDetailReducer: MviReducer {
             next.pending = nil
             return ReduceResult(state: next, effects: [.fetchRoom(roomId: context.roomId)])
 
-        case .retryRejected(let context, let draft, let message):
+        case .retryRejected(let context, let record, let draft, let message):
             guard next.draftOwners[context.roomId] == context else { return ReduceResult(state: next) }
-            next.inFlightSendDraftsByRoomId[context.roomId] = draft
-            if next.roomId == context.roomId {
-                next.pending = nil
-                if next.composerText.isEmpty, next.attachments.isEmpty { next.replyTarget = draft.replyTarget }
+            var explanation = message
+            if next.roomId == context.roomId, next.pending == record,
+               next.composerText.isEmpty, next.attachments.isEmpty {
+                next.composerText = draft.composerText
+                next.attachments = draft.attachments
+                next.replyTarget = draft.replyTarget
+                next.draftsByRoomId[context.roomId] = draft
+                explanation += " 원문을 초안으로 복원했어요. 기존 요청을 지우면 수정할 수 있어요."
             }
-            let failed = reduce(state: next, intent: .sendFailed(message, roomId: context.roomId))
-            guard next.roomId == context.roomId else { return failed }
-            return ReduceResult(state: failed.state, effects: [.fetchRoom(roomId: context.roomId)])
+            return reduce(state: next, intent: .deliveryDeferred(context, record, message: explanation))
 
         case .deliveryDiscarded(let context, let record):
             guard next.draftOwners[context.roomId] == context else { return ReduceResult(state: next) }

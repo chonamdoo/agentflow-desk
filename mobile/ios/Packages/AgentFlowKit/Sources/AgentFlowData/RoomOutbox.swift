@@ -47,7 +47,9 @@ public struct RoomDeliveryConfirmed: Error {
 
 actor RoomOutbox {
     private var busy: [String: [CheckedContinuation<Void, Never>]] = [:]
-    private var confirmed: [String: String] = [:]
+    private func confirmation(_ key: RoomDeliveryKey) -> String {
+        "pending-room-confirmed.\(key.owner).\(key.context.slot)"
+    }
     private let directory: URL
 
     init(directory: URL = URL.applicationSupportDirectory.appending(path: "PendingRooms")) {
@@ -59,6 +61,10 @@ actor RoomOutbox {
     }
 
     func clear(owner: String) throws {
+        let prefix = "pending-room-confirmed.\(owner)."
+        for name in UserDefaults.standard.dictionaryRepresentation().keys where name.hasPrefix(prefix) {
+            UserDefaults.standard.removeObject(forKey: name)
+        }
         do {
             try FileManager.default.removeItem(at: directory.appending(path: owner))
         } catch CocoaError.fileNoSuchFile {
@@ -77,7 +83,7 @@ actor RoomOutbox {
             let body = try AES.GCM.open(AES.GCM.SealedBox(combined: encrypted), using: key.secret)
             let header = try JSONDecoder().decode(Header.self, from: body)
             guard header.roomSendScope == key.context.scope else { throw DomainError.noActiveProfile }
-            let delivered = confirmed[key.context.slot] == header.clientMessageId
+            let delivered = UserDefaults.standard.string(forKey: confirmation(key)) == header.clientMessageId
             return (PendingRoomDelivery(id: header.clientMessageId, damaged: false, confirmed: delivered), body)
         } catch {
             let digest = Data(SHA256.hash(data: encrypted)).base64EncodedString()
@@ -103,7 +109,7 @@ actor RoomOutbox {
             throw DomainError.invalidInput("전송 기록이 바뀌었어요. 다시 확인해 주세요.")
         }
         try FileManager.default.removeItem(at: url(key))
-        confirmed.removeValue(forKey: key.context.slot)
+        UserDefaults.standard.removeObject(forKey: confirmation(key))
     }
 
     private func restoredDraft(_ data: Data) throws -> RoomComposerDraft {
@@ -165,13 +171,17 @@ actor RoomOutbox {
             default:
                 throw RoomDeliveryDeferred(cause: error, record: record)
             }
-            let draft = try retry.map { _ in try restoredDraft(body) }
+            if retry != nil {
+                if case .serverRefused(let code, _) = refusal, ["turn_seq_conflict", "room_not_active"].contains(code) {
+                    throw RoomRetryRejected(cause: refusal, draft: try restoredDraft(body))
+                }
+                throw RoomDeliveryDeferred(cause: refusal, record: record)
+            }
             do {
                 try FileManager.default.removeItem(at: url(key))
             } catch {
                 throw RoomDeliveryDeferred(cause: error, record: record)
             }
-            if let draft { throw RoomRetryRejected(cause: refusal, draft: draft) }
             throw refusal
         }
         do {
@@ -179,7 +189,7 @@ actor RoomOutbox {
         } catch CocoaError.fileNoSuchFile {
             return room
         } catch {
-            confirmed[slot] = record.id
+            UserDefaults.standard.set(record.id, forKey: confirmation(key))
             throw RoomDeliveryConfirmed(room: room, record: PendingRoomDelivery(id: record.id, damaged: false, confirmed: true))
         }
         return room

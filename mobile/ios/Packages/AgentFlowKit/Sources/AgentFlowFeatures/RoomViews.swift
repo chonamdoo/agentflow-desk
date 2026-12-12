@@ -667,6 +667,11 @@ public struct RoomDetailView: View {
         .onAppear {
             store.send(.open(roomId: roomId))
         }
+        .onChange(of: store.state.roomId) { previous, current in
+            if previous == roomId, current == nil {
+                store.send(.open(roomId: roomId))
+            }
+        }
         .onChange(of: store.state.pendingBotHandoff) { _, handoff in
             guard let handoff else { return }
             onOpenBotHandoff?(handoff)
@@ -1260,7 +1265,7 @@ public struct RoomDetailView: View {
                         } else if record.damaged {
                             Text("보류 기록이 손상됐어요. 대화 내역을 확인한 뒤 기록을 지워 주세요.")
                         } else {
-                            Text("전송 결과를 확인하지 못했어요. 다시 보내도 한 번만 실행돼요.")
+                            Text("전송 결과를 확인하지 못했어요. 대화 내역을 먼저 확인하세요. 기록을 지우면 같은 요청으로 다시 보낼 수 없어요.")
                         }
                     }
                     .font(.footnote)

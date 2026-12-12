@@ -242,7 +242,11 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
                 XCTAssertEqual(rejected.draft.attachments.first?.sizeBytes, attachment.sizeBytes)
                 XCTAssertEqual(rejected.draft.replyTarget, .bot(botId: "editor", displayName: "editor"))
             }
-            let removed = try await restart.pending(key)
+            let recovered = RoomOutbox(directory: folder)
+            let preserved = try await recovered.pending(key)
+            XCTAssertEqual(preserved, saved)
+            try await recovered.discard(key, record: saved)
+            let removed = try await recovered.pending(key)
             XCTAssertNil(removed)
         }
     }

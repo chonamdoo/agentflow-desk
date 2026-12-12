@@ -467,8 +467,8 @@ public final class AppStores {
                             dispatch(.messageSent(confirmed.room, roomId: id))
                             botsStore.send(.roomUpserted(confirmed.room))
                             dispatch(.deliveryLoaded(roomId: id, context: context, pending: confirmed.record))
-                        } else if let rejected = error as? RoomRetryRejected {
-                            dispatch(.retryRejected(context, rejected.draft, message: Self.roomErrorMessage(rejected.cause)))
+                        } else if let rejected = error as? RoomRetryRejected, let retry {
+                            dispatch(.retryRejected(context, retry, rejected.draft, message: Self.roomErrorMessage(rejected.cause)))
                         } else if let deferred = error as? RoomDeliveryDeferred {
                             notifyIfUnauthorized(deferred.cause)
                             dispatch(.deliveryDeferred(context, deferred.record, message: Self.roomErrorMessage(deferred.cause)))
