@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
 use af_desk_db::rusqlite::params;
+use af_desk_db::write_bots::AppendMemoryNoteInput;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use http_body_util::{BodyExt, Full};
@@ -232,6 +233,49 @@ async fn spawn_mock_mcp_server(fail_mode: bool) -> SocketAddr {
     addr
 }
 
+async fn pair_readonly(h: &Harness) -> String {
+    let (st, pair_code) = req_json(
+        h.port(),
+        "POST",
+        "/api/network/mobile-pair",
+        Some(json!({ "allowLoopback": true, "scope": "mobile:readonly" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, auth) = req_json_with_token(
+        h.port(),
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        &[],
+        Some(json!({
+            "code": pair_code["code"],
+            "env": pair_code["environmentId"],
+            "deviceId": "dev-ro-onb",
+            "deviceName": "dev-ro-onb",
+            "platform": "ios"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    auth["sessionToken"].as_str().expect("ro token").to_string()
+}
+
+fn live_restore_state(h: &Harness, ids: [&str; 2]) -> Value {
+    let db = DeskDb::open(&h.data_dir.join("agentflow.db"), Some(&migrations_dir()))
+        .expect("open live state");
+    let records = ids.map(|id| {
+        let chat = db.list_bot_chat_messages(id, Some(id)).expect("chat");
+        let memory = db.list_bot_memory_notes(id, true).expect("all memory");
+        let content = format!("chat-{id}");
+        let body = format!("note-{id}");
+        assert!(chat.iter().any(|row| row["content"] == content));
+        assert!(memory.iter().any(|row| row["body"] == body));
+        json!([chat, memory])
+    });
+    json!([db.get_estop_state().expect("estop"), records])
+}
+
 #[tokio::test]
 async fn backup_restore_persists_lists_validates_and_sanitizes_per_contract() {
     let root = temp_root("backup-restore");
@@ -440,6 +484,70 @@ async fn backup_restore_persists_lists_validates_and_sanitizes_per_contract() {
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{remote_err}");
+
+    let ids = [bot_id.as_str(), bot2_id.as_str()];
+    {
+        let db = DeskDb::open(&h2.data_dir.join("agentflow.db"), Some(&migrations_dir()))
+            .expect("open live db");
+        for id in ids {
+            db.append_bot_chat_notice_message(id, Some(id), &format!("chat-{id}"), None, None)
+                .expect("post-backup message");
+            db.append_bot_memory_note(AppendMemoryNoteInput {
+                bot_id: id,
+                note_id: id,
+                title: "Restore check",
+                body: &format!("note-{id}"),
+                pinned: false,
+                priority: 1,
+                expires_at: None,
+                scope_ref: None,
+            })
+            .expect("post-backup memory");
+        }
+    }
+    let token = pair_readonly(&h2).await;
+    let before = live_restore_state(&h2, ids);
+    for (route, request) in [
+        ("/api/bots/backups/restore", json!({ "botId": bot_id })),
+        ("/api/bots/backups/restore", json!({ "scope": "bot" })),
+        ("/api/bots/backups/restore", json!({})),
+        ("/api/bots/backups/restore", json!([])),
+        ("/api/bots/backups/restore", Value::Null),
+        (
+            "/api/bots/backups/restore",
+            json!({ "fileName": file_name, "backupId": file_name }),
+        ),
+        (
+            "/api/bots/backups/restore",
+            json!({ "fileName": file_name, "backupId": "different" }),
+        ),
+        (
+            "/api/bots/backups/restore",
+            json!({ "fileName": file_name, "botId": bot_id }),
+        ),
+        (
+            "/api/bots/backups/restore",
+            json!({ "backupId": "absent", "scope": { "botId": bot_id } }),
+        ),
+        (
+            "/api/bots/backups/restore?botId=backup-alpha",
+            json!({ "fileName": file_name }),
+        ),
+    ] {
+        let (st, rejected) = req_json(h2.port(), "POST", route, Some(request)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{rejected}");
+        assert_eq!(rejected["error"]["code"], "invalid_restore_request");
+        assert_eq!(live_restore_state(&h2, ids), before);
+        let (status, _) =
+            req_json_with_token(h2.port(), "GET", "/api/snapshot", Some(&token), &[], None).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (st, retained) = req_json(h2.port(), "GET", &format!("/api/bots/{bot2_id}"), None).await;
+    assert_eq!(st, StatusCode::OK, "{retained}");
+    assert_eq!(retained["bot"]["botId"], bot2_id);
+    let (st, original) = req_json(h2.port(), "GET", &format!("/api/bots/{bot_id}"), None).await;
+    assert_eq!(st, StatusCode::OK, "{original}");
+    assert_eq!(original["bot"]["policyEpoch"], 7);
 
     let (st, restored) = req_json(
         h2.port(),
@@ -756,34 +864,7 @@ async fn onboarding_first_chat_accept_and_mcp_connectors_persist_and_enforce_gua
         "{channels}"
     );
 
-    let (st, pair_code) = req_json(
-        h.port(),
-        "POST",
-        "/api/network/mobile-pair",
-        Some(json!({ "allowLoopback": true, "scope": "mobile:readonly" })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{pair_code}");
-    let (st, ro_auth) = req_json_with_token(
-        h.port(),
-        "POST",
-        "/api/auth/pair/exchange",
-        None,
-        &[],
-        Some(json!({
-            "code": pair_code["code"],
-            "env": pair_code["environmentId"],
-            "deviceId": "dev-ro-onb",
-            "deviceName": "dev-ro-onb",
-            "platform": "ios"
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{ro_auth}");
-    let ro_token = ro_auth["sessionToken"]
-        .as_str()
-        .expect("ro sessionToken")
-        .to_string();
+    let ro_token = pair_readonly(&h).await;
     let (st, ro_accept_err) = req_json_with_token(
         h.port(),
         "POST",

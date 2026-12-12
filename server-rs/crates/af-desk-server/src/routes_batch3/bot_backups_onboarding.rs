@@ -307,13 +307,18 @@ pub(crate) async fn handle_restore_bot_backup(
         Ok(v) => v,
         Err(resp) => return *resp,
     };
-    let raw_name = trimmed_str(&body, "fileName")
-        .or_else(|| trimmed_str(&body, "backupId").map(|id| format!("backup-{id}.db")));
+    let raw_name = body
+        .as_object()
+        .filter(|fields| fields.len() == 1 && ctx.raw_query.is_none_or(str::is_empty))
+        .and_then(|_| {
+            trimmed_str(&body, "fileName")
+                .or_else(|| trimmed_str(&body, "backupId").map(|id| format!("backup-{id}.db")))
+        });
     let Some(raw_file_name) = raw_name else {
         return ctx.err(
             StatusCode::BAD_REQUEST,
             "invalid_restore_request",
-            "fileName or backupId is required",
+            "Full restore requires exactly one fileName or backupId and no scope.",
         );
     };
     let file_name = match validate_backup_file_name(&raw_file_name) {
