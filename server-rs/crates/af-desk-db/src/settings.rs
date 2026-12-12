@@ -1446,6 +1446,43 @@ fn is_model_favorite(entry: &Value) -> bool {
             .is_none_or(|id| id.as_str().is_some_and(is_model_account_id))
 }
 
+pub(crate) fn validate_utility_model(settings: &Value) -> Result<(), DbError> {
+    let Some(utility) = settings.get("utilityModel") else {
+        return Ok(());
+    };
+    let utility = require_settings_object(utility, "utilityModel")?;
+    if let Some(provider) = utility.get("provider")
+        && !provider.as_str().is_some_and(is_valid_provider_id)
+    {
+        return Err(invalid_settings_patch("Invalid utilityModel.provider"));
+    }
+    if let Some(model) = utility.get("model")
+        && !model.is_null()
+        && !model.is_string()
+    {
+        return Err(invalid_settings_patch(
+            "utilityModel.model must be a string or null",
+        ));
+    }
+    if let Some(jobs) = utility.get("jobs") {
+        let jobs = require_settings_object(jobs, "utilityModel.jobs")?;
+        for field in [
+            "followups",
+            "readAloudSummary",
+            "sessionTitles",
+            "noticeSummaries",
+            "handoffSummaries",
+        ] {
+            if jobs.get(field).is_some_and(|value| !value.is_boolean()) {
+                return Err(invalid_settings_patch(format!(
+                    "utilityModel.jobs.{field} must be a boolean"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_models(models: &Value) -> Result<(), DbError> {
     let models = require_settings_object(models, "models")?;
     if let Some(hidden) = models.get("hidden") {
@@ -2671,6 +2708,58 @@ mod tests {
             assert_eq!(fs::read(dir.join("settings.json")).unwrap(), saved);
         }
         assert_eq!(db.head_seq().unwrap(), seq);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn merged_utility_model_rejects_invalid_settings_before_persistence() {
+        let dir = temp_dir("merged-utility-model");
+        let file = dir.join("settings.json");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).unwrap();
+        let mut utility = json!({"provider":"local-1","model":"old","jobs":{"followups":false}});
+        db.patch_settings_json(&dir, &json!({"utilityModel":utility}))
+            .unwrap();
+        let saved = fs::read(&file).unwrap();
+        let seq = db.head_seq().unwrap();
+        let models = json!({"custom":{"local-1":[{"id":"new"}]}});
+        for invalid in [
+            json!(false),
+            json!({"model":7}),
+            json!({"provider":"Bad"}),
+            json!({"jobs":[]}),
+            json!({"jobs":{"sessionTitles":"yes"}}),
+        ] {
+            let patch = json!({"models":models,"utilityModel":invalid});
+            assert!(matches!(
+                db.patch_settings_json(&dir, &patch),
+                Err(DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    ..
+                })
+            ));
+            assert_eq!(fs::read(&file).unwrap(), saved);
+        }
+        utility["model"] = json!(7);
+        let stored = json!({"utilityModel":utility}).to_string();
+        fs::write(&file, &stored).unwrap();
+        let patch = json!({"models":models,"utilityModel":{"jobs":{"sessionTitles":true}}});
+        assert!(matches!(
+            db.patch_settings_json(&dir, &patch),
+            Err(DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                ..
+            })
+        ));
+        assert_eq!(fs::read_to_string(&file).unwrap(), stored);
+        assert_eq!(db.head_seq().unwrap(), seq);
+        let repair = json!({"models":models,"utilityModel":{"provider":"auto","model":null}});
+        db.patch_settings_json(&dir, &repair).unwrap();
+        let settings = try_read_settings_json(&dir).unwrap();
+        assert_eq!(settings["models"], models);
+        assert_eq!(
+            settings["utilityModel"],
+            json!({"provider":"auto","model":null,"jobs":{"followups":false}})
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

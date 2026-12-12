@@ -4406,6 +4406,7 @@ fn apply_settings_patch_on_conn(
     let mut base = try_read_settings_json(data_dir)?;
     let prev_disabled = disabled_providers_from_settings(&base);
     merge_settings_value(&mut base, patch);
+    crate::settings::validate_utility_model(&base)?;
     crate::settings::sync_setup_completion_fields(&mut base, Some(patch), true);
     crate::settings::sync_appearance_fields(&mut base, Some(patch));
     crate::settings::dedup_disabled_providers(&mut base);
