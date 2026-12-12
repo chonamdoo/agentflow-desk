@@ -1061,6 +1061,20 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"file-replay",
         }]}})
     };
     let send = |port, id: &str| http_req(port, Method::POST, &endpoint, Some(body(id)));
+    let mut invalid = body("bad");
+    invalid["input"]["clientMessageId"] = json!(13);
+    for route in ["messages", "queue"] {
+        let (status, _) = http_req(
+            srv.port(),
+            Method::POST,
+            &format!("/api/sessions/{other}/{route}"),
+            Some(invalid.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!attachments(other).exists());
+        assert!(!calls.exists());
+    }
     let (a, b) = tokio::join!(send(srv.port(), "same"), send(srv.port(), "same"));
     assert_eq!((a.0, b.0), (StatusCode::OK, StatusCode::OK), "{a:?} {b:?}");
     assert!(a.1["turnId"].is_string());
@@ -1110,8 +1124,6 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"file-replay",
     assert_eq!(snap["turns"].as_array().unwrap().len(), 2);
     assert_eq!(count(), 2);
     assert_eq!(fs::read_to_string(&calls).unwrap(), "call\ncall\n");
-    let mut invalid = body("bad");
-    invalid["input"]["clientMessageId"] = json!(13);
     let (st, _) = http_req(srv.port(), Method::POST, &endpoint, Some(invalid)).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(count(), 2);
@@ -1122,12 +1134,11 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"file-replay",
     assert_eq!(a.1["message"]["id"], b.1["message"]["id"]);
     assert_eq!(a.1["messages"].as_array().unwrap().len(), 1);
     assert_eq!(count(), 3);
-    assert!(fs::read_dir(&data).unwrap().all(|f| {
-        !f.unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with(".tmp-chat-")
-    }));
+    assert!(
+        fs::read_dir(attachments(sid))
+            .unwrap()
+            .all(|f| { fs::read(f.unwrap().path()).unwrap() == b"abcdefgh" })
+    );
     assert_eq!(fs::read_to_string(&calls).unwrap(), "call\ncall\n");
     srv.shutdown().await;
     drop(db);

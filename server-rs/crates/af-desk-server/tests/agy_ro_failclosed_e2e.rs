@@ -347,6 +347,16 @@ async fn agy_read_only_and_unattended_paths_fail_closed_with_zero_spawn_and_zero
             )
             .await;
         assert_agy_ro_refused(st, &msg, &format!("legacy session message {idx}"));
+        let (status, refused) = fx.req(
+            Method::POST,
+            &format!("/api/sessions/{}/messages", legacy.id),
+            Some(json!({"input":{"clientMessageId":"file-only","attachments":[
+                {"name":"eight.txt","mimeType":"text/plain","dataBase64":"YWJjZGVmZ2g="}
+            ]}})),
+        ).await;
+        assert_agy_ro_refused(status, &refused, "read-only attachment");
+        assert!(!fx.root.join("data/chat-attachments/sessions").join(&legacy.id).exists());
+        assert!(db.list_items(&legacy.id).unwrap().is_empty());
         let (st, forked) = fx
             .req(
                 Method::POST,

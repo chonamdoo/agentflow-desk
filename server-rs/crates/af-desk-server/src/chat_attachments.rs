@@ -537,15 +537,35 @@ pub fn ingest_bot_conversation_chat_attachments(
 #[derive(Default)]
 pub(crate) struct PendingUploads {
     files: Vec<SavedChatAttachment>,
-    staged: Vec<PathBuf>,
+    contents: Vec<Vec<u8>>,
+    data_dir: PathBuf,
+    directory: PathBuf,
     published: usize,
 }
 
 impl PendingUploads {
+    pub(crate) fn has_uploads(&self) -> bool {
+        !self.files.is_empty()
+    }
+
     pub(crate) fn publish(&mut self) -> std::io::Result<()> {
-        for (staged, dest) in self.staged.iter().zip(&self.files) {
-            fs::rename(staged, &dest.path)?;
+        if !self.has_uploads() {
+            return Ok(());
+        }
+        check_attachment_directory(&self.data_dir, &self.directory, true)
+            .map_err(|err| std::io::Error::other(err.message))?;
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        for (dest, bytes) in self.files.iter().zip(&self.contents) {
+            let mut file = options.open(&dest.path)?;
             self.published += 1;
+            file.write_all(bytes)?;
+            file.sync_all()?;
         }
         Ok(())
     }
@@ -554,20 +574,15 @@ impl PendingUploads {
         if self.published != self.files.len() {
             return Vec::new();
         }
-        self.staged.clear();
+        self.published = 0;
         std::mem::take(&mut self.files)
     }
 }
 
 impl Drop for PendingUploads {
     fn drop(&mut self) {
-        for (index, staged) in self.staged.iter().enumerate() {
-            let path = if index < self.published {
-                &self.files[index].path
-            } else {
-                staged
-            };
-            let _ = fs::remove_file(path);
+        for saved in self.files.iter().take(self.published) {
+            let _ = fs::remove_file(&saved.path);
         }
     }
 }
@@ -611,9 +626,18 @@ fn stage_chat_attachments(
         return Ok((body.clone(), PendingUploads::default()));
     };
 
-    let root_dir = ensure_contained_dir_segments(data_dir, scope_segments)?;
-
-    let mut pending = PendingUploads::default();
+    fs::create_dir_all(data_dir).map_err(storage_error)?;
+    let data_dir = fs::canonicalize(data_dir).map_err(storage_error)?;
+    let mut directory = data_dir.join("chat-attachments");
+    directory.extend(scope_segments);
+    check_attachment_directory(&data_dir, &directory, false)?;
+    let mut pending = PendingUploads {
+        data_dir,
+        directory,
+        contents: Vec::new(),
+        files: Vec::new(),
+        published: 0,
+    };
     let mut metadata_values = Vec::with_capacity(prepared.len());
     for entry in prepared {
         match entry {
@@ -629,21 +653,7 @@ fn stage_chat_attachments(
             } => {
                 let id = new_uuid();
                 let disk_name = format!("{id}-{disk_safe_name}");
-                let dest_path = root_dir.join(&disk_name);
-                let staged = data_dir.join(format!(".tmp-chat-{}", new_uuid()));
-                let mut options = fs::OpenOptions::new();
-                options.create_new(true).write(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                let mut file = options.open(&staged).map_err(storage_error)?;
-                pending.staged.push(staged);
-                set_attachment_file_mode(pending.staged.last().expect("staged path"))
-                    .map_err(storage_error)?;
-                file.write_all(&bytes).map_err(storage_error)?;
-                file.sync_all().map_err(storage_error)?;
+                let dest_path = pending.directory.join(&disk_name);
                 let saved_att = SavedChatAttachment {
                     id,
                     name: display_name,
@@ -654,6 +664,7 @@ fn stage_chat_attachments(
                 };
                 metadata_values.push(sanitized_attachment_json(&saved_att));
                 pending.files.push(saved_att);
+                pending.contents.push(bytes);
             }
         }
     }
@@ -1601,40 +1612,22 @@ fn set_attachment_dir_mode(path: &Path) {
 #[cfg(not(unix))]
 fn set_attachment_dir_mode(_path: &Path) {}
 
-#[cfg(unix)]
-fn set_attachment_file_mode(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-fn set_attachment_file_mode(_path: &Path) -> std::io::Result<()> {
-    Ok(())
-}
-
-fn ensure_contained_dir_segments(
+fn check_attachment_directory(
     data_dir: &Path,
-    scope_segments: &[&str],
-) -> Result<PathBuf, AttachmentError> {
-    fs::create_dir_all(data_dir).map_err(|err| {
-        AttachmentError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "attachment_storage_failed",
-            err.to_string(),
-        )
-    })?;
-    let canon_data = fs::canonicalize(data_dir).map_err(|err| {
-        AttachmentError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "attachment_storage_failed",
-            err.to_string(),
-        )
-    })?;
-    let mut cur = canon_data.clone();
-    for seg in std::iter::once("chat-attachments").chain(scope_segments.iter().copied()) {
+    directory: &Path,
+    create: bool,
+) -> Result<(), AttachmentError> {
+    let mut cur = data_dir.to_path_buf();
+    for seg in directory
+        .strip_prefix(data_dir)
+        .expect("attachment under data directory")
+    {
         cur.push(seg);
         let meta = match fs::symlink_metadata(&cur) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !create {
+                    return Ok(());
+                }
                 if let Err(err) = fs::create_dir(&cur)
                     && err.kind() != std::io::ErrorKind::AlreadyExists
                 {
@@ -1652,23 +1645,21 @@ fn ensure_contained_dir_segments(
                 "Attachment storage directory is invalid",
             ));
         }
-        set_attachment_dir_mode(&cur);
+        if create {
+            set_attachment_dir_mode(&cur);
+        }
     }
-    let canon_target = fs::canonicalize(&cur).map_err(|err| {
-        AttachmentError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "attachment_storage_failed",
-            err.to_string(),
-        )
-    })?;
-    if !canon_target.starts_with(&canon_data) {
+    if !fs::canonicalize(&cur)
+        .map_err(storage_error)?
+        .starts_with(data_dir)
+    {
         return Err(AttachmentError::new(
             StatusCode::FORBIDDEN,
             "attachment_path_escape",
             "Attachment path escapes desk data directory",
         ));
     }
-    Ok(canon_target)
+    Ok(())
 }
 
 pub(crate) fn decode_base64_relaxed(encoded: &str) -> Option<Vec<u8>> {
@@ -1741,6 +1732,28 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn uncommitted_batch_never_overwrites_or_removes_an_existing_destination() {
+        let root = std::env::temp_dir().join(format!("af-chat-rollback-{}", new_uuid()));
+        fs::create_dir(&root).unwrap();
+        let input = json!({"name":"eight.txt","mimeType":"text/plain","dataBase64":"YWJjZGVmZ2g="});
+        let (_, mut pending) =
+            stage_session_uploads(&root, "s", &json!({"attachments":[input,input]})).unwrap();
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        fs::create_dir_all(&pending.directory).unwrap();
+        let first = pending.files[0].path.clone();
+        let existing = pending.files[1].path.clone();
+        fs::write(&existing, b"reserved").unwrap();
+        assert_eq!(
+            pending.publish().unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        drop(pending);
+        assert!(!first.exists());
+        assert_eq!(fs::read(&existing).unwrap(), b"reserved");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

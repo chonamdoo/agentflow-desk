@@ -499,8 +499,7 @@ async fn dispatch_session_turn_action_locked(
             }
         };
         let models = (selection.as_ref(), &effort_patch);
-        let val = if !matches!(act.as_str(), "interrupt" | "stop" | "compact")
-            && extract_prompt_text(&body).is_some()
+        let val = if pending.has_uploads() || (!is_control && extract_prompt_text(&body).is_some())
         {
             let prov_key = crate::policy_shadow::last_turn_provenance_key(&sid_c);
             let narrow = |previous: &str| {
