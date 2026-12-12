@@ -645,6 +645,17 @@ pub enum BackendMsg {
     ProviderAccountCreated(u64, Result<(), String>),
     ProviderAccountProbeStarted(u64, u64, String),
     ProviderAccountActionResult(u64, u64, Result<(), String>),
+    ProviderCliUpdateLoaded {
+        generation: u64,
+        provider_id: String,
+        result: Result<desk_protocol::ProviderCliUpdateStatus, String>,
+    },
+    ProviderCliReinstallResult {
+        generation: u64,
+        provider_id: String,
+        root: String,
+        result: Result<(), String>,
+    },
     AccountLoginCommandLoaded(u64, u64, Result<AccountLoginCommandResponse, String>),
     DismissAccountLoginCommand(u64, u64),
     SetupStatusLoaded(u64, u64, Result<SetupStatusResponse, String>),
@@ -825,6 +836,8 @@ impl BackendMsg {
             | Self::ProviderAccountCreated(generation, _)
             | Self::ProviderAccountProbeStarted(generation, ..)
             | Self::ProviderAccountActionResult(generation, ..)
+            | Self::ProviderCliUpdateLoaded { generation, .. }
+            | Self::ProviderCliReinstallResult { generation, .. }
             | Self::ProviderFailoverToast(generation, _)
             | Self::ProviderLimitReached(generation, _)
             | Self::SessionTurnFailed {
@@ -3628,6 +3641,58 @@ impl BackendController {
                 .send(BackendMsg::ProviderAccountActionResult(
                     generation, request, res,
                 ))
+                .await;
+        });
+    }
+
+    pub fn trigger_provider_cli_update(&self, generation: u64, provider_id: String) {
+        let Some((_, client)) = self.quota_request(generation, &self.quota_requests.action) else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .trigger_provider_cli_update(&provider_id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::ProviderCliUpdateLoaded {
+                    generation,
+                    provider_id,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn reinstall_af_root(&self, generation: u64, provider_id: String, root: String) {
+        let Some((_, client)) = self.quota_request(generation, &self.quota_requests.action) else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .reinstall_af_root(&root)
+                .await
+                .map_err(|e| e.to_string());
+            if result.is_ok()
+                && let Ok(updated) = client.get_provider_cli_update(&provider_id).await
+            {
+                let _ = tx
+                    .send(BackendMsg::ProviderCliUpdateLoaded {
+                        generation,
+                        provider_id: provider_id.clone(),
+                        result: Ok(updated),
+                    })
+                    .await;
+            }
+            let _ = tx
+                .send(BackendMsg::ProviderCliReinstallResult {
+                    generation,
+                    provider_id,
+                    root,
+                    result,
+                })
                 .await;
         });
     }

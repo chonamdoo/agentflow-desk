@@ -24,6 +24,7 @@ import { isNeutralSetupCheck, SUBSCRIPTION_CLI_IDS } from "@/lib/setup-compat";
 import { cn } from "@/lib/utils";
 import { ClaudeSupportRow } from "./claude-support";
 import { fixLabelKey, SetupFixDialog } from "./fix-dialog";
+import { ProviderCliUpdateRow } from "./provider-cli-update-row";
 
 type RowState = SetupCheck["state"] | "checking";
 type MarkResult = "ok" | "no" | "warn" | "idle" | "skip";
@@ -297,6 +298,9 @@ export function SetupChecklist() {
           )}
         </div>
         {id === "claude" && c?.installed && <ClaudeSupportRow />}
+        {SUBSCRIPTION_CLI_SET.has(id) && c?.installed ? (
+          <ProviderCliUpdateRow providerId={id} installed={c.installed} />
+        ) : null}
       </Fragment>
     );
   };

@@ -56,6 +56,8 @@ type WorkbenchApi = Pick<
   | "auth"
   | "loginCommand"
   | "refreshModels"
+  | "getProviderCliUpdate"
+  | "triggerProviderCliUpdate"
   | "getProviderHistory"
   | "hideProviderHistory"
   | "getClaudeSdkStatus"
@@ -157,6 +159,30 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
 
   return {
     getSetupStatus: (opts) => delay(setupStatus(), opts?.refresh ? 900 : 400),
+    getProviderCliUpdate: (providerId) =>
+      delay({
+        provider: providerId,
+        installed: true,
+        currentVersion: "1.0.0",
+        latestVersion: null,
+        newVersionAvailable: null,
+        state: "idle" as const,
+        lastUpdate: null,
+        afReinstallNeeded: false,
+        afReinstallRoots: [],
+      }),
+    triggerProviderCliUpdate: (providerId) =>
+      delay({
+        provider: providerId,
+        installed: true,
+        currentVersion: "1.0.0",
+        latestVersion: null,
+        newVersionAvailable: null,
+        state: "updating" as const,
+        lastUpdate: null,
+        afReinstallNeeded: false,
+        afReinstallRoots: [],
+      }),
     getUpdates: () =>
       delay({
         current: CODEDEN_VERSION,

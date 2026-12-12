@@ -40,6 +40,7 @@ pub mod network;
 pub mod ops_studios;
 pub mod orchestration;
 pub mod provider_accounts;
+pub mod provider_cli_update;
 pub mod pty;
 pub mod qa;
 pub mod qa_browser;
@@ -271,6 +272,10 @@ pub use provider_accounts::{
     ProviderAccountWithStatus, ProviderAccountsListResponse, ProviderFailoverEndpoint,
     ProviderFailoverEvent, RateLimitWindow, RateLimitsResponse, UpdateProviderAccountRequest,
     parse_provider_failover_event,
+};
+pub use provider_cli_update::{
+    ProviderCliUpdateOutcome, ProviderCliUpdateRecord, ProviderCliUpdateState,
+    ProviderCliUpdateStatus,
 };
 pub use pty::{
     AttachedPtyInfo, OutputOrigin, ParsedPtyFrame, PtyClient, PtyClientCommand, PtyControlFrame,

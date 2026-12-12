@@ -10387,6 +10387,49 @@ impl DeskApp {
                 self.provider_accounts_state.error_message = res.err();
                 cx.notify();
             }
+            BackendMsg::ProviderCliUpdateLoaded {
+                provider_id,
+                result,
+                ..
+            } => {
+                match result {
+                    Ok(status) => {
+                        self.provider_accounts_state
+                            .cli_update_errors
+                            .remove(&provider_id);
+                        self.provider_accounts_state
+                            .cli_updates
+                            .insert(provider_id, status);
+                    }
+                    Err(err) => {
+                        self.provider_accounts_state
+                            .cli_update_errors
+                            .insert(provider_id, err);
+                    }
+                }
+                cx.notify();
+            }
+            BackendMsg::ProviderCliReinstallResult {
+                provider_id,
+                root,
+                result,
+                ..
+            } => {
+                if self
+                    .provider_accounts_state
+                    .cli_reinstalling_root
+                    .as_deref()
+                    == Some(root.as_str())
+                {
+                    self.provider_accounts_state.cli_reinstalling_root = None;
+                }
+                if let Err(err) = result {
+                    self.provider_accounts_state
+                        .cli_update_errors
+                        .insert(provider_id, err);
+                }
+                cx.notify();
+            }
             BackendMsg::AccountLoginCommandLoaded(_, _, res) => match res {
                 Ok(cmd) => {
                     self.provider_accounts_state.login_command = Some(cmd);
@@ -14685,6 +14728,12 @@ impl DeskApp {
                     }
                     ProviderSettingsAction::PatchFailoverSettings(patch) => {
                         backend.patch_provider_settings(view_generation, patch);
+                    }
+                    ProviderSettingsAction::TriggerProviderCliUpdate(id) => {
+                        backend.trigger_provider_cli_update(view_generation, id);
+                    }
+                    ProviderSettingsAction::ReinstallAfRoot { provider_id, root } => {
+                        backend.reinstall_af_root(view_generation, provider_id, root);
                     }
                 },
                 move |search_action| {
