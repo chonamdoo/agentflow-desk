@@ -5,6 +5,7 @@ use gpui::{
     point, px, rgb, rgba,
 };
 
+pub(crate) const SIDEBAR_WIDTH_PX: f32 = 260.0;
 pub const BRAND_AMBER_HEX: u32 = 0xf5a93c;
 pub const BRAND_TILE_BG_HEX: u32 = 0x0b0d12;
 
@@ -283,6 +284,10 @@ pub mod genui {
 pub mod channels_ops {
     pub const MAX_WIDTH_PX: f32 = 860.0;
     pub const CONFIRM_CODE_INPUT_W_PX: f32 = 170.0;
+}
+
+pub mod settings_layout {
+    pub const CARD_MAX_WIDTH_PX: f32 = 760.0;
 }
 
 pub mod thread_layout {

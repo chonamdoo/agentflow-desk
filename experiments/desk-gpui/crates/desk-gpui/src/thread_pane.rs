@@ -1772,6 +1772,7 @@ pub struct ThreadPane {
     pub session_title: String,
     pub session_status: String,
     pub session_archived: bool,
+    pub(crate) archive_project_id: Option<String>,
     pub items: Vec<ThreadItemView>,
     pub selected_item_id: Option<String>,
     item_thread_ids: HashMap<String, String>,
@@ -1946,6 +1947,7 @@ impl ThreadPane {
             session_title: "홈".to_string(),
             session_status: "idle".to_string(),
             session_archived: false,
+            archive_project_id: None,
             items: Vec::new(),
             selected_item_id: None,
             item_thread_ids: HashMap::new(),
@@ -2167,7 +2169,9 @@ impl ThreadPane {
 
     /// Returns true when the active session (or its owning project) is archived and work items are read-only.
     pub fn is_session_archived(&self) -> bool {
-        self.session_archived || self.session_status.eq_ignore_ascii_case("archived")
+        self.archive_project_id.is_some()
+            || self.session_archived
+            || self.session_status.eq_ignore_ascii_case("archived")
     }
 
     fn render_work_items_checklist_bar(
@@ -3066,7 +3070,7 @@ impl ThreadPane {
     }
 
     pub fn add_attachment_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        if paths.is_empty() {
+        if self.is_session_archived() || paths.is_empty() {
             return;
         }
         let (added, errors) = add_composer_attachments(&mut self.pending_attachments, paths);
@@ -3180,6 +3184,8 @@ impl ThreadPane {
         self.unread_message_id = None;
         self.new_task_project_name = project_name;
         self.session_id = None;
+        self.archive_project_id = None;
+        self.session_archived = false;
         self.displayed_session_id = None;
         self.items.clear();
         self.pending_approvals.clear();
@@ -3589,6 +3595,7 @@ impl ThreadPane {
         if changed {
             self.displayed_session_id = None;
             self.session_archived = false;
+            self.archive_project_id = None;
             self.unread_message_id = None;
             self.items.clear();
             self.item_thread_ids.clear();
@@ -3617,7 +3624,9 @@ impl ThreadPane {
     }
 
     pub fn controls_ready(&self) -> bool {
-        self.session_id.is_some() && self.displayed_session_id == self.session_id
+        !self.is_session_archived()
+            && self.session_id.is_some()
+            && self.displayed_session_id == self.session_id
     }
 
     pub fn can_send(&self) -> bool {
@@ -4250,6 +4259,9 @@ impl ThreadPane {
     }
 
     pub(crate) fn trigger_send(&mut self, cx: &mut Context<Self>) {
+        if self.is_session_archived() {
+            return;
+        }
         if let Some(parsed) = parse_side_chat_draft(self.composer.text()) {
             if parsed.command == SideChatVerb::Btw
                 && (self.workflow_btw_priority || self.on_side_chat.is_none())
@@ -4473,6 +4485,9 @@ impl ThreadPane {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         if !self.focus_handle.is_focused(window) && ks.key != "tab" {
+            return;
+        }
+        if self.is_session_archived() && !(self.search_open && self.search_focused) {
             return;
         }
         if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
@@ -4828,6 +4843,9 @@ impl ThreadPane {
                 self.sync_search_list();
                 cx.notify();
             }
+            return;
+        }
+        if self.is_session_archived() {
             return;
         }
         let images = clipboard_item_images(&item);
@@ -6179,7 +6197,8 @@ impl Render for ThreadPane {
         }
 
         let now_ms = thread_now_epoch_ms();
-        if let Some(recovery) = self.recovery.resumable_session.clone()
+        if !self.is_session_archived()
+            && let Some(recovery) = self.recovery.resumable_session.clone()
             && self
                 .recovery
                 .timer
@@ -6644,6 +6663,18 @@ impl Render for ThreadPane {
                         ),
                 )
                 .flex_shrink_0(),
+            );
+        }
+
+        if self.is_session_archived() {
+            return root.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .p(px(space::S3U))
+                    .text_size(px(type_scale::BODY))
+                    .text_color(rgb(palette.fg2))
+                    .child("보관한 대화 · 읽기 전용"),
             );
         }
 

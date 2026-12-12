@@ -971,7 +971,7 @@ fn verify_thread_composer_surface(
     );
 }
 
-fn http_post_json(base_url: &str, token: &str, path: &str, body: &Value) -> Value {
+pub(super) fn http_post_json(base_url: &str, token: &str, path: &str, body: &Value) -> Value {
     let host_port = base_url
         .strip_prefix("http://")
         .unwrap_or(base_url)

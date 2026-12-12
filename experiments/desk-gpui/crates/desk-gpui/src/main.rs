@@ -149,8 +149,8 @@ use crate::features::workflows::workflow_modal::{
 };
 use crate::features::workflows::workflow_progress;
 use crate::global_search_modal::{
-    GlobalSearchCallbacks, GlobalSearchModal, GlobalSearchPaste, SearchProjectOption,
-    SearchSessionMeta,
+    DirectoryEntry, GlobalSearchCallbacks, GlobalSearchModal, GlobalSearchPaste,
+    SearchProjectOption, SearchSessionMeta,
 };
 use crate::health_studio::{HealthStudioCallbacks, HealthStudioPane};
 use crate::icons::{DeskAssets, IconName, icon_svg};
@@ -189,7 +189,7 @@ use crate::reports_pane::{
 };
 use crate::routine_modal::{RoutineModal, RoutineModalPaste, RoutineSavePayload};
 use crate::schedule_pane::{SchedulePane, SchedulePaneCallbacks};
-use crate::settings_pane::{SettingsPane, SettingsPaneCallbacks, SettingsPanePaste};
+use crate::settings_pane::{SettingsPane, SettingsPaneCallbacks, SettingsPanePaste, SettingsTab};
 use crate::setup_view::{
     SetupAction, SetupViewState, open_command_in_external_terminal, render_setup_body,
     should_auto_enter_setup,
@@ -226,6 +226,8 @@ actions!(
         FocusInbox,
         FocusBots,
         FocusSearch,
+        PickProject,
+        PickRecipient,
         OpenSettings,
         ToggleSidebar,
         ToggleTheme,
@@ -294,7 +296,206 @@ pub(crate) struct ProjectOverview {
     pub(crate) tasks: Vec<ProjectTaskItem>,
 }
 
-const SIDEBAR_WIDTH_PX: f32 = 260.0;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsPage {
+    Native(SettingsTab),
+    Flow,
+    Usage,
+    Bots,
+    Connections,
+}
+
+struct SettingsLink {
+    group: &'static str,
+    title: &'static str,
+    detail: &'static str,
+    page: SettingsPage,
+}
+
+const SETTINGS_LINKS: &[SettingsLink] = &[
+    SettingsLink {
+        group: "개인 설정",
+        title: "일반",
+        detail: "테마와 색상, 대화 방식과 앱 정보",
+        page: SettingsPage::Native(SettingsTab::General),
+    },
+    SettingsLink {
+        group: "개인 설정",
+        title: "알림과 음성",
+        detail: "알림음, 받아쓰기, 음성 읽기와 이미지 생성",
+        page: SettingsPage::Native(SettingsTab::Media),
+    },
+    SettingsLink {
+        group: "개인 설정",
+        title: "단축키",
+        detail: "화면 이동, 패널과 작성기 키보드 조작",
+        page: SettingsPage::Native(SettingsTab::Shortcuts),
+    },
+    SettingsLink {
+        group: "작업 공간",
+        title: "모델과 계정",
+        detail: "기본 모델, 보조 모델, 프로바이더와 계정 추가",
+        page: SettingsPage::Native(SettingsTab::Models),
+    },
+    SettingsLink {
+        group: "작업 공간",
+        title: "권한과 프로젝트",
+        detail: "실행 권한, 프로젝트 환경, 시크릿과 GitHub",
+        page: SettingsPage::Native(SettingsTab::Environment),
+    },
+    SettingsLink {
+        group: "작업 공간",
+        title: "봇 관리",
+        detail: "프로필, 색상과 자동화",
+        page: SettingsPage::Bots,
+    },
+    SettingsLink {
+        group: "작업 공간",
+        title: "작업 흐름과 에이전트",
+        detail: "프로젝트 지침, 작업 단계, 팩토리와 예약 작업",
+        page: SettingsPage::Flow,
+    },
+    SettingsLink {
+        group: "작업 공간",
+        title: "연결과 채널",
+        detail: "MCP 서버, 도구와 메시지 수신",
+        page: SettingsPage::Connections,
+    },
+    SettingsLink {
+        group: "시스템",
+        title: "사용량과 예산",
+        detail: "리포트, 비용, 예산 알림과 CSV 내보내기",
+        page: SettingsPage::Usage,
+    },
+    SettingsLink {
+        group: "시스템",
+        title: "기기와 업데이트",
+        detail: "네트워크, 모바일 연결과 문제 해결 정보",
+        page: SettingsPage::Native(SettingsTab::UpdatesNetwork),
+    },
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectDetail {
+    Overview,
+    Environment,
+    Connections,
+    Manager,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectPicker {
+    Recipient,
+    Switch,
+    Environment,
+}
+
+fn reconcile_home_recipient(
+    target: &mut ui_components::home_project_request::HomeProjectTarget,
+    projects: &[&desk_protocol::Project],
+) {
+    if let Some(project) = projects.iter().find(|p| {
+        p.id == target.project_id && target.target_epoch.as_deref() == Some(p.created_at.as_str())
+    }) {
+        target.project_name.clone_from(&project.name);
+    }
+}
+
+async fn project_archive_entries(
+    backend: Arc<BackendController>,
+    project_id: String,
+    generation: u64,
+) -> Result<Vec<DirectoryEntry>, &'static str> {
+    let client = backend
+        .current_desk_client()
+        .ok_or("Desk 서버에 연결한 뒤 보관함을 다시 여세요.")?;
+    let mut entries = Vec::new();
+    let mut cursors = HashSet::new();
+    let mut cursor = None;
+    loop {
+        if backend.connection_generation() != generation {
+            return Err("연결이 변경됐습니다. 보관함을 다시 여세요.");
+        }
+        let page_client = client.clone();
+        let pid = project_id.clone();
+        let page = backend.runtime.spawn(async move {
+            page_client
+                .archived_sessions_page(&pid, cursor.as_deref())
+                .await
+        });
+        let (sessions, next) = page
+            .await
+            .map_err(|_| "보관함 조회가 중단됐습니다. 보관함을 다시 여세요.")?
+            .map_err(
+                |_| "보관한 대화를 불러오지 못했습니다. 연결을 확인하고 보관함을 다시 여세요.",
+            )?;
+        if backend.connection_generation() != generation {
+            return Err("연결이 변경됐습니다. 보관함을 다시 여세요.");
+        }
+        entries.extend(sessions.into_iter().map(|session| {
+            let title = session
+                .title
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or(session.purpose);
+            DirectoryEntry {
+                id: session.id,
+                title: if title.trim().is_empty() {
+                    "대화 세션".into()
+                } else {
+                    normalize_session_title(&title)
+                },
+                detail: format!(
+                    "{} · {}",
+                    session.provider,
+                    session.archived_at.unwrap_or_default()
+                ),
+            }
+        }));
+        let Some(next) = next else {
+            return Ok(entries);
+        };
+        if !cursors.insert(next.clone()) {
+            return Err("보관함의 다음 페이지를 확인하지 못했습니다. 보관함을 다시 여세요.");
+        }
+        cursor = Some(next);
+    }
+}
+
+fn project_directory(
+    projects: &[desk_protocol::Project],
+    picker: ProjectPicker,
+) -> Vec<DirectoryEntry> {
+    let mut active: Vec<_> = projects
+        .iter()
+        .filter(|p| p.archived_at.is_none())
+        .collect();
+    active.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut entries = Vec::with_capacity(active.len() + 1);
+    if picker == ProjectPicker::Recipient {
+        entries.push(DirectoryEntry {
+            id: String::new(),
+            title: "홈 전체".into(),
+            detail: "총괄에게 요청".into(),
+        });
+    }
+    entries.extend(active.into_iter().map(|p| {
+        let group = if p.pinned { "고정" } else { "최근 변경" };
+        DirectoryEntry {
+            id: p.id.clone(),
+            title: p.name.clone(),
+            detail: format!("{group} · {}", p.path),
+        }
+    }));
+    entries
+}
+
+use theme::SIDEBAR_WIDTH_PX;
 const TOP_HEADER_HEIGHT_PX: f32 = 52.0;
 const STATUS_BAR_HEIGHT_PX: f32 = 30.0;
 const DIFF_PANE_WIDTH_PX: f32 = 380.0;
@@ -2079,6 +2280,14 @@ pub struct DeskApp {
     global_search_modal: Entity<GlobalSearchModal>,
     show_global_search_modal: bool,
     pending_global_search_focus: bool,
+    search_return_focus: Option<FocusHandle>,
+    settings_page: SettingsPage,
+    settings_navigation_scroll: ScrollHandle,
+    project_overview: Option<(String, ProjectDetail)>,
+    project_overview_scroll: ScrollHandle,
+    project_archive_focus: FocusHandle,
+    settings_focus: FocusHandle,
+    pending_settings_focus: bool,
     automations_pane: Entity<AutomationsPane>,
     factory_incidents_pane: Entity<FactoryIncidentsPane>,
     studios_think_pane: Entity<StudiosThinkPane>,
@@ -4818,6 +5027,14 @@ impl DeskApp {
             global_search_modal,
             show_global_search_modal: false,
             pending_global_search_focus: false,
+            search_return_focus: None,
+            settings_page: SettingsPage::Native(SettingsTab::General),
+            settings_navigation_scroll: ScrollHandle::new(),
+            project_overview: None,
+            project_overview_scroll: ScrollHandle::new(),
+            project_archive_focus: cx.focus_handle(),
+            settings_focus: cx.focus_handle(),
+            pending_settings_focus: false,
             automations_pane,
             factory_incidents_pane,
             studios_think_pane,
@@ -6156,19 +6373,153 @@ impl DeskApp {
         }
     }
 
+    fn open_directory(
+        &mut self,
+        title: &'static str,
+        entries: Vec<DirectoryEntry>,
+        pick: impl Fn(&mut Self, &str, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.show_global_search_modal
+            || self.show_mobile_pairing_modal
+            || self.show_connect_wizard
+            || self.show_new_session_modal
+            || self.show_add_bot_modal
+            || self.show_add_project_modal
+            || self.show_routine_modal
+            || self.show_workflow_modal
+            || self.show_af_workflow_modal
+            || self.show_af_start_modal
+            || self.show_add_account_modal
+            || self.show_mcp_install_modal
+            || self.pending_delete_confirm.is_some()
+        {
+            return false;
+        }
+        let host = cx.weak_entity();
+        let generation = self.backend.connection_generation();
+        self.global_search_modal.update(cx, |modal, cx| {
+            modal.set_theme_mode(self.theme_mode, cx);
+            modal.open_directory(
+                title,
+                entries,
+                Some(std::rc::Rc::new(move |id, window, app| {
+                    let _ = host.update(app, |this, cx| {
+                        if generation == this.backend.connection_generation() {
+                            pick(this, id, window, cx);
+                        }
+                    });
+                })),
+                cx,
+            );
+        });
+        self.show_global_search_modal = true;
+        self.pending_global_search_focus = true;
+        cx.notify();
+        true
+    }
+
+    fn pick_project(&mut self, picker: ProjectPicker, cx: &mut Context<Self>) {
+        let entries = project_directory(&self.settings_pane.read(cx).projects, picker);
+        let title = match picker {
+            ProjectPicker::Recipient => "받는 곳 선택",
+            ProjectPicker::Switch => "프로젝트 전환",
+            ProjectPicker::Environment => "환경을 편집할 프로젝트",
+        };
+        self.open_directory(
+            title,
+            entries,
+            move |this, id, _, cx| {
+                if !id.is_empty() && !this.has_project(id) {
+                    return;
+                }
+                match picker {
+                    ProjectPicker::Recipient if this.center_mode == CenterMode::Home => {
+                        let target = this.projects.iter().find(|p| p.id == id).map(|p| {
+                            ui_components::home_project_request::HomeProjectTarget {
+                                project_id: p.id.clone(),
+                                project_name: p.name.clone(),
+                                target_epoch: this.project_target_epochs.get(id).cloned(),
+                            }
+                        });
+                        *this
+                            .home_project_target_slot
+                            .lock()
+                            .expect("home_project_target") = target;
+                        this.pending_thread_focus = true;
+                    }
+                    ProjectPicker::Switch if !id.is_empty() => {
+                        this.search_return_focus = None;
+                        let _ = this
+                            .backend
+                            .ui_tx
+                            .try_send(BackendMsg::SelectProject(id.to_owned()));
+                    }
+                    ProjectPicker::Environment if !id.is_empty() => {
+                        this.open_project_environment(id, cx);
+                    }
+                    _ => return,
+                }
+                cx.notify();
+            },
+            cx,
+        );
+    }
+
+    fn open_project_environment(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.has_project(id) {
+            return;
+        }
+        self.settings_pane.update(cx, |pane, cx| {
+            pane.selected_project_id = Some(id.to_owned());
+            cx.notify();
+        });
+        self.navigate_to_settings(Some(SettingsTab::Environment), cx);
+    }
+
+    fn choose_settings_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+        self.settings_page = page;
+        self.settings_scroll.set_offset(Point::default());
+        self.pending_settings_focus = true;
+        self.settings_pane.update(cx, |pane, cx| {
+            pane.active_field = None;
+            if let SettingsPage::Native(tab) = page {
+                pane.active_tab = tab;
+                pane.refresh_active_tab_data();
+            }
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn find_settings(&mut self, cx: &mut Context<Self>) {
+        let entries = SETTINGS_LINKS
+            .iter()
+            .map(|link| DirectoryEntry {
+                id: link.title.into(),
+                title: link.title.into(),
+                detail: format!("{} · {}", link.group, link.detail),
+            })
+            .collect();
+        self.open_directory(
+            "설정 검색",
+            entries,
+            |this, id, _, cx| {
+                if let Some(link) = SETTINGS_LINKS.iter().find(|link| link.title == id) {
+                    this.choose_settings_page(link.page, cx);
+                }
+            },
+            cx,
+        );
+    }
+
     fn navigate_to_settings(
         &mut self,
         target_tab: Option<crate::settings_pane::SettingsTab>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(tab) = target_tab {
-            self.settings_pane.update(cx, |p, cx| {
-                p.active_tab = tab;
-                p.active_field = None;
-                cx.notify();
-            });
-        }
         self.center_mode = CenterMode::Settings;
+        self.choose_settings_page(SettingsPage::Native(target_tab.unwrap_or_default()), cx);
         self.ensure_mcp_marketplace_hydrated(true);
         self.ensure_connections_hydrated(true);
         self.backend.refresh_network_status();
@@ -6180,7 +6531,6 @@ impl DeskApp {
             .update(cx, |control, cx| control.refresh(cx));
         self.backend.refresh_settings_document();
         self.backend.refresh_computer_status();
-        self.settings_pane.read(cx).refresh_active_tab_data();
         self.sync_sidebar_selection(cx);
         cx.notify();
     }
@@ -6305,6 +6655,7 @@ impl DeskApp {
                     }),
                 },
             );
+            pane.grouped_navigation = true;
             pane.set_backend_context(settings_client_slot, settings_runtime);
             pane
         })
@@ -6342,7 +6693,10 @@ impl DeskApp {
                 .reset_for_connection_epoch(generation);
             self.host_status_revision_guard
                 .reset_for_connection_epoch(generation);
-            self.thread_pane.update(cx, |pane, _| pane.suspend_send());
+            self.thread_pane.update(cx, |pane, _| {
+                pane.archive_project_id = None;
+                pane.suspend_send();
+            });
             self.thread_gen.fetch_add(1, Ordering::Relaxed);
             self.settings_document_connection
                 .store(u64::MAX, Ordering::Release);
@@ -6442,8 +6796,12 @@ impl DeskApp {
                 pane.set_registry(Default::default());
                 pane.set_response_style(desk_protocol::ResponseStyleSettings::default(), cx);
             });
+            self.show_global_search_modal = false;
+            self.pending_global_search_focus = false;
+            self.search_return_focus = None;
+            self.project_overview = None;
             self.global_search_modal
-                .update(cx, |modal, _| modal.set_registry(Default::default()));
+                .update(cx, |modal, cx| modal.reset_connection(cx));
             self.reports_pane.update(cx, |pane, cx| {
                 pane.set_registry(Default::default());
                 pane.clear_connection_quota(cx);
@@ -7393,66 +7751,9 @@ impl DeskApp {
                 self.home_project_request_state.dismiss();
                 cx.notify();
             }
-            BackendMsg::SelectSession(sid) => {
-                self.new_task_draft_mode = false;
-                *self.draft_project_slot.lock().expect("draft_project") = None;
-                *self.draft_model_slot.lock().expect("draft_model") = None;
-                let changed = self.active_session_id.as_deref() != Some(sid.as_str());
-                self.active_session_id = Some(sid.clone());
-                *session_slot.lock().expect("sid") = Some(sid.clone());
-                if changed {
-                    self.load_session_surfaces(&sid, cx);
-                } else {
-                    let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                    self.backend.request_thread(sid.clone(), t_gen);
-                }
-                if self.orchestrator_session_id.as_deref() == Some(sid.as_str()) {
-                    self.center_mode = CenterMode::Home;
-                    self.last_workspace_mode = CenterMode::Home;
-                } else if let Some(proj_id) = self
-                    .task_pane
-                    .read(cx)
-                    .sessions
-                    .iter()
-                    .find(|s| s.id == sid)
-                    .and_then(|s| s.project_id.clone())
-                {
-                    self.active_project_id = Some(proj_id.clone());
-                    self.sync_self_improvement_project_scope();
-                    self.center_mode = CenterMode::Project;
-                    self.last_workspace_mode = CenterMode::Project;
-                    self.project_tab = ProjectTab::Chat;
-                    self.task_pane.update(cx, |pane, _| {
-                        pane.collapsed_projects.remove(&proj_id);
-                    });
-                } else if matches!(
-                    self.center_mode,
-                    CenterMode::Setup
-                        | CenterMode::WorkspaceEmpty
-                        | CenterMode::Confirm
-                        | CenterMode::Bots
-                        | CenterMode::Connections
-                        | CenterMode::AgentConfig
-                        | CenterMode::Schedule
-                        | CenterMode::HealthStudio
-                        | CenterMode::Reports
-                        | CenterMode::Settings
-                ) {
-                    self.center_mode = CenterMode::Home;
-                    self.last_workspace_mode = CenterMode::Home;
-                }
-                self.sync_sidebar_projects(cx);
-                self.sync_thread_pending_approvals(cx);
-                self.sync_sidebar_selection(cx);
-                self.sync_thread_model_picker(cx);
-                self.backend
-                    .refresh_mcp_preview(self.active_project_id.clone(), None);
-                self.sync_thread_resumable_session(cx);
-                self.sync_thread_side_chat_context(cx);
-                self.refresh_thread_slash_commands(cx);
-                cx.notify();
-            }
+            BackendMsg::SelectSession(sid) => self.select_session(sid, cx),
             BackendMsg::SelectProject(project_id) => {
+                self.project_overview = None;
                 let pending_task = self
                     .pending_project_task_slot
                     .lock()
@@ -7617,6 +7918,9 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::OpenGlobalSearch => {
+                if self.show_global_search_modal {
+                    return;
+                }
                 self.show_global_search_modal = true;
                 self.pending_global_search_focus = true;
                 let mode = self.theme_mode;
@@ -8111,6 +8415,9 @@ impl DeskApp {
                             pane.session_title = clean_title;
                             pane.session_status = payload.status;
                             pane.session_archived = effective_archived;
+                            if !effective_archived {
+                                pane.archive_project_id = None;
+                            }
                             pane.set_item_thread_ids(payload.item_thread_ids);
                             pane.set_items(session_id.clone(), payload.items);
                             pane.sync_last_user_prompt(payload.last_user_prompt);
@@ -11476,15 +11783,7 @@ impl DeskApp {
             }
             BackendMsg::OpenSettingsFromToast => {
                 self.failover_toast = None;
-                self.center_mode = CenterMode::Settings;
-                self.ensure_mcp_marketplace_hydrated(false);
-                self.ensure_connections_hydrated(false);
-                self.backend.refresh_provider_accounts();
-                self.backend.refresh_usage_limits();
-                self.backend.refresh_factory_settings();
-                self.backend.refresh_self_improvement_settings();
-                self.sync_sidebar_selection(cx);
-                cx.notify();
+                self.navigate_to_settings(Some(SettingsTab::Models), cx);
             }
             BackendMsg::DismissFailoverToast => {
                 self.failover_toast = None;
@@ -11714,7 +12013,12 @@ impl DeskApp {
             }
             BackendMsg::CloseGlobalSearchModal => {
                 self.show_global_search_modal = false;
-                self.schedule_workspace_focus();
+                self.pending_global_search_focus = false;
+                self.global_search_modal
+                    .update(cx, |modal, _| modal.close_search());
+                if self.search_return_focus.is_none() {
+                    self.schedule_workspace_focus();
+                }
                 cx.notify();
             }
             BackendMsg::TranscriptSearchLoaded {
@@ -12041,8 +12345,19 @@ impl DeskApp {
                     &self.archived_project_ids,
                 );
                 self.thread_pane.update(cx, |pane, cx| {
-                    if pane.session_archived != effective_archived {
+                    if pane.session_id.as_deref() != Some(active_sid) {
+                        return;
+                    }
+                    if pane.session_archived != effective_archived
+                        || (!effective_archived && pane.is_session_archived())
+                    {
                         pane.session_archived = effective_archived;
+                        if !effective_archived {
+                            pane.archive_project_id = None;
+                            if pane.session_status.eq_ignore_ascii_case("archived") {
+                                pane.session_status = status;
+                            }
+                        }
                         cx.notify();
                     }
                 });
@@ -12263,13 +12578,7 @@ impl DeskApp {
                 .lock()
                 .expect("home_project_target");
             if let Some(current) = target_guard.as_mut() {
-                if let Some(live) = active_projects.iter().find(|p| p.id == current.project_id) {
-                    current.project_name = live.name.clone();
-                    current.target_epoch =
-                        (!live.created_at.trim().is_empty()).then(|| live.created_at.clone());
-                } else {
-                    *target_guard = None;
-                }
+                reconcile_home_recipient(current, &active_projects);
             }
         }
 
@@ -12600,6 +12909,16 @@ impl DeskApp {
 
         if let Some(active_sid) = self.active_session_id.clone()
             && !sessions.iter().any(|s| s.id == active_sid)
+            && !self
+                .thread_pane
+                .read(cx)
+                .archive_project_id
+                .as_deref()
+                .is_some_and(|pid| {
+                    self.active_project_id.as_deref() == Some(pid)
+                        && self.has_project(pid)
+                        && self.thread_pane.read(cx).session_id.as_ref() == Some(&active_sid)
+                })
         {
             let next_sid = if self.center_mode == CenterMode::Home {
                 self.orchestrator_session_id.clone()
@@ -13959,15 +14278,8 @@ impl DeskApp {
                     .border_color(rgba(palette.line2))
                     .shadow(palette.lift_1())
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.show_global_search_modal = true;
-                        this.pending_global_search_focus = true;
-                        let mode = this.theme_mode;
-                        this.global_search_modal.update(cx, |m, cx| {
-                            m.set_theme_mode(mode, cx);
-                            m.open_and_focus(window, cx);
-                        });
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, _, _| {
+                        let _ = this.backend.ui_tx.try_send(BackendMsg::OpenGlobalSearch);
                     }))
                     .child(icon_svg(
                         IconName::Search,
@@ -14146,7 +14458,7 @@ impl DeskApp {
                 .flex_wrap()
                 .gap(px(space::S2U));
 
-            for (ix, project) in self.projects.iter().take(4).enumerate() {
+            for (ix, project) in self.projects.iter().take(2).enumerate() {
                 let pid = project.id.clone();
                 let sidebar_item = ProjectSidebarItem {
                     id: project.id.clone(),
@@ -14166,6 +14478,8 @@ impl DeskApp {
 
                 let mut card = div()
                     .id(("home-project-pill", ix))
+                    .min_w_0()
+                    .max_w_full()
                     .relative()
                     .flex()
                     .items_center()
@@ -14195,7 +14509,8 @@ impl DeskApp {
                             .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.fg))
-                            .whitespace_nowrap()
+                            .min_w_0()
+                            .truncate()
                             .child(project.name.clone()),
                     );
 
@@ -14235,6 +14550,16 @@ impl DeskApp {
 
                 pills = pills.child(card);
             }
+            pills = pills.child(
+                ui_components::render_secondary_button(
+                    "home-switch-project",
+                    format!("프로젝트 전환 · {}개", self.projects.len()),
+                    palette,
+                )
+                .on_click(
+                    cx.listener(|this, _, _, cx| this.pick_project(ProjectPicker::Switch, cx)),
+                ),
+            );
 
             if confirm_count > 0 {
                 let (fg, bg, border) = palette.badge_colors(StatusTone::Needs);
@@ -14276,31 +14601,55 @@ impl DeskApp {
             );
         }
 
-        if !self.projects.is_empty() {
-            let targets: Vec<ui_components::home_project_request::HomeProjectTarget> = self
-                .projects
-                .iter()
-                .map(|p| ui_components::home_project_request::HomeProjectTarget {
-                    project_id: p.id.clone(),
-                    project_name: p.name.clone(),
-                    target_epoch: self.project_target_epochs.get(&p.id).cloned(),
-                })
-                .collect();
-            let selected_target_id = self
-                .home_project_target_slot
-                .lock()
-                .expect("home_project_target")
-                .as_ref()
-                .map(|t| t.project_id.clone());
-            let ui_tx = self.backend.ui_tx.clone();
-            let target_bar = ui_components::home_project_request::render_home_target_bar(
-                &targets,
-                selected_target_id.as_deref(),
-                palette,
-                Arc::new(move |target| {
-                    let _ = ui_tx.try_send(BackendMsg::SelectHomeProjectTarget(target));
-                }),
-            );
+        let recipient = self
+            .home_project_target_slot
+            .lock()
+            .expect("home_project_target")
+            .clone();
+        if !self.projects.is_empty() || recipient.is_some() {
+            let label = match &recipient {
+                Some(target)
+                    if self.project_target_epochs.get(&target.project_id)
+                        != target.target_epoch.as_ref()
+                        || !self.has_project(&target.project_id) =>
+                {
+                    format!("다시 선택하세요 · {}", target.project_name)
+                }
+                Some(target) => target.project_name.clone(),
+                None => "홈 전체".to_owned(),
+            };
+            let target_bar = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg2))
+                        .child("받는 곳"),
+                )
+                .child(
+                    ui_components::render_secondary_button_frame("home-pick-recipient", palette)
+                        .min_w_0()
+                        .flex_1()
+                        .child(div().flex_1().min_w_0().truncate().child(label))
+                        .child("변경")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pick_project(ProjectPicker::Recipient, cx);
+                        })),
+                )
+                .child(
+                    ui_components::render_secondary_button(
+                        "home-add-project",
+                        "프로젝트 추가",
+                        palette,
+                    )
+                    .on_click(cx.listener(|this, _, _, _| {
+                        let _ = this.backend.ui_tx.try_send(BackendMsg::OpenAddProjectModal);
+                    })),
+                );
             col = col.child(
                 div()
                     .w_full()
@@ -14386,6 +14735,388 @@ impl DeskApp {
         )
     }
 
+    fn select_session(&mut self, sid: String, cx: &mut Context<Self>) {
+        self.project_overview = None;
+        self.new_task_draft_mode = false;
+        *self.draft_project_slot.lock().expect("draft_project") = None;
+        *self.draft_model_slot.lock().expect("draft_model") = None;
+        let changed = self.active_session_id.as_deref() != Some(sid.as_str());
+        self.active_session_id = Some(sid.clone());
+        *self.session_slot.lock().expect("sid") = Some(sid.clone());
+        if changed {
+            self.load_session_surfaces(&sid, cx);
+        } else {
+            let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            self.backend.request_thread(sid.clone(), t_gen);
+        }
+        if self.orchestrator_session_id.as_deref() == Some(sid.as_str()) {
+            self.center_mode = CenterMode::Home;
+            self.last_workspace_mode = CenterMode::Home;
+        } else if let Some(proj_id) = self
+            .task_pane
+            .read(cx)
+            .sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .and_then(|s| s.project_id.clone())
+        {
+            self.active_project_id = Some(proj_id.clone());
+            self.sync_self_improvement_project_scope();
+            self.center_mode = CenterMode::Project;
+            self.last_workspace_mode = CenterMode::Project;
+            self.project_tab = ProjectTab::Chat;
+            self.task_pane.update(cx, |pane, _| {
+                pane.collapsed_projects.remove(&proj_id);
+            });
+        } else if matches!(
+            self.center_mode,
+            CenterMode::Setup
+                | CenterMode::WorkspaceEmpty
+                | CenterMode::Confirm
+                | CenterMode::Bots
+                | CenterMode::Connections
+                | CenterMode::AgentConfig
+                | CenterMode::Schedule
+                | CenterMode::HealthStudio
+                | CenterMode::Reports
+                | CenterMode::Settings
+        ) {
+            self.center_mode = CenterMode::Home;
+            self.last_workspace_mode = CenterMode::Home;
+        }
+        self.sync_sidebar_projects(cx);
+        self.sync_thread_pending_approvals(cx);
+        self.sync_sidebar_selection(cx);
+        self.sync_thread_model_picker(cx);
+        self.backend
+            .refresh_mcp_preview(self.active_project_id.clone(), None);
+        self.sync_thread_resumable_session(cx);
+        self.sync_thread_side_chat_context(cx);
+        self.refresh_thread_slash_commands(cx);
+        cx.notify();
+    }
+
+    fn open_project_archive(&mut self, cx: &mut Context<Self>) {
+        let Some(pid) = self.active_project_id.clone() else {
+            return;
+        };
+        let load = project_archive_entries(
+            self.backend.clone(),
+            pid.clone(),
+            self.backend.connection_generation(),
+        );
+        if self.open_directory(
+            "보관함 · 읽기 전용 대화",
+            Vec::new(),
+            move |this, id, _, cx| {
+                if this.center_mode == CenterMode::Project
+                    && this.active_project_id.as_ref() == Some(&pid)
+                    && this.has_project(&pid)
+                {
+                    this.search_return_focus = None;
+                    this.project_tab = ProjectTab::Chat;
+                    this.select_session(id.to_owned(), cx);
+                    this.thread_pane.update(cx, |pane, cx| {
+                        pane.archive_project_id = Some(pid.clone());
+                        pane.session_archived = true;
+                        cx.notify();
+                    });
+                }
+            },
+            cx,
+        ) {
+            self.global_search_modal
+                .update(cx, |modal, cx| modal.load_directory(load, cx));
+        }
+    }
+
+    fn render_project_archive_button(
+        &self,
+        id: &'static str,
+        palette: &'static ThemePalette,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        ui_components::render_secondary_button(id, "보관함", palette)
+            .tab_index(0)
+            .focus(|s| s.border_color(palette.active_border()))
+            .on_click(cx.listener(|this, _, _, cx| this.open_project_archive(cx)))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    this.open_project_archive(cx);
+                    cx.stop_propagation();
+                }
+            }))
+    }
+
+    fn show_project_detail(&mut self, detail: ProjectDetail, cx: &mut Context<Self>) {
+        let Some(id) = self.active_project_id.clone() else {
+            return;
+        };
+        if detail == ProjectDetail::Connections && self.surface_state.connection.connected {
+            self.backend.refresh_github_connection();
+        }
+        self.project_overview = Some((id, detail));
+        self.project_overview_scroll.set_offset(Point::default());
+        cx.notify();
+    }
+
+    fn render_project_overview(
+        &self,
+        project: &ProjectOverview,
+        detail: ProjectDetail,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let settings = self.settings_pane.read(cx);
+        let source = settings.projects.iter().find(|p| p.id == project.id);
+        let mut body = div()
+            .w_full()
+            .min_w_0()
+            .p(px(space::S5U))
+            .flex()
+            .flex_col()
+            .gap(px(space::S3U))
+            .text_size(px(type_scale::BODY))
+            .text_color(rgb(palette.fg))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(project.name.clone()),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_color(rgb(palette.fg2))
+                    .child(source.map(|p| p.path.clone()).unwrap_or_default()),
+            );
+        if !self.surface_state.connection.connected {
+            body = body.child("오프라인 · 마지막으로 받은 정보입니다.");
+        }
+        if detail == ProjectDetail::Overview || detail == ProjectDetail::Manager {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(space::S2U))
+                    .child(
+                        ui_components::render_secondary_button(
+                            "overview-tasks",
+                            format!(
+                                "작업과 PR · 진행 {} · 병합 준비 {}",
+                                project.working_count, project.merge_ready_count
+                            ),
+                            palette,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.project_overview = None;
+                            this.project_tab = ProjectTab::TasksPr;
+                            cx.notify();
+                        })),
+                    )
+                    .child(self.render_project_archive_button("overview-archive", palette, cx))
+                    .child(
+                        ui_components::render_secondary_button(
+                            "overview-vision",
+                            "프로젝트 비전",
+                            palette,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.switch_session_submode(CenterMode::FactoryIncidents, window, cx);
+                            this.factory_incidents_pane.update(cx, |pane, cx| {
+                                pane.set_tab(
+                                    crate::factory_incidents_pane::FactoryIncidentsTab::Vision,
+                                    cx,
+                                );
+                            });
+                        })),
+                    ),
+            );
+        }
+        match detail {
+            ProjectDetail::Overview => {
+                body = body.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(space::S2U))
+                        .child(
+                            ui_components::render_secondary_button(
+                                "overview-calendar",
+                                "일정 보기",
+                                palette,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.switch_session_submode(CenterMode::Schedule, window, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            ui_components::render_secondary_button(
+                                "overview-ideas",
+                                "생각 정리",
+                                palette,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.switch_session_submode(
+                                        CenterMode::StudiosThink,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        ),
+                );
+            }
+            ProjectDetail::Environment => {
+                if let Some(p) = source {
+                    let pid = p.id.clone();
+                    body = body
+                        .child("새 세션 기본값")
+                        .child(format!(
+                            "기본 제공자 · {}",
+                            p.default_provider.as_deref().unwrap_or("기본값")
+                        ))
+                        .child(format!(
+                            "기본 모델 · {}",
+                            p.default_model.as_deref().unwrap_or("기본값")
+                        ))
+                        .child(format!(
+                            "실행 권한 · {}",
+                            p.autonomy.as_deref().unwrap_or("기본값")
+                        ))
+                        .child(
+                            ui_components::render_secondary_button(
+                                "overview-environment",
+                                "프로젝트 환경 편집",
+                                palette,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.open_project_environment(&pid, cx);
+                                },
+                            )),
+                        );
+                }
+            }
+            ProjectDetail::Connections => {
+                let repository = source
+                    .and_then(|p| p.github.as_ref())
+                    .map(|repo| format!("{}/{} · {}", repo.owner, repo.repo, repo.default_branch))
+                    .unwrap_or_else(|| "연결된 저장소 없음".to_owned());
+                let auth = match settings.github_connection.as_ref() {
+                    Some(gh) if gh.connected => gh.effective_login().unwrap_or("연결됨"),
+                    Some(_) => "미연결",
+                    None => "상태 확인 전",
+                };
+                body = body
+                    .child("프로젝트 연결")
+                    .child(format!("GitHub · {repository}"))
+                    .child(format!("GitHub CLI · {auth}"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(space::S2U))
+                            .child(
+                                ui_components::render_secondary_button(
+                                    "overview-github",
+                                    "다시 확인",
+                                    palette,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, _| {
+                                        this.backend.refresh_github_connection();
+                                    },
+                                )),
+                            )
+                            .child(
+                                ui_components::render_secondary_button(
+                                    "overview-mcp",
+                                    "MCP 서버와 도구 관리",
+                                    palette,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.navigate_to_settings(None, cx);
+                                        this.choose_settings_page(SettingsPage::Connections, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                ui_components::render_secondary_button(
+                                    "overview-channels",
+                                    "메일과 메신저 연결",
+                                    palette,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.switch_session_submode(
+                                            CenterMode::Connections,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    );
+                if let Some((message, true)) = &settings.notice {
+                    body = body.child(message.clone());
+                }
+            }
+            ProjectDetail::Manager => {
+                let sessions = self
+                    .global_search_modal
+                    .read(cx)
+                    .project_pm_sessions(&project.id);
+                if sessions.is_empty() {
+                    body = body.child("진행 중인 담당 PM 대화가 없습니다.");
+                }
+                for session in sessions {
+                    body = body.child(
+                        ui_components::render_secondary_button_frame(
+                            SharedString::from(format!("overview-pm-{}", session.id)),
+                            palette,
+                        )
+                        .max_w_full()
+                        .child(div().min_w_0().truncate().child(session.title))
+                        .child(session.detail)
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            let _ = this
+                                .backend
+                                .ui_tx
+                                .try_send(BackendMsg::SelectSession(session.id.clone()));
+                        })),
+                    );
+                }
+                body = body.child(
+                    ui_components::render_secondary_button(
+                        "overview-pm-model",
+                        "요청의 기본 모델 설정",
+                        palette,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.navigate_to_settings(Some(SettingsTab::Models), cx);
+                    })),
+                );
+            }
+        }
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(render_block_scroll_viewport(
+                "project-overview-scroll",
+                &self.project_overview_scroll,
+                body,
+            ))
+    }
+
     fn render_project_body(
         &self,
         palette: &'static ThemePalette,
@@ -14418,15 +15149,18 @@ impl DeskApp {
             },
             project_header_bar::ProjectHeaderBarActions {
                 on_chat: Box::new(cx.listener(|this, _, window, cx| {
+                    this.project_overview = None;
                     this.project_tab = ProjectTab::Chat;
                     this.thread_pane.read(cx).focus_handle.focus(window);
                     cx.notify();
                 })),
                 on_tasks_pr: Box::new(cx.listener(|this, _, _, cx| {
+                    this.project_overview = None;
                     this.project_tab = ProjectTab::TasksPr;
                     cx.notify();
                 })),
                 on_qa: Box::new(cx.listener(|this, _, _, cx| {
+                    this.project_overview = None;
                     this.project_tab = ProjectTab::Qa;
                     let pid = this.active_project_id.clone();
                     let run = this.active_qa_run.clone().or_else(|| {
@@ -14470,13 +15204,21 @@ impl DeskApp {
             None,
         );
 
-        let content = match self.project_tab {
-            ProjectTab::Chat => div()
+        let detail = self
+            .project_overview
+            .as_ref()
+            .filter(|(id, _)| Some(id) == self.active_project_id.as_ref())
+            .map(|(_, detail)| *detail);
+        let content = match (project.as_ref().zip(detail), self.project_tab) {
+            (Some((current, section)), _) => {
+                self.render_project_overview(current, section, palette, cx)
+            }
+            (_, ProjectTab::Chat) => div()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .child(self.thread_pane.clone()),
-            ProjectTab::TasksPr => {
+            (_, ProjectTab::TasksPr) => {
                 let project_id_for_tab = project
                     .as_ref()
                     .map(|p| p.id.clone())
@@ -14974,7 +15716,7 @@ impl DeskApp {
                         .child(list)
                 }
             }
-            ProjectTab::Qa => div()
+            (_, ProjectTab::Qa) => div()
                 .flex_1()
                 .min_h_0()
                 .w_full()
@@ -14989,7 +15731,66 @@ impl DeskApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(tab_bar);
+            .child(tab_bar)
+            .child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .px(px(space::S4U))
+                    .py(px(space::S1U))
+                    .children(
+                        [
+                            ("project-overview", "개요", ProjectDetail::Overview),
+                            (
+                                "project-environment",
+                                "환경 설정",
+                                ProjectDetail::Environment,
+                            ),
+                            ("project-connections", "연결", ProjectDetail::Connections),
+                            ("project-manager", "담당 PM", ProjectDetail::Manager),
+                        ]
+                        .into_iter()
+                        .map(|(id, title, section)| {
+                            ui_components::render_pill_toggle_button(
+                                id,
+                                title,
+                                detail == Some(section),
+                                palette,
+                            )
+                            .tab_index(0)
+                            .focus(|s| s.border_color(palette.active_border()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.show_project_detail(section, cx);
+                            }))
+                            .on_key_down(cx.listener(
+                                move |this, event: &KeyDownEvent, _, cx| {
+                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                        this.show_project_detail(section, cx);
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
+                        }),
+                    )
+                    .child(
+                        self.render_project_archive_button("project-archive", palette, cx)
+                            .track_focus(&self.project_archive_focus),
+                    )
+                    .child(
+                        ui_components::render_secondary_button(
+                            "project-switch",
+                            "프로젝트 전환",
+                            palette,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pick_project(ProjectPicker::Switch, cx)
+                        })),
+                    ),
+            );
 
         if let Some(dest) = self.connection_mode.remote_destination() {
             col = col.child(render_vm_runtime_notice(
@@ -15068,7 +15869,7 @@ impl DeskApp {
         let mut card = div()
             .relative()
             .w_full()
-            .max_w(px(760.0))
+            .max_w(px(theme::settings_layout::CARD_MAX_WIDTH_PX))
             .flex_shrink_0()
             .p(px(space::S4U))
             .rounded(px(radius::XL))
@@ -15198,7 +15999,7 @@ impl DeskApp {
 
         let mut wrapper = div()
             .w_full()
-            .max_w(px(760.0))
+            .max_w(px(theme::settings_layout::CARD_MAX_WIDTH_PX))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -15262,8 +16063,93 @@ impl DeskApp {
     fn render_settings_body(
         &self,
         palette: &'static ThemePalette,
+        viewport_width: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let page = self.settings_page;
+        let current = SETTINGS_LINKS
+            .iter()
+            .find(|link| link.page == page)
+            .expect("settings page");
+        let mut nav = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(space::S1U))
+            .p(px(space::S3U));
+        let mut group = "";
+        for link in SETTINGS_LINKS {
+            if group != link.group {
+                group = link.group;
+                nav = nav.child(
+                    div()
+                        .pt(px(space::S3U))
+                        .pb(px(space::S1U))
+                        .px(px(space::S2U))
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(group),
+                );
+            }
+            nav = nav.child(
+                div()
+                    .id(link.title)
+                    .tab_index(0)
+                    .w_full()
+                    .px(px(space::S2U))
+                    .py(px(space::S2U))
+                    .rounded(px(radius::MD))
+                    .text_size(px(type_scale::BODY))
+                    .text_color(rgb(if page == link.page {
+                        palette.action_fg
+                    } else {
+                        palette.fg
+                    }))
+                    .when(page == link.page, |d| d.bg(rgb(palette.action_bg)))
+                    .when(page != link.page, |d| d.hover(|s| s.bg(rgb(palette.s2))))
+                    .focus(|s| s.border_1().border_color(palette.active_border()))
+                    .cursor_pointer()
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.choose_settings_page(link.page, cx)),
+                    )
+                    .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
+                        if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                            this.choose_settings_page(link.page, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(link.title),
+            );
+        }
+        let heading = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .gap(px(space::S2U))
+            .items_center()
+            .p(px(space::S3U))
+            .border_b_1()
+            .border_color(rgba(palette.line))
+            .child(
+                ui_components::render_secondary_button("settings-back", "돌아가기", palette)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.switch_session_submode(this.last_workspace_mode, window, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(palette.fg))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("{} · {}", current.group, current.title)),
+            )
+            .child(
+                ui_components::render_secondary_button("settings-find", "설정 검색", palette)
+                    .on_click(cx.listener(|this, _, _, cx| this.find_settings(cx))),
+            );
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let theme_label = match self.theme_mode {
             ThemeMode::Dark => "다크 모드",
@@ -15276,86 +16162,90 @@ impl DeskApp {
             status_pill(palette, "●", "정상", StatusTone::Done)
         };
 
-        let provider_accounts_section = {
-            let backend = self.backend.clone();
-            let view_generation = self.quota_connection_generation.load(Ordering::Acquire);
-            let ui_tx = self.backend.ui_tx.clone();
-            let search_tx = self.backend.ui_tx.clone();
-            let card = render_provider_accounts_settings_observed_with_search(
-                &self.provider_accounts_state,
-                &self.provider_account_search_state.search_query,
-                palette,
-                move |action| match action {
-                    ProviderSettingsAction::OpenSetup => {
-                        let _ = ui_tx.try_send(BackendMsg::OpenSetupView);
-                    }
-                    ProviderSettingsAction::OpenAddAccount => {
-                        let _ = ui_tx.try_send(BackendMsg::OpenAddAccountModal(view_generation));
-                    }
-                    ProviderSettingsAction::ToggleProviderEnabled { id, enabled } => {
-                        backend.set_provider_enabled(view_generation, id, enabled);
-                    }
-                    ProviderSettingsAction::ToggleAccountEnabled { id, enabled } => {
-                        backend.toggle_provider_account(view_generation, id, enabled);
-                    }
-                    ProviderSettingsAction::ReorderAccounts(ids) => {
-                        backend.reorder_provider_accounts(view_generation, ids);
-                    }
-                    ProviderSettingsAction::ProbeAccount(id) => {
-                        backend.probe_provider_account(view_generation, id);
-                    }
-                    ProviderSettingsAction::ShowLoginCommand(id) => {
-                        backend.fetch_account_login_command(view_generation, id);
-                    }
-                    ProviderSettingsAction::CopyLoginCommand(command) => {
-                        let _ = ui_tx.try_send(BackendMsg::CopyProviderLoginCommand(command));
-                    }
-                    ProviderSettingsAction::OpenLoginCommandInTerminal(cmd) => {
-                        let _ = ui_tx.try_send(BackendMsg::OpenProviderLoginCommandInTerminal(cmd));
-                    }
-                    ProviderSettingsAction::DeleteAccount(id) => {
-                        backend.delete_provider_account(view_generation, id);
-                    }
-                    ProviderSettingsAction::DismissLoginCommand => {
-                        backend.dismiss_account_login_command(view_generation);
-                    }
-                    ProviderSettingsAction::PatchFailoverSettings(patch) => {
-                        backend.patch_provider_settings(view_generation, patch);
-                    }
-                    ProviderSettingsAction::TriggerProviderCliUpdate(id) => {
-                        backend.trigger_provider_cli_update(view_generation, id);
-                    }
-                    ProviderSettingsAction::ReinstallAfRoot { provider_id, root } => {
-                        backend.reinstall_af_root(view_generation, provider_id, root);
-                    }
-                    ProviderSettingsAction::ReloadProviderCliUpdate(id) => {
-                        backend.reload_provider_cli_update(view_generation, id);
-                    }
-                },
-                move |search_action| {
-                    let _ = search_tx.try_send(BackendMsg::ProviderAccountSearch(search_action));
-                },
-                None,
-            );
-            div()
-                .w_full()
-                .max_w(px(760.0))
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .gap(px(space::S1U))
-                .child(card)
-                .child(self.provider_account_search_input.clone())
-        };
+        let provider_accounts_section =
+            (page == SettingsPage::Native(SettingsTab::Models)).then(|| {
+                let backend = self.backend.clone();
+                let view_generation = self.quota_connection_generation.load(Ordering::Acquire);
+                let ui_tx = self.backend.ui_tx.clone();
+                let search_tx = self.backend.ui_tx.clone();
+                let card = render_provider_accounts_settings_observed_with_search(
+                    &self.provider_accounts_state,
+                    &self.provider_account_search_state.search_query,
+                    palette,
+                    move |action| match action {
+                        ProviderSettingsAction::OpenSetup => {
+                            let _ = ui_tx.try_send(BackendMsg::OpenSetupView);
+                        }
+                        ProviderSettingsAction::OpenAddAccount => {
+                            let _ =
+                                ui_tx.try_send(BackendMsg::OpenAddAccountModal(view_generation));
+                        }
+                        ProviderSettingsAction::ToggleProviderEnabled { id, enabled } => {
+                            backend.set_provider_enabled(view_generation, id, enabled);
+                        }
+                        ProviderSettingsAction::ToggleAccountEnabled { id, enabled } => {
+                            backend.toggle_provider_account(view_generation, id, enabled);
+                        }
+                        ProviderSettingsAction::ReorderAccounts(ids) => {
+                            backend.reorder_provider_accounts(view_generation, ids);
+                        }
+                        ProviderSettingsAction::ProbeAccount(id) => {
+                            backend.probe_provider_account(view_generation, id);
+                        }
+                        ProviderSettingsAction::ShowLoginCommand(id) => {
+                            backend.fetch_account_login_command(view_generation, id);
+                        }
+                        ProviderSettingsAction::CopyLoginCommand(command) => {
+                            let _ = ui_tx.try_send(BackendMsg::CopyProviderLoginCommand(command));
+                        }
+                        ProviderSettingsAction::OpenLoginCommandInTerminal(cmd) => {
+                            let _ =
+                                ui_tx.try_send(BackendMsg::OpenProviderLoginCommandInTerminal(cmd));
+                        }
+                        ProviderSettingsAction::DeleteAccount(id) => {
+                            backend.delete_provider_account(view_generation, id);
+                        }
+                        ProviderSettingsAction::DismissLoginCommand => {
+                            backend.dismiss_account_login_command(view_generation);
+                        }
+                        ProviderSettingsAction::PatchFailoverSettings(patch) => {
+                            backend.patch_provider_settings(view_generation, patch);
+                        }
+                        ProviderSettingsAction::TriggerProviderCliUpdate(id) => {
+                            backend.trigger_provider_cli_update(view_generation, id);
+                        }
+                        ProviderSettingsAction::ReinstallAfRoot { provider_id, root } => {
+                            backend.reinstall_af_root(view_generation, provider_id, root);
+                        }
+                        ProviderSettingsAction::ReloadProviderCliUpdate(id) => {
+                            backend.reload_provider_cli_update(view_generation, id);
+                        }
+                    },
+                    move |search_action| {
+                        let _ =
+                            search_tx.try_send(BackendMsg::ProviderAccountSearch(search_action));
+                    },
+                    None,
+                );
+                div()
+                    .w_full()
+                    .max_w(px(theme::settings_layout::CARD_MAX_WIDTH_PX))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S1U))
+                    .child(card)
+                    .child(self.provider_account_search_input.clone())
+            });
 
-        let connections_card = {
+        let connections_card = (page == SettingsPage::Connections).then(|| {
             let channel_chips =
                 crate::ui_components::render_connections_channel_chips(palette, None);
             let (conn_bg, conn_fg) = primary_action_style(palette, true);
             div()
                 .relative()
                 .w_full()
-                .max_w(px(760.0))
+                .max_w(px(theme::settings_layout::CARD_MAX_WIDTH_PX))
                 .flex_shrink_0()
                 .p(px(space::S4U))
                 .rounded(px(radius::XL))
@@ -15426,9 +16316,9 @@ impl DeskApp {
                         ),
                 )
                 .child(channel_chips)
-        };
+        });
 
-        let shortcuts_card = {
+        let shortcuts_card = (page == SettingsPage::Native(SettingsTab::General)).then(|| {
             let shortcut_rows: Vec<(&'static str, String)> = vec![
                 (
                     "검색 · 명령",
@@ -15486,7 +16376,7 @@ impl DeskApp {
             div()
                 .relative()
                 .w_full()
-                .max_w(px(760.0))
+                .max_w(px(theme::settings_layout::CARD_MAX_WIDTH_PX))
                 .flex_shrink_0()
                 .p(px(space::S4U))
                 .rounded(px(radius::XL))
@@ -15558,16 +16448,16 @@ impl DeskApp {
                                 .text_color(rgb(palette.text_primary))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings_pane.update(cx, |p, cx| {
-                                        p.active_tab = crate::settings_pane::SettingsTab::Shortcuts;
-                                        cx.notify();
-                                    });
+                                    this.choose_settings_page(
+                                        SettingsPage::Native(SettingsTab::Shortcuts),
+                                        cx,
+                                    );
                                 }))
                                 .child("전체 단축키 보기"),
                         ),
                 )
                 .child(rows_col)
-        };
+        });
 
         let wf_target_project = self
             .active_project_id
@@ -15576,7 +16466,7 @@ impl DeskApp {
             .or_else(|| self.projects.first())
             .map(|p| (p.id.clone(), p.name.clone()));
 
-        let coding_workflow_card = {
+        let coding_workflow_card = (page == SettingsPage::Flow).then(|| {
             let can_open = wf_target_project.is_some();
             let subtitle = match &wf_target_project {
                 Some((_, name)) => format!("{name} 프로젝트의 작업 흐름 단계와 YAML을 편집합니다."),
@@ -15586,7 +16476,7 @@ impl DeskApp {
             div()
                 .relative()
                 .w_full()
-                .max_w(px(760.0))
+                .max_w(px(theme::settings_layout::CARD_MAX_WIDTH_PX))
                 .flex_shrink_0()
                 .p(px(space::S4U))
                 .rounded(px(radius::XL))
@@ -15665,9 +16555,9 @@ impl DeskApp {
                         })
                         .child("작업 흐름 편집"),
                 )
-        };
+        });
 
-        let mobile_pairing_card = {
+        let mobile_pairing_card = (page == SettingsPage::Native(SettingsTab::UpdatesNetwork)).then(|| {
             let mobile_state = self.mobile_pairing_view.read(cx);
             let device_count = mobile_state.network.devices.len();
             let ts_enabled = mobile_state.tailscale.as_ref().is_some_and(|t| t.enabled);
@@ -15687,7 +16577,7 @@ impl DeskApp {
             div()
                 .relative()
                 .w_full()
-                .max_w(px(760.0))
+                .max_w(px(theme::settings_layout::CARD_MAX_WIDTH_PX))
                 .flex_shrink_0()
                 .p(px(space::S4U))
                 .rounded(px(radius::XL))
@@ -15750,14 +16640,14 @@ impl DeskApp {
                         }))
                         .child("모바일 기기 연결"),
                 )
-        };
+        });
 
-        let reports_card = {
+        let reports_card = (page == SettingsPage::Usage).then(|| {
             let (rep_bg, rep_fg) = primary_action_style(palette, true);
             div()
                 .relative()
                 .w_full()
-                .max_w(px(760.0))
+                .max_w(px(theme::settings_layout::CARD_MAX_WIDTH_PX))
                 .flex_shrink_0()
                 .p(px(space::S4U))
                 .rounded(px(radius::XL))
@@ -15812,14 +16702,14 @@ impl DeskApp {
                         }))
                         .child("리포트 열기 →"),
                 )
-        };
+        });
 
-        let agent_config_card = {
+        let agent_config_card = (page == SettingsPage::Flow).then(|| {
             let (btn_bg, btn_fg) = primary_action_style(palette, true);
             div()
                 .relative()
                 .w_full()
-                .max_w(px(760.0))
+                .max_w(px(theme::settings_layout::CARD_MAX_WIDTH_PX))
                 .flex_shrink_0()
                 .p(px(space::S4U))
                 .rounded(px(radius::XL))
@@ -15857,7 +16747,7 @@ impl DeskApp {
                         .id("settings-open-agent-config")
                         .flex_shrink_0()
                         .px(px(space::S3U))
-                        .py(px(6.5))
+                        .py(px(space::legacy::PX6_5))
                         .rounded(px(radius::MD))
                         .bg(btn_bg)
                         .shadow(palette.lift_1())
@@ -15871,171 +16761,282 @@ impl DeskApp {
                         }))
                         .child("구성 편집 →"),
                 )
-        };
+        });
 
         let mut settings_column = div()
             .flex_1()
             .min_w_0()
-            .max_w(px(760.0))
+            .max_w(px(theme::settings_layout::CARD_MAX_WIDTH_PX))
             .flex()
             .flex_col()
             .gap(px(space::S3_5U))
-            .child(coding_workflow_card)
-            .child(reports_card)
-            .child(agent_config_card)
-            .child(provider_accounts_section)
-            .child(connections_card)
-            .child(mobile_pairing_card)
-            .child(shortcuts_card)
-            .child(
+            .when(!self.surface_state.connection.connected, |body| {
+                body.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg2))
+                        .child("오프라인 · 다시 연결한 뒤 최신 설정을 확인하세요."),
+                )
+            })
+            .children(coding_workflow_card)
+            .children(reports_card)
+            .children(agent_config_card)
+            .children(provider_accounts_section)
+            .when(page == SettingsPage::Native(SettingsTab::Models), |body| {
+                body.child(
+                    ui_components::render_secondary_button(
+                        "settings-image-model",
+                        "이미지 생성 모델과 품질",
+                        palette,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.choose_settings_page(SettingsPage::Native(SettingsTab::Media), cx);
+                    })),
+                )
+            })
+            .children(connections_card)
+            .children(mobile_pairing_card)
+            .when(page == SettingsPage::Native(SettingsTab::General), |body| {
+                body.child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .max_w(px(theme::settings_layout::CARD_MAX_WIDTH_PX))
+                        .flex_shrink_0()
+                        .p(px(space::S4U))
+                        .rounded(px(radius::XL))
+                        .bg(rgb(palette.surface_card))
+                        .border_1()
+                        .border_color(rgba(palette.border_subtle))
+                        .shadow(palette.lift_1())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S3U))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(space::legacy::PX3))
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::legacy::T13))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.text_primary))
+                                        .child("화면 테마"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::legacy::T11_5))
+                                        .text_color(rgb(palette.text_tertiary))
+                                        .child(format!("현재 적용: {theme_label}")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("settings-toggle-theme")
+                                .relative()
+                                .px(px(space::S3U))
+                                .py(px(space::S1_5U))
+                                .rounded(px(radius::MD))
+                                .bg(rgb(palette.surface_elevated))
+                                .hover(|s| {
+                                    s.bg(rgb(palette.surface_popover)).shadow(palette.lift_2())
+                                })
+                                .active(|s| {
+                                    s.bg(rgb(palette.surface_elevated)).shadow(palette.lift_1())
+                                })
+                                .border_1()
+                                .border_color(rgba(palette.border_strong))
+                                .shadow(palette.lift_1())
+                                .text_size(px(type_scale::legacy::T11_5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.text_primary))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_theme(cx);
+                                }))
+                                .child("테마 전환"),
+                        ),
+                )
+            })
+            .when(page == SettingsPage::Bots, |body| {
+                body.child(
+                    ui_components::render_secondary_button(
+                        "settings-bots",
+                        "봇 프로필과 색상 관리",
+                        palette,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.switch_session_submode(CenterMode::Bots, window, cx);
+                    })),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .max_w(px(theme::settings_layout::CARD_MAX_WIDTH_PX))
+                        .flex_shrink_0()
+                        .p(px(space::S4U))
+                        .rounded(px(radius::XL))
+                        .bg(rgb(palette.surface_card))
+                        .border_1()
+                        .border_color(rgba(palette.border_subtle))
+                        .shadow(palette.lift_1())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S3U))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(space::S1U))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(space::S2U))
+                                        .child(
+                                            div()
+                                                .text_size(px(type_scale::legacy::T13))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(palette.text_primary))
+                                                .child("전체 정지"),
+                                        )
+                                        .child(estop_badge),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::legacy::T11_5))
+                                        .text_color(rgb(palette.text_tertiary))
+                                        .child(
+                                            "모든 봇의 자동 실행을 즉시 멈추거나 다시 허용합니다.",
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("settings-toggle-estop")
+                                .px(px(space::S3U))
+                                .py(px(space::S1_5U))
+                                .rounded(px(radius::MD))
+                                .bg(if estop_active {
+                                    rgb(palette.surface_elevated)
+                                } else {
+                                    danger_bg
+                                })
+                                .hover(|s| s.shadow(palette.lift_2()))
+                                .active(|s| s.shadow(palette.lift_1()))
+                                .border_1()
+                                .border_color(if estop_active {
+                                    rgba(palette.border_strong)
+                                } else {
+                                    danger_border
+                                })
+                                .shadow(palette.lift_1())
+                                .text_size(px(type_scale::legacy::T11_5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if estop_active {
+                                    rgb(palette.text_primary)
+                                } else {
+                                    danger_fg
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    this.backend.toggle_bots_estop(!estop_active);
+                                }))
+                                .child(if estop_active {
+                                    "전체 정지 해제"
+                                } else {
+                                    "전체 정지"
+                                }),
+                        ),
+                )
+            })
+            .when(page == SettingsPage::Flow, |body| {
+                body.child(self.render_factory_settings_card(palette, cx))
+                    .child(self.render_self_improvement_settings_card(palette, cx))
+                    .child(
+                        ui_components::render_secondary_button(
+                            "settings-automations",
+                            "자동화와 예약 작업",
+                            palette,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.switch_session_submode(CenterMode::Automations, window, cx);
+                        })),
+                    )
+            })
+            .when(
+                page == SettingsPage::Native(SettingsTab::Environment),
+                |body| {
+                    body.child(
+                        ui_components::render_secondary_button(
+                            "settings-project",
+                            "프로젝트 선택",
+                            palette,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pick_project(ProjectPicker::Environment, cx);
+                        })),
+                    )
+                },
+            )
+            .when(matches!(page, SettingsPage::Native(_)), |body| {
+                body.child(self.settings_pane.clone())
+            })
+            .when(page == SettingsPage::Connections, |body| {
+                body.child(self.mcp_marketplace_pane.clone())
+            })
+            .children(shortcuts_card);
+        if let SettingsPage::Native(SettingsTab::General | SettingsTab::UpdatesNetwork) = page {
+            let server = self.settings_pane.read(cx).server_version.trim();
+            let info = format!(
+                "AgentFlow Desk {} · 서버 {} · 프로젝트 {}개",
+                env!("CARGO_PKG_VERSION"),
+                if server.is_empty() {
+                    "버전 확인 불가"
+                } else {
+                    server
+                },
+                self.projects.len()
+            );
+            settings_column = settings_column.child(
                 div()
-                    .relative()
-                    .w_full()
-                    .max_w(px(760.0))
-                    .flex_shrink_0()
                     .p(px(space::S4U))
-                    .rounded(px(radius::XL))
+                    .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
-                    .border_1()
-                    .border_color(rgba(palette.border_subtle))
-                    .shadow(palette.lift_1())
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S3U))
+                    .flex_col()
+                    .gap(px(space::S2U))
+                    .child(if page == SettingsPage::Native(SettingsTab::General) {
+                        "앱 정보"
+                    } else {
+                        "문제 해결 정보"
+                    })
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::legacy::PX3))
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::legacy::T13))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.text_primary))
-                                    .child("화면 테마"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::legacy::T11_5))
-                                    .text_color(rgb(palette.text_tertiary))
-                                    .child(format!("현재 적용: {theme_label}")),
-                            ),
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg2))
+                            .child(info.clone()),
                     )
                     .child(
-                        div()
-                            .id("settings-toggle-theme")
-                            .relative()
-                            .px(px(space::S3U))
-                            .py(px(space::S1_5U))
-                            .rounded(px(radius::MD))
-                            .bg(rgb(palette.surface_elevated))
-                            .hover(|s| s.bg(rgb(palette.surface_popover)).shadow(palette.lift_2()))
-                            .active(|s| {
-                                s.bg(rgb(palette.surface_elevated)).shadow(palette.lift_1())
-                            })
-                            .border_1()
-                            .border_color(rgba(palette.border_strong))
-                            .shadow(palette.lift_1())
-                            .text_size(px(type_scale::legacy::T11_5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette.text_primary))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_theme(cx);
-                            }))
-                            .child("테마 전환"),
+                        ui_components::render_secondary_button(
+                            "settings-copy-info",
+                            "버전과 프로젝트 수 복사",
+                            palette,
+                        )
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(info.clone()));
+                        })),
                     ),
-            )
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .max_w(px(760.0))
-                    .flex_shrink_0()
-                    .p(px(space::S4U))
-                    .rounded(px(radius::XL))
-                    .bg(rgb(palette.surface_card))
-                    .border_1()
-                    .border_color(rgba(palette.border_subtle))
-                    .shadow(palette.lift_1())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S3U))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::S1U))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(space::S2U))
-                                    .child(
-                                        div()
-                                            .text_size(px(type_scale::legacy::T13))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(palette.text_primary))
-                                            .child("전체 정지"),
-                                    )
-                                    .child(estop_badge),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::legacy::T11_5))
-                                    .text_color(rgb(palette.text_tertiary))
-                                    .child("모든 봇의 자동 실행을 즉시 멈추거나 다시 허용합니다."),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("settings-toggle-estop")
-                            .px(px(space::S3U))
-                            .py(px(space::S1_5U))
-                            .rounded(px(radius::MD))
-                            .bg(if estop_active {
-                                rgb(palette.surface_elevated)
-                            } else {
-                                danger_bg
-                            })
-                            .hover(|s| s.shadow(palette.lift_2()))
-                            .active(|s| s.shadow(palette.lift_1()))
-                            .border_1()
-                            .border_color(if estop_active {
-                                rgba(palette.border_strong)
-                            } else {
-                                danger_border
-                            })
-                            .shadow(palette.lift_1())
-                            .text_size(px(type_scale::legacy::T11_5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if estop_active {
-                                rgb(palette.text_primary)
-                            } else {
-                                danger_fg
-                            })
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                this.backend.toggle_bots_estop(!estop_active);
-                            }))
-                            .child(if estop_active {
-                                "전체 정지 해제"
-                            } else {
-                                "전체 정지"
-                            }),
-                    ),
-            )
-            .child(self.render_factory_settings_card(palette, cx))
-            .child(self.render_self_improvement_settings_card(palette, cx))
-            .child(self.settings_pane.clone());
-
-        settings_column = settings_column.child(self.mcp_marketplace_pane.clone());
+            );
+        }
 
         let body_col = div()
             .w_full()
@@ -16048,6 +17049,7 @@ impl DeskApp {
         let scroll =
             render_block_scroll_viewport("settings-body-scroll", &self.settings_scroll, body_col);
 
+        let wide = viewport_width >= SIDEBAR_WIDTH_PX * 4.0;
         div()
             .flex_1()
             .min_w_0()
@@ -16056,7 +17058,58 @@ impl DeskApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(scroll)
+            .track_focus(&self.settings_focus)
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                if this.show_global_search_modal
+                    || this.settings_pane.read(cx).active_field.is_some()
+                {
+                    return;
+                }
+                if e.keystroke.key == "escape" {
+                    this.switch_session_submode(this.last_workspace_mode, window, cx);
+                    cx.stop_propagation();
+                } else if e.keystroke.key == "f"
+                    && crate::theme::is_primary_shortcut_modifier(&e.keystroke.modifiers)
+                {
+                    this.find_settings(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(heading)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .when(wide, |row| {
+                        row.child(
+                            div()
+                                .w(px(SIDEBAR_WIDTH_PX))
+                                .flex_shrink_0()
+                                .min_h_0()
+                                .h_full()
+                                .flex()
+                                .flex_col()
+                                .border_r_1()
+                                .border_color(rgba(palette.line))
+                                .child(render_block_scroll_viewport(
+                                    "settings-navigation",
+                                    &self.settings_navigation_scroll,
+                                    nav,
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(scroll),
+                    ),
+            )
     }
 
     fn is_workflow_chat(&self) -> bool {
@@ -16210,7 +17263,7 @@ impl DeskApp {
                 .h_full()
                 .overflow_hidden()
                 .child(self.agent_config_pane.clone()),
-            CenterMode::Settings => self.render_settings_body(palette, cx),
+            CenterMode::Settings => self.render_settings_body(palette, viewport_width, cx),
         };
 
         let is_chat_workspace = matches!(
@@ -17319,8 +18372,18 @@ impl Render for DeskApp {
                 .focus_handle
                 .focus(window);
         }
+        if !self.show_global_search_modal
+            && let Some(focus) = self.search_return_focus.take()
+        {
+            focus.focus(window);
+        }
+        if self.pending_settings_focus && self.center_mode == CenterMode::Settings {
+            self.pending_settings_focus = false;
+            self.settings_focus.focus(window);
+        }
         if self.pending_global_search_focus {
             self.pending_global_search_focus = false;
+            self.search_return_focus = window.focused(cx);
             self.global_search_modal.update(cx, |modal, cx| {
                 modal.open_and_focus(window, cx);
             });
@@ -17655,15 +18718,18 @@ impl Render for DeskApp {
             .on_action(cx.listener(|this, _: &FocusBots, window, cx| {
                 this.focus_bots(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                this.show_global_search_modal = true;
-                this.pending_global_search_focus = true;
-                let mode = this.theme_mode;
-                this.global_search_modal.update(cx, |m, cx| {
-                    m.set_theme_mode(mode, cx);
-                    m.open_and_focus(window, cx);
-                });
-                cx.notify();
+            .on_action(cx.listener(|this, _: &PickProject, _, cx| {
+                this.pick_project(ProjectPicker::Switch, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PickRecipient, _, cx| {
+                if this.center_mode == CenterMode::Home {
+                    this.pick_project(ProjectPicker::Recipient, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusSearch, _, _| {
+                if !this.show_global_search_modal {
+                    let _ = this.backend.ui_tx.try_send(BackendMsg::OpenGlobalSearch);
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.show_sidebar = !this.show_sidebar;
@@ -17884,6 +18950,8 @@ pub fn build_app_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-5", FocusInbox, None),
         KeyBinding::new("secondary-6", FocusBots, None),
         KeyBinding::new("secondary-k", FocusSearch, None),
+        KeyBinding::new("secondary-p", PickProject, None),
+        KeyBinding::new("secondary-shift-p", PickRecipient, None),
         KeyBinding::new("secondary-,", OpenSettings, None),
         KeyBinding::new("secondary-\\", ToggleSidebar, None),
         KeyBinding::new("secondary-shift-t", ToggleTheme, None),
@@ -19517,6 +20585,59 @@ mod tests {
             ],
         };
         assert_eq!(count_project_workspaces(&deduped), 2);
+    }
+
+    #[test]
+    fn project_picker_separates_recipients_from_switches_and_never_offers_archived_projects() {
+        let project = |id: &str, updated: &str, pinned: bool| {
+            serde_json::from_value::<desk_protocol::Project>(serde_json::json!({
+                "id": id,
+                "name": "이름이 같은 프로젝트",
+                "path": format!("/workspace/{id}"),
+                "updatedAt": updated,
+                "pinned": pinned,
+            }))
+            .expect("snapshot project")
+        };
+        let mut archived = project("gone", "2026-06-01", true);
+        archived.archived_at = Some("2026-06-02".into());
+        let projects = [
+            project("old", "2026-05-01", false),
+            archived,
+            project("pinned", "2026-04-01", true),
+            project("new", "2026-05-30", false),
+        ];
+        for (picker, expected) in [
+            (ProjectPicker::Recipient, vec!["", "pinned", "new", "old"]),
+            (ProjectPicker::Switch, vec!["pinned", "new", "old"]),
+            (ProjectPicker::Environment, vec!["pinned", "new", "old"]),
+        ] {
+            let entries = project_directory(&projects, picker);
+            let ids: Vec<_> = entries.iter().map(|entry| entry.id.as_str()).collect();
+            assert_eq!(ids, expected);
+            assert_ne!(entries[1].detail, entries[2].detail);
+        }
+    }
+
+    #[test]
+    fn renamed_recipient_tracks_its_name_but_a_recreated_id_cannot_inherit_a_pending_request() {
+        let mut recipient = ui_components::home_project_request::HomeProjectTarget {
+            project_id: "p".into(),
+            project_name: "이전 이름".into(),
+            target_epoch: Some("original".into()),
+        };
+        let mut project: desk_protocol::Project = serde_json::from_value(serde_json::json!({
+            "id": "p", "name": "새 이름", "path": "/workspace/p", "createdAt": "original",
+        }))
+        .expect("recipient");
+        reconcile_home_recipient(&mut recipient, &[&project]);
+        assert_eq!(recipient.project_name, "새 이름");
+        project.created_at = "replacement".into();
+        project.name = "다른 프로젝트".into();
+        reconcile_home_recipient(&mut recipient, &[]);
+        reconcile_home_recipient(&mut recipient, &[&project]);
+        assert_eq!(recipient.target_epoch.as_deref(), Some("original"));
+        assert_eq!(recipient.project_name, "새 이름");
     }
 
     #[test]
