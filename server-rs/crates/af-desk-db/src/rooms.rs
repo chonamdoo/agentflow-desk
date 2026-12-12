@@ -97,6 +97,7 @@ fn validate_room_members_tx(
     tx: &Connection,
     members: &[String],
     coordinator: Option<&str>,
+    require_all: bool,
 ) -> Result<(), DbError> {
     if let Some(id) = coordinator
         && !members.iter().any(|member| member == id)
@@ -121,11 +122,14 @@ fn validate_room_members_tx(
                 message: format!("Unknown room member {bot_id}; replace the room roster"),
             });
         };
-        if coordinator == Some(bot_id.as_str()) && state == "paused" {
-            return Err(DbError::Conflict {
-                code: "scope_paused",
-                message: format!("Resume coordinator {bot_id} or select an active member"),
-            });
+        if require_all || coordinator == Some(bot_id.as_str()) {
+            if state == "paused" {
+                return Err(DbError::Conflict {
+                    code: "scope_paused",
+                    message: format!("Resume {bot_id} or select an active member"),
+                });
+            }
+            crate::read_bots::ensure_bot_exec_host_local_ready_on_conn(tx, bot_id)?;
         }
         if !is_room_eligible_bot_fields(&slug, &kind, &role, &state, origin_template_id.as_deref())
         {
@@ -984,19 +988,28 @@ fn room_coordinator(body: &Value) -> Result<Option<&str>, DbError> {
 }
 
 fn parse_room_members(body: &Value) -> Result<Option<Vec<String>>, DbError> {
-    let mut fields = ["memberBotIds", "botIds", "members"]
+    let mut parsed = None;
+    for raw in ["memberBotIds", "botIds", "members"]
         .into_iter()
-        .filter_map(|key| body.get(key));
-    let Some(raw) = fields.next() else {
-        return Ok(None);
-    };
+        .filter_map(|key| body.get(key))
+    {
+        let members = parse_member_ids(raw)?;
+        if parsed.as_ref().is_some_and(|prior| prior != &members) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_request",
+                message: "Conflicting room member lists".to_string(),
+            });
+        }
+        parsed = Some(members);
+    }
+    Ok(parsed)
+}
+
+fn parse_member_ids(raw: &Value) -> Result<Vec<String>, DbError> {
     let invalid = || DbError::InvalidInput {
         code: "invalid_request",
-        message: "Provide one ordered list of nonempty room member IDs".to_string(),
+        message: "Provide an ordered list of nonempty room member IDs".to_string(),
     };
-    if fields.any(|other| other != raw) {
-        return Err(invalid());
-    }
     let mut members = Vec::new();
     let mut seen = HashSet::new();
     for item in raw.as_array().ok_or_else(invalid)? {
@@ -1010,7 +1023,7 @@ fn parse_room_members(body: &Value) -> Result<Option<Vec<String>>, DbError> {
             members.push(bot_id.to_owned());
         }
     }
-    Ok(Some(members))
+    Ok(members)
 }
 
 fn save_room_members_tx(
@@ -1019,16 +1032,21 @@ fn save_room_members_tx(
     replacement: Option<Vec<String>>,
     coordinator: Option<&str>,
 ) -> Result<Vec<String>, DbError> {
-    let Some(members) = replacement else {
-        let members = load_room_members(tx, &room.room_id)?;
-        validate_room_members_tx(tx, &members, coordinator)?;
-        return Ok(members);
+    if coordinator.is_none() && room.coordinator_bot_id.is_some() {
+        return Err(DbError::InvalidInput {
+            code: "room_coordinator_not_member",
+            message: "Select a replacement before removing the room coordinator".to_string(),
+        });
+    }
+    let changed = replacement.is_some();
+    let members = match replacement {
+        Some(ids) => ids,
+        None => load_room_members(tx, &room.room_id)?,
     };
-    validate_room_members_tx(
-        tx,
-        &members,
-        coordinator.or(room.coordinator_bot_id.as_deref()),
-    )?;
+    validate_room_members_tx(tx, &members, coordinator, false)?;
+    if !changed {
+        return Ok(members);
+    }
     if room.state == "TURN_ACTIVE"
         && let Some(owner) = &room.turn_owner
         && !members.contains(owner)
@@ -1051,9 +1069,18 @@ fn save_room_members_tx(
     Ok(members)
 }
 
-fn load_run_members(tx: &Connection, room: &RoomRow) -> Result<Vec<String>, DbError> {
+fn load_run_members(
+    tx: &Connection,
+    room: &RoomRow,
+    require_all: bool,
+) -> Result<Vec<String>, DbError> {
     let members = load_room_members(tx, &room.room_id)?;
-    validate_room_members_tx(tx, &members, room.coordinator_bot_id.as_deref())?;
+    validate_room_members_tx(
+        tx,
+        &members,
+        room.coordinator_bot_id.as_deref(),
+        require_all,
+    )?;
     Ok(members)
 }
 
@@ -1755,7 +1782,16 @@ impl DeskDb {
                     ],
                 )?;
                 let mut room = load_room_row(tx, &room_id)?;
-                let current_members = save_room_members_tx(tx, &room, members, room.coordinator_bot_id.as_deref())?;
+                let coordinator = if body.get("coordinatorBotId").is_some() {
+                    coordinator_bot_id
+                } else {
+                    room.coordinator_bot_id.as_deref()
+                };
+                let current_members = save_room_members_tx(tx, &room, members, coordinator)?;
+                if room.turn_owner.as_ref().is_some_and(|owner| !current_members.contains(owner)) {
+                    tx.execute("UPDATE p4_rooms SET turn_owner = NULL WHERE room_id = ?1", [&room_id])?;
+                    room.turn_owner = None;
+                }
                 if let Some(prompt_text) = starter_prompt.as_deref() {
                     set_room_meta_tx(tx, &room_id, "starter_prompt", Some(prompt_text))?;
                     let existing_msg_count: i64 = tx.query_row(
@@ -3252,8 +3288,11 @@ impl DeskDb {
                 let mut room = load_room_row(tx, room_id)?;
                 let was_awaiting_owner = room.state == "AWAITING_OWNER";
                 let in_flight = matches!(room.state.as_str(), "TURN_ACTIVE" | "ROUTING");
+                let require_all = body.pointer("/replyTarget/mode").and_then(Value::as_str)
+                    .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("all"));
                 if origin_class == "owner" && send_mode == RoomSendMode::Queue && in_flight {
                     verify_turn_seq_cas(body, room.turn_seq)?;
+                    load_run_members(tx, &room, require_all)?;
                     let content = raw_content.as_deref().ok_or_else(|| DbError::InvalidInput {
                         code: "invalid_request",
                         message: "content is required".to_string(),
@@ -3301,7 +3340,7 @@ impl DeskDb {
                 if !steer_in_flight {
                     verify_turn_seq_cas(body, room.turn_seq)?;
                 }
-                let members = load_run_members(tx, &room)?;
+                let members = load_run_members(tx, &room, require_all)?;
                 let chain_id = if start_new_round
                     || (origin_class == "owner" && room.state == "IDLE" && !handoff_flag)
                 {
@@ -3582,7 +3621,7 @@ impl DeskDb {
                         message: format!("Room {room_id} moved to a newer chain"),
                     });
                 }
-                let members = load_run_members(tx, &room)?;
+                let members = load_run_members(tx, &room, false)?;
                 if members.is_empty() {
                     return Err(DbError::InvalidInput {
                         code: "room_has_no_members",
@@ -3642,7 +3681,7 @@ impl DeskDb {
                 let mut room = load_room_row(tx, room_id)?;
                 ensure_room_mutable(&room.state)?;
                 verify_turn_seq_cas(body, room.turn_seq)?;
-                let members = load_run_members(tx, &room)?;
+                let members = load_run_members(tx, &room, false)?;
                 if members.is_empty() {
                     return Err(DbError::InvalidInput {
                         code: "room_has_no_members",
@@ -4215,6 +4254,7 @@ mod tests {
             .unwrap();
         for bad in [
             json!({"members": ["bot-b"]}),
+            json!({"coordinatorBotId": null}),
             json!({"members": ["bot-b"], "coordinatorBotId": null}),
             json!({"members": ["bot-a", {"botId": "ghost"}]}),
             json!({"memberBotIds": ["bot-a", {}]}),
@@ -4248,11 +4288,52 @@ mod tests {
         let updated = db
             .create_or_upsert_p4_room(&json!({
                 "roomId": "roster", "memberBotIds": ["bot-a", {"botId":"bot-b"}],
-                "coordinatorBotId":"bot-b", "starterPrompt":"begin"
+                "members": ["bot-a","bot-b"], "coordinatorBotId":"bot-b", "starterPrompt":"begin"
             }))
             .unwrap();
         assert_eq!(updated["turnOwner"], "bot-b");
         assert_eq!(updated["coordinatorBotId"], "bot-b");
+    }
+
+    #[test]
+    fn room_reply_all_rejects_unavailable_members_before_queueing_or_recording() {
+        let db = test_db();
+        db.create_or_upsert_p4_room(&json!({"roomId":"all","members":["bot-a","bot-b"]}))
+            .unwrap();
+        db.upsert_exec_host(
+            &json!({"hostId":"remote","kind":"ssh","label":"Remote","address":"192.0.2.1"}),
+        )
+        .unwrap();
+        let all = json!({"content":"no partial delivery","sendMode":"queue","replyTarget":{"mode":" ALL "}});
+        db.update_bot("bot-b", &json!({"execHostId":"remote"}))
+            .unwrap();
+        assert!(matches!(
+            db.send_p4_room_message("all", &all),
+            Err(DbError::InvalidInput {
+                code: "host_unavailable",
+                ..
+            })
+        ));
+        let idle = db.get_p4_room("all").unwrap();
+        assert_eq!(idle["messages"], json!([]));
+        assert_eq!(idle["state"], "IDLE");
+        db.update_bot("bot-b", &json!({"execHostId":"local","state":"paused"}))
+            .unwrap();
+        db.send_p4_room_message(
+            "all",
+            &json!({"content":"solo","replyTarget":{"mode":"bot","botId":"bot-a"}}),
+        )
+        .unwrap();
+        assert!(matches!(
+            db.send_p4_room_message("all", &all),
+            Err(DbError::Conflict {
+                code: "scope_paused",
+                ..
+            })
+        ));
+        let active = db.get_p4_room("all").unwrap();
+        assert_eq!(active["queuedCount"], 0);
+        assert_eq!(active["messages"].as_array().unwrap().len(), 1);
     }
 
     #[test]

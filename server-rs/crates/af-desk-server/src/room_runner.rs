@@ -3169,6 +3169,22 @@ async fn execute_room_chain(
 
     let (active_members, active_bots, bots_by_id) =
         load_active_member_bots(runtime, &initial_snapshot.members).await;
+    if matches!(req.reply_target, RoomReplyTarget::All)
+        && active_members.len() != initial_snapshot.members.len()
+    {
+        halt_room_with_guard(
+            runtime,
+            &req.room_id,
+            json!({
+                "expectedChainId": expected_chain_id,
+                "expectedTurnSeq": initial_snapshot.turn_seq,
+                "state": "HALTED_LOOP",
+                "reason": "room_member_unavailable"
+            }),
+        )
+        .await;
+        return;
+    }
     if active_members.is_empty() {
         return;
     }

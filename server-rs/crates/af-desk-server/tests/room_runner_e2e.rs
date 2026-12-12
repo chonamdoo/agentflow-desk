@@ -945,6 +945,15 @@ async fn room_roster_rejects_phantom_members_and_requires_a_replacement_coordina
         )
         .await;
     assert_eq!(st, StatusCode::CREATED, "{created}");
+    let (st, error) = fixture
+        .request(
+            Method::PATCH,
+            "/api/rooms/roster",
+            json!({"coordinatorBotId":null}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["error"]["code"], "room_coordinator_not_member");
     for (method, path) in [
         (Method::POST, "/api/rooms"),
         (Method::PATCH, "/api/rooms/roster"),
@@ -967,6 +976,20 @@ async fn room_roster_rejects_phantom_members_and_requires_a_replacement_coordina
     assert_eq!(saved["members"], created["members"]);
     assert_eq!(saved["coordinatorBotId"], "bot-a");
     assert_eq!(saved["turnSeq"], created["turnSeq"]);
+    fixture.open_db().archive_bot("bot-a").unwrap();
+    fixture.server.shutdown().await;
+    let fixture = Fixture::start_at(fixture.root).await;
+    let (st, rejected) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms/roster/messages",
+            json!({
+                "content":"do not substitute","replyTarget":{"mode":"all"}
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{rejected}");
+    assert_eq!(rejected["error"]["code"], "room_member_not_eligible");
     assert_eq!(fixture.call_count(), 0);
     let (st, updated) = fixture
         .request(
@@ -978,6 +1001,14 @@ async fn room_roster_rejects_phantom_members_and_requires_a_replacement_coordina
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{updated}");
+    fixture.server.shutdown().await;
+    let fixture = Fixture::start_at(fixture.root).await;
+    let (_, repaired) = fixture
+        .request(Method::GET, "/api/rooms/roster", Value::Null)
+        .await;
+    assert_eq!(repaired["coordinatorBotId"], "bot-b");
+    assert_eq!(repaired["members"], json!(["bot-b"]));
+    assert_eq!(repaired["messages"], json!([]));
     let (st, sent) = fixture
         .request(
             Method::POST,
