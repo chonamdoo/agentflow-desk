@@ -14,6 +14,7 @@ for (const width of [390, 1440]) {
     "resume-budget",
     "resume-loop",
     "resume-race",
+    "resume-archive",
     "estopped",
   ]) {
     test(`room ${mode} at ${width}px delivers each owner request once`, async ({ page }, info) => {
@@ -122,9 +123,12 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           });
           await expect(page.getByText("resume.txt", { exact: true })).toBeVisible();
           const race = mode === "resume-race";
-          if (race) {
+          const archive = mode === "resume-archive";
+          if (race || archive) {
             await page.route(`**${path}`, async (route) => {
-              if (route.request().method() === "POST") {
+              if (route.request().method() === "POST" && archive) {
+                await api(`${room}/archive`, { turnSeq: halted.turnSeq });
+              } else if (route.request().method() === "POST") {
                 await api(`${room}/messages`, {
                   content: "다른 기기",
                   resume: true,
@@ -146,7 +150,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           );
           await resume.click();
           const response = await pending;
-          expect(response.status()).toBe(race ? 409 : 200);
+          expect(response.status()).toBe(race || archive ? 409 : 200);
           expect(posts).toMatchObject([
             {
               content: "보존할 초안",
@@ -156,6 +160,16 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
               attachments: [{ name: "resume.txt" }],
             },
           ]);
+          if (archive) {
+            await expect(resume).toHaveCount(0);
+            const saved = await api(room);
+            expect([saved.state, saved.messages, existsSync(marker)]).toEqual(["ARCHIVED", [], false]);
+            await page.reload();
+            await expect(page.getByTestId("bot-workspace")).toBeVisible();
+            await expect(resume).toHaveCount(0);
+            expect(posts).toHaveLength(1);
+            return;
+          }
           if (race) {
             expect((await response.json()).error.code).toBe("turn_seq_conflict");
             await expect(page.getByText("resume.txt", { exact: true })).toBeVisible();

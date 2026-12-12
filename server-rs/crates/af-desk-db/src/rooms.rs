@@ -3211,6 +3211,14 @@ impl DeskDb {
                 let mut room = load_room_row(tx, room_id)?;
                 let was_awaiting_owner = room.state == "AWAITING_OWNER";
                 let in_flight = matches!(room.state.as_str(), "TURN_ACTIVE" | "ROUTING");
+                let reactivate_halted = origin_class == "owner" && resume_flag;
+                if reactivate_halted && !matches!(room.state.as_str(), "HALTED_LOOP" | "HALTED_BUDGET") {
+                    verify_turn_seq_cas(body, room.turn_seq)?;
+                    return Err(DbError::Conflict {
+                        code: "room_not_active",
+                        message: "Room is not waiting for resume".to_string(),
+                    });
+                }
                 if origin_class == "owner" && send_mode == RoomSendMode::Queue && in_flight {
                     verify_turn_seq_cas(body, room.turn_seq)?;
                     let content = raw_content.as_deref().ok_or_else(|| DbError::InvalidInput {
@@ -3238,9 +3246,6 @@ impl DeskDb {
                     return Ok((Value::Null, false, Some(q_item)));
                 }
                 let reactivate_completed = origin_class == "owner" && room.state == "COMPLETED";
-                let reactivate_halted = origin_class == "owner"
-                    && resume_flag
-                    && matches!(room.state.as_str(), "HALTED_LOOP" | "HALTED_BUDGET");
                 if raw_content.is_none() && !reactivate_halted {
                     return Err(DbError::InvalidInput {
                         code: "invalid_request",
@@ -3257,7 +3262,7 @@ impl DeskDb {
                 if !start_new_round {
                     ensure_room_mutable(&room.state)?;
                 }
-                if !steer_in_flight || resume_flag {
+                if !steer_in_flight {
                     verify_turn_seq_cas(body, room.turn_seq)?;
                 }
                 let members = load_room_members(tx, room_id)?;

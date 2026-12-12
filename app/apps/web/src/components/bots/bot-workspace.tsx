@@ -1683,7 +1683,7 @@ export function BotWorkspace({
         ) {
           setRoomReplyTargetByRoomId((prev) => ({ ...prev, [roomId]: null }));
         }
-        if (resume && result.code === "turn_seq_conflict") onRefreshRoom?.(roomId);
+        if (resume && result.statusCode === 409) onRefreshRoom?.(roomId);
         setRoomSendErrorByRoomId((prev) => ({ ...prev, [roomId]: result.error }));
         toast.error(result.error);
         return;
@@ -3551,6 +3551,10 @@ export function BotWorkspace({
               );
               const activeRoomMemberIds = new Set(activeRoomMembers.map((m) => m.botId));
               const activeRoomSendBusy = Boolean(roomSendBusyByRoomId[activeRoom.roomId]);
+              const sendDisabled =
+                estopActive ||
+                activeRoomSendBusy ||
+                (!activeRoomPrompt.trim() && activeRoomAttachments.length === 0);
               const activeRoomSendError = roomSendErrorByRoomId[activeRoom.roomId] ?? null;
               const resolvedWorkspaceLabel = resolveRoomWorkspaceLabel(activeRoom);
               const replyTargetLabel = formatRoomReplyTargetLabel(
@@ -4179,11 +4183,7 @@ export function BotWorkspace({
                             type="button"
                             data-testid="room-composer-resume-btn"
                             onClick={() => void handleSendRoomMessage(activeRoom, "resume")}
-                            disabled={
-                              estopActive ||
-                              activeRoomSendBusy ||
-                              (!activeRoomPrompt.trim() && activeRoomAttachments.length === 0)
-                            }
+                            disabled={sendDisabled}
                             className="ds-press shrink-0 rounded-full bg-[var(--action,var(--foreground))] px-3 py-2 text-xs font-medium text-[var(--action-ink,var(--background))] disabled:opacity-40"
                           >
                             재개하고 보내기
@@ -4193,12 +4193,7 @@ export function BotWorkspace({
                             type="submit"
                             data-testid="room-composer-submit-btn"
                             aria-label={activeRoomSendBusy ? "전송 중..." : "보내기"}
-                            disabled={
-                              composerMode !== "send" ||
-                              estopActive ||
-                              activeRoomSendBusy ||
-                              (!activeRoomPrompt.trim() && activeRoomAttachments.length === 0)
-                            }
+                            disabled={composerMode !== "send" || sendDisabled}
                             className="ds-press inline-flex size-8 shrink-0 items-center justify-center rounded-full border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] shadow-[var(--lift-1)] transition-opacity hover:opacity-90 disabled:opacity-40"
                           >
                             <ArrowUp className="size-4" />
