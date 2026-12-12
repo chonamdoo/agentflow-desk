@@ -118,6 +118,7 @@ export type CommitRoomCardResult =
 
 export interface PostBotRoomMessagePayload {
   readonly clientMessageId: string;
+  readonly roomSendScope?: string;
   readonly content: string;
   readonly replyTarget?: RoomReplyTarget;
   readonly sendMode?: "steer" | "stop_and_send" | "queue";
@@ -1621,6 +1622,9 @@ export function normalizeRoomSummary(raw: unknown): BotRoomSummary {
     roomId,
     name: readOptionalTrimmedString(obj.name) ?? roomId,
     memberCount,
+    ...(typeof obj.roomSendScope === "string" && /^[a-f0-9]{64}$/.test(obj.roomSendScope)
+      ? { roomSendScope: obj.roomSendScope }
+      : {}),
     ...(typeof obj.turnSeq === "number" && Number.isSafeInteger(obj.turnSeq)
       ? { turnSeq: obj.turnSeq }
       : {}),
@@ -1698,6 +1702,7 @@ export async function postBotRoomMessage(
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           clientMessageId: payload.clientMessageId,
+          roomSendScope: payload.roomSendScope,
           content: payload.content,
           ...(payload.replyTarget ? { replyTarget: payload.replyTarget } : {}),
           sendMode: payload.sendMode ?? "steer",

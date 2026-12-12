@@ -902,6 +902,66 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     });
   });
 
+  it("isolates a pending send by sender and retries it unchanged after a halt", async () => {
+    const send = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, error: "offline" })
+      .mockResolvedValueOnce({ ok: false, statusCode: 409, error: "conflict" })
+      .mockResolvedValueOnce({ ok: false, error: "lost" })
+      .mockResolvedValueOnce({ ok: false, statusCode: 403, error: "revoked" });
+    const client = createMockClient();
+    const view = (scope: string, state = "IDLE") => (
+      <ClientProvider client={client}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[
+            {
+              roomId: "same",
+              name: "same",
+              memberCount: 1,
+              activeChainStatus: "idle",
+              roomSendScope: scope,
+              state,
+              turnSeq: 4,
+            },
+          ]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="same"
+          onSendRoomMessage={send}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>
+    );
+    const a = "a".repeat(64);
+    const { rerender } = render(view(a));
+    const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
+    const form = screen.getByTestId("room-composer-form");
+    await waitFor(() => expect(input.disabled).toBe(false));
+    fireEvent.change(input, { target: { value: "동일한 요청" } });
+    fireEvent.submit(form);
+    await screen.findByText("같은 요청 다시 보내기");
+    rerender(view("b".repeat(64)));
+    await waitFor(() => expect(input.disabled).toBe(false));
+    expect(input.value).toBe("");
+    expect(screen.queryByText("같은 요청 다시 보내기")).toBeNull();
+    rerender(view(a, "HALTED_LOOP"));
+    fireEvent.click(screen.getByText("같은 요청 다시 보내기"));
+    await screen.findByText("conflict");
+    expect(send.mock.calls[1]).toEqual(send.mock.calls[0]);
+    expect(screen.queryByText("같은 요청 다시 보내기")).toBeNull();
+    rerender(view(a));
+    fireEvent.submit(form);
+    fireEvent.click(await screen.findByText("새 요청으로 편집"));
+    await waitFor(() => expect(input.disabled).toBe(false));
+    fireEvent.submit(form);
+    await screen.findByText("revoked");
+    expect(screen.queryByText("같은 요청 다시 보내기")).toBeNull();
+    expect(input.value).toBe("동일한 요청");
+    expect(new Set(send.mock.calls.map(([, payload]) => payload.clientMessageId)).size).toBe(3);
+  });
+
   it("enforces 0-byte, 8 MB single, 12 MB total, and max-4 attachment limits in room composer", async () => {
     const room: BotRoomSummary = {
       roomId: "room-limits-1",

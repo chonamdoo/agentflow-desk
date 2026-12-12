@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
@@ -16,6 +16,8 @@ for (const width of [390, 1440]) {
     "resume-race",
     "resume-archive",
     "estopped",
+    "signed-out",
+    "offline",
   ]) {
     test(`room ${mode} at ${width}px delivers each owner request once`, async ({ page }, info) => {
       let marker = "";
@@ -90,6 +92,52 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
         });
         await page.setViewportSize({ width, height: 900 });
         await page.goto(server.launchUrl);
+        if (mode === "signed-out" || mode === "offline") {
+          await page.goto(`${server.url}/bots?room=check-send`);
+          const input = page.getByTestId("room-composer-input");
+          await input.fill("별도 전송");
+          const matches = (url: string) => url.endsWith(`/${room}/messages`);
+          if (mode === "signed-out") {
+            await page.context().clearCookies();
+            const denied = page.waitForResponse(
+              (r) => matches(r.url()) && r.request().method() === "POST",
+            );
+            await input.press("Enter");
+            expect([401, 403]).toContain((await denied).status());
+            expect((await api(room)).messages).toEqual([]);
+            expect(existsSync(marker)).toBe(false);
+            return;
+          }
+          const requests: string[] = [];
+          page.on("request", (req) => {
+            if (matches(req.url()) && req.method() === "POST") requests.push(req.postData() ?? "");
+          });
+          await page.context().setOffline(true);
+          await input.press("Enter");
+          const retry = page.getByRole("button", { name: "같은 요청 다시 보내기" });
+          await expect(retry).toBeEnabled();
+          expect(existsSync(marker)).toBe(false);
+          await page.context().setOffline(false);
+          await page.reload();
+          await retry.click();
+          await expect.poll(() => existsSync(marker)).toBe(true);
+          expect(requests[1]).toBe(requests[0]);
+          writeFileSync(`${marker}.release`, "ok");
+          await expect.poll(async () => (await api(room)).state).toBe("COMPLETED");
+          await expect(input).toHaveValue("");
+          await input.fill("별도 전송");
+          await input.press("Enter");
+          await expect.poll(() => readFileSync(marker, "utf8")).toBe("AB");
+          expect(JSON.parse(requests[2] ?? "").clientMessageId).not.toEqual(
+            JSON.parse(requests[0] ?? "").clientMessageId,
+          );
+          expect(
+            (await api(room)).messages.filter(
+              (m: { senderRole: string }) => m.senderRole === "user",
+            ),
+          ).toHaveLength(2);
+          return;
+        }
         if (mode.startsWith("resume") || mode === "estopped") {
           const state =
             mode === "estopped"
@@ -278,6 +326,13 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
         await expect(input).toHaveValue("두 번째 요청");
         await expect(input).toBeDisabled();
         expect(firstId).toBeTruthy();
+        expect(JSON.parse(firstRequest ?? "").roomSendScope).toBe(initial.roomSendScope);
+        if (width === 390) {
+          await page.reload();
+          await expect(retry).toBeEnabled();
+          await expect(input).toHaveValue("두 번째 요청");
+          await expect(page.getByText("second.txt", { exact: true })).toBeVisible();
+        }
         await retry.scrollIntoViewIfNeeded();
         await page.screenshot({ path: info.outputPath("retry.png") });
         await retry.click();
@@ -323,6 +378,13 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           "두 번째 요청\n\n[첨부: second.txt]",
         ]);
         expect(readFileSync(marker, "utf8")).toBe("AB");
+        const uploads = readdirSync(server.home, { recursive: true, withFileTypes: true }).filter(
+          (entry) => entry.isFile() && entry.parentPath.includes("chat-attachments"),
+        );
+        expect(uploads).toHaveLength(1);
+        expect(readFileSync(join(uploads[0]!.parentPath, uploads[0]!.name), "utf8")).toBe(
+          "second bytes",
+        );
         expect(existsSync(`${marker}.finished`)).toBe(mode !== "stop_and_send");
         if (mode === "queue") expect(existsSync(`${marker}.early`)).toBe(false);
         const view = page.getByTestId("room-thread-view");
