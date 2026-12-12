@@ -374,7 +374,12 @@ async fn agy_read_only_and_unattended_paths_fail_closed_with_zero_spawn_and_zero
         }))
         .expect("seed legacy queued session");
     let (queued_msg, _) = db
-        .enqueue_session_message(&legacy_q_sess.id, &json!({ "text": "queued check" }), None)
+        .enqueue_session_message(
+            &legacy_q_sess.id,
+            &json!({ "text": "queued check" }),
+            None,
+            None,
+        )
         .expect("enqueue message");
     let queued_id = queued_msg.id;
     let (st, send_now_resp) = fx

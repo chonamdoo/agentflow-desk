@@ -183,7 +183,11 @@ fn extract_raw_base64(item: &Value) -> Option<&str> {
 }
 
 fn infer_mime_from_name(raw_name: &str) -> Option<&'static str> {
-    let base_name = raw_name.rsplit(['/', '\\']).next().unwrap_or(raw_name).trim();
+    let base_name = raw_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw_name)
+        .trim();
     if base_name.eq_ignore_ascii_case("dockerfile") || base_name.eq_ignore_ascii_case("makefile") {
         return Some("text/plain");
     }
@@ -248,7 +252,11 @@ fn infer_mime_from_name(raw_name: &str) -> Option<&'static str> {
 }
 
 fn infer_text_ext_from_name(raw_name: &str) -> Option<&'static str> {
-    let base_name = raw_name.rsplit(['/', '\\']).next().unwrap_or(raw_name).trim();
+    let base_name = raw_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw_name)
+        .trim();
     if base_name.eq_ignore_ascii_case("dockerfile") {
         return Some("dockerfile");
     }
@@ -526,18 +534,86 @@ pub fn ingest_bot_conversation_chat_attachments(
     ingest_chat_attachments_segments(data_dir, &["bots", &safe_bot_id, &safe_conv_id], body)
 }
 
+#[derive(Default)]
+pub(crate) struct PendingUploads {
+    files: Vec<SavedChatAttachment>,
+    staged: Vec<PathBuf>,
+    published: usize,
+}
+
+impl PendingUploads {
+    pub(crate) fn publish(&mut self) -> std::io::Result<()> {
+        for (staged, dest) in self.staged.iter().zip(&self.files) {
+            fs::rename(staged, &dest.path)?;
+            self.published += 1;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Vec<SavedChatAttachment> {
+        if self.published != self.files.len() {
+            return Vec::new();
+        }
+        self.staged.clear();
+        std::mem::take(&mut self.files)
+    }
+}
+
+impl Drop for PendingUploads {
+    fn drop(&mut self) {
+        for (index, staged) in self.staged.iter().enumerate() {
+            let path = if index < self.published {
+                &self.files[index].path
+            } else {
+                staged
+            };
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+pub(crate) fn stage_session_uploads(
+    data_dir: &Path,
+    session_id: &str,
+    body: &Value,
+) -> Result<(Value, PendingUploads), AttachmentError> {
+    stage_chat_attachments(
+        data_dir,
+        &["sessions", &sanitize_path_segment(session_id, "default")],
+        body,
+    )
+}
+
+fn storage_error(err: std::io::Error) -> AttachmentError {
+    AttachmentError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "attachment_storage_failed",
+        format!("Failed to persist attachment: {err}"),
+    )
+}
+
 fn ingest_chat_attachments_segments(
     data_dir: &Path,
     scope_segments: &[&str],
     body: &Value,
 ) -> Result<(Value, Vec<SavedChatAttachment>), AttachmentError> {
+    let (sanitized, mut pending) = stage_chat_attachments(data_dir, scope_segments, body)?;
+    pending.publish().map_err(storage_error)?;
+    Ok((sanitized, pending.finish()))
+}
+
+fn stage_chat_attachments(
+    data_dir: &Path,
+    scope_segments: &[&str],
+    body: &Value,
+) -> Result<(Value, PendingUploads), AttachmentError> {
     let Some(prepared) = prepare_chat_attachments(body, true)? else {
-        return Ok((body.clone(), Vec::new()));
+        return Ok((body.clone(), PendingUploads::default()));
     };
 
     let root_dir = ensure_contained_dir_segments(data_dir, scope_segments)?;
 
-    let mut saved = Vec::with_capacity(prepared.len());
+    let mut pending = PendingUploads::default();
     let mut metadata_values = Vec::with_capacity(prepared.len());
     for entry in prepared {
         match entry {
@@ -554,13 +630,20 @@ fn ingest_chat_attachments_segments(
                 let id = new_uuid();
                 let disk_name = format!("{id}-{disk_safe_name}");
                 let dest_path = root_dir.join(&disk_name);
-                write_bytes_atomic(&dest_path, &bytes).map_err(|err| {
-                    AttachmentError::new(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "attachment_storage_failed",
-                        format!("Failed to persist attachment: {err}"),
-                    )
-                })?;
+                let staged = data_dir.join(format!(".tmp-chat-{}", new_uuid()));
+                let mut options = fs::OpenOptions::new();
+                options.create_new(true).write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut file = options.open(&staged).map_err(storage_error)?;
+                pending.staged.push(staged);
+                set_attachment_file_mode(pending.staged.last().expect("staged path"))
+                    .map_err(storage_error)?;
+                file.write_all(&bytes).map_err(storage_error)?;
+                file.sync_all().map_err(storage_error)?;
                 let saved_att = SavedChatAttachment {
                     id,
                     name: display_name,
@@ -570,7 +653,7 @@ fn ingest_chat_attachments_segments(
                     is_image,
                 };
                 metadata_values.push(sanitized_attachment_json(&saved_att));
-                saved.push(saved_att);
+                pending.files.push(saved_att);
             }
         }
     }
@@ -578,7 +661,10 @@ fn ingest_chat_attachments_segments(
     let mut sanitized_body = body.clone();
     if let Some(obj) = sanitized_body.as_object_mut() {
         if obj.contains_key("attachments") {
-            obj.insert("attachments".to_string(), Value::Array(metadata_values.clone()));
+            obj.insert(
+                "attachments".to_string(),
+                Value::Array(metadata_values.clone()),
+            );
         }
         if let Some(input_obj) = obj.get_mut("input").and_then(Value::as_object_mut)
             && input_obj.contains_key("attachments")
@@ -587,7 +673,7 @@ fn ingest_chat_attachments_segments(
         }
     }
 
-    Ok((sanitized_body, saved))
+    Ok((sanitized_body, pending))
 }
 
 fn relative_attachment_path(data_dir: &Path, path: &Path) -> Option<String> {
@@ -672,7 +758,9 @@ fn resolve_contained_attachment_file(data_dir: &Path, candidate: &Path) -> Optio
         return None;
     }
     let canon_file = fs::canonicalize(candidate).ok()?;
-    canon_file.starts_with(&attachments_root).then_some(canon_file)
+    canon_file
+        .starts_with(&attachments_root)
+        .then_some(canon_file)
 }
 
 pub fn rehydrate_saved_attachments(
@@ -784,8 +872,7 @@ pub fn rehydrate_saved_attachments_from_body(
 }
 
 pub fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0];
@@ -988,8 +1075,7 @@ fn is_pe_binary_magic(bytes: &[u8]) -> bool {
         return false;
     }
     if bytes.len() >= 64 {
-        let pe_offset =
-            u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]) as usize;
+        let pe_offset = u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]) as usize;
         if pe_offset <= bytes.len().saturating_sub(4)
             && &bytes[pe_offset..pe_offset + 4] == b"PE\0\0"
         {
@@ -1150,7 +1236,10 @@ fn verify_mime_and_magic(
         }
         "video/quicktime" => {
             if bytes.len() >= 8
-                && matches!(&bytes[4..8], b"ftyp" | b"moov" | b"wide" | b"free" | b"mdat")
+                && matches!(
+                    &bytes[4..8],
+                    b"ftyp" | b"moov" | b"wide" | b"free" | b"mdat"
+                )
             {
                 Ok(("video/quicktime", "mov", false))
             } else {
@@ -1453,11 +1542,7 @@ fn sanitize_path_segment(raw: &str, fallback: &str) -> String {
 }
 
 fn sanitize_attachment_name(raw: &str, index: usize, ext: &str) -> String {
-    let base_name = raw
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("")
-        .trim();
+    let base_name = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
     let stem = base_name
         .rsplit_once('.')
         .map(|(s, _)| s)
@@ -1548,35 +1633,26 @@ fn ensure_contained_dir_segments(
     let mut cur = canon_data.clone();
     for seg in std::iter::once("chat-attachments").chain(scope_segments.iter().copied()) {
         cur.push(seg);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(AttachmentError::new(
-                        StatusCode::FORBIDDEN,
-                        "attachment_path_escape",
-                        "Attachment storage directory is invalid",
-                    ));
-                }
-                set_attachment_dir_mode(&cur);
-            }
+        let meta = match fs::symlink_metadata(&cur) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&cur).map_err(|create_err| {
-                    AttachmentError::new(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "attachment_storage_failed",
-                        create_err.to_string(),
-                    )
-                })?;
-                set_attachment_dir_mode(&cur);
+                if let Err(err) = fs::create_dir(&cur)
+                    && err.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    return Err(storage_error(err));
+                }
+                fs::symlink_metadata(&cur)
             }
-            Err(err) => {
-                return Err(AttachmentError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "attachment_storage_failed",
-                    err.to_string(),
-                ));
-            }
+            result => result,
         }
+        .map_err(storage_error)?;
+        if !meta.is_dir() || meta.is_symlink() {
+            return Err(AttachmentError::new(
+                StatusCode::FORBIDDEN,
+                "attachment_path_escape",
+                "Attachment storage directory is invalid",
+            ));
+        }
+        set_attachment_dir_mode(&cur);
     }
     let canon_target = fs::canonicalize(&cur).map_err(|err| {
         AttachmentError::new(
@@ -1593,22 +1669,6 @@ fn ensure_contained_dir_segments(
         ));
     }
     Ok(canon_target)
-}
-
-fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Missing parent dir")
-    })?;
-    let tmp_name = format!(".tmp-{}", new_uuid());
-    let tmp_path = parent.join(tmp_name);
-    let mut file = fs::File::create(&tmp_path)?;
-    set_attachment_file_mode(&tmp_path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp_path, path)?;
-    set_attachment_file_mode(path)?;
-    Ok(())
 }
 
 pub(crate) fn decode_base64_relaxed(encoded: &str) -> Option<Vec<u8>> {
@@ -1939,7 +1999,9 @@ mod tests {
             .expect_err("forged docx must fail with 415");
         assert_eq!(err_docx.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
 
-        assert!(prompt_contains_http_url("Check https://example.com/docs please"));
+        assert!(prompt_contains_http_url(
+            "Check https://example.com/docs please"
+        ));
         assert!(!prompt_contains_http_url("no web links here"));
 
         let ndjson_batch = json!({
@@ -1947,8 +2009,9 @@ mod tests {
                 {"name": "events.jsonl", "mimeType": "application/x-ndjson", "dataBase64": encode_base64(b"{\"a\":1}\n{\"a\":2}\n")}
             ]
         });
-        let (_, saved_ndjson) = ingest_chat_attachments(&root, "sessions", "s-jsonl", &ndjson_batch)
-            .expect("ingest application/x-ndjson");
+        let (_, saved_ndjson) =
+            ingest_chat_attachments(&root, "sessions", "s-jsonl", &ndjson_batch)
+                .expect("ingest application/x-ndjson");
         assert_eq!(saved_ndjson[0].mime_type, "application/x-ndjson");
         assert!(!saved_ndjson[0].is_image);
 
@@ -2041,13 +2104,7 @@ mod tests {
             .expect("plain UTF-8 text starting with MZ must succeed as text/plain");
         assert_eq!(saved_mz.len(), 1);
         assert_eq!(saved_mz[0].mime_type, "text/plain");
-        assert!(
-            saved_mz[0]
-                .path
-                .extension()
-                .and_then(|e| e.to_str())
-                == Some("txt")
-        );
+        assert!(saved_mz[0].path.extension().and_then(|e| e.to_str()) == Some("txt"));
 
         let pe_binary = json!({
             "attachments": [{

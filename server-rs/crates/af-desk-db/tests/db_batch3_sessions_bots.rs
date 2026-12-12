@@ -37,7 +37,12 @@ fn writes_sessions_inbox_conflicts_factory_and_enforces_bot_security_guards() {
     assert!(updated.plan_mode);
 
     let (_, queue) = db
-        .enqueue_session_message(&session.id, &json!({ "text": "hello" }), Some("human"))
+        .enqueue_session_message(
+            &session.id,
+            &json!({ "text": "hello" }),
+            Some("human"),
+            None,
+        )
         .expect("enqueue");
     assert_eq!(queue.len(), 1);
     let qid = queue[0].id.clone();
@@ -662,7 +667,7 @@ fn prior_flag_narrowing_commits_only_when_the_append_adds_a_turn() {
             "messages",
             &body,
             (None, &TurnEffortPatch::Unchanged),
-            (None, &prior),
+            (None, &prior, None),
             TurnOrigin::Owner,
         )
     };
@@ -712,7 +717,7 @@ fn prior_flag_narrowing_is_left_unchanged_by_invalid_when_busy_and_rolled_back_w
             "messages",
             &body,
             (None, &TurnEffortPatch::Unchanged),
-            (None, &prior),
+            (None, &prior, None),
             TurnOrigin::Owner,
         )
     };

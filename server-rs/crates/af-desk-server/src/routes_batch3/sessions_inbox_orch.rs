@@ -18,9 +18,9 @@ use tokio::process::Command;
 
 use crate::auth::try_decode_uri_component;
 use crate::chat_attachments::{
-    AttachmentError, SavedChatAttachment, ingest_chat_attachments,
+    AttachmentError, PendingUploads, SavedChatAttachment, ingest_chat_attachments,
     register_saved_attachments_as_artifacts_on_db, rehydrate_saved_attachments,
-    rehydrate_saved_attachments_from_body, validate_chat_attachments,
+    rehydrate_saved_attachments_from_body, stage_session_uploads, validate_chat_attachments,
 };
 use crate::event_hub::Batch4State;
 use crate::event_hub::sync_db_events_and_notify;
@@ -254,7 +254,7 @@ async fn dispatch_session_turn_action_inner(
         let data_dir = ctx.data_dir.to_path_buf();
         let sid_att = sid.clone();
         match tokio::task::spawn_blocking(move || {
-            ingest_chat_attachments(&data_dir, "sessions", &sid_att, &raw_body)
+            stage_session_uploads(&data_dir, &sid_att, &raw_body)
         })
         .await
         {
@@ -267,7 +267,7 @@ async fn dispatch_session_turn_action_inner(
             }
         }
     } else {
-        (raw_body, Vec::new())
+        (raw_body, PendingUploads::default())
     };
     let lock = ctx.state.session_lock(&sid);
     let _guard = lock.lock().await;
@@ -371,7 +371,7 @@ pub(crate) async fn deliver_user_message_to_session(
         "messages".to_string(),
         json!({ "input": { "text": message } }),
         (None, af_desk_db::write_sessions::TurnEffortPatch::Unchanged),
-        Vec::new(),
+        PendingUploads::default(),
         (None, false, TurnOrigin::Host),
     )
     .await
@@ -404,7 +404,7 @@ async fn dispatch_session_turn_action_locked(
         Option<af_desk_db::write_sessions::ChatTurnModel>,
         af_desk_db::write_sessions::TurnEffortPatch,
     ),
-    saved_attachments: Vec<SavedChatAttachment>,
+    mut pending: PendingUploads,
     (grant, mint_user_grant, origin): (Option<&WakeGrant>, bool, TurnOrigin),
 ) -> Result<Value, SessionTurnDispatchError> {
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
@@ -515,7 +515,7 @@ async fn dispatch_session_turn_action_locked(
                 &act,
                 &body,
                 models,
-                (role_guard.as_ref(), &prior),
+                (role_guard.as_ref(), &prior, Some(&mut || pending.publish())),
                 origin,
             )?
         } else {
@@ -528,6 +528,7 @@ async fn dispatch_session_turn_action_locked(
                 origin,
             )?
         };
+        let saved_attachments = pending.finish();
         let is_duplicate = val.get("duplicate").and_then(Value::as_bool) == Some(true);
         if metrics_enabled
             && origin == TurnOrigin::Owner
@@ -884,7 +885,7 @@ impl RoleWakePort for EnvRoleWakePort {
                 "messages".to_string(),
                 body,
                 (None, af_desk_db::write_sessions::TurnEffortPatch::Unchanged),
-                Vec::new(),
+                PendingUploads::default(),
                 (Some(&grant), false, TurnOrigin::Host),
             )
             .await?;
@@ -2733,7 +2734,7 @@ async fn handle_queue(
         let data_dir = ctx.data_dir.to_path_buf();
         let sid_att = sid.clone();
         let ingest_res = tokio::task::spawn_blocking(move || {
-            ingest_chat_attachments(&data_dir, "sessions", &sid_att, &raw_input)
+            stage_session_uploads(&data_dir, &sid_att, &raw_input)
         })
         .await;
         let (input, saved_attachments) = match ingest_res {
@@ -2749,7 +2750,14 @@ async fn handle_queue(
         };
         let data_dir_for_db = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            let result = db.enqueue_session_message(&sid, &input, sender.as_deref())?;
+            let mut pending = saved_attachments;
+            let result = db.enqueue_session_message(
+                &sid,
+                &input,
+                sender.as_deref(),
+                Some(&mut || pending.publish()),
+            )?;
+            let saved_attachments = pending.finish();
             if !saved_attachments.is_empty() {
                 let project_id = db.get_session(&sid).ok().and_then(|s| s.project_id);
                 register_saved_attachments_as_artifacts_on_db(
@@ -2871,7 +2879,7 @@ async fn handle_queue(
         let data_dir = ctx.data_dir.to_path_buf();
         let sid_att = sid.clone();
         let (ingested_body, saved_attachments) = match tokio::task::spawn_blocking(move || {
-            ingest_chat_attachments(&data_dir, "sessions", &sid_att, &steer_body)
+            stage_session_uploads(&data_dir, &sid_att, &steer_body)
         })
         .await
         {
@@ -4267,7 +4275,7 @@ mod tests {
             "messages".to_string(),
             json!({ "input": { "text": "Beta" } }),
             (None, af_desk_db::write_sessions::TurnEffortPatch::Unchanged),
-            Vec::new(),
+            super::PendingUploads::default(),
             (None, false, TurnOrigin::Owner),
         )
         .await
