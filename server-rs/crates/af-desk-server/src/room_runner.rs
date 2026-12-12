@@ -159,6 +159,21 @@ pub fn cancel_active_room_run(state: &Batch3State, room_id: &str) -> bool {
     false
 }
 
+pub(crate) fn halt_active_room_run(
+    db: &DeskDb,
+    state: &Batch3State,
+    room_id: &str,
+    body: &Value,
+) -> Result<Value, af_desk_db::DbError> {
+    db.halt_p4_room_on_commit(
+        room_id,
+        body,
+        Some(&mut || {
+            cancel_active_room_run(state, room_id);
+        }),
+    )
+}
+
 pub fn cancel_all_active_room_runs(state: &Batch3State) -> usize {
     let handles: Vec<ActiveRoomRunHandle> = {
         let mut guard = state
@@ -6238,6 +6253,73 @@ mod tests {
         assert_eq!(unknown_blocked.handoff_brief, None);
         assert_eq!(unknown_blocked.control, None);
         assert!(unknown_blocked.action_proposal.is_none());
+    }
+
+    #[test]
+    fn accepted_stop_is_visible_before_cancellation_and_blocks_the_next_writer() {
+        let dir = std::env::temp_dir().join(new_uuid());
+        let path = dir.join("desk.db");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open(&path, Some(&migrations)).unwrap();
+        db.create_or_upsert_p4_room(&json!({"roomId":"room"}))
+            .unwrap();
+        let reader = af_desk_db::rusqlite::Connection::open(&path).unwrap();
+        let mut observed = None;
+        db.halt_p4_room_on_commit(
+            "room",
+            &json!({}),
+            Some(&mut || {
+                let visible: String = reader
+                    .query_row(
+                        "SELECT state FROM p4_rooms WHERE room_id='room'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let free = db.try_with_conn_maintenance(|_| Ok(())).unwrap().is_some();
+                observed = Some((visible, free));
+            }),
+        )
+        .unwrap();
+        assert_eq!(observed, Some(("HALTED_LOOP".to_string(), false)));
+        drop(reader);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn accepted_stop_cancels_but_a_rejected_stop_leaves_the_runner_registered() {
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open_in_memory(Some(&migrations)).unwrap();
+        db.create_or_upsert_p4_room(&json!({"roomId":"room"}))
+            .unwrap();
+        let state = Batch3State::default();
+        let (_activity, activity_rx) = tokio::sync::watch::channel(0u64);
+        let (cancel_tx, mut cancelled) = oneshot::channel();
+        state.active_room_runs.lock().unwrap().insert(
+            "room".to_string(),
+            ActiveRoomRunHandle {
+                run_id: "new".to_string(),
+                cancel_tx,
+                activity_rx,
+            },
+        );
+        let rejected = halt_active_room_run(&db, &state, "room", &json!({"turnSeq":-1}));
+        assert!(matches!(
+            rejected,
+            Err(af_desk_db::DbError::Conflict {
+                code: "turn_seq_conflict",
+                ..
+            })
+        ));
+        assert!(matches!(
+            cancelled.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let halted = halt_active_room_run(&db, &state, "room", &json!({})).unwrap();
+        assert_eq!(halted["state"], "HALTED_LOOP");
+        assert_eq!(cancelled.try_recv(), Ok(()));
+        assert!(!has_active_room_run(&state, "room"));
     }
 
     #[tokio::test]
