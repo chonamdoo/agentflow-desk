@@ -1368,7 +1368,7 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
     }
 
     public var canResume: Bool {
-        isHalted && !isArchived && !isEstopped
+        isHaltedBudget || isHaltedLoop
     }
 
     public func pendingAskOwnerCard(at now: Date) -> RoomOwnerCard? {
@@ -1382,7 +1382,7 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
     }
 
     public var canSendMessage: Bool {
-        normalizedState != "ARCHIVED" && normalizedState != "CLOSED" && normalizedState != "ESTOPPED"
+        !isHalted && !isArchived
     }
 
     public func isActiveMemberBot(_ botId: String) -> Bool {

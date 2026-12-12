@@ -306,8 +306,10 @@ final class MarkdownAndRoomAwaitingReplyTests: XCTestCase {
         XCTAssertTrue(awaitingState(reducer).isAwaitingReply)
 
         func sent(returning state: String) -> RoomDetailState {
-            var next = reducer.reduce(state: RoomDetailState(roomId: "room-1"), intent: .updateComposer("질문")).state
-            next = reducer.reduce(state: next, intent: .sendMessage(now: sentAt)).state
+            let draft = RoomDetailState(roomId: "room-1", composerText: "질문")
+            XCTAssertTrue(reducer.reduce(state: draft, intent: .sendMessage(now: sentAt)).effects.isEmpty)
+            let loaded = reducer.reduce(state: draft, intent: .loaded(room(state: "IDLE"))).state
+            let next = reducer.reduce(state: loaded, intent: .sendMessage(now: sentAt)).state
             return reducer.reduce(state: next, intent: .messageSent(room(state: state))).state
         }
         XCTAssertEqual(sent(returning: "COMPLETED").awaitingReplySince, sentAt)

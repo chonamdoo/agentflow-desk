@@ -280,7 +280,7 @@ final class RoomOwnerCardsAndParityTests: XCTestCase {
         let resumeRes = reducer.reduce(state: haltedState, intent: .resumeRoom(prompt: nil, now: t0))
         XCTAssertEqual(
             resumeRes.effects,
-            [.postMessage(roomId: "room-1", content: "계속 진행해 주세요.", turnSeq: nil, targetBotId: nil, attachments: [], sendMode: nil, resume: true)]
+            [.postMessage(roomId: "room-1", content: "계속 진행해 주세요.", turnSeq: 0, targetBotId: nil, attachments: [], sendMode: nil, resume: true)]
         )
 
         let handoffResult = RoomCardCommitResult(
