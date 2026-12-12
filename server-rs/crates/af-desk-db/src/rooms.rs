@@ -3286,6 +3286,14 @@ impl DeskDb {
         self.with_conn(|conn| {
             let apply = |tx: &Connection| {
                 let mut room = load_room_row(tx, room_id)?;
+                let reactivate_halted = origin_class == "owner" && resume_flag;
+                if reactivate_halted && !matches!(room.state.as_str(), "HALTED_LOOP" | "HALTED_BUDGET") {
+                    verify_turn_seq_cas(body, room.turn_seq)?;
+                    return Err(DbError::Conflict {
+                        code: "room_not_active",
+                        message: "Room is not waiting for resume".to_string(),
+                    });
+                }
                 let was_awaiting_owner = room.state == "AWAITING_OWNER";
                 let in_flight = matches!(room.state.as_str(), "TURN_ACTIVE" | "ROUTING");
                 let require_all = body.pointer("/replyTarget/mode").and_then(Value::as_str)
@@ -3318,9 +3326,6 @@ impl DeskDb {
                     return Ok((Value::Null, false, Some(q_item)));
                 }
                 let reactivate_completed = origin_class == "owner" && room.state == "COMPLETED";
-                let reactivate_halted = origin_class == "owner"
-                    && resume_flag
-                    && matches!(room.state.as_str(), "HALTED_LOOP" | "HALTED_BUDGET");
                 if raw_content.is_none() && !reactivate_halted {
                     return Err(DbError::InvalidInput {
                         code: "invalid_request",
@@ -4736,6 +4741,26 @@ mod tests {
         );
         let cards_after_resume = resumed["ownerCards"].as_array().expect("cards");
         assert_eq!(cards_after_resume[0]["status"], "committed");
+        let stale_resume = db.send_p4_room_message(
+            "room-budget-1",
+            &json!({
+                "content": "other device",
+                "resume": true,
+                "turnSeq": halted_budget.room["turnSeq"],
+                "sendMode": "steer"
+            }),
+        );
+        assert!(matches!(
+            stale_resume,
+            Err(DbError::Conflict {
+                code: "turn_seq_conflict",
+                ..
+            })
+        ));
+        assert_eq!(
+            db.get_p4_room("room-budget-1").unwrap()["messages"],
+            resumed["messages"]
+        );
 
         let stale_chain_halt = db.halt_p4_room(
             "room-budget-1",

@@ -805,6 +805,86 @@ async fn room_queue_delivers_only_each_messages_own_files() {
 }
 
 #[tokio::test]
+async fn room_resume_stale_device_cannot_steer_or_replay_after_restart() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (status, room) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms",
+            json!({
+                "roomId":"resume-race","memberBotIds":["bot-a","bot-b"]
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{room}");
+    let (status, halted) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms/resume-race/halt",
+            json!({
+                "state":"HALTED_BUDGET"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{halted}");
+    let url = "/api/rooms/resume-race/messages";
+    let (status, sent) = fixture
+        .request(
+            Method::POST,
+            url,
+            json!({
+                "content":"QUEUE_FILES_GATE first", "turnSeq":halted["turnSeq"], "resume":true,
+                "replyTarget":{"mode":"bot","botId":"bot-b"}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    tokio::time::timeout(TIMEOUT, async {
+        while !fixture.root.join("queue.ready").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("B started");
+    for (body, code) in [
+        (
+            json!({"content":"stale", "resume":true, "sendMode":"steer","turnSeq":halted["turnSeq"]}),
+            "turn_seq_conflict",
+        ),
+        (
+            json!({"content":"unversioned", "resume":true}),
+            "room_not_active",
+        ),
+        (
+            json!({"content":"queued", "resume":true,"sendMode":"queue"}),
+            "room_not_active",
+        ),
+    ] {
+        let (status, denied) = fixture.request(Method::POST, url, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+        assert_eq!(denied["error"]["code"], code);
+    }
+    fs::write(fixture.root.join("queue.release"), "").unwrap();
+    let done = fixture
+        .wait_for_room_state("resume-race", "COMPLETED")
+        .await;
+    assert_eq!(done["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(done["messages"][0]["content"], "QUEUE_FILES_GATE first");
+    assert_eq!(done["messages"][1]["senderBotId"], "bot-b");
+    assert_eq!(fixture.call_count(), 1);
+    fixture.server.shutdown().await;
+    let fixture = Fixture::start_at(fixture.root).await;
+    let saved = fixture
+        .wait_for_room_state("resume-race", "COMPLETED")
+        .await;
+    assert_eq!(saved["messages"], done["messages"]);
+    assert_eq!(saved["queuedCount"], 0);
+    assert_eq!(fixture.call_count(), 1);
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn room_queue_restores_only_the_waiting_file_after_halt_and_restart() {
     let fixture = Fixture::start().await;
     fixture.create_two_bots().await;
