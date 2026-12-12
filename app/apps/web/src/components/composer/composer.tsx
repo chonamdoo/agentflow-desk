@@ -245,7 +245,8 @@ function ExecutionLocationBar({ session }: { session: Session }) {
   const everyday = isEverydaySession(session);
   const worktreeName = session.worktreePath?.split(/[\\/]/).at(-1);
   const folderName = session.cwd?.split(/[\\/]/).at(-1);
-  const readOnly = session.role !== "agent" || session.autonomy === "read_only";
+  const readOnly =
+    session.role === "orchestrator" || session.role === "pm" || session.autonomy === "read_only";
   return (
     <div
       className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"

@@ -51,11 +51,30 @@ pub struct ProjectRecord {
     pub archived_at: Option<String>,
 }
 
+pub(crate) fn session_wire_role(role: &str) -> Option<&'static str> {
+    match role.trim() {
+        "orchestrator" => Some("orchestrator"),
+        "pm" => Some("pm"),
+        "agent" => Some("agent"),
+        "worker" | "planner" | "reviewer" | "developer" | "coding" | "general" | "explorer"
+        | "researcher" | "readonly" | "read-only" => Some("worker"),
+        _ => None,
+    }
+}
+
+fn serialize_session_role<S: serde::Serializer>(
+    role: &str,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(session_wire_role(role).unwrap_or("worker"))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionRecord {
     pub id: String,
     pub project_id: Option<String>,
+    #[serde(serialize_with = "serialize_session_role")]
     pub role: String,
     pub parent_session_id: Option<String>,
     pub started_by: Value,

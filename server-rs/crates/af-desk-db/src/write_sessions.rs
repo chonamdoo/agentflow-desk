@@ -1198,22 +1198,10 @@ pub(crate) fn create_session_on_conn_with_data_dir(
         "worker"
     };
     let role = match input.get("role") {
-        None | Some(Value::Null) => default_role.to_string(),
-        Some(Value::String(raw)) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                default_role.to_string()
-            } else if is_everyday && !trimmed.eq_ignore_ascii_case("agent") {
-                return Err(DbError::InvalidInput {
-                    code: "invalid_session_mode",
-                    message: "Everyday session modes are only supported for agent sessions"
-                        .to_string(),
-                });
-            } else if is_everyday {
-                "agent".to_string()
-            } else {
-                trimmed.to_string()
-            }
+        None | Some(Value::Null) => default_role,
+        Some(Value::String(raw)) if raw.trim().is_empty() => default_role,
+        Some(Value::String(raw)) if is_everyday && raw.trim().eq_ignore_ascii_case("agent") => {
+            "agent"
         }
         Some(_) if is_everyday => {
             return Err(DbError::InvalidInput {
@@ -1221,7 +1209,13 @@ pub(crate) fn create_session_on_conn_with_data_dir(
                 message: "Everyday session modes are only supported for agent sessions".to_string(),
             });
         }
-        Some(_) => default_role.to_string(),
+        Some(Value::String(raw)) if crate::models::session_wire_role(raw).is_some() => raw.trim(),
+        Some(_) => {
+            return Err(DbError::InvalidInput {
+                code: "invalid_session_role",
+                message: "Unsupported session role".to_string(),
+            });
+        }
     };
     let parent_session_id = input
         .get("parentSessionId")
@@ -1277,7 +1271,7 @@ pub(crate) fn create_session_on_conn_with_data_dir(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let is_pm_role = role.trim().eq_ignore_ascii_case("pm");
+    let is_pm_role = role == "pm";
     let unattended = crate::settings::is_unattended_session_input(input);
     let explicit_autonomy =
         crate::settings::normalize_autonomy_level(input.get("autonomy").and_then(Value::as_str));
@@ -5936,6 +5930,45 @@ mod tests {
         assert_eq!(forked_rebased.worktree_path, None);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn create_session_rejects_invalid_roles_before_writing_a_session_or_event() {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).unwrap();
+        let seq = db.head_seq().unwrap();
+        for role in [json!("unknown"), json!(" worker2 "), json!(42), json!({})] {
+            let err = db.create_session(&json!({ "role": role })).unwrap_err();
+            assert!(matches!(
+                err,
+                crate::DbError::InvalidInput {
+                    code: "invalid_session_role",
+                    ..
+                }
+            ));
+        }
+        assert!(db.snapshot_sessions().unwrap().is_empty());
+        assert_eq!(db.head_seq().unwrap(), seq);
+    }
+
+    #[test]
+    fn session_roles_preserve_runtime_policy_and_serialize_legacy_rows_as_workers() {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).unwrap();
+        let (session, seq) = db.create_session(&json!({ "role": " explorer " })).unwrap();
+        assert_eq!(session.role, "explorer");
+        let events = db.list_events_after(seq - 1, 1).unwrap();
+        assert_eq!(events[0].payload["session"]["role"], "worker");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET role = 'legacy-custom' WHERE id = ?1",
+                [&session.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let snapshot = json!(db.snapshot_sessions().unwrap());
+        assert_eq!(snapshot[0]["id"], session.id);
+        assert_eq!(snapshot[0]["role"], "worker");
+        assert_eq!(db.get_session(&session.id).unwrap().role, "legacy-custom");
     }
 
     #[test]

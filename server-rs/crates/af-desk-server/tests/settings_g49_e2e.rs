@@ -205,6 +205,7 @@ async fn g49_providers_default_and_roles_mutation_controls_created_session() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{s_reviewer_claude}");
+    assert_eq!(s_reviewer_claude["session"]["role"], "worker");
     assert_eq!(
         s_reviewer_claude["session"]["provider"],
         SupportedProvider::Claude.id()
@@ -259,6 +260,30 @@ async fn g49_providers_default_and_roles_mutation_controls_created_session() {
     );
     assert_eq!(s_reviewer_codex["session"]["model"], "gpt-5.4");
     assert_eq!(s_reviewer_codex["session"]["effort"], "high");
+
+    let (st, rejected) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({ "role": "unknown" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{rejected}");
+    assert_eq!(rejected["error"]["code"], "invalid_session_role");
+
+    let (st, snapshot) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK, "{snapshot}");
+    let sessions = snapshot["sessions"].as_array().unwrap();
+    let reviewer_id = &s_reviewer_codex["session"]["id"];
+    assert!(
+        sessions
+            .iter()
+            .any(|s| &s["id"] == reviewer_id && s["role"] == "worker")
+    );
+    assert!(sessions.iter().all(|s| matches!(
+        s["role"].as_str(),
+        Some("agent" | "worker" | "pm" | "orchestrator")
+    )));
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
