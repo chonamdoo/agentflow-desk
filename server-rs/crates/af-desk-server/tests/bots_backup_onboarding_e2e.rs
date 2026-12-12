@@ -266,7 +266,7 @@ fn live_restore_state(h: &Harness, ids: [&str; 2]) -> Value {
         .expect("open live state");
     let records = ids.map(|id| {
         let chat = db.list_bot_chat_messages(id, Some(id)).expect("chat");
-        let memory = db.list_bot_memory_notes(id, false).expect("active memory");
+        let memory = db.list_bot_memory_notes(id, true).expect("all memory");
         let content = format!("chat-{id}");
         let body = format!("note-{id}");
         assert!(chat.iter().any(|row| row["content"] == content));
@@ -508,6 +508,15 @@ async fn backup_restore_persists_lists_validates_and_sanitizes_per_contract() {
     let token = pair_readonly(&h2).await;
     let before = live_restore_state(&h2, ids);
     for (route, request) in [
+        ("/api/bots/backups/restore", json!({ "botId": bot_id })),
+        ("/api/bots/backups/restore", json!({ "scope": "bot" })),
+        ("/api/bots/backups/restore", json!({})),
+        ("/api/bots/backups/restore", json!([])),
+        ("/api/bots/backups/restore", Value::Null),
+        (
+            "/api/bots/backups/restore",
+            json!({ "fileName": file_name, "backupId": file_name }),
+        ),
         (
             "/api/bots/backups/restore",
             json!({ "fileName": file_name, "backupId": "different" }),
