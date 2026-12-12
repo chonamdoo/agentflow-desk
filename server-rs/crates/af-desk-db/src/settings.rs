@@ -1216,6 +1216,18 @@ pub fn read_settings_schema_version(settings: &Value) -> Result<u64, DbError> {
     }
 }
 
+fn validate_settings_versions(settings: &Value) -> Result<(), DbError> {
+    read_settings_schema_version(settings)?;
+    if let Some(version) = settings.get("schemaVersion")
+        && version.as_f64() != Some(SETTINGS_SCHEMA_VERSION as f64)
+    {
+        return Err(invalid_settings_patch(format!(
+            "schemaVersion must be {SETTINGS_SCHEMA_VERSION}"
+        )));
+    }
+    Ok(())
+}
+
 pub fn normalize_theme_mode(raw: Option<&str>) -> Option<&'static str> {
     let norm = raw?.trim().to_ascii_lowercase();
     match norm.as_str() {
@@ -1403,10 +1415,63 @@ fn model_text(value: &Value, limit: usize) -> Option<&str> {
     (!text.is_empty() && text.encode_utf16().count() <= limit).then_some(text)
 }
 
-fn validate_custom_models(models: &Value) -> Result<(), DbError> {
-    let Some(custom) = require_settings_object(models, "models")?.get("custom") else {
-        return Ok(());
-    };
+fn is_model_id(value: &Value) -> bool {
+    value.as_str().is_some_and(|id| !id.is_empty())
+}
+
+fn is_model_account_id(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 80
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes[1..].iter().all(|&c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b':' | b'_' | b'-')
+        })
+}
+
+fn is_model_favorite(entry: &Value) -> bool {
+    entry
+        .get("provider")
+        .and_then(Value::as_str)
+        .is_some_and(is_valid_provider_id)
+        && entry.get("model").is_some_and(is_model_id)
+        && entry.get("effort").is_none_or(|effort| {
+            matches!(
+                effort.as_str(),
+                Some("minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+            )
+        })
+        && entry
+            .get("accountId")
+            .is_none_or(|id| id.as_str().is_some_and(is_model_account_id))
+}
+
+fn validate_models(models: &Value) -> Result<(), DbError> {
+    let models = require_settings_object(models, "models")?;
+    if let Some(hidden) = models.get("hidden") {
+        for (provider, ids) in require_settings_object(hidden, "models.hidden")? {
+            let Some(ids) = ids.as_array() else {
+                return Err(invalid_settings_patch("Expected a hidden model list"));
+            };
+            if !is_valid_provider_id(provider) || !ids.iter().all(is_model_id) {
+                return Err(invalid_settings_patch("Invalid models.hidden entry"));
+            }
+        }
+    }
+    if let Some(favorites) = models.get("favorites")
+        && !favorites
+            .as_array()
+            .is_some_and(|entries| entries.iter().all(is_model_favorite))
+    {
+        return Err(invalid_settings_patch("Invalid models.favorites list"));
+    }
+    if let Some(custom) = models.get("custom") {
+        validate_custom_models(custom)?;
+    }
+    Ok(())
+}
+
+fn validate_custom_models(custom: &Value) -> Result<(), DbError> {
     for (provider, entries) in require_settings_object(custom, "models.custom")? {
         if !is_valid_provider_id(provider) {
             return Err(invalid_settings_patch("Invalid models.custom provider"));
@@ -1434,23 +1499,46 @@ fn validate_custom_models(models: &Value) -> Result<(), DbError> {
     Ok(())
 }
 
-fn recover_custom_models(settings: &mut Value) {
+fn recover_models(settings: &mut Value) {
     let Some(root) = settings.as_object_mut() else {
         return;
     };
     let Some(models) = root.get_mut("models") else {
         return;
     };
-    if validate_custom_models(models).is_ok() {
-        return;
-    }
     let Some(models) = models.as_object_mut() else {
         root.remove("models");
         return;
     };
+    if let Some(hidden) = models.get_mut("hidden") {
+        if let Some(hidden) = hidden.as_object_mut() {
+            hidden.retain(|provider, ids| {
+                let Some(ids) = ids.as_array_mut() else {
+                    return false;
+                };
+                if !is_valid_provider_id(provider) {
+                    return false;
+                }
+                ids.retain(is_model_id);
+                true
+            });
+        } else {
+            models.remove("hidden");
+        }
+    }
+    if let Some(favorites) = models.get_mut("favorites") {
+        if let Some(entries) = favorites.as_array_mut() {
+            entries.retain(is_model_favorite);
+        } else {
+            models.remove("favorites");
+        }
+    }
     let Some(custom) = models.get_mut("custom") else {
         return;
     };
+    if validate_custom_models(custom).is_ok() {
+        return;
+    }
     let Some(custom) = custom.as_object_mut() else {
         models.remove("custom");
         return;
@@ -1571,9 +1659,7 @@ fn validate_runtime_settings_sections(patch: &Value) -> Result<(), DbError> {
             }
         }
     }
-    if patch.get("version").is_some() {
-        read_settings_schema_version(patch)?;
-    }
+    validate_settings_versions(patch)?;
     if let Some(theme) = patch.get("theme")
         && theme
             .as_str()
@@ -1709,7 +1795,7 @@ pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
     validate_account_failover_patch(patch)?;
     validate_provider_policy_patch(patch)?;
     if let Some(models) = patch.get("models") {
-        validate_custom_models(models)?;
+        validate_models(models)?;
     }
     validate_runtime_settings_sections(patch)?;
     let Some(providers) = patch.get("providers") else {
@@ -2384,7 +2470,7 @@ pub fn try_read_settings_json(data_dir: &Path) -> Result<Value, DbError> {
         )
         .into());
     }
-    if read_settings_schema_version(&parsed).is_err() {
+    if validate_settings_versions(&parsed).is_err() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "Unsupported persisted settings version",
@@ -2399,7 +2485,7 @@ pub fn try_read_settings_json(data_dir: &Path) -> Result<Value, DbError> {
         .into());
     }
     deep_merge_in_place(&mut base, parsed);
-    recover_custom_models(&mut base);
+    recover_models(&mut base);
     normalize_response_style_in_place(&mut base);
     normalize_af_attach_in_place(&mut base);
     normalize_account_failover_in_place(&mut base);
@@ -2538,6 +2624,84 @@ mod tests {
             updated["models"]["custom"]["local-1"],
             models["custom"]["local-1"]
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_model_siblings_reject_the_entire_patch_without_events() {
+        let dir = temp_dir("model-siblings");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).unwrap();
+        let models = json!({
+            "hidden": {"local-1": [" ", "x", "x"], "codex": []},
+            "favorites": [
+                {"provider":"local-1", "model":" ", "effort":"minimal", "accountId":"0:_-a"},
+                {"provider":"codex", "model":"x", "effort":"max", "accountId":"a".repeat(80)}
+            ],
+            "custom": {"codex": [{"id":"old"}]}
+        });
+        db.patch_settings_json(&dir, &json!({"theme":"dark", "models":models}))
+            .unwrap();
+        assert_eq!(try_read_settings_json(&dir).unwrap()["models"], models);
+        let saved = fs::read(dir.join("settings.json")).unwrap();
+        let seq = db.head_seq().unwrap();
+        for invalid in [
+            json!({"custom":{"codex":[{"id":"x"}]}, "hidden":{"codex":[7]}}),
+            json!({"hidden":null}),
+            json!({"hidden":[]}),
+            json!({"hidden":{"Bad":[]}}),
+            json!({"hidden":{"codex":null}}),
+            json!({"hidden":{"codex":["x", ""]}}),
+            json!({"favorites":{}}),
+            json!({"favorites":["x"]}),
+            json!({"favorites":[{"provider":"Bad","model":"x"}]}),
+            json!({"favorites":[{"provider":"codex","model":""}]}),
+            json!({"favorites":[{"provider":"codex","model":"x","effort":null}]}),
+            json!({"favorites":[{"provider":"codex","model":"x","effort":"ultra"}]}),
+            json!({"favorites":[{"provider":"codex","model":"x","accountId":"-bad"}]}),
+            json!({"favorites":[{"provider":"codex","model":"x","accountId":"a".repeat(81)}]}),
+        ] {
+            let patch = json!({"version":1, "theme":"light", "models":invalid});
+            assert!(matches!(
+                db.patch_settings_json(&dir, &patch),
+                Err(DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    ..
+                })
+            ));
+            assert_eq!(fs::read(dir.join("settings.json")).unwrap(), saved);
+        }
+        assert_eq!(db.head_seq().unwrap(), seq);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recover_model_siblings_independently_and_persist_explicit_repair() {
+        let dir = temp_dir("legacy-model-siblings");
+        let file = dir.join("settings.json");
+        let favorite = json!({"provider":"agy","model":"kept","accountId":"default:agy"});
+        let custom = json!({"claude":[{"id":"kept","label":"Kept"}]});
+        let legacy = json!({"models":{
+            "hidden":{"codex":[7,"x","",null,"y"], "agy":["z"], "bad key":[], "claude":false},
+            "favorites":[false, favorite, {"provider":"codex","model":"bad","accountId":null}],
+            "custom":custom,
+            "extra":true
+        }});
+        fs::write(&file, legacy.to_string()).unwrap();
+        let mut expected = json!({
+            "hidden":{"codex":["x","y"],"agy":["z"]},
+            "favorites":[favorite],
+            "custom":custom,
+            "extra":true
+        });
+        assert_eq!(try_read_settings_json(&dir).unwrap()["models"], expected);
+        assert_eq!(fs::read_to_string(&file).unwrap(), legacy.to_string());
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).unwrap();
+        let repair = json!({"models":{"hidden":{"codex":[]}, "favorites":[]}});
+        db.patch_settings_json(&dir, &repair).unwrap();
+        expected["hidden"]["codex"] = json!([]);
+        expected["favorites"] = json!([]);
+        let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved["models"], expected);
         fs::remove_dir_all(dir).unwrap();
     }
 

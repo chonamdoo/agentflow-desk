@@ -1416,21 +1416,54 @@ async fn g3_version_schema_guard_controls_read_and_patch() {
         json!({ "version": 0 }),
         json!({ "version": "1" }),
         json!({ "version": Value::Null }),
+        json!({ "schemaVersion": 2, "theme": "light" }),
+        json!({ "schemaVersion": "1" }),
+        json!({ "schemaVersion": null }),
+        json!({ "version": 1, "schemaVersion": 2 }),
+        json!({ "version": 2, "schemaVersion": 1 }),
     ] {
         let (st_bad, err) = http_req(port, Method::PATCH, "/api/settings", Some(bad_patch)).await;
         assert_eq!(st_bad, StatusCode::BAD_REQUEST, "{err}");
         assert_eq!(err["error"]["code"], "invalid_settings_patch");
     }
+    let (status, snapshot) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(snapshot["settings"], initial);
 
-    fs::write(
-        data_dir.join("settings.json"),
-        r#"{"version":2,"theme":"light"}"#,
+    let (status, saved) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"schemaVersion":1})),
     )
-    .expect("write unsupported schema version");
-    let (st_fail_settings, _) = http_req(port, Method::GET, "/api/settings", None).await;
-    assert_eq!(st_fail_settings, StatusCode::INTERNAL_SERVER_ERROR);
-    let (st_fail_snap, _) = http_req(port, Method::GET, "/api/snapshot", None).await;
-    assert_eq!(st_fail_snap, StatusCode::INTERNAL_SERVER_ERROR);
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["schemaVersion"], 1);
+    let (status, snapshot) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(snapshot["settings"]["schemaVersion"], 1);
+
+    let file = data_dir.join("settings.json");
+    for unsupported in [
+        r#"{"version":2,"theme":"light"}"#,
+        r#"{"schemaVersion":2,"theme":"light"}"#,
+        r#"{"version":1,"schemaVersion":2}"#,
+    ] {
+        fs::write(&file, unsupported).expect("write unsupported schema version");
+        for path in ["/api/settings", "/api/snapshot"] {
+            let (status, _) = http_req(port, Method::GET, path, None).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        let (status, _) = http_req(
+            port,
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({"theme":"dark"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(fs::read_to_string(&file).unwrap(), unsupported);
+    }
 
     fs::write(data_dir.join("settings.json"), r#"{"theme":"light"}"#)
         .expect("write legacy unversioned settings");
