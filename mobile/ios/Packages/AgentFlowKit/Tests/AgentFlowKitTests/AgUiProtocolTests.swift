@@ -3,6 +3,30 @@ import Foundation
 import XCTest
 
 final class AgUiProtocolTests: XCTestCase {
+    func testCompletedTranscriptSurvivesStartAndContentReplayAcrossRuns() {
+        let start = AgUiEvent.runStarted(threadId: "t", runId: "a", timestamp: 1)
+        let text = AgUiEvent.textMessageStart(messageId: "m", role: .assistant, timestamp: 2)
+        let delta = AgUiEvent.textMessageContent(messageId: "m", delta: "완료", timestamp: 3)
+        let end = AgUiEvent.runFinished(threadId: "t", runId: "a", timestamp: 5, outcome: .success, interrupt: nil, result: nil)
+        let events: [AgUiEvent] = [start, text, delta, .textMessageEnd(messageId: "m", timestamp: 4), end]
+        let completed = events.reduce(AgUiSessionState()) { AgUiStateReducer.apply($1, to: $0) }
+        let terminalOnly = AgUiStateReducer.apply(.textMessageEnd(messageId: "m", timestamp: 4), to: AgUiSessionState())
+        XCTAssertEqual(AgUiStateReducer.apply(delta, to: terminalOnly), terminalOnly)
+        XCTAssertFalse(completed.isRunning)
+        XCTAssertEqual(completed.messages.first?.text, "완료")
+        XCTAssertEqual(completed.messages.first?.isFinished, true)
+        let newer = AgUiStateReducer.apply(.runStarted(threadId: "t", runId: "b", timestamp: 6), to: completed)
+        XCTAssertTrue(newer.isRunning)
+        XCTAssertEqual(newer.activeRunId, "b")
+        for state in [completed, newer] {
+            let error = AgUiEvent.runError(threadId: "t", runId: "a", timestamp: 7, message: "late", code: nil)
+            XCTAssertEqual(AgUiStateReducer.apply(error, to: state), state)
+            for event in events {
+                XCTAssertEqual(AgUiStateReducer.apply(event, to: state), state)
+            }
+        }
+    }
+
     func testSseLineParserHandlesCommentsMultiLineDataAndCRLF() throws {
         var parser = SseLineParser()
         XCTAssertNil(try parser.feed(line: ": keep-alive\r"))
