@@ -131,7 +131,7 @@ data class BotApprovalDto(
     val tainted: Boolean = false,
     val payloadSha256: String = "",
     val policyEpoch: Int = 1,
-    val status: String = "pending",
+    val status: String,
     val createdAt: JsonPrimitive? = null,
     val expiresAt: String? = null,
     val expiresAtMs: Long = 0L,

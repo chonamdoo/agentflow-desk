@@ -357,7 +357,12 @@ fun AgentFlowAppShell(
     val currentKey = backStack.lastOrNull() ?: AppDestination.Home
     val currentTab = TopLevelTab.entries.firstOrNull { it.destination == currentKey }
     val unread = NotificationProjection.project(snapshot?.notifications.orEmpty(), NotificationFilter.ALL, lastRead).unreadCount
-    val pendingConfirmCount = BoardProjection.project(snapshot?.boardCards.orEmpty(), BoardFilter.ALL).titleCount
+    val approvalReadError = homeState.errorMessage ?: snapshot?.approvalReadError
+    val pendingConfirmCount = if (approvalReadError == null && snapshot != null) {
+        BoardProjection.project(snapshot.boardCards, BoardFilter.ALL).titleCount
+    } else {
+        0
+    }
     val activeHost = homeState.activeHost
     val connected = activeHost != null
     val realtimeConnected = connected && !homeState.authExpired
@@ -781,6 +786,7 @@ fun AgentFlowAppShell(
                 entry<AppDestination.Approval> { key ->
                     ApprovalScreen(
                         item = snapshot?.approvals?.firstOrNull { it.approvalId == key.approvalId },
+                        readError = approvalReadError,
                         inbox = inboxState,
                         nowMs = nowMs,
                         dispatch = inboxViewModel::dispatch,

@@ -78,13 +78,20 @@ class BotParityMappersAndReposTest {
         payload = """{"approvals":[]}"""
         val empty = repository.fetchSnapshot().getOrThrow()
         assertTrue(empty.boardCards.isEmpty())
-        assertFalse(empty.approvalReadFailed)
-        for (invalid in listOf("{}", """{"approvals":[{}]}""", """{"approvals":true}""")) {
+        assertEquals(null, empty.approvalReadError)
+        for (invalid in listOf(
+            "{}", """{"approvals":[{}]}""", """{"approvals":true}""",
+            """{"approvals":[{"approvalId":"a"}]}""",
+            """{"approvals":[{"approvalId":"a","status":""}]}""",
+            """{"approvals":[{"approvalId":"","status":"pending"}]}""",
+        )) {
             payload = invalid
-            assertTrue(repository.fetchSnapshot().getOrThrow().approvalReadFailed)
+            assertNotNull(repository.fetchSnapshot().getOrThrow().approvalReadError)
         }
         status = 503
-        assertTrue(repository.fetchSnapshot().getOrThrow().approvalReadFailed)
+        assertNotNull(repository.fetchSnapshot().getOrThrow().approvalReadError)
+        status = 403
+        assertTrue(repository.fetchSnapshot().getOrThrow().approvalReadError.orEmpty().contains("권한"))
         status = 401
         assertTrue(repository.fetchSnapshot().exceptionOrNull() is com.agentflow.mobile.domain.repository.UnauthorizedSessionException)
     }
@@ -94,6 +101,7 @@ class BotParityMappersAndReposTest {
         val approval = DeskMappers.mapApproval(
             dto = BotApprovalDto(
                 approvalId = "apr-send-1",
+                status = "pending",
                 botId = "bot-mail",
                 botName = "메일 비서",
                 runId = "run-send-1",

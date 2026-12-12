@@ -175,7 +175,9 @@ class HomeViewModel internal constructor(
             val quiet = prefs.quietHours && DevicePrefs.isQuietNow(LocalTime.now())
             val allowAlerts = prefs.notificationsEnabled && !quiet
             if (allowAlerts) notifier.update(snapshot.boardCards) else notifier.clear()
-            alertNewApprovals(snapshot.approvals, allowAlerts, devicePrefs, approvalNotifier)
+            if (snapshot.approvalReadError == null) {
+                alertNewApprovals(snapshot.approvals, allowAlerts, devicePrefs, approvalNotifier)
+            }
         },
         onClearAlerts = notifier::clear,
         onSyncPush = { pushRegistrar.sync() },

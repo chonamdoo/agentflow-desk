@@ -278,6 +278,7 @@ fun OutboundSendPreviewCard(
 @Composable
 fun ApprovalScreen(
     item: BotApprovalItem?,
+    readError: String?,
     inbox: InboxUiState,
     nowMs: Long,
     dispatch: (InboxUiIntent) -> Unit,
@@ -290,6 +291,10 @@ fun ApprovalScreen(
     val tokens = AgentFlowTokens.colors
     ScreenList(modifier = modifier) {
         item { BackHeader(onBack = onBack, label = "확인") }
+        if (readError != null) {
+            item { NoticeBox(title = "승인 요청을 확인할 수 없습니다", body = readError) }
+            return@ScreenList
+        }
         if (item == null) {
             item {
                 NoticeBox(

@@ -146,12 +146,14 @@ fun BoardScreen(
     val tokens = AgentFlowTokens.colors
     val snapshot = state.snapshot
     val view = snapshot?.let { BoardProjection.project(it.boardCards, state.filter) }
+    val countsAvailable = snapshot != null && snapshot.approvalReadError == null &&
+        state.errorMessage == null && !state.authExpired && state.activeHost != null
 
     ScreenList(modifier = modifier) {
         item {
             BoardHeader(unreadCount, estopActive, onOpenSettings, onOpenNotifications, onOpenHalt)
         }
-        item { ScreenTitle(text = "확인 ${view?.titleCount ?: 0}") }
+        item { ScreenTitle(text = if (countsAvailable && view != null) "확인 ${view.titleCount}" else "확인") }
         item {
             HostModeBanner(
                 status = hostStatus,
@@ -232,16 +234,17 @@ fun BoardScreen(
             item { NoticeBox("최신 상태를 받지 못했습니다", state.errorMessage.orEmpty(), tone = NoticeTone.WARN, emphasized = false) }
         }
 
-        if (snapshot.approvalReadFailed) {
+        snapshot.approvalReadError?.let { message ->
             item {
                 EmptyStateCard(
                     title = "승인 요청을 불러오지 못했습니다",
-                    body = "대기 중인 승인이 있을 수 있습니다. 연결을 확인하고 다시 시도하세요.",
+                    body = message,
                     actionLabel = "다시 시도",
                     onAction = onRetry,
                 )
             }
-        } else {
+        }
+        if (countsAvailable || snapshot.boardCards.isNotEmpty()) {
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -249,7 +252,7 @@ fun BoardScreen(
                 ) {
                     view.chips.forEach { chip ->
                         FilterPill(
-                            label = "${chip.filter.labelKo} ${chip.count}",
+                            label = if (countsAvailable) "${chip.filter.labelKo} ${chip.count}" else chip.filter.labelKo,
                             selected = chip.filter == state.filter || (state.filter !in view.chips.map { it.filter } && chip.filter == BoardFilter.ALL),
                             onClick = { onSelectFilter(chip.filter) },
                             icon = chip.filter.kind?.let { waitingKindIcon(it) },
@@ -259,7 +262,7 @@ fun BoardScreen(
             }
         }
 
-        if (!snapshot.approvalReadFailed && state.errorMessage == null && view.attention.isEmpty() && view.notFailures.isEmpty()) {
+        if (countsAvailable && view.attention.isEmpty() && view.notFailures.isEmpty()) {
             item {
                 EmptyStateCard(
                     title = "처리할 항목이 없습니다",
