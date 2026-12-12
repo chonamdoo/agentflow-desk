@@ -186,7 +186,9 @@ public enum AgUiStateReducer {
             }
 
         case .runError(_, let runId, _, let message, let code):
-            guard !state.progressGuard.isRunTerminal(runId) || state.activeRunId == runId else { return state }
+            guard !state.progressGuard.isRunTerminal(runId)
+                || (state.activeRunId == runId && state.activeInterrupt != nil && state.lastRunError == nil)
+            else { return state }
             next.activeRunId = runId
             next.isRunning = false
             next.liveProgressLabel = nil

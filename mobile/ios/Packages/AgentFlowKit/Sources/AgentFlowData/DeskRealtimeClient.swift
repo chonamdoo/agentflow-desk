@@ -123,7 +123,39 @@ public enum DeskRealtimeFrameParser {
 
     struct SessionCursor {
         var sequence: Int64?
-        var progress: (turn: String, label: String, timestamp: Int64?)?
+        var progress: (turn: String, timestamp: Int64?)?
+        var retiredTurns: Set<String> = []
+        var deliveredDurable = true
+
+        mutating func accept(_ seq: Int64?, ephemeral: Bool) -> Bool {
+            guard let seq, seq >= 0 else { return true }
+            if let sequence, seq < sequence { return false }
+            if seq != sequence {
+                sequence = seq
+                progress = nil
+                retiredTurns.removeAll(keepingCapacity: true)
+                deliveredDurable = false
+            }
+            if ephemeral { return true }
+            guard !deliveredDurable else { return false }
+            deliveredDurable = true
+            return true
+        }
+
+        mutating func acceptProgress(turn: String, seq: Int64?, timestamp: Int64?) -> Bool {
+            guard accept(seq, ephemeral: true), !retiredTurns.contains(turn) else { return false }
+            if let previous = progress {
+                if previous.turn == turn {
+                    if seq != nil && timestamp == nil { return false }
+                    if let last = previous.timestamp, (timestamp ?? last) <= last { return false }
+                } else {
+                    if let last = previous.timestamp, let timestamp, timestamp < last { return false }
+                    retiredTurns.insert(previous.turn)
+                }
+            }
+            progress = (turn, timestamp)
+            return true
+        }
     }
 
     static func parseSessionEvents(from data: Data, sessionId: String, cursor: inout SessionCursor) -> [DeskSessionEvent] {
@@ -150,15 +182,6 @@ public enum DeskRealtimeFrameParser {
         var hasNonActiveSessionUpdate = false
 
         for envelope in envelopes {
-            if let seq = envelope.seq, seq >= 0 {
-                if let current = cursor.sequence {
-                    if seq < current || (seq == current && envelope.type != "agent.turn.progress") { continue }
-                }
-                if seq != cursor.sequence {
-                    cursor.sequence = seq
-                    cursor.progress = nil
-                }
-            }
             switch envelope.type {
             case "agent.turn.progress":
                 guard let payload = decodePayload(AgentTurnProgressEvent.self, from: envelope.payload, decoder: decoder),
@@ -167,11 +190,7 @@ public enum DeskRealtimeFrameParser {
                 }
                 let trimmedLabel = payload.label.trimmingCharacters(in: .whitespacesAndNewlines)
                 let trimmedTurnId = payload.turnId.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let previous = cursor.progress, previous.turn == trimmedTurnId {
-                    if let ts = envelope.ts, let last = previous.timestamp, ts < last { continue }
-                    if trimmedLabel == previous.label && envelope.ts == previous.timestamp { continue }
-                }
-                cursor.progress = (trimmedTurnId, trimmedLabel, envelope.ts)
+                guard cursor.acceptProgress(turn: trimmedTurnId, seq: envelope.seq, timestamp: envelope.ts) else { continue }
                 signals.append(
                     .progress(
                         .progress(
@@ -185,10 +204,13 @@ public enum DeskRealtimeFrameParser {
                 guard let obj = envelope.payload?.objectValue else { continue }
                 let eventSessionId = obj["sessionId"]?.stringValue
                     ?? obj["turn"]?.objectValue?["sessionId"]?.stringValue
-                guard eventSessionId == sessionId else { continue }
+                guard eventSessionId == sessionId, cursor.accept(envelope.seq, ephemeral: false) else { continue }
                 let rawTurnId = obj["turnId"]?.stringValue
                     ?? obj["turn"]?.objectValue?["id"]?.stringValue
                 let trimmedTurnId = rawTurnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let trimmedTurnId, !trimmedTurnId.isEmpty {
+                    cursor.retiredTurns.insert(trimmedTurnId)
+                }
                 hasExplicitTerminal = true
                 signals.append(
                     .explicitTerminal(
@@ -200,7 +222,8 @@ public enum DeskRealtimeFrameParser {
                 )
             case "session.updated":
                 guard let sessionObj = envelope.payload?.objectValue?["session"]?.objectValue,
-                      sessionObj["id"]?.stringValue == sessionId else {
+                      sessionObj["id"]?.stringValue == sessionId,
+                      cursor.accept(envelope.seq, ephemeral: false) else {
                     continue
                 }
                 if ProjectSessionSummary.isActiveTurnStatus(sessionObj["status"]?.stringValue) {
@@ -210,7 +233,8 @@ public enum DeskRealtimeFrameParser {
                     signals.append(.sessionNonActiveTerminal)
                 }
             case "agent.item.completed":
-                guard envelope.payload?.objectValue?["sessionId"]?.stringValue == sessionId else { continue }
+                guard envelope.payload?.objectValue?["sessionId"]?.stringValue == sessionId,
+                      cursor.accept(envelope.seq, ephemeral: false) else { continue }
                 signals.append(.resyncSignal)
             default:
                 continue

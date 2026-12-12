@@ -316,6 +316,25 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
         ])
     }
 
+    func testSameCursorRejectsAmbiguousReplayWithoutConsumingDurableEvents() {
+        var cursor = DeskRealtimeFrameParser.SessionCursor()
+        func parse(_ seq: Int, _ turn: String, _ label: String, session: String, type: String = "agent.turn.progress") -> [DeskSessionEvent] {
+            let frame = """
+            {"seq":\(seq),"type":"\(type)","payload":{"sessionId":"\(session)","turnId":"\(turn)","label":"\(label)"}}
+            """
+            return DeskRealtimeFrameParser.parseSessionEvents(from: Data(frame.utf8), sessionId: sessionId, cursor: &cursor)
+        }
+        XCTAssertEqual(parse(99, "x", "1/4", session: "other"), [])
+        XCTAssertEqual(parse(89, "a", "2/4", session: sessionId), [.progress(sessionId: sessionId, turnId: "a", label: "2/4")])
+        XCTAssertEqual(parse(89, "a", "1/4", session: sessionId), [])
+        XCTAssertEqual(parse(89, "a", "2/4", session: sessionId), [])
+        XCTAssertEqual(parse(89, "b", "1/4", session: sessionId), [.progress(sessionId: sessionId, turnId: "b", label: "1/4")])
+        XCTAssertEqual(parse(89, "a", "3/4", session: sessionId), [])
+        XCTAssertEqual(parse(89, "a", "", session: sessionId, type: "agent.turn.completed"), [.terminal(sessionId: sessionId, turnId: "a")])
+        XCTAssertEqual(parse(89, "a", "", session: sessionId, type: "agent.turn.completed"), [])
+        XCTAssertEqual(parse(89, "a", "4/4", session: sessionId), [])
+    }
+
     func testParseSessionEventsPreservesEnvelopeOrderWhenTerminalPrecedesNextTurnProgress() {
         let frame = """
         {"type":"events","events":[

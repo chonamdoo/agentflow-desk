@@ -17,6 +17,8 @@ final class AgUiProtocolTests: XCTestCase {
         XCTAssertTrue(newer.isRunning)
         XCTAssertEqual(newer.activeRunId, "b")
         for state in [completed, newer] {
+            let error = AgUiEvent.runError(threadId: "t", runId: "a", timestamp: 7, message: "late", code: nil)
+            XCTAssertEqual(AgUiStateReducer.apply(error, to: state), state)
             for event in events {
                 XCTAssertEqual(AgUiStateReducer.apply(event, to: state), state)
             }
