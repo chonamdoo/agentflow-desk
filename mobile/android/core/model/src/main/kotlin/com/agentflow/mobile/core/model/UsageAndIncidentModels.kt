@@ -46,7 +46,7 @@ data class IncidentDraftRow(
     val contractId: String,
     val reasonCode: String,
     val ownerRepoLabel: String,
-    val occurrenceCount: Int,
+    val occurrenceCount: Int?,
     val statusLabel: String,
     val linkedIssue: String?,
     val isPrivate: Boolean,

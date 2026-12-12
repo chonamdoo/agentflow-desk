@@ -19,7 +19,6 @@ import com.agentflow.mobile.core.network.dto.AfRunDto
 import com.agentflow.mobile.core.network.dto.AfStateDto
 import com.agentflow.mobile.core.network.dto.AfWaitingDto
 import com.agentflow.mobile.core.network.dto.BotDto
-import com.agentflow.mobile.core.network.dto.IncidentDraftDto
 import com.agentflow.mobile.core.network.dto.InboxItemDto
 import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
 import com.agentflow.mobile.core.network.dto.RateLimitsDto
@@ -194,14 +193,45 @@ class DeskMappersTest {
         assertEquals(BotCharacterState.ESTOPPED, halted.characterState)
     }
 
+    private fun incidents(body: String) = DeskMappers.mapIncidents(Json.decodeFromString(IncidentsOverviewDto.serializer(), body))
+
+    @Test
+    fun incidentStoreUsesDraftDetailsWithoutCountingTheProjectionTwice() {
+        val overview = incidents(
+            """{"drafts":{"a":{"id":"a","data":{"summary":"timeout","ownerRepo":"desk","uniqueOccurrenceCount":3}},
+                "b":{"data":{"visibility":"private"}}},"incidents":[{"id":"a"},{"id":"b"},{"id":"c","data":{"isPrivate":true}}]}""",
+        )
+        val draft = overview.shareable.single()
+        assertEquals("a", draft.draftId)
+        assertEquals("timeout", draft.reasonCode)
+        assertEquals("agentflow-desk", draft.ownerRepoLabel)
+        assertEquals(3, draft.occurrenceCount)
+        assertEquals(listOf("b", "c"), overview.privateDrafts.map { it.draftId })
+        assertNull(overview.privateDrafts.first().occurrenceCount)
+    }
+
+    @Test
+    fun emptyDraftStoreIsValidButMalformedRowsAreNotAnEmptyResult() {
+        val empty = incidents("""{"drafts":{},"incidents":[]}""")
+        assertTrue(empty.shareable.isEmpty() && empty.privateDrafts.isEmpty())
+        assertEquals("x", incidents("""{"incidents":[{"id":"x"}]}""").shareable.single().draftId)
+        for (body in listOf("""{"drafts":5}""", """{"drafts":{"a":false}}""", """{"drafts":[{}]}""", """{"drafts":{"a":{"id":"b"}}}""")) {
+            assertTrue(runCatching { incidents(body) }.isFailure)
+        }
+    }
+
+    @Test
+    fun privateProjectionCannotEscapeThroughAnOlderPublicCopy() {
+        val overview = incidents("""{"drafts":[{"draft_id":"x"}],"incidents":[{"id":"x","private":true}]}""")
+        assertTrue(overview.shareable.isEmpty())
+        assertEquals("x", overview.privateDrafts.single().draftId)
+    }
+
     @Test
     fun incidentsKeepPrivateDraftsApartAndCountUnobserved() {
-        val overview = DeskMappers.mapIncidents(
-            IncidentsOverviewDto(
-                drafts = listOf(IncidentDraftDto(draftId = "drf_1", ownerRepo = "core", linkedIssue = "agentflow-core#12", uniqueOccurrenceCount = 12)),
-                privateDrafts = listOf(IncidentDraftDto(draftId = "drf_2")),
-                publishSupported = false,
-            ),
+        val overview = incidents(
+            """{"drafts":[{"draft_id":"drf_1","owner_repo":"core","linked_issue":"agentflow-core#12","unique_occurrence_count":12}],
+                "privateDrafts":[{"draft_id":"drf_2"}],"publishSupported":false}""",
         )
         assertEquals("이슈 연결", overview.shareable.single().statusLabel)
         assertEquals("agentflow-core", overview.shareable.single().ownerRepoLabel)

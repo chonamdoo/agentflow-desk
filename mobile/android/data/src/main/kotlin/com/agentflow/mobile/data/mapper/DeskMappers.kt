@@ -109,7 +109,6 @@ import com.agentflow.mobile.core.network.dto.BudgetsDto
 import com.agentflow.mobile.core.network.dto.ExternalConnectorStatusDto
 import com.agentflow.mobile.core.network.dto.HostResumeResponseDto
 import com.agentflow.mobile.core.network.dto.HostStatusDto
-import com.agentflow.mobile.core.network.dto.IncidentDraftDto
 import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
 import com.agentflow.mobile.core.network.dto.InboxItemDto
 import com.agentflow.mobile.core.network.dto.McpPreviewServerDto
@@ -1339,34 +1338,66 @@ object DeskMappers {
         )
     }
 
-    fun mapIncidents(dto: IncidentsOverviewDto): IncidentOverview = IncidentOverview(
-        shareable = dto.drafts.map { mapDraft(it, private = false) },
-        privateDrafts = dto.privateDrafts.map { mapDraft(it, private = true) },
-        unobservedCount = dto.unobserved.size,
-        envOnlyCount = dto.envOnly.size,
-        publishSupported = dto.publishSupported,
-    )
+    fun mapIncidents(dto: IncidentsOverviewDto): IncidentOverview {
+        val rows = linkedMapOf<String, IncidentDraftRow>()
+        fun add(entry: JsonElement, key: String? = null, privateDraft: Boolean = false) {
+            require(entry is JsonObject)
+            val row = mapDraft(entry, key, privateDraft)
+            val previous = rows[row.draftId]
+            if (previous == null || (row.isPrivate && !previous.isPrivate)) rows[row.draftId] = row
+        }
+        dto.privateDrafts.forEach { add(it, privateDraft = true) }
+        when (val drafts = dto.drafts) {
+            is JsonObject -> drafts.forEach { (key, record) -> add(record, key) }
+            is JsonArray -> drafts.forEach { add(it) }
+            null -> require(dto.incidents != null || dto.privateDrafts.isNotEmpty())
+            else -> error("초안 목록 형식 오류")
+        }
+        dto.incidents?.forEach { add(it) }
+        val (privateDrafts, shareable) = rows.values.partition { it.isPrivate }
+        return IncidentOverview(shareable, privateDrafts, dto.unobserved.size, dto.envOnly.size, dto.publishSupported)
+    }
 
-    private fun mapDraft(dto: IncidentDraftDto, private: Boolean): IncidentDraftRow = IncidentDraftRow(
-        draftId = dto.draftId,
-        contractId = dto.contractId,
-        reasonCode = dto.reasonCode,
-        ownerRepoLabel = when (dto.ownerRepo) {
-            "core" -> "agentflow-core"
-            "desk" -> "agentflow-desk"
-            "both" -> "agentflow-core · desk"
-            else -> dto.ownerRepo
-        },
-        occurrenceCount = dto.uniqueOccurrenceCount,
-        statusLabel = when {
-            dto.linkedIssue != null -> "이슈 연결"
-            dto.status == "confirmed" -> "확인됨"
-            dto.status == "investigating" -> "조사 중"
-            else -> "미분류"
-        },
-        linkedIssue = dto.linkedIssue,
-        isPrivate = private,
-    )
+    private fun mapDraft(record: JsonObject, key: String?, privateDraft: Boolean): IncidentDraftRow {
+        val data = record["data"]?.let { it as JsonObject }
+        fun text(name: String, alias: String = name): String? {
+            val value = record[name] ?: record[alias] ?: data?.get(name) ?: data?.get(alias) ?: return null
+            if (value is JsonNull) return null
+            require(value is JsonPrimitive && value.isString)
+            return value.content.takeIf { it.isNotBlank() }
+        }
+        fun restricted(fields: JsonObject): Boolean {
+            if ("visibility" in fields && fields["visibility"] != JsonPrimitive("shareable")) return true
+            return listOf("private", "is_private", "isPrivate").any { it in fields && fields.jsonBool(it) != false }
+        }
+        val id = text("id") ?: text("draft_id", "draftId") ?: key
+        require(!id.isNullOrBlank() && (key == null || key == id))
+        val owner = text("owner_repo", "ownerRepo").orEmpty()
+        val linked = text("linked_issue", "linkedIssue")
+        val status = text("status")
+        val count = record["unique_occurrence_count"] ?: record["uniqueOccurrenceCount"]
+            ?: data?.get("unique_occurrence_count") ?: data?.get("uniqueOccurrenceCount")
+        return IncidentDraftRow(
+            draftId = id,
+            contractId = text("contract_id", "contractId").orEmpty(),
+            reasonCode = text("reason_code", "reasonCode") ?: text("title") ?: text("summary").orEmpty(),
+            ownerRepoLabel = when (owner) {
+                "core" -> "agentflow-core"
+                "desk" -> "agentflow-desk"
+                "both" -> "agentflow-core · desk"
+                else -> owner
+            },
+            occurrenceCount = count?.jsonPrimitive?.content?.toInt()?.also { require(it >= 0) },
+            statusLabel = when {
+                linked != null -> "이슈 연결"
+                status == "confirmed" -> "확인됨"
+                status == "investigating" -> "조사 중"
+                else -> "미분류"
+            },
+            linkedIssue = linked,
+            isPrivate = privateDraft || restricted(record) || (data != null && restricted(data)),
+        )
+    }
 
     fun parseInstantMs(raw: String?): Long? =
         raw?.takeIf { it.isNotBlank() }?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }

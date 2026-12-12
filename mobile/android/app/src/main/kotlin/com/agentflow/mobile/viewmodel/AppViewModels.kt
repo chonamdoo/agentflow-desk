@@ -2372,7 +2372,7 @@ class IncidentsViewModel @Inject constructor(
         viewModelScope.launch {
             incidentRepository.load()
                 .onSuccess { mutableState.value = Loadable.Loaded(it) }
-                .onFailure { mutableState.value = Loadable.Failed(it.message ?: "장애 초안을 불러오지 못했습니다") }
+                .onFailure { mutableState.value = Loadable.Failed("호스트 연결과 초안 형식을 확인한 뒤 다시 시도하세요.") }
         }
     }
 }

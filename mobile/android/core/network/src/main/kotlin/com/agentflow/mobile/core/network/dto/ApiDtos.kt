@@ -866,20 +866,10 @@ data class BudgetsDto(
 )
 
 @Serializable
-data class IncidentDraftDto(
-    @SerialName("draft_id") val draftId: String,
-    @SerialName("contract_id") val contractId: String = "",
-    @SerialName("reason_code") val reasonCode: String = "",
-    @SerialName("owner_repo") val ownerRepo: String = "",
-    val status: String = "",
-    @SerialName("unique_occurrence_count") val uniqueOccurrenceCount: Int = 0,
-    @SerialName("linked_issue") val linkedIssue: String? = null,
-)
-
-@Serializable
 data class IncidentsOverviewDto(
-    val drafts: List<IncidentDraftDto> = emptyList(),
-    val privateDrafts: List<IncidentDraftDto> = emptyList(),
+    val drafts: JsonElement? = null,
+    val incidents: List<JsonObject>? = null,
+    val privateDrafts: List<JsonObject> = emptyList(),
     val unobserved: List<JsonElement> = emptyList(),
     val envOnly: List<JsonElement> = emptyList(),
     val publishSupported: Boolean = false,

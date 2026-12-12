@@ -648,9 +648,7 @@ fun IncidentsScreen(
                         color = tokens.fg3,
                     )
                 }
-                if (!o.publishSupported) {
-                    item { NoticeBox("외부 전송이 꺼져 있습니다", "이 기기에서는 초안 확인과 저장소 지정만 할 수 있습니다. 승인과 외부 공개는 데스크톱에서 하세요.", tone = NoticeTone.WARN) }
-                }
+                item { NoticeBox("이 기기에서는 초안만 확인할 수 있습니다", "승인과 외부 공개는 데스크톱에서 하세요.", tone = NoticeTone.WARN) }
                 item { SectionLabel("공유 가능 초안") }
                 if (o.shareable.isEmpty()) item { NoticeBox("공유할 초안이 없습니다", "", emphasized = false) }
                 items(o.shareable.size) { IncidentCard(o.shareable[it]) }
@@ -683,8 +681,10 @@ private fun IncidentCard(row: IncidentDraftRow) {
             Text(row.draftId, style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace), color = tokens.fg2)
             if (row.isPrivate) StatusPill(row.statusLabel, StatusTone.FAILED) else StatusPill(row.statusLabel, tokens.fg2)
         }
-        Text("${row.contractId} · ${row.reasonCode}", style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg)
-        Text("${row.ownerRepoLabel} · 발생 ${row.occurrenceCount}건", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+        val title = listOf(row.contractId, row.reasonCode).filter { it.isNotBlank() }.joinToString(" · ")
+        if (title.isNotEmpty()) Text(title, style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg)
+        val count = row.occurrenceCount?.let { "발생 ${it}건" } ?: "발생 횟수 미확인"
+        Text(if (row.ownerRepoLabel.isBlank()) count else "${row.ownerRepoLabel} · $count", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
         row.linkedIssue?.let { Text(it, style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg3) }
     }
 }
