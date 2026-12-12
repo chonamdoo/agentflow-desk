@@ -224,9 +224,14 @@ async fn normal_session_turn_emits_ephemeral_turn_progress_with_monotonic_seq() 
             for event in body["events"].as_array().into_iter().flatten() {
                 let seq = event["seq"].as_i64().expect("event seq");
                 assert!(seq >= last_seq, "seq regressed: {seq} < {last_seq}");
+                let previous_cursor = last_seq;
                 last_seq = seq;
 
                 if event["type"] == "agent.turn.progress" {
+                    assert_eq!(
+                        seq, previous_cursor,
+                        "heartbeat must reuse the durable cursor"
+                    );
                     assert_eq!(event["sessionId"], session_id);
                     last_progress_seq = Some(seq);
                     collected.push(event["payload"].clone());

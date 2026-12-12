@@ -117,6 +117,16 @@ public enum DeskRealtimeFrameParser {
     }
 
     public static func parseSessionEvents(from data: Data, sessionId: String) -> [DeskSessionEvent] {
+        var cursor = SessionCursor()
+        return parseSessionEvents(from: data, sessionId: sessionId, cursor: &cursor)
+    }
+
+    struct SessionCursor {
+        var sequence: Int64?
+        var progress: (turn: String, label: String, timestamp: Int64?)?
+    }
+
+    static func parseSessionEvents(from data: Data, sessionId: String, cursor: inout SessionCursor) -> [DeskSessionEvent] {
         let decoder = JSONDecoder()
         let envelopes: [WsEventEnvelope]
         if let frame = try? decoder.decode(WsEventsFrame.self, from: data),
@@ -140,6 +150,15 @@ public enum DeskRealtimeFrameParser {
         var hasNonActiveSessionUpdate = false
 
         for envelope in envelopes {
+            if let seq = envelope.seq, seq >= 0 {
+                if let current = cursor.sequence {
+                    if seq < current || (seq == current && envelope.type != "agent.turn.progress") { continue }
+                }
+                if seq != cursor.sequence {
+                    cursor.sequence = seq
+                    cursor.progress = nil
+                }
+            }
             switch envelope.type {
             case "agent.turn.progress":
                 guard let payload = decodePayload(AgentTurnProgressEvent.self, from: envelope.payload, decoder: decoder),
@@ -148,6 +167,11 @@ public enum DeskRealtimeFrameParser {
                 }
                 let trimmedLabel = payload.label.trimmingCharacters(in: .whitespacesAndNewlines)
                 let trimmedTurnId = payload.turnId.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let previous = cursor.progress, previous.turn == trimmedTurnId {
+                    if let ts = envelope.ts, let last = previous.timestamp, ts < last { continue }
+                    if trimmedLabel == previous.label && envelope.ts == previous.timestamp { continue }
+                }
+                cursor.progress = (trimmedTurnId, trimmedLabel, envelope.ts)
                 signals.append(
                     .progress(
                         .progress(
@@ -508,7 +532,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
     }
 
     public func streamRoomEvents(roomId: String) -> AsyncStream<DeskRoomEvent> {
-        streamWebSocketFrames { data in
+        streamWebSocketFrames { data, _ in
             DeskRealtimeFrameParser.parseRoomEvents(from: data).filter { $0.roomId == roomId }
         }
     }
@@ -518,13 +542,13 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
             onResync: {
                 .resync(sessionId: sessionId)
             }
-        ) { data in
-            DeskRealtimeFrameParser.parseSessionEvents(from: data, sessionId: sessionId)
+        ) { data, cursor in
+            DeskRealtimeFrameParser.parseSessionEvents(from: data, sessionId: sessionId, cursor: &cursor)
         }
     }
 
     public func streamAccountFailoverEvents() -> AsyncStream<DeskFailoverRealtimeEvent> {
-        streamWebSocketFrames { data in
+        streamWebSocketFrames { data, _ in
             DeskRealtimeFrameParser.parseAccountFailoverEvents(from: data)
         }
     }
@@ -538,7 +562,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                     timestamp: 0
                 )
             }
-        ) { data in
+        ) { data, _ in
             DeskRealtimeFrameParser.parseAgUiEvents(from: data).filter { event in
                 Self.matchesBotScope(event: event, botId: botId, runId: runId)
             }
@@ -592,7 +616,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
 
     private func streamWebSocketFrames<Element: Sendable>(
         onResync: (@Sendable () -> Element)? = nil,
-        decode: @escaping @Sendable (Data) -> [Element]
+        decode: @escaping @Sendable (Data, inout DeskRealtimeFrameParser.SessionCursor) -> [Element]
     ) -> AsyncStream<Element> {
         let profileStore = self.profileStore
         let webSocketFactory = self.webSocketFactory
@@ -600,6 +624,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
         return AsyncStream { continuation in
             let task = Task {
                 var reconnectState = DeskRealtimeReconnectState()
+                var cursor = DeskRealtimeFrameParser.SessionCursor()
                 while !Task.isCancelled {
                     guard let profile = await profileStore.activeProfile(),
                           let wsURL = Self.webSocketURL(for: profile) else {
@@ -629,6 +654,9 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                             }
                             if let headSeq = DeskRealtimeFrameParser.helloSequence(from: data) {
                                 let decision = reconnectState.handleHello(headSeq: headSeq)
+                                if cursor.sequence != decision.subscribeFromSeq {
+                                    cursor = .init(sequence: decision.subscribeFromSeq)
+                                }
                                 let subscribePayload = #"{"type":"subscribe","fromSeq":\#(decision.subscribeFromSeq)}"#
                                 try? await socket.send(.string(subscribePayload))
                                 if decision.shouldResync, let resyncItem = onResync?() {
@@ -644,7 +672,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                                 continuation.yield(resyncItem)
                                 continue
                             }
-                            for item in decode(data) {
+                            for item in decode(data, &cursor) {
                                 continuation.yield(item)
                             }
                         }
