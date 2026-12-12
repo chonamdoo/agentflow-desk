@@ -50,6 +50,8 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
     [draft.choice, providers, project, agent, defaultAutonomy],
   );
   const start = useStartDraft(projectId, resolved, draft.workKey);
+  const providerBlocked = !resolved.provider ||
+    (draft.choice.provider !== null && draft.choice.provider !== resolved.provider.id);
   const checks = useProjectChecks(projectId);
 
   // Open ready to type, like a session.
@@ -57,7 +59,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
 
   // Nothing until the snapshot has loaded, so a cold start never flashes "not found".
   if (!loaded) return null;
-  if (!project) {
+  if (!project || project.archivedAt) {
     return (
       <EmptyState icon={<FolderX />} title={t("newSession.notFoundTitle")} className="flex-1">
         {t("newSession.notFoundBody")}
@@ -135,7 +137,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             conflict={start.conflict}
             decideWith={start.decide}
             onResolved={start.onConflictResolved}
-            startBlocked={start.startBlocked}
+            startBlocked={providerBlocked ? t("settings.unavailableProvider") : start.startBlocked}
             replace
           />
         </div>
@@ -155,8 +157,17 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             onChange={(choice) => setChoice(projectId, choice)}
           />
         }
-        sending={start.sending}
-        onSend={(input) => start.send(input)}
+        pinnedBanner={
+          providerBlocked ? (
+            <p role="alert" className="px-3 py-2 text-sm text-status-waiting">
+              {t("settings.unavailableProvider")}
+            </p>
+          ) : null
+        }
+        sending={start.sending || providerBlocked}
+        onSend={(input) => {
+          if (!providerBlocked) start.send(input);
+        }}
       />
     </div>
   );

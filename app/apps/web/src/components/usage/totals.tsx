@@ -47,6 +47,7 @@ export function UsageTotals({ report }: { report: UsageReport }) {
   const t = report.totals;
   const p = report.previousTotals;
   const estimated = t.estimatedCostUsd > 0;
+  const unknown = t.turns > 0 && t.unpricedTurns === t.turns;
   const apiEquivalent = isApiEquivalent(report.billing);
   const perDay = t.costUsd / Math.max(1, report.days.length);
   return (
@@ -66,12 +67,14 @@ export function UsageTotals({ report }: { report: UsageReport }) {
             )}
           </>
         }
-        value={money(t.costUsd, estimated)}
-        delta={trend(t.costUsd, p.costUsd)}
+        value={unknown ? "—" : money(t.costUsd, estimated)}
+        delta={t.unpricedTurns || p.unpricedTurns ? null : trend(t.costUsd, p.costUsd)}
         sub={
-          estimated
-            ? `${money(perDay)}/day · ${money(t.estimatedCostUsd)} estimated`
-            : `${money(perDay)} a day on average`
+          unknown
+            ? `${t.unpricedTurns} unpriced`
+            : estimated
+              ? `${money(perDay)}/day · ${money(t.estimatedCostUsd)} estimated`
+              : `${money(perDay)} a day on average`
         }
       />
       <Tile
@@ -89,7 +92,7 @@ export function UsageTotals({ report }: { report: UsageReport }) {
       <Tile
         label="Per session"
         value={
-          report.averages.perSessionUsd === null
+          unknown || report.averages.perSessionUsd === null
             ? "—"
             : money(report.averages.perSessionUsd, estimated)
         }
@@ -98,7 +101,7 @@ export function UsageTotals({ report }: { report: UsageReport }) {
       <Tile
         label="Per merged PR"
         value={
-          report.averages.perMergedPrUsd === null ? "—" : money(report.averages.perMergedPrUsd)
+          unknown || report.averages.perMergedPrUsd === null ? "—" : money(report.averages.perMergedPrUsd)
         }
         sub={
           report.averages.mergedPrs > 0

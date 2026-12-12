@@ -187,6 +187,7 @@ export {
   parseHomeProjectDirective,
 } from "@/components/ui/home-project-request-card";
 export { Input } from "@/components/ui/input";
+export { ProjectChooser } from "@/components/ui/project-chooser";
 export {
   Select,
   SelectContent,

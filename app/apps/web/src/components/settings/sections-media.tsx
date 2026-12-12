@@ -8,6 +8,7 @@ import { chime } from "@/lib/attention/chime";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
+import { QuietHoursRow } from "./voice-controls";
 
 /** The inbox categories (`InboxItem.notify`) and what each covers. */
 const CATEGORIES: { id: InboxNotify; labelKey: MessageKey; helpKey: MessageKey }[] = [
@@ -80,6 +81,7 @@ export function NotificationSettings() {
           ))}
         </div>
       </SettingRow>
+      <QuietHoursRow />
       <SettingRow
         label={t("settings.notifications.sound")}
         help={t("settings.notifications.soundHelp")}

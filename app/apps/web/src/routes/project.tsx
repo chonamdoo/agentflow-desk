@@ -110,7 +110,7 @@ export function ProjectPage({
   const factory = isFactoryMode(project.autonomyMode);
   const titleOf = (id: string | null) => data.sessions.find((s) => s.id === id)?.title ?? null;
   const go = (search: ProjectSearch) =>
-    void navigate({ to: "/projects/$projectId", params: { projectId }, search, replace: true });
+    void navigate({ to: "/projects/$projectId", params: { projectId }, search });
   const tabSearch: ProjectSearch = {
     ...(primaryTab === "chat" ? {} : { tab: "work" }),
     ...(showArchived ? { archived: true } : {}),
@@ -190,9 +190,9 @@ export function ProjectPage({
         }
       />
 
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--s1)]/60 px-6 py-2">
+      <div className="flex shrink-0 items-center gap-2 overflow-x-auto border-b border-[var(--line)] bg-[var(--s1)]/60 px-3 py-2 scroll-thin sm:px-6">
         <div
-          className="seg"
+          className="seg shrink-0"
           role="tablist"
           aria-label={t("project.sectionsAria")}
           data-testid="project-tabs"
@@ -219,7 +219,26 @@ export function ProjectPage({
           })}
         </div>
 
-        {!isSettingsView && primaryTab === "work" && (
+        <nav className="flex shrink-0 items-center gap-1" aria-label={project.name}>
+          {(["overview", "archive", "github", "settings"] as const).map((view) => {
+            const current = view === "archive" ? showArchived : !showArchived && tab === view;
+            return (
+              <Button
+                key={view}
+                type="button"
+                size="sm"
+                className="pointer-coarse:min-h-11"
+                variant={current ? "secondary" : "ghost"}
+                aria-current={current ? "page" : undefined}
+                data-testid={`project-open-${view}`}
+                onClick={() => go(view === "archive" ? { tab: "work", archived: true } : { tab: view })}
+              >
+                {t(`project.tab.${view}`)}
+              </Button>
+            );
+          })}
+        </nav>
+        {!isSettingsView && primaryTab === "work" && !showArchived && tab !== "github" && (
           <Button
             size="xs"
             variant="outline"
@@ -276,6 +295,7 @@ export function ProjectPage({
                 </span>
               )}
             </div>
+            <h2 className="t-title">{t("project.tab.environment")}</h2>
             <ProjectSettings project={project} />
             <ProjectExecution project={project} />
             <section id="automations">
@@ -294,6 +314,20 @@ export function ProjectPage({
             <ProjectSpendCard projectId={projectId} />
           </div>
         </div>
+      ) : tab === "github" ? (
+        <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
+          <section className="mx-auto w-full max-w-4xl space-y-4 px-4 pt-6 pb-14" aria-label={t("project.tab.github")}>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="t-title [overflow-wrap:anywhere]">{project.name} · GitHub</h2>
+              <Button asChild variant="outline">
+                <Link to="/settings/$section" params={{ section: "github" }}>
+                  {t("settings.nav.github")} · {t("settings.title")}
+                </Link>
+              </Button>
+            </div>
+            <ProjectGithub project={project} />
+          </section>
+        </div>
       ) : primaryTab === "chat" ? (
         <div className="flex min-h-0 flex-1 flex-col" data-testid="project-chat-view">
           <div className="px-6 pt-3">
@@ -303,22 +337,57 @@ export function ProjectPage({
         </div>
       ) : (
         <div className="flex min-h-0 flex-1 overflow-hidden" data-testid="project-work-view">
-          <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin">
-            <div className="mx-auto w-full max-w-[1120px] space-y-8 px-6 pt-6 pb-14">
+          <div key={`${tab}-${sessionView}`} className="min-h-0 min-w-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin">
+            <div className="mx-auto w-full max-w-[1120px] space-y-8 px-4 pt-6 pb-14 sm:px-6">
               <AfHoldBanner projectId={effectiveAfProjId} />
-              <NowNext work={work} projectId={projectId} titleOf={titleOf} />
-              <section className="space-y-3" aria-label={t("project.tab.work")}>
-                <div className="flex items-center justify-between">
-                  <SectionLabel>{t("project.tab.work")}</SectionLabel>
-                </div>
-                <AfCardList
-                  key={effectiveAfProjId}
-                  projectId={effectiveAfProjId}
-                  selectedRunId={selectedRunId}
-                  onSelectRun={handleSelectRun}
-                />
-              </section>
-              {factory && <FactoryPanel project={project} />}
+              {tab === "overview" && !showArchived && (
+                <section className="card space-y-4 p-4" aria-label={t("project.tab.overview")} data-testid="project-overview">
+                  <h2 className="t-title [overflow-wrap:anywhere]">{project.name}</h2>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button variant="outline" onClick={() => go({ tab: "work" })}>
+                      {t("project.activeCount", { count: counts.active })}
+                    </Button>
+                    <Button variant="outline" onClick={() => go({ tab: "work", archived: true })}>
+                      {t("project.archivedCount", { count: counts.archived })}
+                    </Button>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                    <Button asChild variant="secondary">
+                      <Link to="/projects/$projectId/pm" params={{ projectId }}>{t("project.tab.pm")}</Link>
+                    </Button>
+                    <Button asChild variant="secondary">
+                      <Link to="/projects/$projectId/vision" params={{ projectId }}>{t("project.tab.vision")}</Link>
+                    </Button>
+                    <Button variant="secondary" onClick={() => go({ tab: "settings" })}>
+                      {t("project.tab.environment")}
+                    </Button>
+                    <Button asChild variant="secondary">
+                      <Link to="/projects/$projectId/automations" params={{ projectId }}>{t("project.schedules")}</Link>
+                    </Button>
+                    <Button asChild variant="secondary">
+                      <Link to="/agents" search={{ project: projectId }}>{t("settings.nav.agentConfig")}</Link>
+                    </Button>
+                    <Button asChild variant="secondary">
+                      <Link to="/agents" search={{ project: projectId, tab: "mcp" }}>MCP</Link>
+                    </Button>
+                  </div>
+                </section>
+              )}
+              {!showArchived && (
+                <>
+                  <NowNext work={work} projectId={projectId} titleOf={titleOf} />
+                  <section className="space-y-3" aria-label={t("project.tab.work")}>
+                    <SectionLabel>{t("project.tab.work")}</SectionLabel>
+                    <AfCardList
+                      key={effectiveAfProjId}
+                      projectId={effectiveAfProjId}
+                      selectedRunId={selectedRunId}
+                      onSelectRun={handleSelectRun}
+                    />
+                  </section>
+                  {factory && <FactoryPanel project={project} />}
+                </>
+              )}
               <section ref={sessionsRef} className="scroll-mt-6" aria-label={t("project.sessions")}>
                 <div className="mb-3 flex flex-wrap items-center gap-3">
                   <SectionLabel>{t("project.sessions")}</SectionLabel>
@@ -372,16 +441,19 @@ export function ProjectPage({
                   </div>
                 )}
               </section>
-              {project.kind === "github" && <ProjectGithub project={project} />}
+              {!showArchived && project.kind === "github" && <ProjectGithub project={project} />}
             </div>
           </div>
 
-          {drawerOpen && (
+          {drawerOpen && !showArchived && (
             <section
               aria-label="작업 상세 서랍"
               data-testid="project-work-drawer"
               className="ds-drawer-enter flex min-h-0 w-[360px] shrink-0 flex-col gap-3 overflow-y-auto border-l border-[var(--line)] bg-[var(--s1)] p-4 pb-12 shadow-[var(--lift-2)] scroll-pb-12 scroll-thin max-lg:w-full max-lg:max-w-sm"
             >
+              <Button variant="outline" className="lg:hidden" onClick={() => setDrawerOpen(false)}>
+                <PanelRightClose className="size-4" /> 상세 서랍 닫기
+              </Button>
               {selectedRun ? (
                 <AfRunPanel
                   run={selectedRun}

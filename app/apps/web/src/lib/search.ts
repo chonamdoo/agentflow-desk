@@ -4,7 +4,7 @@ import {
   TRANSCRIPT_SEARCH_MIN_TERM,
   type TranscriptSearchHit,
 } from "@codeden/contracts";
-import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { useClient } from "./api";
 
@@ -38,11 +38,6 @@ export interface TranscriptSearchFilters {
   includeArchived?: boolean;
 }
 
-/**
- * Search transcripts as the user types (§13), one page of the newest matches: waits
- * `debounceMs` after the last keystroke, keeps the previous hits on screen while the next
- * search runs, and does nothing until the query has a term of 3+ characters.
- */
 export function useTranscriptSearch(
   q: string,
   opts: TranscriptSearchFilters & { limit?: number; debounceMs?: number } = {},
@@ -56,12 +51,11 @@ export function useTranscriptSearch(
     queryFn: () =>
       client.searchTranscripts({ q: settled, limit, projectId, role, includeArchived }),
     enabled,
-    placeholderData: keepPreviousData,
-    staleTime: 10_000,
+    staleTime: 0,
   });
   return {
-    data: enabled ? query.data : undefined,
-    error: query.error,
+    data: enabled && settled === q.trim() && query.isSuccess && !query.isFetching ? query.data : undefined,
+    error: settled === q.trim() ? query.error : null,
     /** Typing hasn't settled, or a search is running. */
     searching: canSearchTranscripts(q) && (q.trim() !== settled || query.isFetching),
   };
@@ -93,16 +87,17 @@ export function useTranscriptSearchPages(
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.nextCursor ?? undefined,
     enabled,
-    placeholderData: keepPreviousData,
-    staleTime: 10_000,
+    staleTime: 0,
   });
-  const pages = enabled ? query.data?.pages : undefined;
+  const searching = query.isFetching && !query.isFetchingNextPage;
+  const pages = enabled && !searching && !query.isPaused ? query.data?.pages : undefined;
   return {
     /** Undefined until the first page arrives. */
     hits: pages?.flatMap((p) => p.hits),
     query: pages?.[0]?.query ?? settled,
     error: query.error,
-    searching: query.isFetching && !query.isFetchingNextPage,
+    paused: query.isPaused,
+    searching,
     hasMore: Boolean(query.hasNextPage),
     loadingMore: query.isFetchingNextPage,
     loadMore: () => void query.fetchNextPage(),

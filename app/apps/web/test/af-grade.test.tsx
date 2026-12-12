@@ -276,7 +276,7 @@ describe("M4 C23 screen grade and best-effort notices", () => {
     );
 
     renderWithClient(
-      <ProjectPage projectId="proj-a" tab="overview" />,
+      <ProjectPage projectId="proj-a" tab="work" />,
       createHttpClient("http://desk"),
       { withRouter: true },
     );

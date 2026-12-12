@@ -90,7 +90,11 @@ export function useHomeProjectRequestController(): HomeProjectRequestController 
         .map((p) => ({ id: p.id, name: p.name, createdAt: p.createdAt })),
     [snapshotProjects],
   );
-  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [selection, setSelection] = useState<HomeProjectTargetOption | null>(null);
+  const setSelectedProjectId = useCallback(
+    (id: string | null) => setSelection(projects.find((p) => p.id === id) ?? null),
+    [projects],
+  );
   const [state, setState] = useState<HomeProjectRequestUiState>({ phase: "idle" });
   const [confirmingBindingId, setConfirmingBindingId] = useState<string | null>(null);
   const pendingSendRef = useRef(false);
@@ -99,10 +103,9 @@ export function useHomeProjectRequestController(): HomeProjectRequestController 
   const stateRef = useRef(state);
   stateRef.current = state;
 
-  const activeSelectedProject = useMemo(
-    () => (selectedProjectId ? (projects.find((p) => p.id === selectedProjectId) ?? null) : null),
-    [projects, selectedProjectId],
-  );
+  const activeSelectedProject = selection
+    ? projects.find((p) => p.id === selection.id && p.createdAt === selection.createdAt)
+    : undefined;
 
   const projectNameFor = useCallback(
     (projectId: string, fallback?: string) =>
@@ -113,6 +116,7 @@ export function useHomeProjectRequestController(): HomeProjectRequestController 
   const resolveTarget = useCallback(
     (input: UserInputInit) => {
       const trimmed = input.text.trim();
+      if (selection && !activeSelectedProject) return null;
       if (activeSelectedProject) {
         if (!trimmed) return null;
         return {
@@ -131,13 +135,21 @@ export function useHomeProjectRequestController(): HomeProjectRequestController 
         targetLabel: directive.projectName,
       };
     },
-    [activeSelectedProject],
+    [activeSelectedProject, selection],
   );
 
   const checkIntercept = useCallback(
     (input: UserInputInit): HomeProjectInterceptDecision => {
       const hasAttachments = (input.attachments?.length ?? 0) > 0;
       const trimmed = input.text.trim();
+      if (selection && !activeSelectedProject) {
+        return {
+          kind: "blocked",
+          targetLabel: selection.name,
+          content: trimmed,
+          message: "선택한 프로젝트가 변경됐어요. 대상을 다시 선택하거나 지정을 해제해 주세요.",
+        };
+      }
       if (activeSelectedProject) {
         if (hasAttachments) {
           return {
@@ -161,7 +173,7 @@ export function useHomeProjectRequestController(): HomeProjectRequestController 
       }
       return { kind: "send" };
     },
-    [activeSelectedProject],
+    [activeSelectedProject, selection],
   );
 
   const reportBlocked = useCallback((targetLabel: string, content: string, message: string) => {
@@ -293,7 +305,7 @@ export function useHomeProjectRequestController(): HomeProjectRequestController 
 
   return {
     projects,
-    selectedProjectId: activeSelectedProject?.id ?? null,
+    selectedProjectId: selection?.id ?? null,
     setSelectedProjectId,
     state,
     isBusy: state.phase === "sending" || confirmingBindingId !== null,

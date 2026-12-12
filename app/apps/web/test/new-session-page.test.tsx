@@ -75,6 +75,22 @@ beforeEach(() => {
 });
 
 describe("the New session draft", () => {
+  it("submits a first turn only once when Enter repeats before the request settles", async () => {
+    const pending = Promise.withResolvers<StartSessionResponse>();
+    const start = vi.fn<Start>(() => pending.promise);
+    const box = await openDraft(clientWith(start));
+    fireEvent.change(box, { target: { value: "One turn" } });
+    act(() => {
+      fireEvent.keyDown(box, { key: "Enter" });
+      fireEvent.keyDown(box, { key: "Enter" });
+    });
+    await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+    expect(start.mock.calls[0]?.[0]).toMatchObject({ projectId: PROJECT, input: { text: "One turn" } });
+    pending.resolve(conflict);
+    await screen.findByTestId("conflict-card");
+    expect(start).toHaveBeenCalledTimes(1);
+  });
+
   it("starts the session with the text, a pasted image and the work key, then becomes it", async () => {
     const start = vi.fn<Start>(async () => ({ status: "started", sessionId: "s-new" }));
     useNewSessionStore.getState().setWorkKey(PROJECT, "  issue:9 ");

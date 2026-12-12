@@ -63,6 +63,20 @@ describe("provider disable UI (#652)", () => {
     expect(start.mock.calls[0]?.[0].provider).toBe("opencode");
   });
 
+  it("does not silently send a saved explicit choice through another provider", async () => {
+    const base = createMockClient();
+    const start = vi.spyOn(base, "startSession");
+    useNewSessionStore.getState().setChoice("p-storefront", { provider: "codex" });
+    await base.updateSettings({ providers: { disabled: ["codex"] } });
+    renderWithClient(<NewSessionPage projectId="p-storefront" />, base, { withRouter: true });
+    await screen.findByText(/selected provider is unavailable/);
+    const box = screen.getByRole<HTMLTextAreaElement>("combobox", { name: "Message" });
+    fireEvent.change(box, { target: { value: "Keep this draft" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(box.value).toBe("Keep this draft");
+    expect(start).not.toHaveBeenCalled();
+  });
+
   it("keeps an existing session's composer working after its provider is disabled", async () => {
     const claudeSession = fixtureSessions.find(
       (s) => s.role === "agent" && s.provider === "claude",

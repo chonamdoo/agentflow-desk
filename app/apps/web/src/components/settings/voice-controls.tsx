@@ -1,8 +1,18 @@
 import { Keyboard, X } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { useI18n } from "@/lib/i18n";
 import { formatCombo, leavesTypingAlone } from "@/lib/shortcuts";
 import { SettingRow, useSettings } from "./settings-ui";
 
@@ -74,40 +84,70 @@ export function ShortcutRecorder({
 }
 
 export function QuietHoursRow() {
-  const { settings, update } = useSettings();
+  const { settings, updateAsync, isPending } = useSettings();
+  const { t } = useI18n();
   const quiet = settings.voice.readAloud.quietHours;
-  const set = (patch: { start?: string; end?: string }) =>
-    quiet && update({ voice: { readAloud: { quietHours: { ...quiet, ...patch } } } });
+  const [open, setOpen] = useState(false);
+  const [enabled, setEnabled] = useState(false);
+  const [start, setStart] = useState("");
+  const [end, setEnd] = useState("");
+  const [failed, setFailed] = useState(false);
+  const changeOpen = (next: boolean) => {
+    if (isPending) return;
+    if (next) {
+      setEnabled(quiet !== null);
+      setStart(quiet?.start ?? "22:00");
+      setEnd(quiet?.end ?? "07:00");
+      setFailed(false);
+    }
+    setOpen(next);
+  };
   return (
-    <SettingRow label="Quiet hours" help="Nothing is spoken in this window.">
-      <div className="flex items-center gap-2">
-        <Switch
-          aria-label="Quiet hours"
-          checked={quiet !== null}
-          onCheckedChange={(on) =>
-            update({
-              voice: { readAloud: { quietHours: on ? { start: "22:00", end: "07:00" } : null } },
-            })
-          }
-        />
-        <Input
-          type="time"
-          aria-label="Quiet hours start"
-          disabled={!quiet}
-          value={quiet?.start ?? "22:00"}
-          onChange={(e) => set({ start: e.target.value })}
-          className="h-8 w-24 text-xs"
-        />
-        <span className="text-2xs text-muted-foreground">to</span>
-        <Input
-          type="time"
-          aria-label="Quiet hours end"
-          disabled={!quiet}
-          value={quiet?.end ?? "07:00"}
-          onChange={(e) => set({ end: e.target.value })}
-          className="h-8 w-24 text-xs"
-        />
-      </div>
+    <SettingRow label={t("settings.quiet")} help={t("settings.quietHelp")}>
+      <Dialog open={open} onOpenChange={changeOpen}>
+        <DialogTrigger asChild>
+          <Button type="button" variant="outline" data-testid="quiet-hours-edit">
+            {quiet ? `${quiet.start} – ${quiet.end}` : t("settings.quietOff")}
+          </Button>
+        </DialogTrigger>
+        <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t("settings.quiet")}</DialogTitle>
+            <DialogDescription>{t("settings.quietHelp")}</DialogDescription>
+          </DialogHeader>
+          <Switch aria-label={t("settings.quiet")} checked={enabled} onCheckedChange={setEnabled} disabled={isPending} />
+          <div className="grid grid-cols-2 gap-3">
+            <label className="min-w-0 text-sm">
+              {t("settings.quietStart")}
+              <Input type="time" disabled={!enabled || isPending} value={start} onChange={(e) => setStart(e.target.value)} />
+            </label>
+            <label className="min-w-0 text-sm">
+              {t("settings.quietEnd")}
+              <Input type="time" disabled={!enabled || isPending} value={end} onChange={(e) => setEnd(e.target.value)} />
+            </label>
+          </div>
+          {failed && <p role="alert">{t("settings.saveError")}</p>}
+          <DialogFooter>
+            <Button variant="outline" disabled={isPending} onClick={() => changeOpen(false)}>
+              {t("settings.quietCancel")}
+            </Button>
+            <Button
+              disabled={isPending || (enabled && (!start || !end || start === end))}
+              onClick={async () => {
+                setFailed(false);
+                try {
+                  await updateAsync({ voice: { readAloud: { quietHours: enabled ? { start, end } : null } } });
+                  setOpen(false);
+                } catch {
+                  setFailed(true);
+                }
+              }}
+            >
+              {t("settings.quietSave")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </SettingRow>
   );
 }

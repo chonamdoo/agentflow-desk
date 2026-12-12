@@ -1,5 +1,5 @@
 import { capabilityState } from "@codeden/contracts";
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import {
   type Bot,
   ClipboardCheck,
@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import { RoleChat } from "@/components/orchestration/role-chat";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
-import { BotCharacter, Kbd } from "@/components/ui/design-system";
+import { BotCharacter, Button, Kbd, ProjectChooser } from "@/components/ui/design-system";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
@@ -64,28 +64,61 @@ export function SuggestionGrid({
 }
 
 function ProjectsStrip() {
-  const projects = useSnapshotData((s) => s.projects, []);
+  const projects = useSnapshotData((s) => s.projects, []).filter((p) => !p.archivedAt);
+  const sessions = useSnapshotData((s) => s.sessions, []);
   const setAddProject = useUiStore((s) => s.setAddProjectOpen);
+  const navigate = useNavigate();
   const { t } = useI18n();
+  const latest = new Map<string, number>();
+  for (const session of sessions) {
+    if (!session.projectId || session.archivedAt || session.role !== "agent") continue;
+    const time = Date.parse(session.updatedAt);
+    if (time > (latest.get(session.projectId) ?? 0)) latest.set(session.projectId, time);
+  }
+  const recent = projects
+    .filter((p) => !p.pinned && latest.has(p.id))
+    .sort((a, b) => (latest.get(b.id) ?? 0) - (latest.get(a.id) ?? 0));
+  const groups = [
+    { label: t("nav.pinned"), items: projects.filter((p) => p.pinned) },
+    { label: t("home.recent"), items: recent },
+  ];
   return (
-    <div className="relative mt-6 flex max-w-2xl flex-wrap items-center justify-center gap-2">
-      {projects.map((p) => (
-        <Link
-          key={p.id}
-          to="/projects/$projectId"
-          params={{ projectId: p.id }}
-          className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--s2,var(--secondary))] px-3 text-2xs font-medium text-foreground/85 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border))] transition-colors hover:bg-[var(--s3,var(--accent))] hover:text-foreground"
-        >
-          <ProjectTile project={p} /> {p.name}
-        </Link>
-      ))}
-      <button
-        type="button"
-        onClick={() => setAddProject(true)}
-        className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md,9px)] bg-[var(--s2,var(--secondary))] px-3 text-2xs font-semibold text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line-2,var(--border))] transition-colors hover:bg-[var(--s3,var(--accent))]"
-      >
-        <FolderPlus className="size-3.5 text-muted-foreground" /> {t("home.addProject")}
-      </button>
+    <div className="relative mt-6 w-full max-w-2xl space-y-2">
+      {groups.map(({ label, items }) =>
+        items.length ? (
+          <section key={label} aria-label={label} className="flex flex-wrap items-center gap-2">
+            <h3 className="text-xs font-medium text-muted-foreground">{label}</h3>
+            {items.slice(0, 4).map((p) => (
+              <Link
+                key={p.id}
+                to="/projects/$projectId"
+                params={{ projectId: p.id }}
+                title={p.name}
+                className="inline-flex min-h-9 min-w-0 max-w-full items-center gap-2 rounded-full bg-secondary px-3 text-xs hover:bg-accent pointer-coarse:min-h-11"
+              >
+                <ProjectTile project={p} />
+                <span className="truncate">{p.name}</span>
+              </Link>
+            ))}
+          </section>
+        ) : null,
+      )}
+      <div className="flex flex-wrap justify-center gap-2">
+        {projects.length > 0 && (
+          <ProjectChooser
+            projects={projects}
+            title={t("home.switchProject")}
+            onSelect={(projectId) => void navigate({ to: "/projects/$projectId", params: { projectId } })}
+          >
+            <Button type="button" variant="outline" className="pointer-coarse:min-h-11">
+              {t("home.switchProject")} · {projects.length}
+            </Button>
+          </ProjectChooser>
+        )}
+        <Button type="button" variant="outline" onClick={() => setAddProject(true)} className="pointer-coarse:min-h-11">
+          <FolderPlus className="size-4" /> {t("home.addProject")}
+        </Button>
+      </div>
     </div>
   );
 }
@@ -94,7 +127,7 @@ function OrchestratorEmpty({ draftKey }: { draftKey: string }) {
   const { t } = useI18n();
   const projects = useSnapshotData((s) => s.projects, []);
   const capabilities = useSnapshotData((s) => s.capabilities, undefined);
-  const hasProjects = projects.length > 0;
+  const hasProjects = projects.some((p) => !p.archivedAt);
   const githubSyncAvailable = capabilityState(capabilities, "github.sync").state === "available";
   const resolvedKeys = hasProjects
     ? [

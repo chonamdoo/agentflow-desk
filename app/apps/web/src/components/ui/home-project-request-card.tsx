@@ -2,6 +2,8 @@ import { AlertCircle, CheckCircle2, FolderKanban, Loader2, Send, X } from "lucid
 import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import type { HomeProjectCandidate } from "@/lib/api/feature-apis";
+import { useI18n } from "@/lib/i18n";
+import { ProjectChooser } from "./project-chooser";
 
 export interface HomeProjectTargetOption {
   id: string;
@@ -85,42 +87,46 @@ export function HomeProjectTargetPicker({
   disabled?: boolean;
   onSelect: (projectId: string | null) => void;
 }) {
-  if (projects.length === 0) return null;
-  const selected = selectedProjectId
-    ? (projects.find((p) => p.id === selectedProjectId) ?? null)
-    : null;
+  const { t } = useI18n();
+  if (projects.length === 0 && !selectedProjectId) return null;
+  const selected = projects.find((p) => p.id === selectedProjectId);
+  const label = selected?.name ?? t(selectedProjectId ? "newSession.notFoundTitle" : "home.all");
   return (
-    <div className="inline-flex items-center gap-1.5" data-testid="home-project-target-picker">
-      <label className="inline-flex items-center gap-1.5 rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2.5 py-0.5 text-2xs font-medium text-[var(--fg2,var(--foreground))]">
-        <FolderKanban className="size-3 shrink-0 text-[var(--fg3,var(--muted-foreground))]" />
-        <select
-          aria-label="프로젝트 대상 선택"
-          data-testid="home-project-target-select"
-          value={selected?.id ?? ""}
-          disabled={disabled}
-          onChange={(e) => onSelect(e.target.value || null)}
-          className="max-w-44 cursor-pointer bg-transparent text-2xs font-medium text-[var(--fg,var(--foreground))] outline-none disabled:cursor-not-allowed disabled:opacity-60"
-        >
-          <option value="">홈 전체</option>
-          {projects.map((project) => (
-            <option key={project.id} value={project.id}>
-              {project.name} · PM 직접 요청
-            </option>
-          ))}
-        </select>
-      </label>
-      {selected ? (
-        <button
+    <div className="inline-flex min-w-0 max-w-full items-center gap-1" data-testid="home-project-target-picker">
+      <ProjectChooser
+        projects={projects}
+        selectedId={selectedProjectId}
+        title={t("home.target")}
+        onSelect={onSelect}
+        onHome={() => onSelect(null)}
+      >
+        <Button
           type="button"
-          aria-label="프로젝트 지정 해제"
+          variant="outline"
+          size="sm"
+          aria-label={`${t("home.target")}: ${label}`}
+          data-testid="home-project-target-select"
+          disabled={disabled}
+          className="min-w-0 max-w-56 pointer-coarse:min-h-11"
+        >
+          <FolderKanban className="size-4 shrink-0" />
+          <span className="truncate">{label}</span>
+        </Button>
+      </ProjectChooser>
+      {selectedProjectId && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          aria-label={t("home.clearTarget")}
           data-testid="home-project-target-clear"
           disabled={disabled}
           onClick={() => onSelect(null)}
-          className="inline-flex size-5 items-center justify-center rounded-full text-[var(--fg3,var(--muted-foreground))] transition-colors hover:bg-[var(--s2,var(--accent))] hover:text-[var(--fg,var(--foreground))] disabled:opacity-50"
+          className="shrink-0 pointer-coarse:size-11"
         >
-          <X className="size-3" />
-        </button>
-      ) : null}
+          <X className="size-4" />
+        </Button>
+      )}
     </div>
   );
 }

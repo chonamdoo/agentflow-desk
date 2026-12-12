@@ -402,7 +402,7 @@ export function ProjectSourcePicker({
           </details>
         </div>
       ) : null}
-      <div className="flex items-center justify-end gap-3 pb-1">
+      <div className="flex flex-wrap items-center justify-end gap-3 pb-1">
         {pendingProjectId ? (
           <p role="status" className="text-sm text-muted-foreground">
             {t("addProject.waitingRefresh")}
@@ -437,7 +437,7 @@ export function AddProjectDialog() {
   const { t } = useI18n();
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <DialogContent className="sm:max-w-xl">
+      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>{t("addProject.title")}</DialogTitle>
           <DialogDescription>{t("addProject.description")}</DialogDescription>

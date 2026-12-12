@@ -1,5 +1,5 @@
 import type { Role, TranscriptSearchHit } from "@codeden/contracts";
-import { Link, useNavigate } from "@tanstack/react-router";
+import { Link, useNavigate, useRouter } from "@tanstack/react-router";
 import { Loader2, SearchX, TextSearch } from "lucide-react";
 import type * as React from "react";
 import { useEffect, useRef, useState } from "react";
@@ -73,6 +73,7 @@ function HitRow({ hit }: { hit: TranscriptSearchHit }) {
       to="/sessions/$sessionId"
       params={{ sessionId: hit.sessionId }}
       search={hitLinkSearch(hit)}
+      data-search-hit=""
       className="lrow block px-4 py-3.5 no-underline focus-visible:bg-[var(--s2,var(--accent))]/65 focus-visible:outline-none"
     >
       <div className="flex min-w-0 items-center gap-2 text-[12.5px]">
@@ -107,7 +108,7 @@ function HitRow({ hit }: { hit: TranscriptSearchHit }) {
 
 function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }) {
   const { t } = useI18n();
-  const { hits, query, error, searching, hasMore, loadingMore, loadMore } =
+  const { hits, query, error, paused, searching, hasMore, loadingMore, loadMore } =
     useTranscriptSearchPages(q, { ...filters, limit: PAGE });
   const [locationState, setLocationState] = useState<{ q: string; value: string }>({
     q,
@@ -142,10 +143,10 @@ function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }
       </EmptyState>
     );
   }
-  if (error) {
+  if (error || paused) {
     return (
       <EmptyState icon={<SearchX />} title={t("search.errorTitle")} className="py-16">
-        {error.message}
+        {error?.message ?? t("search.offline")}
       </EmptyState>
     );
   }
@@ -289,6 +290,30 @@ function Filters({
 export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearchFilters }) {
   const navigate = useNavigate();
   const { t } = useI18n();
+  const router = useRouter({ warn: false });
+  const back = () => {
+    if (router?.history?.canGoBack()) router.history.back();
+    else void navigate({ to: "/" });
+  };
+  const input = useRef<HTMLInputElement>(null);
+  const moveFocus = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.nativeEvent.isComposing || event.defaultPrevented) return;
+    const target = event.target;
+    if (!(target instanceof HTMLElement) || (target !== input.current && !target.hasAttribute("data-search-hit"))) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      if (target !== input.current) input.current?.focus();
+      else back();
+      return;
+    }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    const hits = event.currentTarget.querySelectorAll<HTMLAnchorElement>("[data-search-hit]");
+    if (!hits.length) return;
+    event.preventDefault();
+    const index = Array.prototype.indexOf.call(hits, target);
+    if (event.key === "ArrowUp" && index === 0) input.current?.focus();
+    else hits[index < 0 && event.key === "ArrowUp" ? hits.length - 1 : index + (event.key === "ArrowUp" ? -1 : 1)]?.focus();
+  };
   const [text, setText] = useState(q);
   const textRef = useRef(text);
   textRef.current = text;
@@ -308,12 +333,13 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
 
   return (
     <>
-      <PageHeader icon={<TextSearch />} title={t("search.title")} meta={t("search.meta")} />
-      <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin">
+      <PageHeader icon={<TextSearch />} title={t("search.title")} meta={t("search.meta")} onBack={back} />
+      <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin" onKeyDown={moveFocus}>
         <div className="mx-auto w-full max-w-3xl px-4 pt-5 pb-14 sm:px-6 sm:pt-6 sm:pb-14">
           <div className="relative mb-3.5">
             <TextSearch className="pointer-events-none absolute top-1/2 left-3.5 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input
+              ref={input}
               autoFocus
               type="search"
               value={text}
@@ -329,10 +355,14 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
           <Filters
             filters={filters}
             onChange={(next) =>
-              navigate({ to: "/search", search: toSearch(q, next), replace: true })
+              navigate({ to: "/search", search: toSearch(text.trim(), next), replace: true })
             }
           />
-          <Results q={q} filters={filters} />
+          {text.trim() === q.trim() ? (
+            <Results q={q} filters={filters} />
+          ) : (
+            <Skeleton className="h-16 w-full" />
+          )}
         </div>
       </div>
     </>

@@ -28,6 +28,7 @@ import { rowActive, rowBase, useIsActive } from "./nav-row";
 import { ProjectAutomations } from "./project-automations";
 import { type GroupPosition, useProjectMenu } from "./project-menu";
 import { RowMenu, RowMenuButton, useRowMenu } from "./row-menu";
+import { SessionRow } from "./session-row";
 
 const NON_ACTIONABLE_INBOX_KINDS = new Set(["message", "automation_result"]);
 const INITIAL_VISIBLE_TASKS = 5;
@@ -103,6 +104,10 @@ function parseTimestampMs(iso: string): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+type ProjectTask =
+  | (Extract<SidebarTaskItem, { kind: "session" }> & { session: Session })
+  | Extract<SidebarTaskItem, { kind: "card" }>;
+
 function buildChildTasks(
   projectId: string,
   agents: readonly Session[],
@@ -113,15 +118,16 @@ function buildChildTasks(
     run?: string | null;
     card_state: string;
   }>,
-): SidebarTaskItem[] {
+): ProjectTask[] {
   const attachedRuns = new Set<string>();
-  const items: SidebarTaskItem[] = [];
+  const items: ProjectTask[] = [];
 
   for (const session of agents) {
     if (session.af_run) attachedRuns.add(session.af_run);
     const title = session.title?.trim() || session.purpose;
     items.push({
       kind: "session",
+      session,
       id: session.id,
       sessionId: session.id,
       projectId,
@@ -247,7 +253,7 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
           title={task.tooltip}
           data-testid={`sidebar-project-task-${task.id}`}
           data-active={active ? "true" : undefined}
-          className="flex min-w-0 flex-1 items-center gap-2 outline-none"
+          className="flex min-w-0 flex-1 items-center gap-2 pr-6 outline-none touch:pr-9"
         >
           <StatusDot tone={task.tone} />
           <span className={cn("min-w-0 flex-1 truncate", settled && "text-sidebar-foreground/60")}>
@@ -400,6 +406,10 @@ export function ProjectGroup({
     (s) => s.role === "agent" && !s.archivedAt && !isSideChatSession(s),
   );
   const childTasks = buildChildTasks(project.id, agents, afCards);
+  const archivedCount = sessions.reduce(
+    (count, session) => count + (session.archivedAt && !isSideChatSession(session) ? 1 : 0),
+    0,
+  );
   const hasChildTasks = childTasks.length > 0;
   const hiddenTaskCount = Math.max(0, childTasks.length - INITIAL_VISIBLE_TASKS);
   const visibleTasks = showAllTasks ? childTasks : childTasks.slice(0, INITIAL_VISIBLE_TASKS);
@@ -567,9 +577,15 @@ export function ProjectGroup({
           data-testid={`sidebar-project-tasks-${project.id}`}
           className="mt-0.5 ml-3 flex flex-col gap-0.5 border-l border-line pl-2"
         >
-          {visibleTasks.map((task) => (
-            <ChildTaskRow key={task.id} task={task} />
-          ))}
+          {visibleTasks.map((task) =>
+            task.kind === "session" ? (
+              <SessionRow key={task.id} session={task.session}>
+                <ChildTaskRow task={task} />
+              </SessionRow>
+            ) : (
+              <ChildTaskRow key={task.id} task={task} />
+            ),
+          )}
           {hiddenTaskCount > 0 && (
             <button
               type="button"
@@ -581,6 +597,16 @@ export function ProjectGroup({
             </button>
           )}
         </div>
+      )}
+      {!collapsed && archivedCount > 0 && (
+        <Link
+          to="/projects/$projectId"
+          params={{ projectId: project.id }}
+          search={{ tab: "work", archived: true }}
+          className={cn(rowBase, "ml-3 px-2 text-xs text-muted-foreground")}
+        >
+          {t("project.archivedCount", { count: archivedCount })}
+        </Link>
       )}
       {automationsEnabled && <ProjectAutomations projectId={project.id} />}
       <ArchiveProjectDialog

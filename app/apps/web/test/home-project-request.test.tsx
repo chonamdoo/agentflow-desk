@@ -8,6 +8,7 @@ import {
 import { RoleChat, roleDraftKey } from "@/components/orchestration/role-chat";
 import {
   HomeProjectRequestCard,
+  HomeProjectTargetPicker,
   homeProjectAmbiguityMessage,
   parseHomeProjectDirective,
 } from "@/components/ui/design-system";
@@ -264,6 +265,29 @@ describe("Home project request directive and ambiguity labels", () => {
 });
 
 describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
+  it("reaches the last project, clears empty results and selects by Korean name", async () => {
+    const onSelect = vi.fn();
+    const lastName = `한글 ${"긴 프로젝트 이름 ".repeat(8)}마지막`;
+    const projects = Array.from({ length: 100 }, (_, index) => ({
+      id: `target-${index}`,
+      name: index === 99 ? lastName : `프로젝트 ${index}`,
+    }));
+    renderWithClient(
+      <HomeProjectTargetPicker projects={projects} selectedProjectId={null} onSelect={onSelect} />,
+      createMockClient(),
+    );
+    fireEvent.click(screen.getByTestId("home-project-target-select"));
+    const search = await screen.findByRole("searchbox");
+    fireEvent.keyDown(search, { key: "End" });
+    expect(document.activeElement).toBe(screen.getByTestId("project-choice-target-99"));
+    fireEvent.change(search, { target: { value: "일치하지않는입력" } });
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(screen.queryByText(lastName)).toBeNull();
+    fireEvent.change(search, { target: { value: "마지막".normalize("NFD") } });
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(onSelect.mock.calls).toEqual([["target-99"]]);
+  });
   it("guards candidate confirmation against rapid double-click", async () => {
     const deferred = Promise.withResolvers<void>();
     const onConfirm = vi.fn(() => deferred.promise);
@@ -360,8 +384,9 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
 
     renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
 
-    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
-    fireEvent.change(select, { target: { value: "p-storefront" } });
+    const select = await screen.findByTestId<HTMLButtonElement>("home-project-target-select");
+    fireEvent.click(select);
+    fireEvent.click(await screen.findByTestId("project-choice-p-storefront"));
 
     const box = screen.getByRole("textbox", { name: "Message" });
     fireEvent.change(box, { target: { value: "Ship checkout patch" } });
@@ -502,8 +527,9 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
 
     renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
 
-    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
-    fireEvent.change(select, { target: { value: "p-storefront" } });
+    const select = await screen.findByTestId<HTMLButtonElement>("home-project-target-select");
+    fireEvent.click(select);
+    fireEvent.click(await screen.findByTestId("project-choice-p-storefront"));
 
     const key = roleDraftKey("orchestrator", null);
     act(() => {
@@ -577,7 +603,7 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
 
     renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
 
-    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
+    const select = await screen.findByTestId<HTMLButtonElement>("home-project-target-select");
     const box = screen.getByRole("textbox", { name: "Message" });
     fireEvent.change(box, { target: { value: "/pm dup Card A request" } });
     fireEvent.keyDown(box, { key: "Enter" });
@@ -634,8 +660,9 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
       withRouter: true,
     });
 
-    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
-    fireEvent.change(select, { target: { value: "p-storefront" } });
+    const select = await screen.findByTestId<HTMLButtonElement>("home-project-target-select");
+    fireEvent.click(select);
+    fireEvent.click(await screen.findByTestId("project-choice-p-storefront"));
 
     const box = await screen.findByLabelText("Message");
     fireEvent.change(box, { target: { value: "Run release check" } });

@@ -51,6 +51,7 @@ export function AddAccountDialog({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     const trimmedLabel = label.trim();
     if (!trimmedLabel) {
       toast.error("계정 이름을 입력하세요.");
@@ -84,9 +85,19 @@ export function AddAccountDialog({
     }
   };
 
+  const close = () => {
+    if (busy) return;
+    setApiKey("");
+    setEndpointUrl("");
+    setLabel("");
+    onOpenChange(false);
+  };
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md" data-testid="add-account-dialog">
+    <Dialog open={open} onOpenChange={(next) => {
+      if (!next) close();
+    }}>
+      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-md" data-testid="add-account-dialog">
         <DialogHeader>
           <DialogTitle>프로바이더 계정 추가</DialogTitle>
           <DialogDescription>
@@ -108,6 +119,8 @@ export function AddAccountDialog({
               onChange={(e) => {
                 const next = e.target.value as ProviderKind;
                 setProviderKind(next);
+                setApiKey("");
+                setEndpointUrl("");
                 if (next === "ollama" || next === "lmstudio") {
                   setAuthMode("local_none");
                 } else if (next === "openai_compat") {
@@ -140,7 +153,10 @@ export function AddAccountDialog({
               <select
                 aria-label="인증 방식"
                 value={authMode}
-                onChange={(e) => setAuthMode(e.target.value as AccountAuthMode)}
+                onChange={(e) => {
+                  setApiKey("");
+                  setAuthMode(e.target.value as AccountAuthMode);
+                }}
                 className="h-9 w-full rounded-md border border-border bg-background px-2.5 text-sm text-foreground"
               >
                 <option value="subscription_cli" disabled={hostKind === "cloud_vm"}>
@@ -175,7 +191,7 @@ export function AddAccountDialog({
             </label>
           )}
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+            <Button type="button" variant="outline" disabled={busy} onClick={close}>
               취소
             </Button>
             <Button type="submit" disabled={busy}>

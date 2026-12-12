@@ -6,7 +6,9 @@ import { defineConfig, devices } from "@playwright/test";
  */
 export default defineConfig({
   testDir: "./e2e",
-  testMatch: process.env.AF_SEAM_BIN ? ["**/*.spec.ts", "**/af-c13-real.seam.ts"] : "**/*.spec.ts",
+  testMatch: process.env.AF_SEAM_BIN
+    ? ["**/*.spec.ts", "**/af-c13-real.seam.ts", "**/desk-navigation.seam.ts"]
+    : "**/*.spec.ts",
   globalSetup: "./e2e/support/global-setup.ts",
   fullyParallel: false,
   workers: 1,

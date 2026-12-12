@@ -86,6 +86,13 @@ export function SortableProjectGroup({
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
   const ids = projects.map((p) => p.id);
+  const byProject = new Map<string, Session[]>();
+  for (const session of sessions) {
+    if (!session.projectId) continue;
+    const group = byProject.get(session.projectId);
+    if (group) group.push(session);
+    else byProject.set(session.projectId, [session]);
+  }
   const name = (id: UniqueIdentifier) => projects.find((p) => p.id === id)?.name ?? "project";
   const place = (id: UniqueIdentifier) =>
     `position ${ids.indexOf(String(id)) + 1} of ${ids.length} in ${label}`;
@@ -118,7 +125,7 @@ export function SortableProjectGroup({
           <SortableProject
             key={project.id}
             project={project}
-            sessions={sessions.filter((s) => s.projectId === project.id)}
+            sessions={byProject.get(project.id) ?? []}
             position={{ index, count: projects.length }}
             fixedOrder={fixedOrder}
           />

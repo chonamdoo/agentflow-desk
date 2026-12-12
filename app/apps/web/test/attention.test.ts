@@ -83,6 +83,22 @@ describe("blocking items", () => {
 });
 
 describe("attention chime", () => {
+  it("mutes overnight chimes but preserves the toast and resumes at the end boundary", () => {
+    const snap = snapshot(10, [], { sound: true, toasts: true });
+    snap.settings.voice.readAloud.quietHours = { start: "22:00", end: "07:00" };
+    const effects = fakeEffects();
+    let now = new Date(2026, 2, 2, 22).getTime();
+    const attention = createAttention(effects, { now: () => now });
+    attention.sync(snap, true);
+    attention.onEvent(created(11, inboxItem("night", "approval")), snap);
+    now = new Date(2026, 2, 3, 6, 59).getTime();
+    attention.onEvent(created(12, inboxItem("dawn", "question")), snap);
+    expect(effects.chime).not.toHaveBeenCalled();
+    expect(effects.showToast).toHaveBeenCalledTimes(2);
+    now = new Date(2026, 2, 3, 7).getTime();
+    attention.onEvent(created(13, inboxItem("morning", "approval")), snap);
+    expect(effects.chime).toHaveBeenCalledTimes(1);
+  });
   it("plays for approvals and questions, never for informational items", () => {
     const h = harness();
     for (const kind of [

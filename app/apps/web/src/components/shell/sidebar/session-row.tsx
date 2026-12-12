@@ -1,5 +1,5 @@
 import type { Session } from "@codeden/contracts";
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { IssueBadge, PrBadge } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { ageShort, statusTone } from "@/lib/format";
@@ -52,7 +52,7 @@ function RenameField({
  * A session in a project group. Right-click, the ⋯ button (on hover or focus) or Shift+F10
  * open its menu; the ⋯ takes the age's place while it shows.
  */
-export function SessionRow({ session }: { session: Session }) {
+export function SessionRow({ session, children }: { session: Session; children?: ReactNode }) {
   const actions = useSessionActions(session);
   const menu = useRowMenu();
   const [renaming, setRenaming] = useState(false);
@@ -78,7 +78,7 @@ export function SessionRow({ session }: { session: Session }) {
               }}
             />
           </div>
-        ) : (
+        ) : children ?? (
           <NavRow
             href={`/sessions/${session.id}`}
             link={{ to: "/sessions/$sessionId", params: { sessionId: session.id } }}
@@ -111,7 +111,10 @@ export function SessionRow({ session }: { session: Session }) {
             menu={menu}
             entries={entries}
             label={`${title} actions`}
-            className="absolute top-1/2 right-1 size-6 -translate-y-1/2 opacity-0 transition-opacity group-focus-within/session:opacity-100 group-hover/session:opacity-100 data-[state=open]:opacity-100 touch:size-9 touch:opacity-100"
+            className={cn(
+              "absolute top-1/2 size-6 -translate-y-1/2 opacity-0 transition-opacity group-focus-within/session:opacity-100 group-hover/session:opacity-100 data-[state=open]:opacity-100 touch:size-9 touch:opacity-100",
+              children ? "right-7" : "right-1",
+            )}
           />
         )}
       </div>

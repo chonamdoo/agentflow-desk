@@ -66,6 +66,7 @@ export function useStartDraft(projectId: string, resolved: ResolvedDraft, workKe
   } | null>(null);
   /** The input the conflict's decision started with: the session's first message. */
   const decidedInput = useRef<UserInputInit | undefined>(undefined);
+  const submitting = useRef(false);
 
   /** The draft is now a session: forget it and show the session with its first message. */
   const becomeSession = (sessionId: string, input: UserInputInit | undefined, replace: boolean) => {
@@ -126,6 +127,9 @@ export function useStartDraft(projectId: string, resolved: ResolvedDraft, workKe
       }
     },
     onError: (e) => toast.error("Couldn't start the session", { description: e.message }),
+    onSettled: () => {
+      submitting.current = false;
+    },
   });
 
   /**
@@ -190,7 +194,9 @@ export function useStartDraft(projectId: string, resolved: ResolvedDraft, workKe
 
   return {
     send: (input: UserInputInit) => {
-      if (!start.isPending) start.mutate(input);
+      if (submitting.current || start.isPending) return;
+      submitting.current = true;
+      start.mutate(input);
     },
     sending: start.isPending,
     conflict: shown,

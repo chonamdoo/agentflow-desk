@@ -27,6 +27,7 @@ import type { BotApiSummaryRow } from "@/components/bots/bots-api";
 import { Hotkey, SectionLabel } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
 import { DsContextMenu, type DsContextMenuEntry } from "@/components/ui/context-menu";
+import { ProjectChooser } from "@/components/ui/project-chooser";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { isMockMode, serverOrigin, useClient } from "@/lib/api";
@@ -291,7 +292,7 @@ export function Sidebar({
     data?.inbox.filter((i) => i.status === "open" && !NON_ACTIONABLE_INBOX_KINDS.has(i.kind)) ?? [];
   const totalConfirmCount = actionableInbox.length + (botsQuery.data?.pendingApprovals ?? 0);
   const fixedOrder = Boolean(data?.af?.projects.length);
-  const projects = data?.projects ?? [];
+  const projects = data?.projects.filter((p) => !p.archivedAt) ?? [];
   const { pinned, others } = fixedOrder ? { pinned: [], others: projects } : splitPinned(projects);
   const bots = botsQuery.data?.bots ?? [];
   const rooms = botsQuery.data?.rooms ?? [];
@@ -378,6 +379,24 @@ export function Sidebar({
         className="mt-2 min-h-0 flex-1 [&_[data-slot=scroll-area-viewport]]:scroll-pb-10 [&_[data-slot=scroll-area-viewport]>div]:block!"
       >
         <div className="flex min-w-0 flex-col gap-3 px-3 pb-10">
+          {projects.length > 0 && (
+            <ProjectChooser
+              projects={projects}
+              title={t("home.switchProject")}
+              onSelect={(projectId) => void navigate({ to: "/projects/$projectId", params: { projectId } })}
+            >
+              <Button
+                type="button"
+                variant="outline"
+                className="w-full justify-start pointer-coarse:min-h-11"
+                data-testid="sidebar-switch-project"
+              >
+                <Search className="size-4" />
+                {t("home.switchProject")}
+                <span className="ml-auto font-mono text-xs">{projects.length}</span>
+              </Button>
+            </ProjectChooser>
+          )}
           {pinned.length > 0 && (
             <section aria-label={t("nav.pinnedProjects")} className="flex flex-col gap-0.5">
               <div className="flex h-7 items-center gap-1.5 pt-1 pl-2">

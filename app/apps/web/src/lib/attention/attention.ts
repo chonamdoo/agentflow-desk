@@ -1,4 +1,5 @@
 import type { EventEnvelope, InboxItem, Snapshot } from "@codeden/contracts";
+import { inQuietHours } from "@/lib/voice/speech-text";
 import { isOpenBlocking } from "./blocking";
 import { CHIME_DEBOUNCE_MS, createChimeDebouncer } from "./chime";
 import type { TitleState } from "./title";
@@ -78,7 +79,10 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
       seen.add(item.id);
       if (!isOpenBlocking(item)) return;
       const notifications = snapshot.settings.notifications;
-      if (notifications.sound) requestChime();
+      const quiet = snapshot.settings.voice.readAloud.quietHours;
+      if (notifications.sound && (!quiet || !inQuietHours(quiet, new Date(opts.now?.() ?? Date.now())))) {
+        requestChime();
+      }
       if (!notifications.toasts) return;
       const offerNotifications = offerItemId === null && effects.canOfferNotifications();
       if (offerNotifications) offerItemId = item.id;

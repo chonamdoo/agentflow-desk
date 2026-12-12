@@ -182,6 +182,14 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       ) {
         void queryClient.invalidateQueries({ queryKey: ["commands", env.payload.session.id] });
       }
+      if (
+        env.type === "project.archived" ||
+        (env.type === "session.updated" &&
+          (prevSession?.archivedAt !== env.payload.session.archivedAt ||
+            prevSession?.projectId !== env.payload.session.projectId))
+      ) {
+        void queryClient.invalidateQueries({ queryKey: ["search", "transcripts"] });
+      }
       syncSessionQueries(queryClient, env, prevSession);
       invalidateWorkbench(queryClient, env);
       invalidateAutomations(queryClient, env);

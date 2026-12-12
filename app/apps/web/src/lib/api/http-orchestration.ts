@@ -233,7 +233,7 @@ export function httpSessionConflictApi(http: Fetcher): SessionAndConflictApi {
     archiveSession: (id, opts) =>
       http.post(`/sessions/${enc(id)}/archive`, opts ?? {}, (v) => ArchiveSessionResponse.parse(v)),
     unarchiveSession: (id) =>
-      http.post(`/sessions/${enc(id)}/unarchive`, {}, (v) => Session.parse(v)),
+      http.post(`/sessions/${enc(id)}/unarchive`, {}, (v) => ArchiveSessionResponse.parse(v).session),
     listConflicts: (q = {}) =>
       http.get(`/conflicts${qs(q)}`, (v) => ConflictRecord.array().parse(v)),
     resolveConflict: (id, request) =>

@@ -126,6 +126,20 @@ describe("Settings language selector and persistence", () => {
     expect(updateSettings).toHaveBeenCalledWith({ appearance: { language: "en" } });
   });
 
+  it("finds the bot profile by color and restores grouped settings on Escape", async () => {
+    act(() => useLocaleStore.getState().setLanguage("ko"));
+    renderWithClient(<SettingsPage section="general" />, createMockClient(), { withRouter: true });
+    const search = await screen.findByTestId("settings-search");
+    const rail = screen.getByTestId("settings-rail");
+    fireEvent.change(search, { target: { value: "색상".normalize("NFD") } });
+    const result = within(rail).getByRole("link");
+    expect(result.getAttribute("href")).toContain("/bots");
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(within(rail).getByText("일반")).toBeTruthy();
+    expect(within(rail).getByText("알림")).toBeTruthy();
+    expect(within(rail).getByText("네트워크 접근")).toBeTruthy();
+  });
+
   it("translates SettingsPage navigation and section header when set to Korean", async () => {
     act(() => useLocaleStore.getState().setLanguage("ko"));
     renderWithClient(<SettingsPage section="general" />, createMockClient(), { withRouter: true });

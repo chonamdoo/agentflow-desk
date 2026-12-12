@@ -95,7 +95,7 @@ function Row({
       <span className="flex size-4 items-center justify-center text-muted-foreground [&_svg]:size-4">
         {icon}
       </span>
-      <span className="min-w-0 truncate font-medium">{label}</span>
+      <span className="min-w-0 font-medium [overflow-wrap:anywhere]">{label}</span>
       {hint && <span className="min-w-0 truncate text-xs text-muted-foreground">{hint}</span>}
       {badge && (
         <span className="shrink-0 rounded-full border border-border bg-[var(--s2,var(--muted))] px-1.5 py-px font-mono text-3xs text-muted-foreground">
@@ -199,7 +199,10 @@ export function CommandPalette() {
   const { update } = useSettings();
   // The session page that's open, if any: "Make an automation from this session…" and "Fork this
   // session" act on it.
-  const { sessionId } = useParams({ strict: false }) as { sessionId?: string };
+  const { sessionId, projectId } = useParams({ strict: false }) as {
+    sessionId?: string;
+    projectId?: string;
+  };
   const current = sessionId ? data?.sessions.find((s) => s.id === sessionId) : undefined;
   const automationSource = current && canMakeAutomation(current) ? current : undefined;
 
@@ -212,7 +215,11 @@ export function CommandPalette() {
     setLanguage(next);
     update({ appearance: { language: next } });
   };
-  const projectName = (id: string | null) => data?.projects.find((p) => p.id === id)?.name;
+  const projects = data?.projects.filter((p) => !p.archivedAt) ?? [];
+  const names = new Map(data?.projects.map((p) => [p.id, p.name]));
+  const projectName = (id: string | null) => (id ? names.get(id) : undefined);
+  const contextId = current?.projectId ?? projectId;
+  const targets = contextId ? projects.filter((p) => p.id === contextId) : projects;
   const oldestWaiting = data?.inbox
     .filter((item) => item.status === "open")
     .slice()
@@ -286,18 +293,19 @@ export function CommandPalette() {
               value="search transcripts find messages commands"
               onSelect={run(() => navigate({ to: "/search" }))}
             />
-            {data?.projects.map((p) => (
+            {projects.map((p) => (
               <Row
                 key={p.id}
                 icon={<ProjectTile project={p} />}
                 label={p.name}
-                hint={t("palette.projectHome")}
+                value={`${p.name} ${p.id}`}
+                hint={`${t("palette.projectHome")} · ${p.id}`}
                 onSelect={run(() =>
                   navigate({ to: "/projects/$projectId", params: { projectId: p.id } }),
                 )}
               />
             ))}
-            {data?.projects
+            {projects
               .filter((p) => isFactoryMode(p.autonomyMode))
               .map((p) => (
                 <Row
@@ -321,7 +329,7 @@ export function CommandPalette() {
               .map((s) => (
                 <Row
                   key={s.id}
-                  value={`${s.title ?? s.purpose} ${s.workKey} ${projectName(s.projectId) ?? ""}${s.archivedAt ? " archived" : ""}`}
+                  value={`${s.title ?? s.purpose} ${s.workKey} ${projectName(s.projectId) ?? ""}${s.archivedAt ? " archived" : ""} ${s.id}`}
                   icon={<StatusDot status={s.status} />}
                   label={s.title ?? s.purpose}
                   hint={projectName(s.projectId)}
@@ -354,18 +362,18 @@ export function CommandPalette() {
                 )}
               />
             )}
-            <Row
-              icon={<MessageSquarePlus />}
-              label={t("palette.newSession")}
-              onSelect={run(
-                () =>
-                  data?.projects[0] &&
-                  navigate({
-                    to: "/projects/$projectId/new",
-                    params: { projectId: data.projects[0].id },
-                  }),
-              )}
-            />
+            {targets.map((target) => (
+              <Row
+                key={target.id}
+                icon={<MessageSquarePlus />}
+                label={t("palette.newSession")}
+                hint={`${target.name} · ${target.id}`}
+                value={`${t("palette.newSession")} ${target.name} ${target.id}`}
+                onSelect={run(() =>
+                  navigate({ to: "/projects/$projectId/new", params: { projectId: target.id } }),
+                )}
+              />
+            ))}
             <Row
               icon={<Square className="fill-current text-[var(--failed,var(--status-failed))]" />}
               label={t("palette.globalEstop")}

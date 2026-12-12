@@ -47,23 +47,21 @@ test("archive a session from its right-click menu, find it under archived, unarc
   const title = `Archive me from the sidebar ${Date.now()}`;
   const started = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
     projectId: project,
-    provider: "fake",
+    provider: "codex",
+    role: "agent",
     purpose: title,
     workKey: `task:e2e-archive-${Date.now()}`,
   });
   expect(started.status).toBe("started");
   const before = await archivedCount(page, project);
 
-  await page.evaluate((id) => {
-    const state = { expandedProjects: { [id]: true } };
-    localStorage.setItem("codeden.layout", JSON.stringify({ state, version: 0 }));
-  }, project);
+  await api(page, "PATCH", "/settings", { appearance: { language: "en" } });
   await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project}`);
 
   const sidebar = page.locator("aside").first();
   const group = sidebar.locator(`[data-project-id="${project}"]`);
   const row = group.locator(`[data-session-id="${started.sessionId}"]`);
-  const archivedRow = group.getByRole("link", { name: `${before + 1} archived` });
+  const archivedRow = group.getByRole("link", { name: `Archived · ${before + 1}` });
 
   await test.step("right-click the session and archive it", async () => {
     await expect(row).toBeVisible();
@@ -82,10 +80,8 @@ test("archive a session from its right-click menu, find it under archived, unarc
     await expect(archivedRow).toBeVisible();
     await archivedRow.click();
     await expect(page).toHaveURL(/archived=true/);
-    await expect(page.getByRole("tab", { name: /^Archived · / })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
+    await expect(page.getByTestId("project-open-archive")).toBeVisible();
+    await expect(page.getByTestId("af-action-new-task")).toHaveCount(0);
     await expect(page.locator("main").getByText(title)).toBeVisible();
   });
 

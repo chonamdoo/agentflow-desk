@@ -146,7 +146,7 @@ export function VisionPage({ projectId }: { projectId: string }) {
   const client = useClient();
   const queryClient = useQueryClient();
   const project = useProject(projectId);
-  const { data } = useVision(projectId);
+  const { data, isError, refetch } = useVision(projectId);
   const [draft, setDraft] = useState<string | null>(null);
   const [review, setReview] = useState(false);
   const saved = data?.contents.replace(/\r\n/g, "\n");
@@ -196,7 +196,13 @@ export function VisionPage({ projectId }: { projectId: string }) {
           </div>
         </div>
       )}
-      <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[minmax(0,1fr)_360px]">
+      {isError && (
+        <div role="alert" className="flex flex-wrap items-center gap-3 px-4 py-2 text-sm">
+          Could not load the project vision.
+          <Button size="sm" variant="outline" onClick={() => void refetch()}>Retry</Button>
+        </div>
+      )}
+      <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto max-lg:grid-rows-[minmax(18rem,55dvh)_auto] lg:grid-cols-[minmax(0,1fr)_360px]">
         <div className="flex min-h-0 min-w-0 flex-col p-4 sm:p-5">
           <div
             className="card flex min-h-0 flex-1 flex-col overflow-hidden"
@@ -210,15 +216,15 @@ export function VisionPage({ projectId }: { projectId: string }) {
                     <AlertTriangle className="size-3" aria-hidden />
                     {exists ? "Unsaved changes" : "Template draft"}
                   </span>
-                ) : (
+                ) : data && !isError ? (
                   <span className="badge" style={DONE_TONE}>
                     <Check className="size-3" aria-hidden /> Saved
                   </span>
-                )}
+                ) : null}
               </span>
             </div>
             <div className="in min-h-0 flex-1 rounded-none p-0 shadow-none">
-              {draft === null ? (
+              {draft === null && isError ? null : draft === null ? (
                 <div className="space-y-2 p-6">
                   <Skeleton className="h-5 w-1/3" />
                   <Skeleton className="h-40" />

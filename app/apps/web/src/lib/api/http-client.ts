@@ -55,6 +55,8 @@ import {
   StartSessionResponse,
   StartSideChatResponse,
   ToolOutputResponse,
+  searchTerms,
+  TranscriptSearchHit,
   TranscriptSearchResponse,
   UpdateStatus,
 } from "@codeden/contracts";
@@ -68,6 +70,7 @@ import {
   parseSetupStatus,
 } from "@/lib/setup-compat";
 import { httpAutomationsApi } from "./automations-api";
+import { snippet } from "./transcript-snippet";
 import type { BotRouteStepRecord, CodeDenClient, SendMode } from "./client";
 import { httpFactoryApi } from "./factory-api";
 import { ApiRequestError, createFetcher } from "./http";
@@ -146,6 +149,23 @@ function readStartReceipt(result: AfOperationResult) {
  * Real client: fetch + WebSocket against the CodeDen server's `/api`, `/ws` and `/ws/pty`.
  * Request and response shapes come from `@codeden/contracts`; responses are validated.
  */
+const transcriptPage = TranscriptSearchResponse.extend({
+  hits: TranscriptSearchHit.omit({ ts: true }).extend({
+    snippet: z.string(),
+    createdAt: TranscriptSearchHit.shape.ts,
+  }).array(),
+}).transform(({ hits, ...page }) => {
+  const terms = searchTerms(page.query);
+  return {
+    ...page,
+    hits: hits.map(({ snippet: text, createdAt, ...hit }) => ({
+      ...hit,
+      snippet: snippet(text, terms),
+      ts: createdAt,
+    })),
+  };
+});
+
 export function createHttpClient(origin: string, opts: HttpClientOptions = {}): CodeDenClient {
   const http = createFetcher(origin, opts.onUnauthorized ?? (() => {}));
   const { get, post, call } = http;
@@ -249,7 +269,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       if (includeArchived === false) params.set("includeArchived", "false");
       if (cursor) params.set("cursor", cursor);
       if (limit) params.set("limit", String(limit));
-      return get(`/search/transcripts?${params}`, (v) => TranscriptSearchResponse.parse(v));
+      return get(`/search/transcripts?${params}`, (v) => transcriptPage.parse(v));
     },
 
     ...httpSessionConflictApi(http),

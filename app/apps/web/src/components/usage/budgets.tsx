@@ -100,11 +100,16 @@ export function BudgetsPanel() {
         ? "…"
         : (projects.find((p) => p.id === id)?.name ?? "Deleted project");
 
-  const persist = (next: UsageSettings, message: string) =>
+  const persist = (next: UsageSettings, message: string, onSaved?: () => void) => {
+    if (save.isPending) return;
     save.mutate(next, {
-      onSuccess: () => toast.success(message),
+      onSuccess: () => {
+        onSaved?.();
+        toast.success(message);
+      },
       onError: (e) => toast.error(e.message),
     });
+  };
 
   const add = () => {
     if (!current) return;
@@ -120,14 +125,13 @@ export function BudgetsPanel() {
       warnAtPercent,
       enabled: true,
     };
-    persist({ ...current, budgets: [...current.budgets, budget] }, "Budget added");
-    setAdding(false);
+    persist({ ...current, budgets: [...current.budgets, budget] }, "Budget added", () => setAdding(false));
   };
 
   const list = budgets.data?.budgets ?? [];
   return (
     <div className="card p-5" data-testid="budgets-panel">
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <BellRing className="size-4 text-fg4" />
         <h3 className="text-2xs font-semibold text-fg">Budgets and alerts</h3>
         {!adding && (
@@ -162,18 +166,20 @@ export function BudgetsPanel() {
         ))}
       </div>
       {adding && (
-        <div className="mt-3 grid grid-cols-2 gap-2 border-t border-line pt-3 text-xs md:grid-cols-[1.4fr_1fr_1fr_1fr_auto]">
+        <fieldset disabled={save.isPending} className="mt-3 grid min-w-0 grid-cols-2 gap-2 border-t border-line pt-3 text-xs xl:grid-cols-[1.4fr_1fr_1fr_1fr_auto]">
           <Select value={projectId} onValueChange={setProjectId}>
             <SelectTrigger size="sm" aria-label="Scope" className="w-full">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="all">All projects</SelectItem>
-              {projects?.map((p) => (
-                <SelectItem key={p.id} value={p.id}>
-                  {p.name}
-                </SelectItem>
-              ))}
+              {projects?.map((p) =>
+                p.archivedAt ? null : (
+                  <SelectItem key={p.id} value={p.id}>
+                    {p.name}
+                  </SelectItem>
+                ),
+              )}
             </SelectContent>
           </Select>
           <Select value={period} onValueChange={(v) => setPeriod(v as UsageBudget["period"])}>
@@ -203,15 +209,19 @@ export function BudgetsPanel() {
             onChange={setWarn}
             placeholder="Alert %"
           />
-          <div className="col-span-2 flex justify-end gap-1 md:col-span-1">
+          <div className="col-span-2 flex flex-wrap justify-end gap-1 xl:col-span-1">
             <Button size="sm" variant="ghost" onClick={() => setAdding(false)}>
               Cancel
             </Button>
-            <Button size="sm" onClick={add} disabled={save.isPending}>
+            <Button
+              size="sm"
+              onClick={add}
+              disabled={save.isPending || (projectId !== "all" && !projects?.some((p) => p.id === projectId && !p.archivedAt))}
+            >
               Save
             </Button>
           </div>
-        </div>
+        </fieldset>
       )}
       <p className="mt-3 text-2xs text-fg3">
         Crossing the alert level or the limit puts an item in your inbox and sends a notification.

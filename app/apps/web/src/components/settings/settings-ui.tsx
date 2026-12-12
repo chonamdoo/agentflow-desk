@@ -76,14 +76,14 @@ export function SettingRow({
     <div
       className={cn(
         "gap-5 px-[17px] py-3.5",
-        stacked ? "space-y-3" : "flex items-center justify-between",
+        stacked ? "space-y-3" : "flex flex-wrap items-center justify-between",
       )}
     >
-      <div className="min-w-0">
+      <div className={cn("min-w-0 [overflow-wrap:anywhere]", !stacked && "flex-[1_1_14rem]")}>
         <div className="t-ui font-medium text-foreground">{label}</div>
         {help && <div className="t-2xs ink3 mt-1 max-w-[68ch] leading-relaxed">{help}</div>}
       </div>
-      <div className={cn(!stacked && "shrink-0")}>{children}</div>
+      <div className="min-w-0 max-w-full">{children}</div>
     </div>
   );
 }

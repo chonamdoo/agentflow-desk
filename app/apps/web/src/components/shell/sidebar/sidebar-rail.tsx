@@ -1,6 +1,7 @@
-import { Link } from "@tanstack/react-router";
-import { Activity, CheckCircle2, Cpu, Home, PanelLeftOpen, Search } from "lucide-react";
+import { Link, useNavigate } from "@tanstack/react-router";
+import { Activity, CheckCircle2, Cpu, FolderSearch, Home, PanelLeftOpen, Search } from "lucide-react";
 import { Fragment, type ReactNode } from "react";
+import { ProjectChooser } from "@/components/ui/project-chooser";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useI18n } from "@/lib/i18n";
 import { useSnapshot } from "@/lib/queries";
@@ -45,6 +46,14 @@ function RailItem({
 export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
   const { data } = useSnapshot();
   const { t } = useI18n();
+  const navigate = useNavigate();
+  const projects = data?.projects.filter((p) => !p.archivedAt) ?? [];
+  const waitingProjects = new Set<string>();
+  for (const session of data?.sessions ?? []) {
+    if (session.projectId && !session.archivedAt && session.status === "waiting") {
+      waitingProjects.add(session.projectId);
+    }
+  }
   const toggleLayout = useLayoutStore((s) => s.toggleSidebar);
   const toggleSidebar = onExpand ?? toggleLayout;
   const openPalette = useUiStore((s) => s.setPaletteOpen);
@@ -106,9 +115,22 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
       </div>
       <div className="my-3 h-px w-6 bg-sidebar-border" />
       <div className="flex min-h-0 flex-1 flex-col items-center gap-1 overflow-y-auto pb-8 scroll-pb-8 scroll-thin">
-        {data?.projects.map((p, i) => {
-          const waiting = data.sessions.some((s) => s.projectId === p.id && s.status === "waiting");
-          const endsPinned = p.pinned && data.projects[i + 1]?.pinned === false;
+        {projects.length > 0 && (
+          <RailItem label={t("home.switchProject")}>
+            <ProjectChooser
+              projects={projects}
+              title={t("home.switchProject")}
+              onSelect={(projectId) => void navigate({ to: "/projects/$projectId", params: { projectId } })}
+            >
+              <button type="button" aria-label={t("home.switchProject")} data-testid="rail-switch-project">
+                <FolderSearch className="size-4" />
+              </button>
+            </ProjectChooser>
+          </RailItem>
+        )}
+        {projects.map((p, i) => {
+          const waiting = waitingProjects.has(p.id);
+          const endsPinned = p.pinned && projects[i + 1]?.pinned === false;
           return (
             <Fragment key={p.id}>
               <RailItem label={p.pinned ? t("nav.railPinned", { name: p.name }) : p.name}>

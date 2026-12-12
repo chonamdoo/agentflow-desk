@@ -188,6 +188,16 @@ describe("usage formatting", () => {
 });
 
 describe("usage components", () => {
+  it("distinguishes an unpriced turn from a known zero charge", () => {
+    const totals = { ...report.totals, costUsd: 0, estimatedCostUsd: 0, turns: 1 };
+    const unknown = renderWithClient(
+      <UsageTotals report={{ ...report, totals: { ...totals, unpricedTurns: 1 } }} />,
+    );
+    expect(screen.getByTestId("usage-total").textContent).toBe("—");
+    unknown.unmount();
+    renderWithClient(<UsageTotals report={{ ...report, totals: { ...totals, unpricedTurns: 0 } }} />);
+    expect(screen.getByTestId("usage-total").textContent).toBe("$0.00");
+  });
   it("labels subscription costs as API-equivalent and marks estimates", () => {
     renderWithClient(<UsageTotals report={report} />);
     expect(screen.getByText("API-equivalent cost")).toBeTruthy();
