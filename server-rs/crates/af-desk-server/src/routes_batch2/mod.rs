@@ -17,12 +17,14 @@ use af_desk_db::DeskDb;
 use af_desk_db::write::{new_uuid, now_iso};
 use bytes::Bytes;
 use chrono::{DateTime, SecondsFormat, Utc};
+use futures_util::{Stream, StreamExt};
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::capability::ProbeCtx;
@@ -59,6 +61,8 @@ struct PairCodeGrant {
 
 struct MobileSessionRecord {
     token_digest: [u8; 32],
+    ws_tickets: HashMap<String, Instant>,
+    active: watch::Sender<bool>,
     label: String,
     scope: String,
     bound_host: String,
@@ -66,6 +70,50 @@ struct MobileSessionRecord {
     allowed_project_ids: Vec<String>,
     allowed_platforms: Vec<String>,
     expires_at: Instant,
+}
+
+impl Drop for MobileSessionRecord {
+    fn drop(&mut self) {
+        self.active.send_replace(false);
+    }
+}
+
+impl MobileSessionRecord {
+    fn subscribe(&self) -> MobileSubscription {
+        MobileSubscription {
+            active: self.active.subscribe(),
+            expires_at: self.expires_at,
+        }
+    }
+}
+
+pub(crate) struct MobileSubscription {
+    active: watch::Receiver<bool>,
+    expires_at: Instant,
+}
+
+impl MobileSubscription {
+    pub(crate) fn is_active(&self) -> bool {
+        *self.active.borrow() && self.expires_at > Instant::now()
+    }
+
+    pub(crate) fn guard<S: Stream + Unpin>(self, mut stream: S) -> impl Stream<Item = S::Item> {
+        let mut revoked = self.active.clone();
+        let deadline = tokio::time::Instant::from_std(self.expires_at);
+        futures_util::stream::poll_fn(move |cx| {
+            let active = self.active.borrow();
+            if !*active || self.expires_at <= Instant::now() {
+                return std::task::Poll::Ready(None);
+            }
+            stream.poll_next_unpin(cx)
+        })
+        .take_until(async move {
+            tokio::select! {
+                _ = revoked.changed() => {}
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -305,6 +353,45 @@ impl Batch2State {
         };
         map.retain(|_, exp| *exp > now);
         map.remove(ticket).is_some()
+    }
+
+    fn with_mobile_session<T>(
+        &self,
+        token: &str,
+        f: impl FnOnce(&mut MobileSessionRecord) -> T,
+    ) -> Option<T> {
+        let digest = sha256_digest(token.trim().as_bytes());
+        let mut sessions = self.mobile_sessions.lock().ok()?;
+        let now = Instant::now();
+        let session = sessions.values_mut().find(|s| {
+            s.expires_at > now
+                && is_valid_mobile_scope(&s.scope)
+                && bool::from(s.token_digest.ct_eq(&digest))
+        })?;
+        Some(f(session))
+    }
+
+    fn issue_mobile_ws_ticket(&self, token: &str) -> Option<String> {
+        self.with_mobile_session(token, |session| {
+            let now = Instant::now();
+            session.ws_tickets.retain(|_, expiry| *expiry > now);
+            let ticket = new_uuid();
+            session.ws_tickets.insert(ticket.clone(), now + GRANT_TTL);
+            ticket
+        })
+    }
+
+    pub(crate) fn take_mobile_ws_ticket(&self, ticket: &str) -> Option<MobileSubscription> {
+        let mut sessions = self.mobile_sessions.lock().ok()?;
+        let now = Instant::now();
+        sessions.values_mut().find_map(|session| {
+            let expiry = session.ws_tickets.remove(ticket)?;
+            (expiry > now && session.expires_at > now).then(|| session.subscribe())
+        })
+    }
+
+    pub(crate) fn mobile_subscription(&self, token: &str) -> Option<MobileSubscription> {
+        self.with_mobile_session(token, |session| session.subscribe())
     }
 
     pub fn set_power_gate(&self, power_gate: Option<Arc<crate::power_gate::PowerGate>>) {
@@ -601,6 +688,8 @@ impl Batch2State {
                 session_id.clone(),
                 MobileSessionRecord {
                     token_digest,
+                    ws_tickets: HashMap::new(),
+                    active: watch::channel(true).0,
                     label: input.device_name,
                     scope: effective_scope.clone(),
                     bound_host: bound_host.clone(),
@@ -853,6 +942,8 @@ impl Batch2State {
                 id.to_string(),
                 MobileSessionRecord {
                     token_digest,
+                    ws_tickets: HashMap::new(),
+                    active: watch::channel(true).0,
                     label,
                     scope,
                     bound_host,
