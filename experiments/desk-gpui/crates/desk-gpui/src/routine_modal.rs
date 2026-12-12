@@ -66,7 +66,7 @@ impl SchedulePresetMode {
         match self {
             Self::Interval => "매 N분",
             Self::Daily => "매일",
-            Self::Weekly => "매주(평일)",
+            Self::Weekly => "매주",
             Self::Monthly => "매월",
             Self::Custom => "직접 입력(Cron)",
             Self::FirstChat => "첫 대화 시",
@@ -187,9 +187,26 @@ pub enum RoutineSavePayload {
 }
 
 #[derive(Debug, Clone)]
+struct RoutineEdit {
+    mode: SchedulePresetMode,
+    arg: String,
+    weekly_days: Option<String>,
+    timezone: Option<String>,
+    timezone_idx: usize,
+    prompt: String,
+    paused: bool,
+    missed_policy: MissedPolicyOption,
+    overlap_policy: OverlapPolicyOption,
+    quiet_hours: Option<RoutineQuietHours>,
+    critical: bool,
+    workflow_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct RoutineModalState {
     pub bot_id: String,
     pub editing_routine_id: Option<String>,
+    original: Option<RoutineEdit>,
     pub title_composer: ComposerBuffer,
     pub prompt_composer: ComposerBuffer,
     pub schedule_arg_composer: ComposerBuffer,
@@ -223,6 +240,7 @@ impl Default for RoutineModalState {
         Self {
             bot_id: String::new(),
             editing_routine_id: None,
+            original: None,
             title_composer: ComposerBuffer::new(),
             prompt_composer: ComposerBuffer::new(),
             schedule_arg_composer,
@@ -344,7 +362,46 @@ impl RoutineModalState {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
+            let weekly_days = if self.mode == SchedulePresetMode::Weekly {
+                routine
+                    .days_of_week
+                    .as_ref()
+                    .filter(|d| !d.is_empty())
+                    .map(|d| d.join(","))
+                    .or_else(|| {
+                        routine
+                            .cron
+                            .as_deref()?
+                            .split_whitespace()
+                            .nth(4)
+                            .map(str::to_owned)
+                    })
+            } else {
+                None
+            };
+            if routine
+                .timezone
+                .as_deref()
+                .is_some_and(|tz| !PRESET_TIMEZONES.contains(&tz))
+            {
+                self.timezone_idx = PRESET_TIMEZONES.len();
+            }
+            self.original = Some(RoutineEdit {
+                mode: self.mode,
+                arg,
+                weekly_days,
+                timezone: routine.timezone.clone(),
+                timezone_idx: self.timezone_idx,
+                prompt: self.prompt_composer.text().trim().to_owned(),
+                paused: self.paused,
+                missed_policy: self.missed_policy,
+                overlap_policy: self.overlap_policy,
+                quiet_hours: routine.quiet_hours.clone(),
+                critical: self.critical,
+                workflow_id: self.selected_workflow_id.clone(),
+            });
         } else {
+            self.original = None;
             self.editing_routine_id = None;
             self.mode = SchedulePresetMode::Daily;
             self.schedule_arg_composer
@@ -382,8 +439,12 @@ impl RoutineModalState {
         }
     }
 
-    pub fn timezone(&self) -> &'static str {
-        PRESET_TIMEZONES[self.timezone_idx % PRESET_TIMEZONES.len()]
+    pub fn timezone(&self) -> &str {
+        PRESET_TIMEZONES
+            .get(self.timezone_idx)
+            .copied()
+            .or_else(|| self.original.as_ref()?.timezone.as_deref())
+            .unwrap_or(PRESET_TIMEZONES[0])
     }
 
     pub fn preview_cron(&self) -> Option<String> {
@@ -399,7 +460,12 @@ impl RoutineModalState {
             }
             SchedulePresetMode::Weekly => {
                 let (h, m) = parse_hhmm(if arg.is_empty() { "09:00" } else { arg })?;
-                Some(format!("{m} {h} * * 1,2,3,4,5"))
+                let days = self
+                    .original
+                    .as_ref()
+                    .and_then(|edit| edit.weekly_days.as_deref())
+                    .unwrap_or("1,2,3,4,5");
+                Some(format!("{m} {h} * * {days}"))
             }
             SchedulePresetMode::Monthly => {
                 let (day, hhmm) = match arg.split_once(':') {
@@ -438,17 +504,23 @@ impl RoutineModalState {
         if title.is_empty() {
             return Err("스케줄 이름을 입력해 주세요.".to_string());
         }
-        let prompt_raw = self.prompt_composer.text().trim().to_string();
+        let original = self.original.as_ref();
+        let prompt_raw = self.prompt_composer.text().trim();
         let prompt_md = if prompt_raw.is_empty() {
             title.clone()
         } else {
-            prompt_raw
+            prompt_raw.to_owned()
         };
-        let cron = self.preview_cron();
-        if !matches!(
-            self.mode,
-            SchedulePresetMode::FirstChat | SchedulePresetMode::Off
-        ) && cron.is_none()
+        let arg = self.schedule_arg_composer.text().trim();
+        let mode_changed = original.is_none_or(|edit| edit.mode != self.mode);
+        let schedule_changed = mode_changed || original.is_some_and(|edit| edit.arg.trim() != arg);
+        let cron = schedule_changed.then(|| self.preview_cron()).flatten();
+        if schedule_changed
+            && !matches!(
+                self.mode,
+                SchedulePresetMode::FirstChat | SchedulePresetMode::Off
+            )
+            && cron.is_none()
         {
             return Err(match self.mode {
                 SchedulePresetMode::Interval => "간격(분)은 1~59 사이 정수로 입력해 주세요.",
@@ -460,25 +532,25 @@ impl RoutineModalState {
             }
             .to_string());
         }
-        let arg = self.schedule_arg_composer.text().trim().to_string();
-        let interval_minutes = if self.mode == SchedulePresetMode::Interval {
+        let interval_minutes = if schedule_changed && self.mode == SchedulePresetMode::Interval {
             arg.parse::<u32>().ok()
         } else {
             None
         };
-        let time_of_day = if matches!(
-            self.mode,
-            SchedulePresetMode::Daily | SchedulePresetMode::Weekly
-        ) {
+        let time_of_day = if schedule_changed
+            && matches!(
+                self.mode,
+                SchedulePresetMode::Daily | SchedulePresetMode::Weekly
+            ) {
             Some(if arg.is_empty() {
                 "09:00".to_string()
             } else {
-                arg.clone()
+                arg.to_owned()
             })
         } else {
             None
         };
-        let days_of_week = if self.mode == SchedulePresetMode::Weekly {
+        let days_of_week = if mode_changed && self.mode == SchedulePresetMode::Weekly {
             Some(vec![
                 "mon".to_string(),
                 "tue".to_string(),
@@ -489,14 +561,23 @@ impl RoutineModalState {
         } else {
             None
         };
-        let day_of_month = if self.mode == SchedulePresetMode::Monthly {
+        let day_of_month = if schedule_changed && self.mode == SchedulePresetMode::Monthly {
             arg.split_once(':')
                 .and_then(|(d, _)| d.trim().parse::<u8>().ok())
                 .or(Some(1))
         } else {
             None
         };
-        let quiet_hours = if self.quiet_hours_enabled {
+        let prev_quiet = original.and_then(|edit| edit.quiet_hours.as_ref());
+        let quiet_changed = match prev_quiet {
+            Some(qh) => {
+                !self.quiet_hours_enabled
+                    || qh.start.trim() != self.quiet_start_composer.text().trim()
+                    || qh.end.trim() != self.quiet_end_composer.text().trim()
+            }
+            None => self.quiet_hours_enabled,
+        };
+        let quiet_hours = if quiet_changed && self.quiet_hours_enabled {
             let (sh, sm) = parse_hhmm(self.quiet_start_composer.text()).ok_or_else(|| {
                 "방해 금지 시간은 HH:MM 형식(예: 22:00~07:00)으로 입력해 주세요.".to_string()
             })?;
@@ -509,7 +590,10 @@ impl RoutineModalState {
             Some(RoutineQuietHours {
                 start: format!("{sh:02}:{sm:02}"),
                 end: format!("{eh:02}:{em:02}"),
-                timezone: Some(self.timezone().to_string()),
+                timezone: match prev_quiet {
+                    Some(qh) => qh.timezone.clone(),
+                    None => Some(self.timezone().to_string()),
+                },
             })
         } else {
             None
@@ -517,29 +601,31 @@ impl RoutineModalState {
         let effective_paused =
             self.paused || self.host_mode != HostMode::Normal || self.estop_active;
 
-        if let Some(routine_id) = &self.editing_routine_id {
+        if let (Some(routine_id), Some(edit)) = (&self.editing_routine_id, original) {
             Ok(RoutineSavePayload::Patch {
                 bot_id: self.bot_id.clone(),
                 routine_id: routine_id.clone(),
                 patch: PatchBotRoutineRequest {
                     title: Some(title),
-                    prompt_md: Some(prompt_md),
-                    schedule_mode: Some(self.mode.wire_value().to_string()),
+                    prompt_md: (prompt_raw != edit.prompt).then_some(prompt_md),
+                    schedule_mode: mode_changed.then(|| self.mode.wire_value().to_string()),
                     cron,
                     time_of_day,
                     days_of_week,
                     day_of_month,
                     interval_minutes,
-                    interval_hours: None,
-                    timezone: Some(self.timezone().to_string()),
-                    paused: Some(effective_paused),
-                    missed_policy: Some(self.missed_policy.wire_value().to_string()),
-                    max_catch_up: Some(3),
-                    overlap_policy: Some(self.overlap_policy.wire_value().to_string()),
-                    quiet_hours: Some(quiet_hours),
-                    critical: Some(self.critical),
-                    skill_ids: None,
-                    workflow_id: Some(self.selected_workflow_id.clone()),
+                    timezone: (self.timezone_idx != edit.timezone_idx)
+                        .then(|| self.timezone().to_string()),
+                    paused: (effective_paused != edit.paused).then_some(effective_paused),
+                    missed_policy: (self.missed_policy != edit.missed_policy)
+                        .then(|| self.missed_policy.wire_value().to_string()),
+                    overlap_policy: (self.overlap_policy != edit.overlap_policy)
+                        .then(|| self.overlap_policy.wire_value().to_string()),
+                    quiet_hours: quiet_changed.then_some(quiet_hours),
+                    critical: (self.critical != edit.critical).then_some(self.critical),
+                    workflow_id: (self.selected_workflow_id != edit.workflow_id)
+                        .then(|| self.selected_workflow_id.clone()),
+                    ..Default::default()
                 },
             })
         } else {
@@ -1473,8 +1559,11 @@ impl Render for RoutineModal {
                             .whitespace_nowrap()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.timezone_idx =
-                                    (this.state.timezone_idx + 1) % PRESET_TIMEZONES.len();
+                                let count = PRESET_TIMEZONES.len()
+                                    + usize::from(this.state.original.as_ref().is_some_and(
+                                        |edit| edit.timezone_idx == PRESET_TIMEZONES.len(),
+                                    ));
+                                this.state.timezone_idx = (this.state.timezone_idx + 1) % count;
                                 cx.notify();
                             }))
                             .child(format!("시간대: {}", self.state.timezone())),
@@ -2028,6 +2117,68 @@ mod tests {
     }
 
     #[test]
+    fn weekly_title_does_not_rewrite_days_pause_timezone_or_quiet_hours() {
+        let routine = BotRoutineSummary {
+            routine_id: "weekly".into(),
+            title: Some("회의".into()),
+            schedule_mode: Some("weekly".into()),
+            time_of_day: Some("09:15".into()),
+            days_of_week: Some(vec!["mon".into(), "wed".into()]),
+            timezone: Some("Asia/Tokyo".into()),
+            paused: Some(false),
+            watch_disabled: true,
+            max_catch_up: Some(7),
+            quiet_hours: Some(RoutineQuietHours {
+                start: "22:00".into(),
+                end: "06:00".into(),
+                timezone: Some("UTC".into()),
+            }),
+            ..Default::default()
+        };
+        let mut state = RoutineModalState::default();
+        state.reset_for_bot(
+            "bot".into(),
+            Some(&routine),
+            vec![],
+            HostMode::Normal,
+            false,
+        );
+        state.title_composer.clear();
+        state
+            .title_composer
+            .replace_text_in_range(None, "회의 변경");
+        assert_eq!(state.timezone(), "Asia/Tokyo");
+        assert_eq!(state.preview_cron().as_deref(), Some("15 9 * * mon,wed"));
+        let RoutineSavePayload::Patch { patch, .. } = state.build_payload().unwrap() else {
+            panic!("expected patch")
+        };
+        assert_eq!(
+            serde_json::to_value(patch).unwrap(),
+            serde_json::json!({"title":"회의 변경"})
+        );
+        state.schedule_arg_composer.clear();
+        state
+            .schedule_arg_composer
+            .replace_text_in_range(None, "10:30");
+        state.quiet_end_composer.clear();
+        state
+            .quiet_end_composer
+            .replace_text_in_range(None, "07:00");
+        let RoutineSavePayload::Patch { patch, .. } = state.build_payload().unwrap() else {
+            panic!("expected patch")
+        };
+        assert_eq!(patch.cron.as_deref(), Some("30 10 * * mon,wed"));
+        assert!(patch.days_of_week.is_none());
+        assert_eq!(
+            patch.quiet_hours.unwrap().unwrap().timezone.as_deref(),
+            Some("UTC")
+        );
+        state.reset_for_bot("other".into(), None, vec![], HostMode::Normal, false);
+        state.mode = SchedulePresetMode::Weekly;
+        assert_eq!(state.preview_cron().as_deref(), Some("0 9 * * 1,2,3,4,5"));
+    }
+
+    #[test]
     fn routine_policies_overlap_quiet_hours_first_chat_and_workflow_roundtrip() {
         let existing = BotRoutineSummary {
             routine_id: "rt-pol".to_string(),
@@ -2084,18 +2235,10 @@ mod tests {
             .expect("valid first_chat patch payload");
         match payload {
             RoutineSavePayload::Patch { patch, .. } => {
-                assert_eq!(patch.schedule_mode.as_deref(), Some("first_chat"));
-                assert_eq!(patch.overlap_policy.as_deref(), Some("run_anyway"));
                 assert_eq!(
-                    patch.quiet_hours,
-                    Some(Some(RoutineQuietHours {
-                        start: "23:15".to_string(),
-                        end: "06:45".to_string(),
-                        timezone: Some("Asia/Seoul".to_string()),
-                    }))
+                    serde_json::to_value(patch).unwrap(),
+                    serde_json::json!({"title": "정책 루틴"})
                 );
-                assert_eq!(patch.critical, Some(true));
-                assert_eq!(patch.workflow_id, Some(Some("wf-linked-1".to_string())));
             }
             RoutineSavePayload::Create { .. } | RoutineSavePayload::Delete { .. } => {
                 panic!("expected patch payload")
