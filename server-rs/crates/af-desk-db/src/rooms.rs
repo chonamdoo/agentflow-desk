@@ -3209,8 +3209,6 @@ impl DeskDb {
         self.with_conn(|conn| {
             let apply = |tx: &Connection| {
                 let mut room = load_room_row(tx, room_id)?;
-                let was_awaiting_owner = room.state == "AWAITING_OWNER";
-                let in_flight = matches!(room.state.as_str(), "TURN_ACTIVE" | "ROUTING");
                 let reactivate_halted = origin_class == "owner" && resume_flag;
                 if reactivate_halted && !matches!(room.state.as_str(), "HALTED_LOOP" | "HALTED_BUDGET") {
                     verify_turn_seq_cas(body, room.turn_seq)?;
@@ -3219,6 +3217,8 @@ impl DeskDb {
                         message: "Room is not waiting for resume".to_string(),
                     });
                 }
+                let was_awaiting_owner = room.state == "AWAITING_OWNER";
+                let in_flight = matches!(room.state.as_str(), "TURN_ACTIVE" | "ROUTING");
                 if origin_class == "owner" && send_mode == RoomSendMode::Queue && in_flight {
                     verify_turn_seq_cas(body, room.turn_seq)?;
                     let content = raw_content.as_deref().ok_or_else(|| DbError::InvalidInput {
