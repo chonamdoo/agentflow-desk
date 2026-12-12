@@ -870,6 +870,11 @@ data class RegisteredProject(
     val defaultProvider: String? = null,
     val defaultModel: String? = null,
     val sessions: ImmutableList<ProjectSessionSummary> = persistentListOf(),
+    val pinned: Boolean = false,
+    val defaultBranch: String? = null,
+    val defaultEffort: String? = null,
+    val autonomy: String? = null,
+    val githubConnected: Boolean = false,
 )
 
 @Immutable

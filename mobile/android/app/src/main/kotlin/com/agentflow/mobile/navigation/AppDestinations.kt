@@ -22,6 +22,10 @@ sealed interface AppDestination : NavKey {
 
     @Immutable
     @Serializable
+    data object Search : AppDestination
+
+    @Immutable
+    @Serializable
     data object Bots : AppDestination
 
     @Immutable

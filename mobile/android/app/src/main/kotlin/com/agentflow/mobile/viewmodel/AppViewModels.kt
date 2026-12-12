@@ -172,7 +172,7 @@ class HomeViewModel internal constructor(
         hostRepository = hostRepository,
         onSnapshotAlerts = { snapshot ->
             val prefs = devicePrefs.state.value
-            val quiet = prefs.quietHours && DevicePrefs.isQuietNow(LocalTime.now())
+            val quiet = prefs.isQuietNow(LocalTime.now())
             val allowAlerts = prefs.notificationsEnabled && !quiet
             if (allowAlerts) notifier.update(snapshot.boardCards) else notifier.clear()
             alertNewApprovals(snapshot.approvals, allowAlerts, devicePrefs, approvalNotifier)
@@ -273,11 +273,15 @@ class HomeViewModel internal constructor(
         viewModelScope.launch { refreshNow() }
     }
 
+    private var refreshGeneration = 0L
+
     private suspend fun refreshNow() {
-        if (hostRepository.activeProfile.value == null) return
+        val host = hostRepository.activeProfile.value ?: return
+        val generation = ++refreshGeneration
         mutableState.value = HomeReducer.reduce(mutableState.value, HomeUiIntent.Refresh).state
-        loadHomeDashboard()
-            .onSuccess { snapshot ->
+        val result = loadHomeDashboard()
+        if (generation != refreshGeneration || host != hostRepository.activeProfile.value || host != mutableState.value.activeHost) return
+        result.onSuccess { snapshot ->
                 mutableState.value = HomeReducer.reduce(
                     mutableState.value,
                     HomeUiIntent.SnapshotLoaded(snapshot),
@@ -2024,8 +2028,12 @@ class BriefingViewModel internal constructor(
 
     fun syncAvailableProjects(projects: List<RegisteredProject>) {
         val selected = mutableState.value.selectedProjectId ?: return
-        if (projects.none { it.projectId == selected }) {
-            mutableState.value = mutableState.value.copy(selectedProjectId = null)
+        val current = mutableState.value
+        if (projects.none { it.projectId == selected } && !current.isSending) {
+            mutableState.value = if (current.input.isBlank()) current.copy(selectedProjectId = null) else current.copy(
+                resultIsError = true,
+                resultMessage = "선택한 프로젝트가 목록에 없습니다. 받는 곳을 다시 선택하세요.",
+            )
         }
     }
 
@@ -2047,6 +2055,10 @@ class BriefingViewModel internal constructor(
         if (explicitProjectId != null || directive != null) {
             val content = if (explicitProjectId != null) trimmedInput else directive!!.content
             val matchedProject = explicitProjectId?.let { id -> projects.firstOrNull { it.projectId == id } }
+            if (explicitProjectId != null && matchedProject == null) {
+                syncAvailableProjects(projects)
+                return
+            }
             val targetLabel = if (explicitProjectId != null) {
                 matchedProject?.name ?: explicitProjectId
             } else {
@@ -2413,6 +2425,9 @@ class SettingsViewModel @Inject constructor(
     fun setNotifications(value: Boolean) { devicePrefs.setNotifications(value); if (!value) notifier.clear() }
     fun setReadAloud(value: Boolean) = devicePrefs.setReadAloud(value)
     fun setQuietHours(value: Boolean) = devicePrefs.setQuietHours(value)
+    fun setQuietRange(start: LocalTime, end: LocalTime) = devicePrefs.setQuietRange(start, end)
+    fun setDisplayMode(value: com.agentflow.mobile.prefs.DisplayMode) = devicePrefs.setDisplayMode(value)
+    fun setFollowUps(value: Boolean) = devicePrefs.setFollowUps(value)
 
     fun signOut() {
         viewModelScope.launch {

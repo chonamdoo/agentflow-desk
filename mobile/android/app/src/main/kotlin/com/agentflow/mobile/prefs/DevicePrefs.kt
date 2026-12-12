@@ -9,11 +9,23 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+enum class DisplayMode(val label: String) { SYSTEM("시스템 설정"), LIGHT("밝게"), DARK("어둡게") }
+
 data class DevicePrefsState(
     val notificationsEnabled: Boolean = true,
     val readAloud: Boolean = false,
     val quietHours: Boolean = false,
-)
+    val quietStart: LocalTime = LocalTime.of(22, 0),
+    val quietEnd: LocalTime = LocalTime.of(7, 0),
+    val followUps: Boolean = true,
+    val displayMode: DisplayMode = DisplayMode.SYSTEM,
+) {
+    fun isQuietNow(now: LocalTime): Boolean = quietHours && when {
+        quietStart < quietEnd -> now >= quietStart && now < quietEnd
+        quietStart > quietEnd -> now >= quietStart || now < quietEnd
+        else -> false
+    }
+}
 
 /** Device-local preferences only: nothing here decides an outcome on the server. */
 @Singleton
@@ -24,6 +36,10 @@ class DevicePrefs @Inject constructor(@ApplicationContext context: Context) {
             notificationsEnabled = prefs.getBoolean("notifications", true),
             readAloud = prefs.getBoolean("read_aloud", false),
             quietHours = prefs.getBoolean("quiet_hours", false),
+            quietStart = LocalTime.ofSecondOfDay(prefs.getLong("quiet_start", 22 * 3600L)),
+            quietEnd = LocalTime.ofSecondOfDay(prefs.getLong("quiet_end", 7 * 3600L)),
+            followUps = prefs.getBoolean("follow_ups", true),
+            displayMode = DisplayMode.entries.find { it.name == prefs.getString("display_mode", null) } ?: DisplayMode.SYSTEM,
         ),
     )
     val state: StateFlow<DevicePrefsState> = mutable.asStateFlow()
@@ -31,6 +47,25 @@ class DevicePrefs @Inject constructor(@ApplicationContext context: Context) {
     fun setNotifications(value: Boolean) = update("notifications", value) { it.copy(notificationsEnabled = value) }
     fun setReadAloud(value: Boolean) = update("read_aloud", value) { it.copy(readAloud = value) }
     fun setQuietHours(value: Boolean) = update("quiet_hours", value) { it.copy(quietHours = value) }
+    fun setFollowUps(value: Boolean) = update("follow_ups", value) { it.copy(followUps = value) }
+
+    fun setQuietRange(start: LocalTime, end: LocalTime) {
+        require(start != end)
+        prefs.edit().putLong("quiet_start", start.toSecondOfDay().toLong())
+            .putLong("quiet_end", end.toSecondOfDay().toLong()).apply()
+        mutable.value = mutable.value.copy(quietStart = start, quietEnd = end)
+    }
+
+    fun setDisplayMode(mode: DisplayMode) {
+        prefs.edit().putString("display_mode", mode.name).apply()
+        mutable.value = mutable.value.copy(displayMode = mode)
+    }
+
+    fun pinnedSessions(hostId: String): Set<String> = prefs.getStringSet("pinned_sessions:$hostId", emptySet()).orEmpty()
+
+    fun setPinnedSessions(hostId: String, ids: Set<String>) {
+        prefs.edit().putStringSet("pinned_sessions:$hostId", ids).apply()
+    }
 
     fun notifiedApprovalIds(): Set<String> = prefs.getStringSet("notified_approvals", emptySet()).orEmpty().toSet()
 
@@ -41,11 +76,5 @@ class DevicePrefs @Inject constructor(@ApplicationContext context: Context) {
     private fun update(key: String, value: Boolean, transform: (DevicePrefsState) -> DevicePrefsState) {
         prefs.edit().putBoolean(key, value).apply()
         mutable.value = transform(mutable.value)
-    }
-
-    companion object {
-        const val QUIET_RANGE_LABEL = "22:00 ~ 07:00"
-
-        fun isQuietNow(now: LocalTime): Boolean = now >= LocalTime.of(22, 0) || now < LocalTime.of(7, 0)
     }
 }

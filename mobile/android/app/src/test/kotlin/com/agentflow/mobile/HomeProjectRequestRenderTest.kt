@@ -1,6 +1,17 @@
 package com.agentflow.mobile
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.pressKey
+import com.agentflow.mobile.ui.screens.ProjectTargetList
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -48,7 +59,7 @@ class HomeProjectRequestRenderTest {
                 displayName = "Test Desk",
                 baseUrl = "http://127.0.0.1:41234",
                 transportKind = TailscaleTransportKind.LAN_FALLBACK,
-                scope = "mobile:owner",
+                scope = "mobile:standard",
             ),
             snapshot = DeskSnapshot(
                 serverVersion = "0.7.12",
@@ -68,6 +79,55 @@ class HomeProjectRequestRenderTest {
         RegisteredProject(projectId = "p-alpha-1", name = "Alpha"),
         RegisteredProject(projectId = "p-beta-2", name = "Beta"),
     )
+
+    @Test
+    fun shortScreenReachesLastProjectAndImeSelectsOnlyUnambiguousMatches() {
+        val longName = "결제-운영-프로덕션-작업공간-한글이름이아주긴프로젝트-마지막"
+        val projects = List(100) { RegisteredProject("p$it", if (it == 99) longName else "결제 $it") }
+        val choices = mutableListOf<String?>()
+        var dark by mutableStateOf(false)
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = dark) {
+                ProjectTargetList(projects, "p99", { choices.add(it) }, {}, Modifier.width(360.dp).height(340.dp))
+            }
+        }
+        composeRule.onNodeWithTag("project-target-list").performScrollToNode(hasText(longName))
+        composeRule.onNodeWithText(longName).assertIsDisplayed().assertIsSelected().performClick()
+        val field = composeRule.onNodeWithTag("project-target-query")
+        field.performTextReplacement("없는 이름")
+        composeRule.onNodeWithText("검색 결과가 없습니다").assertIsDisplayed()
+        field.performImeAction()
+        field.performTextReplacement("결제")
+        field.performImeAction()
+        assertEquals(listOf("p99"), choices)
+        dark = true
+        field.performTextReplacement("  마지막 ")
+        field.performImeAction()
+        assertEquals(listOf("p99", "p99"), choices)
+    }
+
+    @Test
+    fun keyboardCancelRestoresPickerAndDoesNotChangeTarget() {
+        val choices = mutableListOf<String?>()
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                BriefingScreen(
+                    home = loadedHome(), state = BriefingUiState(selectedProjectId = "p-alpha-1"),
+                    unreadCount = 0, pendingConfirmCount = 0, estopActive = false, nowMs = 1_733_700_000_000L,
+                    onEdit = {}, onSend = {}, onRetry = {}, onOpenSettings = {}, onOpenNotifications = {},
+                    onOpenHalt = {}, onOpenPairing = {}, onOpenApprovals = {}, activeScope = "mobile:standard",
+                    projects = sampleProjects, onSelectProjectTarget = { choices.add(it) },
+                )
+            }
+        }
+        val opener = composeRule.onNodeWithTag("home-project-target-picker")
+        opener.performClick()
+        composeRule.onNodeWithTag("project-target-query").performClick().performTextReplacement("Beta")
+        composeRule.onNodeWithTag("project-target-query").performKeyInput { pressKey(Key.Escape) }
+        composeRule.onAllNodesWithTag("project-target-query").assertCountEquals(0)
+        opener.assertIsFocused()
+        assertEquals(emptyList<String?>(), choices)
+    }
 
     @Test
     fun pickerClearAmbiguityDeliveredAndErrorStatesRenderAndDispatchCallbacks() {
@@ -110,7 +170,7 @@ class HomeProjectRequestRenderTest {
                         onOpenHalt = {},
                         onOpenPairing = {},
                         onOpenApprovals = {},
-                        activeScope = "mobile:owner",
+                        activeScope = "mobile:standard",
                         projects = sampleProjects,
                         onSelectProjectTarget = { clearedTo = it },
                         onConfirmProjectCandidate = { confirmedCandidate = it },

@@ -1,0 +1,99 @@
+package com.agentflow.mobile.core.network.api
+
+import com.agentflow.mobile.core.network.dto.ProjectDto
+import com.agentflow.mobile.core.network.dto.ProviderAccountEnvelopeDto
+import com.agentflow.mobile.core.network.dto.SessionDto
+import com.agentflow.mobile.core.network.interceptor.HostBinding
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
+import retrofit2.Response
+import retrofit2.http.Body
+import retrofit2.http.GET
+import retrofit2.http.PATCH
+import retrofit2.http.POST
+import retrofit2.http.PUT
+import retrofit2.http.Path
+import retrofit2.http.Query
+import retrofit2.http.Tag
+
+@Serializable
+data class TranscriptHitDto(val sessionId: String, val snippet: String, val itemId: String)
+
+@Serializable
+data class TranscriptPageDto(val hits: List<TranscriptHitDto>, val nextCursor: String? = null)
+
+@Serializable
+data class ArchivePageDto(val sessions: List<SessionDto>, val nextCursor: String? = null)
+
+@Serializable
+data class ProjectCreatedDto(val project: ProjectDto)
+
+@Serializable
+data class SessionResultDto(val session: SessionDto)
+
+@Serializable
+data class VisionDto(val projectId: String, val vision: String)
+
+@Serializable
+data class ImageEngineDto(val id: String, val label: String, val available: Boolean, val defaultModel: String? = null)
+
+@Serializable
+data class ActiveImageEngineDto(val engine: String? = null)
+
+@Serializable
+data class ImageEnginesDto(val engines: List<ImageEngineDto>, val active: ActiveImageEngineDto)
+
+interface WorkspaceApi {
+    @GET("/api/images/engines")
+    suspend fun imageEngines(@Tag host: HostBinding): Response<ImageEnginesDto>
+
+    @POST("/api/provider-accounts")
+    suspend fun addAccount(@Tag host: HostBinding, @Body body: JsonObject): Response<ProviderAccountEnvelopeDto>
+
+    @GET("/api/usage/settings")
+    suspend fun usageSettings(@Tag host: HostBinding): Response<JsonObject>
+
+    @PATCH("/api/settings")
+    suspend fun updateSettings(@Tag host: HostBinding, @Body body: JsonObject): Response<JsonObject>
+
+    @GET("/api/search/transcripts")
+    suspend fun search(
+        @Tag host: HostBinding,
+        @Query("q") query: String,
+        @Query("projectId") project: String?,
+        @Query("cursor") cursor: String?,
+    ): Response<TranscriptPageDto>
+
+    @GET("/api/projects/{id}/sessions/archived")
+    suspend fun archive(@Tag host: HostBinding, @Path("id") id: String, @Query("cursor") cursor: String?): Response<ArchivePageDto>
+
+    @POST("/api/projects")
+    suspend fun create(@Tag host: HostBinding, @Body body: JsonObject): Response<ProjectCreatedDto>
+
+    @PATCH("/api/projects/{id}")
+    suspend fun update(@Tag host: HostBinding, @Path("id") id: String, @Body body: JsonObject): Response<ProjectDto>
+
+    @POST("/api/projects/{id}/refresh")
+    suspend fun refreshGit(@Tag host: HostBinding, @Path("id") id: String): Response<ProjectDto>
+
+    @POST("/api/projects/{id}/disconnect-github")
+    suspend fun disconnectGit(@Tag host: HostBinding, @Path("id") id: String): Response<ProjectDto>
+
+    @GET("/api/projects/{id}/vision")
+    suspend fun vision(@Tag host: HostBinding, @Path("id") id: String): Response<VisionDto>
+
+    @PUT("/api/projects/{id}/vision")
+    suspend fun saveVision(@Tag host: HostBinding, @Path("id") id: String, @Body body: JsonObject): Response<VisionDto>
+
+    @POST("/api/sessions")
+    suspend fun start(@Tag host: HostBinding, @Body body: JsonObject): Response<SessionResultDto>
+
+    @PATCH("/api/sessions/{id}")
+    suspend fun rename(@Tag host: HostBinding, @Path("id") id: String, @Body body: JsonObject): Response<SessionDto>
+
+    @POST("/api/sessions/{id}/archive")
+    suspend fun archiveSession(@Tag host: HostBinding, @Path("id") id: String): Response<SessionResultDto>
+
+    @POST("/api/sessions/{id}/unarchive")
+    suspend fun restoreSession(@Tag host: HostBinding, @Path("id") id: String): Response<SessionResultDto>
+}

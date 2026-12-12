@@ -1,0 +1,129 @@
+package com.agentflow.mobile.ui.screens
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.RegisteredProject
+
+@Composable
+internal fun SearchInput(
+    label: String,
+    query: String,
+    onChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    onSearch: (() -> Unit)? = null,
+) {
+    OutlinedTextField(
+        value = query,
+        onValueChange = onChange,
+        label = { Text(label) },
+        singleLine = true,
+        trailingIcon = if (query.isEmpty()) null else ({ TextButton({ onChange("") }) { Text("지우기") } }),
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { onSearch?.invoke() ?: defaultKeyboardAction(ImeAction.Search) }),
+        modifier = modifier.fillMaxWidth(),
+    )
+}
+
+@Composable
+internal fun ProjectTargetList(
+    projects: List<RegisteredProject>,
+    selectedId: String?,
+    onSelect: (String?) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    var query by rememberSaveable { mutableStateOf("") }
+    val term = query.trim()
+    val matches = remember(projects, term) {
+        if (term.isEmpty()) projects else projects.filter { it.name.contains(term, ignoreCase = true) }
+    }
+    val duplicates = remember(projects) { projects.groupingBy { it.name }.eachCount() }
+    val listState = rememberLazyListState()
+    LaunchedEffect(term) { listState.scrollToItem(0) }
+    Column(
+        modifier = modifier.fillMaxWidth().imePadding().padding(horizontal = 16.dp).onPreviewKeyEvent {
+            if (it.key == Key.Escape && it.type == KeyEventType.KeyUp) {
+                onDismiss()
+                true
+            } else false
+        },
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("받는 곳", Modifier.weight(1f).semantics { heading() }, color = tokens.fg, style = MaterialTheme.typography.titleLarge)
+            TextButton(onDismiss) { Text("닫기") }
+        }
+        SearchInput("프로젝트 검색", query, { query = it }, Modifier.testTag("project-target-query")) {
+            if (term.isNotEmpty()) matches.singleOrNull()?.let { onSelect(it.projectId) }
+        }
+        Text(
+            when {
+                term.isEmpty() -> "프로젝트 ${projects.size}개"
+                matches.isEmpty() -> "검색 결과가 없습니다"
+                else -> "검색 결과 ${matches.size}개"
+            },
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            style = MaterialTheme.typography.bodyMedium,
+            color = tokens.fg2,
+        )
+        LazyColumn(Modifier.weight(1f).testTag("project-target-list"), state = listState) {
+            if (term.isEmpty()) item(key = "home") { TargetRow("홈 전체", selectedId == null) { onSelect(null) } }
+            items(matches, key = { "project:${it.projectId}" }) { project ->
+                val name = if (duplicates[project.name] == 1) project.name else "${project.name} · ${project.projectId}"
+                TargetRow(name, project.projectId == selectedId) { onSelect(project.projectId) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TargetRow(name: String, selected: Boolean, onClick: () -> Unit) {
+    val tokens = AgentFlowTokens.colors
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(selected, role = Role.RadioButton, onClick = onClick)
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(name, Modifier.weight(1f), color = if (selected) tokens.action else tokens.fg)
+        if (selected) Text("선택됨", color = tokens.action, style = MaterialTheme.typography.labelMedium)
+    }
+}

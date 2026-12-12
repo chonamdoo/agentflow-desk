@@ -1,0 +1,173 @@
+package com.agentflow.mobile.data.repository
+
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.network.api.WorkspaceApi
+import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.core.network.interceptor.HostBinding
+import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.repository.ImageEngine
+import com.agentflow.mobile.domain.repository.TranscriptHit
+import com.agentflow.mobile.domain.repository.Workspace
+import com.agentflow.mobile.domain.repository.WorkspaceEdit
+import com.agentflow.mobile.domain.repository.WorkspacePage
+import java.io.IOException
+import javax.inject.Inject
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
+import retrofit2.Response
+
+class WorkspaceRepository @Inject constructor(
+    private val profiles: HostConnectionRepository,
+    private val registry: ActiveHostRegistry,
+    private val api: WorkspaceApi,
+) : Workspace {
+    private class Rejected(message: String) : Exception(message)
+
+    private suspend fun <T> request(host: HostProfile, write: Boolean = false, call: suspend (HostBinding) -> T): Result<T> {
+        val endpoint = registry.snapshot()
+        if (endpoint == null || endpoint.baseUrl != host.baseUrl || profiles.activeProfile.value != host) {
+            return Result.failure(Rejected("연결을 확인하고 다시 시도하세요."))
+        }
+        if (write && !MobileScope.isMobileOwner(host.scope)) return Result.failure(Rejected("읽기 전용 연결입니다."))
+        return try {
+            val result = call(endpoint.binding)
+            if (registry.snapshot() !== endpoint || profiles.activeProfile.value != host) throw Rejected("연결된 기기가 바뀌었습니다.")
+            Result.success(result)
+        } catch (error: Rejected) {
+            Result.failure(error)
+        } catch (_: SerializationException) {
+            Result.failure(Rejected("서버 응답을 확인할 수 없습니다. 목록을 새로 고치세요."))
+        } catch (_: IOException) {
+            Result.failure(Rejected("연결이 끊겼습니다. 다시 시도하기 전에 목록을 새로 고치세요."))
+        }
+    }
+
+    private fun <T> Response<T>.value(): T {
+        if (isSuccessful) return body() ?: throw Rejected("서버에서 결과를 받지 못했습니다.")
+        errorBody()?.close()
+        throw Rejected(when (code()) {
+            401 -> "연결이 만료됐습니다. 기기를 다시 연결하세요."
+            403 -> "이 기기에는 권한이 없습니다."
+            404, 409 -> "항목이 바뀌었습니다. 목록을 새로 고치세요."
+            else -> "요청을 처리하지 못했습니다 (HTTP ${code()})."
+        })
+    }
+
+    override suspend fun search(host: HostProfile, query: String, project: String?, cursor: String?) = request(host) {
+        val page = api.search(it, query.trim(), project, cursor).value()
+        WorkspacePage(page.hits.map { hit -> TranscriptHit(hit.sessionId, hit.snippet, hit.itemId) }, page.nextCursor)
+    }
+
+    override suspend fun archive(host: HostProfile, project: String, cursor: String?) = request(host) {
+        val page = api.archive(it, project, cursor).value()
+        WorkspacePage(page.sessions.filter { session -> session.projectId == project && !session.archivedAt.isNullOrBlank() }
+            .map { session -> DeskMappers.mapProjectSession(session) }, page.nextCursor)
+    }
+
+    override suspend fun vision(host: HostProfile, project: String) = request(host) {
+        val doc = api.vision(it, project).value()
+        if (doc.projectId != project) throw Rejected("프로젝트가 바뀌었습니다.")
+        doc.vision
+    }
+
+    override suspend fun imageEngines(host: HostProfile) = request(host) { binding ->
+        val response = api.imageEngines(binding).value()
+        response.engines.map { engine ->
+            ImageEngine(engine.id, listOfNotNull(engine.label, engine.defaultModel).joinToString(" · "), engine.available, response.active.engine == engine.id)
+        }
+    }
+
+    override suspend fun edit(host: HostProfile, change: WorkspaceEdit) = request(host, write = true) { binding ->
+        when (change) {
+            is WorkspaceEdit.Add -> api.create(binding, buildJsonObject {
+                put("name", change.name.trim())
+                putJsonObject("source") { put("type", "local"); put("path", change.path.trim()) }
+            }).value().project.id
+            is WorkspaceEdit.Pin -> api.update(binding, change.project, buildJsonObject { put("pinned", change.pinned) }).value().id
+            is WorkspaceEdit.Name -> api.update(binding, change.project, buildJsonObject { put("name", change.name.trim()) }).value().id
+            is WorkspaceEdit.Defaults -> {
+                val choice = change.selection
+                val saved = api.update(binding, change.project, buildJsonObject {
+                    put("defaultBranch", change.branch.trim().ifEmpty { null })
+                    if (change.changeModel) {
+                        put("defaultProvider", choice?.provider)
+                        put("defaultModel", choice?.model)
+                        put("defaultEffort", choice?.effort)
+                    }
+                }).value()
+                if (change.changeModel && (saved.defaultModel != choice?.model || saved.defaultProvider != choice?.provider || saved.defaultEffort != choice?.effort)) {
+                    throw Rejected("저장된 모델 설정이 선택과 다릅니다. 새 세션을 열기 전에 확인하세요.")
+                }
+                saved.id
+            }
+            is WorkspaceEdit.Vision -> api.saveVision(binding, change.project, buildJsonObject { put("vision", change.text) }).value().projectId
+            is WorkspaceEdit.Git -> if (change.disconnect) api.disconnectGit(binding, change.project).value().id else api.refreshGit(binding, change.project).value().id
+            is WorkspaceEdit.Start -> {
+                val project = change.project
+                val session = api.start(binding, newSessionBody(change)).value().session
+                if (session.projectId != project.projectId || session.provider != (project.defaultProvider ?: session.provider) ||
+                    session.model != (project.defaultModel ?: session.model) || session.effort != (project.defaultEffort ?: session.effort)
+                ) throw Rejected("새 대화 설정이 요청과 다릅니다. 목록에서 확인하세요.")
+                session.id
+            }
+            is WorkspaceEdit.Rename -> api.rename(binding, change.session, buildJsonObject { put("title", change.title.trim()) }).value().id
+            is WorkspaceEdit.Archive -> {
+                val result = if (change.restore) api.restoreSession(binding, change.session) else api.archiveSession(binding, change.session)
+                result.value().session.id
+            }
+            is WorkspaceEdit.Account -> api.addAccount(binding, buildJsonObject {
+                put("providerKind", change.provider.wire)
+                put("label", change.label.trim())
+                put("authMode", "subscription_cli")
+                put("profileIsolation", "isolated_dir")
+                put("enabled", false)
+            }).value().account.id
+            is WorkspaceEdit.Image -> {
+                api.updateSettings(binding, buildJsonObject {
+                    putJsonObject("imageGeneration") { put("engine", change.engine) }
+                }).value()
+                change.engine
+            }
+            is WorkspaceEdit.DailyAlert -> {
+                val settings = api.usageSettings(binding).value()["settings"] as? JsonObject
+                val budgets = settings?.get("budgets") as? JsonArray ?: throw Rejected("예산 목록을 확인할 수 없습니다.")
+                val patch = dailyAlertPatch(budgets, change.limit)
+                api.updateSettings(binding, patch).value()
+                DAILY_ALERT
+            }
+        }
+    }
+}
+
+internal fun newSessionBody(change: WorkspaceEdit.Start) = buildJsonObject {
+    put("projectId", change.project.projectId)
+    put("role", "agent")
+    put("title", change.title.trim())
+    change.project.defaultProvider?.let { put("provider", it) }
+    change.project.defaultModel?.let { put("model", it) }
+    change.project.defaultEffort?.let { put("effort", it) }
+}
+
+private const val DAILY_ALERT = "mobile-daily-alert"
+
+internal fun dailyAlertPatch(existing: JsonArray, amount: Double): JsonObject {
+    require(amount.isFinite() && amount > 0.0)
+    val alert = buildJsonObject {
+        put("id", DAILY_ALERT)
+        put("projectId", JsonNull)
+        put("period", "daily")
+        put("limitUsd", amount)
+        put("warnAtPercent", 80)
+        put("enabled", true)
+    }
+    val others = existing.filterNot { (it as? JsonObject)?.get("id") == JsonPrimitive(DAILY_ALERT) }
+    return buildJsonObject { putJsonObject("usage") { put("budgets", JsonArray(others + alert)) } }
+}

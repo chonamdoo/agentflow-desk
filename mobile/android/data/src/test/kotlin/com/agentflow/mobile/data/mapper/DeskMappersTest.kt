@@ -24,6 +24,8 @@ import com.agentflow.mobile.core.network.dto.InboxItemDto
 import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
 import com.agentflow.mobile.core.network.dto.RateLimitsDto
 import com.agentflow.mobile.core.network.dto.UsageReportDto
+import com.agentflow.mobile.core.network.dto.ProjectDto
+import com.agentflow.mobile.core.network.dto.SessionDto
 import kotlinx.serialization.json.Json
 import java.time.ZoneOffset
 import org.junit.Assert.assertEquals
@@ -33,6 +35,42 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DeskMappersTest {
+    @Test
+    fun missingAndUnpricedCostsStayUnknownButReportedZeroIsReal() {
+        fun usage(totals: String) = DeskMappers.mapUsage(
+            Json.decodeFromString(UsageReportDto.serializer(), """{"days":["2026-11-20"],"totals":$totals}"""),
+            null,
+            null,
+        )
+        assertNull(usage("{}").totalCostUsd)
+        assertNull(usage("""{"costUsd":0,"unpricedTurns":1}""").totalCostUsd)
+        assertNull(usage("""{"costUsd":1.5,"unpricedTurns":1}""").totalCostUsd)
+        assertEquals(0.0, usage("""{"costUsd":0,"unpricedTurns":0}""").totalCostUsd)
+        assertEquals(1.5, usage("""{"costUsd":1.5}""").totalCostUsd)
+    }
+
+    @Test
+    fun identicalNamesDoNotMixSessionsOrResurfaceArchivedWork() {
+        val projects = DeskMappers.mapRegisteredProjects(
+            listOf(
+                ProjectDto("a", "같은 이름", pinned = true),
+                ProjectDto("b", "같은 이름"),
+                ProjectDto("c", "같은 이름", archivedAt = "2026-11-20"),
+            ),
+            listOf(
+                SessionDto("one", "a", role = "agent"),
+                SessionDto("two", "b", role = "pm"),
+                SessionDto("three", "a", status = "archived"),
+                SessionDto("four", "b", archivedAt = "2026-11-20"),
+                SessionDto("five", "c"),
+            ),
+        ).associateBy { it.projectId }
+        assertEquals(setOf("a", "b"), projects.keys)
+        assertTrue(projects.getValue("a").pinned)
+        assertEquals("one", projects.getValue("a").sessions.single().sessionId)
+        assertEquals("two", projects.getValue("b").sessions.single().sessionId)
+    }
+
     @Test
     fun activeBotIsAvailableUntilARunStarts() {
         assertEquals(CardState.IDLE, DeskMappers.mapBot(BotDto("b", state = "active")).cardState)

@@ -2,6 +2,7 @@ package com.agentflow.mobile.core.network
 
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.core.network.interceptor.HostBinding
 import java.util.concurrent.TimeUnit
 import okhttp3.Call
 import okhttp3.Connection
@@ -18,6 +19,24 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class DynamicHostInterceptorTest {
+    @Test
+    fun queuedWorkspaceEditCannotFollowAHostSwitchEvenWhenSwitchingBack() {
+        val registry = ActiveHostRegistry()
+        registry.update("https://a.test", null)
+        val previous = requireNotNull(registry.snapshot()).binding
+        val chain = CapturingChain(
+            Request.Builder()
+                .url("${DynamicHostInterceptor.PLACEHOLDER_BASE_URL}api/projects")
+                .tag(HostBinding::class.java, previous)
+                .build(),
+        )
+        registry.update("https://b.test", null)
+        registry.update("https://a.test", null)
+        val result = runCatching { DynamicHostInterceptor(registry).intercept(chain) }
+        org.junit.Assert.assertTrue(result.exceptionOrNull() is java.io.IOException)
+        assertNull(chain.proceeded)
+    }
+
 
     @Test
     fun rewritesPlaceholderHostAndInjectsBearerTokenAcrossHostSwitches() {

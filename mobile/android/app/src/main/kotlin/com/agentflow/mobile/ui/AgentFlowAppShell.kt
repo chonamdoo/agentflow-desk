@@ -2,6 +2,24 @@ package com.agentflow.mobile.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.key
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalConfiguration
+import com.agentflow.mobile.ui.screens.TranscriptSearchScreen
+import com.agentflow.mobile.ui.screens.WorkspaceScreen
+import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -129,6 +147,7 @@ fun AgentFlowAppShell(
     val usageViewModel: UsageViewModel = hiltViewModel()
     val incidentsViewModel: IncidentsViewModel = hiltViewModel()
     val settingsViewModel: SettingsViewModel = hiltViewModel()
+    val workspace: WorkspaceViewModel = hiltViewModel()
     val devicesViewModel: DevicesViewModel = hiltViewModel()
     val qaViewModel: QaAndHostViewModel = hiltViewModel()
     val botCatalogViewModel: BotCatalogViewModel = hiltViewModel()
@@ -361,6 +380,18 @@ fun AgentFlowAppShell(
     val activeHost = homeState.activeHost
     val connected = activeHost != null
     val realtimeConnected = connected && !homeState.authExpired
+    val allowEdit = realtimeConnected && homeState.errorMessage == null &&
+        MobileScope.isMobileOwner(activeHost?.scope) && MobileScope.isMobileOwner(qaState.activeScope)
+    val rail = currentTab != null && LocalConfiguration.current.screenWidthDp >= 600
+    val openSession: (String, String) -> Unit = { id, title -> push(AppDestination.ProjectSession(id, title)) }
+    var lastHost by remember { mutableStateOf(activeHost) }
+    LaunchedEffect(activeHost, homeState.authExpired) {
+        if (lastHost != activeHost || homeState.authExpired) {
+            briefingViewModel.syncSession(false, null)
+            if (lastHost != null && lastHost != activeHost && currentKey is AppDestination.ProjectSession) pop()
+            lastHost = activeHost
+        }
+    }
     LaunchedEffect(activeHost?.id, activeHost?.baseUrl, homeState.authExpired) {
         settingsViewModel.resetAccountFailoverForConnectionChange()
         settingsViewModel.syncRealtime(realtimeConnected)
@@ -376,11 +407,24 @@ fun AgentFlowAppShell(
         }
 
     Scaffold(
-        modifier = Modifier.fillMaxSize().background(tokens.bg),
+        modifier = Modifier.fillMaxSize().background(tokens.bg).onPreviewKeyEvent { event ->
+            if ((!event.isCtrlPressed && !event.isMetaPressed) || event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+            val destination = when (event.key) {
+                Key.K -> AppDestination.Search
+                Key.Comma -> AppDestination.Settings
+                Key.Two -> AppDestination.Projects
+                Key.Three -> AppDestination.Home
+                Key.Five -> AppDestination.Approvals
+                Key.Six -> AppDestination.Bots
+                else -> return@onPreviewKeyEvent false
+            }
+            if (destination != currentKey) push(destination)
+            true
+        },
         containerColor = tokens.bg,
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) { AgentFlowSnackbar(it) } },
         bottomBar = {
-            if (currentTab != null) {
+            if (currentTab != null && !rail) {
                 AgentFlowTabBar(
                     tabs = TopLevelTab.entries.map { tab ->
                         TabSpec(
@@ -395,12 +439,25 @@ fun AgentFlowAppShell(
             }
         },
     ) { innerPadding ->
-        Box(
+        Row(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .consumeWindowInsets(innerPadding),
         ) {
+            if (rail) {
+                NavigationRail(containerColor = tokens.bg) {
+                    TopLevelTab.entries.forEach { tab ->
+                        NavigationRailItem(
+                            selected = currentTab == tab,
+                            onClick = { selectTab(tab) },
+                            icon = { Icon(tabIcons.getValue(tab), contentDescription = null) },
+                            label = { Text(tab.labelKo) },
+                        )
+                    }
+                }
+            }
+            Box(Modifier.weight(1f)) {
             NavDisplay(
                 backStack = backStack,
                 onBack = { pop() },
@@ -422,9 +479,9 @@ fun AgentFlowAppShell(
                             briefingViewModel.setVisible(false)
                         }
                     }
-                    LaunchedEffect(connected, snapshot?.orchestratorSessionId) {
+                    LaunchedEffect(activeHost, realtimeConnected, snapshot?.orchestratorSessionId) {
                         briefingViewModel.syncSession(
-                            connected = connected,
+                            connected = realtimeConnected,
                             snapshotSessionId = snapshot?.orchestratorSessionId,
                         )
                     }
@@ -461,6 +518,8 @@ fun AgentFlowAppShell(
                             push(AppDestination.QaList)
                         },
                         onOpenProjects = { selectTab(TopLevelTab.PROJECTS) },
+                        onOpenSearch = { push(AppDestination.Search) },
+                        showFollowUps = prefs.followUps,
                         onOpenBots = { selectTab(TopLevelTab.BOTS) },
                         onLoadModels = briefingViewModel::loadModels,
                         onSelectModel = briefingViewModel::selectModel,
@@ -508,10 +567,24 @@ fun AgentFlowAppShell(
                         },
                     )
                 }
-                entry<AppDestination.Projects> {
-                    LaunchedEffect(connected) {
-                        if (connected) sessionRecoveryViewModel.load() else sessionRecoveryViewModel.clear()
+                entry<AppDestination.Search> {
+                    if (activeHost != null && snapshot != null && realtimeConnected) {
+                        key(activeHost.id) {
+                            TranscriptSearchScreen(activeHost, snapshot.projects, workspace, ::pop, openSession)
+                        }
+                    } else {
+                        androidx.compose.foundation.layout.Column {
+                            TextButton(::pop) { Text("뒤로") }
+                            if (!realtimeConnected) TextButton({ push(AppDestination.Pairing) }) { Text("기기 연결") }
+                            else TextButton(homeViewModel::refresh) { Text("목록 새로 고침") }
+                        }
                     }
+                }
+                entry<AppDestination.Projects> {
+                    LaunchedEffect(activeHost, realtimeConnected) {
+                        if (realtimeConnected) sessionRecoveryViewModel.load() else sessionRecoveryViewModel.clear()
+                    }
+                    val evidence: @Composable () -> Unit = {
                     EvidenceListScreen(
                         targets = snapshot?.evidence.orEmpty(),
                         connected = connected,
@@ -531,9 +604,30 @@ fun AgentFlowAppShell(
                         },
                         resumableSessions = recoveryState.sessions,
                         resumingSessionIds = recoveryState.resumingIds,
-                        canResumeSessions = MobileScope.isMobileOwner(qaState.activeScope),
+                        canResumeSessions = allowEdit,
                         onResumeSession = sessionRecoveryViewModel::resume,
                     )
+                    }
+                    if (activeHost == null || snapshot == null || !realtimeConnected) evidence()
+                    else key(activeHost.id) {
+                        WorkspaceScreen(
+                            host = activeHost,
+                            snapshot = snapshot,
+                            online = homeState.errorMessage == null,
+                            scope = qaState.activeScope,
+                            workspace = workspace,
+                            onRefresh = homeViewModel::refresh,
+                            onSearch = { push(AppDestination.Search) },
+                            onRequest = { id ->
+                                briefingViewModel.selectProjectTarget(id)
+                                selectTab(TopLevelTab.HOME)
+                            },
+                            onSession = openSession,
+                            onEvidence = { push(AppDestination.EvidenceDetail(it)) },
+                            onModels = projectSessionViewModel::loadModels,
+                            allWork = evidence,
+                        )
+                    }
                 }
                 entry<AppDestination.ProjectSession> { key ->
                     val cachedMatch = remember(snapshot?.projects, key.sessionId) {
@@ -564,7 +658,7 @@ fun AgentFlowAppShell(
                     }
                     ProjectSessionScreen(
                         state = projectSessionState,
-                        scope = qaState.activeScope,
+                        scope = if (allowEdit && projectSessionState.sessionId == key.sessionId) qaState.activeScope else MobileScope.MOBILE_READONLY.wire,
                         estopActive = snapshot?.estop?.active == true,
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                         onEditInput = projectSessionViewModel::editInput,
@@ -984,6 +1078,14 @@ fun AgentFlowAppShell(
                         onNotifications = settingsViewModel::setNotifications,
                         onReadAloud = settingsViewModel::setReadAloud,
                         onQuietHours = settingsViewModel::setQuietHours,
+                        onQuietRange = settingsViewModel::setQuietRange,
+                        onDisplayMode = settingsViewModel::setDisplayMode,
+                        onFollowUps = settingsViewModel::setFollowUps,
+                        onProjects = { push(AppDestination.Projects) },
+                        onSchedules = { push(AppDestination.Schedules) },
+                        onBots = { push(AppDestination.BotCatalog) },
+                        writable = allowEdit,
+                        workspace = workspace,
                         onOpenScope = { push(AppDestination.Scope) },
                         onOpenUsage = { push(AppDestination.Usage) },
                         onOpenIncidents = { push(AppDestination.Incidents) },
@@ -1014,8 +1116,12 @@ fun AgentFlowAppShell(
                 }
                 entry<AppDestination.Scope> { ScopeScreen(homeState.activeHost, ::pop) }
                 entry<AppDestination.Usage> {
-                    LaunchedEffect(Unit) { usageViewModel.load() }
-                    UsageScreen(usageState, nowMs, usageViewModel::load, ::pop)
+                    LaunchedEffect(activeHost) { usageViewModel.load() }
+                    key(activeHost?.id) {
+                        UsageScreen(usageState, nowMs, usageViewModel::load, ::pop, onBudget = if (activeHost != null && allowEdit) {
+                            { limit -> workspace.apply(activeHost, com.agentflow.mobile.domain.repository.WorkspaceEdit.DailyAlert(limit)) }
+                        } else null)
+                    }
                 }
                 entry<AppDestination.Incidents> {
                     LaunchedEffect(Unit) { incidentsViewModel.load() }
@@ -1140,6 +1246,7 @@ fun AgentFlowAppShell(
                         .align(Alignment.TopCenter)
                         .padding(16.dp),
                 )
+            }
             }
         }
     }

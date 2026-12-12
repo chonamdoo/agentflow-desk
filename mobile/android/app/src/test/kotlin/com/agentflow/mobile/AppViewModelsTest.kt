@@ -689,6 +689,26 @@ class AppViewModelsTest {
             assertEquals("Alpha", sentInputs[1].projectName)
             assertEquals("Run checks", sentInputs[1].content)
             assertTrue(!sentInputs[1].requestId.isNullOrBlank())
+
+            val projects = listOf("p-a", "p-b").map { RegisteredProject(projectId = it, name = "같은 이름") }
+            val order = listOf("p-a", "p-b", "p-a")
+            order.forEachIndexed { index, id ->
+                vm.selectProjectTarget(id)
+                vm.edit("첫 요청 $index")
+                repeat(2) { vm.send("orch-1", projects) }
+                runCurrent()
+            }
+            assertEquals(order, sentInputs.drop(2).map { it.targetProjectId })
+            assertEquals(listOf("첫 요청 0", "첫 요청 1", "첫 요청 2"), sentInputs.drop(2).map { it.content })
+            vm.selectProjectTarget("p-b")
+            vm.edit("다른 프로젝트로 전달하면 안 되는 요청")
+            vm.syncAvailableProjects(projects.take(1))
+            vm.send("orch-1", projects.take(1))
+            runCurrent()
+            assertEquals(5, sentInputs.size)
+            assertTrue(vm.state.value.resultIsError)
+            assertEquals("다른 프로젝트로 전달하면 안 되는 요청", vm.state.value.input)
+            assertEquals("p-b", vm.state.value.selectedProjectId)
         } finally {
             vmNormal.setVisible(false)
             vm.setVisible(false)
