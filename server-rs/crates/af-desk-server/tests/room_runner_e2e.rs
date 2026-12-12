@@ -108,7 +108,8 @@ impl Fixture {
             {"provider":"codex","account":"default","model":"codex-test-model"},
             {"provider":"claude","account":"default","model":"claude-sonnet-5-5"},
             {"provider":"codex","account":"default","model":"gpt-6.2"},
-            {"provider":"agy","account":"default","model":"gemini-4-neon"}
+            {"provider":"agy","account":"default","model":"gemini-4-neon"},
+            {"provider":"agy","account":"default","model":"gemini-4-neon-high"}
         ]);
         let (status, response) = fixture
             .request(
@@ -133,6 +134,16 @@ impl Fixture {
     }
 
     async fn request(&self, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
+        self.request_as(TOKEN, method, path, body).await
+    }
+
+    async fn request_as(
+        &self,
+        token: &str,
+        method: Method,
+        path: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
         let port = self.server.port();
         let socket = TcpStream::connect(("127.0.0.1", port))
             .await
@@ -151,7 +162,7 @@ impl Fixture {
             .uri(path)
             .header("host", format!("127.0.0.1:{port}"))
             .header("content-type", "application/json")
-            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("authorization", format!("Bearer {token}"))
             .body(Full::new(payload))
             .expect("request");
         let response = sender.send_request(request).await.expect("HTTP response");
@@ -508,7 +519,7 @@ else
             *'"method":"session/new"'*)
                 url=$(printf '%s' "$line" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
                 auth=$(printf '%s' "$line" | sed -n 's/.*"value":"\(Bearer [^"]*\)".*/\1/p')
-                printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-conv-$count\",\"modes\":{\"availableModes\":[{\"id\":\"default\"},{\"id\":\"plan\"}]}}}"
+                printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-conv-$count\",\"modes\":{\"availableModes\":[{\"id\":\"default\"},{\"id\":\"plan\"}]},\"configOptions\":[{\"id\":\"model\",\"options\":[{\"value\":\"gemini-4-neon\"}]},{\"id\":\"thought_level\",\"options\":[{\"value\":\"low\"},{\"value\":\"high\"}]}]}}"
                 ;;
             *'"method":"session/set_mode"'*)
                 printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"modeId\":\"plan\"}}"
@@ -516,6 +527,8 @@ else
             *'"method":"session/set_config_option"'*)
                 case "$line" in
                     *'"configId":"mode"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"configOptions\":[{\"id\":\"mode\",\"currentValue\":\"plan\"}]}}" ;;
+                    *'"configId":"thought_level"'*'"value":"high"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"configOptions\":[{\"id\":\"thought_level\",\"currentValue\":\"high\"}]}}" ;;
+                    *'"configId":"model"'*'"value":"gemini-4-neon"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"gemini-4-neon\"}]}}" ;;
                     *) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
                 esac
                 ;;
@@ -1760,14 +1773,83 @@ async fn room_bot_on_agy_executes_via_acp_stdio_without_print_flags() {
         .await;
     assert_eq!(st, StatusCode::CREATED, "{created_room_write}");
 
+    let (status, issued) = fixture
+        .request(
+            Method::POST,
+            "/api/network/mobile-pair",
+            json!({"allowLoopback": true, "scope": "mobile:standard"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, session) = fixture
+        .request(
+            Method::POST,
+            "/api/auth/pair/exchange",
+            json!({
+                "code": issued["code"], "env": issued["environmentId"],
+                "deviceId": "room-ios", "deviceName": "room-ios", "platform": "ios"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let token = session["sessionToken"].as_str().expect("mobile session");
+    let message = json!({
+        "content": "AGY 방 응답 확인",
+        "replyTarget": {"mode": "bot", "botId": "bot-agy-write"}
+    });
+    let (st, refusal) = fixture
+        .request_as(
+            token,
+            Method::POST,
+            "/api/bots/rooms/room-agy-write/messages",
+            message.clone(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{refusal}");
+    assert_eq!(refusal["error"]["capability"], "providers.agy_read_only");
+    let idle = fixture.wait_for_room_state("room-agy-write", "IDLE").await;
+    assert_eq!(idle["messages"], json!([]));
+    assert_eq!(fixture.call_count(), 0);
+    let (st, halted) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-agy-write/halt",
+            json!({"state": "HALTED_LOOP"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{halted}");
+    let before = fixture
+        .wait_for_room_state("room-agy-write", "HALTED_LOOP")
+        .await;
+    let resume = json!({
+        "content": "AGY 방 응답 확인", "resume": true, "turnSeq": before["turnSeq"],
+        "replyTarget": {"mode": "bot", "botId": "bot-agy-write"}
+    });
+    for _ in 0..2 {
+        let (st, refusal) = fixture
+            .request_as(
+                token,
+                Method::POST,
+                "/api/bots/rooms/room-agy-write/messages",
+                resume.clone(),
+            )
+            .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{refusal}");
+        assert_eq!(refusal["error"]["code"], "capability_unavailable");
+        assert_eq!(refusal["error"]["capability"], "providers.agy_read_only");
+        let room = fixture
+            .wait_for_room_state("room-agy-write", "HALTED_LOOP")
+            .await;
+        for key in ["turnSeq", "activeChainId", "messages", "ownerCards"] {
+            assert_eq!(room[key], before[key], "{key}");
+        }
+        assert_eq!(fixture.call_count(), 0);
+    }
     let (st, sent_write) = fixture
         .request(
             Method::POST,
             "/api/bots/rooms/room-agy-write/messages",
-            json!({
-                "content": "AGY 방 응답 확인",
-                "replyTarget": { "mode": "bot", "botId": "bot-agy-write" }
-            }),
+            resume,
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{sent_write}");
@@ -1779,6 +1861,20 @@ async fn room_bot_on_agy_executes_via_acp_stdio_without_print_flags() {
     assert_eq!(msgs[1]["senderBotId"], "bot-agy-write");
     assert_eq!(msgs[1]["provider"], "agy");
     assert_eq!(msgs[1]["content"], "AGY_REPLY_V1");
+    assert_eq!(fixture.call_count(), 1);
+    let (st, follow_up) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-agy-write/messages",
+            message,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{follow_up}");
+    let room = fixture
+        .wait_for_room_state("room-agy-write", "COMPLETED")
+        .await;
+    assert_eq!(room["messages"][3]["senderBotId"], "bot-agy-write");
+    assert_eq!(fixture.call_count(), 2);
 
     let argv = fixture.invocation(1, "argv");
     let args: Vec<&str> = argv.lines().collect();
@@ -1787,6 +1883,262 @@ async fn room_bot_on_agy_executes_via_acp_stdio_without_print_flags() {
         vec!["acp", "--stdio", "--process-per-session", "--sandbox"]
     );
     assert!(!args.iter().any(|arg| *arg == "-p" || *arg == "--print"));
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn room_mixed_providers_keep_exact_speaker_model_and_previous_reply_across_restarts() {
+    for mode in ["workspace_write", "read_only"] {
+        let mut fixture = Fixture::start().await;
+        let participants = [
+            ("writer", "claude", "claude-sonnet-5-5"),
+            ("publisher", "agy", "gemini-4-neon-high"),
+            ("editor", "codex", "gpt-6.2"),
+        ];
+        for (bot, provider, model) in participants {
+            let (status, body) = fixture
+                .request(
+                    Method::POST,
+                    "/api/bots",
+                    json!({
+                        "botId":bot, "slug":bot, "displayName":bot, "role":"assistant",
+                        "agentHarness":provider, "model":model, "writeMode":mode
+                    }),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+        }
+        let room =
+            json!({"roomId":"mixed", "mode":"pipeline", "botIds":["writer","publisher","editor"]});
+        let (status, mut previous) = fixture.request(Method::POST, "/api/rooms", room).await;
+        assert_eq!(status, StatusCode::CREATED, "{previous}");
+        let mut calls = 0;
+        let mut last_reply = None::<String>;
+        for (step, index) in [0, 1, 2, 1, 0].into_iter().enumerate() {
+            let (bot, provider, model) = participants[index];
+            let input = format!("C59_STEP_{}", step + 1);
+            let (status, sent) = fixture.request(Method::POST, "/api/rooms/mixed/messages", json!({
+                "content":input, "turnSeq":previous["turnSeq"], "replyTarget":{"mode":"bot","botId":bot}
+            })).await;
+            if mode == "read_only" && provider == "agy" {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{sent}");
+                assert_eq!(sent["error"]["capability"], "providers.agy_read_only");
+                let (status, current) = fixture
+                    .request(Method::GET, "/api/rooms/mixed", Value::Null)
+                    .await;
+                assert_eq!(status, StatusCode::OK);
+                for field in ["state", "turnSeq", "activeChainId", "messages"] {
+                    assert_eq!(current[field], previous[field], "{field}");
+                }
+            } else {
+                assert_eq!(status, StatusCode::OK, "{sent}");
+                calls += 1;
+                previous = fixture.wait_for_room_state("mixed", "COMPLETED").await;
+                let messages = previous["messages"].as_array().unwrap();
+                assert_eq!(messages.len(), calls as usize * 2);
+                assert_eq!(messages[messages.len() - 2]["content"], input);
+                let reply = messages.last().unwrap();
+                assert_eq!(reply["senderBotId"], bot);
+                assert_eq!(reply["provider"], provider);
+                assert_eq!(reply["model"], model);
+                assert_eq!(fixture.invocation(calls, "provider"), provider);
+                let prompt = fixture.invocation(calls, "prompt");
+                assert!(prompt.contains(&input));
+                if let Some(prior) = &last_reply {
+                    assert!(
+                        prompt.contains(prior),
+                        "missing previous response on step {step}"
+                    );
+                }
+                if provider == "agy" {
+                    let rpc = fixture.invocation(calls, "rpc");
+                    let options: Vec<Value> = rpc
+                        .lines()
+                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                        .filter(|req| req["method"] == "session/set_config_option")
+                        .collect();
+                    for (key, value) in [("model", "gemini-4-neon"), ("thought_level", "high")] {
+                        assert!(
+                            options.iter().any(|req| req["params"]["configId"] == key
+                                && req["params"]["value"] == value),
+                            "{key}"
+                        );
+                    }
+                } else {
+                    assert!(
+                        fixture
+                            .invocation(calls, "argv")
+                            .lines()
+                            .any(|arg| arg == model)
+                    );
+                }
+                let result = reply["content"].as_str().unwrap();
+                assert!(
+                    result.contains(&format!("_V{calls}")),
+                    "stale answer at {step}"
+                );
+                last_reply = Some(result.to_string());
+            }
+            assert_eq!(fixture.call_count(), calls);
+            if step == 1 || step == 4 {
+                fixture.server.shutdown().await;
+                fixture = Fixture::start_at(fixture.root).await;
+                let (status, restored) = fixture
+                    .request(Method::GET, "/api/rooms/mixed", Value::Null)
+                    .await;
+                assert_eq!(status, StatusCode::OK);
+                for field in ["state", "turnSeq", "activeChainId", "messages"] {
+                    assert_eq!(restored[field], previous[field], "{field}");
+                }
+                assert_eq!(fixture.call_count(), calls);
+            }
+        }
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn room_preflight_checks_selected_automatic_advance_and_drill_targets_before_writes() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (status, bot) = fixture.request(Method::POST, "/api/bots", json!({
+        "botId":"publisher", "slug":"publisher", "displayName":"Publisher",
+        "role":"assistant","agentHarness":"agy","model":"gemini-4-neon","writeMode":"workspace_write"
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{bot}");
+    let mut room = json!({"roomId":"preflight","mode":"coordinator","coordinatorBotId":"publisher","botIds":["bot-b","publisher"]});
+    room["starterPrompt"] = json!("start");
+    let (status, error) = fixture
+        .request(Method::POST, "/api/rooms", room.clone())
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
+    assert_eq!(
+        fixture
+            .request(Method::GET, "/api/rooms/preflight", Value::Null)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    room.as_object_mut().unwrap().remove("starterPrompt");
+    let (status, created) = fixture.request(Method::POST, "/api/rooms", room).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    for (action, body) in [
+        ("advance", json!({})),
+        ("messages", json!({"content":"auto"})),
+        (
+            "messages",
+            json!({"content":"all", "replyTarget":{"mode":"all"}}),
+        ),
+        (
+            "messages",
+            json!({"content":"drill","deepDrill":true,"replyTarget":{"mode":"bot","botId":"publisher"}}),
+        ),
+    ] {
+        let (status, error) = fixture
+            .request(
+                Method::POST,
+                &format!("/api/rooms/preflight/{action}"),
+                body,
+            )
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{action} {error}");
+        assert_eq!(error["error"]["capability"], "providers.agy_read_only");
+        let (_, current) = fixture
+            .request(Method::GET, "/api/rooms/preflight", Value::Null)
+            .await;
+        for field in ["state", "turnSeq", "activeChainId", "messages"] {
+            assert_eq!(current[field], created[field], "{field}");
+        }
+        assert_eq!(fixture.call_count(), 0);
+    }
+    let (status, sent) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms/preflight/messages",
+            json!({
+                "content":"@publisher skip", "replyTarget":{"mode":"bot","botId":"bot-b"}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let completed = fixture.wait_for_room_state("preflight", "COMPLETED").await;
+    assert_eq!(completed["messages"][1]["senderBotId"], "bot-b");
+    assert_eq!(fixture.call_count(), 1);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn room_selected_nonlocal_member_is_not_dropped_or_replaced_by_ready_coordinator() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (status, bot) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId":"publisher","slug":"publisher","displayName":"Publisher","role":"assistant",
+                "agentHarness":"agy","model":"gemini-4-neon","writeMode":"read_only"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{bot}");
+    let (status, created) = fixture.request(Method::POST, "/api/rooms", json!({
+        "roomId":"ready","mode":"coordinator","coordinatorBotId":"bot-b","members":["bot-b","publisher"]
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let path = "/api/rooms/ready/messages";
+    let mentions = json!({"text":"@bot-claude @publisher compare"});
+    let (status, error) = fixture.request(Method::POST, path, mentions.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
+    assert_eq!(error["error"]["capability"], "providers.agy_read_only");
+    let (status, host) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/hosts",
+            json!({
+                "hostId":"remote","kind":"ssh","label":"Remote","address":"192.0.2.1"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{host}");
+    let (status, moved) = fixture
+        .request(
+            Method::PATCH,
+            "/api/bots/publisher",
+            json!({"execHostId":"remote"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    for body in [
+        json!({"content":"blocked","replyTarget":{"mode":"bot","botId":"publisher"}}),
+        json!({"content":"@publisher blocked"}),
+        mentions,
+    ] {
+        let (status, error) = fixture.request(Method::POST, path, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["error"]["code"], "host_unavailable");
+        let (status, current) = fixture
+            .request(Method::GET, "/api/rooms/ready", Value::Null)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        for field in ["state", "turnSeq", "activeChainId", "messages"] {
+            assert_eq!(current[field], created[field], "{field}");
+        }
+        assert_eq!(fixture.call_count(), 0);
+    }
+    let (status, sent) = fixture
+        .request(
+            Method::POST,
+            path,
+            json!({
+                "content":"@publisher skip", "replyTarget":{"mode":"bot","botId":"bot-b"}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let completed = fixture.wait_for_room_state("ready", "COMPLETED").await;
+    assert_eq!(completed["messages"][1]["senderBotId"], "bot-b");
+    assert_eq!(fixture.call_count(), 1);
     fixture.finish().await;
 }
 
