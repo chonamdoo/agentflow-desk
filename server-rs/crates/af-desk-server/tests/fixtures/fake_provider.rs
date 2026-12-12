@@ -294,6 +294,11 @@ fn main() -> Result<()> {
     let exe = std::env::current_exe()?;
     let config: Value = serde_json::from_slice(&fs::read(exe.with_extension("json"))?)?;
     let mut provider = config["provider"].as_str().unwrap();
+    if provider == "hold" {
+        let gate = fs::File::open(exe.with_extension("hold"))?;
+        gate.lock_shared()?;
+        return Ok(());
+    }
     let argv: Vec<_> = std::env::args().skip(1).collect();
     let mut record = json!({"argv":argv,"stdin":[],"mcpConfigs":[]});
     if provider == "probe" {

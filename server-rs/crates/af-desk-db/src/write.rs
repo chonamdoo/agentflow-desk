@@ -1843,9 +1843,8 @@ impl DeskDb {
     }
 
     pub fn get_automation_run(&self, run_id: &str) -> Result<AutomationRunRecord, DbError> {
-        self.list_scheduled_runs(200)?
-            .into_iter()
-            .find(|r| r.id == run_id)
+        self.query_automation_runs("WHERE id = ?1", [run_id])?
+            .pop()
             .ok_or_else(|| DbError::NotFound {
                 code: "automation_run_not_found",
                 message: format!("No automation run {run_id}"),
@@ -1873,6 +1872,17 @@ impl DeskDb {
         spec: AutomationRunSpec<'_>,
     ) -> Result<AutomationRunRecord, DbError> {
         let auto = self.get_automation(spec.automation_id)?;
+        let run_id = self.with_conn(|conn| {
+            with_write_tx(conn, |tx| Self::insert_automation_run(tx, &auto, spec))
+        })?;
+        self.get_automation_run(&run_id)
+    }
+
+    fn insert_automation_run(
+        tx: &Connection,
+        auto: &AutomationRecord,
+        spec: AutomationRunSpec<'_>,
+    ) -> Result<String, DbError> {
         let (run_id, now) = (new_uuid(), now_iso());
         let finished_at = matches!(
             spec.status,
@@ -1884,24 +1894,27 @@ impl DeskDb {
         } else {
             r#"{"kind":"automation"}"#
         };
-        let pid = spec.project_id.map(ToString::to_string);
+        let pid = spec.project_id;
         let scope_json = json!({ "projectId": pid }).to_string();
-        let work_key = spec
-            .work_key_override
-            .map(ToString::to_string)
-            .or(auto.work_key)
-            .unwrap_or_else(|| format!("automation:{}", auto.id));
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                tx.execute(
-                    "INSERT INTO automation_runs (id, automation_id, project_id, status, triggered_by, started_by, purpose, work_key, scope, skip_reason, session_id, started_at, finished_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                    params![run_id, auto.id, pid, spec.status, spec.triggered_by, started_by, auto.name, work_key, scope_json, spec.skip_reason, spec.session_id, now, finished_at],
-                )?;
-                let _ = append_event_on_conn(tx, spec.session_id, "automation.run.started", &json!({ "runId": run_id, "automationId": auto.id, "status": spec.status, "triggeredBy": spec.triggered_by, "sessionId": spec.session_id }))?;
-                Ok(())
-            })
-        })?;
-        self.get_automation_run(&run_id)
+        let fallback;
+        let work_key = match spec.work_key_override.or(auto.work_key.as_deref()) {
+            Some(key) => key,
+            None => {
+                fallback = format!("automation:{}", auto.id);
+                &fallback
+            }
+        };
+        tx.execute(
+            "INSERT INTO automation_runs (id, automation_id, project_id, status, triggered_by, started_by, purpose, work_key, scope, skip_reason, session_id, started_at, finished_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![run_id, auto.id, pid, spec.status, spec.triggered_by, started_by, auto.name, work_key, scope_json, spec.skip_reason, spec.session_id, now, finished_at],
+        )?;
+        append_event_on_conn(
+            tx,
+            spec.session_id,
+            "automation.run.started",
+            &json!({ "runId": run_id, "automationId": auto.id, "status": spec.status, "triggeredBy": spec.triggered_by, "sessionId": spec.session_id }),
+        )?;
+        Ok(run_id)
     }
 
     pub fn update_automation_run_state(
@@ -1992,24 +2005,39 @@ impl DeskDb {
 
     pub fn consume_automation_skip_next(
         &self,
-        automation_id: &str,
+        auto: &AutomationRecord,
         project_id: Option<&str>,
-    ) -> Result<bool, DbError> {
-        let now = now_iso();
-        self.with_conn(|conn| {
+        slot: &str,
+    ) -> Result<Option<AutomationRunRecord>, DbError> {
+        let skipped = self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let mut candidates = project_id.map(ToString::to_string).into_iter().collect::<Vec<_>>();
-                candidates.push("_global".to_string());
-                for scope in candidates {
-                    let skip_at: Option<Option<String>> = tx.query_row("SELECT skip_at FROM automation_schedules WHERE automation_id = ?1 AND project_id = ?2 LIMIT 1", params![automation_id, scope], |r| r.get(0)).optional()?;
-                    if skip_at.flatten().is_some() {
-                        tx.execute("UPDATE automation_schedules SET skip_at = NULL, updated_at = ?1 WHERE automation_id = ?2 AND project_id = ?3", params![now, automation_id, scope])?;
-                        return Ok(true);
+                for scope in project_id.into_iter().chain(["_global"]) {
+                    let changed = tx.execute(
+                        "UPDATE automation_schedules SET skip_at = NULL, updated_at = ?1
+                         WHERE automation_id = ?2 AND project_id = ?3 AND skip_at IS NOT NULL",
+                        params![now_iso(), auto.id, scope],
+                    )?;
+                    if changed != 0 {
+                        return Self::insert_automation_run(
+                            tx,
+                            auto,
+                            AutomationRunSpec {
+                                automation_id: &auto.id,
+                                project_id,
+                                triggered_by: "cron",
+                                status: "skipped",
+                                session_id: None,
+                                skip_reason: Some("skip_next"),
+                                work_key_override: Some(slot),
+                            },
+                        )
+                        .map(Some);
                     }
                 }
-                Ok(false)
+                Ok(None)
             })
-        })
+        })?;
+        skipped.map(|id| self.get_automation_run(&id)).transpose()
     }
 
     pub fn has_automation_run_for_work_key(
@@ -2036,18 +2064,13 @@ impl DeskDb {
         work_key: &str,
         project_id: Option<&str>,
     ) -> Result<Vec<AutomationRunRecord>, DbError> {
-        Ok(self
-            .list_scheduled_runs(200)?
-            .into_iter()
-            .filter(|r| {
-                matches!(r.status.as_str(), "queued" | "running")
-                    && (r.automation_id == automation_id || r.work_key == work_key)
-                    && match (project_id, r.project_id.as_deref()) {
-                        (Some(want), Some(actual)) => want == actual,
-                        _ => true,
-                    }
-            })
-            .collect())
+        self.query_automation_runs(
+            "WHERE status IN ('queued', 'running')
+               AND (automation_id = ?1 OR work_key = ?2)
+               AND (?3 IS NULL OR project_id IS NULL OR project_id = ?3)
+             ORDER BY started_at DESC",
+            params![automation_id, work_key, project_id],
+        )
     }
 
     pub fn is_automation_run_session(&self, session_id: &str) -> Result<bool, DbError> {

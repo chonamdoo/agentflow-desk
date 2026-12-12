@@ -60,6 +60,29 @@ impl From<DbError> for AutomationExecuteError {
     }
 }
 
+fn lock_admission<'a>(
+    db: &DeskDb,
+    state: &'a Batch3State,
+) -> Result<(std::sync::MutexGuard<'a, ()>, Option<std::fs::File>), DbError> {
+    let guard = state
+        .automation_admission
+        .lock()
+        .map_err(|_| DbError::Poisoned)?;
+    let Some(path) = db.db_path() else {
+        return Ok((guard, None));
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+    }
+    let file = options.open(path.with_extension("automation.lock"))?;
+    file.lock()?;
+    Ok((guard, Some(file)))
+}
+
 struct RunDispatchOpts<'a> {
     triggered_by: &'a str,
     trigger_context: Option<&'a Value>,
@@ -1120,6 +1143,7 @@ pub async fn execute_manual_automation_run(
             let wait_db = Arc::clone(&runtime.db);
             let wait_data_dir_for_db = wait_data_dir.clone();
             let wait_provider_update = Arc::clone(&runtime.state.provider_update);
+            let wait_state = Arc::clone(&runtime.state);
             let wait_res = run_db_err(&runtime.db, move |db| {
                 let auto = db.get_automation(&aid)?;
                 let eff = resolve_effective_project_id(db, &auto, pid_opt.as_deref());
@@ -1175,6 +1199,7 @@ pub async fn execute_manual_automation_run(
                 let effective_model =
                     crate::policy_shadow::resolved_model_for_cli(&policy_resolved);
                 let wk = normalize_work_key(auto.work_key.as_deref(), &auto.id);
+                let _admission = lock_admission(db, &wait_state)?;
                 let behind: Vec<String> = db
                     .find_active_automation_runs(&auto.id, &wk, eff.as_deref())?
                     .into_iter()
@@ -1359,6 +1384,7 @@ async fn execute_automation_run_inner(
     let check_overlap = opts.check_overlap;
     let actor_grant = opts.actor_grant;
     let provider_update_exec = Arc::clone(&runtime.state.provider_update);
+    let state = Arc::clone(&runtime.state);
     let prepared = tokio::task::spawn_blocking(move || {
         let auto = db.get_automation(&aid)?;
         let eff_pid = resolve_effective_project_id(&db, &auto, pid_opt.as_deref());
@@ -1420,6 +1446,13 @@ async fn execute_automation_run_inner(
             })
         });
         let wk = normalize_work_key(auto.work_key.as_deref(), &auto.id);
+        let admission = lock_admission(&db, &state)?;
+        if trig == "cron"
+            && let Some(slot) = wk_clone.as_deref()
+            && db.has_automation_run_for_work_key(&auto.id, slot)?
+        {
+            return Err(bad_db("automation_slot_taken", "Cron slot already recorded").into());
+        }
         if check_overlap {
             let active = db.find_active_automation_runs(&auto.id, &wk, eff_pid.as_deref())?;
             if !active.is_empty() {
@@ -1522,6 +1555,7 @@ async fn execute_automation_run_inner(
             None,
             rendered_wk.as_deref(),
         ))?;
+        drop(admission);
         let Some(session) = session_opt else {
             let err_val = json!({
                 "code": crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE,
@@ -1766,7 +1800,8 @@ pub async fn run_automation_scheduler_tick(
         let (auto_c, sk_c) = (auto.clone(), slot_key.clone());
         let sched_data_dir = runtime.data_dir.clone();
         let sched_host_mode = runtime.state.current_host_mode();
-        let Ok((paused, already, skip_next, eff_pid)) = run_db_err(&runtime.db, move |db| {
+        let state = Arc::clone(&runtime.state);
+        let Ok(Some((eff_pid, skipped))) = run_db_err(&runtime.db, move |db| {
             let eff_pid = resolve_effective_project_id(db, &auto_c, None);
             let settings = af_desk_db::read_settings_json(&sched_data_dir);
             let global_paused = crate::policy_shadow::read_automations_globally_paused(&settings);
@@ -1783,42 +1818,21 @@ pub async fn run_automation_scheduler_tick(
             )
             .is_err()
             {
-                return Ok((true, false, false, eff_pid));
+                return Ok(None);
             }
+            let _admission = lock_admission(db, &state)?;
             if db.has_automation_run_for_work_key(&auto_c.id, &sk_c)? {
-                return Ok((false, true, false, eff_pid));
+                return Ok(None);
             }
-            Ok((
-                false,
-                false,
-                db.consume_automation_skip_next(&auto_c.id, eff_pid.as_deref())?,
-                eff_pid,
-            ))
+            let skipped = db.consume_automation_skip_next(&auto_c, eff_pid.as_deref(), &sk_c)?;
+            Ok(Some((eff_pid, skipped)))
         })
         .await
         else {
             continue;
         };
-        if paused || already {
-            continue;
-        }
-        if skip_next {
-            let (aid_s, pid_s, wk_s) = (auto.id.clone(), eff_pid.clone(), slot_key.clone());
-            if let Ok(skipped) = run_db_err(&runtime.db, move |db| {
-                db.create_automation_run_with_details(run_spec(
-                    &aid_s,
-                    pid_s.as_deref(),
-                    "cron",
-                    "skipped",
-                    None,
-                    Some("skip_next"),
-                    Some(&wk_s),
-                ))
-            })
-            .await
-            {
-                dispatched.push(skipped);
-            }
+        if let Some(skipped) = skipped {
+            dispatched.push(skipped);
             continue;
         }
         if let Ok(run) = execute_automation_run(
