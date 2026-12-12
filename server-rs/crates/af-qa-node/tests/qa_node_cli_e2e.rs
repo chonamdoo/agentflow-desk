@@ -1037,7 +1037,32 @@ fn closed_world_verdict_mapping_never_fabricates_binding_or_required_test_ids() 
     let wrong = parse_app_qa_summary_v2(&summary.to_string(), &job);
     assert_eq!(wrong.verdict, QaVerdict::Blocked);
     assert_eq!(wrong.code.as_deref(), Some("binding_mismatch"));
+    summary["deviceId"] = json!(null);
+    for device in [
+        json!({"id": "emulator-5554"}),
+        json!({"platform": "ios", "id": "emulator-5554"}),
+    ] {
+        summary["devices"] = json!([device]);
+        let unbound = parse_app_qa_summary_v2(&summary.to_string(), &job);
+        assert_eq!(unbound.verdict, QaVerdict::Blocked);
+    }
+    summary["devices"] = json!([{"platform": "android", "id": "emulator-5554"}]);
+    let platform_only = parse_app_qa_summary_v2(&summary.to_string(), &job);
+    assert_eq!(platform_only.verdict, QaVerdict::Pass);
     summary["deviceId"] = json!("emulator-5554");
+    for devices in [
+        json!([{"id": "foreign-device"}]),
+        json!([{"platform": "ios", "id": "foreign-device"}]),
+        json!([{"platform": "android", "id": "emulator-5554"}, {"id": "foreign-device"}]),
+    ] {
+        summary["devices"] = devices;
+        let conflict = parse_app_qa_summary_v2(&summary.to_string(), &job);
+        assert_eq!(conflict.verdict, QaVerdict::Blocked);
+        assert_eq!(conflict.code.as_deref(), Some("binding_mismatch"));
+        assert_eq!(conflict.failed_step.as_deref(), Some("device_id_mismatch"));
+        assert!(conflict.device_id.is_none());
+    }
+    summary["devices"] = json!([{"id": "emulator-5554"}]);
     summary["tests"][0]["deviceId"] = json!("foreign-device");
     let mixed = parse_app_qa_summary_v2(&summary.to_string(), &job);
     assert!(mixed.device_id.is_none());

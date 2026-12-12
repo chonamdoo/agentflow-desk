@@ -389,22 +389,27 @@ pub fn parse_app_qa_summary_v2(raw_text: &str, job: &QaJobContext) -> ExecutionO
         override_failed_step = Some("required_test_ids_missing".to_string());
     }
 
-    let platform_devices = parsed
-        .devices
-        .as_deref()
-        .unwrap_or_default()
+    let devices = parsed.devices.as_deref().unwrap_or_default();
+    let mut platform_devices = devices
         .iter()
         .filter(|d| d.platform.as_deref() == Some(job.platform.as_str()));
     let matched_device = platform_devices.clone().next();
     let first_test = raw_tests.first();
-    let mut device_ids = platform_devices
-        .filter_map(|d| d.id.as_deref())
-        .chain(parsed.device_id.as_deref())
-        .chain(raw_tests.iter().filter_map(|t| t.device_id.as_deref()))
-        .map(str::trim);
+    let mut device_ids = parsed
+        .device_id
+        .as_deref()
+        .into_iter()
+        .chain(raw_tests.iter().filter_map(|t| t.device_id.as_deref()));
     let device_id = device_ids
         .next()
-        .filter(|id| *id == job.device_id.trim() && device_ids.all(|other| other == *id))
+        .or_else(|| platform_devices.find_map(|d| d.id.as_deref()))
+        .map(str::trim)
+        .filter(|id| {
+            *id == job.device_id.trim()
+                && device_ids
+                    .chain(devices.iter().filter_map(|d| d.id.as_deref()))
+                    .all(|other| other.trim() == *id)
+        })
         .and_then(non_empty_opt);
     if verdict == QaVerdict::Pass && device_id.is_none() {
         verdict = QaVerdict::Blocked;
