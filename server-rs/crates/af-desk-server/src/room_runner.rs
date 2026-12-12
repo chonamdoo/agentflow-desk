@@ -1647,7 +1647,7 @@ pub(crate) fn room_opening_rejection(
             }
             Err(err) => return Err(err),
         };
-        if bot["state"] == "active" && db.ensure_bot_exec_host_local_ready(id).is_ok() {
+        if bot["state"] == "active" {
             bots.push(bot);
         }
     }
@@ -1713,9 +1713,13 @@ pub(crate) fn room_opening_rejection(
         return Ok(Some(err));
     }
     for id in targets {
-        let Some(bot) = bots.iter().find(|bot| bot["botId"] == id) else {
-            continue;
-        };
+        let bot =
+            bots.iter()
+                .find(|bot| bot["botId"] == id)
+                .ok_or_else(|| DbError::InvalidInput {
+                    code: "invalid_reply_target",
+                    message: "지정한 봇이 이 그룹방의 활성 멤버가 아닙니다.".to_owned(),
+                })?;
         let context = if !opening.deep_drill && is_deep_drill_bot(bot) {
             BotTurnContext::DeepDrillPass1
         } else {
@@ -1742,6 +1746,7 @@ fn room_target_rejection(
     grant: af_protocol::policy::ElevationGrant,
 ) -> Result<Option<crate::providers::ProviderError>, DbError> {
     let bot_id = bot["botId"].as_str().expect("verified member id");
+    db.ensure_bot_exec_host_local_ready(bot_id)?;
     let (provider_id, model, _) = resolve_bot_provider(db, bot_id)?;
     let provider =
         SupportedProvider::from_id(&provider_id).map_err(|err| DbError::InvalidInput {

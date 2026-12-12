@@ -2029,7 +2029,6 @@ async fn room_preflight_checks_selected_automatic_advance_and_drill_targets_befo
             "messages",
             json!({"content":"all", "replyTarget":{"mode":"all"}}),
         ),
-        ("messages", json!({"text":"@bot-claude @publisher compare"})),
         (
             "messages",
             json!({"content":"drill","deepDrill":true,"replyTarget":{"mode":"bot","botId":"publisher"}}),
@@ -2063,6 +2062,81 @@ async fn room_preflight_checks_selected_automatic_advance_and_drill_targets_befo
         .await;
     assert_eq!(status, StatusCode::OK, "{sent}");
     let completed = fixture.wait_for_room_state("preflight", "COMPLETED").await;
+    assert_eq!(completed["messages"][1]["senderBotId"], "bot-b");
+    assert_eq!(fixture.call_count(), 1);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn room_selected_nonlocal_member_is_not_dropped_or_replaced_by_ready_coordinator() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (status, bot) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId":"publisher","slug":"publisher","displayName":"Publisher","role":"assistant",
+                "agentHarness":"agy","model":"gemini-4-neon","writeMode":"read_only"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{bot}");
+    let (status, created) = fixture.request(Method::POST, "/api/rooms", json!({
+        "roomId":"ready","mode":"coordinator","coordinatorBotId":"bot-b","members":["bot-b","publisher"]
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let path = "/api/rooms/ready/messages";
+    let mentions = json!({"text":"@bot-claude @publisher compare"});
+    let (status, error) = fixture.request(Method::POST, path, mentions.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
+    assert_eq!(error["error"]["capability"], "providers.agy_read_only");
+    let (status, host) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/hosts",
+            json!({
+                "hostId":"remote","kind":"ssh","label":"Remote","address":"192.0.2.1"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{host}");
+    let (status, moved) = fixture
+        .request(
+            Method::PATCH,
+            "/api/bots/publisher",
+            json!({"execHostId":"remote"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    for body in [
+        json!({"content":"blocked","replyTarget":{"mode":"bot","botId":"publisher"}}),
+        json!({"content":"@publisher blocked"}),
+        mentions,
+    ] {
+        let (status, error) = fixture.request(Method::POST, path, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["error"]["code"], "host_unavailable");
+        let (status, current) = fixture
+            .request(Method::GET, "/api/rooms/ready", Value::Null)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        for field in ["state", "turnSeq", "activeChainId", "messages"] {
+            assert_eq!(current[field], created[field], "{field}");
+        }
+        assert_eq!(fixture.call_count(), 0);
+    }
+    let (status, sent) = fixture
+        .request(
+            Method::POST,
+            path,
+            json!({
+                "content":"@publisher skip", "replyTarget":{"mode":"bot","botId":"bot-b"}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let completed = fixture.wait_for_room_state("ready", "COMPLETED").await;
     assert_eq!(completed["messages"][1]["senderBotId"], "bot-b");
     assert_eq!(fixture.call_count(), 1);
     fixture.finish().await;
