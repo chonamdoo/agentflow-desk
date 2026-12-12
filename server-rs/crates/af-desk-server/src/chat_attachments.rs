@@ -564,6 +564,11 @@ impl PendingUploads {
         for (dest, bytes) in self.files.iter().zip(&self.contents) {
             let mut file = options.open(&dest.path)?;
             self.published += 1;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
             file.write_all(bytes)?;
             file.sync_all()?;
         }
@@ -1760,6 +1765,7 @@ mod tests {
     fn ingests_valid_png_and_strips_base64_from_body() {
         let root = std::env::temp_dir().join(format!("af-chat-att-ok-{}", new_uuid()));
         fs::create_dir_all(&root).expect("temp dir");
+        set_attachment_dir_mode(&root);
         let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 1];
         let body = json!({
             "content": "버그 화면 확인해줘",
@@ -1775,7 +1781,12 @@ mod tests {
         assert_eq!(saved[0].name, "bug shot.png");
         assert_eq!(saved[0].mime_type, "image/png");
         assert!(saved[0].is_image);
-        assert!(saved[0].path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&saved[0].path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         assert_eq!(fs::read(&saved[0].path).expect("read"), png);
         assert!(sanitized["attachments"][0].get("dataBase64").is_none());
         assert_eq!(sanitized["attachments"][0]["name"], "bug shot.png");
