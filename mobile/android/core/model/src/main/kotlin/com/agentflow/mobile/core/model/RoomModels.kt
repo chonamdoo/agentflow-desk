@@ -174,6 +174,7 @@ enum class RoomSendMode(
     val labelKo: String,
 ) {
     STEER("steer", "진행 중 방향 전달"),
+    QUEUE("queue", "대기열에 추가"),
     STOP_AND_SEND("stop_and_send", "멈추고 새로 보내기");
 
     companion object {

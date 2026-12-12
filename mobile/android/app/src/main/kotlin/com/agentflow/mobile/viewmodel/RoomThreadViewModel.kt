@@ -13,6 +13,13 @@ import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
 import com.agentflow.mobile.domain.repository.RoomRepository
+import com.agentflow.mobile.domain.repository.PendingRoomDelivery
+import com.agentflow.mobile.domain.repository.RoomDeliveryContext
+import com.agentflow.mobile.domain.repository.RoomDeliveryDeferred
+import com.agentflow.mobile.domain.repository.RoomSubmission
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toPersistentMap
+import kotlinx.coroutines.ensureActive
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.Job
@@ -51,6 +58,19 @@ class RoomThreadViewModel @Inject constructor(
     private var olderMessagesJob: Job? = null
     private var realtimeJob: Job? = null
     private var awaitingExpiryJob: Job? = null
+    private val owners = mutableMapOf<String, RoomDeliveryContext>()
+    private var connection = 0L
+    private var deliveryRevision = 0L
+
+    fun resetConnection() {
+        connection++
+        loadJob?.cancel()
+        olderMessagesJob?.cancel()
+        realtimeJob?.cancel()
+        awaitingExpiryJob?.cancel()
+        owners.clear()
+        mutableState.value = RoomThreadUiState()
+    }
 
     fun openRoom(roomId: String, cached: RoomSummary? = null) {
         val current = mutableState.value
@@ -61,8 +81,9 @@ class RoomThreadViewModel @Inject constructor(
         }
         loadJob?.cancel()
         loadJob = viewModelScope.launch {
+            val revision = deliveryRevision
             val (roomResult, pageResult) = coroutineScope {
-                val roomDeferred = async { roomRepository.getRoom(roomId) }
+                val roomDeferred = async { roomRepository.openThread(roomId) }
                 val pageDeferred = async {
                     roomRepository.listRoomMessagesPage(
                         roomId = roomId,
@@ -72,13 +93,36 @@ class RoomThreadViewModel @Inject constructor(
                 }
                 roomDeferred.await() to pageDeferred.await()
             }
+            ensureActive()
+            if (mutableState.value.roomId != roomId) return@launch
+            if (revision != deliveryRevision) {
+                refresh()
+                return@launch
+            }
             roomResult
-                .onSuccess { room ->
+                .onSuccess { thread ->
+                    val context = thread.context
+                    val previous = owners[roomId]
+                    if (context != null) {
+                        if (!roomRepository.isCurrentDelivery(context)) return@launch
+                        owners[roomId] = context
+                    }
+                    val currentState = mutableState.value
+                    val clean = if (context != null && previous != null && previous != context) {
+                        RoomThreadReducer.sendFailed(currentState, "", roomId).copy(
+                            composerInput = "",
+                            attachments = persistentListOf(),
+                            replyTarget = RoomReplyTarget.Auto,
+                            draftsByRoomId = (currentState.draftsByRoomId - roomId).toPersistentMap(),
+                        )
+                    } else {
+                        currentState
+                    }
                     val pageFailure = pageResult.exceptionOrNull()
                     val transientPageFailure = pageFailure != null && pageFailure !is UnsupportedOperationException
                     mutableState.value = RoomThreadReducer.loaded(
-                        state = mutableState.value,
-                        room = room,
+                        state = clean.copy(delivery = context, pending = if (clean.isSending) clean.pending else thread.pending),
+                        room = thread.room,
                         initialPage = pageResult.getOrNull(),
                         pageLoadFailed = transientPageFailure,
                     )
@@ -231,51 +275,10 @@ class RoomThreadViewModel @Inject constructor(
             current.room?.isRunning == true -> current.selectedSendMode
             else -> null
         }
-        val sentIds = sentAttachments.mapTo(mutableSetOf()) { it.id }
-        mutableState.value = RoomThreadReducer.sendStarted(current, sentAttachments.size, roomId = roomId)
-        viewModelScope.launch {
-            val turnSeq = if (resume || current.room?.isCompleted == true || current.room?.isHalted == true) {
-                null
-            } else {
-                current.room?.turnSeq
-            }
-            roomRepository.sendMessage(
-                roomId = roomId,
-                content = content,
-                turnSeq = turnSeq,
-                attachments = sentAttachments,
-                sendMode = effectiveSendMode,
-                resume = resume,
-                deepDrill = current.deepDrill.takeIf { it },
-                replyTarget = current.replyTarget,
-            )
-                .onSuccess { result ->
-                    mutableState.value = RoomThreadReducer.sendSucceeded(
-                        state = mutableState.value,
-                        updatedRoom = result.room,
-                        sentMessage = result.message,
-                        sentAttachmentIds = sentIds,
-                        roomId = roomId,
-                        sentContent = content,
-                    )
-                    if (mutableState.value.roomId == roomId) {
-                        scheduleAwaitingReplyExpiry()
-                    }
-                    mutatedChannel.trySend(roomId)
-                    if (result.room == null && mutableState.value.roomId == roomId) {
-                        roomRepository.getRoom(roomId).onSuccess { refreshed ->
-                            mutableState.value = RoomThreadReducer.refreshedAfterSend(mutableState.value, refreshed)
-                        }
-                    }
-                }
-                .onFailure { error ->
-                    val msg = error.message ?: "그룹 메시지를 보내지 못했습니다"
-                    mutableState.value = RoomThreadReducer.sendFailed(mutableState.value, msg, roomId = roomId)
-                    if (mutableState.value.roomId == roomId) {
-                        messageChannel.trySend(msg)
-                    }
-                }
-        }
+        val turnSeq = current.room?.takeUnless { resume || it.isCompleted || it.isHalted }?.turnSeq
+        deliver(
+            RoomSubmission(content, turnSeq, sentAttachments, effectiveSendMode, resume, current.deepDrill.takeIf { it }, current.replyTarget),
+        )
     }
 
     fun resumeRoom(prompt: String? = null) {
@@ -291,44 +294,94 @@ class RoomThreadViewModel @Inject constructor(
         val usedComposerDraft = explicitPrompt == null && current.composerInput.isNotBlank()
         val effectivePrompt = explicitPrompt
             ?: current.composerInput.trim().ifBlank { "계속 진행해 주세요." }
-        mutableState.value = RoomThreadReducer.sendStarted(current, 0, roomId = roomId)
+        deliver(RoomSubmission(effectivePrompt, null, resume = true), consumeText = usedComposerDraft)
+    }
+
+    fun retryDelivery(record: PendingRoomDelivery) {
+        if (record.canRetry) deliver(retry = record, consumeText = false)
+    }
+
+    private fun currentDelivery(epoch: Long, context: RoomDeliveryContext): Boolean {
+        if (connection != epoch || owners[context.roomId] != context) return false
+        deliveryRevision++
+        if (roomRepository.isCurrentDelivery(context)) return true
+        val failed = RoomThreadReducer.sendFailed(mutableState.value, "연결을 다시 확인해 주세요", context.roomId)
+        mutableState.value = if (failed.roomId == context.roomId) failed.copy(delivery = null, pending = null) else failed
+        if (failed.roomId == context.roomId) refresh()
+        return false
+    }
+
+    fun discardDelivery(record: PendingRoomDelivery) {
+        val current = mutableState.value
+        val context = current.delivery ?: return
+        if (current.pending != record || current.isSending || current.roomId != context.roomId) return
+        val epoch = connection
+        mutableState.value = RoomThreadReducer.sendStarted(current, 0, context.roomId)
         viewModelScope.launch {
-            roomRepository.sendMessage(
-                roomId = roomId,
-                content = effectivePrompt,
-                turnSeq = null,
-                attachments = emptyList(),
-                sendMode = null,
-                resume = true,
-            )
-                .onSuccess { result ->
-                    mutableState.value = RoomThreadReducer.sendSucceeded(
-                        state = mutableState.value,
-                        updatedRoom = result.room,
-                        sentMessage = result.message,
-                        roomId = roomId,
-                        sentContent = if (usedComposerDraft) effectivePrompt else null,
-                        clearComposerInput = usedComposerDraft,
-                        resetReplyTarget = false,
-                    )
-                    if (mutableState.value.roomId == roomId) {
-                        scheduleAwaitingReplyExpiry()
-                    }
-                    mutatedChannel.trySend(roomId)
-                    messageChannel.trySend("그룹 대화를 재개했습니다")
-                    if (result.room == null && mutableState.value.roomId == roomId) {
-                        roomRepository.getRoom(roomId).onSuccess { refreshed ->
-                            mutableState.value = RoomThreadReducer.refreshedAfterSend(mutableState.value, refreshed)
-                        }
-                    }
+            val result = roomRepository.discard(context, record)
+            if (!currentDelivery(epoch, context)) return@launch
+            val error = result.exceptionOrNull()?.message
+            val next = RoomThreadReducer.sendFailed(mutableState.value, error.orEmpty(), context.roomId)
+            if (next.roomId == context.roomId) {
+                mutableState.value = next.copy(errorMessage = error, pending = if (result.isSuccess) null else record)
+                if (result.isFailure) refresh()
+            } else {
+                mutableState.value = next
+            }
+        }
+    }
+
+    private fun deliver(
+        submission: RoomSubmission? = null,
+        retry: PendingRoomDelivery? = null,
+        consumeText: Boolean = true,
+    ) {
+        val current = mutableState.value
+        val context = current.delivery ?: return
+        val roomId = context.roomId
+        if (current.roomId != roomId || current.pending != retry || current.isSending || roomId in current.sendingRoomIds) return
+        val epoch = connection
+        val attachments = submission?.attachments.orEmpty()
+        val sentIds = attachments.mapTo(mutableSetOf()) { it.id }
+        mutableState.value = RoomThreadReducer.sendStarted(current, attachments.size, roomId)
+        viewModelScope.launch {
+            val result = if (submission != null) roomRepository.submit(context, submission)
+                else roomRepository.retry(context, requireNotNull(retry))
+            if (!currentDelivery(epoch, context)) return@launch
+            val error = result.exceptionOrNull()
+            val delivered = result.getOrNull()
+            var next = mutableState.value
+            if (delivered != null || error is RoomDeliveryDeferred) {
+                next = RoomThreadReducer.sendSucceeded(
+                    state = next,
+                    updatedRoom = delivered?.room,
+                    sentMessage = delivered?.message,
+                    sentAttachmentIds = sentIds,
+                    roomId = roomId,
+                    sentContent = submission?.content,
+                    clearComposerInput = consumeText,
+                    resetReplyTarget = submission?.resume == false,
+                )
+            }
+            if (error != null) {
+                val message = error.message ?: "그룹 메시지를 보내지 못했습니다"
+                next = RoomThreadReducer.sendFailed(next, message, roomId)
+                if (next.roomId == roomId) {
+                    if (error is RoomDeliveryDeferred) next = next.copy(pending = error.pending)
+                    messageChannel.trySend(message)
                 }
-                .onFailure { error ->
-                    val msg = error.message ?: "그룹 대화를 재개하지 못했습니다"
-                    mutableState.value = RoomThreadReducer.sendFailed(mutableState.value, msg, roomId = roomId)
-                    if (mutableState.value.roomId == roomId) {
-                        messageChannel.trySend(msg)
-                    }
+            } else {
+                if (next.roomId == roomId) next = next.copy(pending = null)
+                mutatedChannel.trySend(roomId)
+            }
+            mutableState.value = next
+            if (next.roomId == roomId) {
+                if (delivered != null) {
+                    scheduleAwaitingReplyExpiry()
+                    if (submission?.resume == true) messageChannel.trySend("그룹 대화를 재개했습니다")
                 }
+                if (delivered?.room == null || retry != null) refresh()
+            }
         }
     }
 

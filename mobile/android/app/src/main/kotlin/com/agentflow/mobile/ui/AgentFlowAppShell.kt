@@ -395,6 +395,9 @@ fun AgentFlowAppShell(
     LaunchedEffect(activeHost, homeState.authExpired) {
         if (lastHost != activeHost || homeState.authExpired) {
             briefingViewModel.syncSession(false, null)
+            if (lastHost?.id != activeHost?.id || lastHost?.baseUrl != activeHost?.baseUrl ||
+                lastHost?.pairedAtEpochMs != activeHost?.pairedAtEpochMs || homeState.authExpired
+            ) roomThreadViewModel.resetConnection()
             if (lastHost != null && lastHost != activeHost && currentKey is AppDestination.ProjectSession) pop()
             lastHost = activeHost
         }
@@ -718,7 +721,6 @@ fun AgentFlowAppShell(
                             push(AppDestination.HealthStudio)
                         },
                         onOpenRoom = { room ->
-                            roomThreadViewModel.openRoom(room.roomId, room)
                             push(AppDestination.RoomThread(room.roomId))
                         },
                         onCreateRoomClick = { showCreateRoomSheet = true },
@@ -736,9 +738,19 @@ fun AgentFlowAppShell(
                     val installedBots = remember(snapshot?.bots) {
                         snapshot?.bots.orEmpty().toImmutableList()
                     }
-                    LaunchedEffect(key.roomId) {
+                    if (activeHost == null || homeState.authExpired) {
+                        androidx.compose.foundation.layout.Column {
+                            TextButton(::pop) { Text("뒤로") }
+                            if (homeState.authExpired) Text("세션이 만료되었습니다")
+                            TextButton({ push(AppDestination.Pairing) }) { Text("기기 다시 연결") }
+                        }
+                        return@entry
+                    }
+                    if (lastHost != activeHost) return@entry
+                    LaunchedEffect(key.roomId, activeHost.id, activeHost.baseUrl, activeHost.pairedAtEpochMs) {
                         roomThreadViewModel.openRoom(key.roomId, cachedRoom)
                     }
+                    if (roomThreadState.roomId != key.roomId) return@entry
                     RoomThreadScreen(
                         state = roomThreadState,
                         installedBots = installedBots,
@@ -752,6 +764,8 @@ fun AgentFlowAppShell(
                         onAttachmentError = roomThreadViewModel::reportAttachmentError,
                         onInsertMention = roomThreadViewModel::insertMention,
                         onSendMessage = { roomThreadViewModel.sendMessage() },
+                        onRetryDelivery = roomThreadViewModel::retryDelivery,
+                        onDiscardDelivery = roomThreadViewModel::discardDelivery,
                         onSelectSendMode = roomThreadViewModel::selectSendMode,
                         onSelectReplyTarget = roomThreadViewModel::selectReplyTarget,
                         onReplyToBot = roomThreadViewModel::replyToBot,

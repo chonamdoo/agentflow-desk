@@ -55,7 +55,8 @@ import com.agentflow.mobile.domain.repository.BotOperationsRepository
 import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.GenUiRepository
-import com.agentflow.mobile.domain.repository.RoomRepository
+import com.agentflow.mobile.domain.repository.RoomSubmission
+import com.agentflow.mobile.domain.repository.RoomDeliveryContext
 import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
 import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.ui.screens.CANONICAL_ROOM_MODE_OPTIONS
@@ -573,7 +574,7 @@ class MobileParityViewModelsAndWorkingCardTest {
             ),
         )
 
-        val repo = object : RoomRepository {
+        val repo = object : TestRoomRepository {
             override suspend fun listRooms() = Result.success(listOf(initialRoom))
             override suspend fun getRoom(roomId: String) = Result.success(initialRoom.copy(roomId = roomId))
             override suspend fun createRoom(
@@ -617,7 +618,9 @@ class MobileParityViewModelsAndWorkingCardTest {
                 )
             }
 
-            override suspend fun sendMessage(roomId: String, content: String, turnSeq: Int?): Result<RoomSendResult> {
+            override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> {
+                val roomId = context.roomId
+                val content = submission.content
                 lastSentContent = content
                 val msg = RoomMessage(
                     messageId = "m-user-followup",

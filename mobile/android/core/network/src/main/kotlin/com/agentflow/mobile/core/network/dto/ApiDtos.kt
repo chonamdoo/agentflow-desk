@@ -651,6 +651,8 @@ data class RoomReplyTargetDto(
 
 @Serializable
 data class SendRoomMessageRequestDto(
+    val clientMessageId: String,
+    val roomSendScope: String,
     val content: String,
     val turnSeq: Int? = null,
     val attachments: List<ChatAttachmentUploadDto>? = null,

@@ -32,9 +32,14 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.agentflow.mobile.core.network.interceptor.HostBinding
+import com.agentflow.mobile.domain.repository.RoomSubmission
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
 import retrofit2.Response
 
 class RoomOwnerCardsAndParityTest {
+    @get:Rule val directory = TemporaryFolder()
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -135,9 +140,13 @@ class RoomOwnerCardsAndParityTest {
         var commitCardId: String? = null
 
         val api = object : StubApiService() {
+            override suspend fun getRoom(roomId: String, binding: HostBinding): Response<JsonObject> = Response.success(
+                json.parseToJsonElement("""{"roomId":"$roomId","roomSendScope":"${"a".repeat(64)}"}""").jsonObject,
+            )
             override suspend fun sendRoomMessage(
                 roomId: String,
                 request: SendRoomMessageRequestDto,
+                binding: HostBinding,
             ): Response<JsonObject> {
                 sentMessages += request
                 val body = json.parseToJsonElement(
@@ -231,25 +240,14 @@ class RoomOwnerCardsAndParityTest {
         val realtime = object : DeskRealtimeRepository {
             override fun observeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
         }
-        val repo = RoomRepositoryImpl(FakeHostRepository(), api, realtime)
+        val repo = directory.roomRepository(FakeHostRepository(), api, realtime)
 
-        repo.sendMessage(
-            roomId = "room-1",
-            content = "조향 지시",
-            turnSeq = 2,
-            attachments = emptyList(),
-            sendMode = RoomSendMode.STEER,
-            resume = false,
-        ).getOrThrow()
-        repo.sendMessage(
-            roomId = "room-1",
-            content = "이어서 진행",
-            turnSeq = null,
-            attachments = emptyList(),
-            sendMode = null,
-            resume = true,
-        ).getOrThrow()
+        val delivery = requireNotNull(repo.openThread("room-1").getOrThrow().context)
+        repo.submit(delivery, RoomSubmission("조향 지시", 2, sendMode = RoomSendMode.STEER)).getOrThrow()
+        repo.submit(delivery, RoomSubmission("이어서 진행", null, resume = true)).getOrThrow()
         assertEquals("steer", sentMessages[0].sendMode)
+        assertEquals("a".repeat(64), sentMessages[0].roomSendScope)
+        assertTrue(sentMessages[0].clientMessageId != sentMessages[1].clientMessageId)
         assertEquals(null, sentMessages[0].resume)
         assertEquals(true, sentMessages[1].resume)
 
@@ -305,7 +303,7 @@ class RoomOwnerCardsAndParityTest {
                 return Response.success(JsonObject(emptyMap()))
             }
         }
-        val readonlyRepo = RoomRepositoryImpl(readonlyHost, guardedApi, realtime)
+        val readonlyRepo = directory.roomRepository(readonlyHost, guardedApi, realtime)
         val blocked = readonlyRepo.commitRoomCard(
             roomId = "room-1",
             cardId = "card-1",
@@ -395,9 +393,13 @@ class RoomOwnerCardsAndParityTest {
 
         val sentRequests = mutableListOf<SendRoomMessageRequestDto>()
         val api = object : StubApiService() {
+            override suspend fun getRoom(roomId: String, binding: HostBinding): Response<JsonObject> = Response.success(
+                json.parseToJsonElement("""{"roomId":"$roomId","roomSendScope":"${"a".repeat(64)}"}""").jsonObject,
+            )
             override suspend fun sendRoomMessage(
                 roomId: String,
                 request: SendRoomMessageRequestDto,
+                binding: HostBinding,
             ): Response<JsonObject> {
                 sentRequests += request
                 val body = json.parseToJsonElement(
@@ -409,39 +411,13 @@ class RoomOwnerCardsAndParityTest {
         val realtime = object : DeskRealtimeRepository {
             override fun observeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
         }
-        val repo = RoomRepositoryImpl(FakeHostRepository(), api, realtime)
+        val repo = directory.roomRepository(FakeHostRepository(), api, realtime)
 
-        repo.sendMessage(
-            roomId = "room-p2",
-            content = "특정 봇 호출",
-            turnSeq = 1,
-            attachments = emptyList(),
-            sendMode = null,
-            resume = false,
-            deepDrill = null,
-            replyTarget = RoomReplyTarget.Bot(botId = "bot-a", botName = "설계 봇"),
-        ).getOrThrow()
-        repo.sendMessage(
-            roomId = "room-p2",
-            content = "전체 호출",
-            turnSeq = 2,
-            attachments = emptyList(),
-            sendMode = null,
-            resume = false,
-            deepDrill = null,
-            replyTarget = RoomReplyTarget.All,
-        ).getOrThrow()
-        repo.sendMessage(
-            roomId = "room-p2",
-            content = "자동 호출",
-            turnSeq = 3,
-            attachments = emptyList(),
-            sendMode = null,
-            resume = false,
-            deepDrill = null,
-            replyTarget = RoomReplyTarget.Auto,
-        ).getOrThrow()
-
+        val delivery = requireNotNull(repo.openThread("room-p2").getOrThrow().context)
+        val target = RoomReplyTarget.Bot(botId = "bot-a", botName = "설계 봇")
+        repo.submit(delivery, RoomSubmission("특정 봇 호출", 1, replyTarget = target)).getOrThrow()
+        repo.submit(delivery, RoomSubmission("전체 호출", 2, replyTarget = RoomReplyTarget.All)).getOrThrow()
+        repo.submit(delivery, RoomSubmission("자동 호출", 3, replyTarget = RoomReplyTarget.Auto)).getOrThrow()
         assertEquals("bot", sentRequests[0].replyTarget?.mode)
         assertEquals("bot-a", sentRequests[0].replyTarget?.botId)
         assertEquals("all", sentRequests[1].replyTarget?.mode)
@@ -492,7 +468,7 @@ class RoomOwnerCardsAndParityTest {
         val realtime = object : DeskRealtimeRepository {
             override fun observeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
         }
-        val repo = RoomRepositoryImpl(FakeHostRepository(), api, realtime)
+        val repo = directory.roomRepository(FakeHostRepository(), api, realtime)
 
         val firstPage = repo.listRoomMessagesPage("room-paged", beforeSeq = null, limit = 40).getOrThrow()
         assertEquals(listOf("m-41", "m-42"), firstPage.messages.map { it.messageId })

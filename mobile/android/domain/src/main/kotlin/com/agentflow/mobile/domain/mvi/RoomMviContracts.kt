@@ -14,6 +14,8 @@ import com.agentflow.mobile.core.model.RoomProgressState
 import com.agentflow.mobile.core.model.RoomReplyTarget
 import com.agentflow.mobile.core.model.RoomSendMode
 import com.agentflow.mobile.core.model.RoomSummary
+import com.agentflow.mobile.domain.repository.PendingRoomDelivery
+import com.agentflow.mobile.domain.repository.RoomDeliveryContext
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.ImmutableSet
@@ -36,6 +38,8 @@ data class RoomComposerDraft(
 
 @Immutable
 data class RoomThreadUiState(
+    val delivery: RoomDeliveryContext? = null,
+    val pending: PendingRoomDelivery? = null,
     val roomId: String? = null,
     val room: RoomSummary? = null,
     val isLoading: Boolean = false,

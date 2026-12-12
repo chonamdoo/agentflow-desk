@@ -41,6 +41,10 @@ import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.GenUiRepository
 import com.agentflow.mobile.domain.repository.RoomRepository
+import com.agentflow.mobile.domain.repository.RoomDeliveryContext
+import com.agentflow.mobile.domain.repository.RoomSubmission
+import com.agentflow.mobile.domain.repository.RoomThreadSnapshot
+import com.agentflow.mobile.domain.repository.PendingRoomDelivery
 import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
 import com.agentflow.mobile.ui.screens.formatTokenBudgetLabel
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
@@ -64,6 +68,17 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+
+internal interface TestRoomRepository : RoomRepository {
+    override suspend fun openThread(roomId: String) = getRoom(roomId).map {
+        RoomThreadSnapshot(it, RoomDeliveryContext(roomId, "scope", roomId), null)
+    }
+    override fun isCurrentDelivery(context: RoomDeliveryContext) = context.slot == context.roomId
+    override suspend fun retry(context: RoomDeliveryContext, pending: PendingRoomDelivery): Result<RoomSendResult> =
+        error("Unexpected retry")
+    override suspend fun discard(context: RoomDeliveryContext, pending: PendingRoomDelivery): Result<Unit> =
+        error("Unexpected discard")
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class RoomOwnerCardsViewModelAndReducerTest {
@@ -132,7 +147,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
             ),
         )
 
-        val repo = object : RoomRepository {
+        val repo = object : TestRoomRepository {
             override suspend fun listRooms(): Result<List<RoomSummary>> = Result.success(listOf(activeRoom))
             override suspend fun getRoom(roomId: String): Result<RoomSummary> {
                 getRoomCount += 1
@@ -154,21 +169,9 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 maxHops: Int?,
                 coordinatorBotId: String?,
             ): Result<RoomSummary> = Result.success(activeRoom)
-            override suspend fun sendMessage(
-                roomId: String,
-                content: String,
-                turnSeq: Int?,
-            ): Result<RoomSendResult> = Result.success(RoomSendResult(room = activeRoom))
-            override suspend fun sendMessage(
-                roomId: String,
-                content: String,
-                turnSeq: Int?,
-                attachments: List<ChatAttachmentDraft>,
-                sendMode: RoomSendMode?,
-                resume: Boolean,
-            ): Result<RoomSendResult> {
-                lastSendMode = sendMode
-                lastResume = resume
+            override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> {
+                lastSendMode = submission.sendMode
+                lastResume = submission.resume
                 return Result.success(RoomSendResult(room = activeRoom))
             }
             override suspend fun stopRoom(roomId: String, reason: String?): Result<RoomSummary> =
@@ -262,15 +265,11 @@ class RoomOwnerCardsViewModelAndReducerTest {
         val remoteRepo = object : RoomRepository by repo {
             override suspend fun getRoom(roomId: String): Result<RoomSummary> =
                 Result.success(remoteRefreshGate.await())
-            override suspend fun sendMessage(
-                roomId: String,
-                content: String,
-                turnSeq: Int?,
-                attachments: List<ChatAttachmentDraft>,
-                sendMode: RoomSendMode?,
-                resume: Boolean,
-            ): Result<RoomSendResult> {
-                if (resume) remoteResumeCalls += 1
+            override suspend fun openThread(roomId: String) = getRoom(roomId).map {
+                RoomThreadSnapshot(it, RoomDeliveryContext(roomId, "scope", roomId), null)
+            }
+            override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> {
+                if (submission.resume) remoteResumeCalls += 1
                 return Result.success(RoomSendResult(room = roomWithRemoteCard))
             }
         }
@@ -431,7 +430,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
         )
         val pendingPrefillCard = pendingCodingCard.copy(cardId = "card-prefill-1")
 
-        val repo = object : RoomRepository {
+        val repo = object : TestRoomRepository {
             override suspend fun listRooms(): Result<List<RoomSummary>> = Result.success(listOf(room1, room2))
             override suspend fun getRoom(roomId: String): Result<RoomSummary> =
                 Result.success(if (roomId == "room-2") room2 else room1)
@@ -451,22 +450,8 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 maxHops: Int?,
                 coordinatorBotId: String?,
             ): Result<RoomSummary> = Result.success(room1)
-            override suspend fun sendMessage(
-                roomId: String,
-                content: String,
-                turnSeq: Int?,
-            ): Result<RoomSendResult> = Result.success(RoomSendResult(room = room1))
-            override suspend fun sendMessage(
-                roomId: String,
-                content: String,
-                turnSeq: Int?,
-                attachments: List<ChatAttachmentDraft>,
-                sendMode: RoomSendMode?,
-                resume: Boolean,
-                deepDrill: Boolean?,
-                replyTarget: RoomReplyTarget?,
-            ): Result<RoomSendResult> {
-                sentReplyTargets += replyTarget
+            override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> {
+                sentReplyTargets += submission.replyTarget
                 return Result.success(RoomSendResult(room = room1))
             }
             override suspend fun stopRoom(roomId: String, reason: String?): Result<RoomSummary> =
@@ -604,7 +589,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
             messages = listOf(msg38, msg39, msg40, msg41, msg42),
         )
 
-        val repo = object : RoomRepository {
+        val repo = object : TestRoomRepository {
             override suspend fun listRooms(): Result<List<RoomSummary>> = Result.success(listOf(roomBig))
             override suspend fun getRoom(roomId: String): Result<RoomSummary> = Result.success(roomBig)
             override suspend fun listRoomMessagesPage(
@@ -651,11 +636,8 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 maxHops: Int?,
                 coordinatorBotId: String?,
             ): Result<RoomSummary> = Result.success(roomBig)
-            override suspend fun sendMessage(
-                roomId: String,
-                content: String,
-                turnSeq: Int?,
-            ): Result<RoomSendResult> = Result.success(RoomSendResult(room = roomBig))
+            override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission) =
+                Result.success(RoomSendResult(room = roomBig))
             override suspend fun stopRoom(roomId: String, reason: String?): Result<RoomSummary> =
                 Result.success(roomBig)
             override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
@@ -709,7 +691,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
             members = listOf("bot-c", "bot-d"),
         )
 
-        val repo = object : RoomRepository {
+        val repo = object : TestRoomRepository {
             override suspend fun listRooms(): Result<List<RoomSummary>> = Result.success(listOf(room1, room2))
             override suspend fun getRoom(roomId: String): Result<RoomSummary> =
                 Result.success(if (roomId == "room-2") room2 else room1)
@@ -729,21 +711,8 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 maxHops: Int?,
                 coordinatorBotId: String?,
             ): Result<RoomSummary> = Result.success(room1)
-            override suspend fun sendMessage(
-                roomId: String,
-                content: String,
-                turnSeq: Int?,
-            ): Result<RoomSendResult> = Result.success(RoomSendResult(room = if (roomId == "room-2") room2 else room1))
-            override suspend fun sendMessage(
-                roomId: String,
-                content: String,
-                turnSeq: Int?,
-                attachments: List<ChatAttachmentDraft>,
-                sendMode: RoomSendMode?,
-                resume: Boolean,
-                deepDrill: Boolean?,
-                replyTarget: RoomReplyTarget?,
-            ): Result<RoomSendResult> {
+            override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> {
+                val roomId = context.roomId
                 if (failNextSend) {
                     failNextSend = false
                     return Result.failure(IllegalStateException("전송 실패"))
@@ -856,7 +825,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
             members = listOf("bot-c", "bot-d"),
         )
 
-        val repo = object : RoomRepository {
+        val repo = object : TestRoomRepository {
             override suspend fun listRooms(): Result<List<RoomSummary>> = Result.success(listOf(roomA, roomB))
             override suspend fun getRoom(roomId: String): Result<RoomSummary> =
                 Result.success(if (roomId == "room-b") roomB else roomA)
@@ -876,22 +845,9 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 maxHops: Int?,
                 coordinatorBotId: String?,
             ): Result<RoomSummary> = Result.success(roomA)
-            override suspend fun sendMessage(
-                roomId: String,
-                content: String,
-                turnSeq: Int?,
-            ): Result<RoomSendResult> = Result.success(RoomSendResult(room = roomA))
-            override suspend fun sendMessage(
-                roomId: String,
-                content: String,
-                turnSeq: Int?,
-                attachments: List<ChatAttachmentDraft>,
-                sendMode: RoomSendMode?,
-                resume: Boolean,
-                deepDrill: Boolean?,
-                replyTarget: RoomReplyTarget?,
-            ): Result<RoomSendResult> {
-                if (roomId == "room-a" && !resume) {
+            override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> {
+                val roomId = context.roomId
+                if (roomId == "room-a" && !submission.resume) {
                     sendACalls += 1
                     return Result.success(sendAGate.await())
                 }
@@ -1104,7 +1060,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
             state = "IDLE",
             members = listOf("bot-a", "bot-b"),
         )
-        val repo = object : RoomRepository {
+        val repo = object : TestRoomRepository {
             override suspend fun listRooms(): Result<List<RoomSummary>> = Result.success(listOf(room1))
             override suspend fun getRoom(roomId: String): Result<RoomSummary> = Result.success(room1)
             override suspend fun createRoom(
@@ -1123,21 +1079,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 maxHops: Int?,
                 coordinatorBotId: String?,
             ): Result<RoomSummary> = Result.success(room1)
-            override suspend fun sendMessage(
-                roomId: String,
-                content: String,
-                turnSeq: Int?,
-            ): Result<RoomSendResult> = Result.success(RoomSendResult(room = room1))
-            override suspend fun sendMessage(
-                roomId: String,
-                content: String,
-                turnSeq: Int?,
-                attachments: List<ChatAttachmentDraft>,
-                sendMode: RoomSendMode?,
-                resume: Boolean,
-                deepDrill: Boolean?,
-                replyTarget: RoomReplyTarget?,
-            ): Result<RoomSendResult> = Result.success(sendGate.await())
+            override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> = Result.success(sendGate.await())
             override suspend fun stopRoom(roomId: String, reason: String?): Result<RoomSummary> =
                 Result.success(room1)
             override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
