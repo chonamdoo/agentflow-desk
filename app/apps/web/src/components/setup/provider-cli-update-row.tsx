@@ -8,11 +8,11 @@ import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 
-export function providerCliUpdateKey(providerId: string) {
+function providerCliUpdateKey(providerId: string) {
   return ["setup", "provider-cli-update", providerId] as const;
 }
 
-export function useProviderCliUpdate(providerId: string, enabled: boolean) {
+function useProviderCliUpdate(providerId: string, enabled: boolean) {
   const client = useClient();
   return useQuery({
     queryKey: providerCliUpdateKey(providerId),
@@ -22,7 +22,7 @@ export function useProviderCliUpdate(providerId: string, enabled: boolean) {
   });
 }
 
-export function useTriggerProviderCliUpdate(providerId: string) {
+function useTriggerProviderCliUpdate(providerId: string) {
   const client = useClient();
   const queryClient = useQueryClient();
   return useMutation({
@@ -33,7 +33,7 @@ export function useTriggerProviderCliUpdate(providerId: string) {
   });
 }
 
-export function useReinstallAfRoot(_providerId: string) {
+function useReinstallAfRoot(_providerId: string) {
   const client = useClient();
   const queryClient = useQueryClient();
   return useMutation({
