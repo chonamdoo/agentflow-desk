@@ -142,6 +142,27 @@ function makeSampleBundle(): CompiledPageBundle {
   };
 }
 
+function pageResponse(bundle: CompiledPageBundle) {
+  return jsonResponse({
+    page: {
+      ...bundle,
+      currentVersion: bundle.version,
+      ownerId: "local-human",
+      approvedVersion: null,
+      visibility: "private",
+      allowedReaders: [],
+      shareApprovalId: null,
+      shareApprovalDigest: null,
+      bundlePath: `pages/${bundle.pageId}`,
+      expiresAt: null,
+      revokedAt: null,
+      createdAt: 1,
+      updatedAt: 1,
+    },
+    bundle,
+  });
+}
+
 function makeSampleCards(): BotCardItem[] {
   return [
     {
@@ -445,7 +466,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
         return jsonResponse({ worktrees: [] });
       }
       if (method === "GET" && path === "/api/bots/bot-chief/pages/page-daily-1/bundle") {
-        return jsonResponse({ page: { pageId: "page-daily-1" }, bundle: sampleBundle });
+        return pageResponse(sampleBundle);
       }
       if (method === "POST" && path === "/api/bots/tickets/issue") {
         const body = parsedBody as {
@@ -857,7 +878,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
         return jsonResponse({ worktrees: [] });
       }
       if (path === "/api/bots/bot-chief/pages/page-daily-1/bundle") {
-        return jsonResponse({ page: { pageId: "page-daily-1" }, bundle: makeSampleBundle() });
+        return pageResponse(makeSampleBundle());
       }
       return jsonResponse({});
     });

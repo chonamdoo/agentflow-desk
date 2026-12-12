@@ -10,8 +10,51 @@ import { describe, expect, it, vi } from "vitest";
 import { BotLibraryPanel } from "@/components/bots/p45-pages/BotLibraryPanel";
 import { BotPackInstallerModal } from "@/components/bots/p45-pages/BotPackInstallerModal";
 import { BotPagesViewer, decodeDataUriToBlob } from "@/components/bots/p45-pages/BotPagesViewer";
+import { readPagePreview } from "@/components/bots/p45-pages/page-preview";
 
 const HEX = "a".repeat(64);
+
+it("rejects expired, revoked, mismatched and incomplete previews before rendering", () => {
+  const bundle = makeSampleBundle();
+  const page = {
+    ...bundle,
+    currentVersion: bundle.version,
+    ownerId: "local-human",
+    approvedVersion: null,
+    visibility: "private",
+    allowedReaders: [],
+    shareApprovalId: null,
+    shareApprovalDigest: null,
+    bundlePath: `pages/${bundle.pageId}`,
+    expiresAt: null,
+    revokedAt: null,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const preview = (overrides: object, patch: object = {}) =>
+    readPagePreview(
+      { page: { ...page, ...overrides }, bundle: { ...bundle, ...patch } },
+      bundle.botId,
+      bundle.pageId,
+    );
+  expect(preview({})?.dataSnapshot.columns.map((x) => x.key)).toEqual(["date", "item", "amount"]);
+  expect(preview({}, { dataSnapshot: {} })?.dataSnapshot.columns).toEqual([]);
+  for (const override of [
+    { expiresAt: 1 },
+    { revokedAt: 10 },
+    { botId: "other" },
+    { currentVersion: 2 },
+    { compiledSha256: "b".repeat(64) },
+  ])
+    expect(preview(override)).toBeNull();
+  for (const patch of [
+    { sandboxAttr: "allow-scripts" },
+    { dataSnapshot: { columns: null } },
+    { pageId: "another" },
+    { dataSnapshot: null },
+  ])
+    expect(preview({}, patch)).toBeNull();
+});
 
 function makeSampleBundle(overrides?: Partial<CompiledPageBundle>): CompiledPageBundle {
   return {
