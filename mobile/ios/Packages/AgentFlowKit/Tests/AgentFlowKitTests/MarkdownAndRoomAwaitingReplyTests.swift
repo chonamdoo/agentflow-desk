@@ -294,7 +294,7 @@ final class MarkdownAndRoomAwaitingReplyTests: XCTestCase {
         var state = reducer.reduce(state: RoomDetailState(), intent: .open(roomId: "room-1")).state
         state = reducer.reduce(state: state, intent: .loaded(room(state: "COMPLETED"))).state
         state = reducer.reduce(state: state, intent: .updateComposer("질문")).state
-        state = reducer.reduce(state: state, intent: .sendMessage(candidates: [], now: sentAt)).state
+        state = reducer.reduce(state: state, intent: .sendMessage(now: sentAt)).state
         XCTAssertFalse(state.isAwaitingReply)
         state = reducer.reduce(state: state, intent: .messageSent(room(state: "TURN_ACTIVE"))).state
         XCTAssertEqual(state.awaitingReplySince, sentAt)
@@ -307,7 +307,7 @@ final class MarkdownAndRoomAwaitingReplyTests: XCTestCase {
 
         func sent(returning state: String) -> RoomDetailState {
             var next = reducer.reduce(state: RoomDetailState(roomId: "room-1"), intent: .updateComposer("질문")).state
-            next = reducer.reduce(state: next, intent: .sendMessage(candidates: [], now: sentAt)).state
+            next = reducer.reduce(state: next, intent: .sendMessage(now: sentAt)).state
             return reducer.reduce(state: next, intent: .messageSent(room(state: state))).state
         }
         XCTAssertEqual(sent(returning: "COMPLETED").awaitingReplySince, sentAt)

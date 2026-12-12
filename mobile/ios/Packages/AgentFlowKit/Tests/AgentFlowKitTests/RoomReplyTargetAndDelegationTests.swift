@@ -395,6 +395,29 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         XCTAssertEqual(merged.durationMs, 4800)
     }
 
+    func testOwnerMentionsNeverBecomeBotHandoffs() {
+        let reducer = RoomDetailReducer()
+        let room = RoomSummary(
+            id: "room-1", name: "Review", mode: "coordinator", state: "IDLE",
+            memberCount: 2, maxHops: 6, members: ["bot-a", "bot-b"]
+        )
+        let targets: [RoomReplyTarget] = [.auto, .all, .bot(botId: "bot-b", displayName: "B")]
+        for target in targets {
+            for text in ["@bot-a review", "@bot-a @bot-b review", "```\n@bot-a\n```"] {
+                let draft = RoomDetailState(roomId: room.id, room: room, composerText: text)
+                let state = reducer.reduce(state: draft, intent: .selectReplyTarget(target)).state
+                let result = reducer.reduce(state: state, intent: .sendMessage(now: Date(timeIntervalSince1970: 1)))
+                XCTAssertEqual(result.effects, [
+                    .postMessage(
+                        roomId: room.id, content: text, turnSeq: 0, targetBotId: nil,
+                        attachments: [], sendMode: nil, resume: false, deepDrill: nil,
+                        replyTarget: target == .auto ? nil : target
+                    )
+                ])
+            }
+        }
+    }
+
     func testReducerReplyTargetTransitionsAndDelegatedAfCommit() {
         let reducer = RoomDetailReducer()
         let now = Date(timeIntervalSince1970: 1_796_214_000)
@@ -413,7 +436,7 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         XCTAssertEqual(state.replyTarget, .auto)
         XCTAssertEqual(state.replyTarget.labelKo, "답장: 자동")
 
-        let autoSend = reducer.reduce(state: state, intent: .sendMessage(candidates: [], now: now))
+        let autoSend = reducer.reduce(state: state, intent: .sendMessage(now: now))
         XCTAssertEqual(
             autoSend.effects,
             [.postMessage(roomId: "room-1", content: "자동 메시지", turnSeq: 0, targetBotId: nil, attachments: [], sendMode: nil, resume: false, deepDrill: nil, replyTarget: nil)]
@@ -423,7 +446,7 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         XCTAssertEqual(state.replyTarget, .all)
         XCTAssertEqual(state.replyTarget.labelKo, "답장: 모든 봇")
         state.composerText = "전원 의견 주세요"
-        let allSend = reducer.reduce(state: state, intent: .sendMessage(candidates: [], now: now))
+        let allSend = reducer.reduce(state: state, intent: .sendMessage(now: now))
         XCTAssertEqual(
             allSend.effects,
             [.postMessage(roomId: "room-1", content: "전원 의견 주세요", turnSeq: 0, targetBotId: nil, attachments: [], sendMode: nil, resume: false, deepDrill: nil, replyTarget: .all)]
@@ -437,7 +460,7 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         XCTAssertEqual(state.replyTarget, longTarget)
         XCTAssertEqual(state.replyTarget.labelKo, "답장: 매우 긴 한국어 아키텍처 리서치 코디네이터 봇")
         state.composerText = "설계 확인해줘"
-        let botSend = reducer.reduce(state: state, intent: .sendMessage(candidates: [], now: now))
+        let botSend = reducer.reduce(state: state, intent: .sendMessage(now: now))
         XCTAssertEqual(
             botSend.effects,
             [.postMessage(roomId: "room-1", content: "설계 확인해줘", turnSeq: 0, targetBotId: nil, attachments: [], sendMode: nil, resume: false, deepDrill: nil, replyTarget: longTarget)]
@@ -529,7 +552,7 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         let target = RoomReplyTarget.bot(botId: "bot-b", displayName: "리뷰 봇")
         store.send(.selectReplyTarget(target))
         store.send(.updateComposer("PR 확인해 주세요"))
-        store.send(.sendMessage(candidates: [], now: Date()))
+        store.send(.sendMessage(now: Date()))
 
         await fulfillment(of: [expectation], timeout: 2.0)
         let sent = await repo.sentReplyTargets
@@ -870,7 +893,7 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         XCTAssertEqual(state.composerText, "룸2 작성 중인 초안")
         XCTAssertEqual(state.replyTarget, .all)
 
-        let sendRes = reducer.reduce(state: state, intent: .sendMessage(candidates: [], now: now))
+        let sendRes = reducer.reduce(state: state, intent: .sendMessage(now: now))
         state = sendRes.state
         XCTAssertEqual(state.composerText, "")
         state = reducer.reduce(state: state, intent: .messageSent(room2)).state
@@ -914,7 +937,7 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         var state = reducer.reduce(state: RoomDetailState(), intent: .open(roomId: "room-a")).state
         state = reducer.reduce(state: state, intent: .loaded(roomA)).state
         state = reducer.reduce(state: state, intent: .updateComposer("룸 A 전송 메시지")).state
-        state = reducer.reduce(state: state, intent: .sendMessage(candidates: [], now: now)).state
+        state = reducer.reduce(state: state, intent: .sendMessage(now: now)).state
         state = reducer.reduce(
             state: state,
             intent: .commitOwnerCard(cardId: "card-a", actionKind: .continueWithBot, optionId: "opt-1", params: nil, now: now)
@@ -959,11 +982,11 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         state = reducer.reduce(state: state, intent: .open(roomId: "room-a")).state
         state = reducer.reduce(state: state, intent: .loaded(roomA)).state
         state = reducer.reduce(state: state, intent: .updateComposer("재전송")).state
-        state = reducer.reduce(state: state, intent: .sendMessage(candidates: [], now: now)).state
+        state = reducer.reduce(state: state, intent: .sendMessage(now: now)).state
         state = reducer.reduce(state: state, intent: .open(roomId: "room-b")).state
         state = reducer.reduce(state: state, intent: .open(roomId: "room-a")).state
         XCTAssertTrue(state.isSending)
-        let dupSend = reducer.reduce(state: state, intent: .sendMessage(candidates: [], now: now))
+        let dupSend = reducer.reduce(state: state, intent: .sendMessage(now: now))
         XCTAssertTrue(dupSend.effects.isEmpty)
     }
 
@@ -1001,7 +1024,7 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         XCTAssertEqual(state.attachments, [attachment])
 
         state = reducer.reduce(state: state, intent: .loaded(roomA)).state
-        state = reducer.reduce(state: state, intent: .sendMessage(candidates: [], now: now)).state
+        state = reducer.reduce(state: state, intent: .sendMessage(now: now)).state
         XCTAssertEqual(state.composerText, "")
         XCTAssertTrue(state.attachments.isEmpty)
 
@@ -1010,14 +1033,14 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         XCTAssertEqual(state.attachments, [attachment])
         XCTAssertEqual(state.errorMessage, "HTTP 400 invalid_reply_target")
 
-        state = reducer.reduce(state: state, intent: .sendMessage(candidates: [], now: now)).state
+        state = reducer.reduce(state: state, intent: .sendMessage(now: now)).state
         state = reducer.reduce(state: state, intent: .updateComposer("전송 중 새로 입력한 초안")).state
         state = reducer.reduce(state: state, intent: .messageSent(roomA, roomId: "room-a")).state
         XCTAssertEqual(state.composerText, "전송 중 새로 입력한 초안")
         XCTAssertEqual(state.draftsByRoomId["room-a"]?.composerText, "전송 중 새로 입력한 초안")
 
         state = reducer.reduce(state: state, intent: .updateAttachments([attachment])).state
-        state = reducer.reduce(state: state, intent: .sendMessage(candidates: [], now: now)).state
+        state = reducer.reduce(state: state, intent: .sendMessage(now: now)).state
         state = reducer.reduce(state: state, intent: .updateComposer("추가 입력")).state
         state = reducer.reduce(state: state, intent: .sendFailed("HTTP 500", roomId: "room-a")).state
         XCTAssertEqual(state.composerText, "전송 중 새로 입력한 초안\n추가 입력")
@@ -1075,7 +1098,7 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         ).state
         XCTAssertEqual(state.replyTarget, .bot(botId: "bot-active", displayName: "활성 봇"))
 
-        let sendRes = reducer.reduce(state: state, intent: .sendMessage(candidates: [], now: now))
+        let sendRes = reducer.reduce(state: state, intent: .sendMessage(now: now))
         XCTAssertEqual(
             sendRes.effects,
             [.postMessage(roomId: "room-1", content: "테스트", turnSeq: 0, targetBotId: nil, attachments: [], sendMode: nil, resume: false, deepDrill: nil, replyTarget: .bot(botId: "bot-active", displayName: "활성 봇"))]

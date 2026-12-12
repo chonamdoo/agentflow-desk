@@ -138,7 +138,7 @@ public enum RoomDetailIntent: Sendable, Equatable {
     case selectSendMode(RoomSendMode)
     case selectReplyTarget(RoomReplyTarget)
     case toggleDeepDrill
-    case sendMessage(candidates: [RoomMentionParser.MentionCandidate], now: Date)
+    case sendMessage(now: Date)
     case resumeRoom(prompt: String?, now: Date)
     case messageSent(RoomSummary, roomId: String? = nil)
     case sendFailed(String, roomId: String? = nil)
@@ -463,7 +463,7 @@ public struct RoomDetailReducer: MviReducer {
             next.deepDrill.toggle()
             return ReduceResult(state: next)
 
-        case .sendMessage(let candidates, let now):
+        case .sendMessage(let now):
             guard let roomId = next.roomId, !next.isSending, !next.sendingRoomIds.contains(roomId) else {
                 return ReduceResult(state: next)
             }
@@ -478,7 +478,6 @@ public struct RoomDetailReducer: MviReducer {
             if let room = next.room {
                 next.replyTarget = Self.reconcileReplyTarget(next.replyTarget, against: room)
             }
-            let targetBotId = RoomMentionParser.firstMentionedBotId(in: trimmed, candidates: candidates)
             let turnSeq = next.room?.turnSeq
             let activeSendMode: RoomSendMode? = (next.room?.isActive == true) ? next.selectedSendMode : nil
             let activeReplyTarget: RoomReplyTarget? = (next.replyTarget == .auto) ? nil : next.replyTarget
@@ -509,7 +508,7 @@ public struct RoomDetailReducer: MviReducer {
                         roomId: roomId,
                         content: trimmed,
                         turnSeq: turnSeq,
-                        targetBotId: targetBotId,
+                        targetBotId: nil,
                         attachments: pendingAttachments,
                         sendMode: activeSendMode,
                         resume: false,
