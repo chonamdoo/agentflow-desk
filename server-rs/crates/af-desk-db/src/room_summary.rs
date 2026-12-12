@@ -5,7 +5,7 @@ use crate::migrate::{DbError, DeskDb};
 use crate::rooms::{
     RoomMessageMeta, emit_room_message_event_tx, emit_room_updated_event_tx,
     insert_room_message_tx, load_room_members, load_room_meta, load_room_row, open_fresh_chain_tx,
-    serialize_room_summary, set_room_meta_tx,
+    serialize_room_summary, set_room_meta_tx, verify_turn_seq_cas,
 };
 use crate::write::{new_uuid, now_millis, set_policy_flag_on_tx, with_write_tx};
 
@@ -196,6 +196,7 @@ impl DeskDb {
                         ),
                     });
                 }
+                verify_turn_seq_cas(body, room.turn_seq)?;
                 let pair = push_room_queue_tx(
                     tx,
                     room_id,

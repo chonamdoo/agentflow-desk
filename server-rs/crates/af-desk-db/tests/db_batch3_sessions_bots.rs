@@ -824,6 +824,46 @@ fn block_flag_writes(db: &DeskDb) {
 }
 
 #[test]
+fn room_queue_rejects_stale_and_future_turns_before_recording_grants() {
+    for direct in [false, true] {
+        let db = room_grant_active_room_db();
+        let before = db.get_p4_room("r1").expect("active room");
+        let seq = before["turnSeq"].as_i64().expect("turn");
+        let send = |body: &serde_json::Value| {
+            let flags = room_grant_flags("owner");
+            if direct {
+                db.enqueue_p4_room_queue_recording("r1", body, &flags)
+            } else {
+                db.send_p4_room_message_recording("r1", body, &flags)
+            }
+        };
+        for field in ["turnSeq", "expectedTurnSeq"] {
+            for wrong in [seq - 1, seq + 1] {
+                let result =
+                    send(&json!({"content": "reject", "sendMode": "queue", (field): wrong}));
+                assert!(matches!(
+                    result,
+                    Err(af_desk_db::DbError::Conflict {
+                        code: "turn_seq_conflict",
+                        ..
+                    })
+                ));
+            }
+        }
+        assert_eq!(room_test_flag_count(&db), 0);
+        assert!(db.list_p4_room_queue("r1").expect("queue").is_empty());
+        let after = db.get_p4_room("r1").expect("after conflict");
+        assert_eq!(after["messages"], before["messages"]);
+        assert_eq!(after["turnSeq"], seq);
+        let sent = send(&json!({"content": "accept", "sendMode": "queue", "turnSeq": seq}))
+            .expect("current turn");
+        let queue = db.list_p4_room_queue("r1").expect("accepted queue");
+        assert_eq!(queue, [sent["queueItem"].clone()]);
+        assert_eq!(room_test_flag_count(&db), 1);
+    }
+}
+
+#[test]
 fn owner_queue_and_room_queue_endpoint_record_the_grant_with_the_queued_item() {
     let db = room_grant_active_room_db();
 
