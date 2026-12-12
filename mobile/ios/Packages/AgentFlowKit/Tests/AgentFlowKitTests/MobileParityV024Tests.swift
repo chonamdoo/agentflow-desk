@@ -507,10 +507,6 @@ final class MobileParityV024Tests: XCTestCase {
         XCTAssertNil(state.liveProgress)
         XCTAssertEqual(state.heartbeatSequence, seqAtComplete)
 
-        let candidates = [
-            RoomMentionParser.MentionCandidate(botId: "bot-a", slug: "researcher", displayName: "리서처"),
-            RoomMentionParser.MentionCandidate(botId: "bot-b", slug: "coder", displayName: "코더")
-        ]
         state = reducer.reduce(state: state, intent: .updateComposer("후속 질문 @co")).state
         XCTAssertEqual(RoomMentionParser.activeQuery(in: state.composerText), "co")
         state = reducer.reduce(state: state, intent: .insertMention(token: "coder")).state
@@ -519,11 +515,11 @@ final class MobileParityV024Tests: XCTestCase {
 
         let followUp = reducer.reduce(
             state: state,
-            intent: .sendMessage(candidates: candidates, now: t0.addingTimeInterval(20))
+            intent: .sendMessage(now: t0.addingTimeInterval(20))
         )
         XCTAssertEqual(
             followUp.effects,
-            [.postMessage(roomId: "room-1", content: "후속 질문 @coder 확인해 주세요", turnSeq: 3, targetBotId: "bot-b")]
+            [.postMessage(roomId: "room-1", content: "후속 질문 @coder 확인해 주세요", turnSeq: 3, targetBotId: nil)]
         )
     }
 

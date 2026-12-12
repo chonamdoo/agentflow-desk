@@ -1335,7 +1335,7 @@ public struct RoomDetailView: View {
                 sendButtonIdentifier: "room-composer-send",
                 voiceButtonIdentifier: "room-composer-voice-mic",
                 onSubmit: {
-                    store.send(.sendMessage(candidates: candidates, now: Date()))
+                    store.send(.sendMessage(now: Date()))
                     composerFocused = false
                 }
             )

@@ -229,7 +229,7 @@ final class RoomOwnerCardsAndParityTests: XCTestCase {
         state = reducer.reduce(state: state, intent: .selectSendMode(.stopAndSend)).state
         XCTAssertEqual(state.selectedSendMode, .stopAndSend)
 
-        let sendRes = reducer.reduce(state: state, intent: .sendMessage(candidates: [], now: t0))
+        let sendRes = reducer.reduce(state: state, intent: .sendMessage(now: t0))
         state = sendRes.state
         XCTAssertEqual(
             sendRes.effects,

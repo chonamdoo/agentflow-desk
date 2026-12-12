@@ -1685,29 +1685,6 @@ public enum RoomMentionParser {
         let needsSpace = !(text.last?.isWhitespace ?? false)
         return needsSpace ? "\(text) @\(cleanToken) " : "\(text)@\(cleanToken) "
     }
-
-    /// Finds the first explicitly `@mentioned` member bot ID inside a message.
-    public static func firstMentionedBotId(
-        in text: String,
-        candidates: [MentionCandidate]
-    ) -> String? {
-        let tokens = text.split(whereSeparator: { $0.isWhitespace || $0.isNewline })
-        for rawToken in tokens where rawToken.hasPrefix("@") {
-            let stripped = rawToken
-                .dropFirst()
-                .trimmingCharacters(in: CharacterSet(charactersIn: ".,!?:;()[]{}\"'"))
-                .lowercased()
-            guard !stripped.isEmpty else { continue }
-            if let match = candidates.first(where: {
-                $0.slug.lowercased() == stripped
-                    || $0.displayName.lowercased() == stripped
-                    || $0.botId.lowercased() == stripped
-            }) {
-                return match.botId
-            }
-        }
-        return nil
-    }
 }
 
 // MARK: - Paired devices
