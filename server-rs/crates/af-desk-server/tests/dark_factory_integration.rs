@@ -2021,7 +2021,7 @@ async fn factory_scorecard_aggregates_events_14d_git_reverts_and_interventions()
             &old_iso,
         )
         .expect("spot ci");
-    let _sr = db
+    let sr = db
         .apply_item_event(
             &spot_pid,
             &sr.id,
@@ -2034,6 +2034,18 @@ async fn factory_scorecard_aggregates_events_14d_git_reverts_and_interventions()
             &old_iso,
         )
         .expect("spot merged");
+    let mut item = sr.to_api_json().unwrap()["item"].take();
+    item["spotCheck"] = json!({
+        "state": "pending", "reason": "untrusted_author", "sampledAt": old_iso
+    });
+    db.upsert_factory_item(
+        &spot_pid,
+        Some(&sr.id),
+        sr.state.stage().as_str(),
+        &sr.work_key,
+        &item,
+    )
+    .unwrap();
     let (st, _) = http_req(
         port,
         token,

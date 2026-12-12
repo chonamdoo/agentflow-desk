@@ -39,6 +39,32 @@ pub enum SpotCheckVerdict {
     Problem,
 }
 
+impl SpotCheckVerdict {
+    pub fn validated_note(self, note: Option<&str>) -> Result<Option<&str>, &'static str> {
+        let note = note.map(str::trim).filter(|text| !text.is_empty());
+        if self == Self::Problem && note.is_none() {
+            return Err("A problem verdict requires a non-empty note");
+        }
+        if note.is_some_and(|text| text.encode_utf16().count() > 4_000) {
+            return Err("Spot-check note must not exceed 4000 characters");
+        }
+        Ok(note)
+    }
+}
+
+pub fn pending_spot_check_sample(spot: &serde_json::Value) -> Option<&str> {
+    if spot["state"] != "pending"
+        || !spot["issue"].is_null()
+        || !matches!(
+            spot["reason"].as_str(),
+            Some("sampled" | "untrusted_author" | "large_change")
+        )
+    {
+        return None;
+    }
+    spot["sampledAt"].as_str().filter(|at| !at.is_empty())
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "verdict", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SpotCheckDecision {
@@ -75,18 +101,11 @@ impl FactorySpotCheckRequest {
                 (SpotCheckVerdict::LooksGood, Some(note.as_str()), false)
             }
             Self::Web(SpotCheckDecision::Problem { note, file_issue }) => {
-                if note.trim().is_empty() {
-                    return Err("A problem verdict requires a non-empty note");
-                }
                 (SpotCheckVerdict::Problem, Some(note.as_str()), *file_issue)
             }
             Self::Desktop { state, note } => (*state, note.as_deref(), false),
         };
-        let note = note.map(str::trim).filter(|text| !text.is_empty());
-        if note.is_some_and(|text| text.encode_utf16().count() > 4_000) {
-            return Err("Spot-check note must not exceed 4000 characters");
-        }
-        Ok((verdict, note, file_issue))
+        Ok((verdict, verdict.validated_note(note)?, file_issue))
     }
 }
 
@@ -94,6 +113,25 @@ impl FactorySpotCheckRequest {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn desktop_spot_check_preserves_optional_approval_notes_and_never_auto_files() {
+        for key in ["state", "outcome"] {
+            let approval: FactorySpotCheckRequest =
+                serde_json::from_value(json!({ (key): "looks_good", "note": null })).unwrap();
+            assert_eq!(
+                approval.decision(),
+                Ok((SpotCheckVerdict::LooksGood, None, false))
+            );
+            let problem: FactorySpotCheckRequest =
+                serde_json::from_value(json!({ (key): "problem", "note": "  retry failed  " }))
+                    .unwrap();
+            assert_eq!(
+                problem.decision(),
+                Ok((SpotCheckVerdict::Problem, Some("retry failed"), false))
+            );
+        }
+    }
 
     #[test]
     fn start_throttle_preserves_the_wire_shape_for_each_reason() {

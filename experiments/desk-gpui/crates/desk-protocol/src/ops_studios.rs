@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use af_protocol::factory::{SpotCheckVerdict, pending_spot_check_sample};
 pub use af_protocol::{FactoryStartThrottle, FactoryThrottleReason};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -311,6 +312,13 @@ pub struct FactoryItemRecord {
     pub created_at: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub updated_at: String,
+}
+
+impl FactoryItemRecord {
+    pub fn pending_spot_check_at(&self) -> Option<&str> {
+        pending_spot_check_sample(&self.item["spotCheck"])
+            .filter(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok())
+    }
 }
 
 /// Factory digest record returned in `/api/projects/:id/factory`.
@@ -1472,11 +1480,19 @@ impl DeskClient {
     ) -> Result<Value, DeskError> {
         let pid = validate_segment(project_id, "project_id")?;
         let iid = validate_segment(item_id, "item_id")?;
+        let verdict = match state {
+            "looks_good" => SpotCheckVerdict::LooksGood,
+            "problem" => SpotCheckVerdict::Problem,
+            _ => return Err(DeskError::InvalidConfig("Invalid spot-check state".into())),
+        };
+        let note = verdict
+            .validated_note(note)
+            .map_err(|message| DeskError::InvalidConfig(message.to_string()))?;
         let url = self.config().http_url(&format!(
             "api/projects/{pid}/factory/items/{iid}/spot-check"
         ))?;
         let body = json!({
-            "state": state,
+            "state": verdict,
             "note": note,
         });
         self.bots_send_json(Method::POST, url, Some(&body)).await
@@ -2239,6 +2255,34 @@ mod tests {
                 serde_json::from_value(invalid).expect("deserialize invalid spendToday");
             assert_eq!(rec.spend_today_usd(), None);
         }
+    }
+
+    #[tokio::test]
+    async fn spot_check_problem_requires_an_explanation_before_sending() {
+        let client =
+            DeskClient::new(DeskConfig::new("http://127.0.0.1:9999", "tok").unwrap()).unwrap();
+        for note in [None, Some(""), Some(" \t\n")] {
+            let result = client
+                .spot_check_factory_item("p1", "item", "problem", note)
+                .await;
+            assert!(matches!(result, Err(DeskError::InvalidConfig(_))));
+        }
+    }
+
+    #[test]
+    fn spot_check_actions_require_a_pending_sample_without_an_issue() {
+        let mut row = FactoryItemRecord::default();
+        assert_eq!(row.pending_spot_check_at(), None);
+        let at = "2026-12-08T00:00:00Z";
+        row.item = json!({ "spotCheck": { "state": "pending", "reason": "sampled" } });
+        assert_eq!(row.pending_spot_check_at(), None);
+        row.item["spotCheck"]["sampledAt"] = json!(at);
+        assert_eq!(row.pending_spot_check_at(), Some(at));
+        row.item["spotCheck"]["issue"] = json!({ "number": 42 });
+        assert_eq!(row.pending_spot_check_at(), None);
+        row.item["spotCheck"]["issue"] = Value::Null;
+        row.item["spotCheck"]["state"] = json!("looks_good");
+        assert_eq!(row.pending_spot_check_at(), None);
     }
 
     #[tokio::test]

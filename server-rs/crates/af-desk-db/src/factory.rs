@@ -5,7 +5,7 @@ use af_factory_core::{
     REVERT_WINDOW_SECONDS, RevertCommit, StageData, compute_metrics_with_extras,
     next as next_factory_item_state, shas_match,
 };
-use af_protocol::factory::SpotCheckVerdict;
+use af_protocol::factory::{SpotCheckVerdict, pending_spot_check_sample};
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -1822,6 +1822,12 @@ impl DeskDb {
         verdict: SpotCheckVerdict,
         note: Option<&str>,
     ) -> Result<Value, DbError> {
+        let note = verdict
+            .validated_note(note)
+            .map_err(|message| DbError::InvalidInput {
+                code: "invalid_request",
+                message: message.to_string(),
+            })?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let (stage, raw): (String, String) = tx
@@ -1836,13 +1842,16 @@ impl DeskDb {
                         message: format!("Factory item {item_id} not found"),
                     })?;
                 let mut item = Value::Object(serde_json::from_str(&raw)?);
-                let spot = &mut item["spotCheck"];
-                if !spot.is_null() && (spot["state"] != "pending" || !spot["issue"].is_null()) {
-                    return Err(DbError::Conflict {
+                let spot = item
+                    .get_mut("spotCheck")
+                    .filter(|spot| {
+                        pending_spot_check_sample(spot)
+                            .is_some_and(|at| DateTime::parse_from_rfc3339(at).is_ok())
+                    })
+                    .ok_or_else(|| DbError::Conflict {
                         code: "spot_check_not_pending",
-                        message: "This spot-check has already been decided".to_string(),
-                    });
-                }
+                        message: "This item has no pending spot-check sample".to_string(),
+                    })?;
                 let now = now_iso();
                 spot["state"] = json!(verdict);
                 spot["note"] = json!(note);

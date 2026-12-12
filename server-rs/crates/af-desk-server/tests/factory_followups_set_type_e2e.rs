@@ -310,6 +310,12 @@ async fn set_type_updates_unstarted_items_and_rejects_started_or_invalid() {
     assert_eq!(long_err["error"]["code"], "invalid_request");
 }
 
+fn pending_sample() -> Value {
+    json!({
+        "state": "pending", "reason": "large_change", "sampledAt": "2026-12-08T00:00:00Z"
+    })
+}
+
 #[tokio::test]
 async fn spot_check_verdict_survives_restart_and_files_only_once() {
     let (root, _dir_guard) = unique_temp_dir("spot-check");
@@ -327,7 +333,7 @@ async fn spot_check_verdict_survives_restart_and_files_only_once() {
             Some(id),
             stage,
             &format!("issue:{id}"),
-            &json!({ "id": id, "stage": stage }),
+            &json!({ "id": id, "stage": stage, "spotCheck": pending_sample() }),
         )
         .unwrap();
     }
@@ -422,7 +428,7 @@ async fn spot_check_files_by_default_and_preserves_the_problem_on_provider_failu
             Some(id),
             "merged",
             &format!("issue:{id}"),
-            &json!({ "id": id, "spotCheck": { "state": "pending" } }),
+            &json!({ "id": id, "spotCheck": pending_sample() }),
         )
         .unwrap();
         let detail = format!("/api/projects/{}/factory/items/{id}", project.id);
@@ -458,9 +464,7 @@ async fn spot_check_rejects_invalid_requests_without_consuming_the_sample() {
     let (project, _) = db
         .create_project(&json!({ "name": "Validation", "path": repo }))
         .unwrap();
-    let sample = json!({
-        "state": "pending", "reason": "large_change", "sampledAt": "2026-12-08T00:00:00Z"
-    });
+    let sample = pending_sample();
     db.upsert_factory_item(
         &project.id,
         Some("sample"),
@@ -478,6 +482,12 @@ async fn spot_check_rejects_invalid_requests_without_consuming_the_sample() {
         json!({ "note": "missing decision" }),
         json!({ "verdict": null }),
         json!({ "state": false }),
+        json!({ "state": "problem" }),
+        json!({ "state": "problem", "note": null }),
+        json!({ "state": "problem", "note": " \t " }),
+        json!({ "outcome": "problem" }),
+        json!({ "outcome": "problem", "note": null }),
+        json!({ "outcome": "problem", "note": "  " }),
         json!({ "verdict": "pending" }),
         json!({ "verdict": "problem" }),
         json!({ "verdict": "problem", "note": "  " }),
@@ -502,13 +512,89 @@ async fn spot_check_rejects_invalid_requests_without_consuming_the_sample() {
         port,
         Method::POST,
         &check,
-        Some(json!({ "state": "problem", "note": null })),
+        Some(json!({ "state": "problem", "note": "  retry failed  " })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{decided}");
     assert_eq!(decided["spotCheck"]["state"], "problem");
     assert_eq!(decided["spotCheck"]["reason"], sample["reason"]);
     assert_eq!(decided["spotCheck"]["sampledAt"], sample["sampledAt"]);
+    assert!(!log.exists());
+    let (st, filed) = http_req(
+        port,
+        Method::POST,
+        &format!("{check}/file-issue"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{filed}");
+    assert_eq!(filed["spotCheck"]["note"], "retry failed");
+    assert_eq!(filed["spotCheck"]["issue"]["number"], 402);
+    assert!(fs::read_to_string(log).unwrap().contains("retry failed"));
+}
+
+#[tokio::test]
+async fn spot_check_rejects_missing_or_incomplete_samples_without_writing() {
+    let (root, _dir_guard) = unique_temp_dir("spot-unsampled");
+    let log = root.join("gh.log");
+    let gh = write_fake_gh(&root, &log);
+    let (port, data_dir, _server) = spawn_test_server(&root, &gh);
+    let repo = setup_repo_dir(&root, "demo", Some("acme/demo"));
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).unwrap();
+    let (project, _) = db
+        .create_project(&json!({ "name": "Samples", "path": repo }))
+        .unwrap();
+    let mut filed = pending_sample();
+    filed["issue"] = json!({ "number": 42 });
+    let mut bad_time = pending_sample();
+    bad_time["sampledAt"] = json!("invalid");
+    let mut bad_reason = pending_sample();
+    bad_reason["reason"] = json!("unknown");
+    let no_time = json!({ "state": "pending", "reason": "sampled" });
+    let no_reason = json!({ "state": "pending", "sampledAt": "2026-12-08T00:00:00Z" });
+    let legacy = json!({ "state": "problem", "note": "old report" });
+    for (id, mut item) in [
+        ("absent", json!({})),
+        ("null", json!({ "spotCheck": null })),
+        ("incomplete", json!({ "spotCheck": { "state": "pending" } })),
+        ("no-time", json!({ "spotCheck": no_time })),
+        ("no-reason", json!({ "spotCheck": no_reason })),
+        ("bad-time", json!({ "spotCheck": bad_time })),
+        ("bad-reason", json!({ "spotCheck": bad_reason })),
+        ("filed", json!({ "spotCheck": filed })),
+        ("legacy", json!({ "spotCheck": legacy })),
+    ] {
+        item["id"] = json!(id);
+        db.upsert_factory_item(
+            &project.id,
+            Some(id),
+            "merged",
+            &format!("issue:{id}"),
+            &item,
+        )
+        .unwrap();
+        let detail = format!("/api/projects/{}/factory/items/{id}", project.id);
+        let (st, before) = http_req(port, Method::GET, &detail, None).await;
+        assert_eq!(st, StatusCode::OK);
+        for body in [
+            json!({ "state": "looks_good", "note": null }),
+            json!({ "verdict": "problem", "note": "retry failed" }),
+        ] {
+            let (st, err) = http_req(
+                port,
+                Method::POST,
+                &format!("{detail}/spot-check"),
+                Some(body),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CONFLICT, "{id}: {err}");
+            assert_eq!(err["error"]["code"], "spot_check_not_pending");
+        }
+        let (st, after) = http_req(port, Method::GET, &detail, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(after["item"], item);
+        assert_eq!(after["updatedAt"], before["updatedAt"]);
+    }
     assert!(!log.exists());
 }
 
