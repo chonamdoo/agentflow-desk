@@ -1,0 +1,342 @@
+import AgentFlowData
+import AgentFlowDesignSystem
+import AgentFlowDomain
+import SwiftUI
+
+enum ProjectPage: String, CaseIterable {
+    case overview = "개요"
+    case tasks = "작업과 PR"
+    case archive = "보관함"
+    case environment = "새 세션 기본값"
+    case github = "GitHub 연결"
+    case pm = "담당 PM"
+    case vision = "프로젝트 비전"
+}
+
+struct ProjectWorkspace: View {
+    let project: ProjectSummary
+    let store: ProjectsStore
+    let connection: ConnectionStore
+    let open: ((ProjectSessionSummary, ProjectSummary) -> Void)?
+    @Binding var page: ProjectPage
+    @State private var action = WorkspaceAction()
+    @State private var name = ""
+    @State private var editingName = false
+    @State private var disconnecting = false
+    @State private var editingEnvironment = false
+    @State private var pm: ProjectSessionSummary?
+    @State private var resolving = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
+                ForEach(ProjectPage.allCases, id: \.self) { item in
+                    FilterChip(title: item.rawValue, count: nil, isSelected: page == item) { page = item }
+                }
+            }
+            if !connection.state.canEditWorkspace {
+                Text("연결 상태나 권한 때문에 지금은 변경할 수 없습니다.").font(.footnote)
+            }
+            if action.busy || resolving { ProgressView() }
+            if let failure = action.failure { RefusalNoticeBanner(title: "프로젝트를 확인하세요", detail: failure) { action.failure = nil } }
+            switch page {
+            case .overview:
+                HStack {
+                    Button { change(.pinned(project.pinned != true)) } label: {
+                        Label(project.pinned == true ? "고정 해제" : "고정", systemImage: project.pinned == true ? "pin.slash" : "pin")
+                    }
+                    Spacer()
+                    Button("이름 변경") { name = project.name; editingName = true }
+                }
+                .frame(minHeight: 44)
+                .disabled(!connection.state.canEditWorkspace || action.busy)
+                KeyValueCard(rows: [("대화", "\(project.sessions.count)개"), ("확인 필요", "\(project.needsYouCount)개"), ("기본 브랜치", project.defaultBranch ?? "정보 없음")])
+                SectionHeading(text: "최근 대화")
+            case .tasks:
+                SectionHeading(text: UserFacingCopy.projectWorkPrSectionTitle)
+            case .archive:
+                ArchivedSessions(project: project, store: store, connection: connection)
+            case .environment:
+                KeyValueCard(rows: [
+                    ("제공자", project.defaultProvider ?? "작업 공간 기본값"),
+                    ("모델", project.defaultModel ?? "작업 공간 기본값"),
+                    ("추론 강도", project.defaultEffort ?? "기본값"),
+                    ("권한", project.autonomy ?? "기본값")
+                ])
+                Text("변경한 기본값은 새 세션에만 적용됩니다. 실행 권한은 서버가 결정합니다.").font(.footnote)
+                Button("프로젝트 환경 편집") { editingEnvironment = true }
+                    .disabled(!connection.state.canEditWorkspace)
+            case .github:
+                KeyValueCard(rows: [("저장소", project.githubRepository ?? "연결 정보 없음"), ("브랜치", project.defaultBranch ?? "정보 없음")])
+                if let isGitRepo = project.isGitRepo {
+                    Text(isGitRepo ? "Git 저장소입니다." : "Git 저장소가 아닙니다.")
+                }
+                if project.githubRepository == nil {
+                    Text("원격 저장소 연결은 데스크톱에서 설정하세요.").font(.footnote)
+                }
+                Button("Git 저장소 여부 다시 확인") { refreshGit(disconnect: false) }
+                    .disabled(!connection.state.canEditWorkspace || action.busy)
+                if project.githubRepository != nil {
+                    Button("GitHub 연결 해제", role: .destructive) { disconnecting = true }
+                        .disabled(!connection.state.canEditWorkspace || action.busy)
+                        .confirmationDialog("\(project.name)의 GitHub 연결을 해제할까요?", isPresented: $disconnecting, titleVisibility: .visible) {
+                            Button("연결 해제", role: .destructive) { refreshGit(disconnect: true) }
+                        }
+                }
+            case .pm:
+                if let session = project.sessions.first(where: { $0.role == "pm" }) ?? pm {
+                    KeyValueCard(rows: [("담당 PM", session.title), ("제공자", session.provider ?? "정보 없음"), ("모델", session.model ?? "정보 없음"), ("상태", session.statusLabelKo)])
+                    Button("담당 PM과 대화 열기") { open?(session, project) }
+                } else {
+                    Text("연결된 PM 대화가 없습니다.")
+                    Button("담당 PM 대화 준비", action: resolvePM).disabled(resolving || !connection.state.canEditWorkspace)
+                }
+            case .vision:
+                ProjectVision(project: project, connection: connection)
+            }
+        }
+        .alert("프로젝트 이름 변경", isPresented: $editingName) {
+            TextField("프로젝트 이름", text: $name)
+            Button("취소", role: .cancel) {}
+            Button("저장") { change(.name(name.trimmingCharacters(in: .whitespacesAndNewlines))) }
+                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .sheet(isPresented: $editingEnvironment) { EnvironmentEditor(project: project, store: store, connection: connection) }
+    }
+
+    private func change(_ change: WorkspaceClient.ProjectChange) {
+        let id = project.id
+        action.run(connection) { try await $0.update(id, change: change) } success: { store.send(.load) }
+    }
+
+    private func refreshGit(disconnect: Bool) {
+        let id = project.id
+        action.run(connection) { try await $0.refreshGit(id, disconnect: disconnect) } success: { store.send(.load) }
+    }
+
+    private func resolvePM() {
+        guard !resolving, connection.state.canEditWorkspace, let client = connection.state.workspace else { return }
+        resolving = true
+        let host = connection.state.activeProfile?.id
+        action.failure = nil
+        Task {
+            defer { resolving = false }
+            do {
+                let result = try await client.ensurePM(project.id)
+                guard connection.state.activeProfile?.id == host else { return }
+                pm = result
+                store.send(.load)
+            } catch {
+                guard connection.state.activeProfile?.id == host else { return }
+                if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+                action.failure = (error as? DomainError)?.userFacingMessageKo ?? "PM 대화를 준비할 수 없습니다."
+            }
+        }
+    }
+}
+
+struct SessionActions: View {
+    let session: ProjectSessionSummary
+    let connection: ConnectionStore
+    let reload: @MainActor @Sendable () -> Void
+    @State private var action = WorkspaceAction()
+    @State private var title = ""
+    @State private var renaming = false
+    @State private var confirming = false
+
+    var body: some View {
+        if connection.state.canEditWorkspace {
+            HStack {
+                if !session.isArchived {
+                    Button("이름 변경") { title = session.title; renaming = true }
+                        .alert("대화 이름 변경", isPresented: $renaming) {
+                            TextField("대화 이름", text: $title)
+                            Button("취소", role: .cancel) {}
+                            Button("저장") {
+                                let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                                action.run(connection, operation: { [session] in try await $0.rename(session, title: name) }, success: reload)
+                            }.disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                }
+                Spacer()
+                if action.busy { ProgressView() }
+                if session.isArchived {
+                    Button("복원") { archive(false) }
+                } else {
+                    Button("보관") { confirming = true }
+                        .disabled(session.isActiveTurn)
+                        .confirmationDialog("‘\(session.title)’ 대화를 보관할까요?", isPresented: $confirming, titleVisibility: .visible) {
+                            Button("보관", role: .destructive) { archive(true) }
+                        } message: {
+                            Text("실행 중인 작업은 중단되며, 전용 작업 폴더가 삭제될 수 있습니다. 대화를 복원해도 작업 폴더는 복구되지 않습니다.")
+                        }
+                }
+            }
+            .frame(minHeight: 44)
+            .disabled(action.busy)
+            if let failure = action.failure { RefusalNoticeBanner(title: "대화를 확인하세요", detail: failure) }
+        }
+    }
+
+    private func archive(_ value: Bool) {
+        action.run(connection, operation: { [session] in try await $0.setArchived(value, session: session) }, success: reload)
+    }
+}
+
+private struct ArchivedSessions: View {
+    let project: ProjectSummary
+    let store: ProjectsStore
+    let connection: ConnectionStore
+    @State private var sessions: [ProjectSessionSummary]?
+    @State private var revision = 0
+    @State private var failure: String?
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            if let failure {
+                EmptyStateCard(title: "보관함을 불러오지 못했습니다", detail: failure, actionTitle: "다시 불러오기") { revision += 1 }
+            } else if let sessions {
+                if sessions.isEmpty { Text("보관한 대화가 없습니다.") }
+                ForEach(sessions) { session in
+                    Text(session.title).font(.headline)
+                    SessionActions(session: session, connection: connection) { revision += 1; store.send(.load) }
+                    Divider()
+                }
+            } else { ProgressView("보관함 불러오는 중") }
+        }
+        .task(id: revision) {
+            failure = nil
+            sessions = nil
+            do {
+                guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
+                let rows = try await client.archivedSessions(projectId: project.id)
+                if !Task.isCancelled { sessions = rows }
+            } catch {
+                guard !Task.isCancelled else { return }
+                if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+                failure = (error as? DomainError)?.userFacingMessageKo ?? "연결 상태를 확인하세요."
+            }
+        }
+    }
+}
+
+private struct ProjectVision: View {
+    let project: ProjectSummary
+    let connection: ConnectionStore
+    @State private var original: String?
+    @State private var text = ""
+    @State private var revision = 0
+    @State private var action = WorkspaceAction()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            if let failure = action.failure { RefusalNoticeBanner(title: "비전을 확인하세요", detail: failure) }
+            if let original {
+                TextEditor(text: $text).frame(minHeight: 200).accessibilityLabel("프로젝트 비전")
+                    .disabled(action.busy || !connection.state.canEditWorkspace)
+                HStack {
+                    Button("되돌리기") { text = original }.disabled(action.busy || text == original)
+                    Spacer()
+                    Button("저장") {
+                        let draft = text
+                        let id = project.id
+                        action.run(connection) { client in
+                            guard try await client.vision(id) == original else {
+                                throw DomainError.invalidInput("다른 곳에서 비전을 변경했습니다. 초안을 복사한 뒤 다시 불러오세요.")
+                            }
+                            _ = try await client.vision(id, saving: draft)
+                        } success: { self.original = draft }
+                    }.disabled(action.busy || text == original || !connection.state.canEditWorkspace)
+                }
+            } else if action.failure == nil { ProgressView() }
+            if action.failure != nil { Button("다시 불러오기") { revision += 1 } }
+        }
+        .task(id: revision) {
+            action.failure = nil
+            do {
+                guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
+                let value = try await client.vision(project.id)
+                guard !Task.isCancelled else { return }
+                text = value
+                original = value
+            } catch {
+                guard !Task.isCancelled else { return }
+                if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+                action.failure = (error as? DomainError)?.userFacingMessageKo ?? "연결 상태를 확인하세요."
+            }
+        }
+    }
+}
+
+private struct EnvironmentEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    let project: ProjectSummary
+    let store: ProjectsStore
+    let connection: ConnectionStore
+    @State private var models: [ComposerModel] = []
+    @State private var model: ComposerModel?
+    @State private var effort: String?
+    @State private var action = WorkspaceAction()
+    @State private var loading = true
+    @State private var reset = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("새 세션 기본값") {
+                    Text(project.name)
+                    Text("현재: \(project.defaultProvider ?? "기본 제공자") · \(project.defaultModel ?? "기본 모델")")
+                    Toggle("작업 공간 기본값 사용", isOn: $reset)
+                    if !reset {
+                        if loading { ProgressView() }
+                        else if models.isEmpty { Text("이 프로젝트 대화에서 사용할 수 있는 모델 목록이 없습니다.") }
+                        else {
+                            Picker("모델", selection: $model) {
+                                Text("모델 선택").tag(Optional<ComposerModel>.none)
+                                ForEach(models, id: \.self) { item in
+                                    Text("\(item.providerLabel ?? item.provider) · \(item.label)").tag(Optional(item))
+                                }
+                            }
+                            .onChange(of: model) { _, _ in effort = nil }
+                            if let model, !model.efforts.isEmpty {
+                                Picker("추론 강도", selection: $effort) {
+                                    Text("기본값").tag(Optional<String>.none)
+                                    ForEach(model.efforts, id: \.self) { Text($0).tag(Optional($0)) }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let failure = action.failure { RefusalNoticeBanner(title: "환경 설정을 확인하세요", detail: failure) }
+            }
+            .disabled(action.busy)
+            .navigationTitle("프로젝트 환경 편집")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() }.disabled(action.busy) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("저장") {
+                        let id = project.id
+                        let choice = reset ? nil : model
+                        let change = WorkspaceClient.ProjectChange.defaults(provider: choice?.provider, model: choice?.model, effort: reset ? nil : effort)
+                        action.run(connection) { try await $0.update(id, change: change) } success: { store.send(.load); dismiss() }
+                    }.disabled(!connection.state.canEditWorkspace || action.busy || (!reset && model == nil))
+                }
+            }
+            .interactiveDismissDisabled(action.busy)
+            .task {
+                defer { loading = false }
+                guard let session = project.sessions.first, let client = connection.state.workspace else { return }
+                do {
+                    let available = try await client.models(session.id)
+                    guard !Task.isCancelled else { return }
+                    var seen = Set<[String]>()
+                    models = available.filter { seen.insert([$0.provider, $0.model]).inserted }
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+                    action.failure = (error as? DomainError)?.userFacingMessageKo ?? "모델을 불러올 수 없습니다."
+                }
+            }
+        }
+    }
+}

@@ -437,6 +437,12 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
         public let defaultProvider: String?
         public let defaultModel: String?
         public let archivedAt: String?
+        let pinned: Bool?
+        let isGitRepo: Bool?
+        let defaultBranch: String?
+        let defaultEffort: String?
+        let autonomy: String?
+        let github: JsonValue?
     }
 
     public struct SessionDTO: Decodable, Sendable {
@@ -1752,7 +1758,7 @@ extension DtoMapper {
         let activeSessions = (snapshot.sessions ?? []).filter { session in
             let archived = (session.archivedAt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let projectId = (session.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return archived.isEmpty && !projectId.isEmpty
+            return archived.isEmpty && session.status?.lowercased() != "archived" && !projectId.isEmpty
         }
         let sessionsByProject = Dictionary(grouping: activeSessions) {
             ($0.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1782,7 +1788,7 @@ extension DtoMapper {
             } else {
                 projectState = .idle
             }
-            return ProjectSummary(
+            var summary = ProjectSummary(
                 id: project.id,
                 name: displayName,
                 path: project.path,
@@ -1793,6 +1799,17 @@ extension DtoMapper {
                 defaultModel: project.defaultModel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? project.defaultModel : nil,
                 sessions: mappedSessions
             )
+            summary.pinned = project.pinned
+            summary.isGitRepo = project.isGitRepo
+            summary.defaultBranch = project.defaultBranch
+            summary.defaultEffort = project.defaultEffort
+            summary.autonomy = project.autonomy
+            if let github = project.github?.objectValue,
+               let owner = github["owner"]?.stringValue,
+               let repo = github["repo"]?.stringValue {
+                summary.githubRepository = "\(owner)/\(repo)"
+            }
+            return summary
         }
     }
 

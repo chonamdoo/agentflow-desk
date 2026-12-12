@@ -1,0 +1,253 @@
+import AgentFlowData
+import AgentFlowDesignSystem
+import AgentFlowDomain
+import SwiftUI
+
+enum DeskPreference: String, CaseIterable, Identifiable {
+    case general = "일반"
+    case notifications = "알림과 음성"
+    case shortcuts = "단축키"
+    case accounts = "모델과 계정"
+    case images = "이미지와 보조 모델"
+    case permissions = "권한과 프로젝트"
+    case bots = "봇 관리"
+    case connectors = "MCP와 소셜 연결"
+    case flow = "작업 흐름과 에이전트"
+    case usage = "사용량과 예산"
+    case device = "기기와 업데이트"
+    case diagnostics = "문제 해결 정보"
+    case about = "앱 정보"
+
+    var id: Self { self }
+
+    enum Group: String, CaseIterable {
+        case personal = "개인 설정"
+        case workspace = "작업 공간"
+        case system = "시스템"
+    }
+
+    var group: Group {
+        switch self {
+        case .general, .notifications, .shortcuts: .personal
+        case .accounts, .images, .permissions, .bots, .connectors, .flow: .workspace
+        case .usage, .device, .diagnostics, .about: .system
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .general: "테마 · 표시 언어 · 후속 제안"
+        case .notifications: "알림 권한 · 조용한 시간 · 음성 입력"
+        case .shortcuts: "키보드로 검색하고 닫기"
+        case .accounts: "계정 추가 · 제공자 · 대체 계정"
+        case .images: "이미지 생성 엔진 · 일일 한도 · 보조 모델"
+        case .permissions: "모바일 권한 · 프로젝트 기본값 · 확인 기준"
+        case .bots: "봇 목록 · 이름과 색상 · 캐릭터"
+        case .connectors: "설치 목록 · 커넥터 상태"
+        case .flow: "예약 · QA · 실행 상태 · 사고 내역"
+        case .usage: "구독 한도 · 비용 · 예산 알림"
+        case .device: "기기 연결 · 페어링 · 연결 해제"
+        case .diagnostics: "전송 경로 · 결과 코드 · 화면 구성 요소"
+        case .about: "앱 버전"
+        }
+    }
+
+    static func matches(_ raw: String) -> [Self] {
+        let query = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return allCases.filter { query.isEmpty || "\($0.group.rawValue) \($0.rawValue) \($0.detail)".localizedStandardContains(query) }
+    }
+}
+
+struct SettingsHub: View {
+    let settings: SettingsView
+    let router: AppRouter
+    @State private var query = ""
+    @State private var page: DeskPreference?
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let matches = DeskPreference.matches(query)
+        let palette = AgentFlowPalette.resolved(for: scheme)
+        Group {
+            if let page {
+                settings.focused(on: page, router: router)
+                    .safeAreaInset(edge: .top, alignment: .leading, spacing: 0) {
+                        Button { self.page = nil } label: {
+                            Label("설정 목록", systemImage: "chevron.left").frame(minHeight: 44)
+                        }
+                        .padding(.horizontal)
+                        .keyboardShortcut(.cancelAction)
+                    }
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                        WorkspaceSearchField(text: $query, prompt: "설정 찾기") {
+                            if matches.count == 1, let first = matches.first { select(first) }
+                        }
+                        if matches.isEmpty {
+                            EmptyStateCard(title: "검색 결과가 없습니다", detail: "다른 설정 이름을 입력하세요.", actionTitle: "검색어 지우기") { query = "" }
+                        }
+                        ForEach(DeskPreference.Group.allCases, id: \.self) { group in
+                            let rows = matches.filter { $0.group == group }
+                            if !rows.isEmpty {
+                                SectionHeading(text: group.rawValue)
+                                VStack(spacing: 0) {
+                                    ForEach(rows) { item in
+                                        Button { select(item) } label: {
+                                            NavRowLabel(title: item.rawValue, subtitle: item.detail)
+                                        }
+                                        .buttonStyle(TactileCardButtonStyle())
+                                        if item != rows.last { Divider() }
+                                    }
+                                }
+                                .agentFlowCard()
+                            }
+                        }
+                    }.padding(AgentFlowSpace.u4).padding(.bottom, AgentFlowLayout.scrollBottomClearance)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .navigationTitle("설정")
+                .screenBackground(palette)
+            }
+        }
+    }
+
+    private func select(_ item: DeskPreference) {
+        if item == .usage { router.push(.usage) }
+        else { page = item }
+    }
+}
+
+struct PreferenceControls: View {
+    let page: DeskPreference
+    let connection: ConnectionStore
+    let failover: AccountFailoverStore?
+    let router: AppRouter
+    @AppStorage("desk.appearance") private var appearance = "system"
+    @AppStorage("home.showSuggestions") private var suggestions = true
+    @AppStorage("home.sendSuggestion") private var immediate = false
+    @State private var adding = false
+
+    @ViewBuilder var body: some View {
+        switch page {
+        case .general:
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                Picker("테마", selection: $appearance) {
+                    Text("시스템").tag("system")
+                    Text("밝게").tag("light")
+                    Text("어둡게").tag("dark")
+                }.pickerStyle(.segmented)
+                LabeledContent("표시 언어", value: "한국어")
+                Toggle("후속 제안 표시", isOn: $suggestions)
+                Toggle("후속 제안 즉시 전송", isOn: $immediate).disabled(!suggestions)
+                Text("즉시 전송을 끄면 제안을 선택해도 입력창에만 채워집니다.").font(.footnote).foregroundStyle(.secondary)
+            }.padding().agentFlowCard()
+        case .accounts:
+            if let failover {
+                ForEach(failover.state.snapshot.accounts) { account in
+                    LabeledContent(account.displayLabel, value: "\(account.provider.displayName) · \(account.enabled ? "사용 중" : "꺼짐")")
+                }
+                Button { adding = true } label: { Label("계정 추가", systemImage: "plus").frame(minHeight: 44) }
+                    .disabled(!connection.state.canEditWorkspace)
+                    .sheet(isPresented: $adding) { AddAccountSheet(connection: connection, store: failover) }
+            }
+            if !connection.state.canEditWorkspace { Text("계정 추가에는 쓰기 권한이 있는 연결이 필요합니다.") }
+        case .notifications:
+            Button("알림 내역") { router.push(.notifications) }
+            Text("음성 입력은 대화 입력창의 마이크에서 시작합니다. 마이크와 음성 인식 권한은 기기 설정에서 바꿀 수 있습니다.").font(.footnote)
+        case .shortcuts:
+            KeyValueCard(rows: [("홈에서 전체 검색", "⌘ K"), ("검색 결과가 한 개일 때 선택", "Return"), ("검색 닫기", "Esc")])
+        case .images:
+            ImagePreferences(connection: connection)
+        case .permissions:
+            Button("모바일 권한 확인") { router.push(.capabilities) }
+            Button("프로젝트와 새 세션 기본값") { router.projectsPath.removeAll(); router.selectedTab = .projects }
+        case .bots:
+            Button("봇 목록 열기") { router.botsPath.removeAll(); router.selectedTab = .bots }
+            Button("봇 카탈로그") { router.push(.botCatalog) }
+        case .flow:
+            Button("예약 작업") { router.push(.schedules) }
+        case .device:
+            Text("앱 업데이트는 이 기기에 설치한 배포 경로에서 확인하세요.").font(.footnote)
+        case .diagnostics, .usage, .connectors, .about:
+            EmptyView()
+        }
+    }
+}
+
+private struct AddAccountSheet: View {
+    let connection: ConnectionStore
+    let store: AccountFailoverStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var action = WorkspaceAction()
+    @State private var label = ""
+    @State private var provider = AccountFailoverProvider.codex
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Picker("제공자", selection: $provider) {
+                    ForEach(AccountFailoverProvider.allCases) { Text($0.displayName).tag($0) }
+                }
+                TextField("계정 표시 이름", text: $label)
+                Text("비활성 구독 계정을 만듭니다. 연결된 Desk에서 로그인하고 활성화하세요. 비밀번호나 키를 입력하지 마세요.")
+                if let failure = action.failure { RefusalNoticeBanner(title: "계정을 확인하지 못했습니다", detail: failure) }
+            }
+            .disabled(action.busy)
+            .navigationTitle("계정 추가")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() }.disabled(action.busy) }
+                ToolbarItem(placement: .confirmationAction) {
+                    let name = label.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Button("추가") {
+                        let choice = provider
+                        action.run(connection) { try await $0.addAccount(choice, label: name) } success: {
+                            store.send(.load)
+                            dismiss()
+                        }
+                    }.disabled(name.isEmpty || !connection.state.canEditWorkspace || action.busy)
+                }
+            }
+            .interactiveDismissDisabled(action.busy)
+            .onChange(of: connection.state.activeProfile?.id) { _, _ in dismiss() }
+        }
+    }
+}
+
+private struct ImagePreferences: View {
+    let connection: ConnectionStore
+    @State private var settings: WorkspaceClient.ModelSettings?
+    @State private var failure: String?
+    @State private var retry = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            if let failure {
+                EmptyStateCard(title: "모델 설정을 불러오지 못했습니다", detail: failure, actionTitle: "다시 시도") { retry += 1 }
+            } else if let settings {
+                KeyValueCard(rows: [
+                    ("이미지 엔진", settings.imageGeneration?.engine ?? "정보 없음"),
+                    ("기본 크기", settings.imageGeneration?.defaultSize ?? "정보 없음"),
+                    ("품질", settings.imageGeneration?.quality ?? "정보 없음"),
+                    ("일일 한도", settings.imageGeneration?.dailyCap.map { "\($0)장" } ?? "정보 없음"),
+                    ("보조 모델 제공자", settings.utilityModel?.provider ?? "정보 없음"),
+                    ("보조 모델", settings.utilityModel?.model ?? "지정 안 됨")
+                ])
+                Text("이미지 생성과 보조 모델 설정은 데스크톱에서 변경합니다.").font(.footnote)
+            } else { ProgressView() }
+        }
+        .task(id: retry) {
+            failure = nil
+            do {
+                guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
+                let result = try await client.modelSettings()
+                if !Task.isCancelled { settings = result }
+            } catch {
+                guard !Task.isCancelled else { return }
+                if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+                failure = (error as? DomainError)?.userFacingMessageKo ?? "Desk 연결을 확인하세요."
+            }
+        }
+        .onChange(of: connection.state.activeProfile?.id) { _, _ in settings = nil; retry += 1 }
+    }
+}

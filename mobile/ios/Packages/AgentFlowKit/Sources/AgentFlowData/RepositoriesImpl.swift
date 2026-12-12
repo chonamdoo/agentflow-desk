@@ -1206,6 +1206,10 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         )
     }
 
+    package func workspace(for profile: RemoteHostProfile) -> WorkspaceClient {
+        WorkspaceClient(api: apiClient, profiles: profileStore, host: profile)
+    }
+
     public func fetchProjects() async throws -> [ProjectSummary] {
         let (profile, token) = try await activeContext()
         let snapshot: SnapshotResponseDTO = try await apiClient.get(

@@ -344,6 +344,9 @@ struct HomeQuickAccessSheet: View {
     let activeHostLabel: String?
     let onSelect: (HomeQuickAccessAction) -> Void
     let onClose: () -> Void
+    var projects: [ProjectSummary] = []
+    var onTarget: ((ProjectSummary) -> Void)?
+    @State private var query = ""
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -366,8 +369,13 @@ struct HomeQuickAccessSheet: View {
                     }
                     .padding(.bottom, AgentFlowSpace.u1)
 
+                    let filtered = items.filter { query.isEmpty || $0.title.localizedStandardContains(query) || $0.subtitle.localizedStandardContains(query) }
+                    let matches = ProjectDirectory.matches(projects, query: query)
+                    WorkspaceSearchField(text: $query, prompt: "메뉴와 프로젝트 검색") {
+                        if matches.count == 1, let match = matches.first { onTarget?(match) }
+                    }
                     VStack(spacing: 0) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                        ForEach(Array(filtered.enumerated()), id: \.element.id) { index, item in
                             Button {
                                 onSelect(item.id)
                             } label: {
@@ -411,7 +419,7 @@ struct HomeQuickAccessSheet: View {
                             }
                             .buttonStyle(TactileCardButtonStyle())
 
-                            if index < items.count - 1 {
+                            if index < filtered.count - 1 {
                                 Rectangle()
                                     .fill(palette.line)
                                     .frame(height: 1)
@@ -420,6 +428,21 @@ struct HomeQuickAccessSheet: View {
                         }
                     }
                     .agentFlowCard(cornerRadius: AgentFlowRadius.xl)
+                    if let onTarget, !matches.isEmpty {
+                        SectionHeading(text: "프로젝트로 전환 · \(matches.count)개")
+                        LazyVStack(alignment: .leading) {
+                            ForEach(matches) { project in
+                                Button { onTarget(project) } label: {
+                                    Label(project.name, systemImage: project.pinned == true ? "pin" : "folder")
+                                        .multilineTextAlignment(.leading)
+                                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                        .contentShape(Rectangle())
+                                }
+                            }
+                        }
+                    } else if filtered.isEmpty {
+                        Text("검색 결과가 없습니다.")
+                    }
                 }
                 .padding(.horizontal, AgentFlowSpace.u4)
                 .padding(.top, AgentFlowSpace.u3)

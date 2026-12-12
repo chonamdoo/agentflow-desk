@@ -11,6 +11,7 @@ public struct RootView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable private var router: AppRouter
     @State private var keyboardVisible = false
+    @AppStorage("desk.appearance") private var appearance = "system"
     private let stores: AppStores
 
     public init(router: AppRouter, stores: AppStores) {
@@ -38,12 +39,14 @@ public struct RootView: View {
                             onOpenCard: open,
                             onOpenConfirmations: { router.selectedTab = .confirmations },
                             onOpenProjects: { router.selectedTab = .projects },
-                            onOpenProjectSession: { _, projectName, sessionId in
+                            onOpenProjectSession: { projectId, projectName, sessionId in
+                                let project = stores.projects.state.projects.first { $0.id == projectId }
+                                let session = project?.sessions.first { $0.id == sessionId }
                                 router.push(
                                     .projectSession(
                                         sessionId: sessionId,
                                         projectName: projectName,
-                                        initialTitle: "\(projectName) PM"
+                                        initialTitle: session?.title ?? "\(projectName) PM"
                                     )
                                 )
                             },
@@ -137,6 +140,7 @@ public struct RootView: View {
             }
         }
         .screenBackground(palette)
+        .preferredColorScheme(appearance == "light" ? .light : appearance == "dark" ? .dark : nil)
         .safeAreaInset(edge: .top, spacing: 0) {
             VStack(spacing: 0) {
                 if hasTopShellBanner {
@@ -210,6 +214,8 @@ public struct RootView: View {
             stores.syncSessionScope()
         }
         .onChange(of: stores.connection.state.activeProfile?.id) { _, nextProfileId in
+            stores.projects.send(.loaded([]))
+            if nextProfileId != nil { stores.projects.send(.load) }
             stores.orchestrator.send(.resetForConnectionChange)
             stores.healthStudio.send(.resetForConnectionChange)
             stores.accountFailover.send(.resetForConnectionChange)
@@ -539,7 +545,7 @@ public struct RootView: View {
             }
             .onAppear { stores.notifications.send(.load) }
         case .settings:
-            SettingsView(
+            let settings = SettingsView(
                 connection: stores.connection,
                 bots: stores.bots,
                 accountFailover: stores.accountFailover,
@@ -552,7 +558,8 @@ public struct RootView: View {
                 onOpenDesignReference: { router.push(.designReference($0)) },
                 onPair: { router.isPairingPresented = true }
             )
-            .onAppear { stores.bots.send(.loadConnectors) }
+            SettingsHub(settings: settings, router: router)
+                .onAppear { stores.bots.send(.loadConnectors) }
         case .designReference(let reference):
             switch reference {
             case .statusBadges: StatusBadgesReferenceView()

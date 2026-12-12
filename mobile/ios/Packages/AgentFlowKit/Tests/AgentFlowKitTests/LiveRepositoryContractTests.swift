@@ -1683,6 +1683,70 @@ extension LiveRepositoryContractTests {
         XCTAssertTrue(rich.publishSupported)
     }
 
+    func testWorkspaceRejectsReadOnlyMutationBeforeOpeningARequest() async throws {
+        let (repo, profiles) = try await makeRepository()
+        let current = await profiles.activeProfile()
+        let host = try XCTUnwrap(current)
+        let workspace = repo.workspace(for: host)
+        let limited = RemoteHostProfile(id: host.id, label: host.label, baseURL: host.baseURL, scope: .readonly)
+        try await profiles.saveProfile(limited, bearerToken: "test")
+        _ = try await profiles.selectProfile(id: limited.id)
+        MockDeskURLProtocol.configure { request in
+            XCTFail("읽기 전용 전환 뒤에 변경 요청이 전송됐습니다.")
+            return (try self.response(XCTUnwrap(request.url), 403), Data())
+        }
+        do {
+            try await workspace.update("p1", change: .pinned(true))
+            XCTFail("읽기 전용 전환이 반영되지 않았습니다.")
+        } catch DomainError.serverRefused(let code, _) {
+            XCTAssertEqual(code, "mobile_readonly")
+        }
+        XCTAssertTrue(MockDeskURLProtocol.recordedRequests().isEmpty)
+    }
+
+    func testProjectRegistrationRequiresKitReceiptAndDoesNotRetryAsLegacyCreation() async throws {
+        let (repo, profiles) = try await makeRepository()
+        let current = await profiles.activeProfile()
+        let workspace = repo.workspace(for: try XCTUnwrap(current))
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.path, "/api/af/project-add")
+            XCTAssertEqual(try self.jsonBody(request)["path"] as? String, "/workspace/한글 저장소")
+            return (try self.response(url), Data(#"{"code":0,"registration":{"project":{"id":"p"},"kit":{"action":"blocked"}}}"#.utf8))
+        }
+        do {
+            _ = try await workspace.register(path: "/workspace/한글 저장소")
+            XCTFail("실행 도구 설치가 차단된 프로젝트를 선택했습니다.")
+        } catch DomainError.serverRefused(let code, _) {
+            XCTAssertEqual(code, "kit_upgrade_blocked")
+        }
+        XCTAssertEqual(MockDeskURLProtocol.recordedRequests().count, 1)
+    }
+
+    func testArchiveAndSearchDoNotMixProjectsOrLoseKoreanQuery() async throws {
+        let (repo, profiles) = try await makeRepository()
+        let current = await profiles.activeProfile()
+        let workspace = repo.workspace(for: try XCTUnwrap(current))
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            let params = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+            XCTAssertTrue(params.contains(URLQueryItem(name: "projectId", value: "p")))
+            if url.path == "/api/sessions" {
+                XCTAssertTrue(params.contains(URLQueryItem(name: "archived", value: "true")))
+                return (try self.response(url), Data(#"[{"id":"a","projectId":"p","archivedAt":"2026-01-01"},{"id":"b","projectId":"p"},{"id":"c","projectId":"q","status":"archived"}]"#.utf8))
+            }
+            XCTAssertEqual(url.path, "/api/search/transcripts")
+            XCTAssertTrue(params.contains(URLQueryItem(name: "q", value: "긴 이름 & #1")))
+            XCTAssertTrue(params.contains(URLQueryItem(name: "cursor", value: "a+b")))
+            return (try self.response(url), Data(#"{"hits":[{"sessionId":"b","itemId":"2","snippet":"긴 이름 & #1"}],"nextCursor":null}"#.utf8))
+        }
+        let archive = try await workspace.archivedSessions(projectId: "p")
+        XCTAssertEqual(archive.map(\.id), ["a"])
+        let page = try await workspace.search("긴 이름 & #1", projectId: "p", cursor: "a+b")
+        XCTAssertEqual(page.hits.first?.sessionId, "b")
+        XCTAssertEqual(page.hits.first?.snippet, "긴 이름 & #1")
+    }
+
     func testHomeProjectRequestAndConfirmContracts() async throws {
         let (repo, _) = try await makeRepository()
         MockDeskURLProtocol.configure { request in

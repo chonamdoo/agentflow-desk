@@ -1,0 +1,174 @@
+import AgentFlowAGUI
+import AgentFlowDomain
+import Foundation
+
+package struct TranscriptPage: Decodable, Sendable {
+    package struct Hit: Decodable, Sendable, Identifiable {
+        package let sessionId: String
+        package let itemId: String
+        package let snippet: String
+        package var id: [String] { [sessionId, itemId] }
+    }
+    package let hits: [Hit]
+    package let nextCursor: String?
+}
+
+package struct WorkspaceClient: Sendable {
+    let api: AgentFlowAPIClient
+    let profiles: RemoteProfileStore
+    let host: RemoteHostProfile
+
+    private func token(write: Bool = false) async throws -> String {
+        guard let current = await profiles.activeProfile(), current.id == host.id,
+              current.baseURL == host.baseURL, current.environmentId == host.environmentId,
+              let token = await profiles.bearerToken(for: host.id), !token.isEmpty else {
+            throw DomainError.noActiveProfile
+        }
+        if write && (current.scope != .standard || host.scope != .standard) {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "읽기 전용 연결에서는 변경할 수 없습니다.")
+        }
+        try Task.checkCancellation()
+        return token
+    }
+
+    private func segment(_ id: String) throws -> String {
+        guard let value = RemoteHostProfile.encodePathSegment(id) else { throw DomainError.invalidInput("대상을 확인하세요.") }
+        return value
+    }
+
+    package func search(_ query: String, projectId: String?, cursor: String?) async throws -> TranscriptPage {
+        var parameters = [URLQueryItem(name: "q", value: query)]
+        if let projectId { parameters.append(URLQueryItem(name: "projectId", value: projectId)) }
+        if let cursor { parameters.append(URLQueryItem(name: "cursor", value: cursor)) }
+        return try await api.get(baseURL: host.baseURL, path: "/api/search/transcripts", queryItems: parameters, bearerToken: token())
+    }
+
+    package func archivedSessions(projectId: String) async throws -> [ProjectSessionSummary] {
+        let rows: [SnapshotResponseDTO.SessionDTO] = try await api.get(
+            baseURL: host.baseURL, path: "/api/sessions",
+            queryItems: [URLQueryItem(name: "projectId", value: projectId), URLQueryItem(name: "archived", value: "true")],
+            bearerToken: token()
+        )
+        return rows.compactMap { dto in
+            guard dto.projectId == projectId else { return nil }
+            let session = DtoMapper.mapProjectSession(dto)
+            return session.isArchived ? session : nil
+        }
+    }
+
+    package func setArchived(_ archived: Bool, session: ProjectSessionSummary) async throws {
+        struct Receipt: Decodable { let session: SnapshotResponseDTO.SessionDTO }
+        let action = archived ? "archive" : "unarchive"
+        let receipt: Receipt = try await api.post(
+            baseURL: host.baseURL, path: "/api/sessions/\(try segment(session.id))/\(action)",
+            body: EmptyBody(), bearerToken: token(write: true)
+        )
+        guard receipt.session.id == session.id, receipt.session.projectId == session.projectId,
+              DtoMapper.mapProjectSession(receipt.session).isArchived == archived else { throw Self.mismatch }
+    }
+
+    package func rename(_ session: ProjectSessionSummary, title: String) async throws {
+        let result: SnapshotResponseDTO.SessionDTO = try await api.patch(
+            baseURL: host.baseURL, path: "/api/sessions/\(try segment(session.id))",
+            body: ["title": title], bearerToken: token(write: true)
+        )
+        guard result.id == session.id, result.projectId == session.projectId, result.title == title else { throw Self.mismatch }
+    }
+
+    package func register(path: String) async throws -> String {
+        struct Registration: Decodable {
+            struct Project: Decodable { let id: String }
+            struct Kit: Decodable { let action: String }
+            let project: Project
+            let kit: Kit
+        }
+        struct Receipt: Decodable { let registration: Registration? }
+        let receipt: Receipt = try await api.post(baseURL: host.baseURL, path: "/api/af/project-add", body: ["path": path], bearerToken: token(write: true))
+        guard let registration = receipt.registration, !registration.project.id.isEmpty else { throw Self.mismatch }
+        guard registration.kit.action != "blocked" else {
+            throw DomainError.serverRefused(code: "kit_upgrade_blocked", message: "끝나지 않은 작업이 있어 프로젝트를 준비할 수 없습니다.")
+        }
+        return registration.project.id
+    }
+
+    private static let mismatch = DomainError.invalidInput("변경 결과를 확인하지 못했습니다. 새로고침 후 다시 확인하세요.")
+
+    package enum ProjectChange: Sendable {
+        case name(String)
+        case pinned(Bool)
+        case defaults(provider: String?, model: String?, effort: String?)
+    }
+
+    package func update(_ projectId: String, change: ProjectChange) async throws {
+        let patch: [String: JsonValue]
+        switch change {
+        case .name(let name): patch = ["name": .string(name)]
+        case .pinned(let pinned): patch = ["pinned": .bool(pinned)]
+        case .defaults(let provider, let model, let effort):
+            patch = ["defaultProvider": provider.map(JsonValue.string) ?? .null, "defaultModel": model.map(JsonValue.string) ?? .null, "defaultEffort": effort.map(JsonValue.string) ?? .null]
+        }
+        let result: [String: JsonValue] = try await api.patch(baseURL: host.baseURL, path: "/api/projects/\(try segment(projectId))", body: patch, bearerToken: token(write: true))
+        guard result["id"] == .string(projectId), patch.allSatisfy({ result[$0.key] == $0.value }) else { throw Self.mismatch }
+    }
+
+    package func refreshGit(_ projectId: String, disconnect: Bool) async throws {
+        let action = disconnect ? "disconnect-github" : "refresh"
+        let result: SnapshotResponseDTO.ProjectDTO = try await api.post(baseURL: host.baseURL, path: "/api/projects/\(try segment(projectId))/\(action)", body: EmptyBody(), bearerToken: token(write: true))
+        guard result.id == projectId else { throw Self.mismatch }
+    }
+
+    package func ensurePM(_ projectId: String) async throws -> ProjectSessionSummary {
+        let result: OrchestratorSessionResponseDTO = try await api.post(
+            baseURL: host.baseURL, path: "/api/orchestration/projects/\(try segment(projectId))/pm",
+            body: EmptyBody(), bearerToken: token(write: true)
+        )
+        guard let session = result.session, session.projectId == projectId, session.role == "pm" else { throw Self.mismatch }
+        return DtoMapper.mapProjectSession(session)
+    }
+
+    package func models(_ sessionId: String) async throws -> [ComposerModel] {
+        let catalog: ComposerCatalogDTO = try await api.get(
+            baseURL: host.baseURL, path: "/api/sessions/\(try segment(sessionId))/chat-models", bearerToken: token()
+        )
+        return catalog.models
+    }
+
+    package func vision(_ projectId: String, saving text: String? = nil) async throws -> String {
+        struct Document: Decodable { let projectId: String; let vision: String }
+        let path = "/api/projects/\(try segment(projectId))/vision"
+        let result: Document
+        if let text {
+            result = try await api.put(baseURL: host.baseURL, path: path, body: ["contents": text], bearerToken: token(write: true))
+            guard result.vision == text else { throw Self.mismatch }
+        } else {
+            result = try await api.get(baseURL: host.baseURL, path: path, bearerToken: token())
+        }
+        guard result.projectId == projectId else { throw Self.mismatch }
+        return result.vision
+    }
+
+    package struct ModelSettings: Decodable, Sendable {
+        package struct ImageOptions: Decodable, Sendable {
+            package let engine: String?
+            package let defaultSize: String?
+            package let quality: String?
+            package let dailyCap: Int?
+        }
+        package struct UtilityOptions: Decodable, Sendable {
+            package let provider: String?
+            package let model: String?
+        }
+        package let imageGeneration: ImageOptions?
+        package let utilityModel: UtilityOptions?
+    }
+
+    package func modelSettings() async throws -> ModelSettings {
+        try await api.get(baseURL: host.baseURL, path: "/api/settings", bearerToken: token())
+    }
+
+    package func addAccount(_ provider: AccountFailoverProvider, label: String) async throws {
+        let body: [String: JsonValue] = ["providerKind": .string(provider.rawValue), "label": .string(label), "authMode": .string("subscription_cli"), "profileIsolation": .string("isolated_dir"), "enabled": .bool(false)]
+        let receipt: ProviderAccountEnvelopeDTO = try await api.post(baseURL: host.baseURL, path: "/api/provider-accounts", body: body, bearerToken: token(write: true))
+        guard let account = receipt.account, account.providerKind == provider.rawValue, account.label == label, account.enabled == false else { throw Self.mismatch }
+    }
+}

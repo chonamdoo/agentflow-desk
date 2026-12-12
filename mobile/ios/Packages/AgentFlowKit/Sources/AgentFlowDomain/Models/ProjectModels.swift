@@ -171,6 +171,12 @@ public struct ProjectSummary: Identifiable, Codable, Sendable, Equatable, Hashab
     public let defaultProvider: String?
     public let defaultModel: String?
     public let sessions: [ProjectSessionSummary]
+    package var pinned: Bool?
+    package var defaultBranch: String?
+    package var defaultEffort: String?
+    package var autonomy: String?
+    package var githubRepository: String?
+    package var isGitRepo: Bool?
 
     public init(
         id: String,
