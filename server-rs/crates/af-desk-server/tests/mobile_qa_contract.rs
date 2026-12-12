@@ -289,6 +289,7 @@ async fn mobile_qa_dto_and_route_contracts_match_ios_and_android_clients() {
         Some(&json!({
             "nodeId": "node-contract-1",
             "sessionId": "sess-contract-1",
+            "simulators": [{"platform": "android", "udidOrAvd": "contract-device"}],
             "platforms": ["android"],
             "projectIds": [pid]
         })),
@@ -335,6 +336,7 @@ async fn mobile_qa_dto_and_route_contracts_match_ios_and_android_clients() {
             "artifactSha256": artifact_sha,
             "installedSha256": artifact_sha,
             "appQaRunId": format!("dq-{qid}-android-1"),
+            "deviceId": "contract-device",
             "requiredTestIds": ["smoke.launch"],
             "tests": [{ "id": "smoke.launch", "status": "PASS" }]
         })),

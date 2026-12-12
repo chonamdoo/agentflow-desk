@@ -329,6 +329,7 @@ async fn qa_report_requires_lease_and_binding_evidence_and_first_wins() {
         Some(json!({
             "nodeId": "node-e2e-1",
             "sessionId": "sess-e2e-1",
+            "simulators": [{"platform": "android", "udidOrAvd": "registered-device"}],
             "platforms": ["android"],
             "projectIds": [pid]
         })),
@@ -428,6 +429,7 @@ async fn qa_report_requires_lease_and_binding_evidence_and_first_wins() {
             "leaseId": lease_2,
             "nodeId": "node-e2e-1",
             "verdict": "PASS",
+            "deviceId": "registered-device",
             "builtCommitSha": commit_sha,
             "checkoutSha": commit_sha,
             "artifactSha256": artifact_sha,
@@ -471,28 +473,109 @@ async fn qa_report_requires_lease_and_binding_evidence_and_first_wins() {
         Method::POST,
         "/api/qa-node/jobs/req-e2e-lease-1/android/3/started",
         Some(TEST_TOKEN),
-        Some(json!({ "leaseId": lease_3, "nodeId": "node-e2e-1" })),
+        Some(json!({
+            "leaseId": lease_3, "nodeId": "node-e2e-1", "deviceId": "registered-device"
+        })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
 
+    let path = "/api/qa-node/jobs/req-e2e-lease-1/android/3/report";
+    let evidence = json!({
+        "leaseId": lease_3,
+        "nodeId": "node-e2e-1",
+        "deviceId": "registered-device",
+        "verdict": "PASS",
+        "builtCommitSha": commit_sha,
+        "checkoutSha": commit_sha,
+        "artifactSha256": artifact_sha,
+        "installedSha256": artifact_sha,
+        "appQaRunId": "dq-req-e2e-lease-1-android-3",
+        "requiredTestIds": ["smoke.boot"],
+        "tests": [{ "id": "smoke.boot", "status": "PASS" }]
+    });
+    for (field, value, status, code) in [
+        (
+            "deviceId",
+            json!("foreign-device"),
+            StatusCode::CONFLICT,
+            "report_target_mismatch",
+        ),
+        ("leaseId", Value::Null, StatusCode::CONFLICT, "stale_lease"),
+        (
+            "nodeId",
+            json!("other-node"),
+            StatusCode::FORBIDDEN,
+            "lease_owner_mismatch",
+        ),
+        (
+            "nodeId",
+            Value::Null,
+            StatusCode::FORBIDDEN,
+            "lease_owner_mismatch",
+        ),
+    ] {
+        let mut invalid = evidence.clone();
+        if value.is_null() {
+            invalid.as_object_mut().unwrap().remove(field);
+        } else {
+            invalid[field] = value;
+        }
+        let (st, error) =
+            http_req_with_token(port, Method::POST, path, Some(TEST_TOKEN), Some(invalid)).await;
+        assert_eq!(st, status, "{field}: {error}");
+        assert_eq!(error["error"]["code"], code);
+    }
+    let (session, readonly) = pair_mobile_session(port, "mobile:readonly", "QA Reader").await;
+    let (st, _) = http_req_with_token(
+        port,
+        Method::POST,
+        path,
+        Some(&readonly),
+        Some(evidence.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = http_req_with_token(
+        port,
+        Method::DELETE,
+        &format!("/api/network/devices/{session}"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = http_req_with_token(
+        port,
+        Method::POST,
+        path,
+        Some(&readonly),
+        Some(evidence.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, unchanged) = http_req_with_token(
+        port,
+        Method::GET,
+        "/api/qa/requests/req-e2e-lease-1",
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let active = &unchanged["attempts"][0];
+    assert_eq!(active["attempt"], 3);
+    assert_eq!(active["state"], "running");
+    assert_eq!(active["leaseId"], lease_3);
+    assert!(active["result"].is_null());
+    assert!(active["bindingChain"].is_null());
+
     let (st, valid_pass) = http_req_with_token(
         port,
         Method::POST,
-        "/api/qa-node/jobs/req-e2e-lease-1/android/3/report",
+        path,
         Some(TEST_TOKEN),
-        Some(json!({
-            "leaseId": lease_3,
-            "nodeId": "node-e2e-1",
-            "verdict": "PASS",
-            "builtCommitSha": commit_sha,
-            "checkoutSha": commit_sha,
-            "artifactSha256": artifact_sha,
-            "installedSha256": artifact_sha,
-            "appQaRunId": "dq-req-e2e-lease-1-android-3",
-            "requiredTestIds": ["smoke.boot"],
-            "tests": [{ "id": "smoke.boot", "status": "PASS" }]
-        })),
+        Some(evidence.clone()),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{valid_pass}");
@@ -500,6 +583,11 @@ async fn qa_report_requires_lease_and_binding_evidence_and_first_wins() {
     assert_eq!(valid_pass["verdict"], "PASS");
     assert_eq!(valid_pass["bindingChain"]["matched"], true);
     assert_eq!(valid_pass["isAfRunDone"], json!(false));
+    assert_eq!(valid_pass["result"]["deviceId"], "registered-device");
+    let (st, replay) =
+        http_req_with_token(port, Method::POST, path, Some(TEST_TOKEN), Some(evidence)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(replay, valid_pass);
 
     let (st, overwrite_conflict) = http_req_with_token(
         port,
@@ -510,6 +598,7 @@ async fn qa_report_requires_lease_and_binding_evidence_and_first_wins() {
             "leaseId": lease_3,
             "nodeId": "node-e2e-1",
             "verdict": "FAIL",
+            "deviceId": "registered-device",
             "builtCommitSha": commit_sha,
             "checkoutSha": commit_sha,
             "artifactSha256": artifact_sha,

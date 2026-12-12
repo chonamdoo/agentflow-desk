@@ -197,6 +197,10 @@ impl Env {
                 "sessionId": "sess-arm-b",
                 "label": "qa-arm-b",
                 "platforms": ["android", "ios"],
+                "simulators": [
+                    {"platform": "android", "udidOrAvd": "arm-android"},
+                    {"platform": "ios", "udidOrAvd": "arm-ios"}
+                ],
                 "projectIds": [project_id]
             })),
         )
@@ -429,6 +433,7 @@ async fn report_pass(
             "verdict": "PASS",
             "builtCommitSha": commit,
             "checkoutSha": commit,
+            "deviceId": format!("arm-{platform}"),
             "artifactSha256": reported_artifact_sha,
             "installedSha256": reported_artifact_sha,
             "appQaRunId": format!("dq-{rid}-{platform}-{attempt}"),

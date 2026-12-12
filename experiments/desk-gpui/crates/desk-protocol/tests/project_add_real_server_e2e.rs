@@ -218,6 +218,128 @@ async fn spawn_isolated_server(
 }
 
 #[tokio::test]
+async fn real_server_qa_attempt_rejects_foreign_device_before_recording_pass() {
+    use desk_protocol::qa::{CreateQaRequestBody, QaJobState, QaPlatform, QaVerdict};
+
+    let guard = temp_dir("qa-device");
+    let root = &guard.0;
+    let data = root.join("data");
+    let lock = root.join("lock");
+    let home = root.join("home");
+    let repo = root.join("repo");
+    for dir in [&data, &lock, &home] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let srv = spawn_isolated_server(root, &data, &lock, &home, None).await;
+    let client = DeskClient::new(DeskConfig::new(&srv.base_url, TEST_TOKEN).unwrap()).unwrap();
+    let http = reqwest::Client::new();
+    let post = |path: &str, body: &Value| {
+        http.post(format!("{}{path}", srv.base_url))
+            .bearer_auth(TEST_TOKEN)
+            .json(body)
+            .send()
+    };
+    let project = post("/api/projects", &json!({"name": "QA", "path": repo}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let draft = client
+        .create_qa_request(&CreateQaRequestBody {
+            request_id: "req-device".into(),
+            project_id: project["project"]["id"].as_str().unwrap().into(),
+            af_run: "run-device".into(),
+            commit_sha: "a".repeat(40),
+            suite_id: "smoke".into(),
+            required_platforms: vec![QaPlatform::Android, QaPlatform::Ios],
+        })
+        .await
+        .unwrap();
+    client
+        .approve_qa_request(&draft.request_id, &draft.payload_sha256)
+        .await
+        .unwrap();
+    post(
+        "/api/qa-node/register",
+        &json!({
+            "nodeId": "node-device", "sessionId": "sess-device",
+            "projectIds": [draft.project_id], "platforms": ["android", "ios"],
+            "simulators": [
+                {"platform": "android", "udidOrAvd": "registered-device"},
+                {"platform": "ios", "udidOrAvd": "ios-device"}
+            ]
+        }),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    for (platform, device, foreign) in [
+        (QaPlatform::Android, "registered-device", "foreign-device"),
+        (QaPlatform::Ios, "ios-device", "registered-device"),
+    ] {
+        let plat = platform.as_str();
+        let claimed = post(
+            "/api/qa-node/claim",
+            &json!({"nodeId": "node-device", "platforms": [plat]}),
+        )
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+        let job = &claimed["job"];
+        assert_eq!(job["platform"], plat);
+        let path = format!("/api/qa-node/jobs/req-device/{plat}/1");
+        let mut body = json!({
+            "leaseId": job["leaseId"], "nodeId": "node-device", "deviceId": device
+        });
+        post(&format!("{path}/started"), &body)
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let before = client.get_qa_request(&draft.request_id).await.unwrap();
+        let attempt = before.attempts.iter().find(|a| a.platform == platform).unwrap();
+        assert_eq!(attempt.state, QaJobState::Running);
+        assert!(attempt.result.is_none());
+        body = json!({
+            "leaseId": job["leaseId"], "nodeId": "node-device", "deviceId": foreign,
+            "deviceName": "QA", "osVersion": "1", "verdict": "PASS",
+            "builtCommitSha": draft.commit_sha, "checkoutSha": draft.commit_sha,
+            "artifactSha256": "b".repeat(64), "installedSha256": "b".repeat(64),
+            "appQaRunId": format!("dq-req-device-{plat}-1"),
+            "requiredTestIds": ["smoke"], "tests": [{"id": "smoke", "status": "PASS"}]
+        });
+        let report = format!("{path}/report");
+        let rejected = post(&report, &body).await.unwrap();
+        assert_eq!(rejected.status(), reqwest::StatusCode::CONFLICT);
+        let after = client.get_qa_request(&draft.request_id).await.unwrap();
+        assert_eq!(after.attempts, before.attempts);
+        body["deviceId"] = json!(device);
+        post(&report, &body).await.unwrap().error_for_status().unwrap();
+        let detail = client.get_qa_request(&draft.request_id).await.unwrap();
+        let attempt = detail.attempts.iter().find(|a| a.platform == platform).unwrap();
+        assert_eq!(attempt.state, QaJobState::Reported);
+        assert!(attempt.binding_chain.as_ref().unwrap().matched);
+        let result = attempt.result.as_ref().unwrap();
+        assert_eq!(result.status, QaVerdict::Pass);
+        assert_eq!(result.device_id, device);
+        let list = client
+            .list_qa_requests(Some(&draft.project_id), Some(&draft.af_run))
+            .await
+            .unwrap();
+        assert_eq!(list[0].attempts, detail.attempts);
+    }
+}
+
+#[tokio::test]
 async fn real_server_desk_client_add_project_by_path_detailed_journey() {
     let root_guard = temp_dir("journey");
     let root = &root_guard.0;

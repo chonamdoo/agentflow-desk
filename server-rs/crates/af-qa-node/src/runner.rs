@@ -748,7 +748,12 @@ impl QaNodeRunner {
             .report(&job.request_id, &job.platform, job.attempt, &report_req)
             .await
         {
-            Ok(_) => {
+            Ok(response) => {
+                let verdict = response["verdict"].as_str().ok_or_else(|| {
+                    RunnerError::Client(ClientError::InvalidResponse(
+                        "QA report response is missing its verdict".to_string(),
+                    ))
+                })?;
                 let completed = reporting_entry.with_completed(job.lease_id.clone(), "reported");
                 self.journal.update_atomic(&completed)?;
                 Ok(RunOnceOutcome::Reported {
@@ -756,7 +761,7 @@ impl QaNodeRunner {
                     platform: job.platform,
                     attempt: job.attempt,
                     lease_id: job.lease_id,
-                    verdict: exec_output.verdict.as_str().to_string(),
+                    verdict: verdict.to_string(),
                     artifacts_uploaded: uploaded_count,
                 })
             }

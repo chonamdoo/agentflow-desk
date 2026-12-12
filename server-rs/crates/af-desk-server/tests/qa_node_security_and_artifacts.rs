@@ -619,6 +619,18 @@ async fn qa_node_scope_isolation_and_spoofing_rejected() {
         "empty projectIds allowlist must grant zero projects, not wildcard: {empty_claim}"
     );
 
+    let (st, _) = send_json_auth(
+        port,
+        "POST",
+        "/api/qa-node/register",
+        Some(&token_b),
+        Some(&json!({
+            "simulators": [{"platform": "android", "udidOrAvd": "beta-android"}]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
     let (st, claimed_b) = send_json_auth(
         port,
         "POST",
@@ -704,6 +716,7 @@ async fn qa_node_scope_isolation_and_spoofing_rejected() {
             "artifactSha256": sha_art,
             "installedSha256": sha_art,
             "appQaRunId": "dq-req-sec-1-android-1",
+            "deviceId": "beta-android",
             "requiredTestIds": ["smoke.1"],
             "tests": [{ "id": "smoke.1", "status": "PASS" }]
         })),

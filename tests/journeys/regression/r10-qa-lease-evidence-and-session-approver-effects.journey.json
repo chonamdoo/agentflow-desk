@@ -182,6 +182,9 @@
         "body": {
           "nodeId": "node-r10-1",
           "sessionId": "sess-r10-1",
+          "simulators": [
+            { "platform": "android", "udidOrAvd": "registered-device" }
+          ],
           "platforms": [
             "android"
           ],
@@ -365,6 +368,7 @@
           "leaseId": "$VAR_LEASE_2",
           "nodeId": "node-r10-1",
           "verdict": "PASS",
+          "deviceId": "registered-device",
           "builtCommitSha": "1234567890abcdef1234567890abcdef12345678",
           "checkoutSha": "1234567890abcdef1234567890abcdef12345678",
           "artifactSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -428,9 +432,50 @@
         "expectStatus": 200,
         "body": {
           "leaseId": "$VAR_LEASE_3",
-          "nodeId": "node-r10-1"
+          "nodeId": "node-r10-1",
+          "deviceId": "registered-device"
         }
       }
+    },
+    {
+      "id": "r10-reject-foreign-device",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "다른 기기의 보고를 거부하고 원래 기기가 보고할 수 있도록 임대를 유지한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa-node/jobs/$VAR_QA_REQ_1/android/3/report",
+        "expectStatus": 409,
+        "expectJson": {
+          "/error/code": "report_target_mismatch"
+        },
+        "body": {
+          "leaseId": "$VAR_LEASE_3",
+          "nodeId": "node-r10-1",
+          "deviceId": "foreign-device",
+          "verdict": "PASS",
+          "builtCommitSha": "1234567890abcdef1234567890abcdef12345678",
+          "checkoutSha": "1234567890abcdef1234567890abcdef12345678",
+          "artifactSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "installedSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "appQaRunId": "dq-req-r10-1-android-3",
+          "requiredTestIds": ["smoke.launch"],
+          "tests": [{ "id": "smoke.launch", "status": "PASS" }]
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "qa_attempts",
+          "where": {
+            "request_id": "req-r10-1",
+            "platform": "android",
+            "attempt": 3,
+            "state": "running"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ]
     },
     {
       "id": "r10-full-binding-chain-pass",
@@ -445,6 +490,7 @@
           "/state": "reported",
           "/verdict": "PASS",
           "/bindingChain/matched": true,
+          "/result/deviceId": "registered-device",
           "/isAfRunDone": false
         },
         "body": {
@@ -456,6 +502,7 @@
           "artifactSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "installedSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "appQaRunId": "dq-req-r10-1-android-3",
+          "deviceId": "registered-device",
           "requiredTestIds": [
             "smoke.launch"
           ],
@@ -503,6 +550,7 @@
           "artifactSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "installedSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "appQaRunId": "dq-req-r10-1-android-3",
+          "deviceId": "registered-device",
           "requiredTestIds": [
             "smoke.launch"
           ],

@@ -730,6 +730,47 @@ fn check_lease_match_on_conn(
     })
 }
 
+fn check_attempt_device(
+    conn: &Connection,
+    request_id: &str,
+    platform: &str,
+    attempt: i64,
+    node_id: Option<&str>,
+    supplied_device: Option<&str>,
+) -> Result<Option<String>, DbError> {
+    let (pinned, simulators): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT a.device_id, CASE WHEN a.state = 'leased' THEN n.simulators_json END
+             FROM qa_attempts a JOIN qa_nodes n ON n.node_id = a.leased_by_node_id
+             WHERE a.request_id = ?1 AND a.platform = ?2 AND a.attempt = ?3
+               AND n.node_id = ?4 AND n.state = 'active'",
+            params![request_id, platform, attempt, node_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| DbError::Forbidden {
+            code: "lease_owner_mismatch",
+            message: "A matching active QA node is required".to_string(),
+        })?;
+    let expected = if let Some(raw) = simulators {
+        parse_simulators_vec(Some(&raw))
+            .iter()
+            .filter(|device| device["platform"] == platform)
+            .filter_map(|device| device["udidOrAvd"].as_str())
+            .find(|id| !id.is_empty() && supplied_device.is_none_or(|supplied| supplied == *id))
+            .map(str::to_owned)
+    } else {
+        pinned
+    };
+    if supplied_device.is_some() && supplied_device != expected.as_deref() {
+        return Err(DbError::Conflict {
+            code: "report_target_mismatch",
+            message: "deviceId does not match the registered device for this QA attempt".to_string(),
+        });
+    }
+    Ok(expected)
+}
+
 struct ParsedReportInput {
     body_request_id: Option<String>,
     body_platform: Option<String>,
@@ -952,7 +993,7 @@ fn evaluate_binding_and_verdict(
     let checkout_ok = parsed
         .checkout_sha
         .as_deref()
-        .is_none_or(|c| c.eq_ignore_ascii_case(approved_commit_sha));
+        .is_some_and(|c| c.eq_ignore_ascii_case(approved_commit_sha));
     let expected_artifact_ok = expected_artifact_sha256.is_none_or(|exp| {
         parsed
             .artifact_sha256
@@ -975,7 +1016,8 @@ fn evaluate_binding_and_verdict(
         .app_qa_run_id
         .as_deref()
         .is_some_and(|r| r == expected_run_id);
-    let chain_links_matched = commit_ok && checkout_ok && artifact_ok && run_id_ok;
+    let chain_links_matched =
+        commit_ok && checkout_ok && artifact_ok && run_id_ok && parsed.device_id.is_some();
 
     if matches!(requested_verdict, "BLOCKED" | "unknown") {
         let reason = parsed.reason_code.clone().or_else(|| {
@@ -1616,11 +1658,20 @@ impl DeskDb {
                     });
                 }
                 if state == "leased" || state == "running" {
+                    let device_id = check_attempt_device(
+                        tx,
+                        &rid,
+                        &plat,
+                        att,
+                        node_id,
+                        input.get("deviceId").map(|v| v.as_str().unwrap_or_default().trim()),
+                    )?;
                     tx.execute(
                         "UPDATE qa_attempts
-                         SET state = 'running', lease_expires_mono_ms = ?1, updated_at = ?2
+                         SET state = 'running', lease_expires_mono_ms = ?1, updated_at = ?2,
+                             device_id = ?6
                          WHERE request_id = ?3 AND platform = ?4 AND attempt = ?5",
-                        params![deadline_mono, now, rid, plat, att],
+                        params![deadline_mono, now, rid, plat, att, device_id],
                     )?;
                     if let Some(lid) = active_lid.as_deref() {
                         tx.execute(
@@ -1759,6 +1810,7 @@ impl DeskDb {
                          verdict = NULL,
                          code = NULL,
                          reason_code = NULL,
+                         device_id = NULL,
                          lease_id = NULL,
                          leased_by_node_id = NULL,
                          lease_granted_at = NULL,
@@ -1924,6 +1976,14 @@ impl DeskDb {
                     });
                 }
 
+                check_attempt_device(
+                    tx,
+                    &rid,
+                    &plat,
+                    att,
+                    parsed.node_id.as_deref(),
+                    parsed.device_id.as_deref(),
+                )?;
                 let (project_id, af_run, card_key, commit_sha, expected_artifacts_json): (
                     String,
                     String,
@@ -2023,7 +2083,7 @@ impl DeskDb {
                          artifact_sha256 = COALESCE(?6, artifact_sha256),
                          installed_sha256 = COALESCE(?7, installed_sha256),
                          app_qa_run_id = COALESCE(?8, app_qa_run_id),
-                         device_id = COALESCE(?9, device_id),
+                         device_id = ?9,
                          device_name = COALESCE(?10, device_name),
                          os_version = COALESCE(?11, os_version),
                          required_test_ids_json = COALESCE(?12, required_test_ids_json),

@@ -162,6 +162,10 @@ async fn qa_node_lease_expiry_and_six_link_binding_http_e2e() {
             "nodeId": "mac-qa-1",
             "sessionId": "qa-sess-1",
             "label": "namdoo-mbp",
+            "simulators": [
+                {"platform": "android", "udidOrAvd": "http-android"},
+                {"platform": "ios", "udidOrAvd": "http-ios"}
+            ],
             "platforms": ["android", "ios"]
         })),
     )
@@ -278,6 +282,7 @@ async fn qa_node_lease_expiry_and_six_link_binding_http_e2e() {
             "artifactSha256": sha_a,
             "installedSha256": sha_b,
             "appQaRunId": "dq-req-http-1-android-1",
+            "deviceId": "http-android",
             "requiredTestIds": ["pairing.reconnect"],
             "tests": [{ "id": "pairing.reconnect", "status": "PASS" }]
         })),
@@ -333,6 +338,7 @@ async fn qa_node_lease_expiry_and_six_link_binding_http_e2e() {
             "artifactSha256": sha_a,
             "installedSha256": sha_a,
             "appQaRunId": "dq-req-http-1-ios-1",
+            "deviceId": "http-ios",
             "requiredTestIds": ["pairing.reconnect"],
             "tests": [{ "id": "pairing.reconnect", "status": "PASS" }]
         })),

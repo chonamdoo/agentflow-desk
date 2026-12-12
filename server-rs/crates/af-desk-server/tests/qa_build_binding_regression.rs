@@ -149,6 +149,10 @@ async fn create_project_and_node(port: u16, repo_path: &std::path::Path, node_id
             "sessionId": format!("sess-{node_id}"),
             "label": "qa-reg-mac",
             "platforms": ["android", "ios"],
+            "simulators": [
+                {"platform": "android", "udidOrAvd": "qa-android"},
+                {"platform": "ios", "udidOrAvd": "qa-ios"}
+            ],
             "projectIds": [pid]
         })),
     )
@@ -361,6 +365,7 @@ async fn qa_build_binding_regression_scenario_a_different_commits() {
             "attempt": att_a,
             "leaseId": lease_a,
             "nodeId": "node-a",
+            "deviceId": "qa-android",
             "verdict": "PASS",
             "builtCommitSha": commit_a,
             "checkoutSha": commit_a,
@@ -395,6 +400,7 @@ async fn qa_build_binding_regression_scenario_a_different_commits() {
         Some(&json!({
             "leaseId": lease_a,
             "nodeId": "node-a",
+            "deviceId": "qa-android",
             "verdict": "PASS",
             "builtCommitSha": commit_b,
             "checkoutSha": commit_b,
@@ -419,6 +425,7 @@ async fn qa_build_binding_regression_scenario_a_different_commits() {
             "attempt": att_b_and,
             "leaseId": lease_b_and,
             "nodeId": "node-a",
+            "deviceId": "qa-android",
             "verdict": "PASS",
             "builtCommitSha": commit_b,
             "checkoutSha": commit_b,
@@ -480,6 +487,7 @@ async fn qa_build_binding_regression_scenario_a_different_commits() {
             "attempt": att_b_and,
             "leaseId": lease_b_and,
             "nodeId": "node-a",
+            "deviceId": "qa-android",
             "verdict": "PASS",
             "builtCommitSha": commit_a,
             "checkoutSha": commit_a,
@@ -636,6 +644,7 @@ async fn qa_build_binding_regression_scenario_b_same_commit_different_artifacts_
             Some(&json!({
                 "leaseId": lid,
                 "nodeId": "node-b",
+                "deviceId": format!("qa-{plat}"),
                 "verdict": "PASS",
                 "builtCommitSha": sha_same,
                 "checkoutSha": sha_same,
@@ -720,6 +729,7 @@ async fn qa_build_binding_regression_scenario_b_same_commit_different_artifacts_
             Some(&json!({
                 "leaseId": lid,
                 "nodeId": "node-b",
+                "deviceId": format!("qa-{plat}"),
                 "verdict": "PASS",
                 "builtCommitSha": sha_same,
                 "checkoutSha": sha_same,
@@ -792,6 +802,7 @@ async fn qa_build_binding_regression_scenario_c_control_pass() {
                 "attempt": att,
                 "leaseId": lid,
                 "nodeId": "node-c",
+                "deviceId": format!("qa-{plat}"),
                 "verdict": "PASS",
                 "builtCommitSha": commit_b,
                 "checkoutSha": commit_b,
@@ -864,6 +875,7 @@ async fn qa_build_binding_regression_scenario_d_android_pass_ios_cancelled() {
             "attempt": att_and,
             "leaseId": lid_and,
             "nodeId": "node-d",
+            "deviceId": "qa-android",
             "verdict": "PASS",
             "builtCommitSha": commit_d,
             "checkoutSha": commit_d,

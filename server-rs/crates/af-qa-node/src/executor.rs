@@ -389,18 +389,23 @@ pub fn parse_app_qa_summary_v2(raw_text: &str, job: &QaJobContext) -> ExecutionO
         override_failed_step = Some("required_test_ids_missing".to_string());
     }
 
-    let matched_device = parsed.devices.as_ref().and_then(|devs| {
-        devs.iter()
-            .find(|d| d.platform.as_deref() == Some(job.platform.as_str()))
-            .or_else(|| devs.first())
-    });
+    let platform_devices = parsed
+        .devices
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|d| d.platform.as_deref() == Some(job.platform.as_str()));
+    let matched_device = platform_devices.clone().next();
     let first_test = raw_tests.first();
-
-    let device_id = matched_device
-        .and_then(|d| d.id.clone())
-        .or_else(|| first_test.and_then(|t| t.device_id.clone()))
-        .or(parsed.device_id)
-        .or_else(|| non_empty_opt(&job.device_id));
+    let mut device_ids = platform_devices
+        .filter_map(|d| d.id.as_deref())
+        .chain(parsed.device_id.as_deref())
+        .chain(raw_tests.iter().filter_map(|t| t.device_id.as_deref()))
+        .map(str::trim);
+    let device_id = device_ids
+        .next()
+        .filter(|id| device_ids.all(|other| other == *id))
+        .and_then(non_empty_opt);
     let device_name = matched_device
         .and_then(|d| d.name.clone())
         .or_else(|| first_test.and_then(|t| t.device_name.clone()))

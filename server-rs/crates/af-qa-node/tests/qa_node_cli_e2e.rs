@@ -627,7 +627,7 @@ async fn run_once_happy_path_sends_lease_id_and_verifies_artifacts_sha256() {
     fs::write(&png_path, VALID_PNG).expect("write png fixture");
 
     let script = format!(
-        "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > \"{}\"\nresult_json=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--result-json\" ]; then\n    result_json=\"$2\"\n    shift 2\n  else\n    shift\n  fi\ndone\nsleep 0.14\nresult_dir=$(dirname \"$result_json\")\ncp \"{}\" \"$result_dir/shot-1.png\"\ncat <<'EOF' > \"$result_json\"\n{{\n  \"$schema\": \"app-qa/summary/v2\",\n  \"runId\": \"dq-req-happy-1-android-1\",\n  \"qaStatus\": \"PASS\",\n  \"builtCommitSha\": \"abc123456789\",\n  \"checkoutSha\": \"abc123456789\",\n  \"artifactSha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n  \"installedSha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n  \"tests\": [{{\"id\": \"smoke.login\", \"qaStatus\": \"PASS\", \"durationMs\": 42}}],\n  \"artifacts\": [{{\"relPath\": \"shot-1.png\", \"path\": \"shot-1.png\", \"contentType\": \"image/png\"}}]\n}}\nEOF\n",
+        "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > \"{}\"\nresult_json=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--result-json\" ]; then\n    result_json=\"$2\"\n    shift 2\n  else\n    shift\n  fi\ndone\nsleep 0.14\nresult_dir=$(dirname \"$result_json\")\ncp \"{}\" \"$result_dir/shot-1.png\"\ncat <<'EOF' > \"$result_json\"\n{{\n  \"$schema\": \"app-qa/summary/v2\",\n  \"runId\": \"dq-req-happy-1-android-1\",\n  \"deviceId\": \"emulator-5554\",\n  \"qaStatus\": \"PASS\",\n  \"builtCommitSha\": \"abc123456789\",\n  \"checkoutSha\": \"abc123456789\",\n  \"artifactSha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n  \"installedSha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n  \"tests\": [{{\"id\": \"smoke.login\", \"qaStatus\": \"PASS\", \"durationMs\": 42}}],\n  \"artifacts\": [{{\"relPath\": \"shot-1.png\", \"path\": \"shot-1.png\", \"contentType\": \"image/png\"}}]\n}}\nEOF\n",
         args_log.display(),
         png_path.display()
     );
@@ -726,6 +726,7 @@ async fn run_once_happy_path_sends_lease_id_and_verifies_artifacts_sha256() {
             let body = req.json();
             assert_eq!(body["verdict"], "PASS");
             assert_eq!(body["appQaRunId"], "dq-req-happy-1-android-1");
+            assert_eq!(body["deviceId"], "emulator-5554");
             assert_eq!(body["tests"][0]["id"], "smoke.login");
             assert_eq!(body["tests"][0]["status"], "PASS");
             assert!(body["resultSha256"].as_str().is_some());
@@ -1012,12 +1013,21 @@ fn closed_world_verdict_mapping_never_fabricates_binding_or_required_test_ids() 
     );
     assert_eq!(fail_with_binding.verdict, QaVerdict::Fail);
 
-    let valid_pass = parse_app_qa_summary_v2(
-        &format!(
-            r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"PASS","builtCommitSha":"deadbeef","checkoutSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"PASS"}}]}}"#
-        ),
-        &job,
-    );
+    let mut summary = json!({
+        "$schema": "app-qa/summary/v2", "runId": "dq-req-v1-android-1",
+        "qaStatus": "PASS", "builtCommitSha": "deadbeef", "checkoutSha": "deadbeef",
+        "artifactSha256": sha, "installedSha256": sha,
+        "tests": [{"id": "t1", "qaStatus": "PASS"}]
+    });
+    let missing = parse_app_qa_summary_v2(&summary.to_string(), &job);
+    assert!(missing.device_id.is_none());
+    summary["deviceId"] = json!("emulator-5554");
+    summary["tests"][0]["deviceId"] = json!("foreign-device");
+    let mixed = parse_app_qa_summary_v2(&summary.to_string(), &job);
+    assert!(mixed.device_id.is_none());
+    summary["tests"][0]["deviceId"] = json!("emulator-5554");
+    let valid_pass = parse_app_qa_summary_v2(&summary.to_string(), &job);
+    assert_eq!(valid_pass.device_id.as_deref(), Some("emulator-5554"));
     assert_eq!(valid_pass.verdict, QaVerdict::Pass);
     assert_eq!(
         valid_pass.app_qa_run_id.as_deref(),
