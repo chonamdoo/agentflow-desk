@@ -1434,8 +1434,18 @@ type MessageModelResolver = dyn Fn(
 
 type ModelChangeHandler = Arc<dyn Fn(Option<String>, ModelSelection) + Send + Sync>;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PickerScope {
+    #[default]
+    Home,
+    Project(String),
+    Session(String),
+}
+
 #[derive(Default)]
 struct ThreadModelPickerController {
+    scope: PickerScope,
+    choices: HashMap<PickerScope, Option<ModelSelection>>,
     on_change_model: Option<ModelChangeHandler>,
     provider_registry: desk_protocol::ProviderRegistry,
     picker_providers: Vec<PickerProvider>,
@@ -1447,6 +1457,10 @@ struct ThreadModelPickerController {
 }
 
 impl ThreadModelPickerController {
+    fn selection_available(&self) -> bool {
+        !matches!(self.choices.get(&self.scope), Some(None))
+    }
+
     fn selected_provider_supports_read_only(&self) -> bool {
         self.model_selection
             .as_ref()
@@ -1459,8 +1473,32 @@ impl ThreadModelPickerController {
         selection: Option<ModelSelection>,
         lock_provider_for_session: bool,
     ) -> bool {
-        let normalized = selection.and_then(|sel| {
-            normalize_selection(&providers, &sel, true, lock_provider_for_session).or(Some(sel))
+        let catalog_changed = self.picker_providers != providers;
+        if catalog_changed {
+            for choice in self.choices.values_mut() {
+                if let Some(sel) = choice
+                    && !providers.iter().any(|provider| {
+                        provider.id == sel.provider
+                            && sel.model.as_deref().is_none_or(|id| {
+                                id.trim().is_empty()
+                                    || crate::model_picker::resolve_selected_model(
+                                        provider,
+                                        Some(id),
+                                    )
+                                    .is_some()
+                            })
+                    })
+                {
+                    *choice = None;
+                }
+            }
+        }
+        let normalized = selection.map(|sel| {
+            let valid = normalize_selection(&providers, &sel, true);
+            if self.selection_available() && self.choices.get(&self.scope) != Some(&valid) {
+                self.choices.insert(self.scope.clone(), valid.clone());
+            }
+            valid.unwrap_or(sel)
         });
         let selection_changed = self.model_selection != normalized;
         let tab_valid = self
@@ -1474,7 +1512,7 @@ impl ThreadModelPickerController {
                 }
             });
         let needs_tab_sync = !providers.is_empty() && (selection_changed || !tab_valid);
-        let unchanged = self.picker_providers == providers
+        let unchanged = !catalog_changed
             && !selection_changed
             && self.lock_provider_for_session == lock_provider_for_session
             && !needs_tab_sync;
@@ -1536,16 +1574,12 @@ impl ThreadModelPickerController {
     }
 
     fn select_option(&mut self, session_id: Option<String>, next: ModelSelection) {
-        let Some(normalized) = normalize_selection(
-            &self.picker_providers,
-            &next,
-            true,
-            self.lock_provider_for_session,
-        )
-        .or_else(|| (!self.lock_provider_for_session).then_some(next)) else {
+        let Some(normalized) = normalize_selection(&self.picker_providers, &next, true) else {
             self.model_picker_open = false;
             return;
         };
+        self.choices
+            .insert(self.scope.clone(), Some(normalized.clone()));
         self.model_selection = Some(normalized.clone());
         self.model_picker_tab_provider = Some(normalized.provider.clone());
         self.model_picker_open = false;
@@ -2970,14 +3004,21 @@ impl ThreadPane {
 
     pub fn set_model_picker_state(
         &mut self,
+        scope: PickerScope,
         providers: Vec<PickerProvider>,
         selection: Option<ModelSelection>,
         lock_provider_for_session: bool,
         cx: &mut Context<Self>,
     ) {
+        let changed_scope = self.model_picker.scope != scope;
+        if changed_scope {
+            self.model_picker.close();
+            self.model_picker.scope = scope;
+        }
         if self
             .model_picker
             .set_state(providers, selection, lock_provider_for_session)
+            || changed_scope
         {
             cx.notify();
         }
@@ -3025,6 +3066,7 @@ impl ThreadPane {
         let pane_for_close = cx.entity().clone();
         let pane_for_tab = cx.entity().clone();
         let pane_for_sel = cx.entity().clone();
+        let scope = self.model_picker.scope.clone();
         let on_refresh = self.on_refresh_models.clone().map(|cb| {
             let handler: crate::model_picker::ModelTabSwitchHandler =
                 Arc::new(move |pid, _, _| cb(pid));
@@ -3055,7 +3097,9 @@ impl ThreadPane {
                 }),
                 on_select: Arc::new(move |sel, _, app| {
                     pane_for_sel.update(app, |this, cx| {
-                        this.select_model_option(sel, cx);
+                        if this.model_picker.scope == scope && this.model_picker.model_picker_open {
+                            this.select_model_option(sel, cx);
+                        }
                     });
                 }),
                 on_close: Arc::new(move |_, app| {
@@ -3630,7 +3674,9 @@ impl ThreadPane {
     }
 
     pub fn can_send(&self) -> bool {
-        self.send_ready && (self.controls_ready() || self.new_task_draft)
+        self.send_ready
+            && (self.controls_ready() || self.new_task_draft)
+            && self.model_picker.selection_available()
     }
 
     fn apply_a2ui_send_outcome(&mut self, failed: bool, sent_text: &str) {
@@ -4363,7 +4409,10 @@ impl ThreadPane {
         prompt: String,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.send_connection() != Some(connection) {
+        if self.send_connection() != Some(connection)
+            || (self.session_id.as_deref() == Some(session)
+                && !self.model_picker.selection_available())
+        {
             return false;
         }
         let Some(server) = self.send_server.clone() else {
@@ -6245,6 +6294,12 @@ impl Render for ThreadPane {
                             move |cx| {
                                 let sid = resume_sid.clone();
                                 pane_resume.update(cx, |this, cx| {
+                                    if !this.model_picker.selection_available() {
+                                        this.error_message =
+                                            Some(crate::model_picker::RESELECT_MODEL_KO.into());
+                                        cx.notify();
+                                        return;
+                                    }
                                     this.set_resuming_recovery(true, cx);
                                     if let Some(handler) = this.on_resume_recovery.clone() {
                                         handler(sid);
@@ -6857,6 +6912,9 @@ impl Render for ThreadPane {
                                         map.insert("thread-send-btn", b);
                                     }
                                 })
+                            })
+                            .when(!self.model_picker.selection_available(), |d| {
+                                d.child(crate::model_picker::RESELECT_MODEL_KO)
                             })
                             .when(
                                 !self.model_picker.selected_provider_supports_read_only(),
@@ -10722,6 +10780,107 @@ mod tests {
             ..Default::default()
         };
         (controller, recorded)
+    }
+
+    #[test]
+    fn removed_choices_block_send_and_stale_menu_callbacks() {
+        let (mut controller, recorded) = controller_with_recorder();
+        let mut providers = sample_picker_providers_for_thread();
+        let choice = ModelSelection {
+            provider: "claude".into(),
+            model: Some("opus".into()),
+            effort: Some("medium".into()),
+        };
+        controller.set_state(providers.clone(), Some(choice.clone()), false);
+        assert!(controller.selection_available());
+        providers[0].models.retain(|m| m.id != "opus");
+        controller.set_state(providers.clone(), Some(choice.clone()), false);
+        controller.select_option(Some("s1".into()), choice.clone());
+        assert!(!controller.selection_available());
+        assert!(recorded.lock().unwrap().is_empty());
+        let original = sample_picker_providers_for_thread();
+        controller.scope = PickerScope::Session("s2".into());
+        controller.set_state(original.clone(), Some(choice.clone()), false);
+        assert!(controller.selection_available());
+        controller.scope = PickerScope::Home;
+        controller.set_state(original, Some(choice.clone()), false);
+        assert!(!controller.selection_available());
+        providers.remove(0);
+        controller.set_state(providers, Some(choice), false);
+        assert!(!controller.selection_available());
+        controller.select_option(
+            Some("s1".into()),
+            ModelSelection {
+                provider: "codex".into(),
+                model: Some("gpt-5.4".into()),
+                effort: Some("high".into()),
+            },
+        );
+        assert!(controller.selection_available());
+        assert_eq!(recorded.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn disabled_and_restored_provider_stays_blocked_until_an_explicit_choice() {
+        let providers = sample_picker_providers_for_thread();
+        for p in &providers {
+            let (mut controller, recorded) = controller_with_recorder();
+            let sel = ModelSelection {
+                provider: p.id.clone(),
+                model: Some(p.models[0].id.clone()),
+                effort: None,
+            };
+            controller.set_state(providers.clone(), Some(sel.clone()), false);
+            controller.set_state(
+                providers.iter().filter(|x| x.id != p.id).cloned().collect(),
+                Some(sel.clone()),
+                false,
+            );
+            assert!(!controller.selection_available());
+            controller.set_state(providers.clone(), Some(sel.clone()), false);
+            assert!(!controller.selection_available());
+            assert!(recorded.lock().unwrap().is_empty());
+            controller.select_option(None, sel);
+            assert!(controller.selection_available());
+            assert_eq!(recorded.lock().unwrap()[0].1.provider, p.id);
+        }
+    }
+
+    #[test]
+    fn removed_choices_block_send_after_refresh_in_another_scope() {
+        let providers = sample_picker_providers_for_thread();
+        for first in [
+            PickerScope::Home,
+            PickerScope::Session("a".into()),
+            PickerScope::Project("p".into()),
+        ] {
+            let (mut picker, recorded) = controller_with_recorder();
+            let selected = ModelSelection {
+                provider: "claude".into(),
+                model: Some("opus".into()),
+                effort: None,
+            };
+            let other = ModelSelection {
+                provider: "codex".into(),
+                model: Some("gpt-5.4".into()),
+                effort: None,
+            };
+            picker.scope = first.clone();
+            picker.set_state(providers.clone(), Some(selected.clone()), false);
+            picker.scope = PickerScope::Session("b".into());
+            let mut removed = providers.clone();
+            removed[0].models.retain(|m| m.id != "opus");
+            picker.set_state(removed, Some(other.clone()), false);
+            picker.set_state(providers.clone(), Some(other), false);
+            assert!(picker.selection_available());
+            picker.scope = first;
+            picker.set_state(providers.clone(), Some(selected.clone()), false);
+            assert!(!picker.selection_available());
+            assert!(recorded.lock().unwrap().is_empty());
+            picker.select_option(None, selected);
+            assert!(picker.selection_available());
+            assert_eq!(recorded.lock().unwrap().len(), 1);
+        }
     }
 
     #[test]
