@@ -621,25 +621,22 @@ export const ParsedVision = z.object({
 });
 export type ParsedVision = z.infer<typeof ParsedVision>;
 
-/** `GET /api/projects/:id/vision`: the template when the file does not exist yet. */
 export const VisionResponse = z.object({
-  path: z.string(),
+  projectId: Id,
+  path: z.string().min(1),
   exists: z.boolean(),
-  contents: z.string(),
-  parsed: ParsedVision,
-  /**
-   * After a save in a GitHub project: the pull request (`codeden/vision`) that commits the
-   * vision, so agents' worktrees (cut from the default branch) get it once it merges.
-   */
-  pr: GitHubPrRef.nullable().optional(),
-  /** Why the vision could not be committed to GitHub (it is still saved locally). */
-  shareError: z.string().nullable().optional(),
+  vision: z.string(),
 });
 export type VisionResponse = z.infer<typeof VisionResponse>;
 
-/** `PUT /api/projects/:id/vision`. */
-export const PutVisionRequest = z.object({ contents: z.string().min(1).max(200_000) });
+export const PutVisionRequest = z.object({ vision: z.string() });
 export type PutVisionRequest = z.infer<typeof PutVisionRequest>;
+
+export const PutVisionResponse = VisionResponse.extend({
+  ok: z.literal(true),
+  exists: z.literal(true),
+});
+export type PutVisionResponse = z.infer<typeof PutVisionResponse>;
 
 /**
  * `PUT /api/projects/:id/autonomy`. Switching to the software or dark factory requires a GitHub

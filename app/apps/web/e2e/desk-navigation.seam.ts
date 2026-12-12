@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { Snapshot } from "@codeden/contracts";
 import { expect, type Locator, test } from "@playwright/test";
@@ -203,8 +203,63 @@ for (const { width, height, hasTouch } of [
         await open(`/projects/${project.id}/pm`);
         await expect(composer).toBeVisible();
         await capture("pm");
-        await open(`/projects/${repo.id}/vision`);
-        await expect(page.getByTestId("vision-preview")).toBeVisible();
+        await open(`/projects/${repo.id}?tab=overview`);
+        await activate(
+          page.getByTestId("project-overview").getByRole("link", { name: "프로젝트 비전" }),
+        );
+        await expect(page).toHaveURL(`${server.url}/projects/${repo.id}/vision`);
+        const editor = page.getByTestId("vision-editor").getByRole("textbox");
+        const createVision = page.getByRole("button", { name: "Create vision file" });
+        await expect(editor).toBeEditable();
+        await expect(editor).toHaveText("");
+        await expect(createVision).toBeDisabled();
+        await capture("vision-empty");
+        const lines = ["# 안전한 배포", "", "## Protected areas", "- `src/dw1/**`"];
+        const vision = lines.join("\n");
+        const preview = page.getByTestId("vision-preview");
+        await page.context().setOffline(true);
+        try {
+          await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(false);
+          await editor.focus();
+          for (const [index, line] of lines.entries()) {
+            if (index > 0) await page.keyboard.press("Enter");
+            if (line) await page.keyboard.insertText(line);
+          }
+          await expect(preview.getByTestId("protected-globs")).toHaveText("src/dw1/**");
+          await capture("vision-offline-draft");
+        } finally {
+          await page.context().setOffline(false);
+        }
+        await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(true);
+        await activate(createVision);
+        const confirm = dialog.getByRole("button", { name: "Save to file" });
+        await expect(confirm).toBeVisible();
+        await capture("vision-review");
+        const visionUrl = `${server.url}/api/projects/${repo.id}/vision`;
+        const saving = page.waitForResponse(
+          (res) => res.url() === visionUrl && res.request().method() === "PUT",
+        );
+        await activate(confirm);
+        const put = await saving;
+        expect(put.request().postDataJSON()).toEqual({ vision });
+        expect(put.ok(), `save vision: ${put.status()}`).toBe(true);
+        const saved = { projectId: repo.id, path: repo.visionPath, exists: true, vision };
+        expect(await put.json()).toMatchObject({ ...saved, ok: true });
+        await expect(dialog).toHaveCount(0);
+        await expect(
+          page.getByTestId("vision-editor").getByText("Saved", { exact: true }),
+        ).toBeVisible();
+        expect(readFileSync(join(repo.path, repo.visionPath), "utf8")).toBe(vision);
+        const reloading = page.waitForResponse(
+          (res) => res.url() === visionUrl && res.request().method() === "GET",
+        );
+        await page.reload();
+        const get = await reloading;
+        expect(get.ok(), `reload vision: ${get.status()}`).toBe(true);
+        expect(await get.json()).toMatchObject(saved);
+        await expect.poll(() => editor.locator(".cm-line").allTextContents()).toEqual(lines);
+        await expect(preview.getByTestId("protected-globs")).toHaveText("src/dw1/**");
+        await expect(page.getByRole("button", { name: "Review & save" })).toBeDisabled();
         await capture("vision");
         await open("/settings/general");
         const settingsSearch = page.getByTestId("settings-search");

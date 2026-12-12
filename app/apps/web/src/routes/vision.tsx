@@ -149,9 +149,9 @@ export function VisionPage({ projectId }: { projectId: string }) {
   const { data, isError, refetch } = useVision(projectId);
   const [draft, setDraft] = useState<string | null>(null);
   const [review, setReview] = useState(false);
-  const saved = data?.contents.replace(/\r\n/g, "\n");
+  const saved = data?.vision.replace(/\r\n/g, "\n");
   useEffect(() => setDraft(saved ?? null), [saved]);
-  const parsed = useMemo(() => parseVision(draft ?? ""), [draft]);
+  const parsed = useMemo(() => (draft === null ? null : parseVision(draft)), [draft]);
   const save = useMutation({
     mutationFn: () => client.factory.saveVision(projectId, draft ?? ""),
     onSuccess: (res) => {
@@ -163,7 +163,7 @@ export function VisionPage({ projectId }: { projectId: string }) {
     onError: (e) => toast.error("Couldn't save the vision", { description: e.message }),
   });
   const exists = data?.exists ?? false;
-  const dirty = draft !== null && (draft !== saved || !exists);
+  const dirty = saved !== undefined && draft !== null && draft !== saved;
   const filePath = data?.path ?? project?.visionPath ?? "VISION.md";
 
   return (
@@ -190,7 +190,7 @@ export function VisionPage({ projectId }: { projectId: string }) {
           <div className="banner-row text-2xs text-fg2">
             <FileWarning className="size-4 shrink-0 text-[var(--needs)]" aria-hidden />
             <span>
-              No vision file yet. This is the template; edit it and save to create{" "}
+              No vision file yet. Write your vision and save to create{" "}
               <code className="font-mono text-fg">{data.path}</code>.
             </span>
           </div>
@@ -214,9 +214,9 @@ export function VisionPage({ projectId }: { projectId: string }) {
                 {dirty ? (
                   <span className="badge" style={NEEDS_TONE}>
                     <AlertTriangle className="size-3" aria-hidden />
-                    {exists ? "Unsaved changes" : "Template draft"}
+                    Unsaved changes
                   </span>
-                ) : data && !isError ? (
+                ) : exists && !isError ? (
                   <span className="badge" style={DONE_TONE}>
                     <Check className="size-3" aria-hidden /> Saved
                   </span>
@@ -245,14 +245,16 @@ export function VisionPage({ projectId }: { projectId: string }) {
             The PM scores every candidate against this file and the reviewer checks changes against
             it. Keep it short and concrete.
           </p>
-          <VisionPreview parsed={parsed} extraPaths={project?.factoryLimits.protectedPaths ?? []} />
+          {parsed && (
+            <VisionPreview parsed={parsed} extraPaths={project?.factoryLimits.protectedPaths ?? []} />
+          )}
         </aside>
       </div>
       <SaveDiffDialog
         open={review}
         onOpenChange={setReview}
         path={data?.path ?? "VISION.md"}
-        before={exists ? (data?.contents ?? "") : ""}
+        before={saved ?? ""}
         after={draft ?? ""}
         onConfirm={() => save.mutate()}
         saving={save.isPending}

@@ -32,6 +32,8 @@ import {
   type KillSwitchRequestInit,
   KillSwitchResponse,
   ProjectStopSetting,
+  type PutVisionRequest,
+  PutVisionResponse,
   type ScorecardDays,
   type SetAutonomyModeRequestInit,
   SetAutonomyModeResponse,
@@ -60,9 +62,8 @@ export interface FactoryApi {
    * budget (400 `limits_required` / `budget_required`).
    */
   setMode(projectId: string, req: SetAutonomyModeRequestInit): Promise<SetAutonomyModeResponse>;
-  /** The vision; the template with `exists: false` when the file is missing. */
   vision(projectId: string): Promise<VisionResponse>;
-  saveVision(projectId: string, contents: string): Promise<VisionResponse>;
+  saveVision(projectId: string, vision: string): Promise<PutVisionResponse>;
   killSwitch(
     scope: { projectId: string },
     on: boolean,
@@ -448,9 +449,20 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
       get(`${p(id)}/factory/scorecard?days=${days}`, (v) => FactoryScorecard.parse(v)),
     setMode: (id, req) =>
       call("PUT", `${p(id)}/autonomy`, req, (v) => SetAutonomyModeResponse.parse(v)),
-    vision: (id) => get(`${p(id)}/vision`, (v) => VisionResponse.parse(v)),
-    saveVision: (id, contents) =>
-      call("PUT", `${p(id)}/vision`, { contents }, (v) => VisionResponse.parse(v)),
+    vision: (id) =>
+      get(`${p(id)}/vision`, (v) => {
+        const doc = VisionResponse.parse(v);
+        if (doc.projectId !== id) throw new Error("Received another project's vision");
+        return doc;
+      }),
+    saveVision: (id, vision) =>
+      call("PUT", `${p(id)}/vision`, { vision } satisfies PutVisionRequest, (v) => {
+        const doc = PutVisionResponse.parse(v);
+        if (doc.projectId !== id || doc.vision !== vision) {
+          throw new Error("The server acknowledged a different vision");
+        }
+        return doc;
+      }),
     killSwitch: async ({ projectId }, on, opts = {}) => {
       if (!on && (await getGlobalKillSwitch()).killSwitchRevision !== undefined) {
         const ack = await post<unknown>(`${p(projectId)}/factory/resume`, {});

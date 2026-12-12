@@ -12,7 +12,6 @@ import {
   type Investigation,
   isFactoryMode,
   lessonKey,
-  parseVision,
   type ReviewVerdict,
   type SpecApproval,
 } from "@codeden/contracts";
@@ -421,14 +420,14 @@ export function mockFactoryApi(world: MockWorld): FactoryApi {
       return { projectId, mode, limits, experimental: isFactoryMode(mode) };
     },
     async vision(projectId) {
-      const contents = visions.get(projectId) ?? visionDoc;
+      const vision = visions.get(projectId) ?? visionDoc;
       const path = project(projectId)?.visionPath ?? ".codeden/VISION.md";
-      return { path, exists: true, contents, parsed: parseVision(contents) };
+      return { projectId, path, exists: true, vision };
     },
-    async saveVision(projectId, contents) {
-      visions.set(projectId, contents);
+    async saveVision(projectId, vision) {
+      visions.set(projectId, vision);
       const path = project(projectId)?.visionPath ?? ".codeden/VISION.md";
-      return { path, exists: true, contents, parsed: parseVision(contents) };
+      return { projectId, path, exists: true, vision, ok: true };
     },
     async getGlobalKillSwitch() {
       const { killSwitch, killSwitchRevision } = world.snapshot.settings.factory;
