@@ -283,8 +283,11 @@ async fn qa_node_lease_expiry_and_six_link_binding_http_e2e() {
             "installedSha256": sha_b,
             "appQaRunId": "dq-req-http-1-android-1",
             "deviceId": "http-android",
-            "requiredTestIds": ["pairing.reconnect"],
-            "tests": [{ "id": "pairing.reconnect", "status": "PASS" }]
+            "requiredTestIds": ["smoke.launch", "smoke.sync"],
+            "tests": [
+                {"id": "smoke.launch", "status": "PASS"},
+                {"id": "smoke.sync", "status": "PASS"}
+            ]
         })),
     )
     .await;
@@ -339,8 +342,11 @@ async fn qa_node_lease_expiry_and_six_link_binding_http_e2e() {
             "installedSha256": sha_a,
             "appQaRunId": "dq-req-http-1-ios-1",
             "deviceId": "http-ios",
-            "requiredTestIds": ["pairing.reconnect"],
-            "tests": [{ "id": "pairing.reconnect", "status": "PASS" }]
+            "requiredTestIds": ["smoke.launch", "smoke.sync"],
+            "tests": [
+                {"id": "smoke.launch", "status": "PASS"},
+                {"id": "smoke.sync", "status": "PASS"}
+            ]
         })),
     )
     .await;

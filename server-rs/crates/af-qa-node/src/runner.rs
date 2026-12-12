@@ -433,17 +433,16 @@ impl QaNodeRunner {
     async fn send_started_with_retry(
         &self,
         job: &ClaimedJob,
+        device_id: &str,
     ) -> Result<LeaseActionResponse, ClientError> {
         let mut last_err = None;
         for attempt_idx in 0..STARTED_RETRY_ATTEMPTS {
             match self
                 .client
                 .started(
-                    &job.request_id,
-                    &job.platform,
-                    job.attempt,
-                    &job.lease_id,
+                    job,
                     &self.config.node_id,
+                    device_id,
                     self.options.lease_ttl_ms,
                 )
                 .await
@@ -467,6 +466,9 @@ impl QaNodeRunner {
         job: ClaimedJob,
         probe_result: &DeviceProbeResult,
     ) -> Result<RunOnceOutcome, RunnerError> {
+        let selected_device = probe_result
+            .first_device_for(&job.platform)
+            .ok_or_else(|| ClientError::InvalidResponse("No device for claimed platform".into()))?;
         let app_qa_run_id = format_app_qa_run_id(&job.request_id, &job.platform, job.attempt);
         let reserved_entry = JournalEntry::new_reserved(
             job.request_id.clone(),
@@ -510,7 +512,7 @@ impl QaNodeRunner {
             }
         }
 
-        let start_resp = match self.send_started_with_retry(&job).await {
+        let start_resp = match self.send_started_with_retry(&job, &selected_device.id).await {
             Ok(resp) => resp,
             Err(err) if is_lease_abort_error(&err) => {
                 let _ = self
@@ -564,7 +566,6 @@ impl QaNodeRunner {
         let starting_entry = reserved_entry.with_starting(job.lease_id.clone());
         self.journal.update_atomic(&starting_entry)?;
 
-        let selected_device = probe_result.first_device_for(&job.platform);
         let run_dir = self.options.work_dir.join(&app_qa_run_id);
         let result_json_path = run_dir.join("summary.json");
         let job_ctx = QaJobContext {
@@ -578,9 +579,9 @@ impl QaNodeRunner {
             suite_id: job.suite_id.clone(),
             suite_version: job.suite_version.clone(),
             app_qa_run_id: app_qa_run_id.clone(),
-            device_id: selected_device.map(|d| d.id.clone()).unwrap_or_default(),
-            device_name: selected_device.map(|d| d.name.clone()).unwrap_or_default(),
-            os_version: selected_device.and_then(|d| d.os_version.clone()),
+            device_id: selected_device.id.clone(),
+            device_name: selected_device.name.clone(),
+            os_version: selected_device.os_version.clone(),
             required_test_ids: job.required_test_ids.clone(),
             result_json_path,
         };

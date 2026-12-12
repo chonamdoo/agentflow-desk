@@ -372,8 +372,11 @@ async fn qa_build_binding_regression_scenario_a_different_commits() {
             "artifactSha256": sha_a,
             "installedSha256": sha_a,
             "appQaRunId": format!("dq-{rid_a}-android-{att_a}"),
-            "requiredTestIds": ["smoke.login"],
-            "tests": [{ "id": "smoke.login", "status": "PASS" }]
+            "requiredTestIds": ["smoke.launch", "smoke.sync"],
+            "tests": [
+                {"id": "smoke.launch", "status": "PASS"},
+                {"id": "smoke.sync", "status": "PASS"}
+            ]
         })),
     )
     .await;
@@ -407,8 +410,11 @@ async fn qa_build_binding_regression_scenario_a_different_commits() {
             "artifactSha256": sha_b,
             "installedSha256": sha_b,
             "appQaRunId": format!("dq-req-build-b-android-{att_b_and}"),
-            "requiredTestIds": ["smoke.login"],
-            "tests": [{ "id": "smoke.login", "status": "PASS" }]
+            "requiredTestIds": ["smoke.launch", "smoke.sync"],
+            "tests": [
+                {"id": "smoke.launch", "status": "PASS"},
+                {"id": "smoke.sync", "status": "PASS"}
+            ]
         })),
     )
     .await;
@@ -432,8 +438,11 @@ async fn qa_build_binding_regression_scenario_a_different_commits() {
             "artifactSha256": sha_b,
             "installedSha256": sha_b,
             "appQaRunId": format!("dq-req-build-b-android-{att_b_and}"),
-            "requiredTestIds": ["smoke.login"],
-            "tests": [{ "id": "smoke.login", "status": "PASS" }]
+            "requiredTestIds": ["smoke.launch", "smoke.sync"],
+            "tests": [
+                {"id": "smoke.launch", "status": "PASS"},
+                {"id": "smoke.sync", "status": "PASS"}
+            ]
         })),
     )
     .await;
@@ -494,8 +503,11 @@ async fn qa_build_binding_regression_scenario_a_different_commits() {
             "artifactSha256": sha_b,
             "installedSha256": sha_b,
             "appQaRunId": format!("dq-req-build-b-android-{att_b_and}"),
-            "requiredTestIds": ["smoke.login"],
-            "tests": [{ "id": "smoke.login", "status": "PASS" }]
+            "requiredTestIds": ["smoke.launch", "smoke.sync"],
+            "tests": [
+                {"id": "smoke.launch", "status": "PASS"},
+                {"id": "smoke.sync", "status": "PASS"}
+            ]
         })),
     )
     .await;
@@ -651,8 +663,11 @@ async fn qa_build_binding_regression_scenario_b_same_commit_different_artifacts_
                 "artifactSha256": expected_hash,
                 "installedSha256": expected_hash,
                 "appQaRunId": format!("dq-{rid}-{plat}-{att}"),
-                "requiredTestIds": ["smoke.core"],
-                "tests": [{ "id": "smoke.core", "status": "PASS" }]
+                "requiredTestIds": ["smoke.launch", "smoke.sync"],
+                "tests": [
+                    {"id": "smoke.launch", "status": "PASS"},
+                    {"id": "smoke.sync", "status": "PASS"}
+                ]
             })),
         )
         .await;
@@ -736,8 +751,11 @@ async fn qa_build_binding_regression_scenario_b_same_commit_different_artifacts_
                 "artifactSha256": stale_hash_a,
                 "installedSha256": stale_hash_a,
                 "appQaRunId": format!("dq-{rid}-{plat}-{att}"),
-                "requiredTestIds": ["smoke.core"],
-                "tests": [{ "id": "smoke.core", "status": "PASS" }]
+                "requiredTestIds": ["smoke.launch", "smoke.sync"],
+                "tests": [
+                    {"id": "smoke.launch", "status": "PASS"},
+                    {"id": "smoke.sync", "status": "PASS"}
+                ]
             })),
         )
         .await;
@@ -792,6 +810,7 @@ async fn qa_build_binding_regression_scenario_c_control_pass() {
         let (job, rid, lid, att) = claim_and_start_job(port, "node-c", plat).await;
         assert_eq!(rid, "req-ctrl-b");
         assert_eq!(job["expectedArtifactSha256"], *expected_sha);
+        assert_eq!(job["requiredTestIds"], json!(["smoke.launch", "smoke.sync"]));
         let (st_rep, rep) = send_json(
             port,
             "POST",
@@ -809,7 +828,7 @@ async fn qa_build_binding_regression_scenario_c_control_pass() {
                 "artifactSha256": expected_sha,
                 "installedSha256": expected_sha,
                 "appQaRunId": format!("dq-{rid}-{plat}-{att}"),
-                "requiredTestIds": ["smoke.launch", "smoke.sync"],
+                "requiredTestIds": job["requiredTestIds"],
                 "tests": [
                     { "id": "smoke.launch", "status": "PASS" },
                     { "id": "smoke.sync", "status": "PASS" }
@@ -882,8 +901,11 @@ async fn qa_build_binding_regression_scenario_d_android_pass_ios_cancelled() {
             "artifactSha256": sha_and,
             "installedSha256": sha_and,
             "appQaRunId": format!("dq-{rid_and}-android-{att_and}"),
-            "requiredTestIds": ["smoke.dual"],
-            "tests": [{ "id": "smoke.dual", "status": "PASS" }]
+            "requiredTestIds": ["smoke.launch", "smoke.sync"],
+            "tests": [
+                {"id": "smoke.launch", "status": "PASS"},
+                {"id": "smoke.sync", "status": "PASS"}
+            ]
         })),
     )
     .await;

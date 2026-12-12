@@ -272,8 +272,8 @@ async fn qa_report_requires_lease_and_binding_evidence_and_first_wins() {
             "afRun": "run-e2e-1",
             "cardKey": "card:e2e-1",
             "commitSha": commit_sha,
-            "suiteId": "e2e-smoke",
-            "suiteVersion": "1.0",
+            "suiteId": "p0-smoke",
+            "suiteVersion": "1",
             "requiredPlatforms": ["android"]
         })),
     )
@@ -329,7 +329,10 @@ async fn qa_report_requires_lease_and_binding_evidence_and_first_wins() {
         Some(json!({
             "nodeId": "node-e2e-1",
             "sessionId": "sess-e2e-1",
-            "simulators": [{"platform": "android", "udidOrAvd": "registered-device"}],
+            "simulators": [
+                {"platform": "android", "udidOrAvd": "other"},
+                {"platform": "android", "udidOrAvd": "registered-device"}
+            ],
             "platforms": ["android"],
             "projectIds": [pid]
         })),
@@ -414,7 +417,9 @@ async fn qa_report_requires_lease_and_binding_evidence_and_first_wins() {
         Method::POST,
         "/api/qa-node/jobs/req-e2e-lease-1/android/2/started",
         Some(TEST_TOKEN),
-        Some(json!({ "leaseId": lease_2, "nodeId": "node-e2e-1" })),
+        Some(json!({
+            "leaseId": lease_2, "nodeId": "node-e2e-1", "deviceId": "registered-device"
+        })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -434,8 +439,8 @@ async fn qa_report_requires_lease_and_binding_evidence_and_first_wins() {
             "checkoutSha": commit_sha,
             "artifactSha256": artifact_sha,
             "installedSha256": artifact_sha,
-            "requiredTestIds": ["smoke.boot"],
-            "tests": [{ "id": "smoke.boot", "status": "PASS" }]
+            "requiredTestIds": ["agentflow-launch-smoke"],
+            "tests": [{ "id": "agentflow-launch-smoke", "status": "PASS" }]
         })),
     )
     .await;
@@ -464,6 +469,10 @@ async fn qa_report_requires_lease_and_binding_evidence_and_first_wins() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        claimed_3["job"]["requiredTestIds"],
+        json!(["agentflow-launch-smoke"])
+    );
     let lease_3 = claimed_3["job"]["leaseId"]
         .as_str()
         .expect("lease_3")
@@ -491,13 +500,25 @@ async fn qa_report_requires_lease_and_binding_evidence_and_first_wins() {
         "artifactSha256": artifact_sha,
         "installedSha256": artifact_sha,
         "appQaRunId": "dq-req-e2e-lease-1-android-3",
-        "requiredTestIds": ["smoke.boot"],
-        "tests": [{ "id": "smoke.boot", "status": "PASS" }]
+        "requiredTestIds": claimed_3["job"]["requiredTestIds"],
+        "tests": [{ "id": "agentflow-launch-smoke", "status": "PASS" }]
     });
     for (field, value, status, code) in [
         (
             "deviceId",
             json!("foreign-device"),
+            StatusCode::CONFLICT,
+            "report_target_mismatch",
+        ),
+        (
+            "tests",
+            json!([{"id": "agentflow-launch-smoke", "status": "PASS", "deviceId": "other"}]),
+            StatusCode::CONFLICT,
+            "report_target_mismatch",
+        ),
+        (
+            "devices",
+            json!([{"platform": "android", "id": "other"}]),
             StatusCode::CONFLICT,
             "report_target_mismatch",
         ),
@@ -604,8 +625,8 @@ async fn qa_report_requires_lease_and_binding_evidence_and_first_wins() {
             "artifactSha256": artifact_sha,
             "installedSha256": artifact_sha,
             "appQaRunId": "dq-req-e2e-lease-1-android-3",
-            "requiredTestIds": ["smoke.boot"],
-            "tests": [{ "id": "smoke.boot", "status": "FAIL" }]
+            "requiredTestIds": ["agentflow-launch-smoke"],
+            "tests": [{ "id": "agentflow-launch-smoke", "status": "FAIL" }]
         })),
     )
     .await;

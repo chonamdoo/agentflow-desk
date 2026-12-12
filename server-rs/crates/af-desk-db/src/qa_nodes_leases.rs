@@ -58,6 +58,18 @@ fn extract_expected_artifact_for_platform(
         .map(str::to_ascii_lowercase)
 }
 
+fn catalog_required_tests(suite_id: &str, version: &str, platform: &str) -> &'static [&'static str] {
+    match (suite_id, version, platform) {
+        ("p0-smoke", "1" | "v1" | "v4", "android" | "ios") => &["agentflow-launch-smoke"],
+        ("smoke", "1", "android" | "ios") | ("af-mobile-smoke", "v4", "android" | "ios") => {
+            &["smoke.launch"]
+        }
+        ("smoke", "v1", "android" | "ios") => &["smoke.login"],
+        ("af-mobile-smoke", "1", "android" | "ios") => &["smoke.launch", "smoke.sync"],
+        _ => &[],
+    }
+}
+
 struct ClaimedJobFields<'a> {
     req_id: &'a str,
     plat: &'a str,
@@ -85,6 +97,7 @@ fn build_claimed_job_json(fields: ClaimedJobFields<'_>) -> Value {
         "commitSha": fields.commit_sha,
         "suiteId": fields.suite_id,
         "suiteVersion": fields.suite_ver,
+        "requiredTestIds": catalog_required_tests(fields.suite_id, fields.suite_ver, fields.plat),
         "leaseExpiresInMs": fields.ttl_ms,
     });
     if let (Some(expected), Some(map)) = (
@@ -771,6 +784,36 @@ fn check_attempt_device(
     Ok(expected)
 }
 
+fn check_evidence_devices(
+    input: &Value,
+    platform: &str,
+    pinned: Option<&str>,
+) -> Result<(), DbError> {
+    let test_ids = input["tests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|test| test.get("deviceId"));
+    let device_ids = input["devices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|device| device.get("platform").is_none_or(|p| p == platform))
+        .filter_map(|device| device.get("id"));
+    for id in test_ids.chain(device_ids) {
+        if !id
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty() && Some(s.trim()) == pinned)
+        {
+            return Err(DbError::Conflict {
+                code: "report_target_mismatch",
+                message: "Evidence device does not match the QA attempt".to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
 struct ParsedReportInput {
     body_request_id: Option<String>,
     body_platform: Option<String>,
@@ -824,15 +867,15 @@ fn parse_report_input(input: &Value) -> Result<ParsedReportInput, DbError> {
             });
         }
     };
-    let required_test_ids = input.get("requiredTestIds").and_then(|v| {
-        v.as_array().map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-        })
+    let required_test_ids = input["requiredTestIds"].as_array().and_then(|ids| {
+        ids.iter()
+            .map(|id| {
+                id.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .collect::<Option<Vec<_>>>()
     });
     let tests = input
         .get("tests")
@@ -899,6 +942,7 @@ fn evaluate_binding_and_verdict(
     attempt: i64,
     approved_commit_sha: &str,
     expected_artifact_sha256: Option<&str>,
+    catalog_ids: &[&str],
     parsed: &ParsedReportInput,
 ) -> BindingEvaluation {
     let requested_verdict = parsed.verdict_raw.as_deref().unwrap_or("PASS");
@@ -1051,10 +1095,18 @@ fn evaluate_binding_and_verdict(
     }
 
     let req_ids = parsed.required_test_ids.as_deref().unwrap_or(&[]);
-    if req_ids.is_empty() {
+    if catalog_ids.is_empty()
+        || req_ids.len() != catalog_ids.len()
+        || !catalog_ids.iter().all(|id| req_ids.iter().any(|r| r == *id))
+    {
+        let code = if catalog_ids.is_empty() || !req_ids.is_empty() {
+            "suite_mismatch"
+        } else {
+            "required_missing"
+        };
         return BindingEvaluation {
             verdict: "BLOCKED".to_string(),
-            code: Some("required_missing".to_string()),
+            code: Some(code.to_string()),
             reason_code: Some("required_missing".to_string()),
             normalized_tests,
             failed_step: parsed.failed_step.clone(),
@@ -1068,7 +1120,14 @@ fn evaluate_binding_and_verdict(
             t.get("id").and_then(Value::as_str),
             t.get("status").and_then(Value::as_str),
         ) {
-            test_status_by_id.insert(id, st);
+            test_status_by_id
+                .entry(id)
+                .and_modify(|previous| {
+                    if *previous == "PASS" || st == "FAIL" {
+                        *previous = st;
+                    }
+                })
+                .or_insert(st);
         }
     }
 
@@ -1976,7 +2035,7 @@ impl DeskDb {
                     });
                 }
 
-                check_attempt_device(
+                let pinned = check_attempt_device(
                     tx,
                     &rid,
                     &plat,
@@ -1984,18 +2043,28 @@ impl DeskDb {
                     parsed.node_id.as_deref(),
                     parsed.device_id.as_deref(),
                 )?;
-                let (project_id, af_run, card_key, commit_sha, expected_artifacts_json): (
-                    String,
-                    String,
-                    String,
-                    String,
-                    String,
-                ) = tx.query_row(
-                    "SELECT project_id, af_run, card_key, commit_sha, expected_artifacts_json
-                     FROM qa_requests WHERE request_id = ?1 LIMIT 1",
-                    [&rid],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )?;
+                check_evidence_devices(input, &plat, pinned.as_deref())?;
+                let (project_id, af_run, card_key, commit_sha, expected_artifacts_json, catalog_ids) =
+                    tx.query_row(
+                        "SELECT project_id, af_run, card_key, commit_sha, expected_artifacts_json,
+                                suite_id, suite_version
+                         FROM qa_requests WHERE request_id = ?1 LIMIT 1",
+                        [&rid],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, String>(4)?,
+                                catalog_required_tests(
+                                    r.get_ref(5)?.as_str()?,
+                                    r.get_ref(6)?.as_str()?,
+                                    &plat,
+                                ),
+                            ))
+                        },
+                    )?;
                 let expected_artifact_sha256 =
                     extract_expected_artifact_for_platform(&expected_artifacts_json, &plat);
 
@@ -2012,6 +2081,7 @@ impl DeskDb {
                     att,
                     &commit_sha,
                     expected_artifact_sha256.as_deref(),
+                    catalog_ids,
                     &parsed,
                 );
 

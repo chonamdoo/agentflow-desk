@@ -638,9 +638,14 @@ async fn run_once_happy_path_sends_lease_id_and_verifies_artifacts_sha256() {
     opts.once = true;
     opts.heartbeat_interval = Duration::from_millis(50);
 
+    let mut probe = make_android_probe();
+    probe.devices.android.push(ProbedDevice {
+        id: "emulator-5556".to_string(),
+        ..probe.devices.android[0].clone()
+    });
     let runner = QaNodeRunner::new(
         cfg,
-        Arc::new(make_android_probe()),
+        Arc::new(probe),
         Arc::new(AppQaCliExecutor::new(&fake_app_qa)),
         opts,
     )
@@ -682,6 +687,11 @@ async fn run_once_happy_path_sends_lease_id_and_verifies_artifacts_sha256() {
         st.requests[0].json()["simulators"][0]["udidOrAvd"],
         "emulator-5554"
     );
+    assert_eq!(
+        st.requests[0].json()["simulators"][1]["udidOrAvd"],
+        "emulator-5556"
+    );
+    assert_eq!(st.requests[2].json()["deviceId"], "emulator-5554");
 
     let hb_count = st
         .requests
@@ -727,6 +737,7 @@ async fn run_once_happy_path_sends_lease_id_and_verifies_artifacts_sha256() {
             assert_eq!(body["verdict"], "PASS");
             assert_eq!(body["appQaRunId"], "dq-req-happy-1-android-1");
             assert_eq!(body["deviceId"], "emulator-5554");
+            assert_eq!(body["requiredTestIds"], json!(["smoke.login"]));
             assert_eq!(body["tests"][0]["id"], "smoke.login");
             assert_eq!(body["tests"][0]["status"], "PASS");
             assert!(body["resultSha256"].as_str().is_some());
@@ -1021,10 +1032,17 @@ fn closed_world_verdict_mapping_never_fabricates_binding_or_required_test_ids() 
     });
     let missing = parse_app_qa_summary_v2(&summary.to_string(), &job);
     assert!(missing.device_id.is_none());
+    assert_eq!(missing.verdict, QaVerdict::Blocked);
+    summary["deviceId"] = json!("emulator-5556");
+    let wrong = parse_app_qa_summary_v2(&summary.to_string(), &job);
+    assert_eq!(wrong.verdict, QaVerdict::Blocked);
+    assert_eq!(wrong.code.as_deref(), Some("binding_mismatch"));
     summary["deviceId"] = json!("emulator-5554");
     summary["tests"][0]["deviceId"] = json!("foreign-device");
     let mixed = parse_app_qa_summary_v2(&summary.to_string(), &job);
     assert!(mixed.device_id.is_none());
+    assert_eq!(mixed.verdict, QaVerdict::Blocked);
+    assert_eq!(mixed.code.as_deref(), Some("binding_mismatch"));
     summary["tests"][0]["deviceId"] = json!("emulator-5554");
     let valid_pass = parse_app_qa_summary_v2(&summary.to_string(), &job);
     assert_eq!(valid_pass.device_id.as_deref(), Some("emulator-5554"));

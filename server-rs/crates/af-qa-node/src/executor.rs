@@ -404,8 +404,13 @@ pub fn parse_app_qa_summary_v2(raw_text: &str, job: &QaJobContext) -> ExecutionO
         .map(str::trim);
     let device_id = device_ids
         .next()
-        .filter(|id| device_ids.all(|other| other == *id))
+        .filter(|id| *id == job.device_id.trim() && device_ids.all(|other| other == *id))
         .and_then(non_empty_opt);
+    if verdict == QaVerdict::Pass && device_id.is_none() {
+        verdict = QaVerdict::Blocked;
+        override_code = Some("binding_mismatch".to_string());
+        override_failed_step = Some("device_id_mismatch".to_string());
+    }
     let device_name = matched_device
         .and_then(|d| d.name.clone())
         .or_else(|| first_test.and_then(|t| t.device_name.clone()))

@@ -717,8 +717,8 @@ async fn qa_node_scope_isolation_and_spoofing_rejected() {
             "installedSha256": sha_art,
             "appQaRunId": "dq-req-sec-1-android-1",
             "deviceId": "beta-android",
-            "requiredTestIds": ["smoke.1"],
-            "tests": [{ "id": "smoke.1", "status": "PASS" }]
+            "requiredTestIds": ["smoke.launch"],
+            "tests": [{ "id": "smoke.launch", "status": "PASS" }]
         })),
     )
     .await;

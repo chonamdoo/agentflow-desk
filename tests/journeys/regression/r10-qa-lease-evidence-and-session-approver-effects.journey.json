@@ -67,8 +67,8 @@
           "afRun": "run-r10-1",
           "cardKey": "card:r10-1",
           "commitSha": "1234567890abcdef1234567890abcdef12345678",
-          "suiteId": "r10-smoke",
-          "suiteVersion": "1.0",
+          "suiteId": "smoke",
+          "suiteVersion": "1",
           "requiredPlatforms": [
             "android"
           ]
@@ -409,6 +409,9 @@
         "method": "POST",
         "path": "/api/qa-node/claim",
         "expectStatus": 200,
+        "expectJson": {
+          "/job/requiredTestIds/0": "smoke.launch"
+        },
         "body": {
           "nodeId": "node-r10-1",
           "platforms": [
@@ -591,8 +594,8 @@
           "afRun": "run-r10-2",
           "cardKey": "card:r10-2",
           "commitSha": "1234567890abcdef1234567890abcdef12345678",
-          "suiteId": "r10-smoke",
-          "suiteVersion": "1.0",
+          "suiteId": "smoke",
+          "suiteVersion": "1",
           "requiredPlatforms": [
             "android"
           ]

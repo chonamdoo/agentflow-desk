@@ -67,7 +67,8 @@ fn p06_qa_lease_evidence() {
             let db = fresh_db();
             let sha = format!("a{salt:039x}");
             db.register_qa_node(
-                &json!({"nodeId":"node", "sessionId":"session", "platforms":["android"]}),
+                &json!({"nodeId":"node", "sessionId":"session", "platforms":["android"],
+                    "simulators":[{"platform":"android","udidOrAvd":"property-android"}]}),
             )
             .unwrap();
             db.create_qa_request(&json!({"requestId":"req","projectId":"project","afRun":"run","commitSha":sha,"requiredPlatforms":["android"]})).unwrap();
@@ -99,7 +100,7 @@ fn p06_qa_lease_evidence() {
             if evidence != 4 {
                 let digest = "a".repeat(64);
                 let fields = json!({"builtCommitSha":sha, "checkoutSha":sha, "artifactSha256":digest, "installedSha256":digest,
-                "appQaRunId":"dq-req-android-1","requiredTestIds":["case"],"tests":[{"id":"case","status":"PASS"}]});
+                "deviceId":"property-android","appQaRunId":"dq-req-android-1","requiredTestIds":job["job"]["requiredTestIds"],"tests":[{"id":"smoke.launch","status":"PASS"}]});
                 report
                     .as_object_mut()
                     .unwrap()
@@ -110,7 +111,7 @@ fn p06_qa_lease_evidence() {
                     3 => report["installedSha256"] = Value::Null,
                     5 => report["installedSha256"] = json!("b".repeat(64)),
                     6 => report["appQaRunId"] = json!("other-run"),
-                    7 => report["tests"] = json!([{"id":"case","status":"FAIL"}]),
+                    7 => report["tests"] = json!([{"id":"smoke.launch","status":"FAIL"}]),
                     8 => report["tests"] = json!([]),
                     _ => {}
                 }

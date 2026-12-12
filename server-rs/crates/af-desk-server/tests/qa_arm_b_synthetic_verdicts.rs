@@ -437,8 +437,11 @@ async fn report_pass(
             "artifactSha256": reported_artifact_sha,
             "installedSha256": reported_artifact_sha,
             "appQaRunId": format!("dq-{rid}-{platform}-{attempt}"),
-            "requiredTestIds": ["smoke.core"],
-            "tests": [{ "id": "smoke.core", "status": "PASS" }]
+            "requiredTestIds": ["smoke.launch", "smoke.sync"],
+            "tests": [
+                {"id": "smoke.launch", "status": "PASS"},
+                {"id": "smoke.sync", "status": "PASS"}
+            ]
         })),
     )
     .await;

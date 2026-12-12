@@ -105,11 +105,14 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
         .expect("leaseId")
         .to_string();
     assert_eq!(claimed["job"]["requestId"], "req-lease-1");
+    let required = json!(["smoke.launch", "smoke.sync"]);
+    assert_eq!(claimed["job"]["requiredTestIds"], required);
 
     let re_claimed = db
         .claim_qa_job(&json!({ "nodeId": "node-mac-1", "leaseTtlMs": 5000 }))
         .expect("idempotent reclaim");
     assert_eq!(re_claimed["job"]["leaseId"], lease_id);
+    assert_eq!(re_claimed["job"]["requiredTestIds"], required);
 
     let other_reg = db
         .register_qa_node(&json!({
@@ -235,8 +238,11 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
         "artifactSha256": valid_sha,
         "installedSha256": valid_sha,
         "appQaRunId": "dq-req-lease-1-android-1",
-        "requiredTestIds": ["smoke-1"],
-        "tests": [{ "id": "smoke-1", "status": "PASS" }]
+        "requiredTestIds": ["smoke.sync", "smoke.launch"],
+        "tests": [
+            {"id": "smoke.launch", "status": "PASS", "deviceId": "registered-device"},
+            {"id": "smoke.sync", "status": "PASS"}
+        ]
     });
     let report = |body: &serde_json::Value| {
         db.report_qa_attempt_with_evidence(Some("req-lease-1"), Some("android"), Some(1), body)
@@ -248,9 +254,18 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
             ..
         })
     ));
+    evidence["deviceId"] = json!("registered-device");
+    let mut mixed = evidence.clone();
+    mixed["tests"][1]["deviceId"] = json!("foreign-device");
+    assert!(matches!(
+        report(&mixed),
+        Err(DbError::Conflict {
+            code: "report_target_mismatch",
+            ..
+        })
+    ));
     let unchanged = db.get_qa_request("req-lease-1").expect("after rejection");
     assert_eq!(unchanged["attempts"], after_running_expiry["attempts"]);
-    evidence["deviceId"] = json!("registered-device");
     let late_report = report(&evidence).expect("late report");
     assert_eq!(late_report["state"], "reported");
     assert_eq!(late_report["verdict"], "PASS");
@@ -267,8 +282,8 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
             "builtCommitSha": "abcdef1234",
             "artifactSha256": valid_sha,
             "installedSha256": valid_sha,
-            "requiredTestIds": ["smoke-1"],
-            "tests": [{ "id": "smoke-1", "status": "FAIL" }]
+            "requiredTestIds": required,
+            "tests": [{ "id": "smoke.launch", "status": "FAIL" }]
         }),
     );
     assert!(matches!(
@@ -278,6 +293,101 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
             ..
         })
     ));
+}
+
+#[test]
+fn qa_report_cannot_replace_the_approved_suite_or_mask_a_failed_test() {
+    let db = open_mem();
+    db.register_qa_node(&json!({
+        "nodeId": "catalog-node",
+        "platforms": ["ios"],
+        "simulators": [{"platform": "ios", "udidOrAvd": "catalog-ios"}]
+    }))
+    .expect("register");
+    for (index, (version, required, tests, verdict)) in [
+        (
+            "1",
+            json!(["smoke.launch"]),
+            json!([{"id": "smoke.launch", "status": "PASS"}]),
+            "BLOCKED",
+        ),
+        (
+            "1",
+            json!(["smoke.launch", "smoke.launch"]),
+            json!([{"id": "smoke.launch", "status": "PASS"}]),
+            "BLOCKED",
+        ),
+        (
+            "1",
+            json!(["smoke.launch", "other"]),
+            json!([{"id": "smoke.launch", "status": "PASS"}, {"id": "other", "status": "PASS"}]),
+            "BLOCKED",
+        ),
+        (
+            "unregistered",
+            json!(["smoke.launch", "smoke.sync"]),
+            json!([
+                {"id": "smoke.launch", "status": "PASS"},
+                {"id": "smoke.sync", "status": "PASS"}
+            ]),
+            "BLOCKED",
+        ),
+        (
+            "1",
+            json!(["smoke.launch", "smoke.sync"]),
+            json!([
+                {"id": "smoke.launch", "status": "FAIL"},
+                {"id": "smoke.launch", "status": "PASS"},
+                {"id": "smoke.sync", "status": "PASS"}
+            ]),
+            "FAIL",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rid = format!("catalog-{index}");
+        db.create_qa_request(&json!({
+            "requestId": rid, "projectId": "catalog", "afRun": rid,
+            "commitSha": "1234abcd", "requiredPlatforms": ["ios"],
+            "suiteId": "af-mobile-smoke", "suiteVersion": version,
+            "requiredTestIds": required
+        }))
+        .expect("create");
+        db.approve_qa_request(&rid, "owner", None).expect("approve");
+        let claim = db
+            .claim_qa_job(&json!({"nodeId": "catalog-node"}))
+            .expect("claim");
+        let job = &claim["job"];
+        assert_eq!(job["requestId"], rid);
+        if version == "1" {
+            assert_eq!(job["requiredTestIds"], json!(["smoke.launch", "smoke.sync"]));
+        } else {
+            assert_eq!(job["requiredTestIds"], json!([]));
+        }
+        let mut body = json!({
+            "nodeId": "catalog-node", "leaseId": job["leaseId"], "deviceId": "catalog-ios"
+        });
+        db.start_qa_job_lease(Some(&rid), Some("ios"), Some(1), &body)
+            .expect("start");
+        let hash = "a".repeat(64);
+        body["verdict"] = json!("PASS");
+        body["builtCommitSha"] = json!("1234abcd");
+        body["checkoutSha"] = json!("1234abcd");
+        body["artifactSha256"] = json!(hash);
+        body["installedSha256"] = json!(hash);
+        body["appQaRunId"] = json!(format!("dq-{rid}-ios-1"));
+        body["requiredTestIds"] = required;
+        body["tests"] = tests;
+        let report = db
+            .report_qa_attempt_with_evidence(Some(&rid), Some("ios"), Some(1), &body)
+            .expect("report");
+        assert_eq!(report["verdict"], verdict, "{report}");
+        if verdict == "BLOCKED" {
+            assert_eq!(report["bindingChain"]["matched"], false);
+            assert_eq!(report["reasonCode"], "required_missing");
+        }
+    }
 }
 
 #[test]
@@ -484,8 +594,8 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
             "artifactSha256": sha_a,
             "installedSha256": sha_a,
             "appQaRunId": format!("dq-req-bind-android-{att}"),
-            "requiredTestIds": ["t1"],
-            "tests": [{"id": "t1", "status": "PASS"}]
+            "requiredTestIds": ["smoke.launch"],
+            "tests": [{"id": "smoke.launch", "status": "PASS"}]
         });
         evidence.as_object_mut().unwrap().remove(missing);
         let blocked = db

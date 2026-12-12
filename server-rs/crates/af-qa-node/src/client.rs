@@ -465,18 +465,18 @@ impl QaNodeClient {
 
     pub async fn started(
         &self,
-        request_id: &str,
-        platform: &str,
-        attempt: i64,
-        lease_id: &str,
+        job: &ClaimedJob,
         node_id: &str,
+        device_id: &str,
         lease_ttl_ms: u64,
     ) -> Result<LeaseActionResponse, ClientError> {
-        require_non_empty("leaseId", lease_id)?;
-        let path = job_action_path(request_id, platform, attempt, "started")?;
+        require_non_empty("leaseId", &job.lease_id)?;
+        require_non_empty("deviceId", device_id)?;
+        let path = job_action_path(&job.request_id, &job.platform, job.attempt, "started")?;
         let payload = json!({
-            "leaseId": lease_id,
+            "leaseId": job.lease_id,
             "nodeId": node_id,
+            "deviceId": device_id,
             "leaseTtlMs": lease_ttl_ms,
         });
         let body = serde_json::to_vec(&payload)

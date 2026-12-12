@@ -296,6 +296,7 @@ async fn real_server_qa_attempt_rejects_foreign_device_before_recording_pass() {
         .unwrap();
         let job = &claimed["job"];
         assert_eq!(job["platform"], plat);
+        assert_eq!(job["requiredTestIds"], json!(["smoke.launch"]));
         let path = format!("/api/qa-node/jobs/req-device/{plat}/1");
         let mut body = json!({
             "leaseId": job["leaseId"], "nodeId": "node-device", "deviceId": device
@@ -315,7 +316,8 @@ async fn real_server_qa_attempt_rejects_foreign_device_before_recording_pass() {
             "builtCommitSha": draft.commit_sha, "checkoutSha": draft.commit_sha,
             "artifactSha256": "b".repeat(64), "installedSha256": "b".repeat(64),
             "appQaRunId": format!("dq-req-device-{plat}-1"),
-            "requiredTestIds": ["smoke"], "tests": [{"id": "smoke", "status": "PASS"}]
+            "requiredTestIds": job["requiredTestIds"],
+            "tests": [{"id": "smoke.launch", "status": "PASS", "deviceId": device}]
         });
         let report = format!("{path}/report");
         let rejected = post(&report, &body).await.unwrap();
