@@ -148,7 +148,11 @@ pub struct UnitMetricsRecord {
     pub spot_problem: bool,
     #[serde(default)]
     pub findings: Vec<FindingRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_loc: Option<usize>,
 }
+
+pub type MetricUnit = UnitMetricsRecord;
 
 impl Default for UnitMetricsRecord {
     fn default() -> Self {
@@ -180,6 +184,7 @@ impl Default for UnitMetricsRecord {
             spot_checked: false,
             spot_problem: false,
             findings: Vec::new(),
+            diff_loc: None,
         }
     }
 }

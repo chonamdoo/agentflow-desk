@@ -36,9 +36,13 @@ use af_review_gate::manifest::{
     HunkRange, MANIFEST_SCHEMA, ManifestBuildInput, ReviewManifest, build_manifest,
 };
 use af_review_gate::metrics::{compute_metrics, parse_metrics_input_json};
-use af_review_gate::policy::DEFAULT_POLICY_REL_PATH;
+use af_review_gate::policy::{DEFAULT_POLICY_REL_PATH, GateMode};
 use af_review_gate::rounds::{RoundStage, RoundState};
 use af_review_gate::sha256_hex;
+use af_review_gate::shadow::{
+    ShadowLinkOptions, ShadowRecordOptions, append_shadow_record_from_eligibility,
+    link_shadow_ledger, parse_reviewers_csv, record_shadow_eval,
+};
 use af_review_gate::submission::{
     ReviewSubmission, ReviewerRef, Verdict, parse_submission_json, text_fallback,
 };
@@ -62,6 +66,8 @@ fn main() -> ExitCode {
         "eval" => cmd_eval(&args[1..]),
         "attribute" => cmd_attribute(&args[1..]),
         "calibrate" => cmd_calibrate(&args[1..]),
+        "shadow-record" => cmd_shadow_record(&args[1..]),
+        "shadow-link" => cmd_shadow_link(&args[1..]),
         other => {
             eprintln!("af-review-gate: unknown subcommand '{other}'");
             print_usage();
@@ -542,6 +548,8 @@ fn cmd_eligibility(args: &[String]) -> ExitCode {
     let mut breaker_open = false;
     let mut breaker_events_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
+    let mut shadow_ledger_path: Option<PathBuf> = None;
+    let mut reviewers_csv: Option<String> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -682,6 +690,22 @@ fn cmd_eligibility(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 };
                 out_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--shadow-ledger" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate eligibility: --shadow-ledger requires a path");
+                    return ExitCode::from(2);
+                };
+                shadow_ledger_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--reviewers" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate eligibility: --reviewers requires a csv value");
+                    return ExitCode::from(2);
+                };
+                reviewers_csv = Some(val.clone());
                 i += 2;
             }
             other => {
@@ -860,6 +884,30 @@ fn cmd_eligibility(args: &[String]) -> ExitCode {
     };
 
     let eligibility_report = evaluate_eligibility(&input, &EligibilityGuards::default());
+    match loaded_policy.policy.mode {
+        GateMode::Shadow => {
+            if let Some(ledger_path) = shadow_ledger_path.as_ref()
+                && !is_class_b_disabled_from_env()
+            {
+                let reviewers = match reviewers_csv.as_deref() {
+                    Some(csv) => parse_reviewers_csv(csv),
+                    None => vec![submission.reviewer.provider.clone()],
+                };
+                if let Err(err) = append_shadow_record_from_eligibility(
+                    &repo_root,
+                    &manifest,
+                    &loaded_policy,
+                    &eligibility_report,
+                    &reviewers,
+                    ledger_path,
+                ) {
+                    eprintln!("af-review-gate eligibility: failed to record shadow ledger: {err}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        GateMode::Enforce => {}
+    }
     let write_code = write_json_output(&eligibility_report, out_path.as_ref());
     if write_code != ExitCode::SUCCESS {
         return write_code;
@@ -2693,6 +2741,244 @@ fn cmd_calibrate(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_shadow_record(args: &[String]) -> ExitCode {
+    let mut repo_root = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut base_ref: Option<String> = None;
+    let mut head_ref: Option<String> = None;
+    let mut policy_path: Option<PathBuf> = None;
+    let mut ledger_path: Option<PathBuf> = None;
+    let mut reviewers: Vec<String> = Vec::new();
+    let mut unit_id: Option<String> = None;
+    let mut requested_by_raw: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo-root" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate shadow-record: --repo-root requires a path");
+                    return ExitCode::from(2);
+                };
+                repo_root = PathBuf::from(val);
+                i += 2;
+            }
+            "--base" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate shadow-record: --base requires a git ref");
+                    return ExitCode::from(2);
+                };
+                base_ref = Some(val.clone());
+                i += 2;
+            }
+            "--head" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate shadow-record: --head requires a git ref");
+                    return ExitCode::from(2);
+                };
+                head_ref = Some(val.clone());
+                i += 2;
+            }
+            "--policy" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate shadow-record: --policy requires a path");
+                    return ExitCode::from(2);
+                };
+                policy_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--ledger" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate shadow-record: --ledger requires a path");
+                    return ExitCode::from(2);
+                };
+                ledger_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--reviewers" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate shadow-record: --reviewers requires a csv value");
+                    return ExitCode::from(2);
+                };
+                reviewers = parse_reviewers_csv(val);
+                i += 2;
+            }
+            "--unit-id" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate shadow-record: --unit-id requires a value");
+                    return ExitCode::from(2);
+                };
+                unit_id = Some(val.clone());
+                i += 2;
+            }
+            "--requested-by" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate shadow-record: --requested-by requires a principal");
+                    return ExitCode::from(2);
+                };
+                requested_by_raw = Some(val.clone());
+                i += 2;
+            }
+            "--out" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate shadow-record: --out requires a path");
+                    return ExitCode::from(2);
+                };
+                out_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            other => {
+                eprintln!("af-review-gate shadow-record: unknown option '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let Some(base_ref) = base_ref else {
+        eprintln!("af-review-gate shadow-record: --base is required");
+        return ExitCode::from(2);
+    };
+    let Some(head_ref) = head_ref else {
+        eprintln!("af-review-gate shadow-record: --head is required");
+        return ExitCode::from(2);
+    };
+    let Some(ledger_path) = ledger_path else {
+        eprintln!("af-review-gate shadow-record: --ledger is required");
+        return ExitCode::from(2);
+    };
+    let requested_by = match requested_by_raw {
+        Some(raw) => match parse_principal(&raw) {
+            Ok(principal) => Some(principal),
+            Err(err) => {
+                eprintln!("af-review-gate shadow-record: {err}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+
+    let opts = ShadowRecordOptions {
+        repo_root,
+        base_ref,
+        head_ref,
+        policy_path,
+        ledger_path,
+        reviewers,
+        unit_id,
+        requested_by,
+        class_b_disabled: is_class_b_disabled_from_env(),
+    };
+    match record_shadow_eval(&opts) {
+        Ok(result) => write_json_output(&result, out_path.as_ref()),
+        Err(err) => {
+            eprintln!("af-review-gate shadow-record: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn cmd_shadow_link(args: &[String]) -> ExitCode {
+    let mut opts = ShadowLinkOptions {
+        repo_root: env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        class_b_disabled: is_class_b_disabled_from_env(),
+        ..ShadowLinkOptions::default()
+    };
+    let mut ledger_path: Option<PathBuf> = None;
+    let mut out_units_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo-root" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate shadow-link: --repo-root requires a path");
+                    return ExitCode::from(2);
+                };
+                opts.repo_root = PathBuf::from(val);
+                i += 2;
+            }
+            "--ledger" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate shadow-link: --ledger requires a path");
+                    return ExitCode::from(2);
+                };
+                ledger_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--out-units" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate shadow-link: --out-units requires a path");
+                    return ExitCode::from(2);
+                };
+                out_units_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--base-ref" | "--head" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate shadow-link: {} requires a git ref", args[i]);
+                    return ExitCode::from(2);
+                };
+                opts.base_ref = val.clone();
+                i += 2;
+            }
+            "--max-commits" => {
+                let Some(val) = args
+                    .get(i + 1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|n| *n >= 1)
+                else {
+                    eprintln!(
+                        "af-review-gate shadow-link: --max-commits requires a positive integer"
+                    );
+                    return ExitCode::from(2);
+                };
+                opts.max_commits = val;
+                i += 2;
+            }
+            "--window-days" => {
+                let Some(val) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
+                    eprintln!("af-review-gate shadow-link: --window-days requires an integer");
+                    return ExitCode::from(2);
+                };
+                opts.window_days = val;
+                i += 2;
+            }
+            "--out" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate shadow-link: --out requires a path");
+                    return ExitCode::from(2);
+                };
+                out_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            other => {
+                eprintln!("af-review-gate shadow-link: unknown option '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let Some(ledger_path) = ledger_path else {
+        eprintln!("af-review-gate shadow-link: --ledger is required");
+        return ExitCode::from(2);
+    };
+    let Some(out_units_path) = out_units_path else {
+        eprintln!("af-review-gate shadow-link: --out-units is required");
+        return ExitCode::from(2);
+    };
+    opts.ledger_path = ledger_path;
+    opts.out_units_path = out_units_path;
+
+    match link_shadow_ledger(&opts) {
+        Ok(result) => write_json_output(&result, out_path.as_ref()),
+        Err(err) => {
+            eprintln!("af-review-gate shadow-link: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn print_usage() {
     eprintln!("Usage:");
     eprintln!(
@@ -2728,6 +3014,12 @@ fn print_usage() {
     );
     eprintln!(
         "  af-review-gate calibrate [--repo-root <dir>] [--head <ref>] [--max-commits <N>] [--min-samples <N>] [--seed <N>] [--out <json>]"
+    );
+    eprintln!(
+        "  af-review-gate shadow-record --repo-root <dir> --base <ref> --head <ref> [--policy <path>] --ledger <jsonl> [--reviewers <csv>] [--unit-id <id>] [--requested-by <principal>] [--out <json>]"
+    );
+    eprintln!(
+        "  af-review-gate shadow-link --repo-root <dir> --ledger <jsonl> --out-units <jsonl> [--base-ref <ref>] [--max-commits <N>] [--window-days <N>] [--out <json>]"
     );
 }
 
