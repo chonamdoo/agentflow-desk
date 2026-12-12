@@ -1311,6 +1311,25 @@ mod tests {
         assert_eq!(gh_text.account.as_deref(), Some("octocat"));
     }
 
+    #[test]
+    fn parses_logged_out_claude_2_1_345_and_codex_0_177_1_probe_fixtures() {
+        let claude_out = parse_claude_auth(
+            r#"{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty","loginExpiresAt":null,"consoleProfileSignInOffered":true}"#,
+        )
+        .expect("claude logged-out json");
+        assert!(!claude_out.logged_in);
+        assert_eq!(claude_out.auth_method.as_deref(), Some("none"));
+        assert_eq!(claude_out.account, None);
+
+        assert_eq!(
+            parse_version("codex-cli 0.177.1").as_deref(),
+            Some("0.177.1")
+        );
+        let codex_out = parse_codex_login(Some(1), "Not logged in");
+        assert!(!codex_out.logged_in);
+        assert_eq!(codex_out.auth_method, None);
+    }
+
     #[tokio::test]
     async fn agy_is_detected_by_binary_presence_only_without_spawning_process() {
         let root = temp_dir("agy-neutral");

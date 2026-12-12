@@ -2298,6 +2298,14 @@ fn find_structured_error_object(raw: &str) -> Option<Value> {
     objects.into_iter().find(json_object_has_error_signal)
 }
 
+fn is_error_tag_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
 fn collect_error_tags(val: &Value) -> Vec<String> {
     let candidates = [
         val.get("api_error"),
@@ -2306,13 +2314,20 @@ fn collect_error_tags(val: &Value) -> Vec<String> {
         val.get("error").and_then(|e| e.get("type")),
         val.get("error").and_then(|e| e.get("code")),
     ];
-    candidates
+    let mut tags: Vec<String> = candidates
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
-        .collect()
+        .collect();
+    if let Some(error_str) = val.get("error").and_then(Value::as_str) {
+        let normalized = error_str.trim().to_ascii_lowercase();
+        if is_error_tag_token(&normalized) {
+            tags.push(normalized);
+        }
+    }
+    tags
 }
 
 fn extract_http_status_code(val: &Value) -> Option<i64> {
@@ -14483,6 +14498,45 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             Some(1),
         );
         assert_eq!(stdout_only.code, "cli_exit_nonzero");
+    }
+
+    #[test]
+    fn classify_cli_turn_error_auth_fixtures_and_string_error_tags() {
+        let codex_logged_out =
+            super::classify_cli_turn_error("codex", "Not logged in", "", Some(1));
+        assert_eq!(codex_logged_out.code, "auth_required");
+
+        let claude_assistant_err = super::classify_cli_turn_error(
+            "claude",
+            r#"{"type":"assistant","error":"authentication_failed","message":{"content":[{"type":"text","text":"Request failed"}]}}"#,
+            "",
+            Some(1),
+        );
+        assert_eq!(claude_assistant_err.code, "auth_required");
+
+        let claude_result_err = super::classify_cli_turn_error(
+            "claude",
+            r#"{"type":"result","is_error":true,"error":"unauthorized","result":"Request failed"}"#,
+            "",
+            Some(1),
+        );
+        assert_eq!(claude_result_err.code, "auth_required");
+
+        let rate_limit_wins_over_auth = super::classify_cli_turn_error(
+            "claude",
+            r#"{"type":"result","is_error":true,"status":429,"error":"authentication_failed","result":"HTTP 429 rate limit exceeded"}"#,
+            "",
+            Some(1),
+        );
+        assert_eq!(rate_limit_wins_over_auth.code, "usage_limit_reached");
+
+        let generic = super::classify_cli_turn_error(
+            "claude",
+            r#"{"type":"result","is_error":true,"result":"unexpected internal failure"}"#,
+            "",
+            Some(1),
+        );
+        assert_eq!(generic.code, "cli_error");
     }
 
     #[test]
