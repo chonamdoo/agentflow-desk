@@ -64,6 +64,7 @@ case "$1 $2" in
         exit 1
         ;;
       *"Spot-check follow-up"*)
+        while [ -f "$0.hold" ]; do sleep 0.02; done
         printf 'https://github.com/acme/demo/issues/402\n'
         exit 0
         ;;
@@ -403,6 +404,66 @@ async fn spot_check_verdict_survives_restart_and_files_only_once() {
     let calls = fs::read_to_string(log).unwrap();
     assert_eq!(calls.matches("issue create ").count(), 1);
     assert!(calls.contains("retry fails"));
+}
+
+#[tokio::test]
+async fn spot_check_reserves_filing_before_automatic_and_manual_posts() {
+    let (root, _dir_guard) = unique_temp_dir("spot-race");
+    let log = root.join("gh.log");
+    let gh = write_fake_gh(&root, &log);
+    let (port, data_dir, _server) = spawn_test_server(&root, &gh);
+    let repo = setup_repo_dir(&root, "demo", Some("acme/demo"));
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).unwrap();
+    let (project, _) = db
+        .create_project(&json!({ "name": "Concurrent filing", "path": repo }))
+        .unwrap();
+    for (id, automatic, expected_calls) in [("auto", true, 1), ("manual", false, 2)] {
+        db.upsert_factory_item(
+            &project.id,
+            Some(id),
+            "merged",
+            &format!("issue:{id}"),
+            &json!({ "id": id, "spotCheck": pending_sample() }),
+        )
+        .unwrap();
+        let check = format!("/api/projects/{}/factory/items/{id}/spot-check", project.id);
+        let file = format!("{check}/file-issue");
+        let report = json!({ "verdict": "problem", "note": id, "fileIssue": automatic });
+        let (path, body) = if automatic {
+            (check, report)
+        } else {
+            let (st, result) = http_req(port, Method::POST, &check, Some(report)).await;
+            assert_eq!(st, StatusCode::OK, "{result}");
+            (file.clone(), json!({}))
+        };
+        let hold = gh.with_extension("hold");
+        fs::write(&hold, b"").unwrap();
+        let first =
+            tokio::spawn(async move { http_req(port, Method::POST, &path, Some(body)).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !fs::read_to_string(&log)
+                .is_ok_and(|calls| calls.matches("issue create ").count() >= expected_calls)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("first issue create started");
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            http_req(port, Method::POST, &file, Some(json!({}))),
+        )
+        .await;
+        fs::remove_file(hold).unwrap();
+        let (st, filed) = first.await.unwrap();
+        assert_eq!(st, StatusCode::OK, "{filed}");
+        assert_eq!(filed["spotCheck"]["issue"]["number"], 402);
+        let (st, err) = second.expect("concurrent filing must not reach gh");
+        assert_eq!(st, StatusCode::CONFLICT, "{err}");
+        assert_eq!(err["error"]["code"], "spot_check_issue_filed");
+        let calls = fs::read_to_string(&log).unwrap();
+        assert_eq!(calls.matches("issue create ").count(), expected_calls);
+    }
 }
 
 #[tokio::test]

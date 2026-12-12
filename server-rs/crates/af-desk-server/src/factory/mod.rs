@@ -1099,6 +1099,15 @@ fn map_retry_rejected_to_db_error(item_id: &str, rejected: Rejected) -> DbError 
     DbError::Conflict { code, message }
 }
 
+fn spot_check_issue_lock(
+    ctx: &Batch3Context<'_>,
+    project_id: &str,
+    item_id: &str,
+) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    ctx.state
+        .card_commit_lock(&format!("factory_spot_check:{project_id}"), item_id)
+}
+
 async fn handle_factory_item_action(
     project_id: String,
     item_id: String,
@@ -1373,6 +1382,12 @@ async fn handle_factory_item_action(
                 Err(message) => {
                     return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", message));
                 }
+            };
+            let _filing = if file_issue {
+                let lock = spot_check_issue_lock(ctx, &project_id, &item_id);
+                Some(lock.lock_owned().await)
+            } else {
+                None
             };
             let note = note.map(str::to_owned);
             let res = run_db(ctx.db, move |db| {

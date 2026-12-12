@@ -470,6 +470,14 @@ pub(super) async fn handle_spot_check_file_issue(
         );
     }
 
+    let lock = super::spot_check_issue_lock(ctx, &project_id, &item_id);
+    let Ok(_filing) = lock.try_lock_owned() else {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "spot_check_issue_filed",
+            "A follow-up issue is already being filed for this spot-check",
+        );
+    };
     let pid_load = project_id.clone();
     let iid_load = item_id.clone();
     let loaded = run_db(ctx.db, move |db| {
