@@ -947,6 +947,7 @@ pub(crate) fn subscription_env_removals(provider: &str, isolated: bool) -> Vec<S
 pub(crate) fn apply_child_discovery_env(cmd: &mut Command, env: &ChildDiscoveryEnv) {
     crate::publish_credential::strip_publish_credential_env(cmd);
     cmd.envs(&env.extra);
+    crate::git_env::strip_git_env_tokio(cmd);
     for key in &env.remove {
         cmd.env_remove(key);
     }

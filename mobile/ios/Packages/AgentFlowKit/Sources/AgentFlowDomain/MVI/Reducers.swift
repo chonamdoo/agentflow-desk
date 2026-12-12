@@ -130,6 +130,11 @@ public struct InboxReducer: MviReducer {
     }
 }
 
+public enum McpFailureSource: String, Sendable, Equatable {
+    case load
+    case toggle
+}
+
 public struct BotsState: Sendable, Equatable {
     public var bots: [BotSummary]
     public var rooms: [RoomSummary]
@@ -154,6 +159,7 @@ public struct BotsState: Sendable, Equatable {
     public var mcpInstalls: [McpInstallSummary]
     public var mcpBusyInstallIds: Set<String>
     public var mcpError: String?
+    public var mcpErrorSource: McpFailureSource?
     public var routinesByBotId: [String: [BotRoutineSummary]]
     public var routineBusyIds: Set<String>
     public var routineError: String?
@@ -210,6 +216,7 @@ public struct BotsState: Sendable, Equatable {
         mcpInstalls: [McpInstallSummary] = [],
         mcpBusyInstallIds: Set<String> = [],
         mcpError: String? = nil,
+        mcpErrorSource: McpFailureSource? = nil,
         routinesByBotId: [String: [BotRoutineSummary]] = [:],
         routineBusyIds: Set<String> = [],
         routineError: String? = nil,
@@ -264,6 +271,7 @@ public struct BotsState: Sendable, Equatable {
         self.mcpInstalls = mcpInstalls
         self.mcpBusyInstallIds = mcpBusyInstallIds
         self.mcpError = mcpError
+        self.mcpErrorSource = mcpErrorSource
         self.routinesByBotId = routinesByBotId
         self.routineBusyIds = routineBusyIds
         self.routineError = routineError
@@ -328,7 +336,8 @@ public enum BotsIntent: Sendable, Equatable {
     case mcpInstallsLoaded([McpInstallSummary])
     case toggleMcpForBot(installId: String, botId: String, enabled: Bool)
     case mcpToggled(McpInstallSummary)
-    case mcpFailed(String)
+    case mcpLoadFailed(String)
+    case mcpToggleFailed(String)
     case toggleBotState(botId: String, active: Bool)
     case botStateUpdated(BotSummary)
     case botToggleFailed(String)
@@ -604,20 +613,25 @@ public struct BotsReducer: MviReducer {
 
         case .loadMcpInstalls:
             next.mcpError = nil
+            next.mcpErrorSource = nil
             return ReduceResult(state: next, effects: [.fetchMcpInstalls])
 
         case .mcpInstallsLoaded(let installs):
             next.mcpInstalls = installs
             next.mcpError = nil
+            next.mcpErrorSource = nil
             return ReduceResult(state: next)
 
         case .toggleMcpForBot(let installId, let botId, let enabled):
             next.mcpBusyInstallIds.insert(installId)
             next.mcpError = nil
+            next.mcpErrorSource = nil
             return ReduceResult(state: next, effects: [.patchMcpInstall(installId: installId, botId: botId, enabled: enabled)])
 
         case .mcpToggled(let updated):
             next.mcpBusyInstallIds.remove(updated.installId)
+            next.mcpError = nil
+            next.mcpErrorSource = nil
             if let idx = next.mcpInstalls.firstIndex(where: { $0.installId == updated.installId }) {
                 next.mcpInstalls[idx] = updated
             } else {
@@ -625,9 +639,15 @@ public struct BotsReducer: MviReducer {
             }
             return ReduceResult(state: next)
 
-        case .mcpFailed(let message):
+        case .mcpLoadFailed(let message):
+            next.mcpError = message
+            next.mcpErrorSource = .load
+            return ReduceResult(state: next)
+
+        case .mcpToggleFailed(let message):
             next.mcpBusyInstallIds.removeAll()
             next.mcpError = message
+            next.mcpErrorSource = .toggle
             return ReduceResult(state: next)
 
         case .toggleBotState(let botId, let active):

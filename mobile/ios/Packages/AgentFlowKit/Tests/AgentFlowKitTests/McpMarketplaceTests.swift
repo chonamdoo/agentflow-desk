@@ -89,8 +89,72 @@ final class McpMarketplaceTests: XCTestCase {
         XCTAssertTrue(toggled.state.mcpBusyInstallIds.isEmpty)
         XCTAssertTrue(toggled.state.mcpInstalls[0].isAttached(toBot: "bot-2"))
 
-        let failed = reducer.reduce(state: toggled.state, intent: .mcpFailed("불러오기 실패"))
-        XCTAssertEqual(failed.state.mcpError, "불러오기 실패")
+        let loadFailed = reducer.reduce(state: toggled.state, intent: .mcpLoadFailed("새로고침 불러오기 실패"))
+        XCTAssertEqual(loadFailed.state.mcpError, "새로고침 불러오기 실패")
+        XCTAssertEqual(loadFailed.state.mcpErrorSource, .load)
+        XCTAssertEqual(loadFailed.state.mcpInstalls.count, 3)
+        XCTAssertEqual(
+            BotLiveRunView.mcpErrorBannerTitle(source: loadFailed.state.mcpErrorSource),
+            "MCP 연결 목록 불러오기 실패"
+        )
+
+        let togglingAgain = reducer.reduce(
+            state: loadFailed.state,
+            intent: .toggleMcpForBot(installId: "github", botId: "bot-2", enabled: false)
+        )
+        XCTAssertNil(togglingAgain.state.mcpError)
+        XCTAssertNil(togglingAgain.state.mcpErrorSource)
+        XCTAssertTrue(togglingAgain.state.mcpBusyInstallIds.contains("github"))
+
+        let toggleFailed = reducer.reduce(state: togglingAgain.state, intent: .mcpToggleFailed("연결 변경 실패"))
+        XCTAssertEqual(toggleFailed.state.mcpError, "연결 변경 실패")
+        XCTAssertEqual(toggleFailed.state.mcpErrorSource, .toggle)
+        XCTAssertTrue(toggleFailed.state.mcpBusyInstallIds.isEmpty)
+        XCTAssertEqual(
+            BotLiveRunView.mcpErrorBannerTitle(source: toggleFailed.state.mcpErrorSource),
+            "MCP 연결 변경 실패"
+        )
+    }
+
+    @MainActor
+    func testMcpErrorBannerTitleDistinguishesRefreshLoadFailureFromToggleFailure() {
+        let reducer = BotsReducer()
+        let installed = McpInstallSummary(
+            installId: "github",
+            titleKo: "GitHub",
+            transport: "streamable-http",
+            riskTier: "read_only",
+            pinnedVersion: "1.0.0",
+            enabled: true,
+            targetBotIds: ["bot-1"],
+            lastTestOk: true,
+            lastToolCount: 4
+        )
+        let loaded = reducer.reduce(state: BotsState(), intent: .mcpInstallsLoaded([installed]))
+        let refreshFailed = reducer.reduce(
+            state: loaded.state,
+            intent: .mcpLoadFailed("MCP 연결 목록을 불러오지 못했습니다: HTTP 503")
+        )
+        XCTAssertFalse(refreshFailed.state.mcpInstalls.isEmpty)
+        XCTAssertEqual(refreshFailed.state.mcpErrorSource, .load)
+        XCTAssertEqual(
+            BotLiveRunView.mcpErrorBannerTitle(source: refreshFailed.state.mcpErrorSource),
+            "MCP 연결 목록 불러오기 실패"
+        )
+        XCTAssertEqual(
+            BotLiveRunView.mcpErrorBannerTitle(source: nil),
+            "MCP 연결 목록 불러오기 실패"
+        )
+
+        let toggleFailed = reducer.reduce(
+            state: loaded.state,
+            intent: .mcpToggleFailed("읽기 전용 세션에서는 MCP 연결을 바꿀 수 없습니다.")
+        )
+        XCTAssertEqual(toggleFailed.state.mcpErrorSource, .toggle)
+        XCTAssertEqual(
+            BotLiveRunView.mcpErrorBannerTitle(source: toggleFailed.state.mcpErrorSource),
+            "MCP 연결 변경 실패"
+        )
     }
 
     @MainActor
