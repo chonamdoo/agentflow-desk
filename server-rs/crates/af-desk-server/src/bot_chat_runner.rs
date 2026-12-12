@@ -782,12 +782,34 @@ pub(crate) fn strip_prefix_case_insensitive<'a>(
 fn match_bot_mention<'a>(
     prompt: &str,
     bots: &'a [Value],
-    state: &str,
+    state: &'static str,
 ) -> Option<(&'a Value, String)> {
+    let (bot, before, after) = bot_mentions(prompt, bots, Some(state)).next()?;
+    Some((bot?, mention_task(prompt, before, after)))
+}
+
+fn mention_task(prompt: &str, before: &str, after: &str) -> String {
+    let task = if after.starts_with(char::is_whitespace) {
+        format!("{} {}", before.trim_end(), after.trim_start())
+    } else {
+        format!("{before}{after}")
+    };
+    match task.trim() {
+        "" => prompt.to_owned(),
+        trimmed if trimmed.len() == task.len() => task,
+        trimmed => trimmed.to_owned(),
+    }
+}
+
+fn bot_mentions<'a, 'p>(
+    prompt: &'p str,
+    bots: &'a [Value],
+    state: Option<&'static str>,
+) -> impl Iterator<Item = (Option<&'a Value>, &'p str, &'p str)> {
     let mut names: Vec<(&Value, String)> = Vec::new();
     for bot in bots
         .iter()
-        .filter(|bot| bot["state"].as_str() == Some(state))
+        .filter(|bot| state.is_none_or(|s| bot["state"] == s))
     {
         for field in ["slug", "displayName"] {
             if let Some(name) = bot[field].as_str().filter(|name| !name.is_empty()) {
@@ -802,30 +824,42 @@ fn match_bot_mention<'a>(
     names.sort_by_key(|(_, name)| std::cmp::Reverse(name.chars().count()));
     let masked = mask_mention_non_text_ranges(prompt);
 
-    for (index, _) in prompt.match_indices('@') {
-        if masked.get(index).copied().unwrap_or(false) {
-            continue;
-        }
+    prompt.match_indices('@').filter_map(move |(index, _)| {
         let before = &prompt[..index];
-        if before.ends_with(|ch: char| !is_mention_prefix_boundary(ch)) {
-            continue;
+        if masked[index]
+            || before.ends_with(|ch: char| {
+                !is_mention_prefix_boundary(ch)
+                    && !(state.is_none() && matches!(ch, ',' | '，' | '、'))
+            })
+        {
+            return None;
+        }
+        if state.is_none() && before.rsplit('\n').next()?.trim_start().starts_with('>') {
+            return None;
         }
         let suffix = &prompt[index + 1..];
-        if let Some((bot, after)) = names.iter().find_map(|(bot, name)| {
-            let after = strip_prefix_case_insensitive(suffix, name.as_str())?;
-            let after = strip_mention_boundary(after)?;
-            Some((*bot, after))
-        }) {
-            let task = if after.starts_with(char::is_whitespace) {
-                format!("{} {}", before.trim_end(), after.trim_start())
-            } else {
-                format!("{before}{after}")
+        let mut best: Option<(&Value, &str, usize)> = None;
+        for (bot, name) in &names {
+            if best.is_some_and(|(_, _, len)| name.chars().count() < len) {
+                break;
+            }
+            let Some(after) =
+                strip_prefix_case_insensitive(suffix, name).and_then(strip_mention_boundary)
+            else {
+                continue;
             };
-            let task = task.trim();
-            return Some((bot, if task.is_empty() { prompt } else { task }.to_owned()));
+            if state.is_some() {
+                return Some((Some(*bot), before, after));
+            }
+            if let Some((other, _, _)) = best
+                && other["botId"] != bot["botId"]
+            {
+                return Some((None, before, after));
+            }
+            best = Some((*bot, after, name.chars().count()));
         }
-    }
-    None
+        best.map(|(bot, after, _)| (Some(bot), before, after))
+    })
 }
 
 fn mention_boundary(ch: char) -> bool {
@@ -1143,6 +1177,7 @@ pub struct BotChatTurn {
     pub(crate) pinned_skill: Option<(String, String)>,
     pub(crate) elevation_grant: af_protocol::policy::ElevationGrant,
     direct_cwd: Option<PathBuf>,
+    delegation: Option<(String, String)>,
     bot: Value,
     pub(crate) conversation_id: String,
     message_id: String,
@@ -1207,6 +1242,7 @@ impl BotChatTurn {
             estop_epoch: self.estop_epoch,
             trace: self.trace.clone(),
             origin: self.origin.clone(),
+            delegation: None,
             ticket: None,
             readonly_mcp_budget: self.readonly_mcp_budget.clone(),
             elevation_grant: self.elevation_grant,
@@ -1230,9 +1266,63 @@ pub fn prepare_bot_chat_turn_with_registry(
     origin: BotChatOrigin,
     registry: Arc<TurnOrderRegistry>,
 ) -> Result<(Value, Option<BotChatTurn>), DbError> {
+    prepare_chat_turn(db, bot_id, body, origin, registry, &[])
+}
+
+pub(crate) fn prepare_direct_chat_turn(
+    db: &DeskDb,
+    bot_id: &str,
+    body: &Value,
+    files: &[crate::chat_attachments::SavedChatAttachment],
+) -> Result<(Value, Option<BotChatTurn>), DbError> {
+    prepare_chat_turn(
+        db,
+        bot_id,
+        body,
+        BotChatOrigin::Direct,
+        shared_turn_order_registry(),
+        files,
+    )
+}
+
+fn prepare_chat_turn(
+    db: &DeskDb,
+    bot_id: &str,
+    body: &Value,
+    origin: BotChatOrigin,
+    registry: Arc<TurnOrderRegistry>,
+    files: &[crate::chat_attachments::SavedChatAttachment],
+) -> Result<(Value, Option<BotChatTurn>), DbError> {
     let mut bot = db.get_bot(bot_id)?;
     let canonical_id = bot["botId"].as_str().unwrap_or(bot_id).to_owned();
     db.ensure_bot_exec_host_local_ready(&canonical_id)?;
+    let text = body
+        .get("content")
+        .or_else(|| body.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let (delegation, admission) = if matches!(origin, BotChatOrigin::Direct) && text.contains('@') {
+        let summary = crate::chat_attachments::format_attachments_summary(files);
+        let source = summary
+            .as_deref()
+            .and_then(|tail| text.strip_suffix(tail))
+            .unwrap_or(text)
+            .trim_end();
+        match find_direct_delegation_target(&canonical_id, source, &db.list_bots()?) {
+            Ok(target) => (
+                target.map(|(bot, task)| {
+                    (
+                        bot["botId"].as_str().expect("stored bot id").to_owned(),
+                        task,
+                    )
+                }),
+                Ok(()),
+            ),
+            Err(err) => (None, Err(err)),
+        }
+    } else {
+        (None, Ok(()))
+    };
     let explicit_deep_drill = body.get("deepDrill").and_then(Value::as_bool).or_else(|| {
         body.get("executionMode")
             .and_then(Value::as_str)
@@ -1257,7 +1347,7 @@ pub fn prepare_bot_chat_turn_with_registry(
     };
     let (result, ticket) = registry.enqueue_with_commit(|| {
         let result =
-            db.upsert_bot_chat_turn_with_initial_content(bot_id, body, Some(placeholder))?;
+            db.upsert_checked_bot_chat_turn(&canonical_id, body, Some(placeholder), admission)?;
         if result["duplicate"] == true {
             return Ok::<_, DbError>((result, None));
         }
@@ -1309,6 +1399,7 @@ pub fn prepare_bot_chat_turn_with_registry(
         pinned_skill: None,
         elevation_grant,
         direct_cwd,
+        delegation,
         bot,
         conversation_id: result["conversationId"]
             .as_str()
@@ -3897,25 +3988,43 @@ async fn run_delegated_bot_turn(
 }
 
 fn find_direct_delegation_target<'a>(
-    turn: &'a BotChatTurn,
+    host_id: &str,
+    source: &str,
     bots: &'a [Value],
-) -> Result<Option<(&'a Value, String)>, CliTurnError> {
-    let host_id = turn.bot_id();
-    let source = turn.prompt.as_str();
-    if !source.contains('@') {
-        return Ok(None);
-    }
-    if let Some((mentioned, parsed_task)) = resolve_mentioned_bot(source, bots) {
-        if mentioned["botId"].as_str() != Some(host_id) {
-            return Ok(Some((mentioned, parsed_task)));
+) -> Result<Option<(&'a Value, String)>, DbError> {
+    let mut selected: Option<(&Value, &str, &str)> = None;
+    for (bot, before, after) in bot_mentions(source, bots, None) {
+        let Some(bot) = bot else {
+            return Err(DbError::InvalidInput {
+                code: "ambiguous_bot_mention",
+                message: "같은 이름의 봇이 있어요. 고유한 @slug로 다시 지정하세요.".to_string(),
+            });
+        };
+        if bot["botId"] == host_id {
+            continue;
         }
-    } else if mentions_estopped_bot(source, bots) {
-        return Err(CliTurnError::new(
-            "estop_active",
-            "Desk emergency stop is active",
-        ));
+        if selected.is_some_and(|(other, _, _)| other["botId"] != bot["botId"]) {
+            return Err(DbError::InvalidInput {
+                code: "multiple_bot_mentions",
+                message: "1:1 대화에서는 협업 봇을 한 명만 지정하세요. 여러 명에게 요청하려면 그룹 대화를 이용하세요.".to_string(),
+            });
+        }
+        selected.get_or_insert((bot, before, after));
     }
-    Ok(None)
+    let Some((bot, before, after)) = selected else {
+        return Ok(None);
+    };
+    match bot["state"].as_str() {
+        Some("active") => Ok(Some((bot, mention_task(source, before, after)))),
+        Some("estopped") => Err(DbError::Forbidden {
+            code: "estop_active",
+            message: "Desk emergency stop is active".to_string(),
+        }),
+        _ => Err(DbError::Conflict {
+            code: "bot_unavailable",
+            message: "지정한 봇이 비활성 상태입니다. 활성 봇을 다시 선택하세요.".to_string(),
+        }),
+    }
 }
 
 async fn resolve_direct_delegation_context(
@@ -3923,18 +4032,22 @@ async fn resolve_direct_delegation_context(
     turn: &BotChatTurn,
     cancel: Option<&mut oneshot::Receiver<()>>,
 ) -> Result<(Option<String>, Vec<Value>), CliTurnError> {
-    if !matches!(turn.origin, BotChatOrigin::Direct) || !turn.prompt.contains('@') {
-        return Ok((None, Vec::new()));
-    }
-    let bots = run_db(&runtime.db, DeskDb::list_bots)
-        .await
-        .map_err(bot_db_error)?;
-    let Some((mentioned, task)) = find_direct_delegation_target(turn, &bots)? else {
+    let Some((id, task)) = &turn.delegation else {
         return Ok((None, Vec::new()));
     };
+    let target = id.clone();
+    let mentioned = run_db(&runtime.db, move |db| db.get_bot(&target))
+        .await
+        .map_err(bot_db_error)?;
+    if mentioned["botId"] != id.as_str() || mentioned["state"] != "active" {
+        return Err(CliTurnError::new(
+            "bot_unavailable",
+            "지정한 봇을 사용할 수 없습니다. 다시 선택하세요.",
+        ));
+    }
     let mentioned_name = sanitize_progress_display_name(mentioned["displayName"].as_str());
     let (delegated_output, delegated_events) =
-        run_delegated_bot_turn(runtime, turn, mentioned, &task, cancel).await?;
+        run_delegated_bot_turn(runtime, turn, &mentioned, task, cancel).await?;
     let mut activity = Vec::new();
     push_activity_event(&mut activity, "bot", &mentioned_name, "협업 분석");
     merge_activity_events(&mut activity, &delegated_events);
@@ -8309,46 +8422,40 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         );
         assert_eq!(resolve_mentioned_bot("@딥드릴러 조사", &bots), None);
 
-        let turn = BotChatTurn {
-            model_selection: None,
-            subscription_only: true,
-            effort_override: None,
-            attachment_context: None,
-            attachments: Vec::new(),
-            direct_cwd: None,
-            bot: host,
-            conversation_id: "conv-host".to_string(),
-            message_id: "msg-1".to_string(),
-            user_seq: 1,
-            assistant_seq: 2,
-            prompt: "B2B SaaS 온보딩 시장 조사".to_string(),
-            estop_epoch: 0,
-            trace: InvocationTrace::root(),
-            origin: BotChatOrigin::Direct,
-            ticket: None,
-            readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget(
-            ),
-            file_sink: FileEvidenceSink::default(),
-            pinned_skill: None,
-            elevation_grant: af_protocol::policy::ElevationGrant::Owner,
-        };
-        let target = find_direct_delegation_target(&turn, &bots).expect("no estop error");
-        assert!(target.is_none());
-
-        let mut role_bot = turn.bot.clone();
-        role_bot["role"] = json!("먼저 @딥드릴에게 심화 분석을 맡기는 역할");
-        let role_turn = BotChatTurn {
-            bot: role_bot,
-            ..turn
-        };
-        let role_target = find_direct_delegation_target(&role_turn, &bots).expect("no estop error");
-        assert!(role_target.is_none());
-
-        let prompt_turn = BotChatTurn {
-            prompt: "@딥드릴 B2B SaaS 온보딩 시장 조사".to_string(),
-            ..role_turn
-        };
-        let prompt_target = find_direct_delegation_target(&prompt_turn, &bots)
+        let resolve = |source: &str| find_direct_delegation_target("host-id", source, &bots);
+        for input in [
+            "B2B SaaS 온보딩 시장 조사",
+            "@시장조사봇 자체 확인",
+            "> @딥드릴 인용",
+            "`@딥드릴`",
+        ] {
+            assert!(resolve(input).unwrap().is_none(), "{input}");
+        }
+        for input in [
+            "@딥드릴 @딥드릴2",
+            "@deep-drill,@deep-drill-2",
+            "@딥드릴2를 @딥드릴에게",
+        ] {
+            assert!(
+                matches!(
+                    resolve(input),
+                    Err(DbError::InvalidInput {
+                        code: "multiple_bot_mentions",
+                        ..
+                    })
+                ),
+                "{input}"
+            );
+        }
+        for input in [
+            "@시장조사봇 @딥드릴",
+            "@딥드릴 @deep-drill",
+            "> @딥드릴2\n@딥드릴에게 확인",
+            "@딥드릴 `@딥드릴2`",
+        ] {
+            assert_eq!(resolve(input).unwrap().unwrap().0["botId"], "drill-id");
+        }
+        let prompt_target = resolve("@딥드릴 B2B SaaS 온보딩 시장 조사")
             .expect("no estop error")
             .expect("prompt mention resolved");
         assert_eq!(prompt_target.0["botId"], "drill-id");

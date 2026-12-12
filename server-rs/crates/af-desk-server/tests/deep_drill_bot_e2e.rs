@@ -614,6 +614,43 @@ async fn direct_chat_mention_delegates_to_deep_drill_and_injects_clean_pass2_res
         .await;
     assert_eq!(st_mr, StatusCode::CREATED, "{mr_bot}");
 
+    let (status, other) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId":"other-id","slug":"other","displayName":"딥드릴"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{other}");
+    for (source, code) in [
+        ("@deep-drill @other private", "multiple_bot_mentions"),
+        ("@other에게 @deep-drill 부탁", "multiple_bot_mentions"),
+        ("@딥드릴에게 private", "ambiguous_bot_mention"),
+    ] {
+        let (status, response) = fixture
+            .request(
+                Method::POST,
+                "/api/bots/market-research/messages",
+                json!({
+                    "content":source,"clientMessageId":"deleg-1"
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert_eq!(response["error"]["code"], code);
+    }
+    let (status, history) = fixture
+        .request(
+            Method::GET,
+            "/api/bots/market-research/messages",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(history["messages"], json!([]));
+    assert!(!fixture.root.join("count").exists());
     let mut ws = fixture.ws().await;
     let (status, created) = fixture
         .request(
@@ -648,6 +685,18 @@ async fn direct_chat_mention_delegates_to_deep_drill_and_injects_clean_pass2_res
     })
     .await
     .expect("delegated direct chat completed");
+    let (status, replay) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/market-research/messages",
+            json!({
+                "clientMessageId":"deleg-1","content":"@deep-drill @other private"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["assistantMessage"]["messageId"], message_id);
+    assert_eq!(replay["duplicate"], true);
 
     assert_eq!(
         fs::read_to_string(fixture.root.join("count"))

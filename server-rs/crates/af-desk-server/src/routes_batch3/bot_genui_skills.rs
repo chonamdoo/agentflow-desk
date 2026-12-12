@@ -12,8 +12,8 @@ use hyper::Response;
 use serde_json::{Value, json};
 
 use crate::bot_chat_runner::{
-    BotChatOrigin, BotChatRuntime, prepare_bot_chat_turn, resolve_account_runtime_env,
-    spawn_bot_chat_turn,
+    BotChatOrigin, BotChatRuntime, prepare_bot_chat_turn, prepare_direct_chat_turn,
+    resolve_account_runtime_env, spawn_bot_chat_turn,
 };
 use crate::chat_attachments::SavedChatAttachment;
 use crate::event_hub::sync_db_events_and_notify;
@@ -768,7 +768,7 @@ pub async fn handle_pinned_release_skill_turn(
         let actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
         let res = run_db(ctx.db, move |db| {
             let (mut payload, mut turn) =
-                prepare_bot_chat_turn(db, &bid_turn, &body_owned, BotChatOrigin::Direct)?;
+                prepare_direct_chat_turn(db, &bid_turn, &body_owned, &attachments_for_turn)?;
             if let Some(turn) = turn.as_mut() {
                 turn.model_selection = model_selection;
                 turn.effort_override = effort_override;
