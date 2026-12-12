@@ -40,6 +40,13 @@ public actor RemoteProfileStore: ConnectionRepository {
         return profiles.first
     }
 
+    func roomCredentials() throws -> (profile: RemoteHostProfile, token: String?) {
+        guard let profile = profiles.first(where: { $0.id == activeId }) ?? profiles.first else {
+            throw DomainError.noActiveProfile
+        }
+        return (profile, bearerToken(for: profile.id))
+    }
+
     public func bearerToken(for profileId: String) -> String? {
         tokenStore.loadToken(forKey: "token.\(profileId)")
     }
@@ -213,14 +220,41 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
     }
 
     public func fetchRoomDetail(roomId: String) async throws -> RoomSummary {
-        let (profile, token) = try await activeContext()
+        try await loadRoom(roomId: roomId).room
+    }
+
+    public func loadRoom(roomId: String) async throws -> (room: RoomSummary, delivery: RoomDeliveryContext?) {
+        let (profile, token) = try await profileStore.roomCredentials()
         let encodedRoom = try encodedSegment(roomId, field: "roomId")
         let dto: RoomEnvelopeDTO = try await apiClient.get(
             baseURL: profile.baseURL,
             path: "/api/bots/rooms/\(encodedRoom)",
             bearerToken: token
         )
-        return SurfaceMapper.room(dto.room)
+        guard dto.room.roomId == roomId else { throw DomainError.invalidInput("다른 방의 응답이에요.") }
+        let current = try await profileStore.roomCredentials()
+        guard current.profile == profile, current.token == token else { throw DomainError.noActiveProfile }
+        let delivery = try dto.room.roomSendScope.map {
+            try RoomDeliveryKey(profile: profile, token: token, roomId: roomId, scope: $0).context
+        }
+        return (SurfaceMapper.room(dto.room), delivery)
+    }
+
+    private func deliveryKey(_ context: RoomDeliveryContext) async throws -> RoomDeliveryKey {
+        let (profile, token) = try await profileStore.roomCredentials()
+        let key = try RoomDeliveryKey(profile: profile, token: token, roomId: context.roomId, scope: context.scope)
+        guard key.context == context else { throw DomainError.noActiveProfile }
+        return key
+    }
+
+    public func pendingRoomMessage(_ context: RoomDeliveryContext) async throws -> PendingRoomDelivery? {
+        let key = try await deliveryKey(context)
+        return try await RoomOutbox.shared.pending(key)
+    }
+
+    public func discardRoomMessage(_ context: RoomDeliveryContext, record: PendingRoomDelivery) async throws {
+        let key = try await deliveryKey(context)
+        try await RoomOutbox.shared.discard(key, record: record)
     }
 
     public func fetchRoomMessagesPage(
@@ -373,27 +407,41 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         deepDrill: Bool?,
         replyTarget: RoomReplyTarget?
     ) async throws -> RoomSummary {
-        let (profile, token) = try await activeContext()
-        if profile.scope == .readonly {
-            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화에 메시지를 보낼 수 없습니다.")
+        guard let context = try await loadRoom(roomId: roomId).delivery else {
+            throw DomainError.invalidInput("그룹 전송 내역을 확인할 수 없어요. 서버 버전을 확인해 주세요.")
         }
-        let encodedRoom = try encodedSegment(roomId, field: "roomId")
-        let dto: RoomEnvelopeDTO = try await apiClient.post(
-            baseURL: profile.baseURL,
-            path: "/api/bots/rooms/\(encodedRoom)/messages",
-            body: SendRoomMessageRequestDTO(
-                content: content,
-                turnSeq: turnSeq,
-                toBotId: targetBotId,
-                attachments: attachments,
-                sendMode: sendMode?.rawValue,
-                resume: resume ? true : nil,
-                deepDrill: deepDrill,
-                replyTarget: replyTarget
-            ),
-            bearerToken: token
+        let request = SendRoomMessageRequestDTO(
+            content: content, roomSendScope: context.scope, turnSeq: turnSeq, toBotId: targetBotId,
+            attachments: attachments, sendMode: sendMode?.rawValue, resume: resume ? true : nil,
+            deepDrill: deepDrill, replyTarget: replyTarget
         )
-        return SurfaceMapper.room(dto.room)
+        return try await deliverRoomMessage(context, request: request)
+    }
+
+    public func deliverRoomMessage(
+        _ context: RoomDeliveryContext,
+        request: SendRoomMessageRequestDTO? = nil,
+        retry: PendingRoomDelivery? = nil
+    ) async throws -> RoomSummary {
+        let key = try await deliveryKey(context)
+        let encodedRoom = try encodedSegment(context.roomId, field: "roomId")
+        guard request?.roomSendScope == context.scope || (request == nil && retry != nil) else {
+            throw DomainError.invalidInput("이 대화방에서 보낼 수 없는 요청이에요.")
+        }
+        return try await RoomOutbox.shared.deliver(key, request: request, retry: retry) { [self] body in
+            let (profile, token) = try await profileStore.roomCredentials()
+            let active = try RoomDeliveryKey(profile: profile, token: token, roomId: context.roomId, scope: context.scope)
+            guard active.context == context else { throw DomainError.noActiveProfile }
+            guard profile.scope != .readonly else {
+                throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화에 메시지를 보낼 수 없습니다.")
+            }
+            let dto: RoomEnvelopeDTO = try await apiClient.postEncoded(
+                baseURL: profile.baseURL, path: "/api/bots/rooms/\(encodedRoom)/messages",
+                data: body, bearerToken: token
+            )
+            guard dto.room.roomId == context.roomId else { throw DomainError.invalidInput("다른 방의 응답이에요.") }
+            return SurfaceMapper.room(dto.room)
+        }
     }
 
     public func stopRoom(roomId: String) async throws -> RoomSummary {

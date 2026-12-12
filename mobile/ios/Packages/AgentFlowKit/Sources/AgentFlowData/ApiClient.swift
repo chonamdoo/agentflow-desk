@@ -68,7 +68,12 @@ public final class AgentFlowAPIClient: Sendable {
         body: Body,
         bearerToken: String? = nil
     ) async throws -> Response {
-        let data = try encoder.encode(body)
+        try await postEncoded(baseURL: baseURL, path: path, data: encoder.encode(body), bearerToken: bearerToken)
+    }
+
+    func postEncoded<Response: Decodable & Sendable>(
+        baseURL: URL, path: String, data: Data, bearerToken: String?
+    ) async throws -> Response {
         let request = try buildRequest(
             baseURL: baseURL,
             path: path,

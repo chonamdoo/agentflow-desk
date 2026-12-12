@@ -1,7 +1,33 @@
 import Foundation
 
+public struct RoomDeliveryContext: Sendable, Equatable {
+    public let roomId: String
+    public let scope: String
+    public let slot: String
+
+    public init(roomId: String, scope: String, slot: String) {
+        self.roomId = roomId
+        self.scope = scope
+        self.slot = slot
+    }
+}
+
+public struct PendingRoomDelivery: Sendable, Equatable {
+    public let id: String
+    public let damaged: Bool
+
+    public init(id: String, damaged: Bool) {
+        self.id = id
+        self.damaged = damaged
+    }
+}
+
 public struct RoomDetailState: Sendable, Equatable {
     public var roomId: String?
+    public var delivery: RoomDeliveryContext?
+    fileprivate var draftOwners: [String: RoomDeliveryContext] = [:]
+    public var pending: PendingRoomDelivery?
+    public var canStartDelivery: Bool { delivery != nil && pending == nil && !isSending }
     public var room: RoomSummary?
     public var composerText: String
     public var attachments: [ChatAttachmentDraft]
@@ -123,6 +149,7 @@ public struct RoomDetailState: Sendable, Equatable {
 }
 
 public enum RoomDetailIntent: Sendable, Equatable {
+    case resetForConnectionChange
     case open(roomId: String)
     case refresh
     case loaded(RoomSummary)
@@ -138,6 +165,11 @@ public enum RoomDetailIntent: Sendable, Equatable {
     case selectSendMode(RoomSendMode)
     case selectReplyTarget(RoomReplyTarget)
     case toggleDeepDrill
+    case deliveryLoaded(roomId: String, context: RoomDeliveryContext?, pending: PendingRoomDelivery?)
+    case deliveryDeferred(RoomDeliveryContext, PendingRoomDelivery, message: String)
+    case retryDelivery(PendingRoomDelivery)
+    case discardDelivery(PendingRoomDelivery)
+    case deliveryDiscarded(RoomDeliveryContext, PendingRoomDelivery)
     case sendMessage(now: Date)
     case resumeRoom(prompt: String?, now: Date)
     case messageSent(RoomSummary, roomId: String? = nil)
@@ -179,8 +211,11 @@ public enum RoomDetailEffect: Sendable, Equatable {
         sendMode: RoomSendMode? = nil,
         resume: Bool = false,
         deepDrill: Bool? = nil,
-        replyTarget: RoomReplyTarget? = nil
+        replyTarget: RoomReplyTarget? = nil,
+        delivery: RoomDeliveryContext? = nil
     )
+    case retryDelivery(RoomDeliveryContext, PendingRoomDelivery)
+    case discardDelivery(RoomDeliveryContext, PendingRoomDelivery)
     case postStop(roomId: String)
     case postStopBot(roomId: String, botId: String)
     case postCommitCard(
@@ -202,6 +237,8 @@ public struct RoomDetailReducer: MviReducer {
     ) -> ReduceResult<RoomDetailState, RoomDetailEffect> {
         var next = state
         switch intent {
+        case .resetForConnectionChange:
+            return ReduceResult(state: RoomDetailState())
         case .open(let roomId):
             let previousRoomId = next.roomId
             let switchingRoom = previousRoomId != roomId
@@ -217,6 +254,8 @@ public struct RoomDetailReducer: MviReducer {
                 }
                 let restored = next.draftsByRoomId[roomId] ?? RoomComposerDraft()
                 next.room = nil
+                next.delivery = nil
+                next.pending = nil
                 next.composerText = restored.composerText
                 next.attachments = restored.attachments
                 next.replyTarget = restored.replyTarget
@@ -463,8 +502,58 @@ public struct RoomDetailReducer: MviReducer {
             next.deepDrill.toggle()
             return ReduceResult(state: next)
 
+        case .deliveryLoaded(let roomId, let context, let pending):
+            guard roomId == next.roomId else { return ReduceResult(state: next) }
+            if let previous = next.draftOwners[roomId], previous != context {
+                next.composerText = ""
+                next.attachments = []
+                next.replyTarget = .auto
+                next.draftsByRoomId.removeValue(forKey: roomId)
+            }
+            next.draftOwners[roomId] = context
+            next.delivery = context
+            if !next.isSending { next.pending = pending }
+            if context == nil {
+                next.errorMessage = "전송 정보를 확인할 수 없어요. 서버 버전과 연결을 확인해 주세요."
+            }
+            return ReduceResult(state: next)
+
+        case .retryDelivery(let record), .discardDelivery(let record):
+            guard let context = next.delivery, context.roomId == next.roomId,
+                  next.pending == record, !next.isSending else { return ReduceResult(state: next) }
+            let effect: RoomDetailEffect
+            if case .retryDelivery = intent {
+                guard !record.damaged else { return ReduceResult(state: next) }
+                effect = .retryDelivery(context, record)
+            } else {
+                effect = .discardDelivery(context, record)
+            }
+            next.isSending = true
+            next.errorMessage = nil
+            next.sendingRoomIds.insert(context.roomId)
+            return ReduceResult(state: next, effects: [effect])
+
+        case .deliveryDeferred(let context, let record, let message):
+            next.sendingRoomIds.remove(context.roomId)
+            next.inFlightSendDraftsByRoomId.removeValue(forKey: context.roomId)
+            guard next.roomId == context.roomId else { return ReduceResult(state: next) }
+            next.isSending = false
+            next.sendingAttachmentCount = 0
+            next.delivery = context
+            next.pending = record
+            next.errorMessage = message
+            next.awaitingReplySince = nil
+            return ReduceResult(state: next)
+
+        case .deliveryDiscarded(let context, let record):
+            next.sendingRoomIds.remove(context.roomId)
+            guard next.roomId == context.roomId else { return ReduceResult(state: next) }
+            next.isSending = false
+            if next.pending == record { next.pending = nil }
+            return ReduceResult(state: next, effects: [.fetchRoom(roomId: context.roomId)])
+
         case .sendMessage(let now), .resumeRoom(_, let now):
-            guard let roomId = next.roomId, let room = next.room, room.id == roomId,
+            guard next.pending == nil, let roomId = next.roomId, let room = next.room, room.id == roomId,
                   !next.isSending, !next.sendingRoomIds.contains(roomId) else {
                 return ReduceResult(state: next)
             }
@@ -518,7 +607,8 @@ public struct RoomDetailReducer: MviReducer {
                         sendMode: room.isActive ? next.selectedSendMode : nil,
                         resume: resume,
                         deepDrill: useDraft && next.deepDrill ? true : nil,
-                        replyTarget: useDraft && next.replyTarget != .auto ? next.replyTarget : nil
+                        replyTarget: useDraft && next.replyTarget != .auto ? next.replyTarget : nil,
+                        delivery: next.delivery
                     )
                 ]
             )
@@ -531,6 +621,7 @@ public struct RoomDetailReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.isSending = false
+            next.pending = nil
             next.sendingAttachmentCount = 0
             let mergedRoom = Self.mergeIncomingRoom(
                 updatedRoom,

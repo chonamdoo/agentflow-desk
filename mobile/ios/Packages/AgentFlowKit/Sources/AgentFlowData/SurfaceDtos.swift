@@ -493,6 +493,7 @@ public struct RoomOwnerCardDTO: Decodable, Sendable {
 public struct RoomsResponseDTO: Decodable, Sendable {
     public struct Room: Decodable, Sendable {
         public let roomId: String
+        public let roomSendScope: String?
         public let name: String
         public let mode: String
         public let coordinatorBotId: String?
@@ -524,6 +525,7 @@ public struct RoomsResponseDTO: Decodable, Sendable {
 
         private enum CodingKeys: String, CodingKey {
             case roomId
+            case roomSendScope
             case name
             case title
             case mode
@@ -558,6 +560,7 @@ public struct RoomsResponseDTO: Decodable, Sendable {
         public init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             self.roomId = try container.decode(String.self, forKey: .roomId)
+            self.roomSendScope = try container.decodeIfPresent(String.self, forKey: .roomSendScope)
             self.name = try container.decodeIfPresent(String.self, forKey: .name)
                 ?? container.decodeIfPresent(String.self, forKey: .title)
                 ?? self.roomId
@@ -723,6 +726,8 @@ public struct RoomReplyTargetDTO: Encodable, Sendable, Equatable {
 }
 
 public struct SendRoomMessageRequestDTO: Encodable, Sendable {
+    public let clientMessageId = UUID().uuidString
+    public let roomSendScope: String
     public let content: String
     public let turnSeq: Int?
     public let toBotId: String?
@@ -734,6 +739,7 @@ public struct SendRoomMessageRequestDTO: Encodable, Sendable {
 
     public init(
         content: String,
+        roomSendScope: String,
         turnSeq: Int? = nil,
         toBotId: String? = nil,
         attachments: [ChatAttachmentDraft] = [],
@@ -743,6 +749,7 @@ public struct SendRoomMessageRequestDTO: Encodable, Sendable {
         replyTarget: RoomReplyTarget? = nil
     ) {
         self.content = content
+        self.roomSendScope = roomSendScope
         self.turnSeq = turnSeq
         self.toBotId = toBotId
         self.attachments = attachments.isEmpty ? nil : attachments.map(ChatAttachmentUploadDTO.init)

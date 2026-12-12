@@ -470,7 +470,7 @@ public struct RoomDetailView: View {
                             )
                             .accessibilityIdentifier("room-halt-reason-banner")
 
-                            if room.canResume && !hasActiveHaltedCard && canMutate {
+                            if room.canResume && !hasActiveHaltedCard && canMutate && state.canStartDelivery {
                                 Button {
                                     guard !state.isSending else { return }
                                     store.send(.resumeRoom(prompt: nil, now: Date()))
@@ -1013,7 +1013,7 @@ public struct RoomDetailView: View {
             } else {
                 switch card.kind {
                 case .haltedLoop, .haltedBudget:
-                    if room.canResume {
+                    if room.canResume && store.state.canStartDelivery {
                         Button {
                             guard !store.state.isSending else { return }
                             store.send(.resumeRoom(prompt: nil, now: Date()))
@@ -1242,7 +1242,8 @@ public struct RoomDetailView: View {
         let suggestionList = activeQuery.map {
             RoomMentionParser.matchingCandidates(for: $0, candidates: candidates)
         } ?? candidates
-        let canCompose = canMutate && (room?.canSendMessage == true || room?.canResume == true)
+        let canCompose = canMutate && store.state.delivery != nil && store.state.pending == nil
+            && (room?.canSendMessage == true || room?.canResume == true)
         let hasPendingAskOwner = room?.pendingAskOwnerCard(at: Date()) != nil
         let isRoomRunning = room?.isActive == true
         let canSendNow = canCompose
@@ -1251,6 +1252,22 @@ public struct RoomDetailView: View {
             && (!store.state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.state.attachments.isEmpty)
 
         VStack(spacing: 0) {
+            if let record = store.state.pending {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    Text(record.damaged ? "보류 기록이 손상됐어요. 대화 내역을 확인한 뒤 기록을 지워 주세요." : "전송 결과를 확인하지 못했어요. 다시 보내도 한 번만 실행돼요.")
+                        .font(.footnote)
+                    HStack {
+                        if !record.damaged && canMutate {
+                            Button("같은 요청 다시 보내기") { store.send(.retryDelivery(record)) }
+                                .accessibilityIdentifier("room-send-retry")
+                        }
+                        Button("기록 지우기", role: .destructive) { store.send(.discardDelivery(record)) }
+                            .accessibilityIdentifier("room-send-discard")
+                    }
+                    .disabled(store.state.isSending)
+                }
+                .padding(.horizontal, AgentFlowSpace.u4)
+            }
             if isRoomRunning && canCompose {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -1415,9 +1432,11 @@ public struct RoomDetailView: View {
             return "확인이 필요한 질문에 답변하세요…"
         }
         if isRunning {
-            return sendMode == .steer
-                ? "진행 중인 대화에 방향 추가 또는 @봇 호출"
-                : "멈추고 새 지시 보내기 또는 @봇 호출"
+            switch sendMode {
+            case .steer: return "진행 중인 대화에 방향 추가 또는 @봇 호출"
+            case .stopAndSend: return "멈추고 새 지시 보내기 또는 @봇 호출"
+            case .queue: return "현재 작업이 끝나면 보낼 메시지 입력"
+            }
         }
         return isCompleted ? "후속 메시지 입력 또는 @봇 호출" : "그룹에 메시지 보내기, @로 봇 멘션"
     }

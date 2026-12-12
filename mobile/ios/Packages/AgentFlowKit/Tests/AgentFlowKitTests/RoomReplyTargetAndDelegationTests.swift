@@ -138,8 +138,9 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
     func testRoomReplyTargetPayloadEncodingForBotAllAndAuto() throws {
         let encoder = JSONEncoder()
 
+        let scope = String(repeating: "b", count: 64)
         let botDTO = SendRoomMessageRequestDTO(
-            content: "설계 검토 부탁",
+            content: "설계 검토 부탁", roomSendScope: scope,
             replyTarget: .bot(botId: "bot-arch", displayName: "설계 봇")
         )
         let botJson = try XCTUnwrap(
@@ -149,7 +150,7 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         XCTAssertEqual(botReplyTarget["mode"] as? String, "bot")
         XCTAssertEqual(botReplyTarget["botId"] as? String, "bot-arch")
 
-        let allDTO = SendRoomMessageRequestDTO(content: "모두 의견 주세요", replyTarget: .all)
+        let allDTO = SendRoomMessageRequestDTO(content: "모두 의견 주세요", roomSendScope: scope, replyTarget: .all)
         let allJson = try XCTUnwrap(
             try JSONSerialization.jsonObject(with: encoder.encode(allDTO)) as? [String: Any]
         )
@@ -157,14 +158,14 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         XCTAssertEqual(allReplyTarget["mode"] as? String, "all")
         XCTAssertNil(allReplyTarget["botId"])
 
-        let autoDTO = SendRoomMessageRequestDTO(content: "자동 라우팅", replyTarget: .auto)
+        let autoDTO = SendRoomMessageRequestDTO(content: "자동 라우팅", roomSendScope: scope, replyTarget: .auto)
         let autoJson = try XCTUnwrap(
             try JSONSerialization.jsonObject(with: encoder.encode(autoDTO)) as? [String: Any]
         )
         XCTAssertNil(autoJson["replyTarget"])
 
         let blankBotDTO = SendRoomMessageRequestDTO(
-            content: "빈 대상",
+            content: "빈 대상", roomSendScope: scope,
             replyTarget: .bot(botId: "   ", displayName: "빈 봇")
         )
         let blankJson = try XCTUnwrap(
@@ -173,12 +174,70 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         XCTAssertNil(blankJson["replyTarget"])
     }
 
+    func testRoomReplayPreservesRequestAfterRestartAndRejectedRetry() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let profile = RemoteHostProfile(id: "p", label: "P", baseURL: try XCTUnwrap(URL(string: "https://room.invalid")), scope: .standard)
+        let scope = String(repeating: "a", count: 64)
+        let key = try RoomDeliveryKey(profile: profile, token: "first", roomId: "r", scope: scope)
+        let other = try RoomDeliveryKey(profile: profile, token: "second", roomId: "r", scope: scope)
+        let attachment = ChatAttachmentDraft(name: "note", mimeType: "text/plain", dataBase64: "YWJj", sizeBytes: 3)
+        for mode in RoomSendMode.allCases {
+            let request = SendRoomMessageRequestDTO(
+                content: "pending-secret", roomSendScope: scope, turnSeq: 18, attachments: [attachment],
+                sendMode: mode.rawValue, deepDrill: true, replyTarget: .bot(botId: "editor", displayName: "E")
+            )
+            let saved = PendingRoomDelivery(id: request.clientMessageId, damaged: false)
+            let first = RoomOutbox(directory: folder)
+            let (stream, sink) = AsyncStream<Data>.makeStream()
+            do {
+                _ = try await first.deliver(key, request: request, retry: nil) { data in
+                    sink.yield(data)
+                    throw URLError(.networkConnectionLost)
+                }
+                XCTFail("Expected response loss")
+            } catch let failure as RoomDeliveryDeferred {
+                XCTAssertEqual(failure.record, saved)
+            }
+            sink.finish()
+            var iterator = stream.makeAsyncIterator()
+            let sent = await iterator.next()
+            let bytes = try XCTUnwrap(sent)
+            let encrypted = try Data(contentsOf: folder.appending(path: key.context.slot))
+            XCTAssertNil(encrypted.range(of: Data(request.content.utf8)))
+            let restart = RoomOutbox(directory: folder)
+            let foreign = try await restart.pending(other)
+            XCTAssertNil(foreign)
+            do {
+                _ = try await restart.deliver(key, request: nil, retry: saved) { data in
+                    XCTAssertEqual(data, bytes)
+                    throw DomainError.unauthorized
+                }
+                XCTFail("Expected rejection")
+            } catch let failure as RoomDeliveryDeferred {
+                XCTAssertEqual(failure.record, saved)
+            }
+            let pending = try await restart.pending(key)
+            XCTAssertEqual(pending, saved)
+            _ = try await restart.deliver(key, request: nil, retry: saved) { data in
+                XCTAssertEqual(data, bytes)
+                return RoomSummary(id: "r", name: "R", mode: "coordinator", state: "COMPLETED", memberCount: 2, maxHops: 4)
+            }
+            let empty = try await restart.pending(key)
+            XCTAssertNil(empty)
+        }
+    }
+
     func testRepositorySendsReplyTargetPayloadAcrossBotAllAndAuto() async throws {
         let repo = try await makeRepo(scope: .standard)
         var capturedBodies: [[String: Any]] = []
 
         RoomReplyMockURLProtocol.configure { request in
             let url = try XCTUnwrap(request.url)
+            if request.httpMethod == "GET" {
+                let json = #"{"roomId":"room-1","roomSendScope":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","maxHops":6}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
             let body = try XCTUnwrap(
                 try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any]
             )
@@ -231,6 +290,8 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         XCTAssertNil(secondTarget["botId"])
 
         XCTAssertNil(capturedBodies[2]["replyTarget"])
+        XCTAssertEqual(Set(capturedBodies.compactMap { $0["clientMessageId"] as? String }).count, 3)
+        XCTAssertTrue(capturedBodies.allSatisfy { $0["roomSendScope"] as? String == String(repeating: "b", count: 64) })
     }
 
     func testDecodesWorkspaceLabelDurationMsDelegatedAfRunIdAndBotWriteMode() throws {
@@ -527,7 +588,7 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
             reducer: RoomDetailReducer()
         ) { effect, dispatch in
             Task {
-                if case .postMessage(let roomId, let content, let turnSeq, let targetBotId, let attachments, let sendMode, let resume, let deepDrill, let replyTarget) = effect {
+                if case .postMessage(let roomId, let content, let turnSeq, let targetBotId, let attachments, let sendMode, let resume, let deepDrill, let replyTarget, _) = effect {
                     do {
                         let updated = try await repo.sendRoomMessage(
                             roomId: roomId,
@@ -910,6 +971,37 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         state = reducer.reduce(state: state, intent: .updateComposer("")).state
         state = reducer.reduce(state: state, intent: .selectReplyTarget(.auto)).state
         XCTAssertNil(state.draftsByRoomId["room-1"])
+    }
+
+    func testReturningDuringDeliveryDoesNotResurrectPendingOrMixScopes() {
+        let reducer = RoomDetailReducer()
+        let a = RoomSummary(id: "a", name: "A", mode: "coordinator", state: "IDLE", memberCount: 2, maxHops: 6)
+        let slot = RoomDeliveryContext(roomId: a.id, scope: "first", slot: "1")
+        let pending = PendingRoomDelivery(id: "record", damaged: false)
+        var state = RoomDetailState()
+        func apply(_ intent: RoomDetailIntent) {
+            state = reducer.reduce(state: state, intent: intent).state
+        }
+        apply(.open(roomId: a.id))
+        apply(.loaded(a))
+        apply(.deliveryLoaded(roomId: a.id, context: slot, pending: nil))
+        apply(.updateComposer("first"))
+        apply(.sendMessage(now: Date(timeIntervalSince1970: 0)))
+        apply(.open(roomId: "b"))
+        apply(.open(roomId: a.id))
+        apply(.loaded(a))
+        apply(.deliveryLoaded(roomId: a.id, context: slot, pending: pending))
+        XCTAssertFalse(state.canStartDelivery)
+        XCTAssertNil(state.pending)
+        apply(.messageSent(a, roomId: a.id))
+        XCTAssertTrue(state.canStartDelivery)
+        apply(.updateComposer("private"))
+        apply(.open(roomId: "b"))
+        apply(.open(roomId: a.id))
+        apply(.loaded(a))
+        apply(.deliveryLoaded(roomId: a.id, context: .init(roomId: a.id, scope: "second", slot: "2"), pending: nil))
+        XCTAssertEqual(state.composerText, "")
+        XCTAssertTrue(state.canStartDelivery)
     }
 
     func testStaleRoomGuardsAndPerRoomInFlightTrackingPreventCrossContamination() {

@@ -213,6 +213,9 @@ public struct RootView: View {
         .onChange(of: stores.connection.state.activeProfile?.scope) { _, _ in
             stores.syncSessionScope()
         }
+        .onChange(of: stores.connection.state.activeProfile) { _, _ in
+            stores.resetRoomConnection()
+        }
         .onChange(of: stores.connection.state.activeProfile?.id) { _, nextProfileId in
             stores.projects.send(.loaded([]))
             if nextProfileId != nil { stores.projects.send(.load) }
