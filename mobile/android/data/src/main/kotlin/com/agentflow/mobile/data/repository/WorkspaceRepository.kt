@@ -8,7 +8,9 @@ import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.ImageEngine
+import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.TranscriptHit
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
@@ -28,6 +30,7 @@ class WorkspaceRepository @Inject constructor(
     private val profiles: HostConnectionRepository,
     private val registry: ActiveHostRegistry,
     private val api: WorkspaceApi,
+    private val sessionExpiry: SessionExpiry,
 ) : Workspace {
     private class Rejected(message: String) : Exception(message)
 
@@ -36,11 +39,17 @@ class WorkspaceRepository @Inject constructor(
         if (endpoint == null || endpoint.baseUrl != host.baseUrl || profiles.activeProfile.value != host) {
             return Result.failure(Rejected("연결을 확인하고 다시 시도하세요."))
         }
+        if (sessionExpiry.isExpired(host)) return Result.failure(UnauthorizedSessionException())
         if (write && !MobileScope.isMobileOwner(host.scope)) return Result.failure(Rejected("읽기 전용 연결입니다."))
         return try {
             val result = call(endpoint.binding)
             if (registry.snapshot() !== endpoint || profiles.activeProfile.value != host) throw Rejected("연결된 기기가 바뀌었습니다.")
             Result.success(result)
+        } catch (error: UnauthorizedSessionException) {
+            if (registry.snapshot() === endpoint && profiles.activeProfile.value == host) {
+                sessionExpiry.expire(host)
+            }
+            Result.failure(error)
         } catch (error: Rejected) {
             Result.failure(error)
         } catch (_: SerializationException) {
@@ -53,8 +62,8 @@ class WorkspaceRepository @Inject constructor(
     private fun <T> Response<T>.value(): T {
         if (isSuccessful) return body() ?: throw Rejected("서버에서 결과를 받지 못했습니다.")
         errorBody()?.close()
+        if (code() == 401) throw UnauthorizedSessionException()
         throw Rejected(when (code()) {
-            401 -> "연결이 만료됐습니다. 기기를 다시 연결하세요."
             403 -> "이 기기에는 권한이 없습니다."
             404, 409 -> "항목이 바뀌었습니다. 목록을 새로 고치세요."
             else -> "요청을 처리하지 못했습니다 (HTTP ${code()})."
@@ -140,6 +149,7 @@ class WorkspaceRepository @Inject constructor(
                 val settings = api.usageSettings(binding).value()["settings"] as? JsonObject
                 val budgets = settings?.get("budgets") as? JsonArray ?: throw Rejected("예산 목록을 확인할 수 없습니다.")
                 val patch = dailyAlertPatch(budgets, change.limit)
+                if (sessionExpiry.isExpired(host)) throw UnauthorizedSessionException()
                 api.updateSettings(binding, patch).value()
                 DAILY_ALERT
             }

@@ -108,6 +108,7 @@ import com.agentflow.mobile.domain.mvi.BotHistoryRequestBinding
 import com.agentflow.mobile.domain.mvi.filterMessagesForConversation
 import com.agentflow.mobile.domain.mvi.resolveBotHistoryTarget
 import kotlinx.serialization.json.JsonObject
+import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import kotlinx.coroutines.isActive
 import com.agentflow.mobile.domain.mvi.BotLiveReducer
@@ -153,6 +154,7 @@ import kotlinx.coroutines.launch
 class HomeViewModel internal constructor(
     private val loadHomeDashboard: LoadHomeDashboardUseCase,
     private val hostRepository: HostConnectionRepository,
+    private val sessionExpiry: SessionExpiry,
     private val onSnapshotAlerts: (DeskSnapshot) -> Unit,
     private val onClearAlerts: () -> Unit,
     private val onSyncPush: suspend () -> Unit,
@@ -163,6 +165,7 @@ class HomeViewModel internal constructor(
     constructor(
         loadHomeDashboard: LoadHomeDashboardUseCase,
         hostRepository: HostConnectionRepository,
+        sessionExpiry: SessionExpiry,
         notifier: OngoingStatusNotifier,
         approvalNotifier: ApprovalNotifier,
         devicePrefs: DevicePrefs,
@@ -170,6 +173,7 @@ class HomeViewModel internal constructor(
     ) : this(
         loadHomeDashboard = loadHomeDashboard,
         hostRepository = hostRepository,
+        sessionExpiry = sessionExpiry,
         onSnapshotAlerts = { snapshot ->
             val prefs = devicePrefs.state.value
             val quiet = prefs.isQuietNow(LocalTime.now())
@@ -189,7 +193,6 @@ class HomeViewModel internal constructor(
     val effects: Flow<HomeUiEffect> = effectChannel.receiveAsFlow()
 
     private val isForeground = MutableStateFlow(true)
-    private val authHalted = MutableStateFlow(false)
     private var pollJob: Job? = null
     private var lastSyncedHost: HostProfile? = null
 
@@ -199,22 +202,12 @@ class HomeViewModel internal constructor(
                 hostRepository.activeProfile,
                 hostRepository.vpnState,
                 isForeground,
-                authHalted,
-            ) { host, vpn, foreground, halted ->
-                PollingInputs(host, vpn, foreground, halted)
+                sessionExpiry.epochs,
+            ) { host, vpn, foreground, epochs ->
+                PollingInputs(host, vpn, foreground, host != null && epochs[host.id] == host.pairedAtEpochMs)
             }.collect { (host, vpn, foreground, halted) ->
                 val hostChanged = host != lastSyncedHost
-                if (hostChanged) {
-                    lastSyncedHost = host
-                    if (authHalted.value) {
-                        authHalted.value = false
-                        dispatch(HomeUiIntent.HostChanged(host, vpn))
-                        if (host != null) {
-                            viewModelScope.launch { onSyncPush() }
-                        }
-                        return@collect
-                    }
-                }
+                lastSyncedHost = host
                 dispatch(HomeUiIntent.HostChanged(host, vpn))
                 pollJob?.cancel()
                 pollJob = null
@@ -228,16 +221,21 @@ class HomeViewModel internal constructor(
                     onClearAlerts()
                     return@collect
                 }
+                if (halted) {
+                    if (!mutableState.value.authExpired) {
+                        onClearAlerts()
+                        dispatch(HomeUiIntent.LoadFailed(UnauthorizedSessionException().message.orEmpty(), authExpired = true))
+                    }
+                    return@collect
+                }
                 if (hostChanged) {
                     viewModelScope.launch { onSyncPush() }
                 }
-                if (!foreground || halted) {
-                    return@collect
-                }
+                if (!foreground) return@collect
                 pollJob = viewModelScope.launch {
-                    while (isActive && !authHalted.value) {
+                    while (isActive) {
                         refreshNow()
-                        if (authHalted.value) break
+                        if (sessionExpiry.isExpired(host)) break
                         delay(pollIntervalMs)
                     }
                 }
@@ -250,6 +248,7 @@ class HomeViewModel internal constructor(
     }
 
     fun dispatch(intent: HomeUiIntent) {
+        if (intent == HomeUiIntent.Refresh && mutableState.value.authExpired) return
         val reduction = HomeReducer.reduce(mutableState.value, intent)
         mutableState.value = reduction.state
         reduction.effects.forEach { effectChannel.trySend(it) }
@@ -266,10 +265,6 @@ class HomeViewModel internal constructor(
     }
 
     fun refresh() {
-        if (authHalted.value) {
-            authHalted.value = false
-            return
-        }
         viewModelScope.launch { refreshNow() }
     }
 
@@ -277,10 +272,16 @@ class HomeViewModel internal constructor(
 
     private suspend fun refreshNow() {
         val host = hostRepository.activeProfile.value ?: return
+        if (sessionExpiry.isExpired(host)) return
         val generation = ++refreshGeneration
         mutableState.value = HomeReducer.reduce(mutableState.value, HomeUiIntent.Refresh).state
         val result = loadHomeDashboard()
-        if (generation != refreshGeneration || host != hostRepository.activeProfile.value || host != mutableState.value.activeHost) return
+        if (host != hostRepository.activeProfile.value || host != mutableState.value.activeHost) return
+        if (result.exceptionOrNull() is UnauthorizedSessionException) {
+            sessionExpiry.expire(host)
+            return
+        }
+        if (generation != refreshGeneration || sessionExpiry.isExpired(host)) return
         result.onSuccess { snapshot ->
                 mutableState.value = HomeReducer.reduce(
                     mutableState.value,
@@ -289,20 +290,7 @@ class HomeViewModel internal constructor(
                 onSnapshotAlerts(snapshot)
             }
             .onFailure { error ->
-                val isUnauthorized = error is UnauthorizedSessionException
-                if (isUnauthorized) {
-                    authHalted.value = true
-                    pollJob?.cancel()
-                    pollJob = null
-                    onClearAlerts()
-                }
-                mutableState.value = HomeReducer.reduce(
-                    mutableState.value,
-                    HomeUiIntent.LoadFailed(
-                        message = error.message ?: "상태를 불러오지 못했습니다",
-                        authExpired = isUnauthorized,
-                    ),
-                ).state
+                dispatch(HomeUiIntent.LoadFailed(error.message ?: "상태를 불러오지 못했습니다"))
             }
     }
 

@@ -575,6 +575,7 @@ fun AgentFlowAppShell(
                     } else {
                         androidx.compose.foundation.layout.Column {
                             TextButton(::pop) { Text("뒤로") }
+                            if (homeState.authExpired) homeState.errorMessage?.let { Text(it) }
                             if (!realtimeConnected) TextButton({ push(AppDestination.Pairing) }) { Text("기기 연결") }
                             else TextButton(homeViewModel::refresh) { Text("목록 새로 고침") }
                         }
