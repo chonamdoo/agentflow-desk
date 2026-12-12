@@ -6,7 +6,16 @@ import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery
 import { startE2eServer } from "./support/server";
 
 for (const width of [390, 1440]) {
-  for (const mode of ["steer", "queue", "stop_and_send", "stop"]) {
+  for (const mode of [
+    "steer",
+    "queue",
+    "stop_and_send",
+    "stop",
+    "resume-budget",
+    "resume-loop",
+    "resume-race",
+    "estopped",
+  ]) {
     test(`room ${mode} at ${width}px delivers each owner request once`, async ({ page }, info) => {
       let marker = "";
       const server = await startE2eServer({
@@ -80,6 +89,89 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
         });
         await page.setViewportSize({ width, height: 900 });
         await page.goto(server.launchUrl);
+        if (mode.startsWith("resume") || mode === "estopped") {
+          const state =
+            mode === "estopped" ? "ESTOPPED" : mode === "resume-budget" ? "HALTED_BUDGET" : "HALTED_LOOP";
+          const halted = await api(`${room}/halt`, { state });
+          expect(halted.state).toBe(state);
+          await page.goto(`${server.url}/bots?room=check-send`);
+          const input = page.getByTestId("room-composer-input");
+          const resume = page.getByRole("button", { name: "재개하고 보내기" });
+          const path = `/${room}/messages`;
+          const posts: unknown[] = [];
+          page.on("request", (req) => {
+            if (req.method() === "POST" && req.url().endsWith(path)) posts.push(req.postDataJSON());
+          });
+          await input.fill("보존할 초안");
+          await input.press("Enter");
+          await expect(input).toHaveValue("보존할 초안");
+          expect((await api(room)).messages).toEqual([]);
+          expect(existsSync(marker)).toBe(false);
+          expect(posts).toEqual([]);
+          if (mode === "estopped") {
+            await expect(resume).toHaveCount(0);
+            await expect(page.getByTestId("room-composer-submit-btn")).toBeDisabled();
+            return;
+          }
+          await page.getByTestId("room-reply-target-pill").click();
+          await page.getByTestId("room-reply-option-bot-beta-bot").click();
+          await page.getByTestId("room-file-input").setInputFiles({
+            name: "resume.txt",
+            mimeType: "text/plain",
+            buffer: Buffer.from("resume bytes"),
+          });
+          await expect(page.getByText("resume.txt", { exact: true })).toBeVisible();
+          const race = mode === "resume-race";
+          if (race) {
+            await page.route(`**${path}`, async (route) => {
+              if (route.request().method() === "POST") {
+                await api(`${room}/messages`, {
+                  content: "다른 기기",
+                  resume: true,
+                  turnSeq: halted.turnSeq,
+                  replyTarget: { mode: "bot", botId: members[0] },
+                });
+                await expect.poll(() => existsSync(marker)).toBe(true);
+              }
+              await route.continue();
+            });
+          }
+          await resume.scrollIntoViewIfNeeded();
+          const bounds = await resume.boundingBox();
+          expect(bounds?.x).toBeGreaterThanOrEqual(0);
+          expect((bounds?.x ?? 0) + (bounds?.width ?? 0)).toBeLessThanOrEqual(width);
+          await page.screenshot({ path: info.outputPath("resume.png") });
+          const pending = page.waitForResponse(
+            (r) => r.request().method() === "POST" && r.url().endsWith(path),
+          );
+          await resume.click();
+          const response = await pending;
+          expect(response.status()).toBe(race ? 409 : 200);
+          expect(posts).toMatchObject([
+            {
+              content: "보존할 초안",
+              resume: true,
+              turnSeq: halted.turnSeq,
+              replyTarget: { mode: "bot", botId: members[1] },
+              attachments: [{ name: "resume.txt" }],
+            },
+          ]);
+          if (race) {
+            expect((await response.json()).error.code).toBe("turn_seq_conflict");
+            await expect(page.getByText("resume.txt", { exact: true })).toBeVisible();
+          }
+          writeFileSync(`${marker}.release`, "ok");
+          await expect.poll(async () => (await api(room)).state).toBe("COMPLETED");
+          await expect(page.getByTestId("room-thread-view")).toContainText("ALPHA_DONE");
+          await expect(input).toHaveValue(race ? "보존할 초안" : "");
+          expect((await api(room)).messages).toMatchObject([
+            { content: race ? "다른 기기" : "보존할 초안\n\n[첨부: resume.txt]" },
+            { senderBotId: race ? members[0] : members[1] },
+          ]);
+          expect(posts).toHaveLength(1);
+          expect(readFileSync(marker, "utf8")).toBe("A");
+          return;
+        }
         await api(`${room}/messages`, {
           content: "첫 번째 요청",
           replyTarget: { mode: "bot", botId: members[0] },

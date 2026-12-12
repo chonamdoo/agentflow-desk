@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
@@ -146,6 +146,35 @@ describe("Web Group Room wire contract parity", () => {
       }),
     ).toBe("새 브랜치 작업 준비됨");
   });
+
+  it.each(["ARCHIVED", "HALTED_LOOP", "HALTED_BUDGET"])(
+    "does not send from a closed or unversioned %s snapshot",
+    (state) => {
+      const onSendRoomMessage = vi.fn();
+      render(
+        <ClientProvider client={createMockClient()}>
+          <BotWorkspace
+            bots={SAMPLE_BOTS}
+            rooms={[{ roomId: "r", name: "대화", memberCount: 2, activeChainStatus: "idle", state }]}
+            needsYouCards={[]}
+            studios={[]}
+            afProjects={[]}
+            selectedRoomId="r"
+            onDispatchTicket={vi.fn()}
+            onSendRoomMessage={onSendRoomMessage}
+          />
+        </ClientProvider>,
+      );
+      const input = screen.getByTestId("room-composer-input");
+      fireEvent.change(input, { target: { value: "보관할 초안" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      fireEvent.submit(screen.getByTestId("room-composer-form"));
+      expect(onSendRoomMessage).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("room-composer-resume-btn")).toBeNull();
+      expect((screen.getByTestId("room-composer-submit-btn") as HTMLButtonElement).disabled).toBe(true);
+      expect((input as HTMLTextAreaElement).value).toBe("보관할 초안");
+    },
+  );
 
   it("renders halted room with token budget and read-only ownerCards from Rust snapshot", () => {
     const rooms: BotRoomSummary[] = [

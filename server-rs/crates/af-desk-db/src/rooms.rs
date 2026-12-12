@@ -3257,7 +3257,7 @@ impl DeskDb {
                 if !start_new_round {
                     ensure_room_mutable(&room.state)?;
                 }
-                if !steer_in_flight {
+                if !steer_in_flight || resume_flag {
                     verify_turn_seq_cas(body, room.turn_seq)?;
                 }
                 let members = load_room_members(tx, room_id)?;
@@ -4552,6 +4552,26 @@ mod tests {
         );
         let cards_after_resume = resumed["ownerCards"].as_array().expect("cards");
         assert_eq!(cards_after_resume[0]["status"], "committed");
+        let stale_resume = db.send_p4_room_message(
+            "room-budget-1",
+            &json!({
+                "content": "other device",
+                "resume": true,
+                "turnSeq": halted_budget.room["turnSeq"],
+                "sendMode": "steer"
+            }),
+        );
+        assert!(matches!(
+            stale_resume,
+            Err(DbError::Conflict {
+                code: "turn_seq_conflict",
+                ..
+            })
+        ));
+        assert_eq!(
+            db.get_p4_room("room-budget-1").unwrap()["messages"],
+            resumed["messages"]
+        );
 
         let stale_chain_halt = db.halt_p4_room(
             "room-budget-1",

@@ -120,6 +120,7 @@ export interface PostBotRoomMessagePayload {
   readonly content: string;
   readonly replyTarget?: RoomReplyTarget;
   readonly sendMode?: "steer" | "stop_and_send" | "queue";
+  readonly resume?: boolean;
   readonly turnSeq?: number;
   readonly attachments?: readonly Attachment[];
 }
@@ -1698,6 +1699,7 @@ export async function postBotRoomMessage(
           content: payload.content,
           ...(payload.replyTarget ? { replyTarget: payload.replyTarget } : {}),
           sendMode: payload.sendMode ?? "steer",
+          ...(payload.resume ? { resume: true } : {}),
           ...(payload.turnSeq !== undefined ? { turnSeq: payload.turnSeq } : {}),
           ...(payload.attachments && payload.attachments.length > 0
             ? { attachments: payload.attachments }

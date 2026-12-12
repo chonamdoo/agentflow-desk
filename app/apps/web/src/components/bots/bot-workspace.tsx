@@ -446,6 +446,14 @@ export function isHaltedRoom(room: Pick<BotRoomSummary, "activeChainStatus" | "s
   );
 }
 
+function roomComposerMode(room: BotRoomSummary): "send" | "resume" | "blocked" {
+  const state = room.state?.trim().toUpperCase();
+  if (state === "HALTED_BUDGET" || state === "HALTED_LOOP") {
+    return room.turnSeq === undefined ? "blocked" : "resume";
+  }
+  return state === "ARCHIVED" || isHaltedRoom(room) ? "blocked" : "send";
+}
+
 export function mapRoomStatusToFsm(status: BotRoomChainStatus, state?: string): RoomState {
   const normalizedState = state?.trim().toUpperCase() ?? "";
   if (normalizedState === "HALTED_BUDGET") return "HALTED_BUDGET";
@@ -1631,8 +1639,10 @@ export function BotWorkspace({
 
   const handleSendRoomMessage = async (
     room: BotRoomSummary,
-    sendMode: PostBotRoomMessagePayload["sendMode"] = "steer",
+    action: PostBotRoomMessagePayload["sendMode"] | "resume" = "steer",
   ) => {
+    const resume = action === "resume";
+    if (roomComposerMode(room) !== (resume ? "resume" : "send")) return;
     const roomId = room.roomId;
     const rawText = roomPromptByRoomId[roomId] ?? "";
     const trimmed = rawText.trim();
@@ -1659,8 +1669,9 @@ export function BotWorkspace({
       const send = onSendRoomMessage ?? postBotRoomMessage;
       const result = await send(roomId, {
         content: trimmed,
-        sendMode,
-        ...(sendMode !== "steer" ? { turnSeq: room.turnSeq } : {}),
+        sendMode: resume ? "steer" : action,
+        ...(resume ? { resume: true } : {}),
+        ...(action !== "steer" ? { turnSeq: room.turnSeq } : {}),
         ...(replyTarget ? { replyTarget } : {}),
         ...(inputAttachments ? { attachments: inputAttachments } : {}),
       });
@@ -1672,12 +1683,13 @@ export function BotWorkspace({
         ) {
           setRoomReplyTargetByRoomId((prev) => ({ ...prev, [roomId]: null }));
         }
+        if (resume && result.code === "turn_seq_conflict") onRefreshRoom?.(roomId);
         setRoomSendErrorByRoomId((prev) => ({ ...prev, [roomId]: result.error }));
         toast.error(result.error);
         return;
       }
       if (result.queued) toast.success("대기열에 추가했어요.");
-      else if (sendMode === "stop_and_send" && result.message)
+      else if (action === "stop_and_send" && result.message)
         toast.success("이전 답변을 중단하고 새 요청을 보냈어요.");
       setRoomPromptByRoomId((prev) => ({ ...prev, [roomId]: "" }));
       if (currentAttachments.length > 0) {
@@ -3517,6 +3529,7 @@ export function BotWorkspace({
           ? (() => {
               const activeRoomMeta = resolveRoomChainMeta(activeRoom);
               const activeRoomHalted = isHaltedRoom(activeRoom);
+              const composerMode = roomComposerMode(activeRoom);
               const activeRoomBudgetHalted = isBudgetHaltedRoom(activeRoom);
               const effectiveTokenBudget =
                 activeRoom.activeChainTokenBudget ?? activeRoom.chainTokenBudget ?? 0;
@@ -3586,7 +3599,8 @@ export function BotWorkspace({
               );
               const phase = mapRoomStatusToFsm(activeRoom.activeChainStatus, activeRoom.state);
               const responding =
-                phase === "TURN_ACTIVE" || phase === "ROUTING" || hasActiveRoomWorkingItem;
+                composerMode === "send" &&
+                (phase === "TURN_ACTIVE" || phase === "ROUTING" || hasActiveRoomWorkingItem);
               const disableIntervention =
                 estopActive || activeRoomSendBusy || activeRoom.turnSeq === undefined;
               const activeRoomStopHandler = onStopRoom
@@ -3702,8 +3716,8 @@ export function BotWorkspace({
                         </span>
                       </p>
                       <p className="mt-1 text-foreground/80">
-                        {activeRoomBudgetHalted
-                          ? "체인 토큰 예산 한도에 도달해 그룹 대화가 멈췄습니다. 데스크톱 또는 모바일에서 확인 후 이어갈 수 있습니다."
+                        {composerMode === "resume"
+                          ? "내용을 확인하고 ‘재개하고 보내기’를 눌러 대화를 이어가세요."
                           : "그룹 대화가 멈췄습니다."}
                       </p>
                     </div>
@@ -4160,12 +4174,27 @@ export function BotWorkspace({
                           >
                             <Square className="size-3 fill-current" />
                           </button>
+                        ) : composerMode === "resume" ? (
+                          <button
+                            type="button"
+                            data-testid="room-composer-resume-btn"
+                            onClick={() => void handleSendRoomMessage(activeRoom, "resume")}
+                            disabled={
+                              estopActive ||
+                              activeRoomSendBusy ||
+                              (!activeRoomPrompt.trim() && activeRoomAttachments.length === 0)
+                            }
+                            className="ds-press shrink-0 rounded-full bg-[var(--action,var(--foreground))] px-3 py-2 text-xs font-medium text-[var(--action-ink,var(--background))] disabled:opacity-40"
+                          >
+                            재개하고 보내기
+                          </button>
                         ) : (
                           <button
                             type="submit"
                             data-testid="room-composer-submit-btn"
                             aria-label={activeRoomSendBusy ? "전송 중..." : "보내기"}
                             disabled={
+                              composerMode !== "send" ||
                               estopActive ||
                               activeRoomSendBusy ||
                               (!activeRoomPrompt.trim() && activeRoomAttachments.length === 0)
