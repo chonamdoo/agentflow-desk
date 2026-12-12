@@ -547,6 +547,7 @@ dialog{width:min(470px,96vw);max-height:94dvh;padding:25px;border-radius:22px;bo
 #view .bar .danger:before{background:var(--bad)}
 #view .shell .status{padding:0 16px;min-height:30px}
 #view .shell .status span:first-child:before{content:"";display:inline-block;width:7px;height:7px;background:var(--good);border-radius:50%;margin-right:7px}
+#view .shell .workspace.offline .bar .device:before,#view .shell .workspace.offline .status span:first-child:before{background:var(--bad)}
 .face{display:inline-flex;position:relative;align-items:center;justify-content:center;flex:none;color:var(--day)}
 .dark .face{color:var(--night)}
 #view .face svg,#view .face img{display:block;height:100%;width:100%;max-height:none;object-fit:cover}
@@ -2202,11 +2203,16 @@ function pathWire(){
   const log=host.querySelector('.path-history')
   log.scrollTop=log.scrollHeight
  }
+ const device=host.querySelector('.bar .device')
+ const status=host.querySelector('.status span')
+ const connection=pathOnline?'연결됨':'오프라인'
+ host.classList.toggle('offline',!pathOnline)
+ if(status){status.textContent=connection;status.setAttribute('role','status');status.setAttribute('aria-label',connection)}
+ if(device){
+  device.setAttribute('aria-label','Studio Mac '+connection+(pathOnline?'':' · 다시 연결'))
+  if(!pathOnline){device.textContent=connection;device.dataset.path='restore';device.removeAttribute('aria-haspopup')}
+ }
  if(!pathOnline){
-  const device=host.querySelector('.device')
-  if(device){device.textContent='오프라인';device.dataset.path='restore';device.setAttribute('aria-label','다시 연결')}
-  const status=host.querySelector('.status span')
-  if(status)status.textContent='오프라인'
   const submit=host.querySelector('[data-do=submit]')
   if(submit)submit.textContent='연결 필요'
  }
