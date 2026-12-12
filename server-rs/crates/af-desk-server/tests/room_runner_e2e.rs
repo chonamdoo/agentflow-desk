@@ -144,6 +144,25 @@ impl Fixture {
         path: &str,
         body: Value,
     ) -> (StatusCode, Value) {
+        let response = self.response(token, method, path, body).await;
+        let status = response.status();
+        let raw = response
+            .into_body()
+            .collect()
+            .await
+            .expect("read response")
+            .to_bytes();
+        let value = serde_json::from_slice(&raw).expect("JSON response");
+        (status, value)
+    }
+
+    async fn response(
+        &self,
+        token: &str,
+        method: Method,
+        path: &str,
+        body: Value,
+    ) -> hyper::Response<hyper::body::Incoming> {
         let port = self.server.port();
         let socket = TcpStream::connect(("127.0.0.1", port))
             .await
@@ -165,16 +184,7 @@ impl Fixture {
             .header("authorization", format!("Bearer {token}"))
             .body(Full::new(payload))
             .expect("request");
-        let response = sender.send_request(request).await.expect("HTTP response");
-        let status = response.status();
-        let raw = response
-            .into_body()
-            .collect()
-            .await
-            .expect("read response")
-            .to_bytes();
-        let value = serde_json::from_slice(&raw).expect("JSON response");
-        (status, value)
+        sender.send_request(request).await.expect("HTTP response")
     }
 
     async fn ws(&self) -> TestSocket {
@@ -725,6 +735,77 @@ async fn two_bot_sequential_relay_shared_history_wire_schema_and_ws_events() {
 }
 
 #[tokio::test]
+async fn room_retry_separates_paired_sessions_even_with_the_same_grant() {
+    let fixture = Fixture::start().await;
+    let (status, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({"roomId":"pair-retry"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let mut scopes = Vec::new();
+    let mut ids = Vec::new();
+    for device in ["ios-one", "ios-two"] {
+        let (status, issued) = fixture
+            .request(
+                Method::POST,
+                "/api/network/mobile-pair",
+                json!({"allowLoopback":true,"scope":"mobile:standard"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, session) = fixture.request(Method::POST, "/api/auth/pair/exchange", json!({
+            "code":issued["code"],"env":issued["environmentId"],"deviceId":device,"deviceName":device,"platform":"ios"
+        })).await;
+        assert_eq!(status, StatusCode::OK);
+        let token = session["sessionToken"].as_str().unwrap();
+        let (status, room) = fixture
+            .request_as(
+                token,
+                Method::GET,
+                "/api/bots/rooms/pair-retry",
+                Value::Null,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let scope = room["roomSendScope"].as_str().unwrap().to_owned();
+        let path = "/api/bots/rooms/pair-retry/messages";
+        if let Some(previous) = scopes.first() {
+            assert_ne!(&scope, previous);
+            let (status, err) = fixture
+                .request_as(
+                    token,
+                    Method::POST,
+                    path,
+                    json!({"content":"stale","roomSendScope":previous,"clientMessageId":"old"}),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(err["error"]["code"], "room_sender_changed");
+        }
+        scopes.push(scope);
+        let body = json!({"content":"hello","clientMessageId":"same"});
+        let (status, sent) = fixture
+            .request_as(token, Method::POST, path, body.clone())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{sent}");
+        let (_, retry) = fixture.request_as(token, Method::POST, path, body).await;
+        assert_eq!(retry["duplicate"], true);
+        assert_eq!(retry["message"]["messageId"], sent["message"]["messageId"]);
+        ids.push(sent["message"]["messageId"].as_str().unwrap().to_owned());
+    }
+    assert_ne!(ids[0], ids[1]);
+    let (_, room) = fixture
+        .request(Method::GET, "/api/bots/rooms/pair-retry", Value::Null)
+        .await;
+    assert_eq!(room["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(fixture.call_count(), 0);
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn room_retry_binds_recipient_bytes_and_queue_across_restart() {
     let fixture = Fixture::start().await;
     fixture.create_two_bots().await;
@@ -736,7 +817,7 @@ async fn room_retry_binds_recipient_bytes_and_queue_across_restart() {
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{room}");
-    let url = "/api/rooms/retry/messages";
+    let url = "/api/bots/rooms/retry/messages";
     let mut first = json!({"clientMessageId":"first","content":"QUEUE_FILES_GATE first",
         "replyTarget":{"mode":"bot","botId":"bot-a"}});
     let ((s1, a), (s2, b)) = tokio::join!(
@@ -803,8 +884,14 @@ async fn room_retry_binds_recipient_bytes_and_queue_across_restart() {
     assert_eq!(replay["message"]["messageId"], a["message"]["messageId"]);
     assert_eq!(fixture.call_count(), 2);
     first["clientMessageId"] = json!("new");
+    let lost = fixture
+        .response(TOKEN, Method::POST, url, first.clone())
+        .await;
+    assert_eq!(lost.status(), StatusCode::OK);
+    drop(lost);
     let (status, fresh) = fixture.request(Method::POST, url, first).await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(fresh["duplicate"], true);
     assert_ne!(fresh["message"]["messageId"], a["message"]["messageId"]);
     let done = fixture.wait_for_room_state("retry", "COMPLETED").await;
     assert_eq!(done["messages"].as_array().unwrap().len(), 6);

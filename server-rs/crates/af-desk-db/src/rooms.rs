@@ -424,12 +424,12 @@ impl RoomSendKey {
         out["queued"] = Value::Bool(receipt.queue.is_some());
         out["message"] = receipt
             .message
-            .and_then(|id| {
+            .map(|id| {
                 out["messages"]
-                    .as_array()?
-                    .iter()
-                    .find(|msg| msg["messageId"] == id)
+                    .as_array()
+                    .and_then(|items| items.iter().find(|msg| msg["messageId"] == id))
                     .cloned()
+                    .unwrap_or_else(|| json!({"messageId":id}))
             })
             .unwrap_or(Value::Null);
         if let Some(id) = receipt.queue {
@@ -3250,6 +3250,12 @@ impl DeskDb {
         key: Option<&RoomSendKey>,
         publish: Option<&mut dyn FnMut(&Connection) -> Result<Vec<String>, DbError>>,
     ) -> Result<Value, DbError> {
+        if key.is_none() && body.get("clientMessageId").is_some_and(|id| !id.is_null()) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_client_message_id",
+                message: "A keyed room request requires its authenticated sender".to_owned(),
+            });
+        }
         let send_mode = match body.get("sendMode") {
             None | Some(Value::Null) => RoomSendMode::Default,
             Some(Value::String(raw)) => match raw.trim() {

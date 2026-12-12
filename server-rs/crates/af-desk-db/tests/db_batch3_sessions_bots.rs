@@ -825,6 +825,47 @@ fn block_flag_writes(db: &DeskDb) {
 }
 
 #[test]
+fn room_send_committed_before_runner_shutdown_keeps_receipt_and_reports_interruption() {
+    let db = room_grant_active_room_db();
+    db.create_or_upsert_p4_room(&json!({"roomId":"restart","memberBotIds":["bot-a"]}))
+        .unwrap();
+    let mut body = json!({"content":"one request","clientMessageId":"interrupted"});
+    assert!(matches!(
+        db.send_p4_room_message("restart", &body),
+        Err(DbError::InvalidInput {
+            code: "invalid_client_message_id",
+            ..
+        })
+    ));
+    let key = af_desk_db::rooms::RoomSendKey::from_request("owner", &mut body)
+        .unwrap()
+        .unwrap();
+    let send = || {
+        db.send_p4_room_request(
+            "restart",
+            &body,
+            &room_grant_flags("owner"),
+            Some(&key),
+            None,
+        )
+        .unwrap()
+    };
+    let first = send();
+    assert_eq!(first["state"], "TURN_ACTIVE");
+    db.reconcile_orphaned_rooms_on_boot().unwrap();
+    let replay = send();
+    assert_eq!(replay["state"], "IDLE");
+    assert_eq!(replay["duplicate"], true);
+    assert_eq!(
+        replay["message"]["messageId"],
+        first["message"]["messageId"]
+    );
+    assert_eq!(replay["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(replay["messages"][1]["status"], "failed");
+    assert_eq!(db.reconcile_orphaned_rooms_on_boot().unwrap().0, 0);
+}
+
+#[test]
 fn room_send_receipts_separate_authenticated_actors_and_rooms() {
     let db = room_grant_active_room_db();
     db.create_or_upsert_p4_room(&json!({"roomId":"r2"}))

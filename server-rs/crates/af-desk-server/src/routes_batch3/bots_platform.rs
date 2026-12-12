@@ -2319,6 +2319,33 @@ async fn handle_room_delegate_af(
     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
 }
 
+struct RoomSender {
+    principal: String,
+    scope: String,
+}
+
+fn room_sender(ctx: &Batch3Context<'_>, room: &str) -> Option<RoomSender> {
+    let session = if crate::routes_batch2::is_valid_mobile_scope(ctx.actor)
+        || ctx.actor == "desktop:attach"
+    {
+        let verified = ctx.b2.verify_cds_token(ctx.bearer_token?)?;
+        if verified.scope != ctx.actor {
+            return None;
+        }
+        Some(verified.session_id)
+    } else {
+        None
+    };
+    let binding = serde_json::to_vec(&("room-send-v1", ctx.actor, session, room)).ok()?;
+    Some(RoomSender {
+        principal: af_desk_db::write::sha256_lower_hex(&binding),
+        scope: crate::routes_batch3::channels_ops::hmac_sha256_lower_hex(
+            ctx.install_token.as_bytes(),
+            &binding,
+        ),
+    })
+}
+
 async fn handle_rooms_route(
     method: &Method,
     sub: &str,
@@ -2451,6 +2478,9 @@ async fn handle_rooms_route(
                 let res = run_db(ctx.db, move |db| db.get_p4_room(&rid)).await;
                 Some(match res {
                     Ok(mut v) => {
+                        if let Some(sender) = room_sender(ctx, rest) {
+                            v["roomSendScope"] = Value::String(sender.scope);
+                        }
                         attach_room_workspace_fields(&mut v, ctx.data_dir);
                         json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
                     }
@@ -2559,10 +2589,27 @@ async fn handle_rooms_route(
     match action {
         "messages" => {
             let mut body = body;
-            let key = match af_desk_db::rooms::RoomSendKey::from_request(ctx.actor, &mut body) {
-                Ok(key) => key,
-                Err(err) => return Some(db_error_response(err, &b1)),
+            let Some(sender) = room_sender(ctx, &room_id) else {
+                return Some(ctx.err(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "Room sender session expired",
+                ));
             };
+            if let Some(scope) = body.get("roomSendScope")
+                && scope.as_str() != Some(&sender.scope)
+            {
+                return Some(ctx.err(
+                    StatusCode::CONFLICT,
+                    "room_sender_changed",
+                    "Room sender changed",
+                ));
+            }
+            let key =
+                match af_desk_db::rooms::RoomSendKey::from_request(&sender.principal, &mut body) {
+                    Ok(key) => key,
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
             let key = if let Some(key) = key {
                 let rid = room_id.clone();
                 match run_db(ctx.db, move |db| {
@@ -2571,6 +2618,7 @@ async fn handle_rooms_route(
                 .await
                 {
                     Ok((Some(sent), _)) => {
+                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                         return Some(json_response_opts(
                             StatusCode::OK,
                             &sent,
@@ -2671,7 +2719,12 @@ async fn handle_rooms_route(
             let room_msg_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
             let runtime = room_runner_runtime(ctx);
             let owner_initiated = crate::triangulation::is_triangulation_owner_actor(ctx.actor);
-            let res = run_db(ctx.db, move |db| {
+            let persist = move |db: &af_desk_db::DeskDb| {
+                if let Some(key) = &key
+                    && let Some(sent) = db.replay_room_send(&rid_for_db, key)?
+                {
+                    return Ok(sent);
+                }
                 if should_spawn {
                     let room = db.get_p4_room(&rid_for_db)?;
                     let content = ["content", "body", "bodyText", "text"]
@@ -2742,13 +2795,18 @@ async fn handle_rooms_route(
                     }
                 }
                 Ok(v)
+            };
+            let db = Arc::clone(ctx.db);
+            let realtime = Arc::clone(ctx.realtime);
+            let res = tokio::spawn(async move {
+                let sent = run_db(&db, persist).await?;
+                sync_db_events_and_notify(&db, &realtime).await;
+                Ok(sent)
             })
-            .await;
+            .await
+            .unwrap_or_else(|err| Err(af_desk_db::DbError::Io(std::io::Error::other(err))));
             Some(match res {
-                Ok(v) => {
-                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-                    json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
-                }
+                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
                 Err(af_desk_db::DbError::Conflict { code, message })
                     if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
                 {
