@@ -12800,17 +12800,18 @@ impl DeskApp {
             modal.set_registry(snap_registry.clone(), cx);
             modal.set_providers(bot_picker_providers, cx);
         });
-        let af_start_picker_providers = state.snapshot.as_ref().map(|snap| {
-            model_picker::parse_picker_providers(&snap.runner.providers)
-                .into_iter()
-                .filter(|p| !self.is_provider_disabled(&p.id))
-                .collect()
-        });
+        let af_start_picker_providers = state
+            .snapshot
+            .as_ref()
+            .map(|snap| model_picker::parse_picker_providers(&snap.runner.providers));
+        let accounts = &self.provider_accounts_state;
         let af_start_wf_defaults = self.af_workflow_defaults.clone();
         self.af_start_modal.update(cx, |modal, cx| {
             modal.state.set_registry(snap_registry.clone());
             if let Some(providers) = af_start_picker_providers {
-                modal.state.set_picker_providers(providers);
+                modal
+                    .state
+                    .set_runner_catalog(providers, |id| accounts.is_provider_disabled(id));
             }
             modal.state.sync_workflow_defaults(af_start_wf_defaults);
             cx.notify();

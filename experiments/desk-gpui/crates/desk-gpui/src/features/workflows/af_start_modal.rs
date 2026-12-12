@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -131,6 +131,9 @@ pub struct AfStartModalState {
     pub project_name: String,
     pub default_provider: String,
     pub picker_providers: Vec<PickerProvider>,
+    picker_loaded: bool,
+    runner_providers: HashSet<String>,
+    host_only: HashSet<String>,
     pub workflow_defaults: HashMap<String, AfWorkflowModelDefault>,
     pub builtins: Vec<AfCompositionItem>,
     pub customs: Vec<AfCompositionItem>,
@@ -222,20 +225,54 @@ impl AfStartModalState {
         self.apply_workflow_default_for_selected();
     }
 
-    pub fn set_picker_providers(&mut self, providers: Vec<PickerProvider>) {
-        if self.picker_providers == providers {
-            return;
+    pub(crate) fn set_runner_catalog(
+        &mut self,
+        mut providers: Vec<PickerProvider>,
+        disabled: impl Fn(&str) -> bool,
+    ) {
+        for provider in &providers {
+            if !self.runner_providers.contains(&provider.id) {
+                self.runner_providers.insert(provider.id.clone());
+            }
+        }
+        providers.retain(|p| !disabled(&p.id));
+        if !self.picker_loaded && self.model_source == AfStartModelSource::ManualOverride {
+            self.runner_providers.insert(self.wire_provider());
+        }
+        self.host_only.retain(|id| {
+            supports_af_coding_delegation(&self.registry, id)
+                && !disabled(id)
+                && !self.runner_providers.contains(id)
+        });
+        for desc in self.registry.descriptors() {
+            if desc.enabled
+                && desc.capabilities.af_coding_delegation
+                && !disabled(&desc.id)
+                && !self.runner_providers.contains(&desc.id)
+                && !self.host_only.contains(&desc.id)
+            {
+                self.host_only.insert(desc.id.clone());
+            }
         }
         if self.model_source == AfStartModelSource::ManualOverride {
             let wire = self.wire_provider();
-            if self.picker_providers.iter().any(|p| p.id == wire)
-                && !providers.iter().any(|p| p.id == wire)
-            {
+            if !self.host_only.contains(&wire) && !providers.iter().any(|p| p.id == wire) {
                 self.needs_reselection = true;
             }
         }
+        self.set_picker_providers(providers);
+    }
+
+    pub fn set_picker_providers(&mut self, providers: Vec<PickerProvider>) {
+        if self.picker_loaded && self.picker_providers == providers {
+            return;
+        }
+        self.picker_loaded = true;
         self.picker_providers = providers;
         if self.model_source == AfStartModelSource::ManualOverride {
+            if !self.manual_provider_available() {
+                self.needs_reselection = true;
+            }
             self.reconcile_selected_model();
         } else {
             self.apply_workflow_default_for_selected();
@@ -341,14 +378,18 @@ impl AfStartModalState {
             }
         }
         for desc in self.registry.descriptors() {
-            if desc.enabled && desc.capabilities.af_coding_delegation {
+            if desc.enabled
+                && desc.capabilities.af_coding_delegation
+                && (!self.picker_loaded || self.host_only.contains(&desc.id))
+            {
                 let choice = AfStartProviderChoice::Provider(desc.id.clone());
                 if !choices.contains(&choice) {
                     choices.push(choice);
                 }
             }
         }
-        if let AfStartProviderChoice::Provider(ref active) = self.provider_choice
+        if !self.picker_loaded
+            && let AfStartProviderChoice::Provider(active) = &self.provider_choice
             && let Some(norm) = normalize_af_provider_id(&self.registry, active)
             && supports_af_coding_delegation(&self.registry, &norm)
         {
@@ -441,18 +482,25 @@ impl AfStartModalState {
         )
     }
 
+    fn manual_provider_available(&self) -> bool {
+        let wire = self.wire_provider();
+        supports_af_coding_delegation(&self.registry, &wire)
+            && (!self.picker_loaded
+                || self.host_only.contains(&wire)
+                || self.picker_providers.iter().any(|p| p.id == wire))
+    }
+
     pub fn select_provider(&mut self, choice: AfStartProviderChoice) {
         if self.provider_choice != choice {
             self.provider_choice = choice;
             self.selected_model = None;
             self.selected_effort = None;
         }
-        self.needs_reselection =
-            !supports_af_coding_delegation(&self.registry, &self.wire_provider())
-                || self
-                    .selected_model
-                    .as_deref()
-                    .is_some_and(|id| self.listed_model_id(id).is_none());
+        self.needs_reselection = !self.manual_provider_available()
+            || self
+                .selected_model
+                .as_deref()
+                .is_some_and(|id| self.listed_model_id(id).is_none());
         self.model_source = AfStartModelSource::ManualOverride;
     }
 
@@ -462,10 +510,22 @@ impl AfStartModalState {
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
             .map(str::to_string);
-        self.needs_reselection =
-            !supports_af_coding_delegation(&self.registry, &self.wire_provider());
-        self.selected_model = normalized;
-        self.reconcile_selected_model();
+        if !self.manual_provider_available() {
+            return;
+        }
+        self.selected_model = match normalized {
+            Some(id) => {
+                let Some(listed) = self.listed_model_id(&id) else {
+                    if self.selected_model.is_none() {
+                        self.needs_reselection = true;
+                    }
+                    return;
+                };
+                Some(listed)
+            }
+            None => None,
+        };
+        self.needs_reselection = false;
         self.model_source = AfStartModelSource::ManualOverride;
         if self.selected_model.is_none() {
             self.selected_effort = None;
@@ -605,7 +665,10 @@ impl AfStartModalState {
         } else {
             self.selected_selector.trim().to_string()
         };
-        if self.needs_reselection {
+        if self.needs_reselection
+            || (self.model_source == AfStartModelSource::ManualOverride
+                && !self.manual_provider_available())
+        {
             return Err(crate::model_picker::RESELECT_MODEL_KO.to_string());
         }
         let model = self
@@ -2366,6 +2429,16 @@ mod tests {
 
         state.select_model(Some("sonnet".to_string()));
         assert_eq!(state.selected_effort.as_deref(), Some("medium"));
+        let mut refreshed = state.picker_providers.clone();
+        refreshed[0].models.retain(|m| m.id != "opus");
+        state.set_picker_providers(refreshed);
+        state.select_model(Some("opus".into()));
+        assert_eq!(state.selected_model.as_deref(), Some("sonnet"));
+        assert_eq!(state.selected_effort.as_deref(), Some("medium"));
+        assert_eq!(
+            state.build_request().unwrap().model.as_deref(),
+            Some("sonnet")
+        );
 
         state.select_model(None);
         assert_eq!(state.selected_effort, None);
@@ -2388,6 +2461,41 @@ mod tests {
         assert_eq!(req_default.model, None);
         assert_eq!(req_default.effort, None);
         assert_eq!(req_default.managed, None);
+    }
+
+    #[test]
+    fn registry_only_host_is_not_a_fallback_for_a_removed_or_disabled_runner() {
+        let mut state = AfStartModalState::default();
+        state.set_registry(sample_af_start_registry(true));
+        state.reset_for_project("p".into(), "Demo".into(), "acme".into());
+        state.title_composer.replace_text_in_range(None, "검증");
+        state.set_runner_catalog(vec![], |_| false);
+        let choice = AfStartProviderChoice::Provider("acme".into());
+        state.select_provider(choice.clone());
+        assert_eq!(state.build_request().unwrap().provider, "acme");
+        state.set_runner_catalog(vec![], |id| id == "acme");
+        state.select_model(None);
+        assert!(state.build_request().is_err());
+        state.set_runner_catalog(vec![], |_| false);
+        assert!(state.build_request().is_err());
+        state.select_provider(choice.clone());
+        assert!(state.build_request().is_ok());
+        state.set_runner_catalog(
+            vec![PickerProvider {
+                id: "acme".into(),
+                display_name: "Acme CLI".into(),
+                models: vec![],
+                supports_effort: false,
+                discovery_status: None,
+                discovery_error: None,
+            }],
+            |_| false,
+        );
+        state.set_runner_catalog(vec![], |_| false);
+        assert!(!state.available_provider_choices().contains(&choice));
+        state.select_provider(choice);
+        state.select_model(None);
+        assert!(state.build_request().is_err());
     }
 
     #[test]
@@ -2657,10 +2765,23 @@ mod tests {
         let choices = state.available_provider_choices();
         assert!(choices.contains(&AfStartProviderChoice::Provider("claude".to_string())));
         assert!(choices.contains(&AfStartProviderChoice::Provider("codex".to_string())));
-        assert!(choices.contains(&AfStartProviderChoice::Provider("acme".to_string())));
+        assert!(!choices.contains(&AfStartProviderChoice::Provider("acme".to_string())));
         assert!(!choices.contains(&AfStartProviderChoice::Provider("agy".to_string())));
         assert!(!choices.contains(&AfStartProviderChoice::Provider("disabled_cli".to_string())));
 
+        state.select_provider(AfStartProviderChoice::Provider("acme".to_string()));
+        assert!(state.build_request().is_err());
+        let mut restored = state.picker_providers.clone();
+        restored.push(PickerProvider {
+            id: "acme".into(),
+            display_name: "Acme CLI".into(),
+            supports_effort: false,
+            discovery_status: None,
+            discovery_error: None,
+            models: vec![],
+        });
+        state.set_picker_providers(restored);
+        assert!(state.build_request().is_err());
         state.select_provider(AfStartProviderChoice::Provider("acme".to_string()));
         let original = state.registry.clone();
         state.set_registry(ProviderRegistry::default());
@@ -2957,11 +3078,29 @@ mod tests {
         let req = state.build_request().expect("discovered claude model");
         assert_eq!(req.model.as_deref(), Some("haiku"));
         assert_eq!(req.managed, Some(true));
+        let catalog = state.picker_providers.clone();
         state.set_picker_providers(Vec::new());
+        assert!(state.build_request().is_err());
+        state.select_model(None);
+        assert!(state.build_request().is_err());
+        state.set_picker_providers(catalog.clone());
         assert!(state.build_request().is_err());
         state.select_model(None);
         let req = state.build_request().expect("explicit host worker");
         assert_eq!((req.model, req.managed, req.effort), (None, None, None));
         assert_eq!(state.workflow_defaults["core-stage1"], saved_default);
+        let mut cold = AfStartModalState::default();
+        cold.set_registry(state.registry.clone());
+        cold.reset_for_project("p1".into(), "Demo".into(), "claude".into());
+        cold.title_composer.replace_text_in_range(None, "첫 조회");
+        cold.select_provider(AfStartProviderChoice::Provider("claude".into()));
+        assert!(cold.build_request().is_ok());
+        cold.set_picker_providers(Vec::new());
+        cold.select_model(None);
+        assert!(cold.build_request().is_err());
+        cold.set_picker_providers(catalog);
+        assert!(cold.build_request().is_err());
+        cold.select_model(None);
+        assert!(cold.build_request().is_ok());
     }
 }
