@@ -1338,12 +1338,55 @@ object DeskMappers {
         )
     }
 
+    private data class DraftFields(
+        val id: String,
+        val privateDraft: Boolean,
+        val contract: String?,
+        val reason: String?,
+        val owner: String?,
+        val count: Int?,
+        val status: String?,
+        val linked: String?,
+    ) {
+        fun fillMissing(other: DraftFields) = copy(
+            contract = contract ?: other.contract,
+            reason = reason ?: other.reason,
+            owner = owner ?: other.owner,
+            count = count ?: other.count,
+            status = status ?: other.status,
+            linked = linked ?: other.linked,
+        )
+
+        fun toRow() = IncidentDraftRow(
+            draftId = id,
+            contractId = contract.orEmpty(),
+            reasonCode = reason.orEmpty(),
+            ownerRepoLabel = when (owner) {
+                "core" -> "agentflow-core"
+                "desk" -> "agentflow-desk"
+                "both" -> "agentflow-core · desk"
+                else -> owner.orEmpty()
+            },
+            occurrenceCount = count,
+            statusLabel = when {
+                linked != null -> "이슈 연결"
+                status == "confirmed" -> "확인됨"
+                status == "investigating" -> "조사 중"
+                else -> "미분류"
+            },
+            linkedIssue = linked,
+            isPrivate = privateDraft,
+        )
+    }
+
     fun mapIncidents(dto: IncidentsOverviewDto): IncidentOverview {
-        val rows = linkedMapOf<String, IncidentDraftRow>()
+        val shared = linkedMapOf<String, DraftFields>()
+        val restricted = linkedMapOf<String, DraftFields>()
         fun add(entry: JsonElement, key: String? = null, privateDraft: Boolean = false) {
             require(entry is JsonObject)
-            val row = mapDraft(entry, key, privateDraft, rows)
-            rows[row.draftId] = row
+            val fields = draftFields(entry, key, privateDraft)
+            val rows = if (fields.privateDraft) restricted else shared
+            rows[fields.id] = rows[fields.id]?.fillMissing(fields) ?: fields
         }
         dto.privateDrafts.forEach { add(it, privateDraft = true) }
         when (val drafts = dto.drafts) {
@@ -1353,16 +1396,20 @@ object DeskMappers {
             else -> throw IllegalArgumentException("초안 목록 형식 오류")
         }
         dto.incidents?.forEach { add(it) }
-        val (privateDrafts, shareable) = rows.values.partition { it.isPrivate }
-        return IncidentOverview(shareable, privateDrafts, dto.unobserved.size, dto.envOnly.size, dto.publishSupported)
+        val privateDrafts = restricted.values.map { fields ->
+            val fallback = shared.remove(fields.id)
+            (if (fallback != null) fields.fillMissing(fallback) else fields).toRow()
+        }
+        return IncidentOverview(
+            shareable = shared.values.map { it.toRow() },
+            privateDrafts = privateDrafts,
+            unobservedCount = dto.unobserved.size,
+            envOnlyCount = dto.envOnly.size,
+            publishSupported = dto.publishSupported,
+        )
     }
 
-    private fun mapDraft(
-        record: JsonObject,
-        key: String?,
-        privateDraft: Boolean,
-        rows: Map<String, IncidentDraftRow>,
-    ): IncidentDraftRow {
+    private fun draftFields(record: JsonObject, key: String?, privateDraft: Boolean): DraftFields {
         fun JsonObject.value(name: String) = get(name)?.takeUnless { it is JsonNull }
         val data = record.value("data")
         require(data == null || data is JsonObject)
@@ -1394,37 +1441,21 @@ object DeskMappers {
         nested?.checkIdentity()
         val id = requireNotNull(identity)
         require(id.isNotBlank())
-        val previous = rows[id]
-        val owner = text("owner_repo", "ownerRepo").orEmpty()
-        val linked = previous?.linkedIssue ?: text("linked_issue", "linkedIssue")
-        val status = text("status")
         val count = record.value("unique_occurrence_count") ?: record.value("uniqueOccurrenceCount")
             ?: nested?.value("unique_occurrence_count") ?: nested?.value("uniqueOccurrenceCount")
         val occurrences = count?.let {
             require(it is JsonPrimitive && !it.isString)
             it.content.toInt().also { n -> require(n >= 0) }
         }
-        return IncidentDraftRow(
-            draftId = id,
-            contractId = previous?.contractId.orEmpty().ifBlank { text("contract_id", "contractId").orEmpty() },
-            reasonCode = previous?.reasonCode.orEmpty().ifBlank { text("reason_code", "reasonCode") ?: text("title") ?: text("summary").orEmpty() },
-            ownerRepoLabel = previous?.ownerRepoLabel.orEmpty().ifBlank {
-                when (owner) {
-                    "core" -> "agentflow-core"
-                    "desk" -> "agentflow-desk"
-                    "both" -> "agentflow-core · desk"
-                    else -> owner
-                }
-            },
-            occurrenceCount = previous?.occurrenceCount ?: occurrences,
-            statusLabel = when {
-                linked != null -> "이슈 연결"
-                status == "confirmed" -> "확인됨"
-                status == "investigating" -> "조사 중"
-                else -> previous?.statusLabel ?: "미분류"
-            },
-            linkedIssue = linked,
-            isPrivate = previous?.isPrivate == true || privateDraft || record.restricted() || nested?.restricted() == true,
+        return DraftFields(
+            id = id,
+            privateDraft = privateDraft || record.restricted() || nested?.restricted() == true,
+            contract = text("contract_id", "contractId"),
+            reason = text("reason_code", "reasonCode") ?: text("title") ?: text("summary"),
+            owner = text("owner_repo", "ownerRepo"),
+            count = occurrences,
+            status = text("status"),
+            linked = text("linked_issue", "linkedIssue"),
         )
     }
 

@@ -236,6 +236,27 @@ class DeskMappersTest {
     }
 
     @Test
+    fun explicitPrivateFieldsWinBeforePublicFallbackRegardlessOfProjectionOrder() {
+        val overview = incidents(
+            """{"privateDrafts":[{"id":"x","status":"confirmed","contract_id":"C26"}],
+                "drafts":{"x":{"status":"investigating","contract_id":"C01","title":"old","unique_occurrence_count":1},
+                          "y":{"owner_repo":"core","unique_occurrence_count":1,"status":"investigating"}},
+                "incidents":[{"id":"x","private":true,"reason_code":"E","unique_occurrence_count":3},
+                             {"id":"y","private":true,"owner_repo":"desk","unique_occurrence_count":5,"status":"confirmed"}]}""",
+        )
+        assertTrue(overview.shareable.isEmpty())
+        val x = overview.privateDrafts.single { it.draftId == "x" }
+        assertEquals("확인됨", x.statusLabel)
+        assertEquals("C26", x.contractId)
+        assertEquals("E", x.reasonCode)
+        assertEquals(3, x.occurrenceCount)
+        val y = overview.privateDrafts.single { it.draftId == "y" }
+        assertEquals("agentflow-desk", y.ownerRepoLabel)
+        assertEquals(5, y.occurrenceCount)
+        assertEquals("확인됨", y.statusLabel)
+    }
+
+    @Test
     fun nullDraftFieldsRemainUnknownAndConflictingIdentitiesFailClosed() {
         val row = incidents("""{"drafts":{"x":{"data":null,"unique_occurrence_count":null}}}""").shareable.single()
         assertNull(row.occurrenceCount)
