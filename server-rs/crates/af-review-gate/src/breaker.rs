@@ -404,7 +404,10 @@ pub fn snapshot_from_metrics_input(
     let mut shadow_large_followup_window = 0u64;
     let mut shadow_large_followup_fixes = 0u64;
     for unit in input.units.iter().filter(|u| {
-        u.shadow_observation && !u.non_reviewable_escape_e && u.outcome_resolved != Some(false)
+        u.shadow_observation
+            && u.would_be_auto
+            && !u.non_reviewable_escape_e
+            && u.outcome_resolved != Some(false)
     }) {
         let Some(diff_loc) = unit.diff_loc else {
             continue;
@@ -973,18 +976,6 @@ pub fn evaluate_snapshot_breaches(
             SizeStratum::Large,
             snapshot.large_followup_window,
             snapshot.large_followup_fixes,
-            &thresholds.large_followup,
-        ),
-        (
-            SizeStratum::Small,
-            snapshot.shadow_small_followup_window,
-            snapshot.shadow_small_followup_fixes,
-            &thresholds.small_followup,
-        ),
-        (
-            SizeStratum::Large,
-            snapshot.shadow_large_followup_window,
-            snapshot.shadow_large_followup_fixes,
             &thresholds.large_followup,
         ),
     ] {

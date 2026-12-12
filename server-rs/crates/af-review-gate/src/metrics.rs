@@ -156,6 +156,8 @@ pub struct UnitMetricsRecord {
     pub diff_loc: Option<usize>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub shadow_observation: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub would_be_auto: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome_resolved: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -198,6 +200,7 @@ impl Default for UnitMetricsRecord {
             findings: Vec::new(),
             diff_loc: None,
             shadow_observation: false,
+            would_be_auto: false,
             outcome_resolved: None,
             reviewer_pair_kind: None,
             same_provider_duplicate: false,

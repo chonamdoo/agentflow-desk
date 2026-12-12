@@ -187,6 +187,8 @@ fn shadow_record_pins_base_blob_evaluates_would_be_auto_aligns_loc_and_respects_
             "human:alice",
             "--reviewers",
             "claude:opus,codex:gpt",
+            "--gate-decision",
+            "accept",
         ])
         .env_remove("AFDESK_B_OFF")
         .env_remove("AF_B_OFF")
@@ -214,6 +216,38 @@ fn shadow_record_pins_base_blob_evaluates_would_be_auto_aligns_loc_and_respects_
     assert_eq!(rec_docs.reviewer_pair_kind, "cross_provider");
     assert!(!rec_docs.same_provider_duplicate);
     assert_eq!(rec_docs.recorded_at_epoch_sec, t0 + 30);
+
+    let default_decision_ledger = repo.0.join("default-decision.jsonl");
+    let out_docs_default = Command::new(bin_path())
+        .args([
+            "shadow-record",
+            "--repo-root",
+            repo.0.to_str().expect("repo str"),
+            "--base",
+            &base_sha,
+            "--head",
+            &docs_sha,
+            "--policy",
+            DEFAULT_POLICY_REL_PATH,
+            "--ledger",
+            default_decision_ledger
+                .to_str()
+                .expect("default ledger str"),
+            "--requested-by",
+            "human:alice",
+            "--reviewers",
+            "claude:opus,codex:gpt",
+        ])
+        .env_remove("AFDESK_B_OFF")
+        .env_remove("AF_B_OFF")
+        .output()
+        .expect("run shadow-record docs default gate decision");
+    assert!(out_docs_default.status.success());
+    let res_docs_default: ShadowRecordResult =
+        serde_json::from_slice(&out_docs_default.stdout).expect("parse default decision result");
+    let rec_docs_default = res_docs_default.record.expect("default decision record");
+    assert_eq!(rec_docs_default.eligibility, MergeEligibility::HumanOnly);
+    assert!(!rec_docs_default.would_be_auto);
 
     let out_small = Command::new(bin_path())
         .args([
@@ -577,7 +611,7 @@ fn shadow_link_excludes_unmatched_and_immature_and_feeds_nonzero_shadow_breaker_
     let base_sha = commit_file(
         &repo.0,
         DEFAULT_POLICY_REL_PATH,
-        r#"{"schema":1,"mode":"shadow"}"#,
+        r#"{"schema":1,"trusted_requesters":["human:alice"],"tier":{"docs_only_globs":["src/calc.rs","**/*.md"]},"mode":"shadow"}"#,
         "chore: shadow policy",
         t0,
     );
@@ -598,31 +632,49 @@ fn shadow_link_excludes_unmatched_and_immature_and_feeds_nonzero_shadow_breaker_
 
     let ledger_path = repo.0.join("ledger.jsonl");
 
-    for (base, head, revs) in [
-        (&base_sha, &buggy_sha, "claude:a,codex:b"),
-        (&buggy_sha, &clean_sha, "claude:a,anthropic:b"),
-    ] {
-        let out = Command::new(bin_path())
-            .args([
-                "shadow-record",
-                "--repo-root",
-                repo.0.to_str().expect("repo str"),
-                "--base",
-                base,
-                "--head",
-                head,
-                "--ledger",
-                ledger_path.to_str().expect("ledger str"),
-                "--reviewers",
-                revs,
-            ])
-            .env_remove("AFDESK_B_OFF")
-            .env_remove("AF_B_OFF")
-            .output()
-            .expect("record shadow commit");
-        assert!(out.status.success());
-    }
+    let out_buggy = Command::new(bin_path())
+        .args([
+            "shadow-record",
+            "--repo-root",
+            repo.0.to_str().expect("repo str"),
+            "--base",
+            &base_sha,
+            "--head",
+            &buggy_sha,
+            "--ledger",
+            ledger_path.to_str().expect("ledger str"),
+            "--requested-by",
+            "human:alice",
+            "--reviewers",
+            "claude:a,codex:b",
+            "--gate-decision",
+            "accept",
+        ])
+        .env_remove("AFDESK_B_OFF")
+        .env_remove("AF_B_OFF")
+        .output()
+        .expect("record shadow eligible commit");
+    assert!(out_buggy.status.success());
 
+    let out_clean = Command::new(bin_path())
+        .args([
+            "shadow-record",
+            "--repo-root",
+            repo.0.to_str().expect("repo str"),
+            "--base",
+            &buggy_sha,
+            "--head",
+            &clean_sha,
+            "--ledger",
+            ledger_path.to_str().expect("ledger str"),
+            "--reviewers",
+            "claude:a,anthropic:b",
+        ])
+        .env_remove("AFDESK_B_OFF")
+        .env_remove("AF_B_OFF")
+        .output()
+        .expect("record shadow human-only commit");
+    assert!(out_clean.status.success());
     let _fix_sha = commit_file(
         &repo.0,
         "src/calc.rs",
@@ -736,6 +788,7 @@ fn shadow_link_excludes_unmatched_and_immature_and_feeds_nonzero_shadow_breaker_
         .expect("buggy unit");
     assert!(buggy_unit.followup_fix_within_14d);
     assert!(buggy_unit.shadow_observation);
+    assert!(buggy_unit.would_be_auto);
     assert_eq!(buggy_unit.outcome_resolved, Some(true));
     assert!(buggy_unit.review_evaluated);
     assert_eq!(
@@ -753,6 +806,7 @@ fn shadow_link_excludes_unmatched_and_immature_and_feeds_nonzero_shadow_breaker_
         .expect("clean unit");
     assert!(!clean_unit.followup_fix_within_14d);
     assert!(clean_unit.shadow_observation);
+    assert!(!clean_unit.would_be_auto);
     assert_eq!(clean_unit.outcome_resolved, Some(true));
     assert!(clean_unit.review_evaluated);
     assert_eq!(
@@ -763,7 +817,6 @@ fn shadow_link_excludes_unmatched_and_immature_and_feeds_nonzero_shadow_breaker_
     assert_eq!(clean_unit.merged_at_epoch_sec, Some(t0 + 1_200));
     assert_eq!(clean_unit.diff_loc, Some(3));
     assert!(!clean_unit.auto_merged);
-
     let link_out2 = Command::new(bin_path())
         .args([
             "shadow-link",
@@ -798,66 +851,59 @@ fn shadow_link_excludes_unmatched_and_immature_and_feeds_nonzero_shadow_breaker_
     );
     assert_eq!(default_report.state, BreakerState::Closed);
     assert!(!default_report.stratified_b3_ready);
-    assert_eq!(default_report.shadow_small_stratum_b3.window_total, 2);
+    assert_eq!(default_report.shadow_small_stratum_b3.window_total, 1);
     assert_eq!(default_report.shadow_small_stratum_b3.fixes, 1);
     assert_eq!(
         default_report.shadow_small_stratum_b3.outcome,
         StratumB3Outcome::InsufficientSamples
     );
 
-    let unconfigured_min2 = BreakerThresholds {
+    let unconfigured_min1 = BreakerThresholds {
         small_followup: StratumFollowupThreshold {
             baseline_bps: None,
-            min_samples: 2,
+            min_samples: 1,
             delta_bps: 1_000,
         },
         ..BreakerThresholds::default()
     };
     let unconfigured_report = evaluate_breaker(
         &breaker_events,
-        &unconfigured_min2,
+        &unconfigured_min1,
         None,
         &BreakerGuards::default(),
     );
     assert_eq!(unconfigured_report.state, BreakerState::Closed);
-    assert_eq!(unconfigured_report.shadow_small_stratum_b3.window_total, 2);
+    assert_eq!(unconfigured_report.shadow_small_stratum_b3.window_total, 1);
     assert_eq!(
         unconfigured_report.shadow_small_stratum_b3.outcome,
         StratumB3Outcome::BaselineUnconfigured
     );
 
-    let configured_min2 = BreakerThresholds {
+    let configured_min1 = BreakerThresholds {
         small_followup: StratumFollowupThreshold {
             baseline_bps: Some(2_400),
-            min_samples: 2,
+            min_samples: 1,
             delta_bps: 1_000,
         },
         ..BreakerThresholds::default()
     };
-    let breached_report = evaluate_breaker(
+    let shadow_breached_report = evaluate_breaker(
         &breaker_events,
-        &configured_min2,
+        &configured_min1,
         None,
         &BreakerGuards::default(),
     );
-    assert_eq!(breached_report.state, BreakerState::Open);
-    assert_eq!(breached_report.shadow_small_stratum_b3.window_total, 2);
-    assert_eq!(breached_report.shadow_small_stratum_b3.fixes, 1);
+    assert_eq!(shadow_breached_report.state, BreakerState::Closed);
+    assert!(shadow_breached_report.causes.is_empty());
     assert_eq!(
-        breached_report.shadow_small_stratum_b3.outcome,
+        shadow_breached_report.shadow_small_stratum_b3.window_total,
+        1
+    );
+    assert_eq!(shadow_breached_report.shadow_small_stratum_b3.fixes, 1);
+    assert_eq!(
+        shadow_breached_report.shadow_small_stratum_b3.outcome,
         StratumB3Outcome::Breached
     );
-    assert_eq!(
-        breached_report.causes,
-        vec![BreakerCause::StratifiedFollowupFixRateExceeded {
-            stratum: SizeStratum::Small,
-            fixes: 1,
-            window_total: 2,
-            baseline_bps: 2_400,
-            max_delta_bps: 1_000,
-        }]
-    );
-
     let disabled_units = repo.0.join("disabled-units.jsonl");
     let link_off = Command::new(bin_path())
         .args([

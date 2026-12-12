@@ -21,7 +21,7 @@ use crate::git_io::{
 use crate::judge::{CoverageOutcome, CoverageTerminal, GateDecision, GateReport};
 use crate::manifest::{ManifestBuildInput, ReviewManifest, build_manifest};
 use crate::metrics::{MetricsInput, UnitMetricsRecord};
-use crate::policy::{DEFAULT_POLICY_REL_PATH, GateMode, GatePolicy};
+use crate::policy::{DEFAULT_POLICY_REL_PATH, GateMode};
 use crate::sha256_hex;
 use crate::submission::{Verdict, normalize_provider};
 use crate::tier::{RiskTier, classify_tier_with_policy_sha};
@@ -169,12 +169,7 @@ pub fn classify_reviewer_pair_kind(normalized_providers: &[String]) -> &'static 
     }
 }
 
-pub fn compute_diff_loc(
-    repo_root: &Path,
-    base_sha: &str,
-    head_sha: &str,
-    policy: &GatePolicy,
-) -> Result<usize, String> {
+pub fn compute_diff_loc(repo_root: &Path, base_sha: &str, head_sha: &str) -> Result<usize, String> {
     validate_git_ref(base_sha, "base_sha")?;
     validate_git_ref(head_sha, "head_sha")?;
     let out = run_git(
@@ -207,7 +202,7 @@ pub fn compute_diff_loc(
         let Some(path) = parts.next() else {
             continue;
         };
-        if is_excluded_path(path) || policy.matching_exclude_glob(path).is_some() {
+        if is_excluded_path(path) {
             continue;
         }
         let added = added_str.parse::<usize>().unwrap_or(0);
@@ -279,12 +274,7 @@ pub fn append_shadow_record_from_eligibility(
     reviewers: &[String],
     ledger_path: &Path,
 ) -> Result<ShadowEvalRecord, String> {
-    let diff_loc = compute_diff_loc(
-        repo_root,
-        &manifest.base_sha,
-        &manifest.head_sha,
-        &loaded_policy.policy,
-    )?;
+    let diff_loc = compute_diff_loc(repo_root, &manifest.base_sha, &manifest.head_sha)?;
     let size_stratum = SizeStratum::from_diff_loc(diff_loc).as_str().to_string();
     let (normalized_providers, same_provider_duplicate) = detect_same_provider_duplicate(reviewers);
     let reviewer_pair_kind = classify_reviewer_pair_kind(&normalized_providers).to_string();
@@ -348,7 +338,7 @@ pub fn record_shadow_eval(opts: &ShadowRecordOptions) -> Result<ShadowRecordResu
         &loaded_policy.policy,
         &loaded_policy.policy_sha256,
     );
-    let diff_loc = compute_diff_loc(&opts.repo_root, &base_sha, &head_sha, &loaded_policy.policy)?;
+    let diff_loc = compute_diff_loc(&opts.repo_root, &base_sha, &head_sha)?;
     let size_stratum = SizeStratum::from_diff_loc(diff_loc).as_str().to_string();
 
     let (normalized_providers, same_provider_duplicate) =
@@ -356,11 +346,7 @@ pub fn record_shadow_eval(opts: &ShadowRecordOptions) -> Result<ShadowRecordResu
     let reviewer_pair_kind = classify_reviewer_pair_kind(&normalized_providers).to_string();
     let review_evaluated = !opts.reviewers.is_empty() || opts.gate_decision.is_some();
 
-    let effective_decision = match opts.gate_decision {
-        Some(decision) => decision,
-        None if !opts.reviewers.is_empty() && !same_provider_duplicate => GateDecision::Accept,
-        None => GateDecision::NeedsHuman,
-    };
+    let effective_decision = opts.gate_decision.unwrap_or(GateDecision::NeedsHuman);
 
     let manifest_sha256 = manifest.canonical_sha256();
     let reviewable_paths: Vec<String> = manifest
@@ -575,7 +561,15 @@ pub fn link_shadow_ledger(opts: &ShadowLinkOptions) -> Result<ShadowLinkResult, 
         ..AttributeOptions::default()
     };
     let attr_report = attribute_repo(&opts.repo_root, &attr_opts)?;
-    let skipped_attribution_errors = attr_report.skipped_errors.len();
+    if !attr_report.skipped_errors.is_empty() {
+        return Err(format!(
+            "attribution encountered {} skipped error(s); refusing to overwrite {}: {}",
+            attr_report.skipped_errors.len(),
+            opts.out_units_path.display(),
+            attr_report.skipped_errors.join("; ")
+        ));
+    }
+    let skipped_attribution_errors = 0usize;
     let commits_by_sha: BTreeMap<&str, &AttributedCommit> = attr_report
         .commits
         .iter()
@@ -596,65 +590,63 @@ pub fn link_shadow_ledger(opts: &ShadowLinkOptions) -> Result<ShadowLinkResult, 
     let mut unmatched_records = 0usize;
     let mut pending_window_records = 0usize;
 
-    if skipped_attribution_errors == 0 {
-        for unit_id in dedup_order {
-            let Some(rec) = latest_by_unit_id.remove(&unit_id) else {
-                continue;
-            };
-            let Some(matched) = find_attributed_commit(
-                &opts.repo_root,
-                &attr_report.head_sha,
-                &rec.head_sha,
-                &commits_by_sha,
-            ) else {
-                unmatched_records += 1;
-                continue;
-            };
-            let age_secs = now_epoch_sec.saturating_sub(matched.timestamp);
-            if age_secs < window_secs {
-                pending_window_records += 1;
-                continue;
-            }
-            let followup_fix_within_14d = matched.followup_fix_within_window_upper_bound;
-            if followup_fix_within_14d {
-                followup_fix_true_count += 1;
-            } else {
-                followup_fix_false_count += 1;
-            }
-            let shadow_observation = rec.mode == GateMode::Shadow;
-            let auto_merged = match rec.mode {
-                GateMode::Shadow => false,
-                GateMode::Enforce => rec.eligibility == MergeEligibility::Auto,
-            };
-            let review_evaluated = rec.review_evaluated || !rec.reviewers.is_empty();
-            let coverage_terminal = if review_evaluated && rec.eligibility == MergeEligibility::Auto
-            {
-                Some(CoverageTerminal::Complete)
-            } else {
-                None
-            };
-            let pair_kind = if rec.reviewer_pair_kind.is_empty() {
-                classify_reviewer_pair_kind(&rec.normalized_providers).to_string()
-            } else {
-                rec.reviewer_pair_kind
-            };
-            units.push(UnitMetricsRecord {
-                unit_id: rec.unit_id,
-                tier: rec.tier,
-                eligibility: Some(rec.eligibility),
-                auto_merged,
-                followup_fix_within_14d,
-                review_evaluated,
-                merged_at_epoch_sec: Some(matched.timestamp),
-                coverage_terminal,
-                diff_loc: Some(rec.diff_loc),
-                shadow_observation,
-                outcome_resolved: Some(true),
-                reviewer_pair_kind: Some(pair_kind),
-                same_provider_duplicate: rec.same_provider_duplicate,
-                ..UnitMetricsRecord::default()
-            });
+    for unit_id in dedup_order {
+        let Some(rec) = latest_by_unit_id.remove(&unit_id) else {
+            continue;
+        };
+        let Some(matched) = find_attributed_commit(
+            &opts.repo_root,
+            &attr_report.head_sha,
+            &rec.head_sha,
+            &commits_by_sha,
+        ) else {
+            unmatched_records += 1;
+            continue;
+        };
+        let age_secs = now_epoch_sec.saturating_sub(matched.timestamp);
+        if age_secs < window_secs {
+            pending_window_records += 1;
+            continue;
         }
+        let followup_fix_within_14d = matched.followup_fix_within_window_upper_bound;
+        if followup_fix_within_14d {
+            followup_fix_true_count += 1;
+        } else {
+            followup_fix_false_count += 1;
+        }
+        let shadow_observation = rec.mode == GateMode::Shadow;
+        let auto_merged = match rec.mode {
+            GateMode::Shadow => false,
+            GateMode::Enforce => rec.eligibility == MergeEligibility::Auto,
+        };
+        let review_evaluated = rec.review_evaluated || !rec.reviewers.is_empty();
+        let coverage_terminal = if review_evaluated && rec.eligibility == MergeEligibility::Auto {
+            Some(CoverageTerminal::Complete)
+        } else {
+            None
+        };
+        let pair_kind = if rec.reviewer_pair_kind.is_empty() {
+            classify_reviewer_pair_kind(&rec.normalized_providers).to_string()
+        } else {
+            rec.reviewer_pair_kind
+        };
+        units.push(UnitMetricsRecord {
+            unit_id: rec.unit_id,
+            tier: rec.tier,
+            eligibility: Some(rec.eligibility),
+            auto_merged,
+            followup_fix_within_14d,
+            review_evaluated,
+            merged_at_epoch_sec: Some(matched.timestamp),
+            coverage_terminal,
+            diff_loc: Some(rec.diff_loc),
+            shadow_observation,
+            would_be_auto: rec.would_be_auto,
+            outcome_resolved: Some(true),
+            reviewer_pair_kind: Some(pair_kind),
+            same_provider_duplicate: rec.same_provider_duplicate,
+            ..UnitMetricsRecord::default()
+        });
     }
 
     if let Some(parent) = opts.out_units_path.parent()
