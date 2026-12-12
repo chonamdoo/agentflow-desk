@@ -15,6 +15,7 @@ pub(crate) mod bot_import_views;
 pub(crate) mod bots_pane;
 pub(crate) mod channels_ops_view;
 pub(crate) mod cli;
+pub(crate) mod cloud_targets;
 pub(crate) mod composer;
 pub(crate) mod connect_wizard_modal;
 pub(crate) mod connections_pane;
@@ -106,7 +107,7 @@ use crate::backend::{
 };
 use crate::banners::{
     REMOTE_LOCAL_ONLY_BADGE, collect_unavailable_capabilities, render_abort_request_banner,
-    render_disconnect_banner, render_host_mode_banner, render_remote_attach_card,
+    render_disconnect_banner, render_host_mode_banner, render_remote_attach_card_with_local_switch,
     render_remote_local_only_badge, render_surface_capability_banner, render_vm_runtime_notice,
 };
 use crate::bench::BenchTracker;
@@ -118,7 +119,12 @@ use crate::bots_pane::{
 };
 use crate::channels_ops_view::{ChannelsOpsCopy, ChannelsOpsPaste};
 use crate::cli::{
-    Args, CliDiffScope, WORKTREE_REFUSED_EXIT_CODE, check_current_process_worktree_guard,
+    Args, CliDiffScope, DEFAULT_REMOTE_ATTACH_PORT, WORKTREE_REFUSED_EXIT_CODE,
+    check_current_process_worktree_guard,
+};
+use crate::cloud_targets::{
+    CLOUD_PROVISION_COMMAND_HINT, CloudHostProfile, CloudHostsRegistry, apply_saved_startup_target,
+    load_registry, resolve_registry_path, save_registry_atomic,
 };
 use crate::composer::ComposerBuffer;
 use crate::connect_wizard_modal::{ConnectWizardCallbacks, ConnectWizardModal, WizardPaste};
@@ -198,7 +204,7 @@ use crate::task_pane::{
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, attach_blocked_tone, badge_for_card_state,
     badge_for_session_status, border, danger_pill_colors, motion, primary_action_style, radius,
-    space, status_badge, status_pill, transparent, type_scale,
+    space, status_badge, status_pill, target_switcher, transparent, type_scale,
 };
 use crate::thread_pane::{
     ComposerPaste, THREAD_READING_MAX_WIDTH_PX, ThreadCopySelection, ThreadCutSelection,
@@ -1978,6 +1984,9 @@ pub struct DeskApp {
     latest_gate: ConnectorGateState,
     surface_state: SurfaceState,
     connection_mode: ConnectionMode,
+    cloud_registry_path: Option<std::path::PathBuf>,
+    cloud_hosts_registry: CloudHostsRegistry,
+    show_target_switcher_menu: bool,
     remote_attach_progress: Option<RemoteAttachProgress>,
     remote_attach_attempt_gen: Arc<AtomicU64>,
     remote_attach_revision_guard: MonotonicRevisionGuard,
@@ -4206,6 +4215,12 @@ impl DeskApp {
             latest_gate: ConnectorGateState::default(),
             surface_state,
             connection_mode: initial_connection_mode,
+            cloud_registry_path: resolve_registry_path(args.home.as_deref()),
+            cloud_hosts_registry: resolve_registry_path(args.home.as_deref())
+                .as_deref()
+                .map(load_registry)
+                .unwrap_or_default(),
+            show_target_switcher_menu: false,
             remote_attach_progress: initial_remote_attach_progress,
             remote_attach_attempt_gen: Arc::new(AtomicU64::new(0)),
             remote_attach_revision_guard: MonotonicRevisionGuard::new(),
@@ -6274,6 +6289,9 @@ impl DeskApp {
                     self.backend.retry_discovery(self.args.clone());
                     cx.notify();
                 }
+            }
+            BackendMsg::SwitchToLocalTarget => {
+                self.switch_to_local_target(cx);
             }
             BackendMsg::QaRequestsLoaded {
                 project_id,
@@ -12975,6 +12993,19 @@ impl DeskApp {
         };
 
         let sidebar_open = self.show_sidebar;
+        let is_cloud_target = self.is_cloud_target_selected();
+        let switcher_open = self.show_target_switcher_menu;
+        let target_label = self.current_target_pill_label();
+        let target_icon = if is_cloud_target {
+            IconName::BotCloud
+        } else {
+            IconName::Home
+        };
+        let target_fg = if is_cloud_target {
+            rgb(palette.running)
+        } else {
+            rgb(palette.text_secondary)
+        };
         let mut left = div()
             .flex()
             .items_center()
@@ -13013,6 +13044,65 @@ impl DeskApp {
                         IconName::PanelRight,
                         13.5,
                         Hsla::from(rgb(palette.text_secondary)),
+                    )),
+            )
+            .child(
+                div()
+                    .id("header-target-switcher-btn")
+                    .flex_shrink_0()
+                    .max_w(px(target_switcher::PILL_MAX_WIDTH_PX))
+                    .px(px(space::S2U))
+                    .py(px(space::legacy::PX4_5))
+                    .rounded(px(radius::SM))
+                    .bg(if is_cloud_target {
+                        palette.tint_bg(palette.running)
+                    } else if switcher_open {
+                        rgb(palette.surface_popover)
+                    } else {
+                        rgb(palette.surface_elevated)
+                    })
+                    .hover(|s| s.bg(rgb(palette.surface_popover)))
+                    .border_1()
+                    .border_color(if switcher_open || is_cloud_target {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.border_subtle)
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(space::legacy::PX5))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let next_open = !this.show_target_switcher_menu;
+                        if next_open {
+                            this.reload_cloud_hosts_registry();
+                        }
+                        this.show_target_switcher_menu = next_open;
+                        cx.notify();
+                    }))
+                    .child(icon_svg(
+                        target_icon,
+                        target_switcher::HEADER_ICON_PX,
+                        Hsla::from(target_fg),
+                    ))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .text_size(px(type_scale::legacy::T11_5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_cloud_target {
+                                rgb(palette.text_primary)
+                            } else {
+                                rgb(palette.text_secondary)
+                            })
+                            .child(target_label),
+                    )
+                    .child(icon_svg(
+                        IconName::ChevronDown,
+                        target_switcher::CHEVRON_ICON_PX,
+                        Hsla::from(rgb(palette.text_tertiary)),
                     )),
             )
             .child(
@@ -16777,6 +16867,7 @@ impl Render for DeskApp {
         let viewport_width: f32 = window.viewport_size().width.into();
 
         let mut workspace_col = div()
+            .relative()
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -17000,10 +17091,19 @@ impl Render for DeskApp {
 
         workspace_col =
             workspace_col.child(self.render_mode_body(palette, confirm_count, viewport_width, cx));
+        if self.show_target_switcher_menu {
+            workspace_col = workspace_col.child(self.render_target_switcher_overlay(palette, cx));
+        }
 
         let mut root = div()
             .id("desk-app-root")
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if this.show_target_switcher_menu && event.keystroke.key == "escape" {
+                    this.show_target_switcher_menu = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if this.pending_delete_confirm.is_some() && event.keystroke.key == "escape" {
                     this.pending_delete_confirm = None;
                     this.schedule_workspace_focus();
@@ -17211,11 +17311,19 @@ impl Render for DeskApp {
 
         if let Some(progress) = &self.remote_attach_progress {
             let ui_tx = self.backend.ui_tx.clone();
+            let switch_tx = self.backend.ui_tx.clone();
             root = root.child(render_modal_scrim(
                 palette,
-                render_remote_attach_card(progress, palette, move || {
-                    let _ = ui_tx.try_send(BackendMsg::RetryRemoteAttach);
-                }),
+                render_remote_attach_card_with_local_switch(
+                    progress,
+                    palette,
+                    move || {
+                        let _ = ui_tx.try_send(BackendMsg::RetryRemoteAttach);
+                    },
+                    Some(Box::new(move || {
+                        let _ = switch_tx.try_send(BackendMsg::SwitchToLocalTarget);
+                    })),
+                ),
             ));
         }
 
@@ -17390,6 +17498,12 @@ pub fn run() -> Result<()> {
         }
     };
     args.apply_worktree_decision(&worktree_decision);
+    if let Some(reg_path) = resolve_registry_path(args.home.as_deref()) {
+        let startup_reg = load_registry(&reg_path);
+        if apply_saved_startup_target(&mut args, &startup_reg) {
+            args.validate_mode()?;
+        }
+    }
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

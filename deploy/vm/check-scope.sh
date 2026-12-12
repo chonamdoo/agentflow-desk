@@ -42,7 +42,31 @@ as_afdesk_user() {
   sudo -u "$AFDESK_USER" env HOME="$AFDESK_HOME" XDG_RUNTIME_DIR="$RUNTIME_DIR" "$@"
 }
 
-DOC_USER=$(as_afdesk_user systemd-run --user --wait --pipe --collect --quiet "$AF_BIN" doctor || true)
+TMP_REPO=$(mktemp -d "$AFDESK_HOME/.check-scope-XXXXXX")
+WORKER_LOG="$TMP_REPO/worker.json"
+SERVER_STOPPED=0
+cleanup() {
+  if [ "$SERVER_STOPPED" -eq 1 ]; then
+    as_afdesk_user systemctl --user start afdesk-server.service >/dev/null 2>&1 || true
+  fi
+  rm -rf "$TMP_REPO"
+}
+trap cleanup EXIT
+
+chown "$AFDESK_USER:$AFDESK_USER" "$TMP_REPO"
+as_afdesk_user bash -c "
+  set -euo pipefail
+  umask 0022
+  cd '$TMP_REPO'
+  git init -q
+  git config user.email 'afdesk-check@example.invalid'
+  git config user.name 'afdesk-check'
+  printf 'check\n' > README.md
+  git add README.md
+  git commit -qm 'init'
+"
+
+DOC_USER=$(as_afdesk_user systemd-run --user --working-directory="$TMP_REPO" --wait --pipe --collect --quiet "$AF_BIN" doctor || true)
 printf '%s\n' "$DOC_USER" | jq -e '
   .doctor.scope.grade == "A"
   and .doctor.recovery.timer == true
@@ -62,7 +86,7 @@ if [ -n "$SSH_IDENTITY" ]; then
   SSH_OPTS="$SSH_OPTS -i $SSH_IDENTITY"
 fi
 # shellcheck disable=SC2086
-DOC_SSH=$(ssh $SSH_OPTS "${AFDESK_USER}@127.0.0.1" "$AF_BIN doctor" || true)
+DOC_SSH=$(ssh $SSH_OPTS "${AFDESK_USER}@127.0.0.1" "cd '$TMP_REPO' && '$AF_BIN' doctor" || true)
 printf '%s\n' "$DOC_SSH" | jq -e '
   .doctor.scope.grade == "A"
   and .doctor.scope.systemd_oomd.drift == false
@@ -87,30 +111,6 @@ check_unit_cgroup() {
 }
 
 check_unit_cgroup afdesk-server.service
-
-TMP_REPO=$(mktemp -d "$AFDESK_HOME/.check-scope-XXXXXX")
-WORKER_LOG="$TMP_REPO/worker.json"
-SERVER_STOPPED=0
-cleanup() {
-  if [ "$SERVER_STOPPED" -eq 1 ]; then
-    as_afdesk_user systemctl --user start afdesk-server.service >/dev/null 2>&1 || true
-  fi
-  rm -rf "$TMP_REPO"
-}
-trap cleanup EXIT
-
-chown "$AFDESK_USER:$AFDESK_USER" "$TMP_REPO"
-as_afdesk_user bash -c "
-  set -euo pipefail
-  umask 0022
-  cd '$TMP_REPO'
-  git init -q
-  git config user.email 'afdesk-check@example.invalid'
-  git config user.name 'afdesk-check'
-  printf 'check\n' > README.md
-  git add README.md
-  git commit -qm 'init'
-"
 
 as_afdesk_user bash -c "
   set -euo pipefail

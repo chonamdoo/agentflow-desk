@@ -165,6 +165,7 @@ pub enum BackendMsg {
     },
     RetryPinnedAbort(String),
     RetryRemoteAttach,
+    SwitchToLocalTarget,
     QaNodesLoaded(Result<QaNodesResponse, String>),
     QaRequestsLoaded {
         project_id: Option<String>,
@@ -2029,6 +2030,23 @@ impl BackendController {
             }
             start_realtime_on(client, rt_slot, rt_gen, expected_gen, tx).await;
         });
+    }
+
+    pub fn switch_to_local(&self, mut args: Args) {
+        args.remote_ssh = None;
+        args.remote_ssh_key = None;
+        args.remote_attach_port = crate::cli::DEFAULT_REMOTE_ATTACH_PORT;
+        let tunnel = self
+            .remote_tunnel_slot
+            .lock()
+            .expect("remote tunnel slot")
+            .take();
+        if let Some(mut old_tunnel) = tunnel {
+            self.runtime.spawn_blocking(move || {
+                old_tunnel.shutdown();
+            });
+        }
+        self.retry_discovery(args);
     }
 
     pub fn retry_discovery(&self, args: Args) {

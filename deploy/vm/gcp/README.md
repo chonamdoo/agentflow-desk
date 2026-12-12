@@ -45,6 +45,13 @@ deploy/vm/gcp/firewall-zero-ingress.sh --project <gcp-project> --dry-run
 deploy/vm/gcp/create-vm.sh --project <gcp-project> --dry-run
 deploy/vm/gcp/snapshot-schedule.sh --project <gcp-project> --dry-run
 
+# One-command end-to-end launcher (provisions VM, builds pure-Rust server via IAP,
+# joins Tailscale, locks down zero public ingress, and registers <desk-home>/cloud-hosts.json
+# for the desktop app 로컬 / 클라우드 target switcher):
+deploy/vm/gcp/cloud-host.sh up --project <gcp-project>
+deploy/vm/gcp/cloud-host.sh stop --project <gcp-project>
+deploy/vm/gcp/cloud-host.sh start --project <gcp-project>
+deploy/vm/gcp/cloud-host.sh status --project <gcp-project>
 # 1. Operator workstation: enforce 0 public ingress on tag afdesk-vm
 deploy/vm/gcp/firewall-zero-ingress.sh --project <gcp-project> --network default --tag afdesk-vm
 

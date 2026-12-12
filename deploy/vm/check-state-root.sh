@@ -56,9 +56,24 @@ SSH_OPTS="-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/de
 if [ -n "$SSH_IDENTITY" ]; then
   SSH_OPTS="$SSH_OPTS -i $SSH_IDENTITY"
 fi
+normalize_state_root() {
+  local raw="$1"
+  local parsed=""
+  if command -v jq >/dev/null 2>&1; then
+    parsed=$(printf '%s\n' "$raw" | jq -er '.resolved' 2>/dev/null || true)
+  fi
+  if [ -n "$parsed" ]; then
+    printf '%s' "$parsed" | tr -d '\r\n'
+  else
+    printf '%s' "$raw" | tr -d '\r\n'
+  fi
+}
+
 # shellcheck disable=SC2086
-ROOT_SSH=$(ssh $SSH_OPTS "${AFDESK_USER}@127.0.0.1" "$AF_BIN state-root" | tr -d '\r\n')
-ROOT_TIMER=$(as_afdesk_user systemd-run --user --wait --pipe --collect --quiet "$AF_BIN" state-root | tr -d '\r\n')
+RAW_SSH=$(ssh $SSH_OPTS "${AFDESK_USER}@127.0.0.1" "$AF_BIN state-root")
+ROOT_SSH=$(normalize_state_root "$RAW_SSH")
+RAW_TIMER=$(as_afdesk_user systemd-run --user --wait --pipe --collect --quiet "$AF_BIN" state-root)
+ROOT_TIMER=$(normalize_state_root "$RAW_TIMER")
 
 SERVER_PID=$(as_afdesk_user systemctl --user show -p MainPID --value afdesk-server.service)
 [ -n "$SERVER_PID" ] && [ "$SERVER_PID" -gt 1 ] || fail "afdesk-server.service is not running (MainPID=$SERVER_PID)"
@@ -66,11 +81,12 @@ SERVER_PID=$(as_afdesk_user systemctl --user show -p MainPID --value afdesk-serv
 if tr '\0' '\n' < "/proc/$SERVER_PID/environ" | grep -Eq '^(AGENT_FLOW_STATE_ROOT|XDG_STATE_HOME)='; then
   fail "afdesk-server process environment contains AGENT_FLOW_STATE_ROOT or XDG_STATE_HOME"
 fi
-ROOT_SERVER=$(sudo -u "$AFDESK_USER" env -i \
+RAW_SERVER=$(sudo -u "$AFDESK_USER" env -i \
   HOME="$AFDESK_HOME" \
   PATH="/usr/local/bin:/usr/bin:/bin" \
   XDG_RUNTIME_DIR="$RUNTIME_DIR" \
-  "$AF_BIN" state-root | tr -d '\r\n')
+  "$AF_BIN" state-root)
+ROOT_SERVER=$(normalize_state_root "$RAW_SERVER")
 
 [ "$ROOT_SSH" = "$EXPECTED_ROOT" ] || fail "SSH af state-root='$ROOT_SSH' != '$EXPECTED_ROOT'"
 [ "$ROOT_TIMER" = "$EXPECTED_ROOT" ] || fail "timer af state-root='$ROOT_TIMER' != '$EXPECTED_ROOT'"

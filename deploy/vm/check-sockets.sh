@@ -161,7 +161,7 @@ with open(ss_path, "r", encoding="utf-8") as fh:
         elif proto.startswith("udp"):
             if is_loopback(addr):
                 continue
-            if procs and (procs <= {"tailscaled"} or (port == "68" and procs <= {"systemd-networkd", "dhclient"})):
+            if procs and (procs <= {"tailscaled"} or (port == "68" and procs <= {"systemd-networkd", "systemd-network", "dhclient"})):
                 continue
             if not procs and port == "41641":
                 continue

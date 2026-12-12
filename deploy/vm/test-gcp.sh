@@ -45,6 +45,7 @@ for f in \
   "$GCP_DIR/firewall-zero-ingress.sh" \
   "$GCP_DIR/backup-status.sh" \
   "$GCP_DIR/restore-volume.sh" \
+  "$GCP_DIR/cloud-host.sh" \
   "$SCRIPT_DIR/test-gcp.sh"; do
   if [ -f "$f" ] && [ -x "$f" ] && bash -n "$f"; then
     pass "executable + bash -n $(basename "$f")"
@@ -59,7 +60,8 @@ if command -v shellcheck >/dev/null 2>&1; then
     "$GCP_DIR/snapshot-schedule.sh" \
     "$GCP_DIR/firewall-zero-ingress.sh" \
     "$GCP_DIR/backup-status.sh" \
-    "$GCP_DIR/restore-volume.sh"; then
+    "$GCP_DIR/restore-volume.sh" \
+    "$GCP_DIR/cloud-host.sh"; then
     pass "shellcheck all gcp scripts"
   else
     fail "shellcheck all gcp scripts"
@@ -607,6 +609,34 @@ if ! env PATH="$MOCK_BIN_DRIFT:$PATH" bash "$GCP_DIR/snapshot-schedule.sh" --pro
   pass "mocked gcloud: snapshot-schedule.sh rejects drifted existing policy retention (3d != 7d)"
 else
   fail "mocked gcloud: snapshot-schedule.sh rejects drifted existing policy retention"
+fi
+
+DRY_CLOUD_UP=$(bash "$GCP_DIR/cloud-host.sh" up --project test-proj --dry-run)
+if printf '%s\n' "$DRY_CLOUD_UP" | grep -q 'create-vm.sh --project test-proj --zone asia-northeast3-a' && \
+   printf '%s\n' "$DRY_CLOUD_UP" | grep -q 'firewall-zero-ingress.sh --project test-proj' && \
+   printf '%s\n' "$DRY_CLOUD_UP" | grep -q '35.235.240.0/20'; then
+  pass "cloud-host.sh up --dry-run prints Seoul zero-ingress + IAP bootstrap plan"
+else
+  fail "cloud-host.sh up --dry-run"
+fi
+
+REG_HOME="$TMP_DIR/desk-home-reg"
+if bash "$GCP_DIR/cloud-host.sh" register \
+  --desk-home "$REG_HOME" \
+  --id gcp-seoul \
+  --label "서울 클라우드 (GCP)" \
+  --destination "afdesk@100.64.10.20" \
+  --ssh-key "$REG_HOME/id_ed25519_attach" \
+  --project test-proj && \
+  [ "$(jq -r '.activeTarget' "$REG_HOME/cloud-hosts.json")" = "local" ] && \
+  [ "$(jq -r '.hosts[0].destination' "$REG_HOME/cloud-hosts.json")" = "afdesk@100.64.10.20" ] && \
+  bash "$GCP_DIR/cloud-host.sh" use-cloud --desk-home "$REG_HOME" --id gcp-seoul && \
+  [ "$(jq -r '.activeTarget' "$REG_HOME/cloud-hosts.json")" = "gcp-seoul" ] && \
+  bash "$GCP_DIR/cloud-host.sh" use-local --desk-home "$REG_HOME" && \
+  [ "$(jq -r '.activeTarget' "$REG_HOME/cloud-hosts.json")" = "local" ]; then
+  pass "cloud-host.sh register + use-cloud + use-local updates cloud-hosts.json"
+else
+  fail "cloud-host.sh register + use-cloud + use-local"
 fi
 
 echo "Summary: passed=$PASS_COUNT failed=$FAIL_COUNT"

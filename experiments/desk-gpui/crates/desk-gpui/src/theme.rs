@@ -324,6 +324,16 @@ pub mod recovery_layout {
     pub const LIST_MAX_HEIGHT_PX: f32 = 180.0;
 }
 
+pub mod target_switcher {
+    pub const MENU_WIDTH_PX: f32 = 320.0;
+    pub const MENU_TOP_OFFSET_PX: f32 = 46.0;
+    pub const MENU_LEFT_OFFSET_PX: f32 = 14.0;
+    pub const PILL_MAX_WIDTH_PX: f32 = 188.0;
+    pub const HEADER_ICON_PX: f32 = 12.5;
+    pub const CHEVRON_ICON_PX: f32 = 10.5;
+    pub const CHECK_ICON_PX: f32 = 12.0;
+}
+
 pub mod radius {
     pub const XS: f32 = 5.0;
     pub const SM: f32 = 7.0;
