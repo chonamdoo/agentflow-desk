@@ -1844,18 +1844,28 @@ mod tests {
         let (sanitized, mut pending) = prepare_room_uploads(&root, "files", &body).unwrap();
         let path = pending.files()[0].path.clone();
         let sent = db
-            .send_p4_room_message_with_uploads("files", &sanitized, &flags, &mut |tx| {
-                pending.publish_room(tx, "files")
-            })
+            .send_p4_room_request(
+                "files",
+                &sanitized,
+                &flags,
+                None,
+                Some(&mut |tx| pending.publish_room(tx, "files")),
+            )
             .unwrap();
         let _ = response.send((sent, pending.finish()));
         let before = db.get_p4_room("files").unwrap();
         let (sanitized, mut pending) = prepare_room_uploads(&root, "files", &body).unwrap();
         let rejected_path = pending.files()[0].path.clone();
-        let result = db.send_p4_room_message_with_uploads("files", &sanitized, &flags, &mut |tx| {
-            pending.publish_room(tx, "files")?;
-            Err(std::io::Error::other("publication interrupted").into())
-        });
+        let result = db.send_p4_room_request(
+            "files",
+            &sanitized,
+            &flags,
+            None,
+            Some(&mut |tx| {
+                pending.publish_room(tx, "files")?;
+                Err(std::io::Error::other("publication interrupted").into())
+            }),
+        );
         assert!(matches!(result, Err(af_desk_db::DbError::Io(_))));
         drop(pending);
         assert!(!rejected_path.exists());

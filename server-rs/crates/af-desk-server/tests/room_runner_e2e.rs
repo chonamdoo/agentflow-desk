@@ -144,6 +144,25 @@ impl Fixture {
         path: &str,
         body: Value,
     ) -> (StatusCode, Value) {
+        let response = self.response(token, method, path, body).await;
+        let status = response.status();
+        let raw = response
+            .into_body()
+            .collect()
+            .await
+            .expect("read response")
+            .to_bytes();
+        let value = serde_json::from_slice(&raw).expect("JSON response");
+        (status, value)
+    }
+
+    async fn response(
+        &self,
+        token: &str,
+        method: Method,
+        path: &str,
+        body: Value,
+    ) -> hyper::Response<hyper::body::Incoming> {
         let port = self.server.port();
         let socket = TcpStream::connect(("127.0.0.1", port))
             .await
@@ -165,16 +184,7 @@ impl Fixture {
             .header("authorization", format!("Bearer {token}"))
             .body(Full::new(payload))
             .expect("request");
-        let response = sender.send_request(request).await.expect("HTTP response");
-        let status = response.status();
-        let raw = response
-            .into_body()
-            .collect()
-            .await
-            .expect("read response")
-            .to_bytes();
-        let value = serde_json::from_slice(&raw).expect("JSON response");
-        (status, value)
+        sender.send_request(request).await.expect("HTTP response")
     }
 
     async fn ws(&self) -> TestSocket {
@@ -721,6 +731,171 @@ async fn two_bot_sequential_relay_shared_history_wire_schema_and_ws_events() {
             || chain_summary.contains("CLAUDE_REVIEW_V2")
     );
 
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn room_retry_separates_paired_sessions_even_with_the_same_grant() {
+    let fixture = Fixture::start().await;
+    let (status, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({"roomId":"pair-retry"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let mut scopes = Vec::new();
+    let mut ids = Vec::new();
+    for device in ["ios-one", "ios-two"] {
+        let (status, issued) = fixture
+            .request(
+                Method::POST,
+                "/api/network/mobile-pair",
+                json!({"allowLoopback":true,"scope":"mobile:standard"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, session) = fixture.request(Method::POST, "/api/auth/pair/exchange", json!({
+            "code":issued["code"],"env":issued["environmentId"],"deviceId":device,"deviceName":device,"platform":"ios"
+        })).await;
+        assert_eq!(status, StatusCode::OK);
+        let token = session["sessionToken"].as_str().unwrap();
+        let (status, room) = fixture
+            .request_as(
+                token,
+                Method::GET,
+                "/api/bots/rooms/pair-retry",
+                Value::Null,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let scope = room["roomSendScope"].as_str().unwrap().to_owned();
+        let path = "/api/bots/rooms/pair-retry/messages";
+        if let Some(previous) = scopes.first() {
+            assert_ne!(&scope, previous);
+            let (status, err) = fixture
+                .request_as(
+                    token,
+                    Method::POST,
+                    path,
+                    json!({"content":"stale","roomSendScope":previous,"clientMessageId":"old"}),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(err["error"]["code"], "room_sender_changed");
+        }
+        scopes.push(scope);
+        let body = json!({"content":"hello","clientMessageId":"same"});
+        let (status, sent) = fixture
+            .request_as(token, Method::POST, path, body.clone())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{sent}");
+        let (_, retry) = fixture.request_as(token, Method::POST, path, body).await;
+        assert_eq!(retry["duplicate"], true);
+        assert_eq!(retry["message"]["messageId"], sent["message"]["messageId"]);
+        ids.push(sent["message"]["messageId"].as_str().unwrap().to_owned());
+    }
+    assert_ne!(ids[0], ids[1]);
+    let (_, room) = fixture
+        .request(Method::GET, "/api/bots/rooms/pair-retry", Value::Null)
+        .await;
+    assert_eq!(room["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(fixture.call_count(), 0);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn room_retry_binds_recipient_bytes_and_queue_across_restart() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (status, room) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms",
+            json!({"roomId":"retry","memberBotIds":["bot-a","bot-b"]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{room}");
+    let url = "/api/bots/rooms/retry/messages";
+    let mut first = json!({"clientMessageId":"first","content":"QUEUE_FILES_GATE first",
+        "replyTarget":{"mode":"bot","botId":"bot-a"}});
+    let ((s1, a), (s2, b)) = tokio::join!(
+        fixture.request(Method::POST, url, first.clone()),
+        fixture.request(Method::POST, url, first.clone())
+    );
+    assert_eq!((s1, s2), (StatusCode::OK, StatusCode::OK), "{a} {b}");
+    assert_ne!(a["duplicate"] == true, b["duplicate"] == true);
+    assert!(a["message"]["messageId"].is_string());
+    assert_eq!(a["message"]["messageId"], b["message"]["messageId"]);
+    tokio::time::timeout(TIMEOUT, async {
+        while !fixture.root.join("queue.ready").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("first invocation");
+    let queued = json!({"clientMessageId":"second","content":"QUEUE_FILES_GATE second",
+        "sendMode":"queue","turnSeq":a["turnSeq"],"replyTarget":{"mode":"bot","botId":"bot-b"},
+        "attachments":[{"name":"same.txt","mimeType":"text/plain","dataBase64":"c2Vjb25k"}]});
+    let ((s1, x), (s2, y)) = tokio::join!(
+        fixture.request(Method::POST, url, queued.clone()),
+        fixture.request(Method::POST, url, queued.clone())
+    );
+    assert_eq!((s1, s2), (StatusCode::OK, StatusCode::OK), "{x} {y}");
+    assert_eq!(x["queuedCount"], 1);
+    assert_eq!(y["queuedCount"], 1);
+    let queue_id = &x["queueItem"]["queueId"];
+    assert!(queue_id.is_string());
+    assert_eq!(queue_id, &y["queueItem"]["queueId"]);
+    for (path, replacement) in [
+        ("/content", "changed"),
+        ("/replyTarget/botId", "bot-a"),
+        ("/attachments/0/dataBase64", "Zmlyc3Q="),
+        ("/sendMode", "stop_and_send"),
+    ] {
+        let mut altered = queued.clone();
+        *altered.pointer_mut(path).unwrap() = json!(replacement);
+        let (status, err) = fixture.request(Method::POST, url, altered).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{err}");
+        assert_eq!(err["error"]["code"], "room_message_id_conflict");
+    }
+    fs::write(fixture.root.join("queue.release"), "").unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        while fixture.call_count() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("queue drained");
+    let done = fixture.wait_for_room_state("retry", "COMPLETED").await;
+    assert_eq!(done["messages"].as_array().unwrap().len(), 4);
+    assert_eq!(fixture.invocation(2, "bytes"), "second\n");
+    assert_eq!(fixture.invocation(2, "provider"), "claude");
+    fixture.server.shutdown().await;
+    let fixture = Fixture::start_at(fixture.root).await;
+    let (status, replay) = fixture.request(Method::POST, url, queued).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay["queuedCount"], 0);
+    assert_eq!(queue_id, &replay["queueItem"]["queueId"]);
+    let (status, replay) = fixture.request(Method::POST, url, first.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay["duplicate"], true);
+    assert_eq!(replay["message"]["messageId"], a["message"]["messageId"]);
+    assert_eq!(fixture.call_count(), 2);
+    first["clientMessageId"] = json!("new");
+    let lost = fixture
+        .response(TOKEN, Method::POST, url, first.clone())
+        .await;
+    assert_eq!(lost.status(), StatusCode::OK);
+    drop(lost);
+    let (status, fresh) = fixture.request(Method::POST, url, first).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fresh["duplicate"], true);
+    assert_ne!(fresh["message"]["messageId"], a["message"]["messageId"]);
+    let done = fixture.wait_for_room_state("retry", "COMPLETED").await;
+    assert_eq!(done["messages"].as_array().unwrap().len(), 6);
+    assert_eq!(fixture.call_count(), 3);
     fixture.finish().await;
 }
 

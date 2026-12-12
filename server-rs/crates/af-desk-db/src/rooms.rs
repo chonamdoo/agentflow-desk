@@ -370,6 +370,79 @@ pub(crate) struct RoomRow {
     pub(crate) preset_id: Option<String>,
 }
 
+pub struct RoomSendKey {
+    suffix: String,
+    digest: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RoomSendReceipt<'a> {
+    digest: &'a str,
+    message: Option<&'a str>,
+    queue: Option<&'a str>,
+    steered: bool,
+}
+
+impl RoomSendKey {
+    pub fn from_request(actor: &str, body: &mut Value) -> Result<Option<Self>, DbError> {
+        let Some(raw) = body.get("clientMessageId").filter(|id| !id.is_null()) else {
+            return Ok(None);
+        };
+        let id = raw
+            .as_str()
+            .filter(|id| !id.trim().is_empty() && id.len() <= 256)
+            .ok_or_else(|| DbError::InvalidInput {
+                code: "invalid_client_message_id",
+                message: "clientMessageId must be a nonempty string of at most 256 bytes"
+                    .to_owned(),
+            })?;
+        let key = sha256_lower_hex(&serde_json::to_vec(&(actor, id))?);
+        body.sort_all_objects();
+        let mut hash = Sha256::new();
+        serde_json::to_writer(&mut hash, body)?;
+        Ok(Some(Self {
+            suffix: format!("send:{key}"),
+            digest: format!("{:x}", hash.finalize()),
+        }))
+    }
+
+    fn replay(&self, conn: &Connection, room_id: &str) -> Result<Option<Value>, DbError> {
+        let Some(raw) = load_room_meta(conn, room_id, &self.suffix)? else {
+            return Ok(None);
+        };
+        let receipt: RoomSendReceipt<'_> = serde_json::from_str(&raw)?;
+        if receipt.digest != self.digest {
+            return Err(DbError::Conflict {
+                code: "room_message_id_conflict",
+                message: "clientMessageId already identifies a different room request".to_owned(),
+            });
+        }
+        let row = load_room_row(conn, room_id)?;
+        let mut out = serialize_room_summary(conn, &row, true)?;
+        out["duplicate"] = Value::Bool(true);
+        out["steered"] = Value::Bool(receipt.steered);
+        out["queued"] = Value::Bool(receipt.queue.is_some());
+        out["message"] = receipt
+            .message
+            .map(|id| {
+                out["messages"]
+                    .as_array()
+                    .and_then(|items| items.iter().find(|msg| msg["messageId"] == id))
+                    .cloned()
+                    .unwrap_or_else(|| json!({"messageId":id}))
+            })
+            .unwrap_or(Value::Null);
+        if let Some(id) = receipt.queue {
+            out["queueItem"] = out["queuedMessages"]
+                .as_array()
+                .and_then(|items| items.iter().find(|item| item["queueId"] == id))
+                .cloned()
+                .unwrap_or_else(|| json!({"queueId":id}));
+        }
+        Ok(Some(out))
+    }
+}
+
 fn room_meta_key(room_id: &str, suffix: &str) -> String {
     format!("room:{room_id}:{suffix}")
 }
@@ -3134,16 +3207,7 @@ impl DeskDb {
 
     /// Appends a message to a room with `turn_seq` CAS check, `sendMode` interruption handling, follow-up round reactivation, and optional handoff routing.
     pub fn send_p4_room_message(&self, room_id: &str, body: &Value) -> Result<Value, DbError> {
-        self.send_p4_room_message_inner(room_id, body, None, None)
-    }
-
-    pub fn send_p4_room_message_recording(
-        &self,
-        room_id: &str,
-        body: &Value,
-        grant_flags: &crate::room_summary::RoomGrantFlags,
-    ) -> Result<Value, DbError> {
-        self.send_p4_room_message_inner(room_id, body, Some(grant_flags), None)
+        self.send_p4_room_message_inner(room_id, body, None, None, None)
     }
 
     pub fn room_message_attachment_ids(
@@ -3159,14 +3223,23 @@ impl DeskDb {
         })
     }
 
-    pub fn send_p4_room_message_with_uploads(
+    pub fn replay_room_send(
+        &self,
+        room_id: &str,
+        key: &RoomSendKey,
+    ) -> Result<Option<Value>, DbError> {
+        self.with_conn(|conn| key.replay(conn, room_id))
+    }
+
+    pub fn send_p4_room_request(
         &self,
         room_id: &str,
         body: &Value,
         grant_flags: &crate::room_summary::RoomGrantFlags,
-        publish: &mut dyn FnMut(&Connection) -> Result<Vec<String>, DbError>,
+        key: Option<&RoomSendKey>,
+        publish: Option<&mut dyn FnMut(&Connection) -> Result<Vec<String>, DbError>>,
     ) -> Result<Value, DbError> {
-        self.send_p4_room_message_inner(room_id, body, Some(grant_flags), Some(publish))
+        self.send_p4_room_message_inner(room_id, body, Some(grant_flags), key, publish)
     }
 
     fn send_p4_room_message_inner(
@@ -3174,8 +3247,15 @@ impl DeskDb {
         room_id: &str,
         body: &Value,
         grant_flags: Option<&crate::room_summary::RoomGrantFlags>,
+        key: Option<&RoomSendKey>,
         publish: Option<&mut dyn FnMut(&Connection) -> Result<Vec<String>, DbError>>,
     ) -> Result<Value, DbError> {
+        if key.is_none() && body.get("clientMessageId").is_some_and(|id| !id.is_null()) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_client_message_id",
+                message: "A keyed room request requires its authenticated sender".to_owned(),
+            });
+        }
         let send_mode = match body.get("sendMode") {
             None | Some(Value::Null) => RoomSendMode::Default,
             Some(Value::String(raw)) => match raw.trim() {
@@ -3569,7 +3649,10 @@ impl DeskDb {
                 }
                 Ok((msg.unwrap_or(Value::Null), false, None))
             };
-            let (msg, steered_in_flight, queued_item_opt, mut out) = with_write_tx(conn, |tx| {
+            with_write_tx(conn, |tx| {
+                if let Some(key) = key && let Some(prior) = key.replay(tx, room_id)? {
+                    return Ok(prior);
+                }
                 let (msg, steered, queued_item_opt) = apply(tx)?;
                 let row = load_room_row(tx, room_id)?;
                 let summary = serialize_room_summary(tx, &row, true)?;
@@ -3583,19 +3666,24 @@ impl DeskDb {
                     let ids = publish(tx)?;
                     set_room_meta_tx(tx, room_id, &format!("attachments:{owner}"), Some(&serde_json::to_string(&ids)?))?;
                 }
-                Ok((msg, steered, queued_item_opt, summary))
-            })?;
-            if let Some(map) = out.as_object_mut() {
-                if let Some(q_item) = queued_item_opt {
-                    map.insert("queued".to_string(), Value::Bool(true));
-                    map.insert("queueItem".to_string(), q_item);
-                } else {
-                    map.insert("queued".to_string(), Value::Bool(false));
+                if let Some(key) = key {
+                    let receipt = RoomSendReceipt {
+                        digest: &key.digest,
+                        message: msg["messageId"].as_str(),
+                        queue: queued_item_opt.as_ref().and_then(|q| q["queueId"].as_str()),
+                        steered,
+                    };
+                    set_room_meta_tx(tx, room_id, &key.suffix, Some(&serde_json::to_string(&receipt)?))?;
                 }
-                map.insert("message".to_string(), msg);
-                map.insert("steered".to_string(), Value::Bool(steered_in_flight));
-            }
-            Ok(out)
+                let mut out = summary;
+                out["queued"] = Value::Bool(queued_item_opt.is_some());
+                if let Some(q_item) = queued_item_opt {
+                    out["queueItem"] = q_item;
+                }
+                out["message"] = msg;
+                out["steered"] = Value::Bool(steered);
+                Ok(out)
+            })
         })
     }
 

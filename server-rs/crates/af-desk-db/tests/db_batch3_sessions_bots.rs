@@ -825,6 +825,71 @@ fn block_flag_writes(db: &DeskDb) {
 }
 
 #[test]
+fn room_send_committed_before_runner_shutdown_keeps_receipt_and_reports_interruption() {
+    let db = room_grant_active_room_db();
+    db.create_or_upsert_p4_room(&json!({"roomId":"restart","memberBotIds":["bot-a"]}))
+        .unwrap();
+    let mut body = json!({"content":"one request","clientMessageId":"interrupted"});
+    assert!(matches!(
+        db.send_p4_room_message("restart", &body),
+        Err(DbError::InvalidInput {
+            code: "invalid_client_message_id",
+            ..
+        })
+    ));
+    let key = af_desk_db::rooms::RoomSendKey::from_request("owner", &mut body)
+        .unwrap()
+        .unwrap();
+    let send = || {
+        db.send_p4_room_request(
+            "restart",
+            &body,
+            &room_grant_flags("owner"),
+            Some(&key),
+            None,
+        )
+        .unwrap()
+    };
+    let first = send();
+    assert_eq!(first["state"], "TURN_ACTIVE");
+    db.reconcile_orphaned_rooms_on_boot().unwrap();
+    let replay = send();
+    assert_eq!(replay["state"], "IDLE");
+    assert_eq!(replay["duplicate"], true);
+    assert_eq!(
+        replay["message"]["messageId"],
+        first["message"]["messageId"]
+    );
+    assert_eq!(replay["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(replay["messages"][1]["status"], "failed");
+    assert_eq!(db.reconcile_orphaned_rooms_on_boot().unwrap().0, 0);
+}
+
+#[test]
+fn room_send_receipts_separate_authenticated_actors_and_rooms() {
+    let db = room_grant_active_room_db();
+    db.create_or_upsert_p4_room(&json!({"roomId":"r2"}))
+        .unwrap();
+    let send = |room: &str, actor: &str| {
+        let mut body = json!({"content":"same","clientMessageId":"k","sendMode":"queue"});
+        let key = af_desk_db::rooms::RoomSendKey::from_request(actor, &mut body).unwrap();
+        db.send_p4_room_request(room, &body, &room_grant_flags("owner"), key.as_ref(), None)
+            .unwrap()
+    };
+    let a = send("r1", "device-a");
+    let b = send("r1", "device-b");
+    assert_ne!(room_queue_id(&a), room_queue_id(&b));
+    assert_eq!(room_queue_id(&send("r1", "device-a")), room_queue_id(&a));
+    let other = send("r2", "device-a");
+    assert!(other["message"]["messageId"].is_string());
+    assert_eq!(
+        send("r2", "device-a")["message"]["messageId"],
+        other["message"]["messageId"]
+    );
+    assert_eq!(db.list_p4_room_queue("r1").unwrap().len(), 2);
+}
+
+#[test]
 fn room_queue_rejects_stale_and_future_turns_before_recording_grants() {
     for direct in [false, true] {
         let db = room_grant_active_room_db();
@@ -835,7 +900,7 @@ fn room_queue_rejects_stale_and_future_turns_before_recording_grants() {
             if direct {
                 db.enqueue_p4_room_queue_recording("r1", body, &flags)
             } else {
-                db.send_p4_room_message_recording("r1", body, &flags)
+                db.send_p4_room_request("r1", body, &flags, None, None)
             }
         };
         for field in ["turnSeq", "expectedTurnSeq"] {
@@ -869,10 +934,12 @@ fn owner_queue_and_room_queue_endpoint_record_the_grant_with_the_queued_item() {
     let db = room_grant_active_room_db();
 
     let queued = db
-        .send_p4_room_message_recording(
+        .send_p4_room_request(
             "r1",
             &json!({ "content": "owner queued", "sendMode": "queue" }),
             &room_grant_flags("owner"),
+            None,
+            None,
         )
         .expect("owner queue while in flight");
     assert_eq!(queued["queued"], true);
@@ -904,20 +971,24 @@ fn steer_records_and_narrows_the_room_grant_but_a_plain_message_records_nothing(
     let db = room_grant_active_room_db();
 
     let steered = db
-        .send_p4_room_message_recording(
+        .send_p4_room_request(
             "r1",
             &json!({ "content": "owner steer", "sendMode": "steer" }),
             &room_grant_flags("owner"),
+            None,
+            None,
         )
         .expect("owner steer");
     assert_eq!(steered["steered"], true);
     assert_eq!(room_flag(&db, ROOM_STEER_KEY).as_deref(), Some("owner"));
 
     let steered_again = db
-        .send_p4_room_message_recording(
+        .send_p4_room_request(
             "r1",
             &json!({ "content": "mobile steer", "sendMode": "steer" }),
             &room_grant_flags("mobile_standard"),
+            None,
+            None,
         )
         .expect("mobile steer");
     assert_eq!(steered_again["steered"], true);
@@ -937,10 +1008,12 @@ fn steer_records_and_narrows_the_room_grant_but_a_plain_message_records_nothing(
         }))
         .expect("create idle room");
     let plain = idle_db
-        .send_p4_room_message_recording(
+        .send_p4_room_request(
             "r1",
             &json!({ "content": "plain", "sendMode": "queue" }),
             &room_grant_flags("owner"),
+            None,
+            None,
         )
         .expect("queue mode on an idle room sends immediately");
     assert_eq!(plain["queued"], false);
@@ -956,10 +1029,12 @@ fn a_failed_grant_write_rolls_back_the_queued_item_and_the_steer_message() {
     block_flag_writes(&db);
 
     let queue_err = db
-        .send_p4_room_message_recording(
+        .send_p4_room_request(
             "r1",
             &json!({ "content": "queued then blocked", "sendMode": "queue" }),
             &room_grant_flags("owner"),
+            None,
+            None,
         )
         .expect_err("queue must fail with its grant");
     assert!(matches!(queue_err, DbError::Sqlite(_)), "{queue_err:?}");
@@ -978,10 +1053,12 @@ fn a_failed_grant_write_rolls_back_the_queued_item_and_the_steer_message() {
     assert_eq!(room_test_flag_count(&db), 0);
 
     let steer_err = db
-        .send_p4_room_message_recording(
+        .send_p4_room_request(
             "r1",
             &json!({ "content": "steer then blocked", "sendMode": "steer" }),
             &room_grant_flags("owner"),
+            None,
+            None,
         )
         .expect_err("steer must fail with its grant");
     assert!(matches!(steer_err, DbError::Sqlite(_)), "{steer_err:?}");
