@@ -161,11 +161,18 @@ for (const provider of ["claude", "codex", "agy"]) {
         const disconnected = page.waitForEvent("requestfailed", (req) => req.url() === url);
         await select.selectOption(third);
         await disconnected;
-        await expect(select).toBeEnabled();
+        await expect(select).toBeDisabled();
         await expect(select).toHaveValue(second);
+        await page.keyboard.press("Escape");
       } finally {
         await page.context().setOffline(false);
       }
+      const confirm = page.getByRole("button", { name: "계정 다시 확인" });
+      await confirm.click();
+      await expect(confirm).toHaveCount(0);
+      await trigger.click();
+      await expect(select).toBeEnabled();
+      await expect(select).toHaveValue(second);
       const input = page.locator("textarea:visible").last();
       const send = page.getByRole("button", { name: /^(전송|Send)$/ });
       let sent = 0;
@@ -180,6 +187,30 @@ for (const provider of ["claude", "codex", "agy"]) {
           downloadThroughput: -1,
           uploadThroughput: -1,
         });
+      await cdp.send("Network.enable");
+      await cdp.send("Network.setBlockedURLs", { urls: [`${server.url}/api/sessions?ids=*`] });
+      try {
+        const committed = page.waitForResponse(url);
+        await select.selectOption(third);
+        expect((await committed).status()).toBe(200);
+        await expect(select).toHaveValue(third);
+        await expect(select).toBeDisabled();
+        await page.keyboard.press("Escape");
+        await input.fill("verify first");
+        await input.press("Enter");
+        await expect(input).toHaveValue("verify first");
+        await confirm.click();
+        await expect(confirm).toBeEnabled();
+        await expect(send).toBeDisabled();
+        expect(sent).toBe(0);
+      } finally {
+        await cdp.send("Network.setBlockedURLs", { urls: [] });
+      }
+      await api("POST", `${path}/switch-account`, { accountId: second });
+      await confirm.click();
+      await expect(confirm).toHaveCount(0);
+      await trigger.click();
+      await expect(select).toHaveValue(second);
       await throttle(2200);
       await select.selectOption(third);
       try {

@@ -40,6 +40,7 @@ import {
   draftInput,
   isSendKey,
 } from "./composer-box";
+import { useAccountRecovery } from "./session-account";
 import { SessionOptions } from "./session-options";
 import { hasCompletedAssistantReply, parseSideChatDraft } from "./side-chat-command";
 import { SuggestionMenu, suggestionOptionId, suggestionStatus } from "./suggestion-menu";
@@ -329,6 +330,8 @@ export function SessionComposer({
   const sideChatAvailable = isCapabilityAvailable(capabilities, "sessions.side_chat");
   const archived = useProjectArchived(session.projectId);
   const switchingAccount = useIsMutating({ mutationKey: ["session-account", session.id] }) > 0;
+  const recovery = useAccountRecovery(session.id);
+  const accountLocked = switchingAccount || recovery.data === true;
   const { setText, addAttachments, clear } = useComposerStore.getState();
   const openSideChat = useLayoutStore((s) => s.openSideChat);
   const hasCompletedReply = useTranscriptsStore((s) =>
@@ -426,17 +429,36 @@ export function SessionComposer({
             <SessionOptions
               session={session}
               running={running}
-              sending={sending || switchingAccount}
+              sending={sending || accountLocked}
             />
           </div>
         )
       }
-      pinnedBanner={pinnedBanner}
+      pinnedBanner={
+        recovery.data ? (
+          <>
+            {pinnedBanner}
+            <div role="alert" className="flex items-center justify-between gap-2 text-sm">
+              전송 전에 서버에서 계정을 확인해 주세요.
+              <Button
+                type="button"
+                size="sm"
+                disabled={recovery.isFetching}
+                onClick={() => void recovery.refetch()}
+              >
+                계정 다시 확인
+              </Button>
+            </div>
+          </>
+        ) : (
+          pinnedBanner
+        )
+      }
       footer={compact ? undefined : <ExecutionLocationBar session={session} />}
       running={running}
       stoppable={checking}
       canSteer={provider?.capabilities.steer ?? false}
-      sending={switchingAccount || sending}
+      sending={accountLocked || sending}
       onSend={
         sideChatAvailable
           ? (input, sendMode) => {

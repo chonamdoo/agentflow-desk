@@ -17,6 +17,7 @@ import { PickerFooterAction } from "./model-picker/footer";
 import { roleSwitchHint } from "./model-picker/logic";
 import { ModelPicker } from "./model-picker/model-picker";
 import { AutonomyPicker, PlanToggle } from "./pickers";
+import { applySession, confirmAccount } from "./session-account";
 
 function changeSummary(patch: UpdateSessionRequest): string {
   if (patch.planMode !== undefined) return patch.planMode ? "Plan mode on" : "Plan mode off";
@@ -74,17 +75,6 @@ export function SessionOptions({
   const liveAutonomy = providerInfo?.capabilities.liveAutonomy ?? false;
   const setHandoff = useUiStore((s) => s.setHandoff);
   const handoffBlocked = useHandoffBlocked(session);
-  const applySession = (updated: Session) => {
-    const replace = (current: Session) =>
-      current.id === updated.id && current.updatedAt <= updated.updatedAt ? updated : current;
-    queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-      s ? { ...s, sessions: s.sessions.map(replace) } : s,
-    );
-    queryClient.setQueryData<Session | null>(
-      sessionRecordKey(updated.id),
-      (current) => current && replace(current),
-    );
-  };
   const scope = { id: `session-options-${session.id}` };
   const account = useMutation({
     scope,
@@ -92,13 +82,13 @@ export function SessionOptions({
     networkMode: "always",
     retry: false,
     mutationFn: async (id: string) => {
-      const outcome = await client.setSessionAccount(session.id, id).then(
-        () => ({ ok: true as const }),
+      const sessionId = session.id;
+      const outcome = await client.setSessionAccount(sessionId, id).then(
+        (updated) => ({ ok: true as const, updated }),
         (error: unknown) => ({ ok: false as const, error }),
       );
-      const [latest] = await client.getSessions([session.id]);
-      if (!latest || latest.id !== session.id) throw new Error("세션을 다시 열어 주세요.");
-      applySession(latest);
+      if (outcome.ok) applySession(queryClient, outcome.updated);
+      await confirmAccount(client, queryClient, sessionId);
       if (!outcome.ok) throw outcome.error;
     },
     onSuccess: (_, id) => {
@@ -118,7 +108,7 @@ export function SessionOptions({
     scope,
     mutationFn: (patch: UpdateSessionRequest) => client.updateSession(session.id, patch),
     onSuccess: (updated, patch) => {
-      applySession(updated);
+      applySession(queryClient, updated);
       toast.success(changeSummary(patch), {
         id: `session-options-${session.id}`,
         description: appliesFrom(patch, running, liveAutonomy),
