@@ -333,6 +333,113 @@ async fn bot_configuration_is_persisted_and_validated() {
 }
 
 #[tokio::test]
+async fn direct_memory_is_scoped_deduplicated_and_forgotten_across_restart() {
+    let fixture = Fixture::start().await;
+    fs::write(fixture.root.join("data/INSTRUCTIONS.md"), "GLOBAL54\n").unwrap();
+    for (id, slug) in [("other-id", "other"), ("drill-id", "deep-drill")] {
+        let (status, bot) = fixture
+            .request(
+                Method::POST,
+                "/api/bots",
+                json!({"botId":id, "slug":slug, "displayName":slug}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{bot}");
+    }
+    for (bot, id, text, scope) in [
+        ("other-id", "other", "FOREIGN54", None),
+        ("drill-id", "global", "GLOBAL54", None),
+        ("drill-id", "project", "UNBOUND54", Some("proj-alpha")),
+        (
+            "drill-id",
+            "mine",
+            "<!-- agent-flow:start -->\nOWN54\n<!-- agent-flow:end -->",
+            None,
+        ),
+        (
+            "drill-id",
+            "copy",
+            "<!-- agentflow-desk:managed:start -->\nOWN54\n<!-- agentflow-desk:managed:end -->",
+            None,
+        ),
+    ] {
+        let path = format!("/api/bots/{bot}/memory");
+        let note = json!({"noteId":id,"title":"Rule", "body":text,"scopeRef":scope});
+        let (status, stored) = fixture.request(Method::POST, &path, note.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{stored}");
+        assert_eq!(
+            fixture.request(Method::POST, &path, note).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+    let (status, pack) = fixture
+        .request(Method::GET, "/api/bots/drill-id/memory/pack", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(pack["renderedText"].as_str().unwrap().contains("OWN54"));
+    assert!(!pack.to_string().contains("FOREIGN54"));
+    let mut ws = fixture.ws().await;
+    let (status, created) = fixture
+        .request(
+            Method::POST,
+            CHAT,
+            json!({"content":"native question one","clientMessageId":"memory-1"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    read_chat_phases(&mut ws, &created["assistantMessage"]["messageId"], "done").await;
+    let argv = fixture.invocation(1, "argv");
+    assert_eq!(argv.matches("GLOBAL54").count(), 1);
+    assert_eq!(argv.matches("OWN54").count(), 1);
+    assert!(
+        fixture
+            .invocation(1, "prompt")
+            .contains("<untrusted_memory_pack>")
+    );
+    for excluded in [
+        "FOREIGN54",
+        "UNBOUND54",
+        "agent-flow:start",
+        "agentflow-desk:managed",
+    ] {
+        assert!(!argv.contains(excluded), "{excluded}");
+    }
+    for id in ["mine", "copy"] {
+        let path = format!("/api/bots/drill-id/memory/{id}?expectedRev=1");
+        assert_eq!(
+            fixture.request(Method::DELETE, &path, Value::Null).await.0,
+            StatusCode::OK
+        );
+    }
+    drop(ws);
+    let root = fixture.root.clone();
+    fixture.server.shutdown().await;
+    let fixture = Fixture::open(root).await;
+    let mut ws = fixture.ws().await;
+    let (status, created) = fixture
+        .request(
+            Method::POST,
+            CHAT,
+            json!({"content":"native question two","clientMessageId":"memory-2"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    read_chat_phases(&mut ws, &created["assistantMessage"]["messageId"], "done").await;
+    let next = fixture.invocation(2, "argv");
+    assert_eq!(next.matches("GLOBAL54").count(), 1);
+    for excluded in [
+        "native-thread",
+        "OWN54",
+        "FOREIGN54",
+        "UNBOUND54",
+        "<untrusted_memory_pack>",
+    ] {
+        assert!(!next.contains(excluded), "{excluded}");
+    }
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn direct_chat_returns_placeholder_then_runs_two_passes_and_publishes_phases() {
     let fixture = Fixture::start().await;
     fixture.create_bot().await;

@@ -1240,6 +1240,7 @@ pub struct BotChatTurn {
     pub(crate) pinned_skill: Option<(String, String)>,
     pub(crate) elevation_grant: af_protocol::policy::ElevationGrant,
     direct_cwd: Option<PathBuf>,
+    owner_request: bool,
     delegation: Option<DirectDelegation>,
     bot: Value,
     pub(crate) conversation_id: String,
@@ -1296,6 +1297,7 @@ impl BotChatTurn {
             file_sink: Arc::clone(&self.file_sink),
             pinned_skill: self.pinned_skill.clone(),
             direct_cwd: self.direct_cwd.clone(),
+            owner_request: false,
             bot: self.bot.clone(),
             conversation_id: self.conversation_id.clone(),
             message_id: self.message_id.clone(),
@@ -1368,6 +1370,27 @@ fn prepare_chat_turn(
         .or_else(|| body.get("message"))
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let owner_request = matches!(origin, BotChatOrigin::Direct)
+        && matches!(
+            direct,
+            Some((
+                af_protocol::policy::ElevationGrant::Owner
+                    | af_protocol::policy::ElevationGrant::MobileStandard,
+                _
+            ))
+        )
+        && body
+            .get("originClass")
+            .is_none_or(|v| v.is_null() || v == "owner")
+        && [
+            "senderBotId",
+            "authorBotId",
+            "handoff",
+            "completionId",
+            "parentInvocationId",
+        ]
+        .iter()
+        .all(|key| body.get(key).is_none_or(Value::is_null));
     let (delegation, admission) = if let Some((actor, files)) = direct
         && text.contains('@')
     {
@@ -1382,23 +1405,7 @@ fn prepare_chat_turn(
                 let Some((bot, task)) = target else {
                     return Ok(None);
                 };
-                if !matches!(
-                    actor,
-                    af_protocol::policy::ElevationGrant::Owner
-                        | af_protocol::policy::ElevationGrant::MobileStandard
-                ) || body
-                    .get("originClass")
-                    .is_some_and(|v| !v.is_null() && v != "owner")
-                    || [
-                        "senderBotId",
-                        "authorBotId",
-                        "handoff",
-                        "completionId",
-                        "parentInvocationId",
-                    ]
-                    .iter()
-                    .any(|key| body.get(key).is_some_and(|v| !v.is_null()))
-                {
+                if !owner_request {
                     return Err(DbError::Forbidden {
                         code: "delegation_origin",
                         message:
@@ -1564,6 +1571,7 @@ fn prepare_chat_turn(
         pinned_skill: None,
         elevation_grant,
         direct_cwd,
+        owner_request,
         delegation,
         bot,
         conversation_id: conversation_id.to_owned(),
@@ -2294,6 +2302,63 @@ struct PendingTurnUsageState {
     sink: UsageSnapshotSink,
     persisted: Arc<AtomicBool>,
     managed_by_registry: bool,
+}
+
+struct DirectMemory {
+    bot_id: String,
+    project: Option<(String, PathBuf)>,
+    instructions: EffectiveInstructions,
+}
+
+impl DirectMemory {
+    fn for_turn(turn: &BotChatTurn, cli: &BotCliTurn) -> Option<Self> {
+        (turn.owner_request && turn.bot_id() == cli.bot_id).then(|| Self {
+            bot_id: cli.bot_id.clone(),
+            project: turn.bot["projectId"]
+                .as_str()
+                .zip(turn.direct_cwd.as_ref())
+                .map(|(id, path)| (id.to_owned(), path.clone())),
+            instructions: cli.shared_instructions.clone(),
+        })
+    }
+
+    fn load(&self, db: &DeskDb) -> Result<Option<String>, DbError> {
+        let project = self
+            .project
+            .as_ref()
+            .map(|(id, path)| (id.as_str(), path.as_path()));
+        let prior = self.instructions.as_deref().unwrap_or_default();
+        let mut seen = std::collections::HashSet::new();
+        let marker = |line: &str| {
+            matches!(
+                line.trim(),
+                crate::agent_instructions::CLI_SYNC_MANAGED_START
+                    | crate::agent_instructions::CLI_SYNC_MANAGED_END
+                    | "<!-- agent-flow:start -->"
+                    | "<!-- agent-flow:end -->"
+            )
+        };
+        db.direct_bot_memory(&self.bot_id, project, |title, body| {
+            if marker(title) {
+                return false;
+            }
+            if body.lines().any(marker) {
+                *body = body
+                    .lines()
+                    .filter(|line| !marker(line))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+            let text = body.trim();
+            !text.is_empty()
+                && !prior.match_indices(text).any(|(index, _)| {
+                    (index == 0 || prior[..index].ends_with('\n'))
+                        && (index + text.len() == prior.len()
+                            || prior[index + text.len()..].starts_with('\n'))
+                })
+                && seen.insert(text.to_owned())
+        })
+    }
 }
 
 struct BotCliTurn {
@@ -3147,7 +3212,24 @@ impl BotCliTurn {
         }
         let (thread_id, turn_id) = (pass.thread_id, pass.turn_id);
         let roster = subagent_roster.filter(|slots| !slots.is_empty());
-        let effective_prompt = format_bot_turn_prompt(pass.prompt, &self.provider, roster);
+        let memory = if let Some(query) = cancel_ctx
+            .owner
+            .and_then(|turn| DirectMemory::for_turn(turn, self))
+        {
+            run_db(&self.db, move |db| query.load(db))
+                .await
+                .map_err(|err| (bot_db_error(err), snapshot_evidence(&evidence_sink)))?
+        } else {
+            None
+        };
+        if resume_requested && memory.is_some() {
+            return Err((
+                CliTurnError::new("memory_changed", "기억이 변경되었습니다. 다시 시도하세요."),
+                snapshot_evidence(&evidence_sink),
+            ));
+        }
+        let effective_prompt =
+            format_bot_turn_prompt(pass.prompt, &self.provider, roster, memory.as_deref());
         let prefix_sha256 = compute_static_prefix_sha256(pass.instructions.as_deref());
         let mut account_env = ProviderAccountRuntimeEnv::default();
         if let Some(agy) = &self.agy_env {
@@ -3747,7 +3829,7 @@ impl BotCliTurn {
                 }
                 Ok(BotPassOutput {
                     text: output.parsed.text,
-                    resume_token: output.parsed.resume_token,
+                    resume_token: output.parsed.resume_token.filter(|_| memory.is_none()),
                     tool_events: output.parsed.tool_events,
                     routing_call: output.routing_call.map(|call| *call),
                 })
@@ -3804,6 +3886,7 @@ fn format_bot_turn_prompt_for_date(
     provider: &str,
     subagent_roster: Option<&[ResolvedSubagentSlot]>,
     utc_date: chrono::NaiveDate,
+    memory: Option<&str>,
 ) -> String {
     let mut sections = vec![format!(
         "[Turn Context]\n{}",
@@ -3813,6 +3896,9 @@ fn format_bot_turn_prompt_for_date(
         let uses_mcp_routing = SupportedProvider::from_id(provider)
             .is_ok_and(|p| p.descriptor().capabilities.bot_routing == BotRouting::DeskMcpTools);
         sections.push(build_subagent_roster_prompt(slots, uses_mcp_routing));
+    }
+    if let Some(pack) = memory {
+        sections.push(pack.to_owned());
     }
     let dynamic_head = sections.join("\n\n");
     if prompt.trim().is_empty() {
@@ -3826,12 +3912,14 @@ fn format_bot_turn_prompt(
     prompt: &str,
     provider: &str,
     subagent_roster: Option<&[ResolvedSubagentSlot]>,
+    memory: Option<&str>,
 ) -> String {
     format_bot_turn_prompt_for_date(
         prompt,
         provider,
         subagent_roster,
         chrono::Utc::now().date_naive(),
+        memory,
     )
 }
 
@@ -3854,6 +3942,7 @@ struct BotPassParams<'a> {
 
 struct BotPassCancel<'a> {
     runtime: &'a BotChatRuntime,
+    owner: Option<&'a BotChatTurn>,
     estop_epoch: i64,
     targets: Vec<(String, Value)>,
     cancel: Option<&'a mut oneshot::Receiver<()>>,
@@ -3862,11 +3951,12 @@ struct BotPassCancel<'a> {
 impl<'a> BotPassCancel<'a> {
     fn for_turn(
         runtime: &'a BotChatRuntime,
-        turn: &BotChatTurn,
+        turn: &'a BotChatTurn,
         cancel: Option<&'a mut oneshot::Receiver<()>>,
     ) -> Self {
         Self {
             runtime,
+            owner: turn.owner_request.then_some(turn),
             estop_epoch: turn.estop_epoch,
             targets: vec![(turn.bot_id().to_owned(), turn.bot["policyEpoch"].clone())],
             cancel,
@@ -4033,6 +4123,7 @@ async fn run_delegated_bot_turn(
             .run_cancellable_pass(
                 BotPassCancel {
                     runtime,
+                    owner: None,
                     estop_epoch: host_turn.estop_epoch,
                     targets,
                     cancel,
@@ -4076,6 +4167,7 @@ async fn run_delegated_bot_turn(
         .run_cancellable_pass_with_profile(
             BotPassCancel {
                 runtime,
+                owner: None,
                 estop_epoch: host_turn.estop_epoch,
                 targets: targets.clone(),
                 cancel: cancel.as_deref_mut(),
@@ -4121,6 +4213,7 @@ async fn run_delegated_bot_turn(
         .run_cancellable_pass(
             BotPassCancel {
                 runtime,
+                owner: None,
                 estop_epoch: host_turn.estop_epoch,
                 targets,
                 cancel,
@@ -6904,8 +6997,17 @@ async fn run_bot_passes(
             check_bot_active(runtime, turn).await?;
             let bot_id_for_p = turn.bot_id().to_owned();
             let conv_id_for_p = turn.conversation_id.clone();
+            let query = DirectMemory::for_turn(turn, &cli);
             let lease = run_db(&runtime.db, move |db| {
-                db.consume_bot_conversation_resume_token(&bot_id_for_p, &conv_id_for_p)
+                let mut lease =
+                    db.consume_bot_conversation_resume_token(&bot_id_for_p, &conv_id_for_p)?;
+                if lease.resume_token.is_some()
+                    && let Some(query) = query
+                    && query.load(db)?.is_some()
+                {
+                    lease.resume_token = None;
+                }
+                Ok(lease)
             })
             .await
             .map_err(bot_db_error)?;
@@ -8243,14 +8345,24 @@ mod tests {
         ];
         let degraded_roster = vec![full_roster[0].clone()];
 
-        let prompt_day1_full =
-            format_bot_turn_prompt_for_date("Inspect diff", "claude", Some(&full_roster), day1);
-        let prompt_day2_degraded =
-            format_bot_turn_prompt_for_date("Inspect diff", "claude", Some(&degraded_roster), day2);
+        let prompt_day1_full = format_bot_turn_prompt_for_date(
+            "Inspect diff",
+            "claude",
+            Some(&full_roster),
+            day1,
+            None,
+        );
+        let prompt_day2_degraded = format_bot_turn_prompt_for_date(
+            "Inspect diff",
+            "claude",
+            Some(&degraded_roster),
+            day2,
+            None,
+        );
         let prompt_day2_empty =
-            format_bot_turn_prompt_for_date("Inspect diff", "claude", None, day2);
+            format_bot_turn_prompt_for_date("Inspect diff", "claude", None, day2, None);
         let prompt_agy_full =
-            format_bot_turn_prompt_for_date("Inspect diff", "agy", Some(&full_roster), day1);
+            format_bot_turn_prompt_for_date("Inspect diff", "agy", Some(&full_roster), day1, None);
 
         let env = ProviderAccountRuntimeEnv::default();
         let launch_claude = |prompt: &str| {

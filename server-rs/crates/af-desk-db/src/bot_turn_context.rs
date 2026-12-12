@@ -620,6 +620,7 @@ fn build_scoped_memory_pack_on_conn(
     now: i64,
     allowed_scopes: Option<&HashSet<String>>,
     effective_cap: Option<i64>,
+    mut include: impl FnMut(&str, &mut String) -> bool,
 ) -> Result<ScopedMemorySummary, DbError> {
     struct MemoryCandidate {
         note_id: String,
@@ -676,9 +677,12 @@ fn build_scoped_memory_pack_on_conn(
     let mut note_ids = Vec::new();
     let mut total_bytes = 0usize;
 
-    for cand in candidates {
+    for mut cand in candidates {
         if note_ids.len() >= MEMORY_INJECT_MAX_NOTES {
             break;
+        }
+        if !include(&cand.title, &mut cand.body) {
+            continue;
         }
         let entry = crate::read_bots::format_memory_pack_entry(
             &cand.note_id,
@@ -820,6 +824,48 @@ fn evaluate_cache_match(
 }
 
 impl DeskDb {
+    pub fn direct_bot_memory(
+        &self,
+        bot_id: &str,
+        project: Option<(&str, &std::path::Path)>,
+        include: impl FnMut(&str, &mut String) -> bool,
+    ) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| {
+            let cap: Option<i64> = conn.query_row(
+                "SELECT memory_token_cap FROM bots WHERE bot_id = ?1",
+                [bot_id],
+                |row| row.get(0),
+            )?;
+            let mut allowed = HashSet::new();
+            if let Some((id, cwd)) = project
+                && crate::read_bots::bot_flag_on_conn(conn, "bot_project_id", bot_id)?
+                    .as_deref()
+                    .map(str::trim)
+                    == Some(id)
+                && let Some(path) = conn
+                    .query_row(
+                        "SELECT path FROM projects WHERE id = ?1 AND archived_at IS NULL",
+                        [id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                && std::path::Path::new(&path) == cwd
+                && cwd.is_dir()
+            {
+                allowed.insert(id.to_owned());
+            }
+            let pack = build_scoped_memory_pack_on_conn(
+                conn,
+                bot_id,
+                now_millis(),
+                Some(&allowed),
+                cap,
+                include,
+            )?;
+            Ok((!pack.note_ids.is_empty()).then_some(pack.rendered_text))
+        })
+    }
+
     /// Prepares a deterministic turn context, evaluates native session cache validity,
     /// reconstructs provider-neutral chat history on cache miss, and persists hashes to `bot_turn_contexts`.
     pub fn prepare_bot_turn_context(&self, bot_id: &str, input: &Value) -> Result<Value, DbError> {
@@ -990,6 +1036,7 @@ impl DeskDb {
                     now,
                     allowed_scopes.as_ref(),
                     effective_cap,
+                    |_, _| true,
                 )?;
                 let (toolset_sha256, toolset_bytes) =
                     compute_toolset_sha256(tx, &meta.bot_id, input)?;
