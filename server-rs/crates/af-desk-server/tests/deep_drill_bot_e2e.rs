@@ -35,6 +35,10 @@ struct Fixture {
 impl Fixture {
     async fn start() -> Self {
         let root = std::env::temp_dir().join(format!("deep-drill-{}", uuid::Uuid::new_v4()));
+        Self::open(root).await
+    }
+
+    async fn open(root: PathBuf) -> Self {
         let lock_home = root.join("lock");
         fs::create_dir_all(&lock_home).expect("create server lock directory");
         let server = spawn_server_with_isolated_discovery(
@@ -614,6 +618,74 @@ async fn direct_chat_mention_delegates_to_deep_drill_and_injects_clean_pass2_res
         .await;
     assert_eq!(st_mr, StatusCode::CREATED, "{mr_bot}");
 
+    let (status, other) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId":"other-id","slug":"other","displayName":"딥드릴"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{other}");
+    let (status, collision) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({"botId":"shadow-id", "slug":"shadow", "displayName":"deep-drill"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{collision}");
+    for (source, code) in [
+        ("@{drill-id} @other private", "multiple_bot_mentions"),
+        ("@other에게 @{drill-id} 부탁", "multiple_bot_mentions"),
+        ("@딥드릴에게 private", "ambiguous_bot_mention"),
+        ("@deep-drill private", "ambiguous_bot_mention"),
+        ("@{unknown-id} private", "invalid_bot_mention"),
+    ] {
+        let (status, response) = fixture
+            .request(
+                Method::POST,
+                "/api/bots/market-research/messages",
+                json!({
+                    "content":source,"clientMessageId":"deleg-1"
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert_eq!(response["error"]["code"], code);
+        if code == "ambiguous_bot_mention" {
+            assert!(
+                response["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("@{drill-id}")
+            );
+        }
+    }
+    let (status, _) = fixture
+        .request(Method::PATCH, "/api/bots/other", json!({"state":"paused"}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, rejected) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/market-research/messages",
+            json!({"content":"@other 확인"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+    assert_eq!(rejected["error"]["code"], "bot_unavailable");
+    let (status, history) = fixture
+        .request(
+            Method::GET,
+            "/api/bots/market-research/messages",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(history["messages"], json!([]));
+    assert!(!fixture.root.join("count").exists());
     let mut ws = fixture.ws().await;
     let (status, created) = fixture
         .request(
@@ -621,7 +693,7 @@ async fn direct_chat_mention_delegates_to_deep_drill_and_injects_clean_pass2_res
             "/api/bots/market-research/messages",
             json!({
                 "clientMessageId": "deleg-1",
-                "content": "@deep-drill AI 코딩 툴 시장 조사"
+                "content": "@market-research `@other`\n> @shadow 인용\n@{drill-id}에게 AI 코딩 툴 시장 조사"
             }),
         )
         .await;
@@ -648,6 +720,21 @@ async fn direct_chat_mention_delegates_to_deep_drill_and_injects_clean_pass2_res
     })
     .await
     .expect("delegated direct chat completed");
+    drop(ws);
+    fixture.server.shutdown().await;
+    let fixture = Fixture::open(fixture.root).await;
+    let (status, replay) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/market-research/messages",
+            json!({
+                "clientMessageId":"deleg-1","content":"@deep-drill @other private"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["assistantMessage"]["messageId"], message_id);
+    assert_eq!(replay["duplicate"], true);
 
     assert_eq!(
         fs::read_to_string(fixture.root.join("count"))
@@ -692,6 +779,9 @@ async fn direct_chat_mention_delegates_to_deep_drill_and_injects_clean_pass2_res
     assert_eq!(st_hist, StatusCode::OK, "{history}");
     let msgs = history["messages"].as_array().expect("market history");
     assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[1]["botId"], "market-research-id");
+    assert_eq!(msgs[1]["messageId"], message_id);
+    assert_eq!(msgs[1]["role"], "assistant");
     let final_reply = msgs[1]["content"].as_str().expect("final reply");
     assert_eq!(
         final_reply,
@@ -725,7 +815,6 @@ async fn direct_chat_mention_delegates_to_deep_drill_and_injects_clean_pass2_res
         0
     );
 
-    drop(ws);
     fixture.finish().await;
 }
 

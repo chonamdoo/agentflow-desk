@@ -3707,6 +3707,16 @@ impl DeskDb {
         body: &Value,
         initial_assistant_content: Option<&str>,
     ) -> Result<Value, DbError> {
+        self.upsert_checked_bot_chat_turn(bot_id, body, initial_assistant_content, Ok(()))
+    }
+
+    pub fn upsert_checked_bot_chat_turn(
+        &self,
+        bot_id: &str,
+        body: &Value,
+        initial_assistant_content: Option<&str>,
+        new_turn_admission: Result<(), DbError>,
+    ) -> Result<Value, DbError> {
         let bot = self.get_bot(bot_id)?;
         let bid = bot
             .get("botId")
@@ -3767,6 +3777,7 @@ impl DeskDb {
                 {
                     return Ok(dup_payload);
                 }
+                new_turn_admission?;
                 let changed = tx.execute(
                     "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at) \
                      VALUES (?1, ?2, ?3, ?4, ?4) \

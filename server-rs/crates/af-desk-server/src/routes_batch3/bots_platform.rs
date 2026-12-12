@@ -36,9 +36,7 @@ use crate::chat_attachments::{
     register_saved_attachments_as_artifacts,
 };
 
-use crate::bot_chat_runner::{
-    BotChatOrigin, BotChatRuntime, prepare_bot_chat_turn, spawn_bot_chat_turn,
-};
+use crate::bot_chat_runner::{BotChatRuntime, prepare_direct_chat_turn, spawn_bot_chat_turn};
 use crate::event_hub::sync_db_events_and_notify;
 use crate::features::af_cli::delegation::{
     AfDelegationApprovalBinding, AfDelegationOutcome, AfDelegationParams, DelegationOrigin,
@@ -5322,7 +5320,7 @@ async fn handle_bot_subroute(
             let actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
                 let (payload, mut turn) =
-                    prepare_bot_chat_turn(db, &bot_id, &body, BotChatOrigin::Direct)?;
+                    prepare_direct_chat_turn(db, &bot_id, &body, &attachments_for_turn)?;
                 if let Some(turn) = turn.as_mut() {
                     turn.model_selection = selection;
                     turn.effort_override = effort_override;
