@@ -54,7 +54,12 @@ const isPersisted = (record: ConflictRecord) => !record.id.startsWith(LOCAL_CONF
  * empty or its typed work key changed (`startBlocked`). Sending again checks the new draft; the
  * server closes the conflict it replaces (`replacesConflict`).
  */
-export function useStartDraft(projectId: string, resolved: ResolvedDraft, workKey: string) {
+export function useStartDraft(
+  projectId: string,
+  resolved: ResolvedDraft,
+  workKey: string,
+  policy: { message: string | null; refresh: () => void },
+) {
   const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -125,7 +130,10 @@ export function useStartDraft(projectId: string, resolved: ResolvedDraft, workKe
           return;
       }
     },
-    onError: (e) => toast.error("Couldn't start the session", { description: e.message }),
+    onError: (e) => {
+      policy.refresh();
+      toast.error("Couldn't start the session", { description: e.message });
+    },
   });
 
   /**
@@ -144,6 +152,7 @@ export function useStartDraft(projectId: string, resolved: ResolvedDraft, workKe
     const { record } = conflict;
     const skip = decision.resolution === "skip";
     if (!skip && keyChanged) throw new Error("The work key changed: send the draft again");
+    if (!skip && policy.message) throw new Error(policy.message);
     // Skip starts nothing, so the saved request is all it needs.
     const request = skip
       ? conflict.request
@@ -190,15 +199,17 @@ export function useStartDraft(projectId: string, resolved: ResolvedDraft, workKe
 
   return {
     send: (input: UserInputInit) => {
-      if (!start.isPending) start.mutate(input);
+      if (!start.isPending && !policy.message) start.mutate(input);
     },
     sending: start.isPending,
     conflict: shown,
-    startBlocked: !canStart
-      ? "The composer is empty: write the task to start it, or skip"
-      : keyChanged
-        ? "The work key changed: send the draft again to check it"
-        : null,
+    startBlocked:
+      policy.message ??
+      (!canStart
+        ? "The composer is empty: write the task to start it, or skip"
+        : keyChanged
+          ? "The work key changed: send the draft again to check it"
+          : null),
     decide,
     onConflictResolved,
   };

@@ -6,6 +6,7 @@ import { Composer } from "@/components/composer/composer";
 import { DraftOptions } from "@/components/composer/draft-options";
 import { ConflictCard } from "@/components/project/conflict-card";
 import { NewSessionHeader } from "@/components/project/new-session-header";
+import { useDraftPolicy } from "@/components/project/use-draft-policy";
 import { useStartDraft } from "@/components/project/use-start-draft";
 import { useProviderAccountsList } from "@/lib/api/provider-accounts-api";
 import { useI18n } from "@/lib/i18n";
@@ -49,7 +50,14 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
       }),
     [draft.choice, providers, project, agent, defaultAutonomy],
   );
-  const start = useStartDraft(projectId, resolved, draft.workKey);
+  const policy = useDraftPolicy(
+    projectId,
+    resolved,
+    draft.choice,
+    accountsData?.accounts,
+    !!project,
+  );
+  const start = useStartDraft(projectId, resolved, draft.workKey, policy);
   const checks = useProjectChecks(projectId);
 
   // Open ready to type, like a session.
@@ -155,7 +163,45 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             onChange={(choice) => setChoice(projectId, choice)}
           />
         }
-        sending={start.sending}
+        pinnedBanner={
+          policy.message ? (
+            <div
+              role="status"
+              data-testid="draft-policy"
+              className="flex flex-wrap items-center gap-2 px-3 py-2 text-sm"
+            >
+              <span>{policy.message}</span>
+              {policy.candidates.map(({ model, account }) => (
+                <button
+                  key={JSON.stringify([account, model])}
+                  type="button"
+                  className="chip"
+                  disabled={start.sending}
+                  onClick={() =>
+                    setChoice(projectId, {
+                      ...draft.choice,
+                      provider: resolved.provider?.id ?? null,
+                      accountId: account === "default" ? null : account,
+                      model,
+                      effort: null,
+                    })
+                  }
+                >
+                  {model} · {account}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="chip"
+                disabled={policy.pending}
+                onClick={policy.refresh}
+              >
+                다시 확인
+              </button>
+            </div>
+          ) : null
+        }
+        sending={start.sending || !!policy.message}
         onSend={(input) => start.send(input)}
       />
     </div>
