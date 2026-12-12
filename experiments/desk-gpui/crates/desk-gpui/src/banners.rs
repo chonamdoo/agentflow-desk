@@ -538,10 +538,20 @@ fn truncate_remote_label(raw: &str, max_chars: usize) -> String {
 }
 
 /// Renders the 4-step Remote Attach progress/error card matching `screen-remote.html`.
+#[cfg(any(feature = "gallery", all(unix, feature = "test-support")))]
 pub fn render_remote_attach_card(
     progress: &RemoteAttachProgress,
     palette: &'static ThemePalette,
     on_retry: impl Fn() + 'static,
+) -> Div {
+    render_remote_attach_card_with_local_switch(progress, palette, on_retry, None)
+}
+
+pub fn render_remote_attach_card_with_local_switch(
+    progress: &RemoteAttachProgress,
+    palette: &'static ThemePalette,
+    on_retry: impl Fn() + 'static,
+    on_switch_local: Option<Box<dyn Fn()>>,
 ) -> Div {
     let (action_bg, action_fg) = primary_action_style(palette, true);
     let remote_port = progress.remote_port.unwrap_or(DEFAULT_REMOTE_ATTACH_PORT);
@@ -807,31 +817,51 @@ pub fn render_remote_attach_card(
                     .child("설치 토큰은 VM 밖으로 나오지 않습니다. 이 기계가 받는 것은 120초짜리 일회용 코드 하나뿐이며, 세션 쿠키는 메모리에만 둡니다."),
             ),
     )
-    .child(
-        div()
+    .child({
+        let mut actions = div()
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_end()
-            .pt(px(space::S0_5U))
-            .child(
+            .gap(px(space::S2U))
+            .pt(px(space::S0_5U));
+        if let Some(switch_local) = on_switch_local {
+            actions = actions.child(
                 div()
-                    .id("remote-attach-retry-btn")
-                    .px(px(space::S3_5U))
+                    .id("remote-attach-switch-local-btn")
+                    .px(px(space::S3U))
                     .py(px(space::legacy::PX7))
                     .rounded(px(radius::MD))
-                    .bg(action_bg)
-                    .hover(|s| s.shadow(palette.lift_2()))
-                    .active(|s| s.shadow(palette.lift_1()))
-                    .shadow(palette.lift_1())
-                    .text_color(action_fg)
+                    .bg(rgb(palette.s2))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .text_color(rgb(palette.fg))
                     .text_size(px(type_scale::legacy::T12))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
-                    .on_click(move |_, _, _| on_retry())
-                    .child("다시 시도"),
-            ),
-    )
+                    .on_click(move |_, _, _| switch_local())
+                    .child("이 Mac(로컬)으로 전환"),
+            );
+        }
+        actions.child(
+            div()
+                .id("remote-attach-retry-btn")
+                .px(px(space::S3_5U))
+                .py(px(space::legacy::PX7))
+                .rounded(px(radius::MD))
+                .bg(action_bg)
+                .hover(|s| s.shadow(palette.lift_2()))
+                .active(|s| s.shadow(palette.lift_1()))
+                .shadow(palette.lift_1())
+                .text_color(action_fg)
+                .text_size(px(type_scale::legacy::T12))
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .on_click(move |_, _, _| on_retry())
+                .child("다시 시도"),
+        )
+    })
 }
 
 /// Renders the remote VM runtime notice bar for Bots, PM, and Home views.

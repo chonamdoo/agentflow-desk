@@ -6,11 +6,8 @@ PROJECT="${GCP_PROJECT:-}"
 REGION="asia-northeast3"
 ZONE=""
 DISK_NAME="afdesk-vm-data"
-DAILY_POLICY="afdesk-data-daily-7d"
-WEEKLY_POLICY="afdesk-data-weekly-4w"
+DAILY_POLICY="afdesk-data-daily-28d"
 DAILY_START_TIME="18:00"
-WEEKLY_START_TIME="19:00"
-WEEKLY_DAY="sunday"
 STORAGE_LOCATION=""
 DRY_RUN=0
 
@@ -19,9 +16,8 @@ usage() {
 Usage:
   snapshot-schedule.sh [--project <gcp-project>] [--region <asia-northeast3>]
                        [--zone <asia-northeast3-a>] [--disk <afdesk-vm-data>]
-                       [--daily-policy <name>] [--weekly-policy <name>]
-                       [--daily-start-time <HH:MM>] [--weekly-start-time <HH:MM>]
-                       [--weekly-day <sunday>] [--storage-location <region>]
+                       [--daily-policy <name>] [--daily-start-time <HH:MM>]
+                       [--storage-location <region>]
                        [--dry-run]
 EOF
   exit 2
@@ -34,10 +30,7 @@ while [ "$#" -gt 0 ]; do
     --zone)              shift; ZONE="${1:-}"; [ -n "$ZONE" ] || usage ;;
     --disk)              shift; DISK_NAME="${1:-}"; [ -n "$DISK_NAME" ] || usage ;;
     --daily-policy)      shift; DAILY_POLICY="${1:-}"; [ -n "$DAILY_POLICY" ] || usage ;;
-    --weekly-policy)     shift; WEEKLY_POLICY="${1:-}"; [ -n "$WEEKLY_POLICY" ] || usage ;;
     --daily-start-time)  shift; DAILY_START_TIME="${1:-}"; [ -n "$DAILY_START_TIME" ] || usage ;;
-    --weekly-start-time) shift; WEEKLY_START_TIME="${1:-}"; [ -n "$WEEKLY_START_TIME" ] || usage ;;
-    --weekly-day)        shift; WEEKLY_DAY="${1:-}"; [ -n "$WEEKLY_DAY" ] || usage ;;
     --storage-location)  shift; STORAGE_LOCATION="${1:-}"; [ -n "$STORAGE_LOCATION" ] || usage ;;
     --dry-run)           DRY_RUN=1 ;;
     -h|--help)           usage ;;
@@ -77,24 +70,13 @@ if [ -z "$STORAGE_LOCATION" ]; then
   STORAGE_LOCATION="$REGION"
 fi
 
-for hhmm in "$DAILY_START_TIME" "$WEEKLY_START_TIME"; do
-  if ! printf '%s' "$hhmm" | grep -Eq '^([01][0-9]|2[0-3]):00$'; then
-    echo "FAIL: start time '${hhmm}' must be HH:00 UTC" >&2
-    exit 2
-  fi
-done
-
-case "$WEEKLY_DAY" in
-  monday|tuesday|wednesday|thursday|friday|saturday|sunday) ;;
-  *)
-    echo "FAIL: --weekly-day must be monday..sunday (got '${WEEKLY_DAY}')" >&2
-    exit 2
-    ;;
-esac
+if ! printf '%s' "$DAILY_START_TIME" | grep -Eq '^([01][0-9]|2[0-3]):00$'; then
+  echo "FAIL: start time must be HH:00 UTC" >&2
+  exit 2
+fi
 
 validate_gcp_name "disk" "$DISK_NAME"
 validate_gcp_name "daily-policy" "$DAILY_POLICY"
-validate_gcp_name "weekly-policy" "$WEEKLY_POLICY"
 
 if [ -z "$PROJECT" ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
@@ -118,39 +100,24 @@ DAILY_ARGS=(
   --region="$REGION"
   --daily-schedule
   --start-time="$DAILY_START_TIME"
-  --max-retention-days=7
-  --on-source-disk-delete=keep-auto-snapshots
-  --storage-location="$STORAGE_LOCATION"
-  --snapshot-labels="agentflow-desk-role=data-volume,agentflow-desk-snapshot=true,retention-tier=daily"
-)
-
-WEEKLY_ARGS=(
-  gcloud compute resource-policies create snapshot-schedule "$WEEKLY_POLICY"
-  --project="$PROJECT"
-  --region="$REGION"
-  --weekly-schedule="$WEEKLY_DAY"
-  --start-time="$WEEKLY_START_TIME"
   --max-retention-days=28
   --on-source-disk-delete=keep-auto-snapshots
   --storage-location="$STORAGE_LOCATION"
-  --snapshot-labels="agentflow-desk-role=data-volume,agentflow-desk-snapshot=true,retention-tier=weekly"
+  --snapshot-labels="agentflow-desk-role=data-volume,agentflow-desk-snapshot=true,retention-tier=daily"
 )
 
 ATTACH_ARGS=(
   gcloud compute disks add-resource-policies "$DISK_NAME"
   --project="$PROJECT"
   --zone="$ZONE"
-  --resource-policies="${DAILY_POLICY},${WEEKLY_POLICY}"
+  --resource-policies="$DAILY_POLICY"
 )
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  echo "[dry-run] Create daily (7d retention) encrypted snapshot policy:"
+  echo "[dry-run] Create daily (28d retention) encrypted snapshot policy:"
   printf '%q ' "${DAILY_ARGS[@]}"
   printf '\n'
-  echo "[dry-run] Create weekly (4w / 28d retention) encrypted snapshot policy:"
-  printf '%q ' "${WEEKLY_ARGS[@]}"
-  printf '\n'
-  echo "[dry-run] Attach both policies ONLY to /data disk (${DISK_NAME}) with zero GCP credentials on VM:"
+  echo "[dry-run] Attach one policy ONLY to /data disk (${DISK_NAME}) with zero GCP credentials on VM:"
   printf '%q ' "${ATTACH_ARGS[@]}"
   printf '\n'
   exit 0
@@ -161,55 +128,29 @@ if ! command -v gcloud >/dev/null 2>&1; then
   exit 1
 fi
 
-verify_existing_policy() {
-  local policy_json="$1"
-  local policy_name="$2"
-  local expected_days="$3"
-  local expected_tier="$4"
-  python3 - "$policy_json" "$policy_name" "$expected_days" "$expected_tier" <<'PY'
+attached=$(gcloud compute disks describe "$DISK_NAME" --project="$PROJECT" --zone="$ZONE" --format='value(resourcePolicies)')
+case "$attached" in
+  "") ;;
+  */regions/"$REGION"/resourcePolicies/"$DAILY_POLICY") ;;
+  *) echo "FAIL: $DISK_NAME already has a different resource policy: $attached" >&2; exit 1 ;;
+esac
+
+if existing=$(gcloud compute resource-policies describe "$DAILY_POLICY" --project="$PROJECT" --region="$REGION" --format=json 2>/dev/null); then
+  python3 - "$existing" "$DAILY_START_TIME" "$STORAGE_LOCATION" <<'PY'
 import json, sys
-
-raw, name, exp_days_raw, exp_tier = sys.argv[1:5]
-exp_days = int(exp_days_raw)
-doc = json.loads(raw)
-ssp = doc.get("snapshotSchedulePolicy") or {}
-ret = ssp.get("retentionPolicy") or {}
-sched = ssp.get("schedule") or {}
-
-actual_days = ret.get("maxRetentionDays")
-on_del = ret.get("onSourceDiskDelete")
-errors = []
-if actual_days != exp_days:
-    errors.append(f"maxRetentionDays={actual_days} != expected {exp_days}")
-if on_del != "KEEP_AUTO_SNAPSHOTS":
-    errors.append(f"onSourceDiskDelete={on_del} != KEEP_AUTO_SNAPSHOTS")
-if exp_tier == "daily" and not sched.get("dailySchedule"):
-    errors.append("missing dailySchedule")
-if exp_tier == "weekly" and not sched.get("weeklySchedule"):
-    errors.append("missing weeklySchedule")
-
-if errors:
-    print(f"FAIL: existing resource policy '{name}' drifted: {'; '.join(errors)}", file=sys.stderr)
-    sys.exit(1)
+policy = json.loads(sys.argv[1])["snapshotSchedulePolicy"]
+daily = policy["schedule"]["dailySchedule"]
+retention = policy["retentionPolicy"]
+if (daily["daysInCycle"] != 1 or daily["startTime"] != sys.argv[2]
+    or retention["maxRetentionDays"] != 28
+    or retention["onSourceDiskDelete"] != "KEEP_AUTO_SNAPSHOTS"
+    or policy["snapshotProperties"]["storageLocations"] != [sys.argv[3]]):
+    sys.exit("FAIL: existing daily snapshot policy differs from requested settings")
 PY
-}
-
-ensure_policy() {
-  local policy_name="$1"
-  local expected_days="$2"
-  local expected_tier="$3"
-  shift 3
-  local existing_json
-  existing_json=$(gcloud compute resource-policies describe "$policy_name" --project="$PROJECT" --region="$REGION" --format=json 2>/dev/null || true)
-  if [ -z "$existing_json" ]; then
-    "$@"
-  else
-    verify_existing_policy "$existing_json" "$policy_name" "$expected_days" "$expected_tier"
-  fi
-}
-
-ensure_policy "$DAILY_POLICY" 7 daily "${DAILY_ARGS[@]}"
-ensure_policy "$WEEKLY_POLICY" 28 weekly "${WEEKLY_ARGS[@]}"
-"${ATTACH_ARGS[@]}"
-
-echo "Attached snapshot schedules (${DAILY_POLICY}, ${WEEKLY_POLICY}) to /data disk ${DISK_NAME} in ${ZONE}"
+else
+  "${DAILY_ARGS[@]}"
+fi
+if [ -z "$attached" ]; then
+  "${ATTACH_ARGS[@]}"
+fi
+echo "Daily snapshot schedule ${DAILY_POLICY} active on /data disk ${DISK_NAME} in ${ZONE}"

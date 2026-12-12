@@ -34,6 +34,7 @@ Per `design/DESIGN.md` §0.5 (UD2) and `design/SPEC/notes/cloud-desk-final.md` �
 - [ ] **Never copy Mac subscription OAuth/session files** (`~/.claude*`, `~/.codex/auth.json`) onto the VM or commit any API keys/tokens to git.
 - [ ] **Keep all credentials on the root volume** (excluded from `/data` snapshots) and never store API keys or tokens inside `/data` or `agentflow-desk` git repositories.
 - [ ] **GitHub write token** lives only in `/etc/afdesk/git-credential` (`afdesk:afdesk`, `0400`, root volume) and is injected only into `af publish` child processes (never `process.env`, worker envs, or `.git/config`).
+- Fresh GCP hosts without that file start without publish credentials. To enable publishing, install the scoped credential first, remove `/etc/systemd/user/afdesk-server.service.d/no-publish.conf`, then run `systemctl --user daemon-reload` and `systemctl --user restart afdesk-server` as `afdesk`. A missing or invalid configured credential still stops startup.
 - [ ] **Zero GCP credentials on the VM:** no `~/.config/gcloud`, no `GOOGLE_APPLICATION_CREDENTIALS`, and no attached GCE service account.
 
 ## 4. Provisioning & Backup Workflow
@@ -45,13 +46,20 @@ deploy/vm/gcp/firewall-zero-ingress.sh --project <gcp-project> --dry-run
 deploy/vm/gcp/create-vm.sh --project <gcp-project> --dry-run
 deploy/vm/gcp/snapshot-schedule.sh --project <gcp-project> --dry-run
 
+# One-command end-to-end launcher (provisions VM, builds pure-Rust server via IAP,
+# joins Tailscale, locks down zero public ingress, and registers <desk-home>/cloud-hosts.json
+# for the desktop app 로컬 / 클라우드 target switcher):
+deploy/vm/gcp/cloud-host.sh up --project <gcp-project>
+deploy/vm/gcp/cloud-host.sh stop --project <gcp-project>
+deploy/vm/gcp/cloud-host.sh start --project <gcp-project>
+deploy/vm/gcp/cloud-host.sh status --project <gcp-project>
 # 1. Operator workstation: enforce 0 public ingress on tag afdesk-vm
 deploy/vm/gcp/firewall-zero-ingress.sh --project <gcp-project> --network default --tag afdesk-vm
 
 # 2. Operator workstation: create /data disk + Ubuntu 24.04 VM in asia-northeast3-a
 deploy/vm/gcp/create-vm.sh --project <gcp-project> --zone asia-northeast3-a
 
-# 3. Operator workstation: attach daily (7d) + weekly (4w) encrypted snapshot schedules to /data disk
+# 3. GCE supports one schedule per disk. Keep daily /data snapshots for 28 days.
 deploy/vm/gcp/snapshot-schedule.sh --project <gcp-project> --region asia-northeast3 --zone asia-northeast3-a --disk afdesk-vm-data
 
 # 4. Inside the VM (first boot only when /data is unformatted):

@@ -189,7 +189,7 @@ print_next_steps() {
 Next steps (GCP Seoul ${ZONE}, zero public ingress + zero VM GCP creds):
 1. Ensure zero-ingress VPC firewall rule is applied and verified:
    deploy/vm/gcp/firewall-zero-ingress.sh --project ${PROJECT} --network ${NETWORK} --tag ${NETWORK_TAG}
-2. Attach automated daily(7d) + weekly(4w) snapshots to ${DATA_DISK_NAME} only:
+2. Attach daily snapshots with 28-day retention to ${DATA_DISK_NAME} only:
    deploy/vm/gcp/snapshot-schedule.sh --project ${PROJECT} --zone ${ZONE} --disk ${DATA_DISK_NAME}
 3. Inside the VM (first boot only when formatting a fresh /data disk):
    sudo mkfs.ext4 -L afdesk-data /dev/disk/by-id/google-${DEVICE_NAME}

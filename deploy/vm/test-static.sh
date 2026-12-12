@@ -420,5 +420,16 @@ else
   fail "check-sockets.sh disable-to-fail: rogue 0.0.0.0:8080 listener -> exit 1"
 fi
 
+PEER_SS="$TMP_DIR/rogue-peer.ss"
+for addr in '100.64.10.5' '[fd7a:115c:a1e0::1]'; do
+  cp "$GOOD_SS" "$PEER_SS"
+  printf 'tcp LISTEN 0 4096 %s%%tailscale0:52321 *:* users:(("tailscaled",pid=600,fd=31))\n' "$addr" >> "$PEER_SS"
+  if bash "$SCRIPT_DIR/check-sockets.sh" --ss-file "$PEER_SS" --nft-file "$NFT_CONF" >/dev/null 2>&1; then
+    fail "check-sockets.sh: unverified PeerAPI listener $addr"
+  else
+    pass "check-sockets.sh: rejects unverified PeerAPI listener $addr"
+  fi
+done
+
 echo "Summary: passed=$PASS_COUNT failed=$FAIL_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

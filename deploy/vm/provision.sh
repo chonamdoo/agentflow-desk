@@ -165,8 +165,13 @@ install -m 0644 -o root -g root /dev/stdin "$UMASK_PROFILE_DST" <<'EOF'
 umask 0022
 EOF
 
+if ! getent group "$AFDESK_USER" >/dev/null 2>&1; then
+  groupadd "$AFDESK_USER"
+fi
 if ! id -u "$AFDESK_USER" >/dev/null 2>&1; then
-  useradd --create-home --home-dir "$AFDESK_HOME" --shell /bin/bash "$AFDESK_USER"
+  useradd --create-home --home-dir "$AFDESK_HOME" --shell /bin/bash -g "$AFDESK_USER" "$AFDESK_USER"
+elif [ "$(id -gn "$AFDESK_USER")" != "$AFDESK_USER" ]; then
+  usermod -g "$AFDESK_USER" "$AFDESK_USER"
 fi
 AFDESK_UID=$(id -u "$AFDESK_USER")
 loginctl enable-linger "$AFDESK_USER"
@@ -177,6 +182,11 @@ if [ "$SCRIPT_DIR" != "/opt/afdesk" ]; then
   chown -R root:root /opt/afdesk
   chmod 0755 /opt/afdesk/provision.sh /opt/afdesk/afdesk-hostctl \
     /opt/afdesk/check-scope.sh /opt/afdesk/check-sockets.sh /opt/afdesk/check-state-root.sh
+fi
+if [ -d "$SCRIPT_DIR/migrations" ]; then
+  install -d -m 0755 -o root -g root /usr/local/drizzle
+  cp -a "$SCRIPT_DIR/migrations/." /usr/local/drizzle/
+  chown -R root:root /usr/local/drizzle
 fi
 install -d -m 0750 -o root -g "$AFDESK_USER" /etc/afdesk
 install -d -m 0755 -o "$AFDESK_USER" -g "$AFDESK_USER" \
@@ -205,6 +215,10 @@ install -m 0644 -o root -g root "$SCRIPT_DIR/ssh/99-afdesk.conf" "$SSHD_DROPIN_D
 if grep -Eq '^[[:space:]]*AcceptEnv[[:space:]]+' /etc/ssh/sshd_config; then
   sed -i 's/^[[:space:]]*AcceptEnv[[:space:]]\+/# disabled by afdesk provision.sh: &/' /etc/ssh/sshd_config
 fi
+install -d -m 0755 -o root -g root /run/sshd /etc/tmpfiles.d
+install -m 0644 -o root -g root /dev/stdin /etc/tmpfiles.d/afdesk-sshd.conf <<'EOF'
+d /run/sshd 0755 root root -
+EOF
 sshd -t
 systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
 
