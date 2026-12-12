@@ -2095,7 +2095,14 @@ impl DeskDb {
         role_guard: Option<&crate::pm_swarm::RoleTurnGuard>,
         origin: TurnOrigin,
     ) -> Result<Value, DbError> {
-        self.append_session_turn_inner(session_id, action, body, models, (role_guard, None), origin)
+        self.append_session_turn_inner(
+            session_id,
+            action,
+            body,
+            models,
+            (role_guard, None, None),
+            origin,
+        )
     }
 
     pub fn append_session_turn_narrowing_prior(
@@ -2104,9 +2111,10 @@ impl DeskDb {
         action: &str,
         body: &Value,
         models: (Option<&ChatTurnModel>, &TurnEffortPatch),
-        (role_guard, prior): (
+        (role_guard, prior, publish): (
             Option<&crate::pm_swarm::RoleTurnGuard>,
             &PriorFlagNarrow<'_>,
+            Option<&mut dyn FnMut() -> std::io::Result<()>>,
         ),
         origin: TurnOrigin,
     ) -> Result<Value, DbError> {
@@ -2115,7 +2123,7 @@ impl DeskDb {
             action,
             body,
             models,
-            (role_guard, Some(prior)),
+            (role_guard, Some(prior), publish),
             origin,
         )
     }
@@ -2126,9 +2134,10 @@ impl DeskDb {
         action: &str,
         body: &Value,
         (selection, effort_patch): (Option<&ChatTurnModel>, &TurnEffortPatch),
-        (role_guard, prior): (
+        (role_guard, prior, publish): (
             Option<&crate::pm_swarm::RoleTurnGuard>,
             Option<&PriorFlagNarrow<'_>>,
+            Option<&mut dyn FnMut() -> std::io::Result<()>>,
         ),
         origin: TurnOrigin,
     ) -> Result<Value, DbError> {
@@ -2554,6 +2563,9 @@ impl DeskDb {
                 });
                 if let Some(cmid) = client_message_id {
                     response["clientMessageId"] = Value::String(cmid);
+                }
+                if let Some(publish) = publish {
+                    publish()?;
                 }
                 Ok(response)
             })
@@ -3749,6 +3761,7 @@ impl DeskDb {
         session_id: &str,
         input: &Value,
         sender: Option<&str>,
+        publish: Option<&mut dyn FnMut() -> std::io::Result<()>>,
     ) -> Result<(QueuedMessageRecord, Vec<QueuedMessageRecord>), DbError> {
         let sid = session_id.to_string();
         let client_message_id = extract_client_message_id(input)?;
@@ -3798,6 +3811,9 @@ impl DeskDb {
                             code: "queue_item_not_found",
                             message: "Queued item not found".to_string(),
                         })?;
+                if let Some(publish) = publish {
+                    publish()?;
+                }
                 Ok((created, all))
             })
         })
@@ -4990,6 +5006,7 @@ mod tests {
                 &sess.id,
                 &json!({ "text": "queued payload", "clientMessageId": "q-retry-1" }),
                 Some("human"),
+                None,
             )
             .expect("enqueue first");
         assert_eq!(all1.len(), 1);
@@ -4998,6 +5015,7 @@ mod tests {
                 &sess.id,
                 &json!({ "text": "queued payload", "clientMessageId": "q-retry-1" }),
                 Some("human"),
+                None,
             )
             .expect("enqueue duplicate");
         assert_eq!(q1.id, q2.id);

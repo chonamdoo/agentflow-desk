@@ -1004,6 +1004,148 @@ async fn http_req_raw(
 }
 
 #[tokio::test]
+async fn file_only_message_retries_publish_once_across_races_and_restart() {
+    let root = unique_temp_dir("file-replay");
+    let data = root.join("data");
+    for dir in ["lock", "home", "bin", "data", "a", "b"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let calls = root.join("calls");
+    let cli = root.join("provider");
+    write_executable(
+        &cli,
+        &format!(
+            r#"#!/bin/sh
+printf 'call\n' >> "{}"
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"file-replay"}}'
+printf '%s\n' '{{"type":"result","subtype":"success","session_id":"file-replay","result":"ok"}}'
+"#,
+            calls.display()
+        ),
+    );
+    let start = || async {
+        let srv = spawn_server_with_isolated_discovery(
+            make_config(root.join("lock"), data.clone()),
+            root.join("home"),
+            root.join("bin"),
+            true,
+        )
+        .await
+        .unwrap();
+        srv.set_test_provider_bin(Some(cli.clone()));
+        srv
+    };
+    let srv = start().await;
+    let create = |dir: &str| {
+        http_req(
+            srv.port(),
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude", "cwd": root.join(dir)
+            })),
+        )
+    };
+    let (st, a) = create("a").await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, b) = create("b").await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sid = a["sessionId"].as_str().unwrap();
+    let other = b["sessionId"].as_str().unwrap();
+    let attachments = |session: &str| data.join("chat-attachments/sessions").join(session);
+    let count = || fs::read_dir(attachments(sid)).unwrap().count();
+    let endpoint = format!("/api/sessions/{sid}/messages");
+    let body = |id: &str| {
+        json!({"input":{"clientMessageId":id,"attachments":[{
+            "name":"eight.txt","mimeType":"text/plain","dataBase64":"YWJjZGVmZ2g="
+        }]}})
+    };
+    let send = |port, id: &str| http_req(port, Method::POST, &endpoint, Some(body(id)));
+    let mut invalid = body("bad");
+    invalid["input"]["clientMessageId"] = json!(13);
+    for route in ["messages", "queue"] {
+        let (status, _) = http_req(
+            srv.port(),
+            Method::POST,
+            &format!("/api/sessions/{other}/{route}"),
+            Some(invalid.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!attachments(other).exists());
+        assert!(!calls.exists());
+    }
+    let (a, b) = tokio::join!(send(srv.port(), "same"), send(srv.port(), "same"));
+    assert_eq!((a.0, b.0), (StatusCode::OK, StatusCode::OK), "{a:?} {b:?}");
+    assert!(a.1["turnId"].is_string());
+    assert_eq!(a.1["turnId"], b.1["turnId"]);
+    assert_ne!(a.1["duplicate"] == true, b.1["duplicate"] == true);
+    let snap = wait_for_turn_count_idle(srv.port(), sid, 1).await;
+    assert_eq!(snap["turns"][0]["status"], "completed");
+    assert_eq!(send(srv.port(), "same").await.1["duplicate"], true);
+    assert_eq!(count(), 1);
+    let file = fs::read_dir(attachments(sid))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(fs::read(&file).unwrap(), b"abcdefgh");
+    srv.shutdown().await;
+    let srv = start().await;
+    let retry = send(srv.port(), "same").await;
+    assert_eq!(retry.1["turnId"], a.1["turnId"]);
+    assert_eq!(retry.1["duplicate"], true);
+    assert_eq!(count(), 1);
+    let db = DeskDb::open(&data.join("agentflow.db"), Some(&migrations_dir())).unwrap();
+    assert_eq!(
+        db.list_items(sid)
+            .unwrap()
+            .iter()
+            .filter(|r| r.item["kind"] == "user_message")
+            .count(),
+        1
+    );
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "call\n");
+    let (status, snap) = http_req(
+        srv.port(),
+        Method::GET,
+        &format!("/api/sessions/{other}/snapshot"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!snap.to_string().contains("eight.txt"));
+    assert!(!attachments(other).exists());
+    let (status, independent) = send(srv.port(), "different").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(independent["turnId"], a.1["turnId"]);
+    let snap = wait_for_turn_count_idle(srv.port(), sid, 2).await;
+    assert_eq!(snap["turns"].as_array().unwrap().len(), 2);
+    assert_eq!(count(), 2);
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "call\ncall\n");
+    let (st, _) = http_req(srv.port(), Method::POST, &endpoint, Some(invalid)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(count(), 2);
+    let queue = format!("/api/sessions/{sid}/queue");
+    let submit = || http_req(srv.port(), Method::POST, &queue, Some(body("queued")));
+    let (a, b) = tokio::join!(submit(), submit());
+    assert_eq!((a.0, b.0), (StatusCode::CREATED, StatusCode::CREATED));
+    assert_eq!(a.1["message"]["id"], b.1["message"]["id"]);
+    assert_eq!(a.1["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(count(), 3);
+    assert!(
+        fs::read_dir(attachments(sid))
+            .unwrap()
+            .all(|f| { fs::read(f.unwrap().path()).unwrap() == b"abcdefgh" })
+    );
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "call\ncall\n");
+    srv.shutdown().await;
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn image_attachments_ingested_across_create_message_steer_and_bot_handoff() {
     let root = unique_temp_dir("img-att-e2e");
     let lock_home = root.join("lock");
