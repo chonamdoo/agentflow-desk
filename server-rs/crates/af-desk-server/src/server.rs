@@ -469,7 +469,16 @@ impl ServerState {
                     opened.recover_pm_swarm_slices_on_restart()?;
                     #[cfg(unix)]
                     if config.host_mode == HostMode::Normal {
-                        crate::chat_attachments::recover_bot_uploads(&opened, dir)?;
+                        match crate::chat_attachments::recover_bot_uploads(&opened, dir) {
+                            Ok(()) => {}
+                            Err(af_desk_db::DbError::Io(err)) => {
+                                eprintln!(
+                                    "Bot attachment recovery deferred until next boot: {}",
+                                    err.kind()
+                                );
+                            }
+                            Err(err) => return Err(Box::new(err)),
+                        }
                     }
                     let _ = opened.reconcile_orphaned_bot_messages_on_boot()?;
                     let _ = opened.reconcile_orphaned_rooms_on_boot()?;

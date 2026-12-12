@@ -550,6 +550,43 @@ fn same_upload(stage: &Path, path: &Path) -> std::io::Result<bool> {
 }
 
 #[cfg(unix)]
+fn retire_bot_upload(stage: &Path, dest: &Path, id: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let scope = stage.with_file_name(format!(".retire-{id}"));
+    let held = scope.join("file");
+    match fs::DirBuilder::new().mode(0o700).create(&scope) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !fs::symlink_metadata(&scope)?.is_dir() {
+                return Err(err);
+            }
+        }
+        Err(err) => return Err(err),
+    }
+    match fs::symlink_metadata(&held) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if !same_upload(stage, dest)? {
+                return fs::remove_dir(scope);
+            }
+            match fs::rename(dest, &held) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return fs::remove_dir(scope);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(err) => return Err(err),
+    }
+    if !same_upload(stage, &held)? && !same_upload(&held, dest)? {
+        fs::hard_link(&held, dest)?;
+    }
+    fs::remove_file(held)?;
+    fs::remove_dir(scope)
+}
+
+#[cfg(unix)]
 pub(crate) fn recover_bot_uploads(db: &DeskDb, root: &Path) -> Result<(), af_desk_db::DbError> {
     let root = fs::canonicalize(root)?;
     let journal = root.join(BOT_PENDING);
@@ -561,17 +598,18 @@ pub(crate) fn recover_bot_uploads(db: &DeskDb, root: &Path) -> Result<(), af_des
     };
     check(&journal)?;
     db.with_write_tx(|tx| {
-        for entry in fs::read_dir(&journal)? {
-            let entry = entry?;
+        let recover = |entry: fs::DirEntry| -> Result<(), af_desk_db::DbError> {
             if !entry.file_type()?.is_file() {
-                continue;
+                return Ok(());
             }
             let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
+            let Some(name) = name.to_str() else {
+                return Ok(());
+            };
             let mut parts = name.splitn(3, '.');
             let (Some(bot), Some(conv), Some(file)) = (parts.next(), parts.next(), parts.next())
             else {
-                continue;
+                return Ok(());
             };
             if bot.is_empty()
                 || conv.is_empty()
@@ -582,23 +620,34 @@ pub(crate) fn recover_bot_uploads(db: &DeskDb, root: &Path) -> Result<(), af_des
                     .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
                 || file.as_bytes().get(36) != Some(&b'-')
             {
-                continue;
+                return Ok(());
             }
             let dir = root.join("chat-attachments/bots").join(bot).join(conv);
             check(&dir)?;
             let dest = dir.join(file);
-            if same_upload(&entry.path(), &dest)? {
-                let rel = format!("chat-attachments/bots/{bot}/{conv}/{file}");
-                let committed: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM artifacts WHERE id = ?1 AND path = ?2)",
-                    [&file[..36], &rel],
-                    |row| row.get(0),
-                )?;
-                if !committed {
-                    fs::remove_file(&dest)?;
-                }
+            let rel = format!("chat-attachments/bots/{bot}/{conv}/{file}");
+            let committed: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM artifacts WHERE id = ?1 AND path = ?2)",
+                [&file[..36], &rel],
+                |row| row.get(0),
+            )?;
+            if !committed {
+                retire_bot_upload(&entry.path(), &dest, &file[..36])?;
             }
             fs::remove_file(entry.path())?;
+            Ok(())
+        };
+        for entry in fs::read_dir(&journal)? {
+            match entry.map_err(af_desk_db::DbError::from).and_then(&recover) {
+                Ok(()) => {}
+                Err(af_desk_db::DbError::Io(err)) => {
+                    eprintln!(
+                        "Bot attachment cleanup deferred until next boot: {}",
+                        err.kind()
+                    );
+                }
+                Err(err) => return Err(err),
+            }
         }
         Ok(())
     })
@@ -729,24 +778,21 @@ impl PendingUploads {
 
 impl Drop for PendingUploads {
     fn drop(&mut self) {
-        for (index, saved) in self.files.iter().take(self.published).enumerate() {
-            #[cfg(unix)]
-            if let Some(stage) = self.staged.get(index) {
-                match same_upload(stage, &saved.path) {
-                    Ok(true) => {}
-                    Ok(false) => continue,
-                    Err(_) => return,
+        #[cfg(unix)]
+        if !self.staged.is_empty() {
+            for (index, stage) in self.staged.iter().enumerate() {
+                if index < self.published {
+                    let saved = &self.files[index];
+                    if retire_bot_upload(stage, &saved.path, &saved.id).is_err() {
+                        continue;
+                    }
                 }
+                let _ = fs::remove_file(stage);
             }
-            if let Err(e) = fs::remove_file(&saved.path)
-                && e.kind() != std::io::ErrorKind::NotFound
-                && !self.staged.is_empty()
-            {
-                return;
-            }
+            return;
         }
-        for path in &self.staged {
-            let _ = fs::remove_file(path);
+        for saved in self.files.iter().take(self.published) {
+            let _ = fs::remove_file(&saved.path);
         }
     }
 }
@@ -2044,6 +2090,47 @@ mod tests {
         assert!(!paths[1].exists());
         assert_eq!(fs::read(&paths[2]).unwrap(), b"other");
         assert_eq!(fs::read_dir(root.join(BOT_PENDING)).unwrap().count(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_restores_displaced_replacement_and_defers_colliding_recovery() {
+        let root = std::env::temp_dir().join(new_uuid());
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open_in_memory(Some(&migrations)).unwrap();
+        let interrupted = |block: bool| {
+            let (_, mut pending) = stage_bot_uploads(
+                &root, "bot", "conv",
+                &json!({"attachments":[{"name":"file.txt","mimeType":"text/plain","dataBase64":"YQ=="}]}),
+            ).unwrap();
+            pending.publish().unwrap();
+            let dest = pending.files[0].path.clone();
+            let stage = pending.staged.pop().unwrap();
+            let scope = stage.with_file_name(format!(".retire-{}", pending.files[0].id));
+            pending.published = 0;
+            fs::create_dir(&scope).unwrap();
+            fs::remove_file(&dest).unwrap();
+            fs::write(&dest, b"replacement").unwrap();
+            fs::rename(&dest, scope.join("file")).unwrap();
+            if block {
+                fs::write(&dest, b"newer").unwrap();
+            }
+            (dest, stage, scope)
+        };
+        let (blocked, marker, held) = interrupted(true);
+        let (restored, done, _) = interrupted(false);
+        recover_bot_uploads(&db, &root).unwrap();
+        assert_eq!(fs::read(&blocked).unwrap(), b"newer");
+        assert_eq!(fs::read(held.join("file")).unwrap(), b"replacement");
+        assert!(marker.exists());
+        assert_eq!(fs::read(restored).unwrap(), b"replacement");
+        assert!(!done.exists());
+        fs::rename(&blocked, root.join("kept")).unwrap();
+        recover_bot_uploads(&db, &root).unwrap();
+        assert_eq!(fs::read(blocked).unwrap(), b"replacement");
+        assert!(!marker.exists());
+        assert!(!held.exists());
         fs::remove_dir_all(root).unwrap();
     }
 
