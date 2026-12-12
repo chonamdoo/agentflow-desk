@@ -275,7 +275,8 @@ pub use provider_accounts::{
 };
 pub use provider_cli_update::{
     ProviderCliUpdateOutcome, ProviderCliUpdateRecord, ProviderCliUpdateState,
-    ProviderCliUpdateStatus,
+    ProviderCliUpdateStatus, format_provider_cli_update_error,
+    format_provider_cli_update_error_body,
 };
 pub use pty::{
     AttachedPtyInfo, OutputOrigin, ParsedPtyFrame, PtyClient, PtyClientCommand, PtyControlFrame,

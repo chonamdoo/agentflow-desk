@@ -1,60 +1,72 @@
+pub use af_protocol::provider_cli_update::{
+    ProviderCliUpdateOutcome, ProviderCliUpdateRecord, ProviderCliUpdateState,
+    ProviderCliUpdateStatus,
+};
 use reqwest::Method;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::af_ops::AfOperationResult;
 use crate::client::{DeskClient, decode_json_response};
 use crate::error::DeskError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProviderCliUpdateOutcome {
-    Updated,
-    Unchanged,
-    Failed,
-    Unknown,
+pub fn format_provider_cli_update_error(err: &DeskError) -> String {
+    match err {
+        DeskError::HttpStatus { message, .. } => format_provider_cli_update_error_body(message),
+        other => other.to_string(),
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProviderCliUpdateState {
-    Idle,
-    Updating,
+pub fn format_provider_cli_update_error_body(raw: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+        let err_obj = val.get("error").and_then(serde_json::Value::as_object);
+        let code = err_obj
+            .and_then(|o| o.get("code"))
+            .and_then(serde_json::Value::as_str);
+        let defer_reason = err_obj
+            .and_then(|o| o.get("deferReason"))
+            .and_then(serde_json::Value::as_str);
+        if let Some(mapped) = map_known_error_code(code, defer_reason) {
+            return mapped.to_string();
+        }
+        if let Some(msg) = err_obj
+            .and_then(|o| o.get("message"))
+            .and_then(serde_json::Value::as_str)
+            && !msg.trim().is_empty()
+        {
+            return msg.to_string();
+        }
+    }
+    if let Some(mapped) = map_known_error_code(Some(raw.trim()), None) {
+        return mapped.to_string();
+    }
+    raw.to_string()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProviderCliUpdateRecord {
-    pub started_at: String,
-    pub finished_at: String,
-    pub outcome: ProviderCliUpdateOutcome,
-    #[serde(default)]
-    pub before_version: Option<String>,
-    #[serde(default)]
-    pub after_version: Option<String>,
-    #[serde(default)]
-    pub exit_code: Option<i32>,
-    #[serde(default)]
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProviderCliUpdateStatus {
-    pub provider: String,
-    pub installed: bool,
-    #[serde(default)]
-    pub current_version: Option<String>,
-    #[serde(default)]
-    pub latest_version: Option<String>,
-    #[serde(default)]
-    pub new_version_available: Option<bool>,
-    pub state: ProviderCliUpdateState,
-    #[serde(default)]
-    pub last_update: Option<ProviderCliUpdateRecord>,
-    #[serde(default)]
-    pub af_reinstall_needed: bool,
-    #[serde(default)]
-    pub af_reinstall_roots: Option<Vec<String>>,
+fn map_known_error_code(code: Option<&str>, defer_reason: Option<&str>) -> Option<&'static str> {
+    if let Some(reason) = defer_reason {
+        return match reason {
+            "af_run_active" => {
+                Some("진행 중인 af 작업이 있어 업데이트를 미뤘습니다 (af_run_active)")
+            }
+            "provider_turn_running" => Some(
+                "이 프로바이더의 실행 중인 턴이 있어 업데이트를 미뤘습니다 (provider_turn_running)",
+            ),
+            _ => None,
+        };
+    }
+    match code {
+        Some("host_boot_hold") => Some("호스트가 보류 상태여서 업데이트를 시작할 수 없습니다."),
+        Some("estop_active") => Some("전체 정지가 켜져 있어 업데이트를 시작할 수 없습니다."),
+        Some("provider_disabled") => Some("이 프로바이더가 꺼져 있어 업데이트할 수 없습니다."),
+        Some("provider_not_installed") => Some("프로바이더 CLI가 설치되어 있지 않습니다."),
+        Some("provider_update_in_progress") => {
+            Some("이미 이 프로바이더의 CLI 업데이트가 진행 중입니다.")
+        }
+        Some("kit_upgrade_blocked") => {
+            Some("진행 중인 af 작업이 있어 재설치가 차단되었습니다 (kit_upgrade_blocked).")
+        }
+        _ => None,
+    }
 }
 
 impl DeskClient {
@@ -106,7 +118,30 @@ impl DeskClient {
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
-        let _: serde_json::Value = decode_json_response(response).await?;
+        let res: AfOperationResult = decode_json_response(response).await?;
+        if res.timed_out {
+            return Err(DeskError::Protocol(
+                "af 재설치 시간이 초과되었습니다.".to_string(),
+            ));
+        }
+        if res.code == 78 || res.error_code.as_deref() == Some("kit_upgrade_blocked") {
+            return Err(DeskError::Protocol(
+                "진행 중인 af 작업이 있어 재설치가 차단되었습니다 (kit_upgrade_blocked)."
+                    .to_string(),
+            ));
+        }
+        if res.code != 0 {
+            let detail = res
+                .message
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    let err = res.stderr.trim();
+                    if err.is_empty() { None } else { Some(err) }
+                })
+                .unwrap_or("af 재설치에 실패했습니다.");
+            return Err(DeskError::Protocol(format!("{detail} (exit {})", res.code)));
+        }
         Ok(())
     }
 }
@@ -151,6 +186,34 @@ mod tests {
         assert_eq!(
             status.af_reinstall_roots,
             Some(vec!["/tmp/repo-a".to_string(), "/tmp/repo-b".to_string()])
+        );
+    }
+
+    #[test]
+    fn formats_structured_korean_errors() {
+        let deferred = json!({
+            "error": {
+                "code": "provider_update_deferred",
+                "message": "deferred",
+                "deferReason": "af_run_active"
+            }
+        })
+        .to_string();
+        assert_eq!(
+            format_provider_cli_update_error_body(&deferred),
+            "진행 중인 af 작업이 있어 업데이트를 미뤘습니다 (af_run_active)"
+        );
+
+        let estop = json!({
+            "error": {
+                "code": "estop_active",
+                "message": "estop"
+            }
+        })
+        .to_string();
+        assert_eq!(
+            format_provider_cli_update_error_body(&estop),
+            "전체 정지가 켜져 있어 업데이트를 시작할 수 없습니다."
         );
     }
 }

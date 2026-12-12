@@ -140,6 +140,7 @@ pub enum ProviderSettingsAction {
     PatchFailoverSettings(Value),
     TriggerProviderCliUpdate(String),
     ReinstallAfRoot { provider_id: String, root: String },
+    ReloadProviderCliUpdate(String),
 }
 
 pub const ACCOUNT_FAILOVER_PROVIDERS: [&str; 3] = ["claude", "codex", "agy"];
@@ -2422,10 +2423,7 @@ fn render_provider_accounts_settings_observed_internal(
             ));
         }
         providers_card = providers_card.child(row);
-        if state.cli_update_available
-            && let Some(cli_status) = state.cli_updates.get(&item.id)
-            && cli_status.installed
-        {
+        if let Some(cli_status) = visible_provider_cli_update(state, &item.id) {
             providers_card = providers_card.child(render_provider_cli_update_row(
                 idx,
                 &item.id,
@@ -2447,6 +2445,20 @@ fn render_provider_accounts_settings_observed_internal(
         .child(providers_card)
         .child(accounts_card)
         .child(failover_card)
+}
+
+pub fn visible_provider_cli_update<'a>(
+    state: &'a ProviderAccountsViewState,
+    provider_id: &str,
+) -> Option<&'a ProviderCliUpdateStatus> {
+    if !state.cli_update_available {
+        return None;
+    }
+    let status = state.cli_updates.get(provider_id)?;
+    if !status.installed {
+        return None;
+    }
+    Some(status)
 }
 
 fn cli_update_outcome_label(outcome: ProviderCliUpdateOutcome) -> (&'static str, StatusTone) {
@@ -2552,6 +2564,28 @@ fn render_provider_cli_update_row(
         .gap(px(space::S1_5U))
         .child(header);
 
+    if let Some(last) = &status.last_update {
+        if last.before_version.is_some() || last.after_version.is_some() {
+            let before = last.before_version.as_deref().unwrap_or("?");
+            let after = last.after_version.as_deref().unwrap_or("?");
+            container = container.child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.text_tertiary))
+                    .child(format!("{before} → {after}")),
+            );
+        }
+        if last.outcome == ProviderCliUpdateOutcome::Failed && !last.detail.trim().is_empty() {
+            let (danger_fg, _, _) = danger_pill_colors(palette);
+            container = container.child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(danger_fg)
+                    .child(last.detail.trim().to_string()),
+            );
+        }
+    }
+
     if let Some(err) = error_text {
         let (danger_fg, _, _) = danger_pill_colors(palette);
         container = container.child(
@@ -2581,48 +2615,60 @@ fn render_provider_cli_update_row(
                     .text_color(rgb(palette.text_primary))
                     .child("이 프로바이더를 쓰는 af 프로젝트는 재설치가 필요합니다"),
             );
-        if let Some(ref roots) = status.af_reinstall_roots {
-            for (root_idx, root) in roots.iter().enumerate() {
+        match &status.af_reinstall_roots {
+            None => {
                 let cb = on_action.clone();
                 let pid = provider_id.to_string();
-                let root_path = root.clone();
-                let busy = reinstalling_root == Some(root.as_str());
-                let btn_label = if busy {
-                    "재설치 중…"
-                } else {
-                    "재설치"
-                };
-                banner = banner.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::S2U))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .text_size(px(type_scale::XS3))
-                                .text_color(rgb(palette.text_secondary))
-                                .child(root.clone()),
-                        )
-                        .child(small_btn(
-                            palette,
-                            ("provider-cli-reinstall-btn", idx * 64 + root_idx),
-                            btn_label,
-                            move || {
-                                if !busy {
-                                    cb(ProviderSettingsAction::ReinstallAfRoot {
-                                        provider_id: pid.clone(),
-                                        root: root_path.clone(),
-                                    });
-                                }
-                            },
-                        )),
-                );
+                banner = banner.child(small_btn(
+                    palette,
+                    ("provider-cli-reinstall-reload-btn", idx),
+                    "목록 다시 불러오기",
+                    move || cb(ProviderSettingsAction::ReloadProviderCliUpdate(pid.clone())),
+                ));
+            }
+            Some(roots) => {
+                for (root_idx, root) in roots.iter().enumerate() {
+                    let cb = on_action.clone();
+                    let pid = provider_id.to_string();
+                    let root_path = root.clone();
+                    let busy = reinstalling_root == Some(root.as_str());
+                    let btn_label = if busy {
+                        "재설치 중…"
+                    } else {
+                        "재설치"
+                    };
+                    banner = banner.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::S2U))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(palette.text_secondary))
+                                    .child(root.clone()),
+                            )
+                            .child(small_btn(
+                                palette,
+                                ("provider-cli-reinstall-btn", idx * 64 + root_idx),
+                                btn_label,
+                                move || {
+                                    if !busy {
+                                        cb(ProviderSettingsAction::ReinstallAfRoot {
+                                            provider_id: pid.clone(),
+                                            root: root_path.clone(),
+                                        });
+                                    }
+                                },
+                            )),
+                    );
+                }
             }
         }
         container = container.child(banner);
@@ -4315,5 +4361,31 @@ exit 1
             ThemePalette::for_mode(crate::theme::ThemeMode::Light),
             |_| {},
         );
+    }
+
+    #[test]
+    fn cli_update_row_stays_hidden_when_capability_is_off() {
+        let mut state = ProviderAccountsViewState {
+            cli_update_available: false,
+            ..Default::default()
+        };
+        state.cli_updates.insert(
+            "claude".to_string(),
+            ProviderCliUpdateStatus {
+                provider: "claude".to_string(),
+                installed: true,
+                current_version: Some("1.0.0".to_string()),
+                latest_version: None,
+                new_version_available: None,
+                state: ProviderCliUpdateState::Idle,
+                last_update: None,
+                af_reinstall_needed: false,
+                af_reinstall_roots: Some(Vec::new()),
+            },
+        );
+        assert!(visible_provider_cli_update(&state, "claude").is_none());
+
+        state.cli_update_available = true;
+        assert!(visible_provider_cli_update(&state, "claude").is_some());
     }
 }

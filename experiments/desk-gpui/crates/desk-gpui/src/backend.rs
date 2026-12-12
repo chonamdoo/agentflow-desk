@@ -650,6 +650,10 @@ pub enum BackendMsg {
         provider_id: String,
         result: Result<desk_protocol::ProviderCliUpdateStatus, String>,
     },
+    ProviderCliReinstallStarted {
+        generation: u64,
+        root: String,
+    },
     ProviderCliReinstallResult {
         generation: u64,
         provider_id: String,
@@ -837,6 +841,7 @@ impl BackendMsg {
             | Self::ProviderAccountProbeStarted(generation, ..)
             | Self::ProviderAccountActionResult(generation, ..)
             | Self::ProviderCliUpdateLoaded { generation, .. }
+            | Self::ProviderCliReinstallStarted { generation, .. }
             | Self::ProviderCliReinstallResult { generation, .. }
             | Self::ProviderFailoverToast(generation, _)
             | Self::ProviderLimitReached(generation, _)
@@ -3645,36 +3650,139 @@ impl BackendController {
         });
     }
 
-    pub fn trigger_provider_cli_update(&self, generation: u64, provider_id: String) {
-        let Some((_, client)) = self.quota_request(generation, &self.quota_requests.action) else {
+    pub fn load_provider_cli_updates(&self, generation: u64, provider_ids: Vec<String>) {
+        for provider_id in provider_ids {
+            self.load_provider_cli_update(generation, provider_id);
+        }
+    }
+
+    pub fn load_provider_cli_update(&self, generation: u64, provider_id: String) {
+        let Some(client) = self.client_for_view(generation) else {
             return;
         };
         let tx = self.ui_tx.clone();
+        let active_gen = self.realtime_gen.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .get_provider_cli_update(&provider_id)
+                .await
+                .map_err(|e| desk_protocol::format_provider_cli_update_error(&e));
+            let should_poll = matches!(
+                &result,
+                Ok(status) if status.state == desk_protocol::ProviderCliUpdateState::Updating
+            );
+            let _ = tx
+                .send(BackendMsg::ProviderCliUpdateLoaded {
+                    generation,
+                    provider_id: provider_id.clone(),
+                    result,
+                })
+                .await;
+            if should_poll {
+                Self::poll_provider_cli_update_until_idle(
+                    client,
+                    tx,
+                    active_gen,
+                    generation,
+                    provider_id,
+                )
+                .await;
+            }
+        });
+    }
+
+    pub fn trigger_provider_cli_update(&self, generation: u64, provider_id: String) {
+        let Some(client) = self.client_for_view(generation) else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let active_gen = self.realtime_gen.clone();
         self.runtime.spawn(async move {
             let result = client
                 .trigger_provider_cli_update(&provider_id)
                 .await
-                .map_err(|e| e.to_string());
+                .map_err(|e| desk_protocol::format_provider_cli_update_error(&e));
+            let should_poll = matches!(
+                &result,
+                Ok(status) if status.state == desk_protocol::ProviderCliUpdateState::Updating
+            );
             let _ = tx
                 .send(BackendMsg::ProviderCliUpdateLoaded {
                     generation,
-                    provider_id,
+                    provider_id: provider_id.clone(),
                     result,
                 })
                 .await;
+            if should_poll {
+                Self::poll_provider_cli_update_until_idle(
+                    client,
+                    tx,
+                    active_gen,
+                    generation,
+                    provider_id,
+                )
+                .await;
+            }
         });
     }
 
+    async fn poll_provider_cli_update_until_idle(
+        client: DeskClient,
+        tx: async_channel::Sender<BackendMsg>,
+        active_gen: Arc<AtomicU64>,
+        generation: u64,
+        provider_id: String,
+    ) {
+        for _ in 0..900 {
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            if active_gen.load(Ordering::Acquire) != generation {
+                break;
+            }
+            match client.get_provider_cli_update(&provider_id).await {
+                Ok(status) => {
+                    let still_updating =
+                        status.state == desk_protocol::ProviderCliUpdateState::Updating;
+                    let _ = tx
+                        .send(BackendMsg::ProviderCliUpdateLoaded {
+                            generation,
+                            provider_id: provider_id.clone(),
+                            result: Ok(status),
+                        })
+                        .await;
+                    if !still_updating {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::ProviderCliUpdateLoaded {
+                            generation,
+                            provider_id,
+                            result: Err(desk_protocol::format_provider_cli_update_error(&err)),
+                        })
+                        .await;
+                    break;
+                }
+            }
+        }
+    }
+
     pub fn reinstall_af_root(&self, generation: u64, provider_id: String, root: String) {
-        let Some((_, client)) = self.quota_request(generation, &self.quota_requests.action) else {
+        let Some(client) = self.client_for_view(generation) else {
             return;
         };
+        let _ = self
+            .ui_tx
+            .try_send(BackendMsg::ProviderCliReinstallStarted {
+                generation,
+                root: root.clone(),
+            });
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let result = client
                 .reinstall_af_root(&root)
                 .await
-                .map_err(|e| e.to_string());
+                .map_err(|e| desk_protocol::format_provider_cli_update_error(&e));
             if result.is_ok()
                 && let Ok(updated) = client.get_provider_cli_update(&provider_id).await
             {

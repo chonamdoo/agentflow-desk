@@ -33,13 +33,13 @@ export function useTriggerProviderCliUpdate(providerId: string) {
   });
 }
 
-export function useReinstallAfRoot(providerId: string) {
+export function useReinstallAfRoot(_providerId: string) {
   const client = useClient();
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (root: string) => client.afOp("install", { path: root }),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: providerCliUpdateKey(providerId) });
+      void queryClient.invalidateQueries({ queryKey: ["setup", "provider-cli-update"] });
     },
   });
 }
@@ -78,7 +78,22 @@ function formatTriggerError(error: unknown): string {
     if (error.deferReason === "provider_turn_running") {
       return "이 프로바이더의 실행 중인 턴이 있어 업데이트를 미뤘습니다 (provider_turn_running)";
     }
-    return error.message;
+    switch (error.code) {
+      case "host_boot_hold":
+        return "호스트가 보류 상태여서 업데이트를 시작할 수 없습니다.";
+      case "estop_active":
+        return "전체 정지가 켜져 있어 업데이트를 시작할 수 없습니다.";
+      case "provider_disabled":
+        return "이 프로바이더가 꺼져 있어 업데이트할 수 없습니다.";
+      case "provider_not_installed":
+        return "프로바이더 CLI가 설치되어 있지 않습니다.";
+      case "provider_update_in_progress":
+        return "이미 이 프로바이더의 CLI 업데이트가 진행 중입니다.";
+      case "kit_upgrade_blocked":
+        return "진행 중인 af 작업이 있어 재설치가 차단되었습니다 (kit_upgrade_blocked).";
+      default:
+        return error.message;
+    }
   }
   return error instanceof Error ? error.message : String(error);
 }
@@ -94,12 +109,12 @@ export function ProviderCliUpdateRow({
   const cliUpdateAvailable = isCapabilityAvailable(capabilities, "providers.cli_update");
   const enabled = cliUpdateAvailable && installed;
 
-  const { data } = useProviderCliUpdate(providerId, enabled);
+  const { data, refetch, isFetching } = useProviderCliUpdate(providerId, enabled);
   const triggerMutation = useTriggerProviderCliUpdate(providerId);
   const reinstallMutation = useReinstallAfRoot(providerId);
   const [reinstallingRoot, setReinstallingRoot] = useState<string | null>(null);
 
-  if (!enabled) return null;
+  if (!enabled || data?.installed === false) return null;
 
   const isUpdating = data?.state === "updating" || triggerMutation.isPending;
   const lastUpdate = data?.lastUpdate ?? null;
@@ -191,7 +206,20 @@ export function ProviderCliUpdateRow({
               <TriangleAlert className="size-3.5 shrink-0 text-[var(--needs)]" aria-hidden="true" />
               <span>이 프로바이더를 쓰는 af 프로젝트는 재설치가 필요합니다</span>
             </div>
-            {data.afReinstallRoots && data.afReinstallRoots.length > 0 ? (
+            {data.afReinstallRoots === null ? (
+              <div className="mt-1.5">
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={isFetching}
+                  data-testid={`provider-cli-reinstall-reload-${providerId}`}
+                  onClick={() => void refetch()}
+                >
+                  <RefreshCw className={cn("size-3", isFetching && "animate-spin")} />
+                  목록 다시 불러오기
+                </Button>
+              </div>
+            ) : data.afReinstallRoots.length > 0 ? (
               <ul className="mt-1.5 space-y-1">
                 {data.afReinstallRoots.map((root, idx) => {
                   const busy = reinstallingRoot === root && reinstallMutation.isPending;
@@ -224,9 +252,7 @@ export function ProviderCliUpdateRow({
                 className="t-3xs mt-1 text-status-failed/90"
                 data-testid={`provider-cli-reinstall-error-${providerId}`}
               >
-                {reinstallMutation.error instanceof Error
-                  ? reinstallMutation.error.message
-                  : String(reinstallMutation.error)}
+                {formatTriggerError(reinstallMutation.error)}
               </div>
             ) : null}
           </div>

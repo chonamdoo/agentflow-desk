@@ -11,6 +11,10 @@ use af_desk_db::{
     DbError, DeskDb, ProjectionReader, is_provider_disabled, read_disabled_providers,
 };
 use af_protocol::host_mode::HostMode;
+pub use af_protocol::provider_cli_update::{
+    ProviderCliUpdateOutcome as UpdateOutcome, ProviderCliUpdateRecord as LastUpdateRecord,
+    ProviderCliUpdateState, ProviderCliUpdateStatus as ProviderUpdateStatusResponse,
+};
 use af_redact::redact_sensitive_text_untruncated;
 use bytes::Bytes;
 use http::StatusCode;
@@ -207,32 +211,11 @@ pub fn provider_update_in_progress_db_error() -> DbError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UpdateOutcome {
-    Updated,
-    Unchanged,
-    Failed,
-    Unknown,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveUpdateRecord {
     pub started_at: String,
     pub before_version: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LastUpdateRecord {
-    pub started_at: String,
-    pub finished_at: String,
-    pub outcome: UpdateOutcome,
-    pub before_version: Option<String>,
-    pub after_version: Option<String>,
-    pub exit_code: Option<i32>,
-    pub detail: String,
 }
 
 fn default_reinstall_roots() -> Option<Vec<String>> {
@@ -277,20 +260,6 @@ impl ProviderUpdatePersistedEntry {
 pub struct ProviderUpdatesStore {
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderUpdatePersistedEntry>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProviderUpdateStatusResponse {
-    pub provider: String,
-    pub installed: bool,
-    pub current_version: Option<String>,
-    pub latest_version: Option<String>,
-    pub new_version_available: Option<bool>,
-    pub state: String,
-    pub last_update: Option<LastUpdateRecord>,
-    pub af_reinstall_needed: bool,
-    pub af_reinstall_roots: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -584,9 +553,9 @@ impl ProviderUpdateManager {
         }
 
         let state = if self.is_provider_updating(provider) {
-            "updating"
+            ProviderCliUpdateState::Updating
         } else {
-            "idle"
+            ProviderCliUpdateState::Idle
         };
 
         let af_reinstall_needed = entry.af_reinstall_needed();
@@ -596,7 +565,7 @@ impl ProviderUpdateManager {
             current_version,
             latest_version: None,
             new_version_available: None,
-            state: state.to_string(),
+            state,
             last_update: entry.last_update,
             af_reinstall_needed,
             af_reinstall_roots: entry.af_reinstall_roots,
@@ -783,7 +752,7 @@ impl ProviderUpdateManager {
             current_version: response_current_version,
             latest_version: None,
             new_version_available: None,
-            state: "updating".to_string(),
+            state: ProviderCliUpdateState::Updating,
             last_update: entry_snapshot.last_update,
             af_reinstall_needed,
             af_reinstall_roots: entry_snapshot.af_reinstall_roots,

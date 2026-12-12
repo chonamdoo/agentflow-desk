@@ -10409,6 +10409,10 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::ProviderCliReinstallStarted { root, .. } => {
+                self.provider_accounts_state.cli_reinstalling_root = Some(root);
+                cx.notify();
+            }
             BackendMsg::ProviderCliReinstallResult {
                 provider_id,
                 root,
@@ -11417,6 +11421,23 @@ impl DeskApp {
             self.af_workflow_defaults =
                 af_workflow_codec::parse_workflow_defaults_from_settings(&registry, &snap.settings);
             self.provider_accounts_state.sync_from_snapshot(snap);
+            if self.provider_accounts_state.cli_update_available {
+                let gen_id = self.quota_connection_generation.load(Ordering::Acquire);
+                let cli_ids: Vec<String> = self
+                    .provider_accounts_state
+                    .installed_providers
+                    .iter()
+                    .map(|p| {
+                        self.provider_accounts_state
+                            .registry
+                            .normalize_or_raw(&p.id)
+                    })
+                    .filter(|id| matches!(id.as_str(), "claude" | "codex" | "agy"))
+                    .collect();
+                if !cli_ids.is_empty() {
+                    self.backend.load_provider_cli_updates(gen_id, cli_ids);
+                }
+            }
             if let Some(mode) = snap.host_mode {
                 let headless =
                     self.surface_state.host_mode.headless_host || self.connection_mode.is_remote();
@@ -14734,6 +14755,9 @@ impl DeskApp {
                     }
                     ProviderSettingsAction::ReinstallAfRoot { provider_id, root } => {
                         backend.reinstall_af_root(view_generation, provider_id, root);
+                    }
+                    ProviderSettingsAction::ReloadProviderCliUpdate(id) => {
+                        backend.load_provider_cli_update(view_generation, id);
                     }
                 },
                 move |search_action| {
