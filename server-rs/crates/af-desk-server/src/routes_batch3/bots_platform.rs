@@ -2558,6 +2558,32 @@ async fn handle_rooms_route(
     let room_id = rid.to_string();
     match action {
         "messages" => {
+            let mut body = body;
+            let key = match af_desk_db::rooms::RoomSendKey::from_request(ctx.actor, &mut body) {
+                Ok(key) => key,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
+            let key = if let Some(key) = key {
+                let rid = room_id.clone();
+                match run_db(ctx.db, move |db| {
+                    Ok((db.replay_room_send(&rid, &key)?, key))
+                })
+                .await
+                {
+                    Ok((Some(sent), _)) => {
+                        return Some(json_response_opts(
+                            StatusCode::OK,
+                            &sent,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                    Ok((None, key)) => Some(key),
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                }
+            } else {
+                None
+            };
             let reply_target = match parse_room_reply_target(&body) {
                 Ok(target) => target,
                 Err((code, msg)) => return Some(ctx.err(StatusCode::BAD_REQUEST, code, &msg)),
@@ -2643,6 +2669,8 @@ async fn handle_rooms_route(
             let explicit_for_check = explicit_target.clone();
             let reply_for_check = reply_target.clone();
             let room_msg_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
+            let runtime = room_runner_runtime(ctx);
+            let owner_initiated = crate::triangulation::is_triangulation_owner_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
                 if should_spawn {
                     let room = db.get_p4_room(&rid_for_db)?;
@@ -2667,25 +2695,27 @@ async fn handle_rooms_route(
                 }
                 let flags =
                     crate::policy_shadow::room_turn_grant_flags(&rid_for_db, room_msg_grant);
-                let sent = if pending.has_uploads() {
-                    db.send_p4_room_message_with_uploads(&rid_for_db, &body, &flags, &mut |tx| {
-                        pending.publish_room(tx, &rid_for_db)
-                    })?
+                let v = if pending.has_uploads() {
+                    db.send_p4_room_request(
+                        &rid_for_db,
+                        &body,
+                        &flags,
+                        key.as_ref(),
+                        Some(&mut |tx| pending.publish_room(tx, &rid_for_db)),
+                    )?
                 } else {
-                    db.send_p4_room_message_recording(&rid_for_db, &body, &flags)?
+                    db.send_p4_room_request(&rid_for_db, &body, &flags, key.as_ref(), None)?
                 };
+                if v["duplicate"] == true {
+                    return Ok(v);
+                }
                 pending.finish();
-                Ok(sent)
-            })
-            .await;
-            Some(match res {
-                Ok(v) => {
-                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                if should_spawn {
                     let queued_only = v["queued"].as_bool() == Some(true);
                     let steered_in_flight = v["steered"].as_bool() == Some(true)
-                        && has_active_room_run(ctx.state, &room_id);
+                        && has_active_room_run(&runtime.state, &room_id);
                     let has_members = v["members"].as_array().is_some_and(|m| !m.is_empty());
-                    if should_spawn && !queued_only && !steered_in_flight && has_members {
+                    if !queued_only && !steered_in_flight && has_members {
                         let trigger_content = v["message"]["content"]
                             .as_str()
                             .unwrap_or_default()
@@ -2694,7 +2724,7 @@ async fn handle_rooms_route(
                             v["message"]["messageId"].as_str().map(ToString::to_string);
                         let chain_id = v["activeChainId"].as_str().map(ToString::to_string);
                         spawn_room_run(
-                            room_runner_runtime(ctx),
+                            runtime,
                             RoomRunRequest {
                                 room_id,
                                 chain_id,
@@ -2703,15 +2733,20 @@ async fn handle_rooms_route(
                                 explicit_target_bot_id: explicit_target,
                                 reply_target,
                                 deep_drill: room_deep_drill,
-                                owner_initiated: crate::triangulation::is_triangulation_owner_actor(
-                                    ctx.actor,
-                                ),
+                                owner_initiated,
                                 elevation_grant: room_msg_grant,
                             },
                         );
-                    } else if should_spawn && is_stop_and_send && !has_members {
-                        cancel_active_room_run(ctx.state, &room_id);
+                    } else if is_stop_and_send && !has_members {
+                        cancel_active_room_run(&runtime.state, &room_id);
                     }
+                }
+                Ok(v)
+            })
+            .await;
+            Some(match res {
+                Ok(v) => {
+                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
                 }
                 Err(af_desk_db::DbError::Conflict { code, message })

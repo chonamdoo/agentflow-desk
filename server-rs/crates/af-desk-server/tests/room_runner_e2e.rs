@@ -725,6 +725,94 @@ async fn two_bot_sequential_relay_shared_history_wire_schema_and_ws_events() {
 }
 
 #[tokio::test]
+async fn room_retry_binds_recipient_bytes_and_queue_across_restart() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (status, room) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms",
+            json!({"roomId":"retry","memberBotIds":["bot-a","bot-b"]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{room}");
+    let url = "/api/rooms/retry/messages";
+    let mut first = json!({"clientMessageId":"first","content":"QUEUE_FILES_GATE first",
+        "replyTarget":{"mode":"bot","botId":"bot-a"}});
+    let ((s1, a), (s2, b)) = tokio::join!(
+        fixture.request(Method::POST, url, first.clone()),
+        fixture.request(Method::POST, url, first.clone())
+    );
+    assert_eq!((s1, s2), (StatusCode::OK, StatusCode::OK), "{a} {b}");
+    assert_ne!(a["duplicate"] == true, b["duplicate"] == true);
+    assert!(a["message"]["messageId"].is_string());
+    assert_eq!(a["message"]["messageId"], b["message"]["messageId"]);
+    tokio::time::timeout(TIMEOUT, async {
+        while !fixture.root.join("queue.ready").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("first invocation");
+    let queued = json!({"clientMessageId":"second","content":"QUEUE_FILES_GATE second",
+        "sendMode":"queue","turnSeq":a["turnSeq"],"replyTarget":{"mode":"bot","botId":"bot-b"},
+        "attachments":[{"name":"same.txt","mimeType":"text/plain","dataBase64":"c2Vjb25k"}]});
+    let ((s1, x), (s2, y)) = tokio::join!(
+        fixture.request(Method::POST, url, queued.clone()),
+        fixture.request(Method::POST, url, queued.clone())
+    );
+    assert_eq!((s1, s2), (StatusCode::OK, StatusCode::OK), "{x} {y}");
+    assert_eq!(x["queuedCount"], 1);
+    assert_eq!(y["queuedCount"], 1);
+    let queue_id = &x["queueItem"]["queueId"];
+    assert!(queue_id.is_string());
+    assert_eq!(queue_id, &y["queueItem"]["queueId"]);
+    for (path, replacement) in [
+        ("/content", "changed"),
+        ("/replyTarget/botId", "bot-a"),
+        ("/attachments/0/dataBase64", "Zmlyc3Q="),
+        ("/sendMode", "stop_and_send"),
+    ] {
+        let mut altered = queued.clone();
+        *altered.pointer_mut(path).unwrap() = json!(replacement);
+        let (status, err) = fixture.request(Method::POST, url, altered).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{err}");
+        assert_eq!(err["error"]["code"], "room_message_id_conflict");
+    }
+    fs::write(fixture.root.join("queue.release"), "").unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        while fixture.call_count() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("queue drained");
+    let done = fixture.wait_for_room_state("retry", "COMPLETED").await;
+    assert_eq!(done["messages"].as_array().unwrap().len(), 4);
+    assert_eq!(fixture.invocation(2, "bytes"), "second\n");
+    assert_eq!(fixture.invocation(2, "provider"), "claude");
+    fixture.server.shutdown().await;
+    let fixture = Fixture::start_at(fixture.root).await;
+    let (status, replay) = fixture.request(Method::POST, url, queued).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay["queuedCount"], 0);
+    assert_eq!(queue_id, &replay["queueItem"]["queueId"]);
+    let (status, replay) = fixture.request(Method::POST, url, first.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay["duplicate"], true);
+    assert_eq!(replay["message"]["messageId"], a["message"]["messageId"]);
+    assert_eq!(fixture.call_count(), 2);
+    first["clientMessageId"] = json!("new");
+    let (status, fresh) = fixture.request(Method::POST, url, first).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(fresh["message"]["messageId"], a["message"]["messageId"]);
+    let done = fixture.wait_for_room_state("retry", "COMPLETED").await;
+    assert_eq!(done["messages"].as_array().unwrap().len(), 6);
+    assert_eq!(fixture.call_count(), 3);
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn room_queue_delivers_only_each_messages_own_files() {
     let fixture = Fixture::start().await;
     fixture.create_two_bots().await;

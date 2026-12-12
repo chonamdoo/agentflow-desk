@@ -282,10 +282,12 @@ fn p05_room_queue_rollback() {
         let result = if steer == 0 {
             db.enqueue_p4_room_queue_recording("room", &json!({"content":content}), &flags)
         } else {
-            db.send_p4_room_message_recording(
+            db.send_p4_room_request(
                 "room",
                 &json!({"content":content, "sendMode":"steer"}),
                 &flags,
+                None,
+                None,
             )
         };
         if result.is_ok()
