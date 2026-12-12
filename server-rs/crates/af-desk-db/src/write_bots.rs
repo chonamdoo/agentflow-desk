@@ -3707,7 +3707,13 @@ impl DeskDb {
         body: &Value,
         initial_assistant_content: Option<&str>,
     ) -> Result<Value, DbError> {
-        self.upsert_checked_bot_chat_turn(bot_id, body, initial_assistant_content, Ok(()))
+        self.upsert_checked_bot_chat_turn(
+            bot_id,
+            body,
+            initial_assistant_content,
+            Ok(()),
+            |_, _| Ok(()),
+        )
     }
 
     pub fn upsert_checked_bot_chat_turn(
@@ -3716,6 +3722,7 @@ impl DeskDb {
         body: &Value,
         initial_assistant_content: Option<&str>,
         new_turn_admission: Result<(), DbError>,
+        publish: impl FnOnce(&Connection, &str) -> Result<(), DbError>,
     ) -> Result<Value, DbError> {
         let bot = self.get_bot(bot_id)?;
         let bid = bot
@@ -3842,6 +3849,7 @@ impl DeskDb {
                 {
                     observe_first_chat_on_conn(tx, &bid, now)?;
                 }
+                publish(tx, &conv_id)?;
                 Ok(build_bot_chat_turn_payload(BotChatTurnPayloadSpec {
                     bot_id: &bid,
                     conversation_id: &conv_id,
@@ -7934,6 +7942,7 @@ impl DeskDb {
     pub fn persist_host_controlled_chat_turn(
         &self,
         input: HostChatTurnInput<'_>,
+        publish: impl FnOnce(&Connection, &str) -> Result<(), DbError>,
     ) -> Result<Value, DbError> {
         let bot = self.get_bot(input.bot_id)?;
         let bid = bot
@@ -7976,12 +7985,20 @@ impl DeskDb {
                 {
                     return Ok(dup_payload);
                 }
-                tx.execute(
+                let changed = tx.execute(
                     "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at) \
                      VALUES (?1, ?2, ?3, ?4, ?4) \
-                     ON CONFLICT(conversation_id) DO UPDATE SET updated_at = excluded.updated_at",
+                     ON CONFLICT(conversation_id) DO UPDATE SET updated_at = excluded.updated_at
+                     WHERE bot_conversations.bot_id = excluded.bot_id",
                     params![conversation_id, bid, title, now],
                 )?;
+                if changed == 0 {
+                    return Err(DbError::Conflict {
+                        code: "bot_conversation_mismatch",
+                        message: "Conversation belongs to a different bot".to_owned(),
+                    });
+                }
+                publish(tx, conversation_id)?;
                 let next_seq: i64 = tx.query_row(
                     "SELECT COALESCE(MAX(seq), 0) + 1 FROM bot_chat_messages WHERE conversation_id = ?1",
                     [conversation_id],

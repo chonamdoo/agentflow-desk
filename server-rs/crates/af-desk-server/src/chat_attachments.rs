@@ -1,7 +1,6 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use af_desk_db::DeskDb;
 use af_desk_db::write::new_uuid;
@@ -9,8 +8,6 @@ use af_desk_db::write_sessions::RegisterArtifactParams;
 use http::StatusCode;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-
-use crate::routes_batch1::run_db;
 
 pub const MAX_CHAT_ATTACHMENTS: usize = 4;
 pub const MAX_SINGLE_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
@@ -523,19 +520,19 @@ pub fn ingest_chat_attachments(
     ingest_chat_attachments_segments(data_dir, &[&safe_scope_kind, &safe_scope_id], body)
 }
 
-pub fn ingest_bot_conversation_chat_attachments(
+pub(crate) fn stage_bot_uploads(
     data_dir: &Path,
     bot_id: &str,
     conversation_id: &str,
     body: &Value,
-) -> Result<(Value, Vec<SavedChatAttachment>), AttachmentError> {
+) -> Result<(Value, PendingUploads), AttachmentError> {
     let safe_bot_id = sanitize_path_segment(bot_id, "default");
     let safe_conv_id = sanitize_path_segment(conversation_id, "default");
-    ingest_chat_attachments_segments(data_dir, &["bots", &safe_bot_id, &safe_conv_id], body)
+    stage_chat_attachments(data_dir, &["bots", &safe_bot_id, &safe_conv_id], body)
 }
 
 #[derive(Default)]
-pub(crate) struct PendingUploads {
+pub struct PendingUploads {
     files: Vec<SavedChatAttachment>,
     contents: Vec<Vec<u8>>,
     data_dir: PathBuf,
@@ -553,13 +550,22 @@ impl PendingUploads {
         tx: &af_desk_db::rusqlite::Connection,
         room_id: &str,
     ) -> Result<Vec<String>, af_desk_db::DbError> {
+        self.publish_chat(tx, room_id)?;
+        Ok(self.files.iter().map(|att| att.id.clone()).collect())
+    }
+
+    pub(crate) fn publish_chat(
+        &mut self,
+        tx: &af_desk_db::rusqlite::Connection,
+        owner_id: &str,
+    ) -> Result<(), af_desk_db::DbError> {
         for (att, bytes) in self.files.iter().zip(&self.contents) {
             let rel_path = relative_attachment_path(&self.data_dir, &att.path)
-                .ok_or_else(|| std::io::Error::other("invalid room attachment path"))?;
+                .ok_or_else(|| std::io::Error::other("invalid chat attachment path"))?;
             let sha256 = format!("{:x}", Sha256::digest(bytes));
-            af_desk_db::rooms::register_room_attachment_tx(
+            DeskDb::register_chat_attachment_tx(
                 tx,
-                room_id,
+                owner_id,
                 &RegisterArtifactParams {
                     id: &att.id,
                     kind: if att.is_image { "image" } else { "file" },
@@ -574,7 +580,7 @@ impl PendingUploads {
             )?;
         }
         self.publish()?;
-        Ok(self.files.iter().map(|att| att.id.clone()).collect())
+        Ok(())
     }
 
     pub(crate) fn has_uploads(&self) -> bool {
@@ -825,31 +831,6 @@ pub fn register_saved_attachments_as_artifacts_on_db(
             session_id,
         });
     }
-}
-
-pub async fn register_saved_attachments_as_artifacts(
-    db: &Arc<DeskDb>,
-    data_dir: &Path,
-    project_id: Option<String>,
-    session_id: Option<String>,
-    attachments: &[SavedChatAttachment],
-) {
-    if attachments.is_empty() {
-        return;
-    }
-    let data_dir_owned = data_dir.to_path_buf();
-    let owned_attachments = attachments.to_vec();
-    let _ = run_db(db, move |d| {
-        register_saved_attachments_as_artifacts_on_db(
-            d,
-            &data_dir_owned,
-            project_id.as_deref(),
-            session_id.as_deref(),
-            &owned_attachments,
-        );
-        Ok(())
-    })
-    .await;
 }
 
 fn resolve_contained_attachment_file(data_dir: &Path, candidate: &Path) -> Option<PathBuf> {
@@ -1826,6 +1807,66 @@ mod tests {
     }
 
     #[test]
+    fn bot_upload_rollback_removes_only_its_own_files_and_all_new_metadata() {
+        let root = std::env::temp_dir().join(new_uuid());
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open_in_memory(Some(&migrations)).unwrap();
+        db.create_bot(&json!({"botId":"writer", "slug":"writer", "displayName":"Writer", "agentHarness":"codex"})).unwrap();
+        let stage = |key: &str| {
+            stage_bot_uploads(&root, "writer", "conv-writer", &json!({
+            "clientMessageId":key, "content":"test",
+            "attachments":[{"name":"a.txt","mimeType":"text/plain","dataBase64":"YQ=="},{"name":"b.txt","mimeType":"text/plain","dataBase64":"Yg=="}]
+        })).unwrap()
+        };
+        let (body, mut accepted) = stage("first");
+        let first = db
+            .upsert_checked_bot_chat_turn("writer", &body, None, Ok(()), |tx, owner| {
+                accepted.publish_chat(tx, owner)
+            })
+            .unwrap();
+        let saved = accepted.finish();
+        let (body, duplicate) = stage("first");
+        let replay = db
+            .upsert_checked_bot_chat_turn("writer", &body, None, Ok(()), |_, _| {
+                panic!("duplicate must not publish")
+            })
+            .unwrap();
+        assert_eq!(
+            first["userMessage"]["messageId"],
+            replay["userMessage"]["messageId"]
+        );
+        assert!(replay["duplicate"].as_bool().unwrap());
+        assert!(!duplicate.files()[0].path.exists());
+        let (body, mut rejected) = stage("second");
+        let partial = rejected.files()[0].path.clone();
+        let collision = rejected.files()[1].path.clone();
+        fs::write(&collision, b"pre-existing").unwrap();
+        let failed = db.upsert_checked_bot_chat_turn("writer", &body, None, Ok(()), |tx, owner| {
+            rejected.publish_chat(tx, owner)
+        });
+        assert!(
+            matches!(failed, Err(af_desk_db::DbError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(fs::read(&partial).unwrap(), b"a");
+        drop(rejected);
+        assert!(!partial.exists());
+        assert_eq!(fs::read(&collision).unwrap(), b"pre-existing");
+        assert_eq!(fs::read(&saved[0].path).unwrap(), b"a");
+        assert_eq!(fs::read(&saved[1].path).unwrap(), b"b");
+        assert!(
+            db.lookup_bot_chat_turn_duplicate("writer", "second")
+                .unwrap()
+                .is_none()
+        );
+        let counts: (i64,i64,i64,i64) = db.with_conn(|conn| Ok(conn.query_row(
+            "SELECT (SELECT count(*) FROM temp_blob),(SELECT count(*) FROM artifacts),(SELECT count(*) FROM blob_pin),(SELECT count(*) FROM blob_pin WHERE owner_id='conv-writer')",
+            [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
+        )?)).unwrap();
+        assert_eq!(counts, (2, 2, 2, 2));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn room_upload_metadata_follows_commit_even_if_response_receiver_is_gone() {
         let root = std::env::temp_dir().join(new_uuid());
         let migrations = af_desk_db::test_support::migrations_dir();
@@ -2215,8 +2256,11 @@ mod tests {
         let conv_a = json!({
             "attachments": [{"name": "a.txt", "mimeType": "text/plain", "dataBase64": encode_base64(b"conv a")}]
         });
-        let _ = ingest_bot_conversation_chat_attachments(&root, "bot-iso", "conv-a", &conv_a)
-            .expect("ingest conv a");
+        let (_, mut pending) = stage_bot_uploads(&root, "bot-iso", "conv-a", &conv_a).unwrap();
+        assert!(!pending.files()[0].path.exists());
+        pending.publish().unwrap();
+        let saved = pending.finish();
+        assert_eq!(fs::read(&saved[0].path).unwrap(), b"conv a");
         assert!(bot_conversation_attachments_dir_if_exists(&root, "bot-iso", "conv-a").is_some());
         assert!(bot_conversation_attachments_dir_if_exists(&root, "bot-iso", "conv-b").is_none());
 

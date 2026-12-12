@@ -420,15 +420,18 @@ fn a07_a08_host_controlled_turn_sets_done_and_paged_history_always_returns_effec
     assert_eq!(empty_page["conversationId"], "conv-bot-conv-eff");
 
     let host_resp = db
-        .persist_host_controlled_chat_turn(HostChatTurnInput {
-            bot_id: "bot-conv-eff",
-            conversation_id: "conv-custom-88",
-            client_message_id: Some("cmid-host-88"),
-            title: Some("Host Turn"),
-            user_content: "Question",
-            assistant_content: "Completed Answer",
-            tool_events: &[],
-        })
+        .persist_host_controlled_chat_turn(
+            HostChatTurnInput {
+                bot_id: "bot-conv-eff",
+                conversation_id: "conv-custom-88",
+                client_message_id: Some("cmid-host-88"),
+                title: Some("Host Turn"),
+                user_content: "Question",
+                assistant_content: "Completed Answer",
+                tool_events: &[],
+            },
+            |_, _| Ok(()),
+        )
         .expect("persist host turn");
     assert_eq!(host_resp["userMessage"]["conversationId"], "conv-custom-88");
     assert_eq!(host_resp["userMessage"]["botId"], "bot-conv-eff");
@@ -463,15 +466,18 @@ fn a07_a08_host_controlled_turn_sets_done_and_paged_history_always_returns_effec
         assert_eq!(msg["isFinal"], true);
     }
 
-    db.persist_host_controlled_chat_turn(HostChatTurnInput {
-        bot_id: "bot-conv-eff",
-        conversation_id: "conv-newer-99",
-        client_message_id: Some("cmid-host-99"),
-        title: Some("Newer Turn"),
-        user_content: "Newer Q",
-        assistant_content: "Newer A",
-        tool_events: &[],
-    })
+    db.persist_host_controlled_chat_turn(
+        HostChatTurnInput {
+            bot_id: "bot-conv-eff",
+            conversation_id: "conv-newer-99",
+            client_message_id: Some("cmid-host-99"),
+            title: Some("Newer Turn"),
+            user_content: "Newer Q",
+            assistant_content: "Newer A",
+            tool_events: &[],
+        },
+        |_, _| Ok(()),
+    )
     .expect("persist newer conversation turn");
 
     let latest_only = db

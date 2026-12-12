@@ -1329,14 +1329,14 @@ pub fn prepare_bot_chat_turn_with_registry(
     origin: BotChatOrigin,
     registry: Arc<TurnOrderRegistry>,
 ) -> Result<(Value, Option<BotChatTurn>), DbError> {
-    prepare_chat_turn(db, bot_id, body, origin, registry, None)
+    prepare_chat_turn(db, bot_id, body, origin, registry, None, Default::default())
 }
 
 pub(crate) fn prepare_direct_chat_turn(
     db: &DeskDb,
     bot_id: &str,
     body: &Value,
-    files: &[crate::chat_attachments::SavedChatAttachment],
+    uploads: crate::chat_attachments::PendingUploads,
     actor: af_protocol::policy::ElevationGrant,
 ) -> Result<(Value, Option<BotChatTurn>), DbError> {
     prepare_chat_turn(
@@ -1345,7 +1345,8 @@ pub(crate) fn prepare_direct_chat_turn(
         body,
         BotChatOrigin::Direct,
         shared_turn_order_registry(),
-        Some((actor, files)),
+        Some(actor),
+        uploads,
     )
 }
 
@@ -1355,10 +1356,8 @@ fn prepare_chat_turn(
     body: &Value,
     origin: BotChatOrigin,
     registry: Arc<TurnOrderRegistry>,
-    direct: Option<(
-        af_protocol::policy::ElevationGrant,
-        &[crate::chat_attachments::SavedChatAttachment],
-    )>,
+    direct: Option<af_protocol::policy::ElevationGrant>,
+    mut uploads: crate::chat_attachments::PendingUploads,
 ) -> Result<(Value, Option<BotChatTurn>), DbError> {
     let mut bot = db.get_bot(bot_id)?;
     let canonical_id = bot["botId"].as_str().unwrap_or(bot_id).to_owned();
@@ -1368,10 +1367,10 @@ fn prepare_chat_turn(
         .or_else(|| body.get("message"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let (delegation, admission) = if let Some((actor, files)) = direct
+    let (delegation, admission) = if let Some(actor) = direct
         && text.contains('@')
     {
-        let summary = crate::chat_attachments::format_attachments_summary(files);
+        let summary = crate::chat_attachments::format_attachments_summary(uploads.files());
         let source = summary
             .as_deref()
             .and_then(|tail| text.strip_suffix(tail))
@@ -1495,9 +1494,19 @@ fn prepare_chat_turn(
     } else {
         SINGLE_PASS_PENDING
     };
+    let direct_cwd = if matches!(origin, BotChatOrigin::Direct | BotChatOrigin::Routine) {
+        db.resolve_bot_project_dir(&canonical_id)?
+    } else {
+        None
+    };
     let (result, ticket) = registry.enqueue_with_commit(|| {
-        let result =
-            db.upsert_checked_bot_chat_turn(&canonical_id, body, Some(placeholder), admission)?;
+        let result = db.upsert_checked_bot_chat_turn(
+            &canonical_id,
+            body,
+            Some(placeholder),
+            admission,
+            |tx, owner| uploads.publish_chat(tx, owner),
+        )?;
         if result["duplicate"] == true {
             return Ok::<_, DbError>((result, None));
         }
@@ -1527,14 +1536,8 @@ fn prepare_chat_turn(
             ..
         } => InvocationTrace::child(parent_invocation_id.clone()),
     };
-    let direct_cwd = if matches!(origin, BotChatOrigin::Direct | BotChatOrigin::Routine) {
-        let canonical_id = bot["botId"].as_str().unwrap_or(bot_id);
-        db.resolve_bot_project_dir(canonical_id)?
-    } else {
-        None
-    };
     let elevation_grant = match (direct, &origin) {
-        (Some((actor, _)), _) => actor,
+        (Some(actor), _) => actor,
         (_, BotChatOrigin::Routine) => af_protocol::policy::ElevationGrant::Absent,
         _ => af_protocol::policy::ElevationGrant::Owner,
     };
@@ -1559,7 +1562,7 @@ fn prepare_chat_turn(
         subscription_only: true,
         effort_override: None,
         attachment_context: None,
-        attachments: Vec::new(),
+        attachments: uploads.finish(),
         file_sink: FileEvidenceSink::default(),
         pinned_skill: None,
         elevation_grant,
@@ -8511,7 +8514,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 &db,
                 "host-id",
                 body,
-                &[],
+                Default::default(),
                 af_protocol::policy::ElevationGrant::Owner,
             )
         };
@@ -8524,7 +8527,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             af_protocol::policy::ElevationGrant::BotOrSessionToken,
         ] {
             assert!(matches!(
-                prepare_direct_chat_turn(&db, "host-id", &callback, &[], actor),
+                prepare_direct_chat_turn(&db, "host-id", &callback, Default::default(), actor),
                 Err(DbError::Forbidden {
                     code: "delegation_origin",
                     ..

@@ -309,6 +309,7 @@ impl Env {
             binding: &self.binding,
             executor,
             override_targets: Some(&targets),
+            uploads: Default::default(),
         })
     }
 

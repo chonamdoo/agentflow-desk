@@ -24,30 +24,6 @@ pub const PIPELINE_MAX_HOPS: i64 = 6;
 /// Maximum visits per bot allowed in a single room execution chain.
 pub const MAX_VISITS_PER_BOT: i64 = 2;
 
-pub fn register_room_attachment_tx(
-    tx: &Connection,
-    room_id: &str,
-    attachment: &crate::write_sessions::RegisterArtifactParams<'_>,
-) -> Result<(), DbError> {
-    let now = now_millis();
-    tx.execute(
-        "INSERT INTO temp_blob (id, relpath, kind, expires_ms, phase, created_at)
-         VALUES (?1, ?2, 'chat_attachment', ?3, 'live', ?4)",
-        params![
-            attachment.id,
-            attachment.rel_path,
-            now + crate::storage_maintenance::TEMP_ATTACHMENT_TTL_MS,
-            now
-        ],
-    )?;
-    tx.execute(
-        "INSERT INTO blob_pin (blob_id, kind, owner_id, created_at)
-         VALUES (?1, 'chat_message', ?2, ?3)",
-        params![attachment.id, room_id, now],
-    )?;
-    crate::write_sessions::register_artifact_on_conn(tx, attachment)
-}
-
 pub fn is_schedule_only_bot_fields(
     slug: &str,
     kind: &str,

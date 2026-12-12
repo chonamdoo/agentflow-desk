@@ -621,15 +621,18 @@ async fn room_and_bot_cursor_paging_tool_output_blobs_and_verified_backups_work(
         }
     ));
     let host_replay_err = db
-        .persist_host_controlled_chat_turn(af_desk_db::write_bots::HostChatTurnInput {
-            bot_id: "bot-hist-1",
-            conversation_id: "conv-e2e",
-            client_message_id: Some("cmid-purge-replay"),
-            title: None,
-            user_content: "pre-delete msg",
-            assistant_content: "reply",
-            tool_events: &[],
-        })
+        .persist_host_controlled_chat_turn(
+            af_desk_db::write_bots::HostChatTurnInput {
+                bot_id: "bot-hist-1",
+                conversation_id: "conv-e2e",
+                client_message_id: Some("cmid-purge-replay"),
+                title: None,
+                user_content: "pre-delete msg",
+                assistant_content: "reply",
+                tool_events: &[],
+            },
+            |_, _| panic!("purging conversation must not receive files"),
+        )
         .expect_err("persist_host_controlled_chat_turn must reject purging conversation");
     assert!(matches!(
         host_replay_err,
@@ -798,12 +801,15 @@ async fn dc1_compaction_excludes_approval_and_run_messages_and_estop_guards_main
     fs::create_dir_all(&shot_dir).expect("create shot dir");
     let shot_file = shot_dir.join("incident.png");
     fs::write(&shot_file, b"evidence").expect("write screenshot");
-    db.register_temp_blob(
-        "tb-shot-1",
-        "bots/bot-dc1/screenshots/incident.png",
-        "bot_screenshot",
-        now_millis() - 5_000,
-    )
+    db.with_write_tx(|tx| {
+        DeskDb::register_temp_blob(
+            tx,
+            "tb-shot-1",
+            "bots/bot-dc1/screenshots/incident.png",
+            "bot_screenshot",
+            now_millis() - 5_000,
+        )
+    })
     .expect("register screenshot");
     db.set_estop(true).expect("enable estop");
 

@@ -250,36 +250,38 @@ fn history_purge_temp_blob_ttl_estop_and_tier1_ledger_isolation() {
     fs::write(&expired_shot, b"shot").expect("write shot");
 
     let past_ms = now_millis() - 10_000;
-    db.register_temp_blob(
-        "tb-1",
-        "chat-attachments/old.png",
-        "chat_attachment",
-        past_ms,
-    )
-    .expect("register expired attach");
-    db.register_temp_blob(
-        "tb-2",
-        "chat-attachments/sealed.png",
-        "chat_attachment",
-        past_ms,
-    )
-    .expect("register sealed attach");
-    db.pin_temp_blob("tb-2", "deliverable.sealed", "deliv-1")
-        .expect("pin sealed deliverable");
-    db.register_temp_blob(
-        "tb-3",
-        "bots/bot-a/screenshots/shot.png",
-        "bot_screenshot",
-        past_ms,
-    )
-    .expect("register screenshot");
-    db.register_temp_blob(
-        "tb-bad",
-        "agent-flow/runs/run-1/ledger.jsonl",
-        "chat_attachment",
-        past_ms,
-    )
-    .expect("register forbidden path");
+    db.with_write_tx(|tx| {
+        DeskDb::register_temp_blob(
+            tx,
+            "tb-1",
+            "chat-attachments/old.png",
+            "chat_attachment",
+            past_ms,
+        )?;
+        DeskDb::register_temp_blob(
+            tx,
+            "tb-2",
+            "chat-attachments/sealed.png",
+            "chat_attachment",
+            past_ms,
+        )?;
+        DeskDb::pin_temp_blob(tx, "tb-2", "deliverable.sealed", "deliv-1")?;
+        DeskDb::register_temp_blob(
+            tx,
+            "tb-3",
+            "bots/bot-a/screenshots/shot.png",
+            "bot_screenshot",
+            past_ms,
+        )?;
+        DeskDb::register_temp_blob(
+            tx,
+            "tb-bad",
+            "agent-flow/runs/run-1/ledger.jsonl",
+            "chat_attachment",
+            past_ms,
+        )
+    })
+    .expect("register retention fixtures");
 
     let gc_estop = db
         .reclaim_expired_temp_blobs(&root, now_millis(), true, 50)
@@ -512,35 +514,50 @@ fn temp_blob_gc_avoids_starvation_checkpoint_rolls_tail_and_archived_bot_filter_
         let pinned_rel = format!("chat-attachments/pinned-{idx}.bin");
         fs::write(root.join(&pinned_rel), b"keep").expect("write pinned");
         let pid = format!("tb-pin-{idx}");
-        db.register_temp_blob(&pid, &pinned_rel, "chat_attachment", old_ts + idx as i64)
-            .expect("register pinned");
-        db.pin_temp_blob(&pid, "deliverable.sealed", &format!("deliv-{idx}"))
-            .expect("pin blob");
+        db.with_write_tx(|tx| {
+            DeskDb::register_temp_blob(
+                tx,
+                &pid,
+                &pinned_rel,
+                "chat_attachment",
+                old_ts + idx as i64,
+            )?;
+            DeskDb::pin_temp_blob(tx, &pid, "deliverable.sealed", &format!("deliv-{idx}"))
+        })
+        .expect("register and pin blob");
     }
     for idx in 0..55usize {
         let shot_rel = format!("bots/bot-s/screenshots/shot-{idx}.png");
         fs::write(root.join(&shot_rel), b"shot").expect("write shot");
-        db.register_temp_blob(
-            &format!("tb-shot-{idx}"),
-            &shot_rel,
-            "bot_screenshot",
-            old_ts + 100 + idx as i64,
-        )
+        db.with_write_tx(|tx| {
+            DeskDb::register_temp_blob(
+                tx,
+                &format!("tb-shot-{idx}"),
+                &shot_rel,
+                "bot_screenshot",
+                old_ts + 100 + idx as i64,
+            )
+        })
         .expect("register shot");
     }
-    db.register_temp_blob(
-        "tb-bad-path",
-        "../outside/escape.txt",
-        "chat_attachment",
-        old_ts + 200,
-    )
+    db.with_write_tx(|tx| {
+        DeskDb::register_temp_blob(
+            tx,
+            "tb-bad-path",
+            "../outside/escape.txt",
+            "chat_attachment",
+            old_ts + 200,
+        )
+    })
     .expect("register bad path");
 
     let due_rel = "chat-attachments/reclaim-me.bin";
     let due_file = root.join(due_rel);
     fs::write(&due_file, b"expire").expect("write reclaimable");
-    db.register_temp_blob("tb-reclaim-1", due_rel, "chat_attachment", old_ts + 300)
-        .expect("register reclaimable");
+    db.with_write_tx(|tx| {
+        DeskDb::register_temp_blob(tx, "tb-reclaim-1", due_rel, "chat_attachment", old_ts + 300)
+    })
+    .expect("register reclaimable");
 
     let gc = db
         .reclaim_expired_temp_blobs(&root, now_millis(), true, 50)
