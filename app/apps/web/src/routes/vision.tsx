@@ -146,16 +146,22 @@ export function VisionPage({ projectId }: { projectId: string }) {
   const client = useClient();
   const queryClient = useQueryClient();
   const project = useProject(projectId);
-  const { data, isError, refetch } = useVision(projectId);
-  const [draft, setDraft] = useState<string | null>(null);
+  const { data, isError, isFetching, refetch } = useVision(projectId);
+  const [edit, setEdit] = useState<{ base: string; text: string } | null>(null);
   const [review, setReview] = useState(false);
   const saved = data?.vision.replace(/\r\n/g, "\n");
-  useEffect(() => setDraft(saved ?? null), [saved]);
+  const draft = edit?.text ?? saved ?? null;
+  useEffect(() => {
+    setReview(false);
+    setEdit((current) => (current?.text === saved ? null : current));
+  }, [saved]);
   const parsed = useMemo(() => (draft === null ? null : parseVision(draft)), [draft]);
   const save = useMutation({
-    mutationFn: () => client.factory.saveVision(projectId, draft ?? ""),
-    onSuccess: (res) => {
+    networkMode: "always",
+    mutationFn: (text: string) => client.factory.saveVision(projectId, text),
+    onSuccess: (res, submitted) => {
       setReview(false);
+      setEdit((current) => (current?.text === submitted ? null : current));
       queryClient.setQueryData(factoryKeys.vision(projectId), res);
       void queryClient.invalidateQueries({ queryKey: ["factory", "status", projectId] });
       toast.success("Vision saved", { description: res.path });
@@ -164,6 +170,7 @@ export function VisionPage({ projectId }: { projectId: string }) {
   });
   const exists = data?.exists ?? false;
   const dirty = saved !== undefined && draft !== null && draft !== saved;
+  const canReview = dirty && !isError && !isFetching && !save.isPending;
   const filePath = data?.path ?? project?.visionPath ?? "VISION.md";
 
   return (
@@ -179,7 +186,7 @@ export function VisionPage({ projectId }: { projectId: string }) {
                 <ChevronLeft /> Project
               </Link>
             </Button>
-            <Button size="sm" variant="action" disabled={!dirty} onClick={() => setReview(true)}>
+            <Button size="sm" variant="action" disabled={!canReview} onClick={() => setReview(true)}>
               <Check /> {exists ? "Review & save" : "Create vision file"}
             </Button>
           </>
@@ -194,6 +201,14 @@ export function VisionPage({ projectId }: { projectId: string }) {
               <code className="font-mono text-fg">{data.path}</code>.
             </span>
           </div>
+        </div>
+      )}
+      {dirty && edit && edit.base !== saved && (
+        <div role="alert" className="flex flex-wrap items-center gap-3 px-4 py-2 text-sm">
+          The saved vision changed. Your draft is still here. Review both versions before saving.
+          <Button size="sm" variant="outline" onClick={() => setEdit(null)}>
+            Discard draft and load saved version
+          </Button>
         </div>
       )}
       {isError && (
@@ -233,8 +248,13 @@ export function VisionPage({ projectId }: { projectId: string }) {
                 <CodeEditor
                   docKey={`vision-${projectId}-${exists}`}
                   value={draft}
-                  onChange={setDraft}
-                  onSave={() => dirty && setReview(true)}
+                  onChange={(text) => {
+                    if (saved === undefined) return;
+                    setEdit((current) =>
+                      text === saved ? null : { base: current?.base ?? saved, text },
+                    );
+                  }}
+                  onSave={() => canReview && setReview(true)}
                 />
               )}
             </div>
@@ -256,8 +276,10 @@ export function VisionPage({ projectId }: { projectId: string }) {
         path={data?.path ?? "VISION.md"}
         before={saved ?? ""}
         after={draft ?? ""}
-        onConfirm={() => save.mutate()}
-        saving={save.isPending}
+        onConfirm={() => {
+          if (canReview) save.mutate(draft);
+        }}
+        saving={save.isPending || isFetching}
       />
     </>
   );

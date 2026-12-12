@@ -231,6 +231,7 @@ for (const { width, height, hasTouch } of [
           await page.context().setOffline(false);
         }
         await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(true);
+        await expect(createVision).toBeEnabled();
         await activate(createVision);
         const confirm = dialog.getByRole("button", { name: "Save to file" });
         await expect(confirm).toBeVisible();
@@ -261,6 +262,29 @@ for (const { width, height, hasTouch } of [
         await expect(preview.getByTestId("protected-globs")).toHaveText("src/dw1/**");
         await expect(page.getByRole("button", { name: "Review & save" })).toBeDisabled();
         await capture("vision");
+        const remote = "# Changed on another device";
+        const local = "# Unsaved local edit";
+        await page.context().setOffline(true);
+        try {
+          await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(false);
+          await editor.focus();
+          await page.keyboard.press("ControlOrMeta+a");
+          await page.keyboard.insertText(local);
+          await expect(editor).toHaveText(local);
+          await api("PUT", `/projects/${repo.id}/vision`, { vision: remote });
+        } finally {
+          await page.context().setOffline(false);
+        }
+        await expect(page.getByText(/The saved vision changed/)).toBeVisible();
+        await expect(editor).toHaveText(local);
+        await activate(page.getByRole("button", { name: "Review & save" }));
+        await expect(confirm).toBeVisible();
+        await activate(dialog.getByRole("button", { name: "Keep editing" }));
+        await expect(editor).toHaveText(local);
+        expect(readFileSync(join(repo.path, repo.visionPath), "utf8")).toBe(remote);
+        await activate(page.getByRole("button", { name: "Discard draft and load saved version" }));
+        await expect(editor).toHaveText(remote);
+        await expect(page.getByRole("button", { name: "Review & save" })).toBeDisabled();
         await open("/settings/general");
         const settingsSearch = page.getByTestId("settings-search");
         await settingsSearch.fill("색상");

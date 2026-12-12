@@ -163,6 +163,7 @@ export function useVision(projectId: string) {
   return useQuery({
     queryKey: factoryKeys.vision(projectId),
     queryFn: () => client.factory.vision(projectId),
+    refetchOnReconnect: "always",
   });
 }
 
