@@ -547,6 +547,7 @@ dialog{width:min(470px,96vw);max-height:94dvh;padding:25px;border-radius:22px;bo
 #view .bar .danger:before{background:var(--bad)}
 #view .shell .status{padding:0 16px;min-height:30px}
 #view .shell .status span:first-child:before{content:"";display:inline-block;width:7px;height:7px;background:var(--good);border-radius:50%;margin-right:7px}
+#view .shell .workspace.offline .bar .device:before,#view .shell .workspace.offline .status span:first-child:before{background:var(--bad)}
 .face{display:inline-flex;position:relative;align-items:center;justify-content:center;flex:none;color:var(--day)}
 .dark .face{color:var(--night)}
 #view .face svg,#view .face img{display:block;height:100%;width:100%;max-height:none;object-fit:cover}
@@ -1134,7 +1135,12 @@ const ps=names().slice(1).map((n,i)=>btn('project'+(i+1),folder+'<span>'+tx(n)+'
 return '<aside class="rail" aria-label="작업 공간"><div class="rail-top"><span class="brand row">'+(blind?'':logo()+name())+'</span>'+btn('close',icon('M5 5l14 14M19 5 5 19'),'ico close','aria-label="메뉴 닫기"')+'</div><div class="rail-scroll"><label class="find">'+icon('M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M15 15l6 6',17)+'<input id="filter" placeholder="목록 필터" aria-label="목록 필터"><kbd>⌘1</kbd></label><nav>'+navList.map(([t,d],i)=>i?preview(t,icon(d)+t):btn('return',icon(d)+t,'selected')).join('')+'</nav><div class="phoneActions">'+btn('task',icon('M5 12h14M12 5v14')+'새 작업')+btn('fresh',icon('M3 5h18v13H9l-6 4Z')+'새 대화')+preview('Diff · PR',panelIcon+'Diff · PR')+preview('받은 편지함',icon('M3 14l3-10h12l3 10v6H3Zm0 0h5l2 3h4l2-3h5')+'받은 편지함')+''+'</div><div class="cap">프로젝트'+(many()?' · '+(names().length-1):'')+(projects==='0'?btn('add','+','ico','aria-label="예시 프로젝트 추가"'):preview('프로젝트 추가','+','ico'))+'</div>'+projectTree(ps)+(!old()&&names().length>6?btn('expandP','전체 보기','allP'):'')+(ps?'<div class="subline">'+(state==='home'?'최근 대화 없음':'첫 요청')+'</div>':'<small>연결된 프로젝트 없음</small>')+'<div class="cap">봇'+preview('봇 추가','+','ico')+'</div>'+memberRows()+'<div class="cap">그룹 대화'+preview('그룹 대화 추가','+','ico')+'</div>'+groupRows()+'</div><div class="rail-foot">'+preview('설정',icon('M12 2l3 3 4 1v4l2 3-3 3-1 4h-4l-3 2-3-3-4-1v-4l-1-3 3-3 1-4h4ZM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0')+'설정<kbd>⌘,</kbd>')+'</div></aside>'}
 
 function systemPanel(){return ''}
-function bar(){return '<header class="bar">'+btn('menu','<span class="menuSymbol">'+panelIcon+'</span><span class="menuMark">'+(blind?panelIcon:logo(28))+'</span>','ico','aria-label="사이드바 열거나 닫기"')+'<b>'+(state==='home'?'홈':'첫 작업')+'</b>'+btn('device','Studio Mac 연결됨'+downIcon,'device','aria-haspopup="dialog" aria-label="Studio Mac 연결 상태"')+'<div class="spacer"></div>'+preview('Diff · PR',icon('M5 3v13a2 2 0 1 0 0 4 2 2 0 0 0 0-4M5 5a2 2 0 1 0 0-4 2 2 0 0 0 0 4M14 5h2a3 3 0 0 1 3 3v11m-3-3 3 3 3-3',16)+'Diff · PR','diff')+btn('fresh','새 대화','fresh')+btn('task',icon('M5 12h14M12 5v14',16)+'새 작업','action')+preview('받은 편지함',icon('M3 14l3-10h12l3 10v6H3Zm0 0h5l2 3h4l2-3h5'),'ico inbox')+themeBtn()+'</header>'}
+function deviceButton(){
+ const host='Studio Mac'
+ if(enhanced&&!pathOnline)return btn('device','오프라인','device',`data-path="restore" aria-label="${host} 오프라인 · 다시 연결"`)
+ return btn('device',host+' 연결됨'+downIcon,'device',`aria-haspopup="dialog" aria-label="${host} 연결됨"`)
+}
+function bar(){return '<header class="bar">'+btn('menu','<span class="menuSymbol">'+panelIcon+'</span><span class="menuMark">'+(blind?panelIcon:logo(28))+'</span>','ico','aria-label="사이드바 열거나 닫기"')+'<b>'+(state==='home'?'홈':'첫 작업')+'</b>'+deviceButton()+'<div class="spacer"></div>'+preview('Diff · PR',icon('M5 3v13a2 2 0 1 0 0 4 2 2 0 0 0 0-4M5 5a2 2 0 1 0 0-4 2 2 0 0 0 0 4M14 5h2a3 3 0 0 1 3 3v11m-3-3 3 3 3-3',16)+'Diff · PR','diff')+btn('fresh','새 대화','fresh')+btn('task',icon('M5 12h14M12 5v14',16)+'새 작업','action')+preview('받은 편지함',icon('M3 14l3-10h12l3 10v6H3Zm0 0h5l2 3h4l2-3h5'),'ico inbox')+themeBtn()+'</header>'}
 const appTabs=()=>q.get('logo')!=='A'?'':'<nav aria-label="하단 메뉴" class="appTabs">'+[['return','홈',homeIcon],['mobileReview','확인',safe],['mobileProjects','프로젝트',folder],['mobileBots','봇',icon('M3 4h14v12H9l-5 4v-4H3ZM20 8h2v11h-3v3l-4-3h-3')]].map(([k,t,svg],i)=>btn(k,svg+'<span>'+t+'</span>','',i===0&&state==='home'?'aria-current="page"':'' )).join('')+'</nav>'
 const mobileGreeting=()=>q.get('logo')!=='A'?'':'<div class="mHello">'+(blind?'':logo(40))+'<h1>좋은 오후예요</h1><p>요청은 연결된 Mac에서 처리합니다.</p></div>'
 const quickTools=()=>q.get('logo')!=='A'?'':'<div class="mQuick">'+btn('plusMenu',icon('M5 12h14M12 5v14',20),'','aria-label="입력 도구"')+btn('modelMenu','<span>'+pickedModel()+'</span>'+downIcon,'mod','aria-label="모델 선택"')+'<div class="spacer"></div>'+btn('preview',icon('M8 5a4 4 0 0 1 8 0v6a4 4 0 0 1-8 0ZM5 10v1a7 7 0 0 0 14 0v-1m-7 8v4m-4 0h8',19),'','aria-label="음성으로 입력"')+'</div>'
@@ -2202,13 +2208,15 @@ function pathWire(){
   const log=host.querySelector('.path-history')
   log.scrollTop=log.scrollHeight
  }
- if(!pathOnline){
-  const device=host.querySelector('.device')
-  if(device){device.textContent='오프라인';device.dataset.path='restore';device.setAttribute('aria-label','다시 연결')}
-  const status=host.querySelector('.status span')
-  if(status)status.textContent='오프라인'
-  const submit=host.querySelector('[data-do=submit]')
-  if(submit)submit.textContent='연결 필요'
+ const status=host.querySelector('.status span')
+ const connection=pathOnline?'연결됨':'오프라인'
+ host.classList.toggle('offline',!pathOnline)
+ if(status){status.textContent=connection;status.setAttribute('role','status');status.setAttribute('aria-label',connection)}
+ const submit=host.querySelector('[data-do=submit]')
+ if(submit&&!pathOnline){
+  submit.textContent='연결 필요'
+  submit.setAttribute('aria-label','연결 필요')
+  submit.disabled=true
  }
 }
 function pathStart(){
