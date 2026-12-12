@@ -347,16 +347,8 @@ pub fn normalize_selection(
     providers: &[PickerProvider],
     selection: &ModelSelection,
     show_effort: bool,
-    lock_provider: bool,
 ) -> Option<ModelSelection> {
-    let provider = if lock_provider {
-        providers.iter().find(|p| p.id == selection.provider)?
-    } else {
-        providers
-            .iter()
-            .find(|p| p.id == selection.provider)
-            .or_else(|| providers.first())?
-    };
+    let provider = providers.iter().find(|p| p.id == selection.provider)?;
     let model_opt = resolve_selected_model(provider, selection.model.as_deref());
     if model_opt.is_none()
         && selection
@@ -1290,15 +1282,21 @@ mod tests {
     }
 
     #[test]
-    fn normalize_selection_respects_lock_provider_without_cross_provider_fallback() {
+    fn normalize_selection_rejects_missing_providers_even_without_a_model() {
         let providers = parse_picker_providers(&sample_providers());
         let missing = ModelSelection {
             provider: "missing-provider".to_string(),
             model: Some("custom-1".to_string()),
             effort: Some("high".to_string()),
         };
-        assert_eq!(normalize_selection(&providers, &missing, true, true), None);
-        assert_eq!(normalize_selection(&providers, &missing, true, false), None);
+        assert_eq!(normalize_selection(&providers, &missing, true), None);
+        for model in [None, Some(" ".to_string())] {
+            let implicit = ModelSelection {
+                model,
+                ..missing.clone()
+            };
+            assert_eq!(normalize_selection(&providers, &implicit, false), None);
+        }
         let provider = &providers[0];
         assert_eq!(resolve_selected_model(provider, Some("removed")), None);
         assert_eq!(

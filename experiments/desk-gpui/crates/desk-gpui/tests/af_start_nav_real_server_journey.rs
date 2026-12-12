@@ -475,7 +475,9 @@ async fn verify_start_modes(
     marker_path: &Path,
 ) {
     for provider in ["claude", "codex"] {
-        std::fs::remove_file(marker_path).expect("clear previous start arguments");
+        if let Err(error) = std::fs::remove_file(marker_path) {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        }
         ui_tx
             .send(BackendMsg::OpenAfStartModal {
                 project_id: "proj-nav-1".into(),
@@ -557,6 +559,28 @@ async fn verify_start_modes(
                         assert!(!modal.state.submitting);
                         assert!(!marker_path.exists());
                         modal.state.set_picker_providers(original);
+                        cx.notify();
+                    });
+                })
+                .expect("restore catalog without user selection");
+            any_win
+                .update(cx, |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+            cx.update(|cx| {
+                trigger_rendered_click(any_win, probe, click_probe, "af-start-submit", cx)
+            })
+            .expect("submit after automatic catalog restoration");
+            app_entity
+                .update(cx, |app, cx| {
+                    assert!(app.show_af_start_modal);
+                    app.af_start_modal.update(cx, |modal, cx| {
+                        assert!(!marker_path.exists());
+                        assert!(!modal.state.submitting);
+                        assert_eq!(modal.state.title_composer.text(), title);
+                        assert_eq!(
+                            modal.state.validation_error_ko.as_deref(),
+                            Some(crate::model_picker::RESELECT_MODEL_KO)
+                        );
                         modal.state.select_model(Some(DISCOVERED_MODEL.into()));
                         cx.notify();
                     });

@@ -54,6 +54,7 @@ pub struct NewSessionState {
     pub available_providers: Vec<String>,
     pub disabled_providers: Vec<String>,
     pub available_picker_providers: Vec<PickerProvider>,
+    pub picker_loaded: bool,
     pub picker_providers: Vec<PickerProvider>,
     pub selected_provider_id: Option<String>,
     pub selected_model_id: Option<String>,
@@ -170,11 +171,10 @@ impl NewSessionState {
                     effort: self.selected_effort.clone(),
                 },
                 true,
-                true,
             ) {
                 self.selected_model_id = norm.model;
                 self.selected_effort = norm.effort;
-            } else if self.selected_model_id.is_some() {
+            } else if self.picker_loaded || self.selected_model_id.is_some() {
                 self.needs_reselection = true;
             }
         } else {
@@ -205,6 +205,7 @@ impl NewSessionState {
     }
 
     pub fn sync_picker_providers(&mut self, providers: Vec<PickerProvider>) {
+        self.picker_loaded = true;
         self.available_picker_providers = providers;
         self.rebuild_picker_providers();
     }
@@ -230,14 +231,16 @@ impl NewSessionState {
         if is_provider_in_disabled_list(&self.registry, trimmed, &self.disabled_providers) {
             return;
         }
-        let normalized = if self.picker_providers.is_empty() && selection.model.is_none() {
+        let normalized = if !self.picker_loaded
+            && selection.model.is_none()
+            && self.providers.iter().any(|pid| pid == trimmed)
+        {
             selection
         } else if let Some(normalized) =
-            normalize_selection(&self.picker_providers, &selection, true, true)
+            normalize_selection(&self.picker_providers, &selection, true)
         {
             normalized
         } else {
-            self.needs_reselection = true;
             return;
         };
         self.confirm_selection();
@@ -301,11 +304,11 @@ impl NewSessionState {
                     effort: None,
                 },
                 true,
-                true,
             ) {
                 self.selected_model_id = norm.model;
                 self.selected_effort = norm.effort;
             } else {
+                self.needs_reselection = self.picker_loaded;
                 self.selected_model_id = None;
                 self.selected_effort = None;
             }
@@ -1433,6 +1436,37 @@ mod tests {
     }
 
     #[test]
+    fn provider_without_model_needs_reselection_after_empty_refresh() {
+        let mut state = NewSessionState::default();
+        state.sync_options(Vec::new(), vec!["codex".into()]);
+        state.composer.replace_text_in_range(None, "보존");
+        let choice = ModelSelection {
+            provider: "codex".into(),
+            model: None,
+            effort: None,
+        };
+        state.select_model(choice.clone());
+        assert_eq!(
+            state.build_submit().unwrap().provider.as_deref(),
+            Some("codex")
+        );
+        state.sync_picker_providers(Vec::new());
+        state.select_model(choice.clone());
+        assert!(state.build_submit().is_none());
+        state.sync_picker_providers(vec![PickerProvider {
+            id: "codex".into(),
+            display_name: "Codex".into(),
+            supports_effort: false,
+            models: vec![],
+            discovery_status: None,
+            discovery_error: None,
+        }]);
+        assert!(state.build_submit().is_none());
+        state.select_model(choice);
+        assert_eq!(state.build_submit().unwrap().text, "보존");
+    }
+
+    #[test]
     fn sync_picker_providers_and_select_model_populate_submit_and_cycle_defaults() {
         use crate::model_picker::PickerModelOption;
         use desk_protocol::{
@@ -1575,6 +1609,11 @@ mod tests {
             provider: "claude".into(),
             model: Some("sonnet".into()),
             effort: Some("low".into()),
+        });
+        state.select_model(ModelSelection {
+            provider: "claude".into(),
+            model: Some("opus".into()),
+            effort: None,
         });
         let submit = state.build_submit().expect("explicit choice");
         assert_eq!(submit.model.as_deref(), Some("sonnet"));

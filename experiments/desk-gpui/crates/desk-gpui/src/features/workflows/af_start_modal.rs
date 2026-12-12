@@ -139,6 +139,7 @@ pub struct AfStartModalState {
     pub selected_model: Option<String>,
     pub selected_effort: Option<String>,
     pub model_source: AfStartModelSource,
+    pub needs_reselection: bool,
     pub active_field: AfStartInputField,
     pub title_composer: ComposerBuffer,
     pub task_composer: ComposerBuffer,
@@ -154,7 +155,14 @@ pub struct AfStartModalState {
 
 impl AfStartModalState {
     pub fn set_registry(&mut self, registry: ProviderRegistry) {
+        let previous = self.wire_provider();
         self.registry = registry;
+        if self.model_source == AfStartModelSource::ManualOverride
+            && (self.wire_provider() != previous
+                || !supports_af_coding_delegation(&self.registry, &previous))
+        {
+            self.needs_reselection = true;
+        }
     }
 
     pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>) {
@@ -195,6 +203,7 @@ impl AfStartModalState {
     ) {
         self.project_id = project_id;
         self.project_name = project_name;
+        self.needs_reselection = false;
         self.default_provider = normalize_af_provider_id(&self.registry, &default_provider)
             .filter(|id| supports_af_coding_delegation(&self.registry, id))
             .or_else(|| first_coding_delegation_provider(&self.registry))
@@ -216,6 +225,14 @@ impl AfStartModalState {
     pub fn set_picker_providers(&mut self, providers: Vec<PickerProvider>) {
         if self.picker_providers == providers {
             return;
+        }
+        if self.model_source == AfStartModelSource::ManualOverride {
+            let wire = self.wire_provider();
+            if self.picker_providers.iter().any(|p| p.id == wire)
+                && !providers.iter().any(|p| p.id == wire)
+            {
+                self.needs_reselection = true;
+            }
         }
         self.picker_providers = providers;
         if self.model_source == AfStartModelSource::ManualOverride {
@@ -389,6 +406,7 @@ impl AfStartModalState {
                 self.selected_model = Some(listed);
                 return;
             }
+            self.needs_reselection = true;
         }
         self.selected_effort = None;
     }
@@ -429,6 +447,12 @@ impl AfStartModalState {
             self.selected_model = None;
             self.selected_effort = None;
         }
+        self.needs_reselection =
+            !supports_af_coding_delegation(&self.registry, &self.wire_provider())
+                || self
+                    .selected_model
+                    .as_deref()
+                    .is_some_and(|id| self.listed_model_id(id).is_none());
         self.model_source = AfStartModelSource::ManualOverride;
     }
 
@@ -438,6 +462,8 @@ impl AfStartModalState {
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
             .map(str::to_string);
+        self.needs_reselection =
+            !supports_af_coding_delegation(&self.registry, &self.wire_provider());
         self.selected_model = normalized;
         self.reconcile_selected_model();
         self.model_source = AfStartModelSource::ManualOverride;
@@ -579,6 +605,9 @@ impl AfStartModalState {
         } else {
             self.selected_selector.trim().to_string()
         };
+        if self.needs_reselection {
+            return Err(crate::model_picker::RESELECT_MODEL_KO.to_string());
+        }
         let model = self
             .selected_model
             .as_deref()
@@ -2632,6 +2661,12 @@ mod tests {
         assert!(!choices.contains(&AfStartProviderChoice::Provider("agy".to_string())));
         assert!(!choices.contains(&AfStartProviderChoice::Provider("disabled_cli".to_string())));
 
+        state.select_provider(AfStartProviderChoice::Provider("acme".to_string()));
+        let original = state.registry.clone();
+        state.set_registry(ProviderRegistry::default());
+        assert!(state.build_request().is_err());
+        state.set_registry(original);
+        assert!(state.build_request().is_err());
         state.select_provider(AfStartProviderChoice::Provider("acme".to_string()));
         let req_fourth = state
             .build_request()

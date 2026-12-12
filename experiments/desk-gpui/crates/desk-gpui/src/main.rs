@@ -5725,9 +5725,18 @@ impl DeskApp {
         }
         let auth_needed = self.auth_needed_picker_providers();
         let thread_registry = self.provider_registry.clone();
+        let scope = if let Some(sid) = &self.active_session_id {
+            thread_pane::PickerScope::Session(sid.clone())
+        } else if self.center_mode == CenterMode::Project
+            && let Some(pid) = &self.active_project_id
+        {
+            thread_pane::PickerScope::Project(pid.clone())
+        } else {
+            thread_pane::PickerScope::Home
+        };
         self.thread_pane.update(cx, |pane, cx| {
             pane.set_provider_registry(thread_registry, cx);
-            pane.set_model_picker_state(enabled_providers, selection, false, cx);
+            pane.set_model_picker_state(scope, enabled_providers, selection, false, cx);
             pane.set_auth_needed_providers(auth_needed, cx);
         });
     }

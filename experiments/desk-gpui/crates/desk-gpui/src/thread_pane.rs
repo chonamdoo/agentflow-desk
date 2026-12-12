@@ -1434,8 +1434,18 @@ type MessageModelResolver = dyn Fn(
 
 type ModelChangeHandler = Arc<dyn Fn(Option<String>, ModelSelection) + Send + Sync>;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PickerScope {
+    #[default]
+    Home,
+    Project(String),
+    Session(String),
+}
+
 #[derive(Default)]
 struct ThreadModelPickerController {
+    scope: PickerScope,
+    needs_reselection: HashSet<PickerScope>,
     on_change_model: Option<ModelChangeHandler>,
     provider_registry: desk_protocol::ProviderRegistry,
     picker_providers: Vec<PickerProvider>,
@@ -1448,14 +1458,7 @@ struct ThreadModelPickerController {
 
 impl ThreadModelPickerController {
     fn selection_available(&self) -> bool {
-        self.model_selection.as_ref().is_none_or(|sel| {
-            self.picker_providers.iter().any(|p| {
-                p.id == sel.provider
-                    && (sel.model.is_none()
-                        || crate::model_picker::resolve_selected_model(p, sel.model.as_deref())
-                            .is_some())
-            })
-        })
+        !self.needs_reselection.contains(&self.scope)
     }
 
     fn selected_provider_supports_read_only(&self) -> bool {
@@ -1470,8 +1473,12 @@ impl ThreadModelPickerController {
         selection: Option<ModelSelection>,
         lock_provider_for_session: bool,
     ) -> bool {
-        let normalized = selection
-            .and_then(|sel| normalize_selection(&providers, &sel, true, true).or(Some(sel)));
+        let normalized = selection.map(|sel| {
+            normalize_selection(&providers, &sel, true).unwrap_or_else(|| {
+                self.needs_reselection.insert(self.scope.clone());
+                sel
+            })
+        });
         let selection_changed = self.model_selection != normalized;
         let tab_valid = self
             .model_picker_tab_provider
@@ -1546,11 +1553,11 @@ impl ThreadModelPickerController {
     }
 
     fn select_option(&mut self, session_id: Option<String>, next: ModelSelection) {
-        let Some(normalized) = normalize_selection(&self.picker_providers, &next, true, true)
-        else {
+        let Some(normalized) = normalize_selection(&self.picker_providers, &next, true) else {
             self.model_picker_open = false;
             return;
         };
+        self.needs_reselection.remove(&self.scope);
         self.model_selection = Some(normalized.clone());
         self.model_picker_tab_provider = Some(normalized.provider.clone());
         self.model_picker_open = false;
@@ -2971,14 +2978,21 @@ impl ThreadPane {
 
     pub fn set_model_picker_state(
         &mut self,
+        scope: PickerScope,
         providers: Vec<PickerProvider>,
         selection: Option<ModelSelection>,
         lock_provider_for_session: bool,
         cx: &mut Context<Self>,
     ) {
+        let changed_scope = self.model_picker.scope != scope;
+        if changed_scope {
+            self.model_picker.close();
+            self.model_picker.scope = scope;
+        }
         if self
             .model_picker
             .set_state(providers, selection, lock_provider_for_session)
+            || changed_scope
         {
             cx.notify();
         }
@@ -10728,6 +10742,13 @@ mod tests {
         controller.select_option(Some("s1".into()), choice.clone());
         assert!(!controller.selection_available());
         assert!(recorded.lock().unwrap().is_empty());
+        let original = sample_picker_providers_for_thread();
+        controller.scope = PickerScope::Session("s2".into());
+        controller.set_state(original.clone(), Some(choice.clone()), false);
+        assert!(controller.selection_available());
+        controller.scope = PickerScope::Home;
+        controller.set_state(original, Some(choice.clone()), false);
+        assert!(!controller.selection_available());
         providers.remove(0);
         controller.set_state(providers, Some(choice), false);
         assert!(!controller.selection_available());
@@ -10741,6 +10762,32 @@ mod tests {
         );
         assert!(controller.selection_available());
         assert_eq!(recorded.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn disabled_and_restored_provider_stays_blocked_until_an_explicit_choice() {
+        let providers = sample_picker_providers_for_thread();
+        for p in &providers {
+            let (mut controller, recorded) = controller_with_recorder();
+            let sel = ModelSelection {
+                provider: p.id.clone(),
+                model: Some(p.models[0].id.clone()),
+                effort: None,
+            };
+            controller.set_state(providers.clone(), Some(sel.clone()), false);
+            controller.set_state(
+                providers.iter().filter(|x| x.id != p.id).cloned().collect(),
+                Some(sel.clone()),
+                false,
+            );
+            assert!(!controller.selection_available());
+            controller.set_state(providers.clone(), Some(sel.clone()), false);
+            assert!(!controller.selection_available());
+            assert!(recorded.lock().unwrap().is_empty());
+            controller.select_option(None, sel);
+            assert!(controller.selection_available());
+            assert_eq!(recorded.lock().unwrap()[0].1.provider, p.id);
+        }
     }
 
     #[test]
