@@ -196,7 +196,7 @@ STAGE10_CARGO_TEST_SPECS=(
   "af-tamper-verdict|"
   "af-arch-lint|--test execution_sites_policy_matrix"
   "$DESK_SERVER_PKG|--test room_runner_e2e --test triangulation_e2e --test qa_codemode_mcp_e2e --test property_suite"
-  "af-review-gate|--test attribute --test calibrate"
+  "af-review-gate|--test attribute --test calibrate --test shadow_and_breaker"
 )
 
 G1_SERVER_PKGS_SUMMARY="$(join_by '+' ${G1_SERVER_PKGS[@]+"${G1_SERVER_PKGS[@]}"})"

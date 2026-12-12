@@ -14,6 +14,7 @@ pub mod metrics;
 pub mod policy;
 pub mod position;
 pub mod rounds;
+pub mod shadow;
 pub mod submission;
 pub mod tier;
 
