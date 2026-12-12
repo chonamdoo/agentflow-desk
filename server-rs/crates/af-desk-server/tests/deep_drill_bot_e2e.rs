@@ -623,6 +623,10 @@ async fn direct_chat_refuses_an_unsupported_read_only_colleague_before_spawning_
     fixture.finish().await;
 }
 
+fn scoped_reply(detail: &str) -> bool {
+    detail.contains("1회") && detail.contains("본문만 전달") && detail.contains("이 대화에만 회신")
+}
+
 #[tokio::test]
 async fn direct_chat_mention_delegates_to_deep_drill_and_injects_clean_pass2_result() {
     let fixture = Fixture::start().await;
@@ -743,6 +747,34 @@ async fn direct_chat_mention_delegates_to_deep_drill_and_injects_clean_pass2_res
         assert_eq!(status, StatusCode::BAD_REQUEST, "{denied}");
         assert_eq!(denied["error"]["code"], "delegation_control_message");
     }
+    for field in [
+        "originClass",
+        "senderBotId",
+        "authorBotId",
+        "completionId",
+        "parentInvocationId",
+    ] {
+        let (status, denied) = fixture
+            .request(
+                Method::POST,
+                "/api/bots/market-research/messages",
+                json!({"content":"@{drill-id} follow-up", (field):"bot"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+        assert_eq!(denied["error"]["code"], "delegation_origin");
+    }
+    let sensitive = format!("@drill-id Bearer {}{}", "sk-ant-", "a".repeat(48));
+    let (status, denied) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/market-research/messages",
+            json!({"content":sensitive}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(denied["error"]["code"], "secret_detected");
+    assert!(!fixture.root.join("count").exists());
     let mut ws = fixture.ws().await;
     let (status, created) = fixture
         .request(
@@ -823,10 +855,12 @@ async fn direct_chat_mention_delegates_to_deep_drill_and_injects_clean_pass2_res
         .lines()
         .find(|arg| arg.ends_with("/conv-market-research-id"))
         .expect("host file access");
-    for pass in [1, 2] {
+    for (pass, prompt) in [(1, &pass1_prompt), (2, &pass2_prompt)] {
         let args = fixture.invocation(pass, "argv");
-        assert!(!args.contains("host-only.txt"));
-        assert!(!args.contains(host_dir));
+        for private in ["host-only.txt", host_dir, "hello", "aGVsbG8="] {
+            assert!(!args.contains(private));
+            assert!(!prompt.contains(private));
+        }
     }
     assert!(
         host_prompt.contains(
@@ -862,9 +896,7 @@ async fn direct_chat_mention_delegates_to_deep_drill_and_injects_clean_pass2_res
     assert!(
         tool_events.iter().any(|ev| ev["kind"] == "bot"
             && ev["name"] == "딥 드릴"
-            && ev["detail"].as_str().is_some_and(
-                |detail| detail.contains("본문만 전달") && detail.contains("이 대화에만 회신")
-            )),
+            && ev["detail"].as_str().is_some_and(scoped_reply)),
         "{tool_events:?}"
     );
     assert!(
@@ -1067,9 +1099,7 @@ async fn bot_instructions_mention_does_not_auto_delegate_and_explicit_korean_men
             && ev["name"] == "딥 드릴"
             && ev["tool"] == "딥 드릴"
             && ev["status"] == "done"
-            && ev["detail"].as_str().is_some_and(
-                |detail| detail.contains("본문만 전달") && detail.contains("이 대화에만 회신")
-            )),
+            && ev["detail"].as_str().is_some_and(scoped_reply)),
         "{tool_events:?}"
     );
     assert!(

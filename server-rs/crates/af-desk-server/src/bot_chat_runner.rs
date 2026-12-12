@@ -1196,9 +1196,38 @@ impl Default for BotTurnModelOverride {
 }
 
 struct DirectDelegation {
+    source_id: String,
     target_id: String,
     target_epoch: i64,
+    actor: af_protocol::policy::ElevationGrant,
+    reply_conversation: String,
+    reply_message: String,
     task: String,
+    consumed: AtomicBool,
+}
+
+impl DirectDelegation {
+    fn claim(&self, turn: &BotChatTurn) -> Result<(), CliTurnError> {
+        if !matches!(turn.origin, BotChatOrigin::Direct)
+            || turn.bot_id() != self.source_id
+            || turn.bot_id() == self.target_id
+            || turn.elevation_grant != self.actor
+            || turn.conversation_id != self.reply_conversation
+            || turn.message_id != self.reply_message
+        {
+            return Err(CliTurnError::new(
+                "delegation_scope_mismatch",
+                "요청자나 전달 방향, 회신 대화가 달라져 전달하지 않았습니다.",
+            ));
+        }
+        if self.consumed.swap(true, Ordering::Relaxed) {
+            return Err(CliTurnError::new(
+                "delegation_limit",
+                "메시지당 동료 한 명에게 한 번만 전달할 수 있습니다.",
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub struct BotChatTurn {
@@ -1300,7 +1329,7 @@ pub fn prepare_bot_chat_turn_with_registry(
     origin: BotChatOrigin,
     registry: Arc<TurnOrderRegistry>,
 ) -> Result<(Value, Option<BotChatTurn>), DbError> {
-    prepare_chat_turn(db, bot_id, body, origin, registry, &[])
+    prepare_chat_turn(db, bot_id, body, origin, registry, None)
 }
 
 pub(crate) fn prepare_direct_chat_turn(
@@ -1308,6 +1337,7 @@ pub(crate) fn prepare_direct_chat_turn(
     bot_id: &str,
     body: &Value,
     files: &[crate::chat_attachments::SavedChatAttachment],
+    actor: af_protocol::policy::ElevationGrant,
 ) -> Result<(Value, Option<BotChatTurn>), DbError> {
     prepare_chat_turn(
         db,
@@ -1315,7 +1345,7 @@ pub(crate) fn prepare_direct_chat_turn(
         body,
         BotChatOrigin::Direct,
         shared_turn_order_registry(),
-        files,
+        Some((actor, files)),
     )
 }
 
@@ -1325,7 +1355,10 @@ fn prepare_chat_turn(
     body: &Value,
     origin: BotChatOrigin,
     registry: Arc<TurnOrderRegistry>,
-    files: &[crate::chat_attachments::SavedChatAttachment],
+    direct: Option<(
+        af_protocol::policy::ElevationGrant,
+        &[crate::chat_attachments::SavedChatAttachment],
+    )>,
 ) -> Result<(Value, Option<BotChatTurn>), DbError> {
     let mut bot = db.get_bot(bot_id)?;
     let canonical_id = bot["botId"].as_str().unwrap_or(bot_id).to_owned();
@@ -1335,7 +1368,9 @@ fn prepare_chat_turn(
         .or_else(|| body.get("message"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let (delegation, admission) = if matches!(origin, BotChatOrigin::Direct) && text.contains('@') {
+    let (delegation, admission) = if let Some((actor, files)) = direct
+        && text.contains('@')
+    {
         let summary = crate::chat_attachments::format_attachments_summary(files);
         let source = summary
             .as_deref()
@@ -1347,6 +1382,30 @@ fn prepare_chat_turn(
                 let Some((bot, task)) = target else {
                     return Ok(None);
                 };
+                if !matches!(
+                    actor,
+                    af_protocol::policy::ElevationGrant::Owner
+                        | af_protocol::policy::ElevationGrant::MobileStandard
+                ) || body
+                    .get("originClass")
+                    .is_some_and(|v| !v.is_null() && v != "owner")
+                    || [
+                        "senderBotId",
+                        "authorBotId",
+                        "handoff",
+                        "completionId",
+                        "parentInvocationId",
+                    ]
+                    .iter()
+                    .any(|key| body.get(key).is_some_and(|v| !v.is_null()))
+                {
+                    return Err(DbError::Forbidden {
+                        code: "delegation_origin",
+                        message:
+                            "본인이 직접 보낸 메시지만 동료 한 명에게 한 번 전달할 수 있습니다."
+                                .to_owned(),
+                    });
+                }
                 if [
                     "approvalId",
                     "proposedAction",
@@ -1388,17 +1447,24 @@ fn prepare_chat_turn(
                     gate_bot_turn(db.data_dir(), bot, Some(&provider), context, cwd).rejection
                 {
                     return Err(DbError::Conflict {
-                        code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                        code: if err.capability()
+                            == Some(af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly)
+                        {
+                            "delegation_agy_read_only"
+                        } else {
+                            err.code()
+                        },
                         message: err.message(),
                     });
                 }
-                Ok(Some(DirectDelegation {
-                    target_id: id.to_owned(),
-                    target_epoch: bot["policyEpoch"]
+                Ok(Some((
+                    actor,
+                    id.to_owned(),
+                    bot["policyEpoch"]
                         .as_i64()
                         .expect("stored bot policy epoch"),
                     task,
-                }))
+                )))
             });
         match target {
             Ok(target) => (target, Ok(())),
@@ -1467,12 +1533,27 @@ fn prepare_chat_turn(
     } else {
         None
     };
-    let elevation_grant = match origin {
-        BotChatOrigin::Routine => af_protocol::policy::ElevationGrant::Absent,
-        BotChatOrigin::Direct | BotChatOrigin::Session { .. } => {
-            af_protocol::policy::ElevationGrant::Owner
-        }
+    let elevation_grant = match (direct, &origin) {
+        (Some((actor, _)), _) => actor,
+        (_, BotChatOrigin::Routine) => af_protocol::policy::ElevationGrant::Absent,
+        _ => af_protocol::policy::ElevationGrant::Owner,
     };
+    let conversation_id = result["conversationId"]
+        .as_str()
+        .expect("stored conversation id");
+    let message_id = result["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("stored message id");
+    let delegation = delegation.map(|(actor, target_id, target_epoch, task)| DirectDelegation {
+        source_id: canonical_id,
+        target_id,
+        target_epoch,
+        actor,
+        reply_conversation: conversation_id.to_owned(),
+        reply_message: message_id.to_owned(),
+        task,
+        consumed: AtomicBool::new(false),
+    });
     let turn = BotChatTurn {
         model_selection: None,
         subscription_only: true,
@@ -1485,14 +1566,8 @@ fn prepare_chat_turn(
         direct_cwd,
         delegation,
         bot,
-        conversation_id: result["conversationId"]
-            .as_str()
-            .expect("stored conversation id")
-            .to_owned(),
-        message_id: result["assistantMessage"]["messageId"]
-            .as_str()
-            .expect("stored message id")
-            .to_owned(),
+        conversation_id: conversation_id.to_owned(),
+        message_id: message_id.to_owned(),
         user_seq: result["userMessage"]["seq"]
             .as_i64()
             .expect("stored message sequence"),
@@ -3402,18 +3477,6 @@ impl BotCliTurn {
         } else {
             None
         };
-        if let Err(err) = check_bots_active(
-            cancel_ctx.runtime,
-            cancel_ctx.estop_epoch,
-            &cancel_ctx.targets,
-        )
-        .await
-        {
-            if let Some(session) = readonly_mcp_session {
-                session.server.close();
-            }
-            return Err((err, snapshot_evidence(&evidence_sink)));
-        }
         {
             let stop_db = Arc::clone(&self.db);
             let stop_data_dir = cancel_ctx.runtime.data_dir.clone();
@@ -3460,6 +3523,21 @@ impl BotCliTurn {
                     snapshot_evidence(&evidence_sink),
                 ));
             }
+        }
+        if let Err(err) = check_bots_active(
+            cancel_ctx.runtime,
+            cancel_ctx.estop_epoch,
+            &cancel_ctx.targets,
+        )
+        .await
+        {
+            if let Some(session) = readonly_mcp_session {
+                session.server.close_and_record_evidence(&evidence_sink);
+            }
+            if let Ok(mut guard) = self.pending_usage.lock() {
+                *guard = None;
+            }
+            return Err((err, snapshot_evidence(&evidence_sink)));
         }
         let _provider_turn_guard = match cancel_ctx
             .runtime
@@ -4116,6 +4194,7 @@ async fn resolve_direct_delegation_context(
     let Some(delegation) = &turn.delegation else {
         return Ok((None, Vec::new()));
     };
+    delegation.claim(turn)?;
     let target = delegation.target_id.clone();
     let mentioned = run_db(&runtime.db, move |db| {
         db.ensure_bot_exec_host_local_ready(&target)?;
@@ -4140,7 +4219,7 @@ async fn resolve_direct_delegation_context(
         &mut activity,
         "bot",
         &mentioned_name,
-        "동료 1명에게 본문만 전달 · 첨부 제외 · 이 대화에만 회신",
+        "동료 1명에게 1회 본문만 전달 · 첨부 제외 · 이 대화에만 회신",
     );
     merge_activity_events(&mut activity, &delegated_events);
     Ok((
@@ -8427,27 +8506,63 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             data_dir: dir.clone(),
         };
 
-        let (_, self_turn) = prepare_bot_chat_turn(
-            &db,
-            "host-id",
-            &json!({"content": "@market-research 자체 점검"}),
-            BotChatOrigin::Direct,
-        )
-        .expect("prepare self turn");
+        let direct = |body: &Value| {
+            prepare_direct_chat_turn(
+                &db,
+                "host-id",
+                body,
+                &[],
+                af_protocol::policy::ElevationGrant::Owner,
+            )
+        };
+        let callback = json!({"content":"@deep-drill completed", "conversationId":"callback"});
+        let (_, notification) =
+            prepare_bot_chat_turn(&db, "host-id", &callback, BotChatOrigin::Direct).unwrap();
+        assert!(notification.unwrap().delegation.is_none());
+        for actor in [
+            af_protocol::policy::ElevationGrant::Absent,
+            af_protocol::policy::ElevationGrant::BotOrSessionToken,
+        ] {
+            assert!(matches!(
+                prepare_direct_chat_turn(&db, "host-id", &callback, &[], actor),
+                Err(DbError::Forbidden {
+                    code: "delegation_origin",
+                    ..
+                })
+            ));
+        }
+        let (_, self_turn) =
+            direct(&json!({"content": "@market-research 자체 점검"})).expect("prepare self turn");
         let self_turn = self_turn.expect("self turn");
         let self_ctx = resolve_direct_delegation_context(&runtime, &self_turn, None)
             .await
             .expect("self mention skips delegation");
         assert_eq!(self_ctx, (None, Vec::new()));
 
-        let (_, waiting) = prepare_bot_chat_turn(
-            &db,
-            "host-id",
-            &json!({"content":"@deep-drill queued", "conversationId":"queued-delegation"}),
-            BotChatOrigin::Direct,
-        )
-        .expect("prepare queued turn");
-        let waiting = waiting.unwrap();
+        let (_, waiting) =
+            direct(&json!({"content":"@deep-drill queued", "conversationId":"queued-delegation"}))
+                .expect("prepare queued turn");
+        let mut waiting = waiting.unwrap();
+        let stale = db.get_bot("drill-id").unwrap();
+        let grant = waiting.delegation.as_ref().unwrap();
+        waiting.bot = stale.clone();
+        assert_eq!(
+            grant.claim(&waiting).unwrap_err().code,
+            "delegation_scope_mismatch"
+        );
+        waiting.bot = db.get_bot("host-id").unwrap();
+        waiting.conversation_id.push('x');
+        assert_eq!(
+            grant.claim(&waiting).unwrap_err().code,
+            "delegation_scope_mismatch"
+        );
+        waiting.conversation_id.pop();
+        waiting.elevation_grant = af_protocol::policy::ElevationGrant::MobileStandard;
+        assert_eq!(
+            grant.claim(&waiting).unwrap_err().code,
+            "delegation_scope_mismatch"
+        );
+        waiting.elevation_grant = af_protocol::policy::ElevationGrant::Owner;
         db.update_bot("drill-id", &json!({"state":"paused"}))
             .unwrap();
         db.update_bot("drill-id", &json!({"state":"active"}))
@@ -8460,15 +8575,25 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         .expect("must stop before the slow CLI")
         .unwrap_err();
         assert_eq!(rejected.code, "bot_unavailable");
+        assert_eq!(
+            resolve_direct_delegation_context(&runtime, &waiting, None)
+                .await
+                .unwrap_err()
+                .code,
+            "delegation_limit"
+        );
+        let after_lookup = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_delegated_bot_turn(&runtime, &waiting, &stale, "queued", None),
+        )
+        .await
+        .expect("stale lookup must stop before CLI")
+        .unwrap_err();
+        assert_eq!(after_lookup.code, "bot_not_active");
         drop(waiting);
 
-        let (_, deleg_turn) = prepare_bot_chat_turn(
-            &db,
-            "host-id",
-            &json!({"content": "@deep-drill AI 코딩 툴 시장 조사"}),
-            BotChatOrigin::Direct,
-        )
-        .expect("prepare deleg turn");
+        let (_, deleg_turn) = direct(&json!({"content": "@deep-drill AI 코딩 툴 시장 조사"}))
+            .expect("prepare deleg turn");
         let deleg_turn = deleg_turn.expect("deleg turn");
         let (tx, mut rx) = oneshot::channel();
         let handle = tokio::spawn(async move {
