@@ -10,6 +10,8 @@ final class AgUiProtocolTests: XCTestCase {
         let end = AgUiEvent.runFinished(threadId: "t", runId: "a", timestamp: 5, outcome: .success, interrupt: nil, result: nil)
         let events: [AgUiEvent] = [start, text, delta, .textMessageEnd(messageId: "m", timestamp: 4), end]
         let completed = events.reduce(AgUiSessionState()) { AgUiStateReducer.apply($1, to: $0) }
+        let terminalOnly = AgUiStateReducer.apply(.textMessageEnd(messageId: "m", timestamp: 4), to: AgUiSessionState())
+        XCTAssertEqual(AgUiStateReducer.apply(delta, to: terminalOnly), terminalOnly)
         XCTAssertFalse(completed.isRunning)
         XCTAssertEqual(completed.messages.first?.text, "완료")
         XCTAssertEqual(completed.messages.first?.isFinished, true)

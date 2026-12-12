@@ -149,11 +149,9 @@ public enum DeskRealtimeFrameParser {
         }
 
         mutating func resume(from head: Int64, subscribingFrom position: Int64, previous: Int64?) {
-            if let previous, head < previous {
-                self = Self(sequence: position)
-            } else if position > (sequence ?? -1) {
+            if head < (previous ?? head) || position > (sequence ?? -1) {
                 sequence = position
-                deliveredDurable = true
+                deliveredDurable = false
             }
         }
 
@@ -171,10 +169,11 @@ public enum DeskRealtimeFrameParser {
         }
 
         mutating func acceptProgress(turn: String, label next: String, seq: Int64?, timestamp: Int64?) -> Bool {
-            guard !retiredTurns.contains(turn), accept(seq, ephemeral: true) else { return false }
+            guard !retiredTurns.contains(turn),
+                  !turn.isEmpty || activeTurn?.isEmpty != false,
+                  accept(seq, ephemeral: true) else { return false }
             if activeTurn != turn {
                 if let activeTurn, !activeTurn.isEmpty {
-                    guard !turn.isEmpty else { return false }
                     retiredTurns.insert(activeTurn)
                 }
                 activeTurn = turn
@@ -182,14 +181,13 @@ public enum DeskRealtimeFrameParser {
                 label = nil
                 lastActivity = nil
             }
-            let heartbeat = timestamp.map { $0 > (lastActivity ?? .min) } ?? false
-            if heartbeat { lastActivity = timestamp }
+            if let timestamp, timestamp > (lastActivity ?? .min) { lastActivity = timestamp }
             if let slash = next.firstIndex(of: "/"),
                let index = Int(next[..<slash]), let total = Int(next[next.index(after: slash)...]),
                total > 0, (0...total).contains(index) {
                 if let maximum = steps[total], index <= maximum { return false }
                 steps[total] = index
-            } else if label == next && !heartbeat {
+            } else if label == next {
                 return false
             }
             label = next

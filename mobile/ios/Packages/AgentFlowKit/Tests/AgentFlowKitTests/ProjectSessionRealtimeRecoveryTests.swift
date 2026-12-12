@@ -365,6 +365,12 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
         XCTAssertEqual(feed("a", "1/4", nil, nil), step("a", "1/4"))
         XCTAssertEqual(feed("a", "1/4", nil, nil), [])
         XCTAssertEqual(feed("a", "2/4", 89, nil), step("a", "2/4"))
+        XCTAssertEqual(feed("a", "실행 중", 89, 100), step("a", "실행 중"))
+        XCTAssertEqual(feed("a", "실행 중", 89, 110), [])
+        XCTAssertEqual(cursor.lastActivity, 110)
+        cursor.resume(from: 80, subscribingFrom: 80, previous: 89)
+        XCTAssertEqual(feed("a", "1/4", 81, 120), [])
+        XCTAssertEqual(feed("", "4/4", 95, 130), [])
         XCTAssertEqual(feed("a", "1/4", 89, 100), [])
         XCTAssertEqual(feed("a", "3/4", 89, nil), step("a", "3/4"))
         XCTAssertEqual(feed("a", "", 89, 150, terminal: true), [.terminal(sessionId: sessionId, turnId: "a")])
@@ -383,6 +389,10 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
         XCTAssertEqual(feed("b", "4/4", 96, 200), step("b", "4/4"))
         XCTAssertEqual(feed("c", "1/4", 96, nil), step("c", "1/4"))
         XCTAssertEqual(feed("b", "4/4", 97, 420), [])
+        cursor.resume(from: 104, subscribingFrom: 100, previous: 100)
+        XCTAssertEqual(feed("c", "", 100, 500, terminal: true), [.terminal(sessionId: sessionId, turnId: "c")])
+        cursor.resume(from: 104, subscribingFrom: 100, previous: 100)
+        XCTAssertEqual(feed("c", "", 100, 500, terminal: true), [])
     }
 
     func testSameCursorRejectsAmbiguousReplayWithoutConsumingDurableEvents() {

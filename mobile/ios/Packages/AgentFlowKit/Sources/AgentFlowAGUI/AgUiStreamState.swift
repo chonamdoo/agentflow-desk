@@ -233,6 +233,7 @@ public enum AgUiStateReducer {
             }
 
         case .textMessageContent(let messageId, let delta, let timestamp):
+            guard !state.progressGuard.isMessageTerminal(messageId) else { return state }
             if let index = next.messages.firstIndex(where: { $0.id == messageId }) {
                 guard !next.messages[index].isFinished else { return state }
                 next.messages[index].text += delta
