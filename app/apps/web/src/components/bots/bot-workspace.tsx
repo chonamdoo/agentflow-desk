@@ -289,6 +289,7 @@ export interface BotRoomSummary {
   members?: readonly string[];
   activeChainStatus: BotRoomChainStatus;
   turnSeq?: number;
+  haltReason?: string;
   pipelineMaxHops?: number;
   taint?: 0 | 1;
   state?: string;
@@ -342,7 +343,7 @@ export interface BotWorkspaceProps {
     readonly startedAt?: number;
   } | null;
   readonly roomWorkingItems?: readonly WorkingRoomItem[];
-  readonly onStopRoom?: (roomId: string) => void;
+  readonly onStopRoom?: (roomId: string, turnSeq?: number) => void;
   readonly genUiBlocks?: readonly BotGenUiBlockRow[];
   readonly onSubmitGenUiForm?: (
     botId: string,
@@ -629,7 +630,9 @@ const ROOM_CHAIN_META: Record<
   archived: { tone: "idle", label: "보관됨", glyph: "idle" },
 };
 
-export function resolveRoomChainMeta(room: Pick<BotRoomSummary, "activeChainStatus" | "state">): {
+export function resolveRoomChainMeta(
+  room: Pick<BotRoomSummary, "activeChainStatus" | "state" | "haltReason">,
+): {
   tone: ToneKey;
   label: string;
   glyph: "idle" | "working" | "blocked" | "done";
@@ -639,6 +642,8 @@ export function resolveRoomChainMeta(room: Pick<BotRoomSummary, "activeChainStat
     return { tone: "taint", label: "예산 중단", glyph: "blocked" };
   }
   if (normalizedState === "HALTED_LOOP") {
+    if (room.haltReason === "manual_halt")
+      return { tone: "idle", label: "직접 멈춤", glyph: "idle" };
     return { tone: "taint", label: "반복 중단", glyph: "blocked" };
   }
   if (normalizedState === "ESTOPPED") {
@@ -1672,6 +1677,8 @@ export function BotWorkspace({
         return;
       }
       if (result.queued) toast.success("대기열에 추가했어요.");
+      else if (sendMode === "stop_and_send" && result.message)
+        toast.success("이전 답변을 중단하고 새 요청을 보냈어요.");
       setRoomPromptByRoomId((prev) => ({ ...prev, [roomId]: "" }));
       if (currentAttachments.length > 0) {
         setRoomAttachmentsByRoomId((prev) => {
@@ -3578,9 +3585,12 @@ export function BotWorkspace({
                 (item) => item.status === "running" || item.status === "late",
               );
               const phase = mapRoomStatusToFsm(activeRoom.activeChainStatus, activeRoom.state);
-              const responding = phase === "TURN_ACTIVE" || phase === "ROUTING";
+              const responding =
+                phase === "TURN_ACTIVE" || phase === "ROUTING" || hasActiveRoomWorkingItem;
+              const disableIntervention =
+                estopActive || activeRoomSendBusy || activeRoom.turnSeq === undefined;
               const activeRoomStopHandler = onStopRoom
-                ? () => onStopRoom(activeRoom.roomId)
+                ? () => onStopRoom(activeRoom.roomId, activeRoom.turnSeq)
                 : onToggleBotState && hasActiveRoomWorkingItem
                   ? () => {
                       for (const item of roomWorkingItemsResolved) {
@@ -3642,9 +3652,7 @@ export function BotWorkspace({
                   >
                     {ROOM_STATE_ORDER.map((roomState) => {
                       const meta = ROOM_STATES[roomState];
-                      const isCurrent =
-                        mapRoomStatusToFsm(activeRoom.activeChainStatus, activeRoom.state) ===
-                        roomState;
+                      const isCurrent = phase === roomState;
                       return (
                         <span
                           key={roomState}
@@ -3660,7 +3668,13 @@ export function BotWorkspace({
                             className="size-1.5 rounded-full"
                             style={{ background: TONE_VARS[meta.tone] }}
                           />
-                          <span>{meta.labelKo}</span>
+                          <span>
+                            {isCurrent &&
+                            roomState === "HALTED_LOOP" &&
+                            activeRoom.haltReason === "manual_halt"
+                              ? activeRoomMeta.label
+                              : meta.labelKo}
+                          </span>
                         </span>
                       );
                     })}
@@ -3715,6 +3729,8 @@ export function BotWorkspace({
                       </p>
                       <ul className="flex flex-col gap-2">
                         {roomOwnerCards.map((card) => {
+                          const manualHalt =
+                            card.kind === "halted_loop" && card.reason === "manual_halt";
                           const statusMeta = formatOwnerCardStatusKo(card);
                           const settledSummary = formatOwnerCardSettledSummaryKo(card);
                           const isActionProposalPending =
@@ -3743,7 +3759,7 @@ export function BotWorkspace({
                             >
                               <div className="flex flex-wrap items-center justify-between gap-1.5">
                                 <span className="font-semibold text-foreground">
-                                  {formatOwnerCardKindKo(card.kind)}
+                                  {manualHalt ? "직접 멈춤" : formatOwnerCardKindKo(card.kind)}
                                 </span>
                                 <ToneBadge
                                   tone={statusMeta.tone}
@@ -3757,7 +3773,9 @@ export function BotWorkspace({
                               ) : null}
                               {card.reason ? (
                                 <p className="mt-0.5 text-[11px] text-muted-foreground">
-                                  {card.reason}
+                                  {manualHalt
+                                    ? "새 메시지를 보내면 대화를 이어갈 수 있어요."
+                                    : card.reason}
                                 </p>
                               ) : null}
                               {settledSummary && settledSummary !== statusMeta.label ? (
@@ -4007,26 +4025,23 @@ export function BotWorkspace({
                       (activeRoomPrompt.trim() || activeRoomAttachments.length > 0) ? (
                         <div className="flex flex-wrap items-center gap-2 px-3.5 pt-2 text-xs">
                           <span className="text-muted-foreground">보내기: 답변을 이어서 진행</span>
-                          {activeRoomAttachments.length === 0 ? (
-                            <button
-                              type="button"
-                              className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
-                              disabled={
-                                estopActive ||
-                                activeRoomSendBusy ||
-                                activeRoom.turnSeq === undefined
-                              }
-                              onClick={() => void handleSendRoomMessage(activeRoom, "queue")}
-                            >
-                              대기열에 추가
-                            </button>
+                          <button
+                            type="button"
+                            className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
+                            disabled={disableIntervention || activeRoomAttachments.length > 0}
+                            onClick={() => void handleSendRoomMessage(activeRoom, "queue")}
+                          >
+                            대기열에 추가
+                          </button>
+                          {activeRoomAttachments.length > 0 ? (
+                            <span className="text-muted-foreground">
+                              첨부 파일을 빼야 대기열에 추가할 수 있어요.
+                            </span>
                           ) : null}
                           <button
                             type="button"
                             className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
-                            disabled={
-                              estopActive || activeRoomSendBusy || activeRoom.turnSeq === undefined
-                            }
+                            disabled={disableIntervention}
                             onClick={() => void handleSendRoomMessage(activeRoom, "stop_and_send")}
                           >
                             답변 중단 후 보내기
@@ -4135,7 +4150,7 @@ export function BotWorkspace({
                             ) : null}
                           </div>
                         </div>
-                        {(responding || hasActiveRoomWorkingItem) &&
+                        {responding &&
                         !estopActive &&
                         !activeRoomSendBusy &&
                         !activeRoomPrompt.trim() &&

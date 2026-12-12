@@ -1477,6 +1477,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
       memberCount: 2,
       members: ["bot-research", "bot-architect"],
       activeChainStatus: "running",
+      turnSeq: 7,
     };
     const runningBots: BotRosterItem[] = SAMPLE_BOTS.map((bot, idx) => ({
       ...bot,
@@ -1487,7 +1488,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
       <ClientProvider client={createMockClient()}>
         <BotWorkspace
           bots={runningBots}
-          rooms={[runningRoom]}
+          rooms={[{ ...runningRoom, activeChainStatus: "idle" }]}
           needsYouCards={[]}
           studios={[]}
           afProjects={[]}
@@ -1523,12 +1524,20 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     expect(stopBtn.getAttribute("aria-label")).toBe("대화 멈추기");
     expect(within(composerForm).queryByTestId("room-composer-submit-btn")).toBeNull();
     fireEvent.click(stopBtn);
-    expect(onStopRoom).toHaveBeenCalledWith("room-stop-unify");
+    expect(onStopRoom).toHaveBeenCalledWith("room-stop-unify", 7);
     expect(leakedPerItemStop).not.toHaveBeenCalled();
 
     const roomInput = screen.getByTestId("room-composer-input");
     fireEvent.change(roomInput, { target: { value: "추가 지시" } });
     expect(within(composerForm).queryByTestId("room-composer-stop-btn")).toBeNull();
+    expect(
+      within(composerForm).getByRole("button", { name: "대기열에 추가" }).hasAttribute("disabled"),
+    ).toBe(false);
+    expect(
+      within(composerForm)
+        .getByRole("button", { name: "답변 중단 후 보내기" })
+        .hasAttribute("disabled"),
+    ).toBe(false);
     expect(within(composerForm).getByTestId("room-composer-submit-btn")).toBeTruthy();
 
     fireEvent.change(roomInput, { target: { value: "" } });
@@ -1539,6 +1548,12 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     fireEvent.change(fileInput, { target: { files: [attached] } });
     await screen.findByText("note.txt");
     expect(within(composerForm).queryByTestId("room-composer-stop-btn")).toBeNull();
+    expect(
+      within(composerForm).getByRole("button", { name: "대기열에 추가" }).hasAttribute("disabled"),
+    ).toBe(true);
+    expect(
+      within(composerForm).getByText("첨부 파일을 빼야 대기열에 추가할 수 있어요."),
+    ).toBeTruthy();
     expect(within(composerForm).getByTestId("room-composer-submit-btn")).toBeTruthy();
 
     const unrelatedBot: BotRosterItem = {

@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
@@ -5,7 +6,7 @@ import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery
 import { startE2eServer } from "./support/server";
 
 for (const width of [390, 1440]) {
-  for (const mode of ["steer", "queue", "stop_and_send"]) {
+  for (const mode of ["steer", "queue", "stop_and_send", "stop"]) {
     test(`room ${mode} at ${width}px delivers each owner request once`, async ({ page }, info) => {
       let marker = "";
       const server = await startE2eServer({
@@ -20,10 +21,13 @@ import {appendFileSync, existsSync} from 'node:fs';
 import {setTimeout} from 'node:timers/promises';
 const marker = ${JSON.stringify(marker)};
 const first = !existsSync(marker);
+if (first) appendFileSync(marker + '.pid', String(process.pid));
+else if (!existsSync(marker + '.finished')) appendFileSync(marker + '.early', 'B');
 appendFileSync(marker, first ? 'A' : 'B');
 if (first) {
   const deadline = Date.now() + 30000;
   while (!existsSync(marker + '.release') && Date.now() < deadline) await setTimeout(25);
+  appendFileSync(marker + '.finished', 'A');
 }
 console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'first':'second',result:first?'ALPHA_DONE':'BETA_DONE'}));
 `,
@@ -82,6 +86,41 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
         });
         await expect.poll(() => existsSync(marker)).toBe(true);
         await page.goto(`${server.url}/bots?room=check-send`);
+        const initial = await api(room);
+        const firstPid = readFileSync(`${marker}.pid`, "utf8");
+        expect(spawnSync("ps", ["-p", firstPid, "-o", "pid="]).status).toBe(0);
+        const assertCancelled = async () => {
+          await expect.poll(() => spawnSync("ps", ["-p", firstPid, "-o", "pid="]).status).toBe(1);
+          expect(existsSync(`${marker}.finished`)).toBe(false);
+        };
+        if (mode === "stop") {
+          const stopping = page.waitForResponse(
+            (r) => r.request().method() === "POST" && r.url().endsWith(`/${room}/stop`),
+          );
+          await page.getByTestId("room-composer-stop-btn").click();
+          const stopped = await stopping;
+          expect(stopped.status()).toBe(200);
+          expect(stopped.request().postDataJSON().turnSeq).toBe(initial.turnSeq);
+          await assertCancelled();
+          const current = await api(room);
+          expect([
+            current.state,
+            current.haltReason,
+            current.messages,
+            readFileSync(marker, "utf8"),
+          ]).toEqual(["HALTED_LOOP", "manual_halt", initial.messages, "A"]);
+          await expect(
+            page.getByTestId("room-fsm-states").locator('[data-active="true"]'),
+          ).toHaveText("직접 멈춤");
+          await expect(page.getByTestId("room-composer-stop-btn")).toHaveCount(0);
+          await expect(page.getByTestId("room-thread-view")).not.toContainText("ALPHA_DONE");
+          const cards = page.getByTestId("room-owner-cards");
+          await expect(cards).toContainText("직접 멈춤");
+          await expect(cards).not.toContainText(/반복 중단|manual_halt/);
+          await cards.scrollIntoViewIfNeeded();
+          await page.screenshot({ path: info.outputPath("stopped.png") });
+          return;
+        }
         const input = page.getByTestId("room-composer-input");
         await page.getByTestId("room-reply-target-pill").click();
         await page.getByTestId("room-reply-option-bot-beta-bot").click();
@@ -103,9 +142,23 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
         const response = await pending;
         expect(response.status(), await response.text()).toBe(200);
         expect(response.request().postDataJSON().sendMode).toBe(mode);
-        if (mode === "stop_and_send")
-          await expect.poll(() => readFileSync(marker, "utf8")).toBe("AB");
-        writeFileSync(`${marker}.release`, "ok");
+        const ack = await response.json();
+        expect(ack.queued).toBe(mode === "queue");
+        expect(ack.steered).toBe(mode === "steer");
+        if (mode === "stop_and_send") {
+          expect(ack.activeChainId).not.toBe(initial.activeChainId);
+          await expect(page.getByText("이전 답변을 중단하고 새 요청을 보냈어요.")).toBeVisible();
+          await assertCancelled();
+        } else {
+          expect(ack.activeChainId).toBe(initial.activeChainId);
+          if (mode === "queue") {
+            await expect(page.getByText("대기열에 추가했어요.")).toBeVisible();
+            const queued = await api(room);
+            expect([queued.queuedCount, queued.messages]).toEqual([1, initial.messages]);
+          }
+          expect(readFileSync(marker, "utf8")).toBe("A");
+          writeFileSync(`${marker}.release`, "ok");
+        }
         const expected = mode === "stop_and_send" ? ["beta-bot"] : members;
         await expect
           .poll(async () => {
@@ -124,6 +177,8 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           "두 번째 요청",
         ]);
         expect(readFileSync(marker, "utf8")).toBe("AB");
+        expect(existsSync(`${marker}.finished`)).toBe(mode !== "stop_and_send");
+        if (mode === "queue") expect(existsSync(`${marker}.early`)).toBe(false);
         const view = page.getByTestId("room-thread-view");
         await expect(view).toContainText("BETA_DONE");
         if (mode === "stop_and_send") await expect(view).not.toContainText("ALPHA_DONE");

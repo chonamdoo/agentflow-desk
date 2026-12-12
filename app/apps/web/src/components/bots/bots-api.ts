@@ -1622,6 +1622,7 @@ export function normalizeRoomSummary(raw: unknown): BotRoomSummary {
     ...(typeof obj.turnSeq === "number" && Number.isSafeInteger(obj.turnSeq)
       ? { turnSeq: obj.turnSeq }
       : {}),
+    haltReason: readOptionalTrimmedString(obj.haltReason) ?? undefined,
     ...(members !== undefined ? { members } : {}),
     activeChainStatus:
       (readOptionalTrimmedString(obj.activeChainStatus) as BotRoomSummary["activeChainStatus"]) ??
@@ -1724,13 +1725,16 @@ export async function postBotRoomMessage(
   }
 }
 
-export async function postStopBotRoom(roomId: string): Promise<PostStopBotRoomResult> {
+export async function postStopBotRoom(
+  roomId: string,
+  turnSeq?: number,
+): Promise<PostStopBotRoomResult> {
   try {
     const res = await fetch(`${serverOrigin}/api/bots/rooms/${encodeURIComponent(roomId)}/stop`, {
       method: "POST",
       credentials: "include",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({}),
+      body: JSON.stringify({ turnSeq }),
     });
     if (!res.ok) {
       const parsedErr = await readApiErrorDetails(res, "그룹 대화를 멈추지 못했습니다.");

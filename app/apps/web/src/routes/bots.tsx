@@ -1044,9 +1044,9 @@ export function BotsPage({
   );
 
   const handleStopRoom = useCallback(
-    (roomId: string) => {
+    (roomId: string, turnSeq?: number) => {
       setDispatchError(null);
-      void postStopBotRoom(roomId).then((result) => {
+      void postStopBotRoom(roomId, turnSeq).then((result) => {
         if (!mountedRef.current) return;
         if (!result.ok) {
           setDispatchError(result.error);
