@@ -109,6 +109,7 @@ import com.agentflow.mobile.domain.mvi.filterMessagesForConversation
 import com.agentflow.mobile.domain.mvi.resolveBotHistoryTarget
 import kotlinx.serialization.json.JsonObject
 import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import kotlinx.coroutines.isActive
 import com.agentflow.mobile.domain.mvi.BotLiveReducer
@@ -2372,7 +2373,17 @@ class IncidentsViewModel @Inject constructor(
         viewModelScope.launch {
             incidentRepository.load()
                 .onSuccess { mutableState.value = Loadable.Loaded(it) }
-                .onFailure { mutableState.value = Loadable.Failed("호스트 연결과 초안 형식을 확인한 뒤 다시 시도하세요.") }
+                .onFailure { error ->
+                    val message = when (error) {
+                        is kotlinx.coroutines.CancellationException -> throw error
+                        is UnauthorizedSessionException -> "연결이 만료됐습니다. 기기를 다시 연결하세요."
+                        is SecurityException -> "이 기기에는 장애 초안 조회 권한이 없습니다."
+                        is HostNotConnectedException, is java.io.IOException -> "호스트 연결을 확인한 뒤 다시 시도하세요."
+                        is IllegalArgumentException -> "서버에서 받은 초안 형식을 확인할 수 없습니다."
+                        else -> "호스트가 조회를 완료하지 못했습니다. 잠시 후 다시 시도하세요."
+                    }
+                    mutableState.value = Loadable.Failed(message)
+                }
         }
     }
 }

@@ -164,6 +164,8 @@ class IncidentRepositoryImpl @Inject constructor(
     override suspend fun load(): Result<IncidentOverview> = runCatching {
         hostRepository.requireHost()
         val response = api.getIncidents()
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (response.code() == 403) throw SecurityException()
         val body = response.body()
         if (!response.isSuccessful || body == null) {
             throw IllegalStateException("장애 초안 조회 실패 (HTTP ${response.code()})")

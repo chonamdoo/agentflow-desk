@@ -222,9 +222,26 @@ class DeskMappersTest {
 
     @Test
     fun privateProjectionCannotEscapeThroughAnOlderPublicCopy() {
-        val overview = incidents("""{"drafts":[{"draft_id":"x"}],"incidents":[{"id":"x","private":true}]}""")
-        assertTrue(overview.shareable.isEmpty())
-        assertEquals("x", overview.privateDrafts.single().draftId)
+        val draft = """{"drafts":{"x":{"owner_repo":null,"data":{"ownerRepo":"desk"},"unique_occurrence_count":3,"linked_issue":"desk#12"}}"""
+        for (other in listOf(""""incidents":[{"id":"x","private":true}]""", """"privateDrafts":[{"id":"x"}]""")) {
+            val overview = incidents("$draft,$other}")
+            assertTrue(overview.shareable.isEmpty())
+            val row = overview.privateDrafts.single()
+            assertEquals("x", row.draftId)
+            assertEquals(3, row.occurrenceCount)
+            assertEquals("desk#12", row.linkedIssue)
+            assertEquals("이슈 연결", row.statusLabel)
+            assertEquals("agentflow-desk", row.ownerRepoLabel)
+        }
+    }
+
+    @Test
+    fun nullDraftFieldsRemainUnknownAndConflictingIdentitiesFailClosed() {
+        val row = incidents("""{"drafts":{"x":{"data":null,"unique_occurrence_count":null}}}""").shareable.single()
+        assertNull(row.occurrenceCount)
+        for (other in listOf("""{"id":"i","draft_id":"x","private":true}""", """{"id":"x","data":{"draftId":"i"}}""", """{"id":"x","unique_occurrence_count":"3"}""")) {
+            assertTrue(runCatching { incidents("""{"drafts":{"x":{}},"incidents":[$other]}""") }.exceptionOrNull() is IllegalArgumentException)
+        }
     }
 
     @Test

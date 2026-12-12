@@ -1342,60 +1342,89 @@ object DeskMappers {
         val rows = linkedMapOf<String, IncidentDraftRow>()
         fun add(entry: JsonElement, key: String? = null, privateDraft: Boolean = false) {
             require(entry is JsonObject)
-            val row = mapDraft(entry, key, privateDraft)
-            val previous = rows[row.draftId]
-            if (previous == null || (row.isPrivate && !previous.isPrivate)) rows[row.draftId] = row
+            val row = mapDraft(entry, key, privateDraft, rows)
+            rows[row.draftId] = row
         }
         dto.privateDrafts.forEach { add(it, privateDraft = true) }
         when (val drafts = dto.drafts) {
             is JsonObject -> drafts.forEach { (key, record) -> add(record, key) }
             is JsonArray -> drafts.forEach { add(it) }
             null -> require(dto.incidents != null || dto.privateDrafts.isNotEmpty())
-            else -> error("초안 목록 형식 오류")
+            else -> throw IllegalArgumentException("초안 목록 형식 오류")
         }
         dto.incidents?.forEach { add(it) }
         val (privateDrafts, shareable) = rows.values.partition { it.isPrivate }
         return IncidentOverview(shareable, privateDrafts, dto.unobserved.size, dto.envOnly.size, dto.publishSupported)
     }
 
-    private fun mapDraft(record: JsonObject, key: String?, privateDraft: Boolean): IncidentDraftRow {
-        val data = record["data"]?.let { it as JsonObject }
-        fun text(name: String, alias: String = name): String? {
-            val value = record[name] ?: record[alias] ?: data?.get(name) ?: data?.get(alias) ?: return null
-            if (value is JsonNull) return null
+    private fun mapDraft(
+        record: JsonObject,
+        key: String?,
+        privateDraft: Boolean,
+        rows: Map<String, IncidentDraftRow>,
+    ): IncidentDraftRow {
+        fun JsonObject.value(name: String) = get(name)?.takeUnless { it is JsonNull }
+        val data = record.value("data")
+        require(data == null || data is JsonObject)
+        val nested = data as? JsonObject
+        fun JsonObject.text(name: String): String? {
+            val value = value(name) ?: return null
             require(value is JsonPrimitive && value.isString)
             return value.content.takeIf { it.isNotBlank() }
         }
-        fun restricted(fields: JsonObject): Boolean {
-            if ("visibility" in fields && fields["visibility"] != JsonPrimitive("shareable")) return true
-            return listOf("private", "is_private", "isPrivate").any { it in fields && fields.jsonBool(it) != false }
+        fun text(name: String, alias: String = name) =
+            record.text(name) ?: record.text(alias) ?: nested?.text(name) ?: nested?.text(alias)
+        fun JsonObject.restricted(): Boolean {
+            if ("visibility" in this && this.text("visibility") != "shareable") return true
+            fun flagged(field: String) = field in this && jsonBool(field) != false
+            return flagged("private") || flagged("is_private") || flagged("isPrivate")
         }
-        val id = text("id") ?: text("draft_id", "draftId") ?: key
-        require(!id.isNullOrBlank() && (key == null || key == id))
+        var identity = key
+        fun acceptId(candidate: String?) {
+            if (candidate == null) return
+            require(identity == null || candidate == identity)
+            identity = candidate
+        }
+        fun JsonObject.checkIdentity() {
+            acceptId(this.text("id"))
+            acceptId(this.text("draft_id"))
+            acceptId(this.text("draftId"))
+        }
+        record.checkIdentity()
+        nested?.checkIdentity()
+        val id = requireNotNull(identity)
+        require(id.isNotBlank())
+        val previous = rows[id]
         val owner = text("owner_repo", "ownerRepo").orEmpty()
-        val linked = text("linked_issue", "linkedIssue")
+        val linked = previous?.linkedIssue ?: text("linked_issue", "linkedIssue")
         val status = text("status")
-        val count = record["unique_occurrence_count"] ?: record["uniqueOccurrenceCount"]
-            ?: data?.get("unique_occurrence_count") ?: data?.get("uniqueOccurrenceCount")
+        val count = record.value("unique_occurrence_count") ?: record.value("uniqueOccurrenceCount")
+            ?: nested?.value("unique_occurrence_count") ?: nested?.value("uniqueOccurrenceCount")
+        val occurrences = count?.let {
+            require(it is JsonPrimitive && !it.isString)
+            it.content.toInt().also { n -> require(n >= 0) }
+        }
         return IncidentDraftRow(
             draftId = id,
-            contractId = text("contract_id", "contractId").orEmpty(),
-            reasonCode = text("reason_code", "reasonCode") ?: text("title") ?: text("summary").orEmpty(),
-            ownerRepoLabel = when (owner) {
-                "core" -> "agentflow-core"
-                "desk" -> "agentflow-desk"
-                "both" -> "agentflow-core · desk"
-                else -> owner
+            contractId = previous?.contractId.orEmpty().ifBlank { text("contract_id", "contractId").orEmpty() },
+            reasonCode = previous?.reasonCode.orEmpty().ifBlank { text("reason_code", "reasonCode") ?: text("title") ?: text("summary").orEmpty() },
+            ownerRepoLabel = previous?.ownerRepoLabel.orEmpty().ifBlank {
+                when (owner) {
+                    "core" -> "agentflow-core"
+                    "desk" -> "agentflow-desk"
+                    "both" -> "agentflow-core · desk"
+                    else -> owner
+                }
             },
-            occurrenceCount = count?.jsonPrimitive?.content?.toInt()?.also { require(it >= 0) },
+            occurrenceCount = previous?.occurrenceCount ?: occurrences,
             statusLabel = when {
                 linked != null -> "이슈 연결"
                 status == "confirmed" -> "확인됨"
                 status == "investigating" -> "조사 중"
-                else -> "미분류"
+                else -> previous?.statusLabel ?: "미분류"
             },
             linkedIssue = linked,
-            isPrivate = privateDraft || restricted(record) || (data != null && restricted(data)),
+            isPrivate = previous?.isPrivate == true || privateDraft || record.restricted() || nested?.restricted() == true,
         )
     }
 
