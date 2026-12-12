@@ -568,6 +568,10 @@ async fn mobile_pair_e2e_flow_and_revocation() {
     assert_eq!(direct_json["type"], "hello");
     let _ = ws_direct.close(None).await;
 
+    let search = "/api/search/transcripts?q=project-notes";
+    let (st, _) = send_http(port, "GET", search, None, Some(&session_token), None).await;
+    assert_eq!(st, StatusCode::OK);
+
     let (st, del_resp) = send_http(
         port,
         "DELETE",
@@ -580,6 +584,12 @@ async fn mobile_pair_e2e_flow_and_revocation() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(del_resp["ok"], true);
     assert_eq!(del_resp["revoked"], true);
+
+    let (st, denied) = send_http(port, "GET", search, None, Some(&session_token), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(denied["error"]["code"], "unauthorized");
+    let (st, _) = send_http(port, "GET", search, None, Some(TEST_TOKEN), None).await;
+    assert_eq!(st, StatusCode::OK);
 
     let (st, post_revoke_snap) = send_http(
         port,
