@@ -601,6 +601,90 @@ class ProjectSessionViewModelTest {
     }
 
     @Test
+    fun delayedTerminalCannotFinishANewerTurnAcrossReconnect() = runTest(testDispatcher) {
+        val events = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)
+        val realtime = object : DeskRealtimeRepository {
+            override fun observeEvents(): Flow<DeskRealtimeEvent> = events
+        }
+        var loads = 0
+        var status = "idle"
+        val repo = object : ProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
+                loads++
+                return Result.success(
+                    ProjectSessionDetail(
+                        session = ProjectSessionSummary(sessionId, "project", "대화", status),
+                        messages = emptyList<ProjectSessionMessage>().toImmutableList(),
+                    ),
+                )
+            }
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?) =
+                Result.success("running")
+        }
+        val vm = ProjectSessionViewModel(repo, realtime)
+        fun progress(session: String, turn: String, label: String) =
+            DeskRealtimeEvent.AgentTurnProgress(
+                sessionId = session,
+                turnId = turn,
+                label = label,
+                phase = "tool",
+                heartbeat = true,
+                hasOutput = false,
+                timestampEpochMs = 3_000L,
+            )
+        fun terminal(turn: String, session: String = "s") =
+            DeskRealtimeEvent.AgentTurnTerminal(
+                sessionId = session,
+                turnId = turn,
+                status = "completed",
+                timestampEpochMs = 2_000L,
+            )
+        try {
+            vm.openSession("s")
+            runCurrent()
+            events.emit(terminal("A"))
+            runCurrent()
+            status = "running"
+            events.emit(progress("s", "B", "시작"))
+            runCurrent()
+            val before = loads
+            val started = vm.state.value.turnStartedAtEpochMs
+            events.emit(terminal(" A "))
+            events.emit(terminal("A"))
+            events.emit(terminal("older"))
+            events.emit(terminal("B", "other"))
+            runCurrent()
+            assertEquals(before, loads)
+            assertEquals("시작", vm.state.value.liveProgressLabel)
+            assertEquals(started, vm.state.value.turnStartedAtEpochMs)
+            events.emit(DeskRealtimeEvent.Reconnected(reason = "ws_reconnected", timestampEpochMs = 4_000L))
+            runCurrent()
+            assertEquals(before + 1, loads)
+            events.emit(terminal("A"))
+            events.emit(progress("s", "B", "진행"))
+            runCurrent()
+            assertEquals("진행", vm.state.value.liveProgressLabel)
+            status = "idle"
+            events.emit(terminal("B"))
+            runCurrent()
+            assertNull(vm.state.value.liveProgressLabel)
+            assertNull(vm.state.value.turnStartedAtEpochMs)
+            events.emit(progress("s", "B", "과거"))
+            runCurrent()
+            assertNull(vm.state.value.liveProgressLabel)
+            vm.openSession("other")
+            runCurrent()
+            events.emit(progress("other", "B", "별도 세션"))
+            runCurrent()
+            assertEquals("별도 세션", vm.state.value.liveProgressLabel)
+        } finally {
+            vm.closeSession()
+            runCurrent()
+        }
+    }
+
+    @Test
     fun cancelledSupersededLoadDoesNotFlashErrorAndSameSessionKeepsLoadedStatus() = runTest(testDispatcher) {
         val firstGate = CompletableDeferred<Result<ProjectSessionDetail>>()
         var calls = 0

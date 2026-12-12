@@ -211,15 +211,20 @@ class ProjectSessionViewModel internal constructor(
                     }
                     is DeskRealtimeEvent.AgentTurnTerminal -> {
                         if (event.sessionId == sessionId) {
-                            recordTerminalTurn(event.turnId)
-                            lastProgressTurnId?.let(::recordTerminalTurn)
-                            lastProgressTurnId = null
-                            expectActivePollsRemaining = 0
-                            mutableState.value = mutableState.value.copy(
-                                liveProgressLabel = null,
-                                turnStartedAtEpochMs = null,
-                                isInterrupting = false,
-                            )
+                            val turnId = event.turnId.trim()
+                            if (turnId in terminalTurnIds) return@collect
+                            recordTerminalTurn(turnId)
+                            if (lastProgressTurnId == null || turnId == lastProgressTurnId) {
+                                lastProgressTurnId = null
+                                expectActivePollsRemaining = 0
+                                mutableState.value = mutableState.value.copy(
+                                    liveProgressLabel = null,
+                                    turnStartedAtEpochMs = null,
+                                    isInterrupting = false,
+                                )
+                            } else if (turnId.isNotEmpty()) {
+                                return@collect
+                            }
                             loadInternal(
                                 sessionId = sessionId,
                                 forcePoll = false,
@@ -229,9 +234,7 @@ class ProjectSessionViewModel internal constructor(
                     }
                     is DeskRealtimeEvent.SessionUpdated -> {
                         if (event.sessionId == sessionId) {
-                            if (event.isTerminal) {
-                                lastProgressTurnId?.let(::recordTerminalTurn)
-                                lastProgressTurnId = null
+                            if (event.isTerminal && lastProgressTurnId == null) {
                                 expectActivePollsRemaining = 0
                                 mutableState.value = mutableState.value.copy(
                                     liveProgressLabel = null,
