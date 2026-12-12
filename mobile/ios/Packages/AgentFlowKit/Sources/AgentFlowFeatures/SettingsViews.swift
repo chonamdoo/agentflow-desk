@@ -198,7 +198,7 @@ public struct SettingsView: View {
     #if DEBUG
     @Environment(\.settingsBodyObserver) private var bodyObserver
     #endif
-    private let connection: ConnectionStore
+    let connection: ConnectionStore
     private let bots: BotsStore?
     private let accountFailover: AccountFailoverStore?
     private let mcpInstalls: [McpInstallSummary]
@@ -213,6 +213,13 @@ public struct SettingsView: View {
     private let onOpenDesignReference: (DesignReference) -> Void
     private let onPair: () -> Void
     @State private var actionRelay: SettingsActionRelay
+    private var controls: PreferenceControls?
+
+    func focused(on page: DeskPreference, router: AppRouter, images: ImagePreferences) -> Self {
+        var detail = self
+        detail.controls = PreferenceControls(page: page, connection: connection, failover: accountFailover, router: router, images: images)
+        return detail
+    }
 
     public init(
         connection: ConnectionStore,
@@ -285,40 +292,53 @@ public struct SettingsView: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                SettingsThisDeviceContainer(connection: connection)
-                SettingsConnectionSectionHeaderView().equatable().id("settings-connection-header")
-                SettingsConnectionStatusContainer(connection: connection, actions: actionRelay)
-                SettingsDeviceListGate(connection: connection)
-                SettingsDisconnectGate(connection: connection)
-                if let accountFailover {
+                let page = controls?.page
+                if let controls { controls }
+                if page == nil || page == .notifications {
+                    SettingsThisDeviceContainer(connection: connection)
+                }
+                if page == nil || page == .device {
+                    SettingsConnectionSectionHeaderView().equatable().id("settings-connection-header")
+                    SettingsConnectionStatusContainer(connection: connection, actions: actionRelay)
+                    SettingsDeviceListGate(connection: connection)
+                    SettingsDisconnectGate(connection: connection)
+                }
+                if let accountFailover, page == nil || page == .accounts {
                     SettingsAccountFailoverGate(connection: connection, accountFailover: accountFailover)
                 }
-                SettingsBrowseSectionView(
-                    hasQa: onOpenQa != nil,
-                    hasHealthStudio: onOpenHealthStudio != nil,
-                    actions: actionRelay
-                )
-                .equatable()
-                .id("settings-browse")
-                SettingsMcpContainer(bots: bots, fallbackInstalls: mcpInstalls)
-                SettingsConnectorsContainer(
-                    bots: bots,
-                    fallbackConnectors: connectors,
-                    fallbackError: connectorsError
-                )
-                SettingsDesktopOnlySectionView().equatable().id("settings-desktop-only")
-                SettingsDiagnosticsContainer(
-                    connection: connection,
-                    actions: actionRelay
-                )
-                SettingsAboutSectionView(versionString: Self.versionString).equatable().id("settings-about")
+                if page == nil || page == .flow {
+                    SettingsBrowseSectionView(
+                        hasQa: onOpenQa != nil,
+                        hasHealthStudio: onOpenHealthStudio != nil,
+                        actions: actionRelay
+                    )
+                    .equatable()
+                    .id("settings-browse")
+                }
+                if page == nil || page == .connectors {
+                    SettingsMcpContainer(bots: bots, fallbackInstalls: mcpInstalls)
+                    SettingsConnectorsContainer(
+                        bots: bots,
+                        fallbackConnectors: connectors,
+                        fallbackError: connectorsError
+                    )
+                }
+                if page == nil || page == .permissions {
+                    SettingsDesktopOnlySectionView().equatable().id("settings-desktop-only")
+                }
+                if page == nil || page == .diagnostics {
+                    SettingsDiagnosticsContainer(connection: connection, actions: actionRelay)
+                }
+                if page == nil || page == .about {
+                    SettingsAboutSectionView(versionString: Self.versionString).equatable().id("settings-about")
+                }
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.top, AgentFlowSpace.u4)
             .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .screenBackground(palette)
-        .navigationTitle("설정")
+        .navigationTitle(controls?.title ?? "설정")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.large)
         #endif

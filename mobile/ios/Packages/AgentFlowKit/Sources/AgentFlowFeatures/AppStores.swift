@@ -563,20 +563,36 @@ public final class AppStores {
             }
         }
 
+        @MainActor final class ProjectRequests {
+            var directory: Task<Void, Never>?
+            var issues: Task<Void, Never>?
+        }
+        let requests = ProjectRequests()
         let projectsStore = ProjectsStore(initialState: ProjectsState(), reducer: ProjectsReducer()) { effect, dispatch in
-            Task {
-                switch effect {
-                case .fetchProjects:
+            let host = connection.state.activeProfile?.id
+            switch effect {
+            case .fetchProjects:
+                requests.directory?.cancel()
+                requests.directory = Task {
                     do {
-                        dispatch(.loaded(try await projectRepo.fetchProjects()))
+                        let rows = try await projectRepo.fetchProjects()
+                        guard !Task.isCancelled, host == connection.state.activeProfile?.id else { return }
+                        dispatch(.loaded(rows))
                     } catch {
+                        guard !Task.isCancelled, host == connection.state.activeProfile?.id else { return }
                         notifyIfUnauthorized(error)
-                        dispatch(.loadFailed(error.localizedDescription))
+                        dispatch(.loadFailed(Self.errorMessage(error)))
                     }
-                case .fetchIssues(let projectId):
+                }
+            case .fetchIssues(let projectId):
+                requests.issues?.cancel()
+                requests.issues = Task {
                     do {
-                        dispatch(.issuesLoaded(try await projectRepo.fetchIssues(projectId: projectId)))
+                        let rows = try await projectRepo.fetchIssues(projectId: projectId)
+                        guard !Task.isCancelled, host == connection.state.activeProfile?.id else { return }
+                        dispatch(.issuesLoaded(rows))
                     } catch {
+                        guard !Task.isCancelled, host == connection.state.activeProfile?.id else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.issuesLoaded([]))
                     }
@@ -618,8 +634,14 @@ public final class AppStores {
             }
         }
 
-        self.orchestrator = OrchestratorStore(initialState: OrchestratorState(), reducer: OrchestratorReducer()) { effect, dispatch in
+        self.orchestrator = OrchestratorStore(initialState: OrchestratorState(), reducer: OrchestratorReducer()) { effect, send in
+            let host = connection.state.activeProfile?.id
+            let dispatch: @MainActor (OrchestratorIntent) -> Void = { intent in
+                guard host == connection.state.activeProfile?.id else { return }
+                send(intent)
+            }
             Task {
+                guard host == connection.state.activeProfile?.id else { return }
                 switch effect {
                 case .fetchSession(let knownSessionId, let resolveSession, let generation):
                     do {
@@ -632,10 +654,13 @@ public final class AppStores {
                             return
                         }
                         do {
+                            guard host == connection.state.activeProfile?.id else { return }
                             let detail = try await projectRepo.fetchSessionDetail(sessionId: targetSessionId)
                             dispatch(.sessionLoaded(detail, generation: generation))
                         } catch DomainError.serverRefused(let code, _) where code == "http_404" && !resolveSession {
+                            guard host == connection.state.activeProfile?.id else { return }
                             let fallbackId = try await projectRepo.resolveOrchestratorSession().id
+                            guard host == connection.state.activeProfile?.id else { return }
                             let detail = try await projectRepo.fetchSessionDetail(sessionId: fallbackId)
                             dispatch(.sessionLoaded(detail, generation: generation))
                         }

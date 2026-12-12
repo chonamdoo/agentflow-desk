@@ -87,6 +87,7 @@ public struct AfOperationResultDTO: Decodable, Sendable {
 public struct UsageReportDTO: Decodable, Sendable {
     public struct Totals: Decodable, Sendable {
         public let costUsd: Double
+        let unpricedTurns: Int?
     }
 
     public struct Series: Decodable, Sendable {
@@ -1124,7 +1125,7 @@ enum SurfaceMapper {
                 limitUsd: status.budget.limitUsd
             )
         }
-        return UsageOverview(
+        var overview = UsageOverview(
             rangeFrom: report.days.first ?? "",
             rangeTo: report.days.last ?? "",
             timezone: report.timezone ?? "UTC",
@@ -1136,6 +1137,8 @@ enum SurfaceMapper {
             limits: windows,
             budgets: rows
         )
+        overview.unpricedTurns = report.totals.unpricedTurns ?? 0
+        return overview
     }
 
     static func incidents(_ dto: IncidentsOverviewDTO) -> IncidentOverview {

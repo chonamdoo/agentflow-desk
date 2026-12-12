@@ -267,6 +267,13 @@ public struct UsageOverview: Sendable, Equatable {
     public let billedBySubscription: Bool
     public let limits: [UsageLimitWindow]
     public let budgets: [UsageBudgetRow]
+    package var unpricedTurns = 0
+
+    package var costLabel: String {
+        guard unpricedTurns > 0 else { return UsageFormat.usd(totalCostUsd) }
+        let known = totalCostUsd > 0 ? "확인된 비용 \(UsageFormat.usd(totalCostUsd))" : "비용 미상"
+        return "\(known) · 미산정 \(unpricedTurns)턴"
+    }
 
     public init(
         rangeFrom: String,

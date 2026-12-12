@@ -18,6 +18,9 @@ public struct EvidenceListView: View {
     private let onOpenQa: (() -> Void)?
     private let onPair: () -> Void
     @State private var selectedProjectId: String?
+    @State private var page = ProjectPage.overview
+    @State private var choosing = false
+    @State private var searching = false
 
     public init(
         board: BoardStore,
@@ -50,9 +53,9 @@ public struct EvidenceListView: View {
                 ? selected
                 : nil
         }
-        let visibleProjects = activeSelection.map { selected in
-            projectItems.filter { $0.id == selected }
-        } ?? projectItems
+        let selectedProject = activeSelection.flatMap { selected in
+            projectItems.first { $0.id == selected }
+        }
         let registeredIds = Set(projectItems.map(\.id))
         let orphanRuns = (activeSelection.map { selected in
             allRuns.filter { $0.projectId == selected && !registeredIds.contains($0.projectId ?? "") }
@@ -60,10 +63,10 @@ public struct EvidenceListView: View {
         let visibleRuns = activeSelection.map { selected in
             allRuns.filter { $0.projectId == selected }
         } ?? allRuns
-        let issues = projects?.state.issues ?? []
+        let issues = projects?.state.issues.filter { $0.projectId == activeSelection } ?? []
 
         ScrollView {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            LazyVStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 if connection.state.activeProfile == nil {
                     EmptyStateCard(
                         title: "연결된 Desk가 없습니다",
@@ -72,38 +75,41 @@ public struct EvidenceListView: View {
                         action: onPair
                     )
                 } else {
-                    if let projError = projects?.state.errorMessage, projectItems.isEmpty && allRuns.isEmpty {
+                    if let projError = projects?.state.errorMessage {
                         RefusalNoticeBanner(title: "프로젝트를 불러오지 못했습니다", detail: projError)
                     }
 
-                    if !projectItems.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: AgentFlowSpace.u2) {
-                                let totalCount = projectItems.reduce(0) { $0 + $1.sessions.count } + allRuns.count
-                                FilterChip(
-                                    title: "전체",
-                                    count: totalCount,
-                                    isSelected: activeSelection == nil
-                                ) {
-                                    selectedProjectId = nil
+                    if let projects {
+                        HStack {
+                            Button { choosing = true } label: {
+                                Label(activeSelection == nil ? "프로젝트 선택 · \(projectItems.count)개" : "프로젝트 전환", systemImage: "folder")
+                                    .frame(minHeight: 44)
+                            }
+                            if activeSelection != nil {
+                                Button("전체 목록") { select(nil) }.frame(minHeight: 44)
+                            }
+                            Spacer()
+                            if let onOpenSession {
+                                Button { searching = true } label: {
+                                    Label("전체 검색", systemImage: "magnifyingglass").frame(minHeight: 44)
                                 }
-                                ForEach(projectItems) { project in
-                                    let runCount = allRuns.filter { $0.projectId == project.id }.count
-                                    let total = project.sessions.count + runCount
-                                    FilterChip(
-                                        title: project.name,
-                                        count: total > 0 ? total : nil,
-                                        isSelected: activeSelection == project.id
-                                    ) {
-                                        selectedProjectId = project.id
-                                        projects?.send(.selectProject(project.id))
+                                .keyboardShortcut("k")
+                                .sheet(isPresented: $searching) {
+                                    TranscriptSearch(store: projects, connection: connection) { session, project in
+                                        searching = false
+                                        onOpenSession(session, project)
                                     }
                                 }
                             }
                         }
+                        .sheet(isPresented: $choosing) {
+                            ProjectChooser(store: projects, connection: connection, selected: activeSelection, home: false) { project in
+                                select(project)
+                            }
+                        }
                     }
 
-                    if let onOpenQa {
+                    if let onOpenQa, activeSelection == nil {
                         Button(action: onOpenQa) {
                             NavRowLabel(
                                 title: "모바일 QA",
@@ -114,15 +120,21 @@ public struct EvidenceListView: View {
                         .buttonStyle(TactileCardButtonStyle())
                     }
 
-                    if visibleProjects.isEmpty && visibleRuns.isEmpty {
+                    if (activeSelection == nil ? projectItems.isEmpty : selectedProject == nil) && visibleRuns.isEmpty {
                         EmptyStateCard(
                             title: "등록된 프로젝트나 진행 중인 작업이 없습니다",
-                            detail: "데스크톱에서 프로젝트를 등록하거나 대화를 시작하면 여기에 표시됩니다."
+                            detail: "프로젝트 선택에서 추가를 누르면 연결된 Desk의 저장소를 등록할 수 있습니다."
                         )
                     }
 
-                    ForEach(visibleProjects) { project in
-                        let projectRuns = visibleRuns.filter { $0.projectId == project.id }
+                    if activeSelection == nil, projects != nil {
+                        let directory = ProjectDirectory(projectItems)
+                        projectRows("고정", directory.pinned)
+                        projectRows("최근 대화", directory.recent)
+                        projectRows("프로젝트", directory.other)
+                    }
+                    if let project = selectedProject {
+                        let projectRuns = page == .tasks ? visibleRuns.filter { $0.projectId == project.id } : []
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                             SectionHeading(text: project.name)
                             if !project.path.isEmpty {
@@ -132,7 +144,13 @@ public struct EvidenceListView: View {
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                             }
-                            if project.sessions.isEmpty && projectRuns.isEmpty {
+                            if let projects {
+                                ProjectWorkspace(project: project, store: projects, connection: connection, open: onOpenSession, page: $page)
+                            }
+                            if page == .tasks && projectRuns.isEmpty && issues.isEmpty {
+                                Text("표시할 작업이나 PR이 없습니다.").foregroundStyle(.secondary)
+                            }
+                            if page == .overview && project.sessions.isEmpty {
                                 Text("아직 시작된 대화나 작업이 없습니다")
                                     .font(AgentFlowFont.xxs)
                                     .foregroundStyle(palette.fg3)
@@ -140,7 +158,7 @@ public struct EvidenceListView: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .agentFlowCard()
                             }
-                            ForEach(project.sessions) { session in
+                            ForEach(page == .overview ? project.sessions : []) { session in
                                 Button {
                                     onOpenSession?(session, project)
                                 } label: {
@@ -168,11 +186,15 @@ public struct EvidenceListView: View {
                                     .agentFlowCard()
                                 }
                                 .buttonStyle(TactileCardButtonStyle())
+                                if let projects {
+                                    SessionActions(session: session, connection: connection) { projects.send(.load) }
+                                }
                             }
                             ForEach(projectRuns) { card in
                                 runRowButton(card, palette: palette)
                             }
                         }
+                        .id("workspace-detail-\(project.id)")
                     }
 
                     if !orphanRuns.isEmpty {
@@ -182,9 +204,9 @@ public struct EvidenceListView: View {
                         }
                     }
 
-                    if !issues.isEmpty {
+                    if page == .tasks && !issues.isEmpty {
                         SectionHeading(text: "열린 이슈")
-                        ForEach(issues.prefix(10)) { issue in
+                        ForEach(issues) { issue in
                             HStack(spacing: AgentFlowSpace.u3) {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text("#\(issue.number) \(issue.title)")
@@ -217,6 +239,39 @@ public struct EvidenceListView: View {
         }
         .screenBackground(palette)
         .navigationTitle(UserFacingCopy.projectsTitle)
+        .onChange(of: connection.state.activeProfile?.id) { _, _ in select(nil) }
+        .onChange(of: projectItems) { _, items in
+            if let selectedProjectId, !items.contains(where: { $0.id == selectedProjectId }) { select(nil) }
+        }
+    }
+
+    private func select(_ project: ProjectSummary?) {
+        selectedProjectId = project?.id
+        page = .overview
+        if let project { projects?.send(.selectProject(project.id)) }
+    }
+
+    @ViewBuilder private func projectRows(_ title: String, _ rows: [ProjectSummary]) -> some View {
+        if !rows.isEmpty {
+            SectionHeading(text: title)
+            ForEach(rows) { project in
+                Button { select(project) } label: {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                        Label(project.name, systemImage: project.pinned == true ? "pin" : "folder")
+                            .font(.headline)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(project.path).font(.caption).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                        Text("대화 \(project.sessions.count)개 · 확인 필요 \(project.needsYouCount)개").font(.footnote)
+                    }
+                    .padding(AgentFlowSpace.u3)
+                    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                    .multilineTextAlignment(.leading)
+                    .agentFlowCard()
+                }
+                .buttonStyle(TactileCardButtonStyle())
+                .accessibilityIdentifier("workspace-project-\(project.id)")
+            }
+        }
     }
 
     private func runRowButton(_ card: BoardCard, palette: AgentFlowPalette) -> some View {

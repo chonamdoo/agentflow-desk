@@ -98,6 +98,16 @@ public final class AgentFlowAPIClient: Sendable {
         return try await execute(request)
     }
 
+    func put<Body: Encodable & Sendable, Response: Decodable & Sendable>(
+        baseURL: URL, path: String, body: Body, bearerToken: String?
+    ) async throws -> Response {
+        let request = try buildRequest(
+            baseURL: baseURL, path: path, method: "PUT", queryItems: [],
+            bearerToken: bearerToken, bodyData: encoder.encode(body)
+        )
+        return try await execute(request)
+    }
+
     public func delete(
         baseURL: URL,
         path: String,

@@ -1251,6 +1251,7 @@ public struct OrchestratorReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .selectProjectTarget(let id, let name):
+            guard !next.isSending else { return ReduceResult(state: next) }
             let cleanId = id?.trimmingCharacters(in: .whitespacesAndNewlines)
             if let cleanId, !cleanId.isEmpty {
                 next.selectedProjectId = cleanId
@@ -1562,6 +1563,10 @@ public struct ProjectsReducer: MviReducer {
         case .loaded(let projects):
             next.isLoading = false
             next.projects = projects
+            if let id = next.selectedProjectId, !projects.contains(where: { $0.id == id }) {
+                next.selectedProjectId = nil
+                next.issues = []
+            }
             if next.selectedProjectId == nil, let first = projects.first {
                 next.selectedProjectId = first.id
                 return ReduceResult(state: next, effects: [.fetchIssues(projectId: first.id)])
@@ -1569,10 +1574,13 @@ public struct ProjectsReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .selectProject(let id):
+            guard next.projects.contains(where: { $0.id == id }) else { return ReduceResult(state: next) }
+            if next.selectedProjectId != id { next.issues = [] }
             next.selectedProjectId = id
             return ReduceResult(state: next, effects: [.fetchIssues(projectId: id)])
 
         case .issuesLoaded(let issues):
+            guard issues.allSatisfy({ $0.projectId == next.selectedProjectId }) else { return ReduceResult(state: next) }
             next.issues = issues
             return ReduceResult(state: next)
 

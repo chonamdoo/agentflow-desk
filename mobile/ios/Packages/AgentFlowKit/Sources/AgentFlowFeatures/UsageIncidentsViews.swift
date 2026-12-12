@@ -25,10 +25,12 @@ public struct UsageView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("API 환산 비용")
                             .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
-                        Text(UsageFormat.usd(usage.totalCostUsd))
+                        Text(usage.costLabel)
                             .font(AgentFlowFont.display).foregroundStyle(palette.fg)
-                        Text("\(UsageFormat.usd(usage.averagePerDayUsd))/일" + (usage.billedBySubscription ? " · 구독 로그인" : ""))
-                            .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
+                        if usage.unpricedTurns == 0 {
+                            Text("\(UsageFormat.usd(usage.averagePerDayUsd))/일" + (usage.billedBySubscription ? " · 구독 로그인" : ""))
+                                .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
+                        }
                         if usage.billedBySubscription {
                             Text("구독 로그인이라 이 금액은 같은 작업을 API 크레딧으로 돌렸을 때의 값이지 청구액이 아닙니다.")
                                 .font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
@@ -72,7 +74,7 @@ public struct UsageView: View {
                         )
                     }
 
-                    SectionHeading(text: "예산")
+                    SectionHeading(text: "예산 알림")
                     if usage.budgets.isEmpty {
                         EmptyStateCard(title: "예산이 없습니다", detail: "예산은 데스크톱에서 설정합니다.")
                     }
