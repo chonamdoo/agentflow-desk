@@ -12,6 +12,7 @@ use crate::error::DeskError;
 pub fn format_provider_cli_update_error(err: &DeskError) -> String {
     match err {
         DeskError::HttpStatus { message, .. } => format_provider_cli_update_error_body(message),
+        DeskError::Protocol(msg) => msg.clone(),
         other => other.to_string(),
     }
 }
@@ -215,5 +216,12 @@ mod tests {
             format_provider_cli_update_error_body(&estop),
             "전체 정지가 켜져 있어 업데이트를 시작할 수 없습니다."
         );
+
+        let protocol_err = DeskError::Protocol(
+            "진행 중인 af 작업이 있어 재설치가 차단되었습니다 (kit_upgrade_blocked).".to_string(),
+        );
+        let formatted = format_provider_cli_update_error(&protocol_err);
+        assert!(!formatted.contains("protocol error:"));
+        assert!(formatted.contains("kit_upgrade_blocked"));
     }
 }

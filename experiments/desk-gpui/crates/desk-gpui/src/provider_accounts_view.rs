@@ -284,6 +284,8 @@ pub struct ProviderAccountsViewState {
     pub auth_expired_providers: std::collections::HashSet<String>,
     pub cli_update_available: bool,
     pub cli_updates: BTreeMap<String, ProviderCliUpdateStatus>,
+    pub cli_update_fetched_generation: Option<u64>,
+    pub cli_update_fetched_providers: HashSet<String>,
     pub cli_update_errors: BTreeMap<String, String>,
     pub cli_reinstalling_root: Option<String>,
 }
@@ -309,6 +311,8 @@ impl Default for ProviderAccountsViewState {
             cli_updates: BTreeMap::new(),
             cli_update_errors: BTreeMap::new(),
             cli_reinstalling_root: None,
+            cli_update_fetched_generation: None,
+            cli_update_fetched_providers: HashSet::new(),
         }
     }
 }
@@ -367,6 +371,51 @@ impl ProviderAccountsViewState {
         self.sync_from_settings(&snap.settings);
         self.cli_update_available =
             is_capability_available(snap.capabilities.as_ref(), CapabilityId::ProvidersCliUpdate);
+        if !self.cli_update_available {
+            self.cli_update_fetched_generation = None;
+            self.cli_update_fetched_providers.clear();
+        }
+    }
+
+    pub fn take_unfetched_cli_update_providers(&mut self, generation: u64) -> Vec<String> {
+        if !self.cli_update_available {
+            self.cli_update_fetched_generation = None;
+            self.cli_update_fetched_providers.clear();
+            return Vec::new();
+        }
+        if self.cli_update_fetched_generation != Some(generation) {
+            self.cli_update_fetched_generation = Some(generation);
+            self.cli_update_fetched_providers.clear();
+        }
+        let mut pending = Vec::new();
+        for provider in &self.installed_providers {
+            let norm = self.registry.normalize_or_raw(&provider.id);
+            if matches!(norm.as_str(), "claude" | "codex" | "agy")
+                && self.cli_update_fetched_providers.insert(norm.clone())
+            {
+                pending.push(norm);
+            }
+        }
+        pending
+    }
+
+    pub fn apply_cli_update_loaded(
+        &mut self,
+        provider_id: String,
+        result: Result<ProviderCliUpdateStatus, String>,
+        clear_error: bool,
+    ) {
+        match result {
+            Ok(status) => {
+                if clear_error {
+                    self.cli_update_errors.remove(&provider_id);
+                }
+                self.cli_updates.insert(provider_id, status);
+            }
+            Err(err) => {
+                self.cli_update_errors.insert(provider_id, err);
+            }
+        }
     }
 
     pub fn sync_from_settings(&mut self, settings: &Value) {
@@ -4387,5 +4436,69 @@ exit 1
 
         state.cli_update_available = true;
         assert!(visible_provider_cli_update(&state, "claude").is_some());
+    }
+
+    #[test]
+    fn take_unfetched_cli_update_providers_dedups_per_generation_and_resets() {
+        let mut state = ProviderAccountsViewState {
+            cli_update_available: true,
+            installed_providers: vec![
+                ProviderInfo {
+                    id: "claude".to_string(),
+                    display_name: "Claude".to_string(),
+                    capabilities: Default::default(),
+                    models: Vec::new(),
+                },
+                ProviderInfo {
+                    id: "codex".to_string(),
+                    display_name: "Codex".to_string(),
+                    capabilities: Default::default(),
+                    models: Vec::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            state.take_unfetched_cli_update_providers(1),
+            vec!["claude".to_string(), "codex".to_string()]
+        );
+        assert!(state.take_unfetched_cli_update_providers(1).is_empty());
+        assert_eq!(
+            state.take_unfetched_cli_update_providers(2),
+            vec!["claude".to_string(), "codex".to_string()]
+        );
+        state.cli_update_available = false;
+        assert!(state.take_unfetched_cli_update_providers(2).is_empty());
+        state.cli_update_available = true;
+        assert_eq!(
+            state.take_unfetched_cli_update_providers(2),
+            vec!["claude".to_string(), "codex".to_string()]
+        );
+    }
+
+    #[test]
+    fn apply_cli_update_loaded_preserves_error_on_background_fetch() {
+        let mut state = ProviderAccountsViewState::default();
+        state.cli_update_errors.insert(
+            "claude".to_string(),
+            "진행 중인 af 작업이 있어 업데이트를 미뤘습니다 (af_run_active)".to_string(),
+        );
+        let status = ProviderCliUpdateStatus {
+            provider: "claude".to_string(),
+            installed: true,
+            current_version: Some("1.0.0".to_string()),
+            latest_version: None,
+            new_version_available: None,
+            state: ProviderCliUpdateState::Idle,
+            last_update: None,
+            af_reinstall_needed: false,
+            af_reinstall_roots: Some(Vec::new()),
+        };
+        state.apply_cli_update_loaded("claude".to_string(), Ok(status.clone()), false);
+        assert!(state.cli_update_errors.contains_key("claude"));
+        assert_eq!(state.cli_updates.get("claude"), Some(&status));
+
+        state.apply_cli_update_loaded("claude".to_string(), Ok(status), true);
+        assert!(!state.cli_update_errors.contains_key("claude"));
     }
 }

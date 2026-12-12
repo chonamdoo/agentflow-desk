@@ -78,6 +78,9 @@ function formatTriggerError(error: unknown): string {
     if (error.deferReason === "provider_turn_running") {
       return "이 프로바이더의 실행 중인 턴이 있어 업데이트를 미뤘습니다 (provider_turn_running)";
     }
+    if (error.exitCode === 78) {
+      return "진행 중인 af 작업이 있어 재설치할 수 없습니다. 작업을 마친 뒤 다시 시도해 주세요.";
+    }
     switch (error.code) {
       case "host_boot_hold":
         return "호스트가 보류 상태여서 업데이트를 시작할 수 없습니다.";

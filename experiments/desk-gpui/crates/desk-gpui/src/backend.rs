@@ -649,6 +649,7 @@ pub enum BackendMsg {
         generation: u64,
         provider_id: String,
         result: Result<desk_protocol::ProviderCliUpdateStatus, String>,
+        clear_error: bool,
     },
     ProviderCliReinstallStarted {
         generation: u64,
@@ -1474,6 +1475,38 @@ async fn run_bot_computer_stream_loop(mut params: BotComputerStreamLoop) {
 
 type ComputerStream = (String, u64, tokio::task::JoinHandle<()>);
 
+struct CliUpdatePollerGuard {
+    pollers: Arc<Mutex<std::collections::HashSet<(u64, String)>>>,
+    key: (u64, String),
+}
+
+impl CliUpdatePollerGuard {
+    fn try_acquire(
+        pollers: Arc<Mutex<std::collections::HashSet<(u64, String)>>>,
+        generation: u64,
+        provider_id: String,
+    ) -> Option<Self> {
+        let key = (generation, provider_id);
+        let inserted = pollers
+            .lock()
+            .expect("cli update pollers")
+            .insert(key.clone());
+        if inserted {
+            Some(Self { pollers, key })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for CliUpdatePollerGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.pollers.lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
+
 pub struct BackendController {
     pub runtime: Arc<Runtime>,
     pub ui_tx: async_channel::Sender<BackendMsg>,
@@ -1503,6 +1536,7 @@ pub struct BackendController {
     active_qa_scope: Arc<Mutex<Option<QaScope>>>,
     bot_patch_queues: Arc<Mutex<HashMap<String, BotPatchQueueEntry>>>,
     active_bot_patches: Arc<Mutex<HashMap<String, usize>>>,
+    active_cli_update_pollers: Arc<Mutex<std::collections::HashSet<(u64, String)>>>,
     active_bot_model_patches: Arc<Mutex<HashMap<String, usize>>>,
     last_bot_patch_completed_at: Arc<Mutex<HashMap<String, Instant>>>,
     last_bot_model_patch_completed_at: Arc<Mutex<HashMap<String, Instant>>>,
@@ -1773,6 +1807,7 @@ impl BackendController {
             active_bot_slot,
             active_bot_conversations,
             active_qa_scope,
+            active_cli_update_pollers: Arc::new(Mutex::new(std::collections::HashSet::new())),
             bot_patch_queues,
             active_bot_patches,
             active_bot_model_patches,
@@ -3652,16 +3687,26 @@ impl BackendController {
 
     pub fn load_provider_cli_updates(&self, generation: u64, provider_ids: Vec<String>) {
         for provider_id in provider_ids {
-            self.load_provider_cli_update(generation, provider_id);
+            self.load_provider_cli_update_with_clear(generation, provider_id, false);
         }
     }
 
-    pub fn load_provider_cli_update(&self, generation: u64, provider_id: String) {
+    pub fn reload_provider_cli_update(&self, generation: u64, provider_id: String) {
+        self.load_provider_cli_update_with_clear(generation, provider_id, true);
+    }
+
+    fn load_provider_cli_update_with_clear(
+        &self,
+        generation: u64,
+        provider_id: String,
+        clear_error: bool,
+    ) {
         let Some(client) = self.client_for_view(generation) else {
             return;
         };
         let tx = self.ui_tx.clone();
         let active_gen = self.realtime_gen.clone();
+        let active_pollers = self.active_cli_update_pollers.clone();
         self.runtime.spawn(async move {
             let result = client
                 .get_provider_cli_update(&provider_id)
@@ -3676,13 +3721,15 @@ impl BackendController {
                     generation,
                     provider_id: provider_id.clone(),
                     result,
+                    clear_error,
                 })
                 .await;
             if should_poll {
-                Self::poll_provider_cli_update_until_idle(
+                Self::poll_provider_cli_update_if_needed(
                     client,
                     tx,
                     active_gen,
+                    active_pollers,
                     generation,
                     provider_id,
                 )
@@ -3697,6 +3744,7 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         let active_gen = self.realtime_gen.clone();
+        let active_pollers = self.active_cli_update_pollers.clone();
         self.runtime.spawn(async move {
             let result = client
                 .trigger_provider_cli_update(&provider_id)
@@ -3711,13 +3759,15 @@ impl BackendController {
                     generation,
                     provider_id: provider_id.clone(),
                     result,
+                    clear_error: true,
                 })
                 .await;
             if should_poll {
-                Self::poll_provider_cli_update_until_idle(
+                Self::poll_provider_cli_update_if_needed(
                     client,
                     tx,
                     active_gen,
+                    active_pollers,
                     generation,
                     provider_id,
                 )
@@ -3726,13 +3776,19 @@ impl BackendController {
         });
     }
 
-    async fn poll_provider_cli_update_until_idle(
+    async fn poll_provider_cli_update_if_needed(
         client: DeskClient,
         tx: async_channel::Sender<BackendMsg>,
         active_gen: Arc<AtomicU64>,
+        active_pollers: Arc<Mutex<std::collections::HashSet<(u64, String)>>>,
         generation: u64,
         provider_id: String,
     ) {
+        let Some(_guard) =
+            CliUpdatePollerGuard::try_acquire(active_pollers, generation, provider_id.clone())
+        else {
+            return;
+        };
         for _ in 0..900 {
             tokio::time::sleep(std::time::Duration::from_millis(700)).await;
             if active_gen.load(Ordering::Acquire) != generation {
@@ -3747,6 +3803,7 @@ impl BackendController {
                             generation,
                             provider_id: provider_id.clone(),
                             result: Ok(status),
+                            clear_error: false,
                         })
                         .await;
                     if !still_updating {
@@ -3759,6 +3816,7 @@ impl BackendController {
                             generation,
                             provider_id,
                             result: Err(desk_protocol::format_provider_cli_update_error(&err)),
+                            clear_error: false,
                         })
                         .await;
                     break;
@@ -3783,16 +3841,19 @@ impl BackendController {
                 .reinstall_af_root(&root)
                 .await
                 .map_err(|e| desk_protocol::format_provider_cli_update_error(&e));
-            if result.is_ok()
-                && let Ok(updated) = client.get_provider_cli_update(&provider_id).await
-            {
-                let _ = tx
-                    .send(BackendMsg::ProviderCliUpdateLoaded {
-                        generation,
-                        provider_id: provider_id.clone(),
-                        result: Ok(updated),
-                    })
-                    .await;
+            if result.is_ok() {
+                for pid in ["claude", "codex", "agy"] {
+                    if let Ok(updated) = client.get_provider_cli_update(pid).await {
+                        let _ = tx
+                            .send(BackendMsg::ProviderCliUpdateLoaded {
+                                generation,
+                                provider_id: pid.to_string(),
+                                result: Ok(updated),
+                                clear_error: pid == provider_id,
+                            })
+                            .await;
+                    }
+                }
             }
             let _ = tx
                 .send(BackendMsg::ProviderCliReinstallResult {
@@ -15822,5 +15883,21 @@ Idle: 2
         )
         .expect("ok cmd view");
         assert_eq!(ok_cmd.error_summary, None);
+    }
+
+    #[test]
+    fn cli_update_poller_guard_blocks_duplicates_and_releases_on_drop() {
+        let pollers = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let first = CliUpdatePollerGuard::try_acquire(pollers.clone(), 7, "claude".to_string());
+        assert!(first.is_some());
+        let dup = CliUpdatePollerGuard::try_acquire(pollers.clone(), 7, "claude".to_string());
+        assert!(dup.is_none());
+        let other_provider =
+            CliUpdatePollerGuard::try_acquire(pollers.clone(), 7, "codex".to_string());
+        assert!(other_provider.is_some());
+        drop(first);
+        let reacquired =
+            CliUpdatePollerGuard::try_acquire(pollers.clone(), 7, "claude".to_string());
+        assert!(reacquired.is_some());
     }
 }

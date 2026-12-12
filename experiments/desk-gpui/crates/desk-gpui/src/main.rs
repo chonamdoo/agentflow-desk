@@ -10390,23 +10390,14 @@ impl DeskApp {
             BackendMsg::ProviderCliUpdateLoaded {
                 provider_id,
                 result,
+                clear_error,
                 ..
             } => {
-                match result {
-                    Ok(status) => {
-                        self.provider_accounts_state
-                            .cli_update_errors
-                            .remove(&provider_id);
-                        self.provider_accounts_state
-                            .cli_updates
-                            .insert(provider_id, status);
-                    }
-                    Err(err) => {
-                        self.provider_accounts_state
-                            .cli_update_errors
-                            .insert(provider_id, err);
-                    }
-                }
+                self.provider_accounts_state.apply_cli_update_loaded(
+                    provider_id,
+                    result,
+                    clear_error,
+                );
                 cx.notify();
             }
             BackendMsg::ProviderCliReinstallStarted { root, .. } => {
@@ -11421,22 +11412,12 @@ impl DeskApp {
             self.af_workflow_defaults =
                 af_workflow_codec::parse_workflow_defaults_from_settings(&registry, &snap.settings);
             self.provider_accounts_state.sync_from_snapshot(snap);
-            if self.provider_accounts_state.cli_update_available {
-                let gen_id = self.quota_connection_generation.load(Ordering::Acquire);
-                let cli_ids: Vec<String> = self
-                    .provider_accounts_state
-                    .installed_providers
-                    .iter()
-                    .map(|p| {
-                        self.provider_accounts_state
-                            .registry
-                            .normalize_or_raw(&p.id)
-                    })
-                    .filter(|id| matches!(id.as_str(), "claude" | "codex" | "agy"))
-                    .collect();
-                if !cli_ids.is_empty() {
-                    self.backend.load_provider_cli_updates(gen_id, cli_ids);
-                }
+            let gen_id = self.quota_connection_generation.load(Ordering::Acquire);
+            let cli_ids = self
+                .provider_accounts_state
+                .take_unfetched_cli_update_providers(gen_id);
+            if !cli_ids.is_empty() {
+                self.backend.load_provider_cli_updates(gen_id, cli_ids);
             }
             if let Some(mode) = snap.host_mode {
                 let headless =
@@ -14757,7 +14738,7 @@ impl DeskApp {
                         backend.reinstall_af_root(view_generation, provider_id, root);
                     }
                     ProviderSettingsAction::ReloadProviderCliUpdate(id) => {
-                        backend.load_provider_cli_update(view_generation, id);
+                        backend.reload_provider_cli_update(view_generation, id);
                     }
                 },
                 move |search_action| {
