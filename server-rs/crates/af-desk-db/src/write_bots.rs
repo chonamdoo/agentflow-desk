@@ -7998,7 +7998,6 @@ impl DeskDb {
                         message: "Conversation belongs to a different bot".to_owned(),
                     });
                 }
-                publish(tx, conversation_id)?;
                 let next_seq: i64 = tx.query_row(
                     "SELECT COALESCE(MAX(seq), 0) + 1 FROM bot_chat_messages WHERE conversation_id = ?1",
                     [conversation_id],
@@ -8040,6 +8039,7 @@ impl DeskDb {
                     "bot.chat.message",
                     &json!({ "botId": bid, "conversationId": conversation_id, "messageId": user_mid }),
                 )?;
+                publish(tx, conversation_id)?;
                 Ok(build_bot_chat_turn_payload(BotChatTurnPayloadSpec {
                     bot_id: &bid,
                     conversation_id,

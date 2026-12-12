@@ -942,7 +942,8 @@ impl DeskDb {
         }
         tx.execute(
             "INSERT INTO temp_blob (id, relpath, kind, expires_ms, phase, created_at)
-             VALUES (?1, ?2, ?3, ?4, 'live', ?5)",
+             VALUES (?1, ?2, ?3, ?4, 'live', ?5)
+             ON CONFLICT(relpath) DO UPDATE SET expires_ms = excluded.expires_ms",
             params![id, relpath, kind, expires_ms, now_millis()],
         )?;
         Ok(())
@@ -954,17 +955,22 @@ impl DeskDb {
         kind: &str,
         owner_id: &str,
     ) -> Result<(), DbError> {
-        let pinned = tx.execute(
-            "INSERT INTO blob_pin (blob_id, kind, owner_id, created_at)
-             SELECT id, ?2, ?3, ?4 FROM temp_blob WHERE id = ?1 AND phase = 'live'",
-            params![blob_id, kind, owner_id, now_millis()],
+        let live: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM temp_blob WHERE id = ?1 AND phase = 'live')",
+            [blob_id],
+            |row| row.get(0),
         )?;
-        if pinned == 0 {
+        if !live {
             return Err(DbError::Conflict {
                 code: "blob_unavailable",
                 message: "Cannot pin a missing or expiring file".to_owned(),
             });
         }
+        tx.execute(
+            "INSERT OR IGNORE INTO blob_pin (blob_id, kind, owner_id, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![blob_id, kind, owner_id, now_millis()],
+        )?;
         Ok(())
     }
 

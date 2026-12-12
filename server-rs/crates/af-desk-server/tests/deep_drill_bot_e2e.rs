@@ -101,6 +101,39 @@ impl Fixture {
         (status, value)
     }
 
+    fn check_uploads(&self, expected: usize) {
+        let root = self.root.join("data");
+        let conn = af_desk_db::rusqlite::Connection::open_with_flags(
+            root.join("agentflow.db"),
+            af_desk_db::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let counts: (i64, i64, i64) = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM temp_blob),(SELECT COUNT(*) FROM blob_pin),(SELECT COUNT(*) FROM artifacts)",
+            [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+        ).unwrap();
+        let count = i64::try_from(expected).unwrap();
+        assert_eq!(counts, (count, count, count));
+        fn files(dir: &Path) -> usize {
+            if !dir.exists() {
+                return 0;
+            }
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    if entry.file_type().unwrap().is_dir() {
+                        files(&entry.path())
+                    } else {
+                        1
+                    }
+                })
+                .sum()
+        }
+        assert_eq!(files(&root.join("chat-attachments/bots")), expected);
+        assert_eq!(files(&root.join(".bot-upload-pending")), 0);
+    }
+
     async fn create_bot(&self) {
         let (status, body) = self
             .request(
@@ -602,12 +635,17 @@ async fn direct_chat_refuses_an_unsupported_read_only_colleague_before_spawning_
             .request(
                 Method::POST,
                 "/api/bots/drill-id/messages",
-                json!({"content":"@publisher check", "clientMessageId":"blocked"}),
+                json!({"content":"@publisher check", "clientMessageId":"blocked",
+                    "attachments":[{"name":"blocked.txt","mimeType":"text/plain","dataBase64":"aGVsbG8="}]}),
             )
             .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{response}");
         assert_eq!(response["error"]["capability"], "providers.agy_read_only");
+        fixture.check_uploads(0);
     }
+    fixture.server.shutdown().await;
+    let fixture = Fixture::open(fixture.root).await;
+    fixture.check_uploads(0);
     for id in ["publisher", "drill-id"] {
         let (status, history) = fixture
             .request(
@@ -693,12 +731,14 @@ async fn direct_chat_mention_delegates_to_deep_drill_and_injects_clean_pass2_res
                 Method::POST,
                 "/api/bots/market-research/messages",
                 json!({
-                    "content":source,"clientMessageId":"deleg-1"
+                    "content":source,"clientMessageId":"deleg-1",
+                    "attachments":[{"name":"ambiguous.txt","mimeType":"text/plain","dataBase64":"aGVsbG8="}]
                 }),
             )
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
         assert_eq!(response["error"]["code"], code);
+        fixture.check_uploads(0);
         if code == "ambiguous_bot_mention" {
             assert!(
                 response["error"]["message"]
@@ -811,6 +851,7 @@ async fn direct_chat_mention_delegates_to_deep_drill_and_injects_clean_pass2_res
     .await
     .expect("delegated direct chat completed");
     drop(ws);
+    fixture.check_uploads(1);
     fixture.server.shutdown().await;
     let fixture = Fixture::open(fixture.root).await;
     let (status, replay) = fixture
@@ -818,13 +859,15 @@ async fn direct_chat_mention_delegates_to_deep_drill_and_injects_clean_pass2_res
             Method::POST,
             "/api/bots/market-research/messages",
             json!({
-                "clientMessageId":"deleg-1","content":"@deep-drill @other private"
+                "clientMessageId":"deleg-1","content":"@deep-drill @other private",
+                "attachments":[{"name":"duplicate.txt","mimeType":"text/plain","dataBase64":"aGVsbG8="}]
             }),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{replay}");
     assert_eq!(replay["assistantMessage"]["messageId"], message_id);
     assert_eq!(replay["duplicate"], true);
+    fixture.check_uploads(1);
 
     assert_eq!(
         fs::read_to_string(fixture.root.join("count"))

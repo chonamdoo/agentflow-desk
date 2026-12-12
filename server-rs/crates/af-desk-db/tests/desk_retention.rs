@@ -268,6 +268,20 @@ fn history_purge_temp_blob_ttl_estop_and_tier1_ledger_isolation() {
         DeskDb::pin_temp_blob(tx, "tb-2", "deliverable.sealed", "deliv-1")?;
         DeskDb::register_temp_blob(
             tx,
+            "tb-2",
+            "chat-attachments/sealed.png",
+            "chat_attachment",
+            past_ms + 1,
+        )?;
+        DeskDb::pin_temp_blob(tx, "tb-2", "deliverable.sealed", "deliv-1")?;
+        let ttl: i64 = tx.query_row(
+            "SELECT expires_ms FROM temp_blob WHERE id = 'tb-2'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(ttl, past_ms + 1);
+        DeskDb::register_temp_blob(
+            tx,
             "tb-3",
             "bots/bot-a/screenshots/shot.png",
             "bot_screenshot",

@@ -528,7 +528,80 @@ pub(crate) fn stage_bot_uploads(
 ) -> Result<(Value, PendingUploads), AttachmentError> {
     let safe_bot_id = sanitize_path_segment(bot_id, "default");
     let safe_conv_id = sanitize_path_segment(conversation_id, "default");
-    stage_chat_attachments(data_dir, &["bots", &safe_bot_id, &safe_conv_id], body)
+    let (body, mut uploads) =
+        stage_chat_attachments(data_dir, &["bots", &safe_bot_id, &safe_conv_id], body)?;
+    if cfg!(unix) && uploads.has_uploads() {
+        uploads.bot_scope = Some(format!("{safe_bot_id}.{safe_conv_id}"));
+    }
+    Ok((body, uploads))
+}
+
+const BOT_PENDING: &str = ".bot-upload-pending";
+
+#[cfg(unix)]
+fn same_upload(stage: &Path, path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let staged = fs::symlink_metadata(stage)?;
+    let existing = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    };
+    Ok(staged.is_file() && staged.dev() == existing.dev() && staged.ino() == existing.ino())
+}
+
+#[cfg(unix)]
+pub(crate) fn recover_bot_uploads(db: &DeskDb, root: &Path) -> Result<(), af_desk_db::DbError> {
+    let root = fs::canonicalize(root)?;
+    let journal = root.join(BOT_PENDING);
+    if !journal.try_exists()? {
+        return Ok(());
+    }
+    let check = |path: &Path| {
+        check_attachment_directory(&root, path, false).map_err(|e| std::io::Error::other(e.message))
+    };
+    check(&journal)?;
+    db.with_write_tx(|tx| {
+        for entry in fs::read_dir(&journal)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let mut parts = name.splitn(3, '.');
+            let (Some(bot), Some(conv), Some(file)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if bot.is_empty()
+                || conv.is_empty()
+                || sanitize_path_segment(bot, "") != bot
+                || sanitize_path_segment(conv, "") != conv
+                || !file
+                    .get(..36)
+                    .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+                || file.as_bytes().get(36) != Some(&b'-')
+            {
+                continue;
+            }
+            let dir = root.join("chat-attachments/bots").join(bot).join(conv);
+            check(&dir)?;
+            let dest = dir.join(file);
+            if same_upload(&entry.path(), &dest)? {
+                let rel = format!("chat-attachments/bots/{bot}/{conv}/{file}");
+                let committed: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM artifacts WHERE id = ?1 AND path = ?2)",
+                    [&file[..36], &rel],
+                    |row| row.get(0),
+                )?;
+                if !committed {
+                    fs::remove_file(&dest)?;
+                }
+            }
+            fs::remove_file(entry.path())?;
+        }
+        Ok(())
+    })
 }
 
 #[derive(Default)]
@@ -537,6 +610,8 @@ pub struct PendingUploads {
     contents: Vec<Vec<u8>>,
     data_dir: PathBuf,
     directory: PathBuf,
+    bot_scope: Option<String>,
+    staged: Vec<PathBuf>,
     published: usize,
 }
 
@@ -588,11 +663,27 @@ impl PendingUploads {
     }
 
     pub(crate) fn publish(&mut self) -> std::io::Result<()> {
+        let result = self.publish_files();
+        if result.is_err() {
+            drop(std::mem::take(self));
+        }
+        result
+    }
+
+    fn publish_files(&mut self) -> std::io::Result<()> {
         if !self.has_uploads() {
             return Ok(());
         }
         check_attachment_directory(&self.data_dir, &self.directory, true)
             .map_err(|err| std::io::Error::other(err.message))?;
+        let journal = if self.bot_scope.is_some() {
+            let dir = self.data_dir.join(BOT_PENDING);
+            check_attachment_directory(&self.data_dir, &dir, true)
+                .map_err(|err| std::io::Error::other(err.message))?;
+            Some(dir)
+        } else {
+            None
+        };
         let mut options = fs::OpenOptions::new();
         options.create_new(true).write(true);
         #[cfg(unix)]
@@ -601,8 +692,17 @@ impl PendingUploads {
             options.mode(0o600);
         }
         for (dest, bytes) in self.files.iter().zip(&self.contents) {
-            let mut file = options.open(&dest.path)?;
-            self.published += 1;
+            let mut file = if let (Some(dir), Some(scope)) = (&journal, &self.bot_scope) {
+                let name = dest.path.file_name().unwrap().to_string_lossy();
+                let stage = dir.join(format!("{scope}.{name}"));
+                let file = options.open(&stage)?;
+                self.staged.push(stage);
+                file
+            } else {
+                let file = options.open(&dest.path)?;
+                self.published += 1;
+                file
+            };
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -610,6 +710,10 @@ impl PendingUploads {
             }
             file.write_all(bytes)?;
             file.sync_all()?;
+        }
+        for (stage, dest) in self.staged.iter().zip(&self.files) {
+            fs::hard_link(stage, &dest.path)?;
+            self.published += 1;
         }
         Ok(())
     }
@@ -625,8 +729,24 @@ impl PendingUploads {
 
 impl Drop for PendingUploads {
     fn drop(&mut self) {
-        for saved in self.files.iter().take(self.published) {
-            let _ = fs::remove_file(&saved.path);
+        for (index, saved) in self.files.iter().take(self.published).enumerate() {
+            #[cfg(unix)]
+            if let Some(stage) = self.staged.get(index) {
+                match same_upload(stage, &saved.path) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(_) => return,
+                }
+            }
+            if let Err(e) = fs::remove_file(&saved.path)
+                && e.kind() != std::io::ErrorKind::NotFound
+                && !self.staged.is_empty()
+            {
+                return;
+            }
+        }
+        for path in &self.staged {
+            let _ = fs::remove_file(path);
         }
     }
 }
@@ -690,8 +810,10 @@ fn stage_chat_attachments(
     let mut pending = PendingUploads {
         data_dir,
         directory,
-        contents: Vec::new(),
+        bot_scope: None,
         files: Vec::new(),
+        contents: Vec::new(),
+        staged: Vec::new(),
         published: 0,
     };
     let mut metadata_values = Vec::with_capacity(prepared.len());
@@ -1818,6 +1940,23 @@ mod tests {
             "attachments":[{"name":"a.txt","mimeType":"text/plain","dataBase64":"YQ=="},{"name":"b.txt","mimeType":"text/plain","dataBase64":"Yg=="}]
         })).unwrap()
         };
+        let (body, mut denied) = stage("denied");
+        let admission = Err(af_desk_db::DbError::Conflict {
+            code: "blocked",
+            message: "refused".into(),
+        });
+        let response =
+            db.upsert_checked_bot_chat_turn("writer", &body, None, admission, |tx, owner| {
+                denied.publish_chat(tx, owner)
+            });
+        assert!(matches!(
+            response,
+            Err(af_desk_db::DbError::Conflict {
+                code: "blocked",
+                ..
+            })
+        ));
+        assert!(!denied.directory.exists());
         let (body, mut accepted) = stage("first");
         let first = db
             .upsert_checked_bot_chat_turn("writer", &body, None, Ok(()), |tx, owner| {
@@ -1847,8 +1986,6 @@ mod tests {
         assert!(
             matches!(failed, Err(af_desk_db::DbError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists)
         );
-        assert_eq!(fs::read(&partial).unwrap(), b"a");
-        drop(rejected);
         assert!(!partial.exists());
         assert_eq!(fs::read(&collision).unwrap(), b"pre-existing");
         assert_eq!(fs::read(&saved[0].path).unwrap(), b"a");
@@ -1863,6 +2000,50 @@ mod tests {
             [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
         )?)).unwrap();
         assert_eq!(counts, (2, 2, 2, 2));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_after_link_keeps_committed_bot_upload_and_unrelated_collision() {
+        let root = std::env::temp_dir().join(new_uuid());
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open_in_memory(Some(&migrations)).unwrap();
+        let mut paths = Vec::new();
+        for scenario in ["committed", "rolled-back", "unrelated"] {
+            let (_, mut pending) = stage_bot_uploads(
+                &root,
+                "bot",
+                "conv",
+                &json!({
+                    "attachments":[{"name":"file.txt","mimeType":"text/plain","dataBase64":"YQ=="}]
+                }),
+            )
+            .unwrap();
+            let path = pending.files[0].path.clone();
+            let outcome = db.with_write_tx(|tx| {
+                pending.publish_chat(tx, "conv")?;
+                if scenario == "committed" {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other("interrupted").into())
+                }
+            });
+            assert_eq!(outcome.is_ok(), scenario == "committed");
+            assert_eq!(fs::read(&path).unwrap(), b"a");
+            if scenario == "unrelated" {
+                fs::remove_file(&path).unwrap();
+                fs::write(&path, b"other").unwrap();
+            }
+            pending.published = 0;
+            pending.staged.clear();
+            paths.push(path);
+        }
+        recover_bot_uploads(&db, &root).unwrap();
+        assert_eq!(fs::read(&paths[0]).unwrap(), b"a");
+        assert!(!paths[1].exists());
+        assert_eq!(fs::read(&paths[2]).unwrap(), b"other");
+        assert_eq!(fs::read_dir(root.join(BOT_PENDING)).unwrap().count(), 0);
         fs::remove_dir_all(root).unwrap();
     }
 

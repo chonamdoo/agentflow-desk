@@ -1499,7 +1499,7 @@ fn prepare_chat_turn(
     } else {
         None
     };
-    let (result, ticket) = registry.enqueue_with_commit(|| {
+    let ((result, attachments), ticket) = registry.enqueue_with_commit(|| {
         let result = db.upsert_checked_bot_chat_turn(
             &canonical_id,
             body,
@@ -1507,8 +1507,9 @@ fn prepare_chat_turn(
             admission,
             |tx, owner| uploads.publish_chat(tx, owner),
         )?;
+        let attachments = uploads.finish();
         if result["duplicate"] == true {
-            return Ok::<_, DbError>((result, None));
+            return Ok::<_, DbError>(((result, attachments), None));
         }
         let meta = TurnEnqueueMeta {
             conversation_id: result["conversationId"]
@@ -1524,7 +1525,7 @@ fn prepare_chat_turn(
                 .to_owned(),
             db: db.clone(),
         };
-        Ok((result, Some(meta)))
+        Ok(((result, attachments), Some(meta)))
     })?;
     let Some(ticket) = ticket else {
         return Ok((result, None));
@@ -1562,7 +1563,7 @@ fn prepare_chat_turn(
         subscription_only: true,
         effort_override: None,
         attachment_context: None,
-        attachments: uploads.finish(),
+        attachments,
         file_sink: FileEvidenceSink::default(),
         pinned_skill: None,
         elevation_grant,
