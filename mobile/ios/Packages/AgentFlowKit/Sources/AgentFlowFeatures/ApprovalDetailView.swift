@@ -4,14 +4,20 @@ import SwiftUI
 
 public struct ApprovalDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.locale) private var locale
     private let approvalId: String
     private let inbox: InboxStore
     private let sessionScope: MobileScope?
     private let estopActive: Bool
     private let hostMode: HostMode?
-    @State private var reasonOpen = false
+    @State private var denial: ApprovalRequest?
+    @FocusState private var reasonFocused: Bool
     @State private var reason = ""
+
+    private var english: Bool {
+        if locale != .current { return locale.language.languageCode == "en" }
+        return Locale.preferredLanguages.first.map { Locale.Language(identifier: $0).languageCode == "en" } ?? false
+    }
 
     public init(
         approvalId: String,
@@ -30,9 +36,11 @@ public struct ApprovalDetailView: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = inbox.state
+        let current = state.approvals.first(where: { $0.id == approvalId })
+        let actionable = state.acceptedMessages[approvalId] == nil ? current : nil
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                if let approval = state.approvals.first(where: { $0.id == approvalId }) {
+                if let approval = current {
                     content(approval, state: state, palette: palette)
                 } else if let message = state.acceptedMessages[approvalId] {
                     InlineNotice(tone: .done, icon: "checkmark", title: "접수됨", detail: message)
@@ -45,6 +53,12 @@ public struct ApprovalDetailView: View {
             .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .screenBackground(palette)
+        .onChange(of: actionable) { _, next in
+            if denial != next { denial = nil }
+        }
+        .sheet(item: $denial, onDismiss: { reason = "" }) { original in
+            denialSheet(original)
+        }
         .navigationTitle(UserFacingCopy.confirmationsTitle)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -170,7 +184,6 @@ public struct ApprovalDetailView: View {
         }
         .padding(AgentFlowSpace.u4)
         .agentFlowCard(elevation: .lift2, borderColor: palette.needs.opacity(0.42))
-        .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: reasonOpen)
     }
 
     @ViewBuilder
@@ -188,7 +201,15 @@ public struct ApprovalDetailView: View {
             )
             .disabled(sendGateBlocked || readonlyBlocked)
         case .deny:
-            denyWithReason(approval, phase: phase, disabled: readonlyBlocked, palette: palette)
+            Button {
+                denial = approval
+            } label: {
+                Label(english ? "Reject with a reason" : "거절하고 이유 적기", systemImage: "xmark")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(DangerButtonStyle())
+            .disabled(isWorking(phase) || readonlyBlocked)
+            .accessibilityIdentifier("deny-open")
         case .narrowScope:
             Button(action: send) {
                 Text(approval.narrowerOptionLabel ?? "범위를 좁혀 승인").frame(maxWidth: .infinity)
@@ -210,48 +231,56 @@ public struct ApprovalDetailView: View {
         return "승인·검토 권한이 있는 기기에서만 외부 전송을 승인할 수 있습니다."
     }
 
-    @ViewBuilder
-    private func denyWithReason(_ approval: ApprovalRequest, phase: ResultButtonPhase, disabled: Bool, palette: AgentFlowPalette) -> some View {
-        if reasonOpen {
-            TextField("거절 이유", text: $reason, axis: .vertical)
-                .lineLimit(2...5)
-                .font(AgentFlowFont.ui)
-                .foregroundStyle(palette.fg)
-                .padding(AgentFlowSpace.u3)
-                .frame(minHeight: 44)
-                .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
-                .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
-                .accessibilityIdentifier("deny-reason-field")
-            Button {
-                let note = String(reason.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2000))
-                inbox.send(.decide(approvalId: approval.id, decision: .deny, reason: note.isEmpty ? nil : note))
-            } label: {
-                Text("거절 보내기").frame(maxWidth: .infinity)
-            }
-            .buttonStyle(DangerButtonStyle())
-            .disabled(isWorking(phase) || disabled)
-            .accessibilityIdentifier("deny-send")
-        } else {
-            Button {
-                withAnimation(reduceMotion ? nil : AgentFlowMotion.spring) {
-                    reasonOpen = true
+    private func canDeny(_ original: ApprovalRequest) -> Bool {
+        let state = inbox.state
+        return sessionScope != .readonly && !estopActive && reason.count <= 2000
+            && original == state.approvals.first(where: { $0.id == approvalId })
+            && !state.pendingSubmissionIds.contains(approvalId) && state.acceptedMessages[approvalId] == nil
+    }
+
+    private func denialSheet(_ original: ApprovalRequest) -> some View {
+        let working = inbox.state.pendingSubmissionIds.contains(original.id)
+        return NavigationStack {
+                Form {
+                    Section {
+                        TextField(english ? "Reason for rejection" : "거절 이유", text: $reason, axis: .vertical)
+                            .lineLimit(1...5)
+                            .focused($reasonFocused)
+                            .accessibilityIdentifier("deny-reason-field")
+                    } footer: {
+                        if reason.count > 2000 {
+                            Text(english ? "Use 2,000 characters or fewer." : "2,000자 이내로 적어 주세요.")
+                        } else if original.source == .botApproval {
+                            Text(english ? "The reason will be sent as a revision request." : "거절 이유는 재작업 지시로 전달됩니다.")
+                        }
+                    }
+                    if let refusal = inbox.state.refusals[original.id] {
+                        Text(english ? "Rejection was not accepted (\(refusal.code))." : UserFacingCopy.refusalMessageKo(code: refusal.code, fallback: refusal.message))
+                    } else if let message = inbox.state.errorMessage {
+                        Text(message)
+                    }
+                    Text(original.title)
                 }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .semibold))
-                    Text("거절하고 이유 적기")
+                .scrollDismissesKeyboard(.interactively)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(english ? "Cancel" : "취소") { denial = nil }
+                            .disabled(working)
+                            .accessibilityIdentifier("deny-cancel")
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(english ? "Reject" : "거절 보내기", role: .destructive) {
+                            guard canDeny(original) else { return }
+                            reasonFocused = false
+                            let note = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+                            inbox.send(.decide(approvalId: approvalId, decision: .deny, reason: note.isEmpty ? nil : note))
+                        }
+                        .disabled(!canDeny(original))
+                        .accessibilityIdentifier("deny-send")
+                    }
                 }
-                .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(DangerButtonStyle())
-            .disabled(isWorking(phase) || disabled)
-            .accessibilityIdentifier("deny-open")
+                .interactiveDismissDisabled(working)
         }
-        Text("거절 이유는 재작업 지시로 전달됩니다.")
-            .font(AgentFlowFont.xxs)
-            .foregroundStyle(palette.fg3)
-            .fixedSize(horizontal: false, vertical: true)
     }
 
     static func verifiedFacts(_ approval: ApprovalRequest) -> [AuthorityFact] {
