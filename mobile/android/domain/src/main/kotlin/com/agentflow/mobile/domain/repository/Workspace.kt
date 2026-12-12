@@ -1,0 +1,34 @@
+package com.agentflow.mobile.domain.repository
+
+import com.agentflow.mobile.core.model.AccountFailoverProvider
+import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.RegisteredProject
+
+data class ImageEngine(val id: String, val label: String, val available: Boolean, val active: Boolean)
+data class TranscriptHit(val sessionId: String, val snippet: String, val itemId: String)
+data class WorkspacePage<T>(val records: List<T>, val cursor: String?)
+
+sealed interface WorkspaceEdit {
+    data class Add(val name: String, val path: String) : WorkspaceEdit
+    data class Pin(val project: String, val pinned: Boolean) : WorkspaceEdit
+    data class Name(val project: String, val name: String) : WorkspaceEdit
+    data class Defaults(val project: String, val branch: String, val selection: ChatModelOption?, val changeModel: Boolean) : WorkspaceEdit
+    data class Vision(val project: String, val text: String) : WorkspaceEdit
+    data class Git(val project: String, val disconnect: Boolean) : WorkspaceEdit
+    data class Start(val project: RegisteredProject, val title: String) : WorkspaceEdit
+    data class Rename(val session: String, val title: String) : WorkspaceEdit
+    data class Archive(val session: String, val restore: Boolean) : WorkspaceEdit
+    data class DailyAlert(val limit: Double) : WorkspaceEdit
+    data class Account(val provider: AccountFailoverProvider, val label: String) : WorkspaceEdit
+    data class Image(val engine: String) : WorkspaceEdit
+}
+
+interface Workspace {
+    suspend fun imageEngines(host: HostProfile): Result<List<ImageEngine>>
+    suspend fun search(host: HostProfile, query: String, project: String?, cursor: String?): Result<WorkspacePage<TranscriptHit>>
+    suspend fun archive(host: HostProfile, project: String, cursor: String?): Result<WorkspacePage<ProjectSessionSummary>>
+    suspend fun vision(host: HostProfile, project: String): Result<String>
+    suspend fun edit(host: HostProfile, change: WorkspaceEdit): Result<String>
+}

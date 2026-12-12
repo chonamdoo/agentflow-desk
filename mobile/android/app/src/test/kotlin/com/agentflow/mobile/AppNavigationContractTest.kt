@@ -56,6 +56,7 @@ class AppNavigationContractTest {
     fun serializesTypedNavigation3KeysRoundTrip() {
         val keys: List<AppDestination> = listOf(
             AppDestination.Home,
+            AppDestination.Search,
             AppDestination.Approvals,
             AppDestination.Projects,
             AppDestination.Bots,

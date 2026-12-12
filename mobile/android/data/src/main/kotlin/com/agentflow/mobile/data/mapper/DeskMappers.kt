@@ -963,7 +963,9 @@ object DeskMappers {
     ): List<RegisteredProject> {
         val afRunCardStates = mapAfRunCardStates(af)
         val activeProjects = projects.filter { it.archivedAt.isNullOrBlank() }
-        val activeSessions = sessions.filter { it.archivedAt.isNullOrBlank() && !it.projectId.isNullOrBlank() }
+        val activeSessions = sessions.filter {
+            it.archivedAt.isNullOrBlank() && !it.status.equals("archived", ignoreCase = true) && !it.projectId.isNullOrBlank()
+        }
         val sessionsByProject = activeSessions.groupBy { it.projectId!!.trim() }
         return activeProjects.map { project ->
             val displayName = firstNonBlank(
@@ -983,6 +985,11 @@ object DeskMappers {
                 defaultProvider = project.defaultProvider?.takeIf { it.isNotBlank() },
                 defaultModel = project.defaultModel?.takeIf { it.isNotBlank() },
                 sessions = mappedSessions,
+                pinned = project.pinned,
+                defaultBranch = project.defaultBranch,
+                defaultEffort = project.defaultEffort,
+                autonomy = project.autonomy,
+                githubConnected = project.github != null,
             )
         }
     }
@@ -1257,22 +1264,27 @@ object DeskMappers {
         budgets: BudgetsDto?,
     ): UsageSnapshot {
         val dayCount = report.days.size
-        val totalsByDay = DoubleArray(dayCount)
+        val total = report.totals.costUsd?.takeIf { it.isFinite() && report.totals.unpricedTurns == 0 }
         val providerSeries = report.series["provider"].orEmpty()
-        providerSeries.forEach { series ->
-            series.dailyCostUsd.forEachIndexed { index, cost -> if (index < dayCount) totalsByDay[index] += cost }
+        val lastDays = if (total != null && providerSeries.isNotEmpty() && providerSeries.all { it.dailyCostUsd.size == dayCount }) {
+            report.days.takeLast(14)
+        } else emptyList()
+        val lastCosts = List(lastDays.size) { index ->
+            providerSeries.sumOf { it.dailyCostUsd[dayCount - lastDays.size + index] }
         }
-        val lastDays = report.days.takeLast(14)
-        val lastCosts = totalsByDay.toList().takeLast(14)
         val subscription = report.billing.values.any { it == "subscription" }
         val rangeLabel = if (report.days.isEmpty()) "" else "${shortMonthDay(report.days.first())} – ${shortMonthDay(report.days.last())} · ${report.timezone}"
         return UsageSnapshot(
             rangeLabel = rangeLabel,
             timezone = report.timezone,
-            totalCostUsd = report.totals.costUsd,
-            perDayUsd = if (dayCount > 0) report.totals.costUsd / dayCount else 0.0,
-            estimatedCostUsd = report.totals.estimatedCostUsd,
-            billingLabel = if (subscription) "구독 로그인" else "API 결제",
+            totalCostUsd = total,
+            perDayUsd = if (dayCount > 0) total?.div(dayCount) else null,
+            estimatedCostUsd = report.totals.estimatedCostUsd?.takeIf { it.isFinite() && report.totals.unpricedTurns == 0 },
+            billingLabel = when {
+                subscription -> "구독 로그인"
+                report.billing.isEmpty() -> "결제 방식 미확인"
+                else -> "API 결제"
+            },
             isApiEquivalent = subscription,
             dailyCostUsd = lastCosts,
             dailyLabels = lastDays.map(::shortSlashDate),

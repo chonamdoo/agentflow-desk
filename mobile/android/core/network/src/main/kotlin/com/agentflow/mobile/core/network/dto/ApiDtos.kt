@@ -273,6 +273,11 @@ data class ProjectDto(
     val defaultProvider: String? = null,
     val defaultModel: String? = null,
     val archivedAt: String? = null,
+    val pinned: Boolean = false,
+    val defaultBranch: String? = null,
+    val defaultEffort: String? = null,
+    val autonomy: String? = null,
+    val github: JsonObject? = null,
 )
 
 @Serializable
@@ -290,6 +295,7 @@ data class SessionDto(
     val createdAt: String? = null,
     @SerialName("af_run") val afRun: String? = null,
     @SerialName("afRun") val afRunCamel: String? = null,
+    val effort: String? = null,
 )
 
 @Serializable
@@ -797,9 +803,10 @@ data class HomeProjectRequestResponseDto(
 
 @Serializable
 data class UsageTotalsDto(
-    val costUsd: Double = 0.0,
-    val estimatedCostUsd: Double = 0.0,
+    val costUsd: Double? = null,
+    val estimatedCostUsd: Double? = null,
     val turns: Int = 0,
+    val unpricedTurns: Int = 0,
 )
 
 @Serializable

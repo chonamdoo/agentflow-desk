@@ -63,8 +63,13 @@ import com.agentflow.mobile.core.model.PrimaryUiLabels
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.domain.mvi.Loadable
-import com.agentflow.mobile.prefs.DevicePrefs
+import androidx.activity.compose.BackHandler
+import androidx.compose.ui.platform.LocalConfiguration
+import com.agentflow.mobile.BuildConfig
+import com.agentflow.mobile.prefs.DisplayMode
 import com.agentflow.mobile.prefs.DevicePrefsState
+import com.agentflow.mobile.viewmodel.WorkspaceViewModel
+import java.time.LocalTime
 import com.agentflow.mobile.ui.BiometricAuthGate
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.ScreenList
@@ -79,6 +84,14 @@ fun SettingsScreen(
     onNotifications: (Boolean) -> Unit,
     onReadAloud: (Boolean) -> Unit,
     onQuietHours: (Boolean) -> Unit,
+    onQuietRange: (LocalTime, LocalTime) -> Unit,
+    onDisplayMode: (DisplayMode) -> Unit,
+    onFollowUps: (Boolean) -> Unit,
+    onProjects: () -> Unit,
+    onSchedules: () -> Unit,
+    onBots: () -> Unit,
+    writable: Boolean,
+    workspace: WorkspaceViewModel,
     onOpenScope: () -> Unit,
     onOpenUsage: () -> Unit,
     onOpenIncidents: () -> Unit,
@@ -110,11 +123,58 @@ fun SettingsScreen(
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         onNotifications(granted)
     }
-    var confirmSignOut by rememberSaveable { mutableStateOf(false) }
-
+    var confirmSignOut by rememberSaveable(host?.id) { mutableStateOf(false) }
+    var page by rememberSaveable { mutableStateOf<SettingsPage?>(null) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var quiet by rememberSaveable { mutableStateOf(false) }
+    var account by remember(host?.id) { mutableStateOf(false) }
+    var images by remember(host?.id) { mutableStateOf(false) }
+    var accountCreated by remember(host?.id) { mutableStateOf(false) }
+    val configuration = LocalConfiguration.current
+    val current = page
+    if (current == null) {
+        SettingsIndex(query, { query = it }, onBack, { next ->
+            when (next) {
+                SettingsPage.BOTS -> onBots()
+                SettingsPage.COST -> onOpenUsage()
+                SettingsPage.INCIDENTS -> onOpenIncidents()
+                else -> page = next
+            }
+        }, modifier)
+        return
+    }
+    BackHandler { page = null }
     ScreenList(modifier = modifier, spacing = 12.dp) {
-        item { BackHeader(onBack = onBack, label = "뒤로") }
-        item { ScreenTitle("설정") }
+        item { BackHeader(onBack = { page = null }, label = "설정") }
+        item { ScreenTitle(current.title, subtitle = current.detail) }
+        if (current == SettingsPage.GENERAL) {
+            item { SectionLabel("화면 테마") }
+            item {
+                DisplayMode.entries.forEach { mode ->
+                    SettingsRow(mode.label, subtitle = if (prefs.displayMode == mode) "선택됨" else null, onClick = { onDisplayMode(mode) })
+                }
+                SettingsRow("표시 언어", subtitle = "한국어")
+                SettingsRow("후속 제안 표시", subtitle = "홈에서 답변 아래에 다음 질문을 표시합니다.",
+                    trailing = { DsSwitch(prefs.followUps, onFollowUps) })
+                SettingsRow("앱 정보", onClick = { page = SettingsPage.ABOUT })
+            }
+        }
+        if (current == SettingsPage.KEYS) {
+            item {
+                listOf("프로젝트 대화" to "2", "홈" to "3", "확인" to "5", "봇 대화" to "6", "전체 대화 검색" to "K", "설정" to ",").forEach { (name, key) ->
+                    SettingsRow(name, subtitle = "Ctrl / Command + $key")
+                }
+            }
+        }
+        if (current == SettingsPage.ACCESS) {
+            item {
+                SettingsRow("권한 범위", subtitle = host?.scope?.let { PrimaryUiLabels.mobileScopeLabelKo(it) }, onClick = onOpenScope)
+                SettingsRow("프로젝트 관리", onClick = onProjects)
+                SettingsRow("확인 기준", subtitle = PrimaryUiLabels.APPROVAL_MODES_SUMMARY, leading = DsIcons.Shield, locked = true)
+                SettingsRow("네트워크 접근", leading = DsIcons.QrGrid, locked = true)
+            }
+        }
+        if (current == SettingsPage.ALERTS) {
         item { SectionLabel("이 기기") }
         item {
             DsCard(contentPadding = 0) {
@@ -149,14 +209,22 @@ fun SettingsScreen(
                     HorizontalDivider(color = tokens.line)
                     SettingsRow(
                         title = "조용한 시간",
-                        subtitle = DevicePrefs.QUIET_RANGE_LABEL,
+                        subtitle = "${prefs.quietStart} ~ ${prefs.quietEnd}",
                         subtitleMono = true,
                         trailing = { DsSwitch(prefs.quietHours, onQuietHours) },
                     )
+                    SettingsRow("시간 설정", onClick = { quiet = true })
                 }
             }
         }
-        if (keyRegistered == false) {
+        }
+        if (current == SettingsPage.DEVICES) {
+        item { SettingsRow("지문 인증", subtitle = when (keyRegistered) {
+            true -> "등록됨"
+            false -> "미등록"
+            null -> "미확인"
+        }) }
+        if (keyRegistered == false && writable) {
             item {
                 if (strongAvailable) {
                     PrimaryActionButton("지문 인증 등록", onRegisterBiometric, Modifier.fillMaxWidth(), icon = DsIcons.Fingerprint)
@@ -175,8 +243,7 @@ fun SettingsScreen(
                     Column(modifier = Modifier.padding(horizontal = 15.dp)) {
                         SettingsRow(
                             title = "호스트",
-                            subtitle = host.baseUrl.substringAfter("://"),
-                            subtitleMono = true,
+                            subtitle = "연결된 컴퓨터",
                             trailing = { StatusPill(if (reachable) "연결됨" else "응답 없음", if (reachable) StatusTone.DONE else StatusTone.NEEDS) },
                         )
                         HorizontalDivider(color = tokens.line)
@@ -195,8 +262,27 @@ fun SettingsScreen(
                 }
             }
         }
-        if (host != null) {
-            item(key = "account-failover-panel", contentType = "account-failover-panel") {
+        if (host != null) item { DevicesSection(devices, nowMs, onLoadDevices, onRevokeCurrentDevice) }
+        item { SettingsRow("기기 페어링", onClick = onOpenPairing) }
+        item { SettingsRow("앱 정보", subtitle = BuildConfig.VERSION_NAME, onClick = { page = SettingsPage.ABOUT }) }
+        }
+        if (host == null && (current == SettingsPage.MODELS || current == SettingsPage.CHANNELS)) {
+            item { SettingsRow("기기 연결", subtitle = "연결한 뒤 작업 공간 설정을 확인하세요.", onClick = onOpenPairing) }
+        }
+        if (host != null && current == SettingsPage.MODELS) {
+            item {
+                SettingsRow("프로젝트별 새 세션 기본값", onClick = onProjects)
+                SettingsRow("역할별 기본 모델", locked = true)
+                SettingsRow("이미지와 보조 모델", onClick = { images = true })
+                if (writable) SettingsRow("계정 추가", onClick = { account = true })
+                if (accountCreated) Text("비활성 프로필을 추가했습니다. 데스크톱에서 로그인을 완료하세요.")
+            }
+            if (!writable) {
+                item { Text("읽기 전용") }
+                accountFailoverState().slices.forEach { slice ->
+                    item { SettingsRow(slice.provider.displayName, subtitle = if (slice.autoSwitchOnLimit) "자동 전환 켜짐" else "자동 전환 꺼짐") }
+                }
+            } else item(key = "account-failover-panel", contentType = "account-failover-panel") {
                 AccountFailoverSectionPanel(
                     stateProvider = accountFailoverState,
                     onRetryLoad = onLoadAccountFailover,
@@ -206,7 +292,8 @@ fun SettingsScreen(
                     onRemoveBackup = onRemoveBackupAccount,
                 )
             }
-            item { DevicesSection(devices, nowMs, onLoadDevices, onRevokeCurrentDevice) }
+        }
+        if (host != null && current == SettingsPage.CHANNELS) {
             item { SectionLabel("연결 상태") }
             item {
                 NoticeBox(
@@ -238,6 +325,13 @@ fun SettingsScreen(
                 }
             }
         }
+        if (current == SettingsPage.FLOW) {
+        item {
+            SettingsRow("프로젝트 작업과 PR", onClick = onProjects)
+            SettingsRow("에이전트 구성", leading = DsIcons.Controller, locked = true)
+            SettingsRow("연결 · 채널", onClick = { page = SettingsPage.CHANNELS })
+            SettingsRow("예약 작업", onClick = onSchedules)
+        }
         item { SectionLabel("읽기 전용 화면") }
         item {
             DsCard(contentPadding = 0) {
@@ -256,36 +350,12 @@ fun SettingsScreen(
                 }
             }
         }
-        item { SectionLabel("데스크톱에서만") }
-        item {
-            val desktopLocked = listOf(
-                Triple("확인 기준", PrimaryUiLabels.APPROVAL_MODES_SUMMARY, DsIcons.Shield),
-                Triple("프로바이더와 모델", null, DsIcons.TabBots),
-                Triple("이미지 생성", null, DsIcons.Palette),
-                Triple("네트워크 접근", null, DsIcons.QrGrid),
-                Triple("에이전트 구성", null, DsIcons.Controller),
-                Triple("단축키", null, DsIcons.Keyboard),
-            )
-            DsCard(contentPadding = 0) {
-                Column(modifier = Modifier.padding(horizontal = 15.dp)) {
-                    desktopLocked.forEachIndexed { idx, (label, subtitle, icon) ->
-                        if (idx > 0) HorizontalDivider(color = tokens.line)
-                        SettingsRow(title = label, subtitle = subtitle, leading = icon, locked = true)
-                    }
-                }
-            }
         }
-        item {
-            Text(
-                "이 여섯은 기기를 바꾸는 설정이라 모바일에서 잠급니다. 목록에서 아예 빼지 않는 이유는, 없으면 사용자가 앱이 고장 났다고 읽기 때문입니다.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = tokens.fg3,
-            )
-        }
+        if (current == SettingsPage.ABOUT) {
         item { SectionLabel("정보") }
         item {
             DsCard {
-                KeyValueRow("앱", "AgentFlow Mobile")
+                KeyValueRow("앱", "AgentFlow Mobile ${BuildConfig.VERSION_NAME}")
                 serverVersion?.let { KeyValueRow("서버", it) }
                 Text(
                     "계정도 원격 수집도 없습니다. MIT 라이선스.",
@@ -294,17 +364,18 @@ fun SettingsScreen(
                 )
             }
         }
+        }
+        if (current == SettingsPage.DEVICES) {
         item {
             CollapsibleDiagnosticsCard(
                 title = "문제 해결 정보",
-                subtitle = "연결 메타·디자인 기준·상태 코드 보기",
+                subtitle = "버전, 화면 크기, 권한과 연결 상태",
                 entries = buildList {
-                    host?.let {
-                        add(AuthorityEntry("hostUrl", it.baseUrl))
-                        add(AuthorityEntry("scope", it.scope))
-                        it.environmentId?.let { env -> add(AuthorityEntry("environmentId", env)) }
-                    }
-                    serverVersion?.let { add(AuthorityEntry("serverVersion", it)) }
+                    add(AuthorityEntry("앱", BuildConfig.VERSION_NAME))
+                    add(AuthorityEntry("화면 크기", "${configuration.screenWidthDp} × ${configuration.screenHeightDp} dp"))
+                    add(AuthorityEntry("연결", if (reachable) "연결됨" else "응답 없음"))
+                    host?.let { add(AuthorityEntry("권한", PrimaryUiLabels.mobileScopeLabelKo(it.scope))) }
+                    serverVersion?.takeIf { it.matches(Regex("""[0-9]+(?:\.[0-9]+){1,3}""")) }?.let { add(AuthorityEntry("서버", it)) }
                 },
                 footer = {
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -322,8 +393,16 @@ fun SettingsScreen(
                 },
             )
         }
+        }
     }
 
+    if (quiet) QuietRangeDialog(prefs, { quiet = false }, onQuietRange)
+    if (account && host != null && writable) {
+        AccountDialog({ account = false }) { edit ->
+            workspace.apply(host, edit).onSuccess { accountCreated = true; onLoadAccountFailover() }
+        }
+    }
+    if (images && host != null) ImageDialog(host, workspace, writable) { images = false }
     if (confirmSignOut) {
         AlertDialog(
             onDismissRequest = { confirmSignOut = false },
@@ -352,8 +431,13 @@ fun UsageScreen(
     onRetry: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onBudget: (suspend (Double) -> Result<String>)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
+    var editing by rememberSaveable { mutableStateOf(false) }
+    if (editing && onBudget != null) {
+        BudgetDialog({ editing = false }) { amount -> onBudget(amount).onSuccess { onRetry() } }
+    }
     ScreenList(modifier = modifier) {
         item { BackHeader(onBack = onBack, label = "설정") }
         item { ScreenTitle("사용량") }
@@ -369,8 +453,8 @@ fun UsageScreen(
                 item {
                     DsCard {
                         Text(if (u.isApiEquivalent) "API 환산 비용" else "비용", style = MaterialTheme.typography.labelLarge, color = tokens.fg3)
-                        Text(UiFormat.usd(u.totalCostUsd), style = MaterialTheme.typography.displaySmall, color = tokens.fg)
-                        Text("${UiFormat.usd(u.perDayUsd)}/일 · ${u.billingLabel}", style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg2)
+                        Text(u.totalCostUsd?.let { UiFormat.usd(it) } ?: "미확인", style = MaterialTheme.typography.displaySmall, color = tokens.fg)
+                        Text("${u.perDayUsd?.let { UiFormat.usd(it) } ?: "미확인"}/일 · ${u.billingLabel}", style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg2)
                         if (u.isApiEquivalent) {
                             Text(
                                 "구독 로그인이라 이 금액은 같은 작업을 API로 돌렸을 때의 추정치이고, 실제 청구액이 아닙니다.",
@@ -442,8 +526,9 @@ fun UsageScreen(
                     }
                 }
                 item { SectionLabel("예산") }
+                if (onBudget != null) item { SettingsRow("예산 알림", subtitle = "일일 한도 설정", onClick = { editing = true }) }
                 if (u.budgets.isEmpty()) {
-                    item { NoticeBox("설정된 예산이 없습니다", "예산은 데스크톱에서 정합니다.", emphasized = false) }
+                    item { NoticeBox("표시할 예산이 없습니다", "설정과 연결 상태를 확인하세요.", emphasized = false) }
                 }
                 items(u.budgets.size) { index ->
                     val b = u.budgets[index]

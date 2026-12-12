@@ -94,6 +94,9 @@ object HomeReducer : MviReducer<HomeUiState, HomeUiIntent, HomeUiEffect> {
                     activeHost = intent.host,
                     vpnState = intent.vpn,
                     authExpired = if (intent.host != state.activeHost) false else state.authExpired,
+                    snapshot = state.snapshot.takeIf { intent.host == state.activeHost },
+                    errorMessage = state.errorMessage.takeIf { intent.host == state.activeHost },
+                    isLoading = state.isLoading && intent.host == state.activeHost,
                 ),
             )
             is HomeUiIntent.OpenBotLive -> Reduction(state, listOf(HomeUiEffect.NavigateToBotLive(intent.botId)))

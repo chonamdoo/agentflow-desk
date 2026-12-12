@@ -19,6 +19,8 @@ import com.agentflow.mobile.data.repository.QuickInstructionRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionRecoveryRepositoryImpl
 import com.agentflow.mobile.data.repository.SharedPrefsNotificationReadStore
 import com.agentflow.mobile.data.repository.UsageRepositoryImpl
+import com.agentflow.mobile.data.repository.WorkspaceRepository
+import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.data.repository.BotStreamRepositoryImpl
 import com.agentflow.mobile.data.repository.DeskRealtimeRepositoryImpl
 import com.agentflow.mobile.data.repository.DeskSnapshotRepositoryImpl
@@ -113,6 +115,10 @@ abstract class DataModule {
     @Binds
     @Singleton
     abstract fun bindUsageRepository(impl: UsageRepositoryImpl): UsageRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindWorkspace(impl: WorkspaceRepository): Workspace
 
     @Binds
     @Singleton

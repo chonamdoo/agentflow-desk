@@ -17,6 +17,7 @@ import com.agentflow.mobile.domain.mvi.HomeChatRole
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HomeInstructionReceipt
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
+import com.agentflow.mobile.ui.actionScope
 import com.agentflow.mobile.ui.components.ChatFollowState
 import com.agentflow.mobile.viewmodel.BriefingViewModel
 import kotlinx.collections.immutable.toImmutableList
@@ -36,16 +37,23 @@ import com.agentflow.mobile.core.model.GenUiSubmission
 import com.agentflow.mobile.core.model.HostPreview
 import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.VpnTransportState
+import com.agentflow.mobile.core.network.di.NetworkModule
+import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.data.repository.WorkspaceRepository
 import com.agentflow.mobile.domain.mvi.HomeContentState
 import com.agentflow.mobile.domain.repository.BotChatRepository
 import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
 import com.agentflow.mobile.domain.repository.GenUiRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.usecase.LoadHomeDashboardUseCase
 import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
 import com.agentflow.mobile.domain.usecase.OrderApprovalsNarrowFirstUseCase
@@ -65,6 +73,8 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -255,6 +265,7 @@ class AppViewModelsTest {
         val vm = HomeViewModel(
             loadHomeDashboard = LoadHomeDashboardUseCase(snapshotRepo, OrderApprovalsNarrowFirstUseCase()),
             hostRepository = hostRepo,
+            sessionExpiry = SessionExpiry(),
             onSnapshotAlerts = {},
             onClearAlerts = {},
             onSyncPush = {},
@@ -302,6 +313,7 @@ class AppViewModelsTest {
         val vm = HomeViewModel(
             loadHomeDashboard = LoadHomeDashboardUseCase(snapshotRepo, OrderApprovalsNarrowFirstUseCase()),
             hostRepository = hostRepo,
+            sessionExpiry = SessionExpiry(),
             onSnapshotAlerts = {},
             onClearAlerts = { alertsCleared += 1 },
             onSyncPush = { pushSynced += 1 },
@@ -329,6 +341,108 @@ class AppViewModelsTest {
 
         vm.setForeground(false)
         runCurrent()
+    }
+
+    @Test
+    fun transcript401BlocksWritesAndLateHomeResultsUntilSameHostIsPairedAgain() = runTest(mainDispatcher) {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(403))
+            server.enqueue(MockResponse().setResponseCode(401))
+            server.enqueue(MockResponse().setBody("""{"projectId":"p","vision":"edited"}"""))
+            val host = sampleHost().copy(baseUrl = server.url("/").toString().trimEnd('/'))
+            val hosts = FakeHostConnectionRepo(host)
+            val registry = ActiveHostRegistry().apply { update(host.baseUrl, null) }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideWorkspaceApi(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+            val expiry = SessionExpiry()
+            val workspace = WorkspaceRepository(hosts, registry, api, expiry)
+            val pending = CompletableDeferred<DeskSnapshot>()
+            var fetches = 0
+            val snapshots = object : DeskSnapshotRepository {
+                override suspend fun fetchSnapshot(): Result<DeskSnapshot> {
+                    fetches++
+                    return Result.success(if (fetches == 2) pending.await() else emptySnapshot())
+                }
+            }
+            val home = HomeViewModel(
+                loadHomeDashboard = LoadHomeDashboardUseCase(snapshots, OrderApprovalsNarrowFirstUseCase()),
+                hostRepository = hosts,
+                sessionExpiry = expiry,
+                onSnapshotAlerts = {},
+                onClearAlerts = {},
+                onSyncPush = {},
+            )
+            home.setForeground(false)
+            runCurrent()
+            home.refresh()
+            runCurrent()
+            assertTrue(HomeContentState.from(home.state.value) is HomeContentState.Loaded)
+            val owner = MobileScope.MOBILE_STANDARD.wire
+            val readOnly = MobileScope.MOBILE_READONLY.wire
+            assertEquals(owner, home.state.value.actionScope(owner))
+            assertEquals(readOnly, home.state.value.actionScope(readOnly))
+            assertEquals(readOnly, home.state.value.copy(activeHost = host.copy(scope = readOnly)).actionScope(owner))
+            val denied = workspace.search(host, "term", "p", null)
+            assertTrue(denied.isFailure && denied.exceptionOrNull() !is UnauthorizedSessionException)
+            assertFalse(home.state.value.authExpired)
+            home.refresh()
+            runCurrent()
+            assertEquals(2, fetches)
+            val result = workspace.search(host, "term", "p", "next")
+            assertTrue(result.exceptionOrNull() is UnauthorizedSessionException)
+            val edit = WorkspaceEdit.Vision("p", "edited")
+            assertTrue(workspace.edit(host, edit).exceptionOrNull() is UnauthorizedSessionException)
+            assertEquals(2, server.requestCount)
+            assertEquals("/api/search/transcripts?q=term&projectId=p", server.takeRequest().path)
+            assertEquals("/api/search/transcripts?q=term&projectId=p&cursor=next", server.takeRequest().path)
+            runCurrent()
+            assertTrue(HomeContentState.from(home.state.value) is HomeContentState.AuthExpired)
+            assertEquals(readOnly, home.state.value.actionScope(owner))
+            pending.complete(emptySnapshot())
+            home.setForeground(true)
+            home.refresh()
+            advanceTimeBy(60_000)
+            runCurrent()
+            assertEquals(2, fetches)
+            assertTrue(home.state.value.authExpired)
+            assertEquals(readOnly, home.state.value.actionScope(owner))
+
+            val repaired = host.copy(pairedAtEpochMs = host.pairedAtEpochMs + 1)
+            registry.update(repaired.baseUrl, null)
+            hosts.saveAndActivateProfile(repaired, null)
+            runCurrent()
+            assertEquals(3, fetches)
+            assertTrue(HomeContentState.from(home.state.value) is HomeContentState.Loaded)
+            home.setForeground(false)
+            runCurrent()
+            assertEquals(owner, home.state.value.actionScope(owner))
+            assertEquals("p", workspace.edit(repaired, edit).getOrThrow())
+            assertEquals("/api/projects/p/vision", server.takeRequest().path)
+            assertEquals(3, server.requestCount)
+        }
+    }
+
+    @Test
+    fun lateTranscript401DoesNotExpireReplacementBinding() = runTest(mainDispatcher) {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(401))
+            server.enqueue(MockResponse().setBody("""{"projectId":"p","vision":"new"}"""))
+            val host = sampleHost().copy(baseUrl = server.url("/").toString().trimEnd('/'))
+            val hosts = FakeHostConnectionRepo(host)
+            val registry = ActiveHostRegistry().apply { update(host.baseUrl, null) }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry)).newBuilder()
+                .addInterceptor { chain ->
+                    chain.proceed(chain.request()).also { response ->
+                        if (response.code == 401) registry.update(host.baseUrl, null)
+                    }
+                }
+                .build()
+            val api = NetworkModule.provideWorkspaceApi(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+            val workspace = WorkspaceRepository(hosts, registry, api, SessionExpiry())
+            assertTrue(workspace.search(host, "term", null, null).isFailure)
+            assertEquals("p", workspace.edit(host, WorkspaceEdit.Vision("p", "new")).getOrThrow())
+            assertEquals(2, server.requestCount)
+        }
     }
 
     @Test
@@ -689,6 +803,26 @@ class AppViewModelsTest {
             assertEquals("Alpha", sentInputs[1].projectName)
             assertEquals("Run checks", sentInputs[1].content)
             assertTrue(!sentInputs[1].requestId.isNullOrBlank())
+
+            val projects = listOf("p-a", "p-b").map { RegisteredProject(projectId = it, name = "같은 이름") }
+            val order = listOf("p-a", "p-b", "p-a")
+            order.forEachIndexed { index, id ->
+                vm.selectProjectTarget(id)
+                vm.edit("첫 요청 $index")
+                repeat(2) { vm.send("orch-1", projects) }
+                runCurrent()
+            }
+            assertEquals(order, sentInputs.drop(2).map { it.targetProjectId })
+            assertEquals(listOf("첫 요청 0", "첫 요청 1", "첫 요청 2"), sentInputs.drop(2).map { it.content })
+            vm.selectProjectTarget("p-b")
+            vm.edit("다른 프로젝트로 전달하면 안 되는 요청")
+            vm.syncAvailableProjects(projects.take(1))
+            vm.send("orch-1", projects.take(1))
+            runCurrent()
+            assertEquals(5, sentInputs.size)
+            assertTrue(vm.state.value.resultIsError)
+            assertEquals("다른 프로젝트로 전달하면 안 되는 요청", vm.state.value.input)
+            assertEquals("p-b", vm.state.value.selectedProjectId)
         } finally {
             vmNormal.setVisible(false)
             vm.setVisible(false)

@@ -29,9 +29,9 @@ data class BudgetRow(
 data class UsageSnapshot(
     val rangeLabel: String,
     val timezone: String,
-    val totalCostUsd: Double,
-    val perDayUsd: Double,
-    val estimatedCostUsd: Double,
+    val totalCostUsd: Double?,
+    val perDayUsd: Double?,
+    val estimatedCostUsd: Double?,
     val billingLabel: String,
     val isApiEquivalent: Boolean,
     /** Last 14 local days, oldest first. */

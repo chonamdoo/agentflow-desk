@@ -13,6 +13,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.agentflow.mobile.prefs.DevicePrefs
+import com.agentflow.mobile.prefs.DisplayMode
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.QaDeepLinkParser
 import com.agentflow.mobile.core.model.QaPushPayloadParser
@@ -27,6 +30,7 @@ import javax.inject.Inject
 class MainActivity : FragmentActivity() {
 
     @Inject lateinit var biometricSigner: ActivityBiometricSigner
+    @Inject lateinit var devicePrefs: DevicePrefs
 
     private var pendingPairingUri by mutableStateOf<String?>(null)
     private var pendingQaAnchor by mutableStateOf<QaResumeAnchor?>(null)
@@ -38,7 +42,12 @@ class MainActivity : FragmentActivity() {
         captureIncomingIntent(intent)
 
         setContent {
-            val darkTheme = isSystemInDarkTheme()
+            val prefs by devicePrefs.state.collectAsStateWithLifecycle()
+            val darkTheme = when (prefs.displayMode) {
+                DisplayMode.SYSTEM -> isSystemInDarkTheme()
+                DisplayMode.LIGHT -> false
+                DisplayMode.DARK -> true
+            }
             LaunchedEffect(darkTheme) {
                 val style = if (darkTheme) {
                     SystemBarStyle.dark(Color.TRANSPARENT)

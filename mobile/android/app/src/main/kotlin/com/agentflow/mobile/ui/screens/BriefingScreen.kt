@@ -36,14 +36,16 @@ import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -122,6 +124,8 @@ fun BriefingScreen(
     onOpenHostDetail: () -> Unit = {},
     onOpenQaList: () -> Unit = {},
     onOpenProjects: () -> Unit = {},
+    onOpenSearch: () -> Unit = onOpenProjects,
+    showFollowUps: Boolean = true,
     onOpenBots: () -> Unit = {},
     onLoadModels: suspend (String) -> Result<List<ChatModelOption>> = { Result.success(emptyList()) },
     onSelectModel: (ChatModelOption?) -> Unit = {},
@@ -137,7 +141,10 @@ fun BriefingScreen(
     val sessionId = state.sessionId
         ?: (contentState as? HomeContentState.Loaded)?.snapshot?.orchestratorSessionId
     val isConnected = contentState != HomeContentState.Unpaired && contentState !is HomeContentState.AuthExpired
-    val canSend = isConnected && BriefingReducer.canSend(state, sessionId)
+    val writable = contentState is HomeContentState.Loaded && home.errorMessage == null &&
+        MobileScope.isMobileOwner(activeScope) && MobileScope.isMobileOwner(home.activeHost?.scope)
+    val targetAvailable = state.selectedProjectId == null || projects.any { it.projectId == state.selectedProjectId }
+    val canSend = writable && targetAvailable && BriefingReducer.canSend(state, sessionId)
     val topStatusPill = HomeBriefingHelpers.resolveTopStatusPill(
         contentState = contentState,
         estopActive = estopActive,
@@ -229,12 +236,20 @@ fun BriefingScreen(
 
         HomeProjectRequestCard(
             state = state.projectRequestState,
+            writable = writable,
             onConfirmCandidate = onConfirmProjectCandidate,
             onDismiss = onDismissProjectRequestCard,
             onOpenSession = onOpenProjectSession,
         )
 
-        if (isConnected && projects.isNotEmpty()) {
+        if (showFollowUps && writable && state.input.isEmpty() && !state.isSending && !state.isAwaitingReply &&
+            state.messages.lastOrNull()?.let { it.role == HomeChatRole.ASSISTANT && !it.isError } == true
+        ) {
+            TextButton({ onEdit("다음에 할 일을 정리해 주세요.") }, modifier = Modifier.padding(horizontal = 16.dp)) {
+                Text("다음에 할 일 정리하기")
+            }
+        }
+        if (isConnected && (projects.isNotEmpty() || state.selectedProjectId != null)) {
             HomeProjectTargetPickerBar(
                 projects = projects,
                 selectedProjectId = state.selectedProjectId,
@@ -243,14 +258,14 @@ fun BriefingScreen(
             )
         }
 
-        val canSelectModel = MobileScope.isMobileOwner(activeScope)
+        val canSelectModel = writable && !BriefingReducer.isProjectTargetedInput(state)
         UnifiedChatComposer(
             value = state.input,
             placeholder = "무엇이든 물어보세요",
             canSend = canSend,
             isSending = state.isSending,
             onEdit = onEdit,
-            onSend = { onSend(sessionId) },
+            onSend = { if (canSend) onSend(sessionId) },
             onOpenPlus = { showQuickActions = true },
             modelTargetId = sessionId.orEmpty(),
             currentModel = state.currentModel,
@@ -277,6 +292,11 @@ fun BriefingScreen(
     if (showQuickMenu) {
         HomeQuickMenuSheet(
             statusPill = topStatusPill,
+            projects = projects,
+            onSearch = { showQuickMenu = false; onOpenSearch() },
+            onOpenBots = { showQuickMenu = false; onOpenBots() },
+            onSelect = { id -> showQuickMenu = false; onSelectProjectTarget(id) },
+            disabled = state.isSending,
             unreadCount = unreadCount,
             pendingQaCount = pendingQaCount,
             estopActive = estopActive,
@@ -910,6 +930,11 @@ private fun CompactSectionLink(
 @Composable
 private fun HomeQuickMenuSheet(
     statusPill: HomeStatusPill,
+    projects: List<RegisteredProject>,
+    onSearch: () -> Unit,
+    onOpenBots: () -> Unit,
+    onSelect: (String) -> Unit,
+    disabled: Boolean,
     unreadCount: Int,
     pendingQaCount: Int,
     estopActive: Boolean,
@@ -922,15 +947,13 @@ private fun HomeQuickMenuSheet(
     onOpenPairing: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
+    var query by rememberSaveable { mutableStateOf("") }
     AgentFlowModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 24.dp),
+        androidx.compose.foundation.lazy.LazyColumn(
+            modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(horizontal = 20.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            item {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -950,6 +973,11 @@ private fun HomeQuickMenuSheet(
                 StatusPill(text = statusPill.label, tone = statusPill.tone)
             }
 
+            SearchInput("목록 필터", query, { query = it })
+            TextButton(onSearch) { Text("전체 대화 검색") }
+            TextButton(onOpenBots) { Text("봇 대화") }
+            }
+            item {
             QuickMenuSheetRow(
                 title = "프로젝트",
                 subtitle = "진행 중인 작업 · PR과 변경 증거",
@@ -994,6 +1022,12 @@ private fun HomeQuickMenuSheet(
                 icon = DsIcons.QrGrid,
                 onClick = onOpenPairing,
             )
+            }
+            items(projects.filter { it.name.contains(query.trim(), ignoreCase = true) }, key = { it.projectId }) { project ->
+                TextButton({ onSelect(project.projectId) }, enabled = !disabled, modifier = Modifier.fillMaxWidth()) {
+                    Text("${project.name} · 담당 PM")
+                }
+            }
         }
     }
 }
@@ -1101,6 +1135,7 @@ private fun HomeQuickActionsSheet(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun HomeProjectTargetPickerBar(
     projects: List<RegisteredProject>,
@@ -1110,9 +1145,17 @@ private fun HomeProjectTargetPickerBar(
 ) {
     val tokens = AgentFlowTokens.colors
     val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
-    var expanded by remember { mutableStateOf(false) }
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val opener = remember { FocusRequester() }
+    var restoreFocus by remember { mutableStateOf(false) }
+    LaunchedEffect(expanded, disabled) {
+        if (!expanded && restoreFocus && !disabled) {
+            opener.requestFocus()
+            restoreFocus = false
+        }
+    }
     val selected = selectedProjectId?.let { id -> projects.firstOrNull { it.projectId == id } }
-    val label = selected?.let { "${it.name} · PM 직접 요청" } ?: "홈 전체"
+    val label = selected?.let { "${it.name} · PM 직접 요청" } ?: if (selectedProjectId == null) "홈 전체" else "받는 곳 다시 선택"
 
     Row(
         modifier = Modifier
@@ -1121,14 +1164,15 @@ private fun HomeProjectTargetPickerBar(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box {
+        Box(Modifier.weight(1f, fill = false)) {
             Row(
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .clip(pillShape)
                     .background(tokens.s2, pillShape)
                     .border(1.dp, if (selected != null) tokens.line2 else tokens.line, pillShape)
-                    .clickable(enabled = !disabled, role = Role.Button) { expanded = true }
+                    .focusRequester(opener)
+                    .clickable(enabled = !disabled, role = Role.Button) { expanded = true; restoreFocus = true }
                     .padding(horizontal = 12.dp, vertical = 8.dp)
                     .testTag("home-project-target-picker"),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1144,6 +1188,7 @@ private fun HomeProjectTargetPickerBar(
                     text = label,
                     style = MaterialTheme.typography.labelMedium,
                     color = if (disabled) tokens.fg3 else tokens.fg,
+                    modifier = Modifier.weight(1f, fill = false),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1155,37 +1200,16 @@ private fun HomeProjectTargetPickerBar(
                 )
             }
 
-            DropdownMenu(
-                expanded = expanded,
-                onDismissRequest = { expanded = false },
-                modifier = Modifier.background(tokens.s2),
-            ) {
-                DropdownMenuItem(
-                    text = {
-                        Text(
-                            text = "홈 전체",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.fg,
-                        )
-                    },
-                    onClick = {
-                        expanded = false
-                        onSelect(null)
-                    },
-                )
-                projects.forEach { project ->
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                text = "${project.name} · PM 직접 요청",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = tokens.fg,
-                            )
-                        },
-                        onClick = {
+            if (expanded) {
+                AgentFlowModalBottomSheet(onDismissRequest = { expanded = false }, dragHandle = null) {
+                    ProjectTargetList(
+                        projects = projects,
+                        selectedId = selectedProjectId,
+                        onSelect = { id ->
                             expanded = false
-                            onSelect(project.projectId)
+                            if (!disabled) onSelect(id)
                         },
+                        onDismiss = { expanded = false },
                     )
                 }
             }
@@ -1225,6 +1249,7 @@ private fun HomeProjectTargetPickerBar(
 @Composable
 private fun HomeProjectRequestCard(
     state: HomeProjectRequestUiState,
+    writable: Boolean,
     onConfirmCandidate: (HomeProjectCandidate) -> Unit,
     onDismiss: () -> Unit,
     onOpenSession: (projectId: String, projectName: String, sessionId: String) -> Unit,
@@ -1339,7 +1364,7 @@ private fun HomeProjectRequestCard(
                                     .clip(btnShape)
                                     .background(tokens.s2, btnShape)
                                     .border(1.dp, tokens.line2, btnShape)
-                                    .clickable(enabled = !busy, role = Role.Button) {
+                                    .clickable(enabled = writable && !busy, role = Role.Button) {
                                         onConfirmCandidate(candidate)
                                     }
                                     .padding(horizontal = 12.dp, vertical = 8.dp)

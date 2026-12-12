@@ -12,7 +12,11 @@ import okhttp3.Response
 data class ActiveHostEndpoint(
     val baseUrl: String,
     val bearerToken: String?,
-)
+) {
+    val binding = HostBinding()
+}
+
+class HostBinding internal constructor()
 
 @Singleton
 class ActiveHostRegistry @Inject constructor() {
@@ -37,6 +41,8 @@ class DynamicHostInterceptor @Inject constructor(
     override fun intercept(chain: Interceptor.Chain): Response {
         val original = chain.request()
         val endpoint = registry.snapshot()
+        val expected = original.tag(HostBinding::class.java)
+        if (expected != null && expected !== endpoint?.binding) throw java.io.IOException("호스트 연결이 바뀌었습니다")
         val targetBase = endpoint?.baseUrl?.toHttpUrlOrNull()
 
         val requestBuilder = original.newBuilder()
