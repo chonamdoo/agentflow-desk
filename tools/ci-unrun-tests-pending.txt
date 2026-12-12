@@ -12,7 +12,6 @@ experiments/desk-gpui/crates/desk-protocol/tests/protocol_unit.rs
 experiments/desk-gpui/crates/desk-protocol/tests/realtime_sync_regressions.rs
 experiments/desk-gpui/crates/desk-protocol/tests/routine_dry_run_server_e2e.rs
 experiments/desk-gpui/crates/desk-protocol/tests/think_session_real_server_e2e.rs
-experiments/desk-gpui/crates/desk-protocol/tests/provider_cli_update_real_server_e2e.rs
 server-rs/crates/af-arch-lint/tests/agy_terms_rules_matrix.rs
 server-rs/crates/af-arch-lint/tests/arch_lint.rs
 server-rs/crates/af-arch-lint/tests/routing_boundary.rs
