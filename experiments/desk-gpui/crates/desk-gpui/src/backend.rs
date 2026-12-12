@@ -419,7 +419,7 @@ pub enum BackendMsg {
     RoomDelivery {
         generation: u64,
         room_id: String,
-        scope: String,
+        scope: crate::room_outbox::Session,
         pending: Result<Option<crate::room_outbox::Preview>, String>,
         result: Option<Result<Option<RoomDetail>, String>>,
     },
@@ -7761,10 +7761,10 @@ impl BackendController {
                 client.get_room(&room_id),
                 client.list_room_messages_page(&room_id, None, 40),
             );
-            if let Ok(detail) = &res
-                && let Some(scope) = detail.room.room_send_scope.clone()
-            {
-                let pending = crate::room_outbox::preview(client.clone(), scope.clone())
+            if let Ok(detail) = &res {
+                let scope = detail.room.room_send_scope.clone().unwrap_or_default();
+                let scope = crate::room_outbox::Session::new(&client, scope, generation);
+                let pending = crate::room_outbox::preview(scope.clone())
                     .await
                     .map_err(|err| err.to_string());
                 let _ = tx
@@ -7878,27 +7878,22 @@ impl BackendController {
     pub fn send_room_message(
         &self,
         room_id: String,
-        scope: String,
+        mut scope: crate::room_outbox::Session,
         action: crate::room_outbox::Action,
     ) {
-        let generation = self.connection_generation();
+        let generation = scope.generation;
         let client = self.client_for_view(generation);
+        let epoch = self.realtime_gen.clone();
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let (result, pending) = if let Some(client) = client {
-                let result = crate::room_outbox::deliver(&client, &room_id, &scope, action)
+            let result =
+                crate::room_outbox::deliver(client.as_ref(), &room_id, &mut scope, action, &epoch)
                     .await
                     .map_err(|err| err.to_string());
-                let pending = crate::room_outbox::preview(client, scope.clone())
-                    .await
-                    .map_err(|err| err.to_string());
-                (result, pending)
-            } else {
-                (
-                    Err("연결이 끊겼어요.".to_string()),
-                    Err("재연결 후 전송 기록을 확인하세요.".to_string()),
-                )
-            };
+            let pending = crate::room_outbox::preview(scope.clone())
+                .await
+                .map_err(|err| err.to_string());
+            scope.revision = std::time::Instant::now();
             let _ = tx
                 .send(BackendMsg::RoomDelivery {
                     generation,

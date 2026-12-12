@@ -1448,7 +1448,8 @@ pub struct BotsPaneCallbacks {
     pub on_discard_qa_request: Arc<dyn Fn(String) + Send + Sync>,
     pub on_rerun_qa_job: Arc<dyn Fn(String, QaPlatform) + Send + Sync>,
     pub on_open_task_qa: Arc<dyn Fn(String) + Send + Sync>,
-    pub on_send_room_message: Arc<dyn Fn(String, String, crate::room_outbox::Action) + Send + Sync>,
+    pub on_send_room_message:
+        Arc<dyn Fn(String, crate::room_outbox::Session, crate::room_outbox::Action) + Send + Sync>,
     pub on_advance_room: Arc<dyn Fn(String, Option<i64>) + Send + Sync>,
     pub on_halt_room: Arc<dyn Fn(String) + Send + Sync>,
     pub on_update_room: Arc<dyn Fn(String, UpdateRoomRequest) + Send + Sync>,
@@ -2400,7 +2401,7 @@ type BotFileUploadHandler = Arc<dyn Fn(String, String, String) + Send + Sync>;
 
 #[derive(Default)]
 struct RoomDelivery {
-    scope: String,
+    session: Option<crate::room_outbox::Session>,
     sending: bool,
     pending: Option<crate::room_outbox::Preview>,
     error: Option<String>,
@@ -4780,6 +4781,7 @@ impl BotsPane {
             }
         }
         self.active_room_id = room_id.clone();
+        self.restore_room_draft();
         self.context_menu = None;
         self.model_picker_open = false;
         self.room_reply_picker_open = false;
@@ -5884,53 +5886,69 @@ impl BotsPane {
         cx.notify();
     }
 
+    fn restore_room_draft(&mut self) {
+        if let Some(id) = self.active_room_id.as_ref()
+            && let Some(delivery) = self.room_deliveries.get_mut(id)
+            && !delivery.sending
+            && delivery.pending.is_none()
+            && self.composer.text().is_empty()
+            && self.pending_attachments.is_empty()
+            && let Some((text, files)) = delivery.draft.take()
+        {
+            self.composer.restore_if_empty(&text);
+            self.pending_attachments = files;
+        }
+    }
+
     pub(crate) fn room_delivery_changed(
         &mut self,
         room_id: String,
-        scope: String,
+        scope: crate::room_outbox::Session,
         pending: Result<Option<crate::room_outbox::Preview>, String>,
         outcome: Option<Option<String>>,
         cx: &mut Context<Self>,
     ) {
-        let active = self.active_room_id.as_ref() == Some(&room_id);
         let delivery = self.room_deliveries.entry(room_id).or_default();
-        if delivery.sending && outcome.is_none() {
+        if outcome.is_none()
+            && (delivery.sending
+                || delivery
+                    .session
+                    .as_ref()
+                    .is_some_and(|prior| prior.revision > scope.revision))
+        {
             return;
         }
-        if delivery.scope != scope {
-            *delivery = RoomDelivery {
-                scope,
-                ..Default::default()
-            };
+        if delivery
+            .session
+            .as_ref()
+            .is_some_and(|prior| !prior.matches(&scope))
+        {
+            if outcome.is_some() {
+                return;
+            }
+            *delivery = RoomDelivery::default();
         }
+        let consumed =
+            scope.saved && (matches!(outcome, Some(None)) || matches!(pending, Ok(Some(_))));
+        delivery.session = Some(scope);
         delivery.sending = false;
-        let failed = outcome.as_ref().is_some_and(Option::is_some);
         delivery.error = outcome.flatten();
         match pending {
             Ok(preview) => delivery.pending = preview,
             Err(err) => {
                 delivery.error = Some(err);
-                delivery.scope.clear();
+                delivery.session = None;
                 delivery.pending = None;
             }
         }
-        if let Some((text, attachments)) = delivery.draft.take() {
-            if failed
-                && delivery.pending.is_none()
-                && active
-                && self.composer.text().is_empty()
-                && self.pending_attachments.is_empty()
-            {
-                self.composer.restore_if_empty(&text);
-                self.pending_attachments = attachments;
-            } else {
-                cleanup_unreferenced_clipboard_attachments(
-                    &attachments,
-                    &self.pending_attachments,
-                    &self.last_working_attachments_by_bot,
-                );
-            }
+        if consumed && let Some((_, attachments)) = delivery.draft.take() {
+            cleanup_unreferenced_clipboard_attachments(
+                &attachments,
+                &self.pending_attachments,
+                &self.last_working_attachments_by_bot,
+            );
         }
+        self.restore_room_draft();
         cx.notify();
     }
 
@@ -5939,8 +5957,7 @@ impl BotsPane {
     }
 
     fn submit_room_action(&mut self, room_id: String, action: crate::room_outbox::Action) {
-        if !self.connected
-            || self.host_mode != HostMode::Normal
+        if self.host_mode != HostMode::Normal
             || self.estop_active
             || self.busy
             || self.active_room_id.as_ref() != Some(&room_id)
@@ -5950,9 +5967,14 @@ impl BotsPane {
         let Some(delivery) = self.room_deliveries.get_mut(&room_id) else {
             return;
         };
-        if delivery.sending || delivery.scope.is_empty() {
+        let Some(mut session) = delivery.session.clone() else {
+            return;
+        };
+        if delivery.sending {
             return;
         }
+        session.online = self.connected;
+        session.saved = false;
         match &action {
             crate::room_outbox::Action::Send(..) if delivery.pending.is_some() => return,
             crate::room_outbox::Action::Retry(id) | crate::room_outbox::Action::Discard(id)
@@ -5967,7 +5989,7 @@ impl BotsPane {
         }
         delivery.sending = true;
         delivery.error = None;
-        (self.callbacks.on_send_room_message)(room_id, delivery.scope.clone(), action);
+        (self.callbacks.on_send_room_message)(room_id, session, action);
     }
 
     fn dispatch_halt_room(&self, room_id: String, bot_id: Option<String>) {
@@ -6965,15 +6987,17 @@ impl BotsPane {
 
     fn is_input_disabled(&self) -> bool {
         if let Some((room, _)) = self.active_room_and_messages() {
-            return !self.connected
-                || self.host_mode != HostMode::Normal
+            return self.host_mode != HostMode::Normal
                 || self.estop_active
                 || self.busy
                 || self
                     .room_deliveries
                     .get(&room.room_id)
                     .is_none_or(|delivery| {
-                        delivery.sending || delivery.pending.is_some() || delivery.scope.is_empty()
+                        delivery.sending
+                            || delivery.pending.is_some()
+                            || delivery.session.is_none()
+                            || delivery.draft.is_some()
                     })
                 || room_is_terminal(&room);
         }
@@ -12982,6 +13006,9 @@ impl BotsPane {
                         .into_iter()
                         .enumerate()
                     {
+                        if index == 0 && pending.id.starts_with("damaged:") {
+                            continue;
+                        }
                         let id = pending.id.clone();
                         let rid = room.room_id.clone();
                         row = row.child(
@@ -21149,7 +21176,7 @@ fn room_composer_placeholder(
     room: &RoomSummary,
 ) -> String {
     if !connected {
-        return "원격 연결이 끊겨 그룹 대화가 잠겨 있습니다.".to_string();
+        return "연결이 끊겨 전송할 수 없어요. 입력한 요청은 기기에 보관합니다.".to_string();
     }
     if host_mode == HostMode::BootHold {
         return "재개 대기 중이라 그룹 대화가 잠겨 있습니다.".to_string();

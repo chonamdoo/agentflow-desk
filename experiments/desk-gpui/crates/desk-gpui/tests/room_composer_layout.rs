@@ -821,7 +821,18 @@ fn measure_running_room_composer_stop_and_send_matrix(
                     });
                     pane.room_delivery_changed(
                         room.room_id.clone(),
-                        "a".repeat(64),
+                        crate::room_outbox::Session::new(
+                            &desk_protocol::DeskClient::new(
+                                desk_protocol::DeskConfig::new(
+                                    "http://127.0.0.1:7123",
+                                    "t".repeat(32),
+                                )
+                                .unwrap(),
+                            )
+                            .unwrap(),
+                            "a".repeat(64),
+                            1,
+                        ),
                         Ok(preview),
                         None,
                         cx,

@@ -31,6 +31,56 @@ pub struct Preview {
     pub label: String,
 }
 
+#[derive(Clone)]
+pub struct Session {
+    pub generation: u64,
+    pub online: bool,
+    pub revision: std::time::Instant,
+    pub saved: bool,
+    scope: String,
+    binding: hmac::Tag,
+}
+
+impl Session {
+    pub(crate) fn new(client: &DeskClient, scope: String, generation: u64) -> Self {
+        let config = client.config();
+        let credential = config.cookie_header().unwrap_or_else(|| config.token());
+        let binding = hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA256, credential.as_bytes()),
+            b"room-outbox-session-v1",
+        );
+        let scope = if credential.is_empty() {
+            String::new()
+        } else {
+            scope
+        };
+        Self {
+            generation,
+            scope,
+            binding,
+            online: true,
+            revision: std::time::Instant::now(),
+            saved: false,
+        }
+    }
+
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        self.scope == other.scope
+            && self.binding.as_ref() == other.binding.as_ref()
+            && self.generation == other.generation
+    }
+
+    fn store(&self) -> Result<Store> {
+        let home = crate::cloud_targets::resolve_registry_path(None)
+            .context("홈 폴더를 찾지 못했어요.")?;
+        Store::open(
+            &home.with_file_name("pending-rooms"),
+            &self.scope,
+            self.binding.as_ref(),
+        )
+    }
+}
+
 struct Store {
     file: PathBuf,
     key: LessSafeKey,
@@ -73,7 +123,7 @@ impl Store {
         ensure!(!binding.is_empty(), "인증 세션이 없습니다.");
         ensure!(
             scope.len() == 64 && scope.bytes().all(|byte| byte.is_ascii_hexdigit()),
-            "그룹 전송 정보가 올바르지 않아요."
+            "전송 정보를 확인하지 못했어요. 서버 버전과 인증 상태를 확인하고 방을 다시 열어 주세요."
         );
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
@@ -86,11 +136,11 @@ impl Store {
             dir.symlink_metadata()?.is_dir(),
             "그룹 전송 저장소를 확인하세요."
         );
-        let slot = digest(&SHA256, scope.as_bytes());
         let bits = hmac::sign(
             &hmac::Key::new(hmac::HMAC_SHA256, binding),
             format!("room-request-v1:{scope}").as_bytes(),
         );
+        let slot = digest(&SHA256, bits.as_ref());
         let key = UnboundKey::new(&AES_256_GCM, bits.as_ref())
             .map_err(|_| anyhow::anyhow!("전송 정보를 보호하지 못했어요."))?;
         Ok(Self {
@@ -147,7 +197,22 @@ impl Store {
         result
     }
 
+    fn corrupted_id(&self) -> Result<String> {
+        let bytes = fs::read(&self.file)?;
+        Ok(format!("damaged:{}", hex(digest(&SHA256, &bytes).as_ref())))
+    }
+
     fn prepare(&self, action: Action) -> Result<Option<Pending>> {
+        if let Action::Discard(id) = &action
+            && id.starts_with("damaged:")
+        {
+            ensure!(
+                self.read().is_err() && *id == self.corrupted_id()?,
+                "전송 기록이 바뀌었어요."
+            );
+            fs::remove_file(&self.file)?;
+            return Ok(None);
+        }
         match (self.read()?, action) {
             (None, Action::Send(mut request, files)) => {
                 if !files.is_empty() {
@@ -172,22 +237,25 @@ impl Store {
     }
 }
 
-fn current(client: &DeskClient, scope: &str) -> Result<Store> {
-    let home =
-        crate::cloud_targets::resolve_registry_path(None).context("홈 폴더를 찾지 못했어요.")?;
-    let config = client.config();
-    let binding = config.cookie_header().unwrap_or_else(|| config.token());
-    Store::open(
-        &home.with_file_name("pending-rooms"),
-        scope,
-        binding.as_bytes(),
-    )
-}
-
-pub(crate) async fn preview(client: DeskClient, scope: String) -> Result<Option<Preview>> {
+pub(crate) async fn preview(session: Session) -> Result<Option<Preview>> {
     tokio::task::spawn_blocking(move || -> Result<Option<Preview>> {
-        let Some(pending) = current(&client, &scope)?.read()? else {
-            return Ok(None);
+        let store = session.store()?;
+        let pending = match store.read() {
+            Ok(Some(pending)) => pending,
+            Ok(None) => return Ok(None),
+            Err(_) => {
+                let _guard = store.lock()?;
+                match store.read() {
+                    Ok(Some(pending)) => pending,
+                    Ok(None) => return Ok(None),
+                    Err(_) => return Ok(Some(Preview {
+                        id: store.corrupted_id()?,
+                        label:
+                            "저장한 요청이 손상됐어요. 실행 여부를 확인한 뒤 기록을 지워 주세요."
+                                .into(),
+                    })),
+                }
+            }
         };
         let req = pending.request;
         let text = req.content.chars().take(48).collect::<String>();
@@ -207,15 +275,16 @@ pub(crate) async fn preview(client: DeskClient, scope: String) -> Result<Option<
 }
 
 pub(crate) async fn deliver(
-    client: &DeskClient,
+    client: Option<&DeskClient>,
     room: &str,
-    scope: &str,
+    session: &mut Session,
     action: Action,
+    epoch: &std::sync::atomic::AtomicU64,
 ) -> Result<Option<RoomDetail>> {
-    let identity = scope.to_owned();
-    let session = client.clone();
+    let identity = session.clone();
+    let first = matches!(action, Action::Send(..));
     let (store, _guard, pending) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let store = current(&session, &identity)?;
+        let store = identity.store()?;
         let guard = store.lock()?;
         let pending = store.prepare(action)?;
         Ok((store, guard, pending))
@@ -224,17 +293,24 @@ pub(crate) async fn deliver(
     let Some(pending) = pending else {
         return Ok(None);
     };
+    session.saved = first;
+    let client = client
+        .filter(|_| {
+            session.online && session.generation == epoch.load(std::sync::atomic::Ordering::Acquire)
+        })
+        .context("기기에 보관했어요. 다시 연결되면 같은 요청을 보내세요.")?;
     let sent = client
-        .send_room_message(room, &pending.request, &pending.id, scope)
+        .send_room_message(room, &pending.request, &pending.id, &session.scope)
         .await;
     if sent.is_ok()
-        || matches!(
-            &sent,
-            Err(DeskError::HttpStatus {
-                status: 400..=407 | 409..=499,
-                ..
-            })
-        )
+        || (first
+            && matches!(
+                &sent,
+                Err(DeskError::HttpStatus {
+                    status: 400..=407 | 409..=424 | 426..=428 | 430..=499,
+                    ..
+                })
+            ))
     {
         tokio::task::spawn_blocking(move || fs::remove_file(store.file)).await??;
     }
@@ -285,7 +361,11 @@ mod tests {
                     .read()?
                     .is_none()
             );
-            assert!(Store::open(&dir, &scope, b"other")?.read().is_err());
+            let rotated = Store::open(&dir, &scope, b"other")?;
+            assert!(rotated.read()?.is_none());
+            let distinct = rotated.prepare(new())?.unwrap();
+            assert_ne!(distinct.id, saved.id);
+            rotated.prepare(Action::Discard(distinct.id))?;
             let retry = open()?.prepare(Action::Retry(saved.id.clone()))?.unwrap();
             assert_eq!(retry.id, saved.id);
             assert_eq!(retry.request, request);
@@ -296,6 +376,12 @@ mod tests {
             assert_eq!(store.read()?.unwrap().id, next.id);
             store.prepare(Action::Discard(next.id))?;
         }
+        fs::write(&store.file, b"bad")?;
+        let old = store.corrupted_id()?;
+        fs::write(&store.file, b"bad2")?;
+        assert!(store.prepare(Action::Discard(old)).is_err());
+        store.prepare(Action::Discard(store.corrupted_id()?))?;
+        assert!(store.read()?.is_none());
         drop(guard);
         fs::remove_dir_all(dir)?;
         Ok(())
