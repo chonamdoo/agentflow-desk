@@ -14522,6 +14522,18 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         );
         assert_eq!(claude_result_err.code, "auth_required");
 
+        let permission_err_payload = r#"{"type":"result","is_error":true,"error":"permission_error","message":"request rejected"}"#;
+        assert!(!super::text_indicates_auth_error(permission_err_payload));
+        let claude_permission_err =
+            super::classify_cli_turn_error("claude", permission_err_payload, "", Some(1));
+        assert_eq!(claude_permission_err.code, "auth_required");
+
+        let login_req_payload = r#"{"type":"result","is_error":true,"error":"login_required","message":"request rejected"}"#;
+        assert!(!super::text_indicates_auth_error(login_req_payload));
+        let claude_login_req =
+            super::classify_cli_turn_error("claude", login_req_payload, "", Some(1));
+        assert_eq!(claude_login_req.code, "auth_required");
+
         let rate_limit_wins_over_auth = super::classify_cli_turn_error(
             "claude",
             r#"{"type":"result","is_error":true,"status":429,"error":"authentication_failed","result":"HTTP 429 rate limit exceeded"}"#,

@@ -414,13 +414,7 @@ pub fn extract_iso_reset_timestamp(text: &str) -> Option<String> {
 }
 
 pub(crate) fn classify_acp_error_text(raw: &str) -> CliTurnError {
-    let redacted = redact_sensitive_text_untruncated(raw.trim());
-    let reason = truncate_utf8_chars(&redacted, MAX_ACP_ERROR_CHARS).to_string();
-    let reason = if reason.is_empty() {
-        "agy acp 실행 중 오류가 발생했습니다".to_string()
-    } else {
-        reason
-    };
+    let reason = format_acp_reason(raw);
     let lower = reason.to_ascii_lowercase();
     if text_indicates_acp_auth(&lower) {
         return CliTurnError::new(
@@ -451,18 +445,27 @@ pub(crate) fn classify_acp_error_text(raw: &str) -> CliTurnError {
 }
 
 fn extract_rpc_data_http_status(data: &Value) -> Option<i64> {
-    data.get("status")
-        .and_then(Value::as_i64)
-        .or_else(|| data.get("httpStatus").and_then(Value::as_i64))
-        .or_else(|| data.get("code").and_then(Value::as_i64))
-        .or_else(|| {
-            data.get("error").and_then(|err| {
-                err.get("status")
-                    .and_then(Value::as_i64)
-                    .or_else(|| err.get("httpStatus").and_then(Value::as_i64))
-                    .or_else(|| err.get("code").and_then(Value::as_i64))
-            })
-        })
+    let err_obj = data.get("error");
+    [
+        data.get("httpStatus"),
+        err_obj.and_then(|err| err.get("httpStatus")),
+        data.get("status"),
+        err_obj.and_then(|err| err.get("status")),
+        data.get("code"),
+        err_obj.and_then(|err| err.get("code")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_i64)
+    .find(|status| (100..=599).contains(status))
+}
+
+fn is_rpc_tag_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
 }
 
 fn collect_rpc_data_tags(data: &Value) -> Vec<String> {
@@ -484,23 +487,25 @@ fn collect_rpc_data_tags(data: &Value) -> Vec<String> {
         .flatten()
         .filter_map(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_rpc_tag_token(s))
         .collect()
 }
 
-fn classify_acp_rpc_error_with_raw(code: i64, raw: &str, data: Option<&Value>) -> CliTurnError {
+fn format_acp_reason(raw: &str) -> String {
     let redacted = redact_sensitive_text_untruncated(raw.trim());
     let reason = truncate_utf8_chars(&redacted, MAX_ACP_ERROR_CHARS).to_string();
-    let reason = if reason.is_empty() {
+    if reason.is_empty() {
         "agy acp 실행 중 오류가 발생했습니다".to_string()
     } else {
         reason
-    };
-    let lower = reason.to_ascii_lowercase();
+    }
+}
+
+fn classify_acp_rpc_error_with_raw(code: i64, raw: &str, data: Option<&Value>) -> CliTurnError {
     let data_status = data.and_then(extract_rpc_data_http_status);
     let data_tags = data.map(collect_rpc_data_tags).unwrap_or_default();
 
-    let has_quota = code == 429
+    let has_structured_quota = code == 429
         || data_status == Some(429)
         || data_tags.iter().any(|t| {
             t == "resource_exhausted"
@@ -508,9 +513,9 @@ fn classify_acp_rpc_error_with_raw(code: i64, raw: &str, data: Option<&Value>) -
                 || t == "too_many_requests"
                 || t.contains("rate_limit")
                 || t.contains("quota")
-        })
-        || text_indicates_quota(&lower);
-    if has_quota {
+        });
+    if has_structured_quota {
+        let reason = format_acp_reason(raw);
         let mut error = CliTurnError::new(
             "usage_limit_reached",
             format_usage_limit_message(ACP_PROVIDER, &reason),
@@ -519,41 +524,25 @@ fn classify_acp_rpc_error_with_raw(code: i64, raw: &str, data: Option<&Value>) -
         return error;
     }
 
-    let has_auth = matches!(code, 401 | 403)
+    let has_structured_auth = matches!(code, 401 | 403)
         || matches!(data_status, Some(401 | 403))
         || data_tags.iter().any(|t| {
-            matches!(
-                t.as_str(),
-                "unauthenticated"
-                    | "authentication_failed"
-                    | "invalid_grant"
-                    | "login_required"
-                    | "token_expired"
-                    | "permission_denied"
-                    | "unauthorized"
-                    | "invalid_api_key"
-            )
-        })
-        || text_indicates_acp_auth(&lower);
-    if has_auth {
+            t.contains("auth")
+                || t.contains("unauthorized")
+                || t == "permission_error"
+                || t == "invalid_api_key"
+                || t == "token_expired"
+                || t == "login_required"
+        });
+    if has_structured_auth {
+        let reason = format_acp_reason(raw);
         return CliTurnError::new(
             "auth_required",
             format_auth_required_message(ACP_PROVIDER, &reason),
         );
     }
 
-    if text_indicates_context_full(&lower) {
-        return CliTurnError::new(
-            "context_full",
-            format!(
-                "AGY 대화 맥락이 너무 길어 이어갈 수 없습니다: {reason}\n새 대화를 시작해 다시 시도해주세요."
-            ),
-        );
-    }
-    if text_indicates_timeout(&lower) {
-        return CliTurnError::new("cli_timeout", reason);
-    }
-    CliTurnError::new("cli_failed", reason)
+    classify_acp_error_text(raw)
 }
 
 #[cfg(test)]
@@ -4924,6 +4913,27 @@ mod tests {
             "",
         );
         assert_eq!(generic_32000.code, "cli_failed");
+
+        let context_full_32000 =
+            classify_acp_rpc_error(-32000, "Prompt too long: token limit exceeded", None);
+        assert_eq!(context_full_32000.code, "context_full");
+
+        let auth_401_limit_text = classify_acp_rpc_error(401, "Login attempt limit exceeded", None);
+        assert_eq!(auth_401_limit_text.code, "auth_required");
+
+        let nested_status_unshadowed = classify_acp_rpc_error(
+            -32000,
+            "Request failed",
+            Some(&json!({"code": -32000, "error": {"status": 401}})),
+        );
+        assert_eq!(nested_status_unshadowed.code, "auth_required");
+
+        let http_status_beats_grpc_status = classify_acp_rpc_error(
+            -32000,
+            "Request failed",
+            Some(&json!({"status": 16, "httpStatus": 401})),
+        );
+        assert_eq!(http_status_beats_grpc_status.code, "auth_required");
     }
 
     #[test]
