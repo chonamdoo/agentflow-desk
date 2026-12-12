@@ -677,12 +677,12 @@ fn build_scoped_memory_pack_on_conn(
     let mut note_ids = Vec::new();
     let mut total_bytes = 0usize;
 
-    let mut lines = crate::read_bots::MemoryLines::default();
+    let mut notes = crate::read_bots::MemoryNotes::default();
     for cand in candidates {
         if note_ids.len() >= MEMORY_INJECT_MAX_NOTES {
             break;
         }
-        let Some((title, body)) = lines.prepare(&cand.title, &cand.body, prior) else {
+        let Some((title, body)) = notes.prepare(&cand.title, &cand.body, prior) else {
             continue;
         };
         let entry = crate::read_bots::format_memory_pack_entry(
@@ -706,7 +706,7 @@ fn build_scoped_memory_pack_on_conn(
         }
         total_bytes = next_entries_bytes;
         entries.push_str(&entry);
-        lines.accept(&body);
+        notes.accept(&title, &body);
         pack_seeds.push(format!("{}:{}", cand.note_id, cand.body_sha256));
         note_ids.push(cand.note_id);
     }

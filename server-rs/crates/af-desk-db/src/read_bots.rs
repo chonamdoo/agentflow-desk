@@ -1890,7 +1890,7 @@ impl DeskDb {
             let mut entries = String::new();
             let mut pack_seeds = Vec::new();
             let mut total_bytes = 0usize;
-            let mut lines = MemoryLines::default();
+            let mut notes = MemoryNotes::default();
 
             for MemoryCandidate {
                 note_id,
@@ -1908,7 +1908,7 @@ impl DeskDb {
                     skipped.push(note_id);
                     continue;
                 }
-                let Some((clean_title, clean_body)) = lines.prepare(&title, &body, &[]) else {
+                let Some((clean_title, clean_body)) = notes.prepare(&title, &body, &[]) else {
                     skipped.push(note_id);
                     continue;
                 };
@@ -1930,7 +1930,7 @@ impl DeskDb {
                 }
                 total_bytes = next_entries_bytes;
                 entries.push_str(&entry);
-                lines.accept(&clean_body);
+                notes.accept(&clean_title, &clean_body);
                 pack_seeds.push(format!("{note_id}:{body_sha}"));
                 included.push(json!({
                     "noteId": note_id,
@@ -2661,68 +2661,121 @@ pub const CLI_SYNC_MANAGED_START: &str = "<!-- agentflow-desk:managed:start -->"
 pub const CLI_SYNC_MANAGED_END: &str = "<!-- agentflow-desk:managed:end -->";
 
 fn strip_instruction_markers(text: &str) -> std::borrow::Cow<'_, str> {
-    let mut text = std::borrow::Cow::Borrowed(text);
-    for marker in [
+    const MARKERS: [&str; 4] = [
         CLI_SYNC_MANAGED_START,
         CLI_SYNC_MANAGED_END,
         "<!-- agent-flow:start -->",
         "<!-- agent-flow:end -->",
-    ] {
-        while let Some(index) = text.find(marker) {
-            text.to_mut().replace_range(index..index + marker.len(), "");
+    ];
+    if !MARKERS.iter().any(|m| text.contains(m)) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut clean = String::with_capacity(text.len());
+    for c in text.chars() {
+        clean.push(c);
+        if c == '>'
+            && let Some(marker) = MARKERS.iter().find(|m| clean.ends_with(**m))
+        {
+            clean.truncate(clean.len() - marker.len());
         }
     }
-    text
+    std::borrow::Cow::Owned(clean)
 }
 
 #[derive(Default)]
-pub(crate) struct MemoryLines {
-    included: HashSet<String>,
+pub(crate) struct MemoryNotes {
+    included: Vec<(String, String)>,
 }
 
-impl MemoryLines {
+impl MemoryNotes {
     pub(crate) fn prepare<'a>(
         &self,
         title: &'a str,
         body: &'a str,
         prior: &[&str],
     ) -> Option<(std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)> {
+        let title = strip_instruction_markers(title);
         let mut body = strip_instruction_markers(body);
-        let mut local = HashSet::new();
-        let mut filtered = None;
-        let mut offset = 0;
-        for line in body.split_inclusive('\n') {
-            let text = line.trim();
-            if !text.is_empty()
-                && (self.included.contains(text)
-                    || prior
-                        .iter()
-                        .any(|block| block.lines().any(|other| other.trim() == text))
-                    || !local.insert(text))
-            {
-                filtered.get_or_insert_with(|| body[..offset].to_owned());
-            } else if let Some(output) = filtered.as_mut() {
-                output.push_str(line);
-            }
-            offset += line.len();
-        }
-        if local.is_empty() {
+        let text = body.trim();
+        if text.is_empty() {
             return None;
         }
-        if let Some(clean) = filtered {
-            body = std::borrow::Cow::Owned(clean);
+        let same_block = |a: &str, b: &str| {
+            a.trim()
+                .lines()
+                .map(str::trim_end)
+                .eq(b.trim().lines().map(str::trim_end))
+        };
+        if prior.iter().any(|block| {
+            let mut lines = block.lines();
+            while let Some(first) = lines.next() {
+                let mut note = text.lines();
+                if note.next().is_some_and(|line| first.trim() == line.trim()) {
+                    let mut tail = lines.clone();
+                    if note.all(|line| {
+                        tail.next()
+                            .is_some_and(|other| line.trim_end() == other.trim_end())
+                    }) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }) {
+            return None;
         }
-        Some((strip_instruction_markers(title), body))
+        let plain_instructions = || {
+            text.lines().all(|line| {
+                line.starts_with(char::is_alphanumeric)
+                    && line
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || c.is_whitespace())
+            })
+        };
+        if !prior.is_empty() && plain_instructions() {
+            let already_present = |line: &str| {
+                !line.trim().is_empty()
+                    && prior
+                        .iter()
+                        .any(|block| block.lines().any(|other| other.trim() == line.trim()))
+            };
+            if text.lines().any(already_present) {
+                let rest: String = body
+                    .split_inclusive('\n')
+                    .filter(|line| !already_present(line))
+                    .collect();
+                if rest.trim().is_empty() {
+                    return None;
+                }
+                body = std::borrow::Cow::Owned(rest);
+            }
+        }
+        if self
+            .included
+            .iter()
+            .any(|(name, prior_body)| name == title.trim() && same_block(prior_body, &body))
+        {
+            return None;
+        }
+        Some((title, body))
     }
 
-    pub(crate) fn accept(&mut self, body: &str) {
-        self.included.extend(
-            body.lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-        );
+    pub(crate) fn accept(&mut self, title: &str, body: &str) {
+        self.included
+            .push((title.trim().to_owned(), body.trim().to_owned()));
     }
+}
+
+#[test]
+fn memory_notes_preserve_fenced_json_and_shared_fields() {
+    let mut notes = MemoryNotes::default();
+    let text = "```\n{\n  \"a\": {\n    \"x\": 1\n  }\n}\n```";
+    notes.accept("other", "```\n}\n```");
+    let (_, body) = notes.prepare("example", text, &["}\n```"]).unwrap();
+    assert_eq!(body, text);
+    notes.accept("example", &body);
+    assert!(notes.prepare("example", text, &[]).is_none());
+    assert_eq!(notes.prepare("different", text, &[]).unwrap().1, text);
 }
 
 pub(crate) fn format_memory_pack_entry(

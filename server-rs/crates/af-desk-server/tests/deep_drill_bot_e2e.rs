@@ -360,6 +360,20 @@ async fn direct_memory_is_scoped_deduplicated_and_forgotten_across_restart() {
             None,
         ),
         ("drill-id", "marker", "TITLE54", None),
+        (
+            "drill-id",
+            "structure",
+            "```\nstep one\nstep two\nstep one\n```",
+            None,
+        ),
+        (
+            "drill-id",
+            "nested",
+            "<!-- agentflow-desk:managed:<!-- agent-flow:start -->start -->NESTED54",
+            None,
+        ),
+        ("drill-id", "payment", "timeout: 30s\nretry: 3", None),
+        ("drill-id", "notification", "timeout: 30s\nretry: 0", None),
         ("drill-id", "project", "UNBOUND54", Some("proj-alpha")),
         (
             "drill-id",
@@ -375,14 +389,15 @@ async fn direct_memory_is_scoped_deduplicated_and_forgotten_across_restart() {
         ),
     ] {
         let path = format!("/api/bots/{bot}/memory");
-        let title = if id == "marker" {
-            "<!-- agent-flow:start -->"
-        } else {
-            "Rule <!-- agentflow-desk:managed:end -->"
+        let title = match id {
+            "marker" => "<!-- agent-flow:start -->",
+            "payment" => "Payment",
+            "notification" => "Notification",
+            _ => "Rule <!-- agentflow-desk:managed:end -->",
         };
         let note = json!({"noteId":id,"title":title, "body":text,"scopeRef":scope});
         let (status, stored) = fixture.request(Method::POST, &path, note.clone()).await;
-        assert_eq!(status, StatusCode::CREATED, "{stored}");
+        assert_eq!(status, StatusCode::CREATED, "{id}: {stored}");
         assert_eq!(
             fixture.request(Method::POST, &path, note).await.0,
             StatusCode::CONFLICT
@@ -407,6 +422,13 @@ async fn direct_memory_is_scoped_deduplicated_and_forgotten_across_restart() {
     let argv = fixture.invocation(1, "argv");
     assert_eq!(argv.matches("GLOBAL54").count(), 1);
     assert_eq!(argv.matches("OWN54").count(), 1);
+    for rendered in [argv.as_str(), pack["renderedText"].as_str().unwrap()] {
+        assert!(rendered.contains("```\nstep one\nstep two\nstep one\n```"));
+        assert!(rendered.contains("timeout: 30s\nretry: 3"));
+        assert!(rendered.contains("timeout: 30s\nretry: 0"));
+        assert_eq!(rendered.matches("NESTED54").count(), 1);
+        assert!(!rendered.contains("agentflow-desk:managed:"));
+    }
     for expected in ["MIXED54", "TITLE54", "MORE54"] {
         assert_eq!(argv.matches(expected).count(), 1, "{expected}");
     }
@@ -436,7 +458,16 @@ async fn direct_memory_is_scoped_deduplicated_and_forgotten_across_restart() {
     assert!(ephemeral.contains("--ephemeral"));
     assert!(!ephemeral.contains("native-thread"));
     assert_eq!(ephemeral.matches("OWN54").count(), 1);
-    for id in ["mine", "copy", "inline", "marker"] {
+    for id in [
+        "mine",
+        "copy",
+        "inline",
+        "marker",
+        "structure",
+        "nested",
+        "payment",
+        "notification",
+    ] {
         let path = format!("/api/bots/drill-id/memory/{id}?expectedRev=1");
         assert_eq!(
             fixture.request(Method::DELETE, &path, Value::Null).await.0,
