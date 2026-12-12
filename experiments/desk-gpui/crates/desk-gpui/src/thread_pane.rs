@@ -1446,6 +1446,7 @@ pub enum PickerScope {
 struct ThreadModelPickerController {
     scope: PickerScope,
     choices: HashMap<PickerScope, Option<ModelSelection>>,
+    awaiting_catalog: bool,
     on_change_model: Option<ModelChangeHandler>,
     provider_registry: desk_protocol::ProviderRegistry,
     picker_providers: Vec<PickerProvider>,
@@ -1458,7 +1459,34 @@ struct ThreadModelPickerController {
 
 impl ThreadModelPickerController {
     fn selection_available(&self) -> bool {
-        !matches!(self.choices.get(&self.scope), Some(None))
+        !self.awaiting_catalog && !matches!(self.choices.get(&self.scope), Some(None))
+    }
+
+    fn can_resume(&self, rendered: &PickerScope, session: &str) -> bool {
+        &self.scope == rendered
+            && self.selection_available()
+            && !matches!(
+                self.choices.get(&PickerScope::Session(session.to_owned())),
+                Some(None)
+            )
+    }
+
+    fn receive_catalog(
+        &mut self,
+        providers: Option<Vec<PickerProvider>>,
+        selection: Option<ModelSelection>,
+        locked: bool,
+    ) -> bool {
+        if let Some(providers) = providers {
+            let pending = std::mem::take(&mut self.awaiting_catalog);
+            self.set_state(providers, selection, locked) || pending
+        } else {
+            let waiting = selection.is_some();
+            let changed = self.awaiting_catalog != waiting || self.model_selection != selection;
+            self.awaiting_catalog = waiting;
+            self.model_selection = selection;
+            changed
+        }
     }
 
     fn selected_provider_supports_read_only(&self) -> bool {
@@ -3005,7 +3033,7 @@ impl ThreadPane {
     pub fn set_model_picker_state(
         &mut self,
         scope: PickerScope,
-        providers: Vec<PickerProvider>,
+        providers: Option<Vec<PickerProvider>>,
         selection: Option<ModelSelection>,
         lock_provider_for_session: bool,
         cx: &mut Context<Self>,
@@ -3017,7 +3045,7 @@ impl ThreadPane {
         }
         if self
             .model_picker
-            .set_state(providers, selection, lock_provider_for_session)
+            .receive_catalog(providers, selection, lock_provider_for_session)
             || changed_scope
         {
             cx.notify();
@@ -6270,6 +6298,7 @@ impl Render for ThreadPane {
                 None => title.to_string(),
             };
             let resume_sid = recovery.id.clone();
+            let resume_scope = self.model_picker.scope.clone();
             let pane_resume = cx.entity().clone();
             let pane_dismiss = cx.entity().clone();
             let pane_hover = cx.entity().clone();
@@ -6292,9 +6321,13 @@ impl Render for ThreadPane {
                             self.recovery.resuming,
                             palette,
                             move |cx| {
-                                let sid = resume_sid.clone();
                                 pane_resume.update(cx, |this, cx| {
-                                    if !this.model_picker.selection_available() {
+                                    if this.recovery.resumable_session.as_ref() != Some(&recovery)
+                                        || this.model_picker.scope != resume_scope
+                                    {
+                                        return;
+                                    }
+                                    if !this.model_picker.can_resume(&resume_scope, &resume_sid) {
                                         this.error_message =
                                             Some(crate::model_picker::RESELECT_MODEL_KO.into());
                                         cx.notify();
@@ -6302,7 +6335,7 @@ impl Render for ThreadPane {
                                     }
                                     this.set_resuming_recovery(true, cx);
                                     if let Some(handler) = this.on_resume_recovery.clone() {
-                                        handler(sid);
+                                        handler(resume_sid.clone());
                                     }
                                 });
                             },
@@ -10780,6 +10813,30 @@ mod tests {
             ..Default::default()
         };
         (controller, recorded)
+    }
+
+    #[test]
+    fn removed_choices_distinguish_pending_catalog_and_stale_resume_targets() {
+        let (mut picker, recorded) = controller_with_recorder();
+        let providers = sample_picker_providers_for_thread();
+        let choice = ModelSelection {
+            provider: "claude".into(),
+            model: Some("opus".into()),
+            effort: None,
+        };
+        let scope = PickerScope::Session("a".into());
+        picker.scope = scope.clone();
+        picker.receive_catalog(None, Some(choice.clone()), false);
+        assert!(!picker.can_resume(&scope, "a"));
+        picker.receive_catalog(Some(providers.clone()), Some(choice.clone()), false);
+        assert!(picker.can_resume(&scope, "a"));
+        picker.receive_catalog(Some(vec![]), Some(choice.clone()), false);
+        picker.scope = PickerScope::Session("b".into());
+        picker.receive_catalog(Some(providers), Some(choice), false);
+        assert!(picker.can_resume(&picker.scope, "b"));
+        assert!(!picker.can_resume(&scope, "a"));
+        assert!(!picker.can_resume(&picker.scope, "a"));
+        assert!(recorded.lock().unwrap().is_empty());
     }
 
     #[test]

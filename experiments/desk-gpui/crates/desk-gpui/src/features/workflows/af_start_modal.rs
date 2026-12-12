@@ -158,11 +158,14 @@ pub struct AfStartModalState {
 
 impl AfStartModalState {
     pub fn set_registry(&mut self, registry: ProviderRegistry) {
+        if self.registry == registry {
+            return;
+        }
         let previous = self.wire_provider();
         self.registry = registry;
-        if self.model_source == AfStartModelSource::ManualOverride
-            && (self.wire_provider() != previous
-                || !supports_af_coding_delegation(&self.registry, &previous))
+        self.choice_revision += 1;
+        if self.model_source != AfStartModelSource::None
+            && (self.wire_provider() != previous || !self.provider_available(&previous))
         {
             self.needs_reselection = true;
         }
@@ -231,11 +234,16 @@ impl AfStartModalState {
         mut providers: Vec<PickerProvider>,
         disabled: impl Fn(&str) -> bool,
     ) {
+        let active = self.wire_provider();
+        let was_disabled = self.disabled_providers.contains(&active);
         self.disabled_providers.clear();
         for provider in self.registry.descriptors() {
             if disabled(&provider.id) {
                 self.disabled_providers.insert(provider.id.clone());
             }
+        }
+        if self.disabled_providers.contains(&active) != was_disabled {
+            self.choice_revision += 1;
         }
         self.remember_runners(&providers);
         providers.retain(|p| !self.disabled_providers.contains(&p.id));
@@ -263,21 +271,15 @@ impl AfStartModalState {
             return;
         }
         self.choice_revision += 1;
+        let previous = self.wire_provider();
         self.picker_providers = providers;
-        if self.model_source == AfStartModelSource::WorkflowDefault
-            && self
-                .selected_model
-                .as_deref()
-                .is_some_and(|id| self.listed_model_id(id).is_none())
-        {
-            self.needs_reselection = true;
-        }
-        if self.model_source == AfStartModelSource::ManualOverride {
-            if !self.manual_provider_available() {
+        if self.model_source != AfStartModelSource::None {
+            if !self.provider_available(&previous) || self.wire_provider() != previous {
                 self.needs_reselection = true;
             }
             self.reconcile_selected_model();
-        } else {
+        }
+        if self.model_source != AfStartModelSource::ManualOverride && !self.needs_reselection {
             self.apply_workflow_default_for_selected();
         }
         let wire = self.provider_choice.resolve_wire_provider(
@@ -2487,10 +2489,18 @@ mod tests {
         state.set_runner_catalog(vec![], |_| false);
         assert!(state.available_provider_choices().contains(&choice));
         assert_eq!(state.build_request().unwrap().provider, "acme");
+        let before_registry = state.choice_revision;
+        state.set_registry(ProviderRegistry::default());
+        state.set_registry(sample_af_start_registry(true));
+        state.select_rendered_model(before_registry, None);
+        assert!(state.build_request().is_err());
+        state.select_provider(choice.clone());
+        let before_disable = state.choice_revision;
         state.set_runner_catalog(vec![], |id| id == "acme");
         state.select_model(None);
         assert!(state.build_request().is_err());
         state.set_runner_catalog(vec![], |_| false);
+        state.select_rendered_model(before_disable, None);
         assert!(state.build_request().is_err());
         state.select_provider(choice.clone());
         assert!(state.build_request().is_ok());
@@ -2601,6 +2611,12 @@ mod tests {
         assert_eq!(req2.effort, None);
         assert_eq!(req2.managed, None);
 
+        let catalog = state.picker_providers.clone();
+        state.set_runner_catalog(catalog.clone(), |id| id == "codex");
+        state.set_runner_catalog(catalog, |_| false);
+        assert!(state.build_request().is_err());
+        state.select_model(None);
+        assert_eq!(state.build_request().unwrap().provider, "codex");
         state.select_composition("bugfix".to_string());
         assert_eq!(state.provider_choice, AfStartProviderChoice::FollowDefault);
         assert_eq!(state.selected_model, None);

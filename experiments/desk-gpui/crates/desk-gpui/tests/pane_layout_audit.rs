@@ -1850,7 +1850,7 @@ fn measure_thread_pane(
         pane.layout_probe = Some(Arc::clone(&probe));
         pane.set_model_picker_state(
             Default::default(),
-            sample_picker_providers(),
+            Some(sample_picker_providers()),
             None,
             false,
             cx,
