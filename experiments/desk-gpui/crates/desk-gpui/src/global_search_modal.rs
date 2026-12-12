@@ -14,7 +14,8 @@ use gpui::{
     EntityInputHandler, FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
     Pixels, Point, ScrollHandle, SharedString, Stateful, Styled, StyledText, Task, TextRun,
-    UTF16Selection, UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
+    ScrollStrategy, UTF16Selection, UnderlineStyle, UniformListScrollHandle, Window, actions, div,
+    prelude::*, px, rgb, rgba, size, uniform_list,
 };
 
 use crate::composer::{ComposerBuffer, CursorBlink};
@@ -230,6 +231,57 @@ pub fn should_apply_search_response(active_gen: u64, response_gen: u64) -> bool 
     active_gen > 0 && active_gen == response_gen
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DirectoryEntry {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) detail: String,
+}
+
+fn directory_label(value: &str) -> String {
+    let Some((prefix_end, _)) = value.char_indices().nth(17) else {
+        return value.to_owned();
+    };
+    let Some((suffix_start, _)) = value.char_indices().rev().nth(11) else {
+        return value.to_owned();
+    };
+    if suffix_start <= prefix_end + '…'.len_utf8() {
+        return value.to_owned();
+    }
+    format!("{}…{}", &value[..prefix_end], &value[suffix_start..])
+}
+
+fn matching_entries(entries: &[DirectoryEntry], query: &str) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            needle.is_empty()
+                || entry.title.to_lowercase().contains(&needle)
+                || entry.detail.to_lowercase().contains(&needle)
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+type DirectoryPick = Rc<dyn Fn(&str, &mut Window, &mut App)>;
+
+struct Directory {
+    title: &'static str,
+    entries: Vec<DirectoryEntry>,
+    matches: Vec<usize>,
+    scroll: UniformListScrollHandle,
+    previous_query: ComposerBuffer,
+    pick: Option<DirectoryPick>,
+}
+
+impl Directory {
+    fn entry(&self, index: usize) -> Option<&DirectoryEntry> {
+        self.entries.get(*self.matches.get(index)?)
+    }
+}
+
 /// Modal dialog for searching across all session transcripts with project, provider, and kind filters.
 pub struct GlobalSearchModal {
     pub focus_handle: FocusHandle,
@@ -254,6 +306,7 @@ pub struct GlobalSearchModal {
     selected_index: usize,
     request_gen: u64,
     debounce_task: Option<Task<()>>,
+    directory: Option<Directory>,
     callbacks: GlobalSearchCallbacks,
     pub click_probe: Option<GlobalSearchClickProbe>,
 }
@@ -284,12 +337,117 @@ impl GlobalSearchModal {
             selected_index: 0,
             request_gen: 0,
             debounce_task: None,
+            directory: None,
             callbacks,
             click_probe: None,
         }
     }
 
-    /// Updates theme palette mode when the host window switches between Dark and Light.
+    pub(crate) fn open_directory(
+        &mut self,
+        title: &'static str,
+        entries: Vec<DirectoryEntry>,
+        pick: Option<DirectoryPick>,
+        cx: &mut Context<Self>,
+    ) {
+        self.leave_directory();
+        self.invalidate_results();
+        self.directory = Some(Directory {
+            title,
+            matches: (0..entries.len()).collect(),
+            entries,
+            scroll: UniformListScrollHandle::new(),
+            previous_query: std::mem::replace(&mut self.query_buffer, ComposerBuffer::new()),
+            pick,
+        });
+        cx.notify();
+    }
+
+    fn leave_directory(&mut self) -> Option<Directory> {
+        let mut directory = self.directory.take()?;
+        std::mem::swap(&mut self.query_buffer, &mut directory.previous_query);
+        self.selected_index = 0;
+        Some(directory)
+    }
+
+    fn invalidate_results(&mut self) {
+        self.debounce_task = None;
+        self.request_gen = self.request_gen.wrapping_add(1);
+        self.hits.clear();
+        self.executed_query.clear();
+        self.next_cursor = None;
+        self.loading = false;
+        self.loading_more = false;
+        self.error = None;
+        self.selected_index = 0;
+        self.kind_filter = None;
+        self.scroll_handle.set_offset(Point::default());
+    }
+
+    pub(crate) fn reset_connection(&mut self, cx: &mut Context<Self>) {
+        self.leave_directory();
+        self.invalidate_results();
+        self.query_buffer.clear();
+        self.projects.clear();
+        self.sessions.clear();
+        self.project_filter = None;
+        self.provider_filter = None;
+        self.set_registry(Default::default());
+        cx.notify();
+    }
+
+    pub(crate) fn close_search(&mut self) {
+        self.leave_directory();
+        self.invalidate_results();
+    }
+
+    fn choose_entry(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(directory) = self.leave_directory() else {
+            return;
+        };
+        if let Some(pick) = directory.pick {
+            (self.callbacks.on_close)();
+            pick(id, window, cx);
+        } else {
+            self.project_filter = self.projects.iter().find(|p| p.id == id).map(|p| p.id.clone());
+            self.trigger_search(None, false, cx);
+        }
+        cx.notify();
+    }
+
+    fn cancel_directory(&mut self, cx: &mut Context<Self>) {
+        if self.leave_directory().is_some_and(|d| d.pick.is_none()) {
+            self.trigger_search(None, false, cx);
+            cx.notify();
+        } else {
+            (self.callbacks.on_close)();
+        }
+    }
+
+    fn refilter_directory(&mut self) {
+        if let Some(directory) = self.directory.as_mut() {
+            directory.matches = matching_entries(&directory.entries, self.query_buffer.text());
+            directory.scroll = UniformListScrollHandle::new();
+            self.selected_index = 0;
+        }
+    }
+
+    pub(crate) fn project_sessions(&self, project_id: &str, archived: bool) -> Vec<DirectoryEntry> {
+        let mut entries: Vec<_> = self.sessions.values()
+            .filter(|s| {
+                s.archived == archived
+                    && (archived || s.role == "pm")
+                    && s.project_id.as_deref() == Some(project_id)
+            })
+            .map(|s| DirectoryEntry {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                detail: format!("{} · {}", s.provider, s.status),
+            }).collect();
+        entries.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.id.cmp(&b.id)));
+        entries
+    }
+
     pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         if self.theme_mode != mode {
             self.theme_mode = mode;
@@ -304,13 +462,21 @@ impl GlobalSearchModal {
         sessions: HashMap<String, SearchSessionMeta>,
         cx: &mut Context<Self>,
     ) {
+        let removed_session = self.sessions.keys().any(|id| !sessions.contains_key(id));
+        if self.directory.is_some() && self.projects != projects {
+            self.close_search();
+            (self.callbacks.on_close)();
+        }
         self.projects = projects;
         self.sessions = sessions;
+        if removed_session {
+            self.invalidate_results();
+        }
         if let Some(pid) = self.project_filter.as_deref()
             && !self.projects.iter().any(|p| p.id == pid)
         {
             self.project_filter = None;
-            self.next_cursor = None;
+            self.invalidate_results();
         }
         cx.notify();
     }
@@ -321,6 +487,9 @@ impl GlobalSearchModal {
         self.selected_index = 0;
         self.focus_handle.focus(window);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        if self.directory.is_none() && !self.loading {
+            self.trigger_search(None, false, cx);
+        }
         cx.notify();
     }
 
@@ -364,23 +533,15 @@ impl GlobalSearchModal {
     }
 
     fn schedule_debounced_search(&mut self, cx: &mut Context<Self>) {
-        self.debounce_task = None;
-        let query_text = self.query_buffer.text().to_string();
-        if !can_submit_search_query(&query_text) {
-            self.request_gen = self.request_gen.wrapping_add(1);
-            self.hits.clear();
-            self.executed_query.clear();
-            self.next_cursor = None;
-            self.loading = false;
-            self.loading_more = false;
-            self.error = None;
-            self.selected_index = 0;
+        if self.directory.is_some() {
+            self.refilter_directory();
             cx.notify();
             return;
         }
-        if query_text.trim() != self.executed_query.trim() {
-            self.next_cursor = None;
-            self.loading_more = false;
+        self.invalidate_results();
+        if !can_submit_search_query(self.query_buffer.text()) {
+            cx.notify();
+            return;
         }
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -394,6 +555,10 @@ impl GlobalSearchModal {
     }
 
     fn trigger_search(&mut self, cursor: Option<String>, append: bool, cx: &mut Context<Self>) {
+        if self.directory.is_some() {
+            return;
+        }
+        self.debounce_task = None;
         let q = self.query_buffer.text().trim().to_string();
         if !can_submit_search_query(&q) {
             return;
@@ -414,6 +579,10 @@ impl GlobalSearchModal {
             self.loading = true;
             self.loading_more = false;
             self.next_cursor = None;
+            self.hits.clear();
+            self.executed_query.clear();
+            self.selected_index = 0;
+            self.scroll_handle.set_offset(Point::default());
         }
         self.error = None;
         let query = ServerTranscriptSearchQuery {
@@ -445,15 +614,20 @@ impl GlobalSearchModal {
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let len = self.visible_hits().len();
+        let len = self.directory.as_ref().map_or_else(
+            || self.visible_hits().len(),
+            |directory| directory.matches.len(),
+        );
         if len == 0 {
             self.selected_index = 0;
             return;
         }
-        let current = self.selected_index.min(len.saturating_sub(1)) as isize;
-        let next = (current + delta).clamp(0, len.saturating_sub(1) as isize) as usize;
+        let next = self.selected_index.saturating_add_signed(delta).min(len - 1);
         if next != self.selected_index {
             self.selected_index = next;
+            if let Some(directory) = &self.directory {
+                directory.scroll.scroll_to_item(next, ScrollStrategy::Center);
+            }
             cx.notify();
         }
     }
@@ -482,18 +656,35 @@ impl GlobalSearchModal {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
-        let mods = &event.keystroke.modifiers;
-        let primary = is_primary_shortcut_modifier(mods);
-
-        if key == "escape" {
-            self.query_buffer.unmark_text();
-            (self.callbacks.on_close)();
-            cx.stop_propagation();
-            return;
-        }
         if self.query_buffer.is_composing() {
             return;
         }
+        if key == "escape" {
+            self.cancel_directory(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(directory) = &self.directory {
+            match key {
+                "home" => self.move_selection(isize::MIN, cx),
+                "end" => self.move_selection(isize::MAX, cx),
+                "enter" => {
+                    if let Some(entry) = directory.entry(self.selected_index) {
+                        let id = entry.id.clone();
+                        self.choose_entry(&id, _window, cx);
+                    }
+                }
+                _ => return self.handle_query_key(event, cx),
+            }
+            cx.stop_propagation();
+            return;
+        }
+        self.handle_query_key(event, cx);
+    }
+
+    fn handle_query_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let primary = is_primary_shortcut_modifier(&event.keystroke.modifiers);
         if primary && key == "a" {
             self.query_buffer.select_all();
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -585,6 +776,130 @@ impl GlobalSearchModal {
         }
     }
 
+    fn render_directory(
+        &self,
+        directory: &Directory,
+        input: SearchQueryInputHook,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let count = directory.matches.len();
+        let header = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(space::S2U))
+            .child(div().flex_1().min_w_0().overflow_hidden().child(input))
+            .when(!self.query_buffer.text().is_empty(), |row| {
+                row.child(
+                    render_filter_pill("directory-clear", "지우기", false, palette)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.query_buffer.clear();
+                            this.refilter_directory();
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                render_filter_pill("directory-close", "닫기", false, palette)
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_directory(cx))),
+            );
+        let heading = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(space::S4U))
+            .py(px(space::S2U))
+            .text_size(px(type_scale::XS2))
+            .text_color(rgb(palette.fg2))
+            .child(format!("{} · {count}개", directory.title));
+        let body = div().flex_1().min_h_0().w_full().overflow_hidden();
+        let body = if count == 0 {
+            body.flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(palette.fg2))
+                .child("일치하는 항목이 없어요. 다른 이름이나 이름의 일부를 입력하세요.")
+        } else {
+            body.child(
+                uniform_list(
+                    "directory-results",
+                    count,
+                    cx.processor(move |this, range: Range<usize>, _, cx| {
+                        let mut rows = Vec::with_capacity(range.len());
+                        for ix in range {
+                            let Some(entry) = this.directory.as_ref().and_then(|d| d.entry(ix)) else {
+                                continue;
+                            };
+                            let id = entry.id.clone();
+                            let selected = ix == this.selected_index;
+                            rows.push(
+                                div()
+                                    .id(("directory-row", ix))
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .px(px(space::S4U))
+                                    .py(px(space::S2U))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(space::S1U))
+                                    .bg(if selected { rgb(palette.s2) } else { rgb(palette.s1) })
+                                    .border_1()
+                                    .border_color(if selected {
+                                        palette.active_border()
+                                    } else {
+                                        rgba(palette.line)
+                                    })
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.choose_entry(&id, window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(type_scale::BODY))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(palette.fg))
+                                            .child(directory_label(&entry.title)),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(type_scale::XS2))
+                                            .text_color(rgb(palette.fg2))
+                                            .child(entry.detail.clone()),
+                                    ),
+                            );
+                        }
+                        rows
+                    }),
+                )
+                .track_scroll(directory.scroll.clone())
+                .size_full(),
+            )
+        };
+        let footer = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(space::S4U))
+            .py(px(space::S2U))
+            .border_t_1()
+            .border_color(rgba(palette.line))
+            .text_size(px(type_scale::XS2))
+            .text_color(rgb(palette.fg2))
+            .when_some(directory.entry(self.selected_index), |footer, entry| {
+                footer.child(
+                    div()
+                        .truncate()
+                        .text_color(rgb(palette.fg))
+                        .child(format!("{} / {count}   {}", self.selected_index + 1, entry.title)),
+                )
+            })
+            .child("↑ ↓ 이동    Home 처음    End 마지막    Enter 선택    Esc 돌아가기");
+        build_global_search_card_shell(palette, header, heading, body, footer)
+    }
+
     pub fn set_registry(&mut self, registry: ProviderRegistry) {
         self.registry = registry;
     }
@@ -646,8 +961,11 @@ impl EntityInputHandler for GlobalSearchModal {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.query_buffer.unmark_text();
-        cx.notify();
+        if self.query_buffer.marked_text_range_utf16().is_some() {
+            self.query_buffer.unmark_text();
+            self.schedule_debounced_search(cx);
+            cx.notify();
+        }
     }
 
     fn replace_text_in_range(
@@ -675,6 +993,7 @@ impl EntityInputHandler for GlobalSearchModal {
         let clean = new_text.replace(['\r', '\n'], " ");
         self.query_buffer
             .replace_and_mark_text_in_range(range_utf16, &clean, new_selected_range);
+        self.refilter_directory();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
@@ -1139,7 +1458,33 @@ pub fn render_global_search_surface(
                 .child("프로젝트"),
         )
         .child(proj_all_pill);
-    for (ix, proj) in snap.projects.iter().enumerate() {
+    if let Some(modal) = modal_entity.clone() {
+        let label = snap
+            .projects
+            .iter()
+            .find(|project| Some(project.id.as_str()) == snap.project_filter)
+            .map_or_else(
+                || format!("프로젝트 찾기 · {}개", snap.projects.len()),
+                |project| project.name.clone(),
+            );
+        project_row = project_row.child(
+            render_filter_pill("global-search-choose-project", label, snap.project_filter.is_some(), palette)
+                .min_w_0()
+                .max_w_full()
+                .truncate()
+                .on_click(move |_, _, app| {
+                    modal.update(app, |this, cx| {
+                        let entries = this.projects.iter().map(|project| DirectoryEntry {
+                            id: project.id.clone(),
+                            title: project.name.clone(),
+                            detail: project.id.clone(),
+                        }).collect();
+                        this.open_directory("검색할 프로젝트", entries, None, cx);
+                    });
+                }),
+        );
+    }
+    for (ix, proj) in snap.projects.iter().enumerate().filter(|_| snap.projects.len() <= 3) {
         let pid = proj.id.clone();
         let mut pill = render_filter_pill(
             ("global-search-proj", ix),
@@ -1619,7 +1964,7 @@ impl Render for GlobalSearchModal {
         let input_hook = SearchQueryInputHook {
             modal: Some(cx.entity().clone()),
             palette,
-            placeholder: "전체 대화·도구·명령·파일 검색…",
+            placeholder: self.directory.as_ref().map_or("전체 대화·도구·명령·파일 검색…", |d| d.title),
             text: query_text.clone(),
             selected,
             marked,
@@ -1657,13 +2002,17 @@ impl Render for GlobalSearchModal {
             }
         }
 
-        render_global_search_surface(
-            &snap,
-            &self.scroll_handle,
-            Some((cx.entity().clone(), input_hook.into_any_element())),
-            palette,
-        )
-        .id("global-search-modal")
+        let card = if let Some(directory) = &self.directory {
+            self.render_directory(directory, input_hook, palette, cx)
+        } else {
+            render_global_search_surface(
+                &snap,
+                &self.scroll_handle,
+                Some((cx.entity().clone(), input_hook.into_any_element())),
+                palette,
+            )
+        };
+        card.id("global-search-modal")
         .key_context("GlobalSearchModal")
         .track_focus(&self.focus_handle)
         .on_action(cx.listener(Self::handle_paste))
@@ -1685,6 +2034,35 @@ mod tests {
     use desk_protocol::SnippetPart;
 
     use super::*;
+
+    #[test]
+    fn picker_keeps_the_distinguishing_suffix_even_before_search() {
+        let prefix = "신규 결제 프로젝트의 새 작업 환경을 모두 포함하는 개발 환경 이름";
+        let first = directory_label(&format!("{prefix} 테스트용"));
+        let last = directory_label(&format!("{prefix} 운영용"));
+        assert!(first.ends_with("테스트용"));
+        assert!(last.ends_with("운영용"));
+        assert_eq!(directory_label("한글"), "한글");
+    }
+
+    #[test]
+    fn directory_matches_the_last_project_by_korean_suffix_and_distinguishes_duplicate_names() {
+        let mut entries: Vec<_> = (1..=100)
+            .map(|i| DirectoryEntry {
+                id: format!("p-{i}"),
+                title: format!("공통 프로젝트 {i}"),
+                detail: format!("workspace/{i}"),
+            })
+            .collect();
+        entries[99].title = format!("{} 결제 승인", "아주 긴 프로젝트 이름 ".repeat(20));
+        entries[2].title = entries[99].title.clone();
+        assert_eq!(matching_entries(&entries, "결제 승인 "), [2, 99]);
+        assert_eq!(matching_entries(&entries, "WORKSPACE/100"), [99]);
+        assert_eq!(matching_entries(&entries, "  ").last(), Some(&99));
+        assert!(matching_entries(&entries, "없는 프로젝트").is_empty());
+        entries.remove(99);
+        assert_eq!(matching_entries(&entries, "승인"), [2]);
+    }
 
     fn sample_hits() -> Vec<ServerTranscriptSearchHit> {
         vec![

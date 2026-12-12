@@ -204,6 +204,20 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
         binding_keystroke: Some("secondary-k"),
     },
     ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Navigation,
+        label_ko: "프로젝트 전환",
+        mods: ShortcutMods::PRIMARY,
+        key: "P",
+        binding_keystroke: Some("secondary-p"),
+    },
+    ShortcutCheatsheetEntry {
+        group: ShortcutGroup::Navigation,
+        label_ko: "홈에서 받는 곳 선택",
+        mods: ShortcutMods::PRIMARY_SHIFT,
+        key: "P",
+        binding_keystroke: Some("secondary-shift-p"),
+    },
+    ShortcutCheatsheetEntry {
         group: ShortcutGroup::General,
         label_ko: "새 작업 시작",
         mods: ShortcutMods::PRIMARY,
@@ -828,6 +842,7 @@ pub struct SettingsPane {
     factory_stop: Entity<FactoryStopControl>,
     pub theme_mode: ThemeMode,
     pub active_tab: SettingsTab,
+    pub(crate) grouped_navigation: bool,
     pub settings: SettingsDocument,
     settings_sync: SettingsSyncState,
     pub account_failover: AccountFailoverToggleState,
@@ -891,6 +906,7 @@ impl SettingsPane {
             factory_stop,
             theme_mode: ThemeMode::Dark,
             active_tab: SettingsTab::General,
+            grouped_navigation: false,
             settings: SettingsDocument::default(),
             settings_sync: SettingsSyncState::default(),
             account_failover: AccountFailoverToggleState::default(),
@@ -3673,23 +3689,25 @@ impl SettingsPane {
                     .child("등록된 프로젝트가 없습니다."),
             );
         } else {
-            let mut proj_pills = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
-            for p in &self.projects {
-                let active = self.selected_project_id.as_deref() == Some(p.id.as_str());
-                let pid = p.id.clone();
-                proj_pills = proj_pills.child(Self::render_pill_button(
-                    format!("settings-env-proj-{}", p.id),
-                    p.name.clone(),
-                    active,
-                    palette,
-                    move |this, _, cx| {
-                        this.selected_project_id = Some(pid.clone());
-                        cx.notify();
-                    },
-                    cx,
-                ));
+            if !self.grouped_navigation {
+                let mut proj_pills = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
+                for p in &self.projects {
+                    let active = self.selected_project_id.as_deref() == Some(p.id.as_str());
+                    let pid = p.id.clone();
+                    proj_pills = proj_pills.child(Self::render_pill_button(
+                        format!("settings-env-proj-{}", p.id),
+                        p.name.clone(),
+                        active,
+                        palette,
+                        move |this, _, cx| {
+                            this.selected_project_id = Some(pid.clone());
+                            cx.notify();
+                        },
+                        cx,
+                    ));
+                }
+                proj_card = proj_card.child(proj_pills);
             }
-            proj_card = proj_card.child(proj_pills);
 
             if let Some(proj) = self
                 .selected_project_id
@@ -3697,6 +3715,15 @@ impl SettingsPane {
                 .and_then(|pid| self.projects.iter().find(|p| &p.id == pid))
                 .cloned()
             {
+                if self.grouped_navigation {
+                    proj_card = proj_card.child(
+                        div()
+                            .w_full()
+                            .text_size(px(type_scale::BODY))
+                            .text_color(rgb(palette.fg))
+                            .child(format!("{} · {}", proj.name, proj.path)),
+                    );
+                }
                 let ci_on = self.project_ci_env.get(&proj.id).copied().unwrap_or(true);
                 let pid_ci = proj.id.clone();
                 let pid_wf = proj.id.clone();
@@ -5508,7 +5535,9 @@ impl SettingsPane {
                         ),
                 ),
             )
-            .child(self.probe_children("settings-tabs", tabs_bar))
+            .when(!self.grouped_navigation, |root| {
+                root.child(self.probe_children("settings-tabs", tabs_bar))
+            })
             .when_some(notice_banner, |d, b| d.child(b))
             .child(self.probe_children("settings-body", body))
     }

@@ -5,6 +5,7 @@ use gpui::{
     point, px, rgb, rgba,
 };
 
+pub(crate) const SIDEBAR_WIDTH_PX: f32 = 260.0;
 pub const BRAND_AMBER_HEX: u32 = 0xf5a93c;
 pub const BRAND_TILE_BG_HEX: u32 = 0x0b0d12;
 
