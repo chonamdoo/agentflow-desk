@@ -25,12 +25,14 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         let status = q.get("status").cloned();
         let include_archived = q.get("archived").is_some_and(|v| v == "true");
         let res = run_db(ctx.db, move |db| {
-            db.list_sessions(
+            let mut sessions = db.list_sessions(
                 project_id.as_deref(),
                 role.as_deref(),
                 status.as_deref(),
                 include_archived,
-            )
+            )?;
+            sessions.retain(|session| session.validate_wire_role().is_ok());
+            Ok(sessions)
         })
         .await;
         return Some(match res {
@@ -64,6 +66,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         None => {
             let res = run_db(ctx.db, move |db| {
                 let session = db.get_session(&id)?;
+                session.validate_wire_role()?;
                 let threads = db.list_threads(&id)?;
                 let turns = db.list_turns(&id)?;
                 let items = db.list_items(&id)?;

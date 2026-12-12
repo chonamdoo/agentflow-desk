@@ -5951,24 +5951,36 @@ mod tests {
     }
 
     #[test]
-    fn session_roles_preserve_runtime_policy_and_serialize_legacy_rows_as_workers() {
+    fn session_roles_preserve_runtime_policy_and_isolate_unknown_legacy_rows() {
         let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).unwrap();
         let (session, seq) = db.create_session(&json!({ "role": " explorer " })).unwrap();
         assert_eq!(session.role, "explorer");
         let events = db.list_events_after(seq - 1, 1).unwrap();
         assert_eq!(events[0].payload["session"]["role"], "worker");
+        let (legacy, head) = db.create_session(&json!({ "role": "worker" })).unwrap();
         db.with_conn(|conn| {
             conn.execute(
                 "UPDATE sessions SET role = 'legacy-custom' WHERE id = ?1",
-                [&session.id],
+                [&legacy.id],
             )?;
             Ok(())
         })
         .unwrap();
         let snapshot = json!(db.snapshot_sessions().unwrap());
+        assert_eq!(snapshot.as_array().unwrap().len(), 1);
         assert_eq!(snapshot[0]["id"], session.id);
         assert_eq!(snapshot[0]["role"], "worker");
-        assert_eq!(db.get_session(&session.id).unwrap().role, "legacy-custom");
+        assert!(matches!(
+            db.session_snapshot(&legacy.id, None),
+            Err(crate::DbError::InvalidInput {
+                code: "invalid_session_role",
+                ..
+            })
+        ));
+        let stored = db.get_session(&legacy.id).unwrap();
+        assert_eq!(stored.role, "legacy-custom");
+        assert_eq!(json!(stored)["role"], "legacy-custom");
+        assert_eq!(db.head_seq().unwrap(), head);
     }
 
     #[test]

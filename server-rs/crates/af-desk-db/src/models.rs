@@ -66,7 +66,7 @@ fn serialize_session_role<S: serde::Serializer>(
     role: &str,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(session_wire_role(role).unwrap_or("worker"))
+    serializer.serialize_str(session_wire_role(role).unwrap_or(role))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +128,16 @@ pub struct SessionRecord {
 pub const AF_SESSION_ID_PREFIX: &str = "af:";
 
 impl SessionRecord {
+    pub fn validate_wire_role(&self) -> Result<(), crate::DbError> {
+        if session_wire_role(&self.role).is_none() {
+            return Err(crate::DbError::InvalidInput {
+                code: "invalid_session_role",
+                message: "Unsupported session role".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn is_af_bound(&self) -> bool {
         self.af_run.as_deref().is_some_and(|v| !v.trim().is_empty())
             || self.id.starts_with(AF_SESSION_ID_PREFIX)

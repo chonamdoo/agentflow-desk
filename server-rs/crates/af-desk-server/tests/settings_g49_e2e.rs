@@ -271,10 +271,34 @@ async fn g49_providers_default_and_roles_mutation_controls_created_session() {
     assert_eq!(st, StatusCode::BAD_REQUEST, "{rejected}");
     assert_eq!(rejected["error"]["code"], "invalid_session_role");
 
+    let legacy_id = s_reviewer_claude["session"]["id"].as_str().unwrap();
+    let db =
+        DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET role = 'legacy-custom' WHERE id = ?1",
+            [legacy_id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
     let (st, snapshot) = http_req(port, Method::GET, "/api/snapshot", None).await;
     assert_eq!(st, StatusCode::OK, "{snapshot}");
     let sessions = snapshot["sessions"].as_array().unwrap();
     let reviewer_id = &s_reviewer_codex["session"]["id"];
+    assert!(sessions.iter().all(|s| s["id"] != legacy_id));
+    let (st, list) = http_req(port, Method::GET, "/api/sessions", None).await;
+    assert_eq!(st, StatusCode::OK, "{list}");
+    let list = list.as_array().unwrap();
+    assert!(list.iter().all(|s| s["id"] != legacy_id));
+    assert!(list.iter().any(|s| &s["id"] == reviewer_id));
+    for suffix in ["", "/snapshot?turns=1"] {
+        let path = format!("/api/sessions/{legacy_id}{suffix}");
+        let (st, error) = http_req(port, Method::GET, &path, None).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["error"]["code"], "invalid_session_role");
+    }
+    assert_eq!(db.get_session(legacy_id).unwrap().role, "legacy-custom");
     assert!(
         sessions
             .iter()

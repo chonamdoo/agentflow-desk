@@ -472,7 +472,10 @@ impl DeskDb {
             let rows = stmt.query_map(params![since, SNAPSHOT_ARCHIVED_MAX], row_to_session)?;
             let mut out = Vec::new();
             for row in rows {
-                out.push(row?);
+                let session = row?;
+                if session.validate_wire_role().is_ok() {
+                    out.push(session);
+                }
             }
             Ok(out)
         })
@@ -759,6 +762,7 @@ impl DeskDb {
             let seq: i64 =
                 conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
             let session = get_session_on_conn(conn, session_id)?;
+            session.validate_wire_role()?;
             let project_archived = match session
                 .project_id
                 .as_deref()
