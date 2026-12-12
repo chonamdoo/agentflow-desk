@@ -22,6 +22,7 @@ use af_factory_core::{
     parse_reverted_shas_from_commit_message, parse_vision_protected_paths,
     validate_limits_for_mode,
 };
+use af_protocol::factory::FactorySpotCheckRequest;
 use bytes::Bytes;
 use chrono::DateTime;
 use http::{Method, StatusCode};
@@ -1360,50 +1361,41 @@ async fn handle_factory_item_action(
             })
         }
         "spot-check" => {
-            let body = match ctx.parse_json() {
-                Ok(v) => v,
-                Err(r) => return Some(*r),
-            };
-            let outcome = body
-                .get("state")
-                .or_else(|| body.get("outcome"))
-                .and_then(Value::as_str)
-                .unwrap_or("looks_good")
-                .to_string();
-            if !matches!(outcome.as_str(), "looks_good" | "problem") {
+            let Ok(request) = serde_json::from_slice::<FactorySpotCheckRequest>(ctx.body) else {
                 return Some(ctx.err(
                     StatusCode::BAD_REQUEST,
                     "invalid_request",
-                    "spot-check state must be looks_good or problem",
+                    "Expected one spot-check verdict: looks_good or problem",
                 ));
-            }
-            let note = body
-                .get("note")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
+            };
+            let (verdict, note, file_issue) = match request.decision() {
+                Ok(decision) => decision,
+                Err(message) => {
+                    return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", message));
+                }
+            };
+            let note = note.map(str::to_owned);
             let res = run_db(ctx.db, move |db| {
-                let existing = db.get_factory_item(&project_id, &item_id)?;
-                let stage = existing
-                    .get("stage")
-                    .and_then(Value::as_str)
-                    .unwrap_or("merged")
-                    .to_string();
-                let spot = json!({
-                    "state": outcome,
-                    "note": note,
-                    "checkedAt": now_iso()
-                });
-                let updated = db.update_factory_item_stage(
-                    &project_id,
-                    &item_id,
-                    &stage,
-                    &json!({ "spotCheck": spot }),
-                )?;
-                Ok(json!({ "item": updated, "spotCheck": spot }))
+                let project = file_issue.then(|| db.get_project(&project_id)).transpose()?;
+                let item =
+                    db.record_factory_spot_check(&project_id, &item_id, verdict, note.as_deref())?;
+                Ok((project_id, item_id, project, item))
             })
             .await;
             Some(match res {
-                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                Ok((pid, iid, Some(project), item)) => {
+                    match loop_task::resolve_project_repo(&project) {
+                        Some(repo) => {
+                            follow_ups::file_spot_check_issue(pid, iid, item, repo, ctx).await
+                        }
+                        None => follow_ups::spot_check_response(
+                            &item,
+                            Some("Project has no GitHub repository configured"),
+                            ctx,
+                        ),
+                    }
+                }
+                Ok((_, _, None, item)) => follow_ups::spot_check_response(&item, None, ctx),
                 Err(err) => db_error_response(err, &b1),
             })
         }

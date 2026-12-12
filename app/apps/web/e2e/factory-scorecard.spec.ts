@@ -3,7 +3,12 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { type FactoryScorecard, Snapshot } from "@codeden/contracts";
+import {
+  FactoryItem,
+  type FactoryScorecard,
+  FactorySpotCheckResponse,
+  Snapshot,
+} from "@codeden/contracts";
 import { expect, type Page, test } from "@playwright/test";
 import { httpFactoryApi } from "../src/lib/api/factory-api";
 import { ApiRequestError, type Fetcher } from "../src/lib/api/http";
@@ -84,6 +89,114 @@ function seedScorecardDb(dbPath: string, fn: (db: DatabaseSync) => void) {
     db.close();
   }
 }
+
+test("spot-check decisions survive a reload and reach the scorecard without filing", async ({
+  page,
+}) => {
+  const url = env("CODEDEN_E2E_URL");
+  const headers = { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` };
+  const setup = await page.request.post(`${url}/api/setup/complete`, { headers, data: {} });
+  expect(setup.ok()).toBe(true);
+  const repo = realpathSync.native(mkdtempSync(join(tmpdir(), "af-spot-check-")));
+  try {
+    execFileSync("git", ["init", "-q", "-b", "main", repo]);
+    const created = await page.request.post(`${url}/api/projects`, {
+      headers,
+      data: { name: "Spot checks", path: repo },
+    });
+    expect(created.status()).toBe(201);
+    const { project } = (await created.json()) as { project: { id: string } };
+    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+    const api = httpFactoryApi(createPlaywrightFetcher(page));
+    const sampledAt = new Date().toISOString();
+    for (const [index, provider] of ["claude", "codex", "agy", "fake"].entries()) {
+      const id = `spot-${project.id}-${provider}`;
+      const item = FactoryItem.parse({
+        id,
+        projectId: project.id,
+        workKey: `issue:${index + 1}`,
+        title: `Spot check ${provider}`,
+        summary: "",
+        source: "issue",
+        area: null,
+        acceptanceCriteria: [],
+        score: null,
+        stage: "merged",
+        issue: null,
+        pr: null,
+        builderSessionId: null,
+        builderProvider: provider,
+        reviewerSessionId: null,
+        reviewerProvider: null,
+        reviewerNote: null,
+        review: null,
+        checks: [],
+        attempts: 0,
+        reason: null,
+        note: null,
+        mergeSha: null,
+        revertOf: null,
+        triageRequestedAt: null,
+        createdAt: sampledAt,
+        updatedAt: sampledAt,
+        mergedAt: sampledAt,
+        finishedAt: sampledAt,
+        spotCheck: { state: "pending", reason: "sampled", sampledAt },
+      });
+      seedScorecardDb(join(env("CODEDEN_E2E_HOME"), "agentflow.db"), (db) => {
+        db.prepare(
+          `INSERT INTO factory_items (id, project_id, stage, work_key, item, created_at, updated_at, rev)
+           VALUES (?, ?, 'merged', ?, ?, ?, ?, 1)`,
+        ).run(id, project.id, item.workKey, JSON.stringify(item), sampledAt, sampledAt);
+      });
+      await page.setViewportSize(
+        index === 1 ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+      );
+      await page.goto(`${url}/projects/${project.id}/factory/${id}`);
+      const section = page.getByTestId("spot-check");
+      const submit = page.waitForResponse(
+        (res) => res.request().method() === "POST" && res.url().endsWith(`/${id}/spot-check`),
+      );
+      const problem = provider !== "fake";
+      if (problem) {
+        await section.getByRole("button", { name: "Found a problem" }).click();
+        const dialog = page.getByRole("dialog", { name: "Found a problem" });
+        await dialog.getByLabel("What you found").fill("Retry failed");
+        const file = dialog.getByRole("switch");
+        await expect(file).toBeChecked();
+        await file.click();
+        await expect(file).not.toBeChecked();
+        await dialog.getByRole("button", { name: "Record problem" }).click();
+      } else {
+        await section.getByRole("button", { name: "Looks good" }).click();
+      }
+      const res = await submit;
+      expect(res.status()).toBe(200);
+      const recorded = FactorySpotCheckResponse.parse(await res.json());
+      expect(recorded.issueError).toBeNull();
+      expect(recorded.item.spotCheck).toMatchObject({
+        state: problem ? "problem" : "looks_good",
+        note: problem ? "Retry failed" : null,
+        reason: "sampled",
+        sampledAt,
+        issue: null,
+      });
+      const result = problem ? "A person found a problem" : "Looks good to a person";
+      await expect(section).toContainText(result);
+      await page.reload();
+      await expect(section).toContainText(result);
+      await expect(section.getByRole("button", { name: "File issue" })).toHaveCount(problem ? 1 : 0);
+      expect((await api.item(project.id, id)).item.spotCheck).toEqual(recorded.item.spotCheck);
+      const score = await api.scorecard(project.id, 30);
+      expect(score.builders.find((row) => row.builder?.provider === provider)).toMatchObject({
+        spotChecked: 1,
+        spotProblems: problem ? 1 : 0,
+      });
+    }
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
 
 test("real af-desk-server scorecard passes FactoryScorecard.parse with downtime reverts and fail-closed unknown sha", async ({
   page,

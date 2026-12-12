@@ -8,7 +8,7 @@ use hyper::Response;
 use serde_json::{Value, json};
 
 use crate::factory::github_gh::GhCli;
-use crate::factory::ports::PortError;
+use crate::factory::ports::{PortError, RepoRef};
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
@@ -483,7 +483,8 @@ pub(super) async fn handle_spot_check_file_issue(
         Err(err) => return db_error_response(err, &b1),
     };
 
-    let item_obj = item_row.get("item").cloned().unwrap_or_else(|| json!({}));
+    let mut item_row = item_row;
+    let item_obj = item_row["item"].take();
     let Some(spot) = item_obj.get("spotCheck").filter(|v| v.is_object()) else {
         return ctx.err(
             StatusCode::CONFLICT,
@@ -506,19 +507,6 @@ pub(super) async fn handle_spot_check_file_issue(
             "A follow-up issue has already been filed for this spot-check",
         );
     }
-    let Some(note) = spot
-        .get("note")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-    else {
-        return ctx.err(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "Spot-check problem must include a non-empty note",
-        );
-    };
 
     let Some(repo) = crate::factory::loop_task::resolve_project_repo(&project) else {
         return ctx.err(
@@ -528,22 +516,49 @@ pub(super) async fn handle_spot_check_file_issue(
         );
     };
 
-    let title = build_spot_check_issue_title(&item_obj, &note);
-    let issue_body = build_spot_check_issue_body(&item_id, &item_obj, &note);
+    file_spot_check_issue(project_id, item_id, item_obj, repo, ctx).await
+}
+
+pub(super) fn spot_check_response(
+    item: &Value,
+    issue_error: Option<&str>,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
+    json_response_opts(
+        StatusCode::OK,
+        &json!({ "item": item, "spotCheck": item["spotCheck"], "issueError": issue_error }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
+pub(super) async fn file_spot_check_issue(
+    project_id: String,
+    item_id: String,
+    item_obj: Value,
+    repo: RepoRef,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
+    let Some(note) = item_obj["spotCheck"]["note"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Spot-check problem must include a non-empty note",
+        );
+    };
+    let title = build_spot_check_issue_title(&item_obj, note);
+    let issue_body = build_spot_check_issue_body(&item_id, &item_obj, note);
     let labels = vec![FOLLOW_UP_LABEL.to_string()];
     let created = match GhCli::new()
         .create_issue(&repo, &title, Some(&issue_body), &labels)
         .await
     {
         Ok(v) => v,
-        Err(err) => {
-            return json_response_opts(
-                StatusCode::OK,
-                &json!({ "item": item_row, "issueError": err.to_string() }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            );
-        }
+        Err(err) => return spot_check_response(&item_obj, Some(&err.to_string()), ctx),
     };
     let issue_ref = json!({
         "number": created["number"],
@@ -580,13 +595,8 @@ pub(super) async fn handle_spot_check_file_issue(
     .await;
 
     match res {
-        Ok(updated) => json_response_opts(
-            StatusCode::OK,
-            &json!({ "item": updated, "issueError": Value::Null }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ),
-        Err(err) => db_error_response(err, &b1),
+        Ok(updated) => spot_check_response(&updated["item"], None, ctx),
+        Err(err) => db_error_response(err, &ctx.as_batch1()),
     }
 }
 

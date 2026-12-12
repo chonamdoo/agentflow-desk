@@ -5,6 +5,7 @@ use af_factory_core::{
     REVERT_WINDOW_SECONDS, RevertCommit, StageData, compute_metrics_with_extras,
     next as next_factory_item_state, shas_match,
 };
+use af_protocol::factory::SpotCheckVerdict;
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -1811,6 +1812,55 @@ impl DeskDb {
                 "stageDurations": duration_report.stage_durations,
                 "totalDurationMs": duration_report.total_duration_ms
             }))
+        })
+    }
+
+    pub fn record_factory_spot_check(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        verdict: SpotCheckVerdict,
+        note: Option<&str>,
+    ) -> Result<Value, DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let (stage, raw): (String, String) = tx
+                    .query_row(
+                        "SELECT stage, item FROM factory_items WHERE id = ?1 AND project_id = ?2",
+                        params![item_id, project_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?
+                    .ok_or_else(|| DbError::NotFound {
+                        code: "item_not_found",
+                        message: format!("Factory item {item_id} not found"),
+                    })?;
+                let mut item = Value::Object(serde_json::from_str(&raw)?);
+                let spot = &mut item["spotCheck"];
+                if !spot.is_null() && (spot["state"] != "pending" || !spot["issue"].is_null()) {
+                    return Err(DbError::Conflict {
+                        code: "spot_check_not_pending",
+                        message: "This spot-check has already been decided".to_string(),
+                    });
+                }
+                let now = now_iso();
+                spot["state"] = json!(verdict);
+                spot["note"] = json!(note);
+                spot["checkedAt"] = json!(now);
+                tx.execute(
+                    "UPDATE factory_items SET item = ?3, updated_at = ?4 \
+                     WHERE id = ?1 AND project_id = ?2",
+                    params![item_id, project_id, serde_json::to_string(&item)?, now],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "factory.item.updated",
+                    &json!({ "projectId": project_id, "itemId": item_id, "stage": stage }),
+                )?;
+                filter_closed_unmerged_merge_checks(&mut item);
+                Ok(item)
+            })
         })
     }
 

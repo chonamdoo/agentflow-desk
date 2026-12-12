@@ -311,6 +311,208 @@ async fn set_type_updates_unstarted_items_and_rejects_started_or_invalid() {
 }
 
 #[tokio::test]
+async fn spot_check_verdict_survives_restart_and_files_only_once() {
+    let (root, _dir_guard) = unique_temp_dir("spot-check");
+    let log = root.join("gh.log");
+    let gh = write_fake_gh(&root, &log);
+    let (port, data_dir, server) = spawn_test_server(&root, &gh);
+    let repo = setup_repo_dir(&root, "demo", Some("acme/demo"));
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).unwrap();
+    let (project, _) = db
+        .create_project(&json!({ "name": "Spot checks", "path": repo }))
+        .unwrap();
+    for (id, stage) in [("broken", "building"), ("clean", "building")] {
+        db.upsert_factory_item(
+            &project.id,
+            Some(id),
+            stage,
+            &format!("issue:{id}"),
+            &json!({ "id": id, "stage": stage }),
+        )
+        .unwrap();
+    }
+    drop(db);
+
+    let factory = format!("/api/projects/{}/factory", project.id);
+    let detail = format!("{factory}/items/broken");
+    let check = format!("{detail}/spot-check");
+    let file = format!("{check}/file-issue");
+    let report = json!({ "verdict": "problem", "note": "  retry fails  ", "fileIssue": false });
+    let (st, recorded) = http_req(port, Method::POST, &check, Some(report.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{recorded}");
+    let spot = &recorded["spotCheck"];
+    assert_eq!(spot["state"], "problem");
+    assert_eq!(spot["note"], "retry fails");
+    assert!(spot["checkedAt"].is_string());
+    assert_eq!(recorded["item"]["spotCheck"], *spot);
+    assert!(spot["issue"].is_null());
+
+    let (st, clean) = http_req(
+        port,
+        Method::POST,
+        &format!("{factory}/items/clean/spot-check"),
+        Some(json!({ "verdict": "looks_good" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{clean}");
+    assert_eq!(clean["spotCheck"]["state"], "looks_good");
+
+    drop(server);
+    let (port, _, server) = spawn_test_server(&root, &gh);
+    for body in [report, json!({ "state": "looks_good" })] {
+        let (st, err) = http_req(port, Method::POST, &check, Some(body)).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{err}");
+        assert_eq!(err["error"]["code"], "spot_check_not_pending");
+    }
+    let (st, item) = http_req(port, Method::GET, &detail, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(item["stage"], "building");
+    assert_eq!(item["item"]["spotCheck"], *spot);
+    let (st, list) = http_req(port, Method::GET, &factory, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let row = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "broken")
+        .unwrap();
+    assert_eq!(row["item"]["spotCheck"], *spot);
+    let (st, score) = http_req(port, Method::GET, &format!("{factory}/scorecard"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(score["spotChecked"], 2);
+    assert_eq!(score["spotProblems"], 1);
+    assert!(!log.exists());
+
+    let (st, filed) = http_req(port, Method::POST, &file, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK, "{filed}");
+    assert_eq!(filed["item"]["spotCheck"]["issue"]["number"], 402);
+    drop(server);
+    let (port, _, _server) = spawn_test_server(&root, &gh);
+    let (st, err) = http_req(port, Method::POST, &file, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(err["error"]["code"], "spot_check_issue_filed");
+    let (_, item) = http_req(port, Method::GET, &detail, None).await;
+    assert_eq!(item["item"]["spotCheck"]["state"], "problem");
+    assert_eq!(item["item"]["spotCheck"]["issue"]["number"], 402);
+    let calls = fs::read_to_string(log).unwrap();
+    assert_eq!(calls.matches("issue create ").count(), 1);
+    assert!(calls.contains("retry fails"));
+}
+
+#[tokio::test]
+async fn spot_check_files_by_default_and_preserves_the_problem_on_provider_failure() {
+    let (root, _dir_guard) = unique_temp_dir("spot-provider");
+    let log = root.join("gh.log");
+    let gh = write_fake_gh(&root, &log);
+    let (port, data_dir, _server) = spawn_test_server(&root, &gh);
+    let repo = setup_repo_dir(&root, "demo", Some("acme/demo"));
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).unwrap();
+    let (project, _) = db
+        .create_project(&json!({ "name": "Follow-ups", "path": repo }))
+        .unwrap();
+    for (id, body) in [
+        ("default", json!({ "verdict": "problem", "note": "retry" })),
+        (
+            "offline",
+            json!({ "verdict": "problem", "note": "FAIL_GH_TRIGGER", "fileIssue": true }),
+        ),
+    ] {
+        db.upsert_factory_item(
+            &project.id,
+            Some(id),
+            "merged",
+            &format!("issue:{id}"),
+            &json!({ "id": id, "spotCheck": { "state": "pending" } }),
+        )
+        .unwrap();
+        let detail = format!("/api/projects/{}/factory/items/{id}", project.id);
+        let check = format!("{detail}/spot-check");
+        let (st, result) = http_req(port, Method::POST, &check, Some(body.clone())).await;
+        assert_eq!(st, StatusCode::OK, "{result}");
+        assert_eq!(result["spotCheck"]["state"], "problem");
+        if id == "offline" {
+            assert!(result["issueError"].as_str().unwrap().contains("rate limit"));
+            assert!(result["spotCheck"]["issue"].is_null());
+        } else {
+            assert!(result["issueError"].is_null());
+            assert_eq!(result["spotCheck"]["issue"]["number"], 402);
+        }
+        let (st, _) = http_req(port, Method::POST, &check, Some(body)).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        let (st, item) = http_req(port, Method::GET, &detail, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(item["item"]["spotCheck"], result["spotCheck"]);
+    }
+    let calls = fs::read_to_string(log).unwrap();
+    assert_eq!(calls.matches("issue create ").count(), 2);
+}
+
+#[tokio::test]
+async fn spot_check_rejects_invalid_requests_without_consuming_the_sample() {
+    let (root, _dir_guard) = unique_temp_dir("spot-validation");
+    let log = root.join("gh.log");
+    let gh = write_fake_gh(&root, &log);
+    let (port, data_dir, _server) = spawn_test_server(&root, &gh);
+    let repo = setup_repo_dir(&root, "demo", Some("acme/demo"));
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).unwrap();
+    let (project, _) = db
+        .create_project(&json!({ "name": "Validation", "path": repo }))
+        .unwrap();
+    let sample = json!({
+        "state": "pending", "reason": "large_change", "sampledAt": "2026-12-08T00:00:00Z"
+    });
+    db.upsert_factory_item(
+        &project.id,
+        Some("sample"),
+        "merged",
+        "issue:1",
+        &json!({ "id": "sample", "spotCheck": sample }),
+    )
+    .unwrap();
+    let detail = format!("/api/projects/{}/factory/items/sample", project.id);
+    let check = format!("{detail}/spot-check");
+    let (st, before) = http_req(port, Method::GET, &detail, None).await;
+    assert_eq!(st, StatusCode::OK);
+    for body in [
+        json!({}),
+        json!({ "note": "missing decision" }),
+        json!({ "verdict": null }),
+        json!({ "state": false }),
+        json!({ "verdict": "pending" }),
+        json!({ "verdict": "problem" }),
+        json!({ "verdict": "problem", "note": "  " }),
+        json!({ "verdict": "problem", "note": 42 }),
+        json!({ "verdict": "problem", "note": "x", "fileIssue": "false" }),
+        json!({ "verdict": "problem", "note": "x", "state": "looks_good" }),
+        json!({ "verdict": "looks_good", "outcome": "problem" }),
+        json!({ "state": "problem", "outcome": "looks_good" }),
+        json!({ "verdict": "looks_good", "fileIssue": true }),
+        json!({ "verdict": "looks_good", "note": "x".repeat(4001) }),
+        json!({ "verdict": "looks_good", "veridct": "problem" }),
+    ] {
+        let (st, err) = http_req(port, Method::POST, &check, Some(body)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+        assert_eq!(err["error"]["code"], "invalid_request");
+        let (st, after) = http_req(port, Method::GET, &detail, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(after["item"], before["item"]);
+        assert_eq!(after["updatedAt"], before["updatedAt"]);
+    }
+    let (st, decided) = http_req(
+        port,
+        Method::POST,
+        &check,
+        Some(json!({ "state": "problem", "note": null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{decided}");
+    assert_eq!(decided["spotCheck"]["state"], "problem");
+    assert_eq!(decided["spotCheck"]["reason"], sample["reason"]);
+    assert_eq!(decided["spotCheck"]["sampledAt"], sample["sampledAt"]);
+    assert!(!log.exists());
+}
+
+#[tokio::test]
 async fn follow_ups_file_dismiss_and_spot_check_file_issue_e2e() {
     let (root, _dir_guard) = unique_temp_dir("follow-ups");
     let log_file = root.join("gh.log");
@@ -548,7 +750,8 @@ async fn follow_ups_file_dismiss_and_spot_check_file_issue_e2e() {
             .is_some_and(|s| s.contains("simulated gh rate limit")),
         "{spot_fail}"
     );
-    assert!(spot_fail["item"]["item"]["spotCheck"]["issue"].is_null());
+    assert_eq!(spot_fail["item"]["spotCheck"]["state"], "problem");
+    assert!(spot_fail["item"]["spotCheck"]["issue"].is_null());
 
     let (st, spot_ok) = http_req(
         port,
@@ -562,9 +765,9 @@ async fn follow_ups_file_dismiss_and_spot_check_file_issue_e2e() {
     .await;
     assert_eq!(st, StatusCode::OK, "{spot_ok}");
     assert_eq!(spot_ok["issueError"], Value::Null);
-    assert_eq!(spot_ok["item"]["item"]["spotCheck"]["issue"]["number"], 402);
+    assert_eq!(spot_ok["item"]["spotCheck"]["issue"]["number"], 402);
     assert_eq!(
-        spot_ok["item"]["item"]["spotCheck"]["issue"]["url"],
+        spot_ok["item"]["spotCheck"]["issue"]["url"],
         "https://github.com/acme/demo/issues/402"
     );
 
