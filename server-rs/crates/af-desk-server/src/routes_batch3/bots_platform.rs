@@ -1827,46 +1827,10 @@ fn agy_ro_conflict(err: &crate::providers::ProviderError) -> af_desk_db::DbError
 fn ensure_room_provider_support(
     db: &af_desk_db::DeskDb,
     room: &Value,
-    target: Option<(&str, bool)>,
-    is_deep_drill: bool,
     room_id: Option<&str>,
-    grant: af_protocol::policy::ElevationGrant,
+    opening: crate::room_runner::RoomOpening<'_>,
 ) -> Result<(), af_desk_db::DbError> {
-    let members = room
-        .get("memberBotIds")
-        .or_else(|| room.get("members"))
-        .and_then(Value::as_array);
-    let (check_id, check_targeted_single) = if let Some((bot_id, targeted)) = target {
-        (Some(bot_id), targeted)
-    } else {
-        let first = members.and_then(|arr| {
-            if arr.len() == 1 {
-                arr[0]
-                    .as_str()
-                    .or_else(|| arr[0].get("botId").and_then(Value::as_str))
-            } else {
-                None
-            }
-        });
-        (first, false)
-    };
-    if let Some(target_id) = check_id
-        && let Some(err) = crate::room_runner::room_target_rejection(
-            db,
-            room_id,
-            target_id,
-            check_targeted_single,
-            is_deep_drill,
-            grant,
-        )?
-    {
-        return Err(agy_ro_conflict(&err));
-    }
-    if room.get("mode").and_then(Value::as_str) == Some("coordinator")
-        && let Some(coord_id) = room.get("coordinatorBotId").and_then(Value::as_str)
-        && let Some(err) =
-            crate::room_runner::room_target_rejection(db, room_id, coord_id, false, true, grant)?
-    {
+    if let Some(err) = crate::room_runner::room_opening_rejection(db, room, room_id, opening)? {
         return Err(agy_ro_conflict(&err));
     }
     Ok(())
@@ -2394,9 +2358,13 @@ async fn handle_rooms_route(
                             db,
                             &body,
                             None,
-                            create_deep_drill,
-                            None,
-                            grant,
+                            crate::room_runner::RoomOpening {
+                                reply: &RoomReplyTarget::Auto,
+                                explicit: None,
+                                content: body["starterPrompt"].as_str().unwrap_or_default().trim(),
+                                deep_drill: create_deep_drill,
+                                grant,
+                            },
                         )?;
                     }
                     db.create_or_upsert_p4_room(&body)
@@ -2655,24 +2623,28 @@ async fn handle_rooms_route(
                 .unwrap_or(false);
             let rid_for_db = room_id.clone();
             let explicit_for_check = explicit_target.clone();
-            let reply_bot_id = match &reply_target {
-                RoomReplyTarget::Bot(id) => Some(id.clone()),
-                RoomReplyTarget::Auto | RoomReplyTarget::All => None,
-            };
+            let reply_for_check = reply_target.clone();
             let room_msg_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
                 if should_spawn {
                     let room = db.get_p4_room(&rid_for_db)?;
+                    let content = ["content", "body", "bodyText", "text"]
+                        .iter()
+                        .find_map(|key| body.get(key))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim();
                     ensure_room_provider_support(
                         db,
                         &room,
-                        reply_bot_id
-                            .as_deref()
-                            .map(|id| (id, true))
-                            .or(explicit_for_check.as_deref().map(|id| (id, false))),
-                        room_deep_drill,
                         Some(&rid_for_db),
-                        room_msg_grant,
+                        crate::room_runner::RoomOpening {
+                            reply: &reply_for_check,
+                            explicit: explicit_for_check.as_deref(),
+                            content,
+                            deep_drill: room_deep_drill,
+                            grant: room_msg_grant,
+                        },
                     )?;
                 }
                 let flags =
@@ -2795,15 +2767,31 @@ async fn handle_rooms_route(
                 });
                 if has_registered_bot {
                     let room_val = db.get_p4_room(&rid_check)?;
+                    let last_user = snap
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|m| m["senderRole"].as_str() == Some("user"));
+                    let content = last_user
+                        .and_then(|m| m["content"].as_str())
+                        .unwrap_or("Continue the group room discussion.")
+                        .to_owned();
+                    let message_id = last_user
+                        .and_then(|m| m["messageId"].as_str())
+                        .map(str::to_owned);
                     ensure_room_provider_support(
                         db,
                         &room_val,
-                        explicit_for_adv.as_deref().map(|id| (id, false)),
-                        false,
                         Some(&rid_check),
-                        grant,
+                        crate::room_runner::RoomOpening {
+                            reply: &RoomReplyTarget::Auto,
+                            explicit: explicit_for_adv.as_deref(),
+                            content: &content,
+                            deep_drill: false,
+                            grant,
+                        },
                     )?;
-                    Ok(Some((snap, room_val)))
+                    Ok(Some((snap.active_chain_id, room_val, content, message_id)))
                 } else {
                     Ok(None)
                 }
@@ -2811,25 +2799,14 @@ async fn handle_rooms_route(
             .await;
 
             match check {
-                Ok(Some((snap, room_val))) => {
-                    let last_user = snap
-                        .messages
-                        .iter()
-                        .rev()
-                        .find(|m| m["senderRole"].as_str() == Some("user"));
-                    let last_user_content = last_user
-                        .and_then(|m| m["content"].as_str())
-                        .unwrap_or("Continue the group room discussion.")
-                        .to_string();
+                Ok(Some((chain_id, room_val, trigger_content, trigger_message_id))) => {
                     spawn_room_run(
                         room_runner_runtime(ctx),
                         RoomRunRequest {
                             room_id,
-                            chain_id: snap.active_chain_id,
-                            trigger_message_id: last_user
-                                .and_then(|m| m["messageId"].as_str())
-                                .map(str::to_owned),
-                            trigger_content: last_user_content,
+                            chain_id,
+                            trigger_message_id,
+                            trigger_content,
                             explicit_target_bot_id: explicit_target,
                             reply_target: RoomReplyTarget::Auto,
                             deep_drill: false,

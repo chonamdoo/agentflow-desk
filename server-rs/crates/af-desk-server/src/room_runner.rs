@@ -1610,39 +1610,154 @@ fn effective_room_turn(
     }
 }
 
-pub(crate) fn room_target_rejection(
+pub(crate) struct RoomOpening<'a> {
+    pub reply: &'a RoomReplyTarget,
+    pub explicit: Option<&'a str>,
+    pub content: &'a str,
+    pub deep_drill: bool,
+    pub grant: af_protocol::policy::ElevationGrant,
+}
+
+pub(crate) fn room_opening_rejection(
+    db: &DeskDb,
+    room: &Value,
+    room_id: Option<&str>,
+    opening: RoomOpening<'_>,
+) -> Result<Option<crate::providers::ProviderError>, DbError> {
+    let members = room
+        .get("memberBotIds")
+        .or_else(|| room.get("botIds"))
+        .or_else(|| room.get("members"));
+    let mut bots = Vec::new();
+    for item in members.and_then(Value::as_array).into_iter().flatten() {
+        let Some(id) = item
+            .as_str()
+            .or_else(|| item["botId"].as_str())
+            .map(str::trim)
+        else {
+            continue;
+        };
+        let bot = match db.get_bot(id) {
+            Ok(bot) if bot["botId"] == id => bot,
+            Ok(_) | Err(DbError::NotFound { .. }) => {
+                return Err(DbError::InvalidInput {
+                    code: "room_member_not_found",
+                    message: format!("Unresolved room member {id}"),
+                });
+            }
+            Err(err) => return Err(err),
+        };
+        if bot["state"] == "active" && db.ensure_bot_exec_host_local_ready(id).is_ok() {
+            bots.push(bot);
+        }
+    }
+    let mode = room["mode"].as_str().unwrap_or("coordinator");
+    let ids: Vec<_> = bots.iter().filter_map(|b| b["botId"].as_str()).collect();
+    let targets = match opening.reply {
+        RoomReplyTarget::Bot(id) => vec![id.as_str()],
+        RoomReplyTarget::All => ids.clone(),
+        RoomReplyTarget::Auto => {
+            let (mentions, _) = resolve_room_mentioned_bots(opening.content, &bots);
+            mentions
+                .into_iter()
+                .filter_map(|b| b["botId"].as_str())
+                .collect()
+        }
+    };
+    let single = targets.len() == 1 && !matches!(opening.reply, RoomReplyTarget::All);
+    let targets = if targets.is_empty() {
+        let cursor = if matches!(
+            room["state"].as_str(),
+            Some("HALTED_LOOP" | "HALTED_BUDGET" | "COMPLETED")
+        ) {
+            0
+        } else {
+            room["standupNextIndex"].as_u64().unwrap_or(0) as usize
+        };
+        let initial = initial_speaker(
+            mode,
+            cursor,
+            room["coordinatorBotId"].as_str().map(str::trim),
+            room["turnOwner"].as_str(),
+            &ids,
+            opening.explicit,
+        );
+        let Some(first) = initial else {
+            return Ok(None);
+        };
+        if mode == "standup" {
+            let start = ids.iter().position(|id| *id == first).unwrap_or(0);
+            ids[start..].to_vec()
+        } else {
+            vec![first]
+        }
+    } else {
+        targets
+    };
+    let settings = db
+        .data_dir()
+        .map(af_desk_db::read_settings_json)
+        .unwrap_or_default();
+    if opening.deep_drill
+        && !opening.content.trim().is_empty()
+        && let Some(entry) = select_room_deep_drill_entry_bot(&bots, targets[0])
+        && let Some(err) = room_target_rejection(
+            db,
+            room_id,
+            entry,
+            &settings,
+            BotTurnContext::DeepDrillPass1,
+            opening.grant,
+        )?
+    {
+        return Ok(Some(err));
+    }
+    for id in targets {
+        let Some(bot) = bots.iter().find(|bot| bot["botId"] == id) else {
+            continue;
+        };
+        let context = if !opening.deep_drill && is_deep_drill_bot(bot) {
+            BotTurnContext::DeepDrillPass1
+        } else {
+            BotTurnContext::Room {
+                targeted_single: single,
+                is_deep_drill: false,
+            }
+        };
+        if let Some(err) =
+            room_target_rejection(db, room_id, bot, &settings, context, opening.grant)?
+        {
+            return Ok(Some(err));
+        }
+    }
+    Ok(None)
+}
+
+fn room_target_rejection(
     db: &DeskDb,
     room_id: Option<&str>,
-    bot_id: &str,
-    targeted_single: bool,
-    deep_drill: bool,
+    bot: &Value,
+    settings: &Value,
+    context: BotTurnContext,
     grant: af_protocol::policy::ElevationGrant,
 ) -> Result<Option<crate::providers::ProviderError>, DbError> {
-    let bot = db.get_bot(bot_id)?;
+    let bot_id = bot["botId"].as_str().expect("verified member id");
     let (provider_id, model, _) = resolve_bot_provider(db, bot_id)?;
     let provider =
         SupportedProvider::from_id(&provider_id).map_err(|err| DbError::InvalidInput {
             code: "unknown_provider",
             message: err.to_string(),
         })?;
-    let context = BotTurnContext::Room {
-        targeted_single,
-        is_deep_drill: deep_drill || is_deep_drill_bot(&bot),
-    };
-    let settings = db
-        .data_dir()
-        .map(af_desk_db::read_settings_json)
-        .unwrap_or_default();
     let RoomTurnPolicy { turn, .. } = effective_room_turn(
         db,
-        &settings,
+        settings,
         bot_id,
         provider,
         model.as_deref(),
         grant,
         crate::providers::BotTurnPermissionInput {
-            profile: tool_profile_for_bot(&bot),
-            write_mode: BotWriteMode::from_bot(&bot),
+            profile: tool_profile_for_bot(bot),
+            write_mode: BotWriteMode::from_bot(bot),
             context,
             cwd_kind: crate::bot_chat_runner::precheck_cwd_kind(db, bot_id, context, room_id)?,
         },
@@ -2778,32 +2893,39 @@ fn pick_initial_bot(
     active_members: &[String],
     req: &RoomRunRequest,
 ) -> Option<String> {
-    if let Some(explicit) = req.explicit_target_bot_id.as_deref()
-        && active_members.iter().any(|id| id == explicit)
-    {
-        return Some(explicit.to_string());
+    initial_speaker(
+        &snapshot.mode,
+        usize::try_from(snapshot.standup_next_index).unwrap_or(0),
+        snapshot.coordinator_bot_id.as_deref(),
+        snapshot.turn_owner.as_deref(),
+        active_members,
+        req.explicit_target_bot_id.as_deref(),
+    )
+    .map(str::to_owned)
+}
+
+fn initial_speaker<'a, T: AsRef<str>>(
+    mode: &str,
+    cursor: usize,
+    coordinator: Option<&str>,
+    owner: Option<&str>,
+    members: &'a [T],
+    explicit: Option<&str>,
+) -> Option<&'a str> {
+    let member = |id: &str| members.iter().map(AsRef::as_ref).find(|item| *item == id);
+    if let Some(target) = explicit.and_then(member) {
+        return Some(target);
     }
-    if snapshot.mode == "standup" {
-        let idx = usize::try_from(snapshot.standup_next_index).unwrap_or(0);
-        return active_members
-            .get(idx)
-            .or_else(|| active_members.first())
-            .cloned();
+    match mode {
+        "standup" => members
+            .get(cursor)
+            .or_else(|| members.first())
+            .map(AsRef::as_ref),
+        "coordinator" if coordinator.is_some() => coordinator.and_then(member),
+        _ => owner
+            .and_then(member)
+            .or_else(|| members.first().map(AsRef::as_ref)),
     }
-    if snapshot.mode == "coordinator"
-        && let Some(coord) = snapshot.coordinator_bot_id.as_deref()
-    {
-        return active_members
-            .iter()
-            .find(|id| id.as_str() == coord)
-            .cloned();
-    }
-    if let Some(owner) = snapshot.turn_owner.as_deref()
-        && active_members.iter().any(|id| id == owner)
-    {
-        return Some(owner.to_string());
-    }
-    active_members.first().cloned()
 }
 
 struct ChainPassGuard {

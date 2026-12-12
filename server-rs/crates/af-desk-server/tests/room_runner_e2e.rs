@@ -108,7 +108,8 @@ impl Fixture {
             {"provider":"codex","account":"default","model":"codex-test-model"},
             {"provider":"claude","account":"default","model":"claude-sonnet-5-5"},
             {"provider":"codex","account":"default","model":"gpt-6.2"},
-            {"provider":"agy","account":"default","model":"gemini-4-neon"}
+            {"provider":"agy","account":"default","model":"gemini-4-neon"},
+            {"provider":"agy","account":"default","model":"gemini-4-neon-high"}
         ]);
         let (status, response) = fixture
             .request(
@@ -518,7 +519,7 @@ else
             *'"method":"session/new"'*)
                 url=$(printf '%s' "$line" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
                 auth=$(printf '%s' "$line" | sed -n 's/.*"value":"\(Bearer [^"]*\)".*/\1/p')
-                printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-conv-$count\",\"modes\":{\"availableModes\":[{\"id\":\"default\"},{\"id\":\"plan\"}]}}}"
+                printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-conv-$count\",\"modes\":{\"availableModes\":[{\"id\":\"default\"},{\"id\":\"plan\"}]},\"configOptions\":[{\"id\":\"model\",\"options\":[{\"value\":\"gemini-4-neon\"}]},{\"id\":\"thought_level\",\"options\":[{\"value\":\"low\"},{\"value\":\"high\"}]}]}}"
                 ;;
             *'"method":"session/set_mode"'*)
                 printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"modeId\":\"plan\"}}"
@@ -526,6 +527,8 @@ else
             *'"method":"session/set_config_option"'*)
                 case "$line" in
                     *'"configId":"mode"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"configOptions\":[{\"id\":\"mode\",\"currentValue\":\"plan\"}]}}" ;;
+                    *'"configId":"thought_level"'*'"value":"high"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"configOptions\":[{\"id\":\"thought_level\",\"currentValue\":\"high\"}]}}" ;;
+                    *'"configId":"model"'*'"value":"gemini-4-neon"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"gemini-4-neon\"}]}}" ;;
                     *) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
                 esac
                 ;;
@@ -1880,6 +1883,188 @@ async fn room_bot_on_agy_executes_via_acp_stdio_without_print_flags() {
         vec!["acp", "--stdio", "--process-per-session", "--sandbox"]
     );
     assert!(!args.iter().any(|arg| *arg == "-p" || *arg == "--print"));
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn room_mixed_providers_keep_exact_speaker_model_and_previous_reply_across_restarts() {
+    for mode in ["workspace_write", "read_only"] {
+        let mut fixture = Fixture::start().await;
+        let participants = [
+            ("writer", "claude", "claude-sonnet-5-5"),
+            ("publisher", "agy", "gemini-4-neon-high"),
+            ("editor", "codex", "gpt-6.2"),
+        ];
+        for (bot, provider, model) in participants {
+            let (status, body) = fixture
+                .request(
+                    Method::POST,
+                    "/api/bots",
+                    json!({
+                        "botId":bot, "slug":bot, "displayName":bot, "role":"assistant",
+                        "agentHarness":provider, "model":model, "writeMode":mode
+                    }),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+        }
+        let room =
+            json!({"roomId":"mixed", "mode":"pipeline", "botIds":["writer","publisher","editor"]});
+        let (status, mut previous) = fixture.request(Method::POST, "/api/rooms", room).await;
+        assert_eq!(status, StatusCode::CREATED, "{previous}");
+        let mut calls = 0;
+        let mut last_reply = None::<String>;
+        for (step, index) in [0, 1, 2, 1, 0].into_iter().enumerate() {
+            let (bot, provider, model) = participants[index];
+            let input = format!("C59_STEP_{}", step + 1);
+            let (status, sent) = fixture.request(Method::POST, "/api/rooms/mixed/messages", json!({
+                "content":input, "turnSeq":previous["turnSeq"], "replyTarget":{"mode":"bot","botId":bot}
+            })).await;
+            if mode == "read_only" && provider == "agy" {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{sent}");
+                assert_eq!(sent["error"]["capability"], "providers.agy_read_only");
+                let (status, current) = fixture
+                    .request(Method::GET, "/api/rooms/mixed", Value::Null)
+                    .await;
+                assert_eq!(status, StatusCode::OK);
+                for field in ["state", "turnSeq", "activeChainId", "messages"] {
+                    assert_eq!(current[field], previous[field], "{field}");
+                }
+            } else {
+                assert_eq!(status, StatusCode::OK, "{sent}");
+                calls += 1;
+                previous = fixture.wait_for_room_state("mixed", "COMPLETED").await;
+                let messages = previous["messages"].as_array().unwrap();
+                assert_eq!(messages.len(), calls as usize * 2);
+                assert_eq!(messages[messages.len() - 2]["content"], input);
+                let reply = messages.last().unwrap();
+                assert_eq!(reply["senderBotId"], bot);
+                assert_eq!(reply["provider"], provider);
+                assert_eq!(reply["model"], model);
+                assert_eq!(fixture.invocation(calls, "provider"), provider);
+                let prompt = fixture.invocation(calls, "prompt");
+                assert!(prompt.contains(&input));
+                if let Some(prior) = &last_reply {
+                    assert!(
+                        prompt.contains(prior),
+                        "missing previous response on step {step}"
+                    );
+                }
+                if provider == "agy" {
+                    let rpc = fixture.invocation(calls, "rpc");
+                    let options: Vec<Value> = rpc
+                        .lines()
+                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                        .filter(|req| req["method"] == "session/set_config_option")
+                        .collect();
+                    for (key, value) in [("model", "gemini-4-neon"), ("thought_level", "high")] {
+                        assert!(
+                            options.iter().any(|req| req["params"]["configId"] == key
+                                && req["params"]["value"] == value),
+                            "{key}"
+                        );
+                    }
+                } else {
+                    assert!(
+                        fixture
+                            .invocation(calls, "argv")
+                            .lines()
+                            .any(|arg| arg == model)
+                    );
+                }
+                let result = reply["content"].as_str().unwrap();
+                assert!(
+                    result.contains(&format!("_V{calls}")),
+                    "stale answer at {step}"
+                );
+                last_reply = Some(result.to_string());
+            }
+            assert_eq!(fixture.call_count(), calls);
+            if step == 1 || step == 4 {
+                fixture.server.shutdown().await;
+                fixture = Fixture::start_at(fixture.root).await;
+                let (status, restored) = fixture
+                    .request(Method::GET, "/api/rooms/mixed", Value::Null)
+                    .await;
+                assert_eq!(status, StatusCode::OK);
+                for field in ["state", "turnSeq", "activeChainId", "messages"] {
+                    assert_eq!(restored[field], previous[field], "{field}");
+                }
+                assert_eq!(fixture.call_count(), calls);
+            }
+        }
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn room_preflight_checks_selected_automatic_advance_and_drill_targets_before_writes() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (status, bot) = fixture.request(Method::POST, "/api/bots", json!({
+        "botId":"publisher", "slug":"publisher", "displayName":"Publisher",
+        "role":"assistant","agentHarness":"agy","model":"gemini-4-neon","writeMode":"workspace_write"
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{bot}");
+    let mut room = json!({"roomId":"preflight","mode":"coordinator","coordinatorBotId":"publisher","botIds":["bot-b","publisher"]});
+    room["starterPrompt"] = json!("start");
+    let (status, error) = fixture
+        .request(Method::POST, "/api/rooms", room.clone())
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
+    assert_eq!(
+        fixture
+            .request(Method::GET, "/api/rooms/preflight", Value::Null)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    room.as_object_mut().unwrap().remove("starterPrompt");
+    let (status, created) = fixture.request(Method::POST, "/api/rooms", room).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    for (action, body) in [
+        ("advance", json!({})),
+        ("messages", json!({"content":"auto"})),
+        (
+            "messages",
+            json!({"content":"all", "replyTarget":{"mode":"all"}}),
+        ),
+        ("messages", json!({"text":"@bot-claude @publisher compare"})),
+        (
+            "messages",
+            json!({"content":"drill","deepDrill":true,"replyTarget":{"mode":"bot","botId":"publisher"}}),
+        ),
+    ] {
+        let (status, error) = fixture
+            .request(
+                Method::POST,
+                &format!("/api/rooms/preflight/{action}"),
+                body,
+            )
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{action} {error}");
+        assert_eq!(error["error"]["capability"], "providers.agy_read_only");
+        let (_, current) = fixture
+            .request(Method::GET, "/api/rooms/preflight", Value::Null)
+            .await;
+        for field in ["state", "turnSeq", "activeChainId", "messages"] {
+            assert_eq!(current[field], created[field], "{field}");
+        }
+        assert_eq!(fixture.call_count(), 0);
+    }
+    let (status, sent) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms/preflight/messages",
+            json!({
+                "content":"@publisher skip", "replyTarget":{"mode":"bot","botId":"bot-b"}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let completed = fixture.wait_for_room_state("preflight", "COMPLETED").await;
+    assert_eq!(completed["messages"][1]["senderBotId"], "bot-b");
+    assert_eq!(fixture.call_count(), 1);
     fixture.finish().await;
 }
 
