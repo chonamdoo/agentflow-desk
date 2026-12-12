@@ -738,6 +738,32 @@ async fn tailscale_mobile_bot_chat_contract_sse_and_ws_e2e() {
         "legacy GET /messages must scope exclusively to the resolved conversation"
     );
 
-    let _ = ws.close(None).await;
+    let (status, revoked) = send_json(
+        fx.ingress_port,
+        "DELETE",
+        "/api/mobile/devices/current",
+        Some(TS_HOST),
+        Some(&fx.cds_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(revoked["revoked"], true);
+    tokio::time::timeout(TIMEOUT, async {
+        while let Some(frame) = sse_body.frame().await {
+            frame.expect("SSE closed with a transport error");
+        }
+    })
+    .await
+    .expect("revoked SSE stream still open");
+    tokio::time::timeout(TIMEOUT, async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if frame.is_close() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("revoked WS still open");
     fx.finish().await;
 }

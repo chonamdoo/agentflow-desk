@@ -4,14 +4,18 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::providers::SupportedProvider;
 use af_desk_server::routes_batch2::pair_verification_code;
 use af_desk_server::server::{RunningServer, spawn_server};
+use af_journey_runner::sandbox::{
+    OutOfProcessSandbox, RunnerPaths, SANDBOX_TOKEN, SandboxLaunchConfig,
+};
 use futures_util::{SinkExt, StreamExt};
-use http::StatusCode;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
+use http::{Method, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
@@ -20,6 +24,11 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use url::Url;
+
+#[path = "common/fake_provider.rs"]
+pub mod fake_provider;
+
+type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
 const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -112,13 +121,7 @@ async fn send_http(
     (status, parsed)
 }
 
-async fn connect_ws(
-    url: &str,
-    bearer: Option<&str>,
-) -> Result<
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
-    StatusCode,
-> {
+async fn connect_ws(url: &str, bearer: Option<&str>) -> Result<Socket, StatusCode> {
     let mut req = url.into_client_request().expect("ws client request");
     if let Some(tok) = bearer {
         req.headers_mut().insert(
@@ -130,6 +133,201 @@ async fn connect_ws(
         Ok((ws, _)) => Ok(ws),
         Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => Err(resp.status()),
         Err(err) => panic!("unexpected ws error: {err}"),
+    }
+}
+
+async fn read_frame(ws: &mut Socket) -> Value {
+    let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("missing frame")
+        .expect("socket closed")
+        .expect("websocket frame");
+    serde_json::from_slice(&frame.into_data()).expect("json frame")
+}
+
+async fn assert_revoked(ws: &mut Socket) {
+    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
+
+    let next = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("revoked socket still open");
+    match next {
+        None | Some(Ok(Message::Close(_)) | Err(Error::ConnectionClosed)) => {}
+        Some(Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake))) => {}
+        Some(Err(Error::Io(err))) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+        Some(Err(err)) => panic!("unexpected websocket error: {err}"),
+        Some(Ok(_)) => panic!("revoked socket received data"),
+    }
+}
+
+async fn expect_pong(ws: &mut Socket) {
+    ws.send(Message::text(r#"{"type":"ping","id":"probe"}"#))
+        .await
+        .expect("send ping");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = read_frame(ws).await;
+            if frame["type"] == "pong" {
+                assert_eq!(frame["id"], "probe");
+                return;
+            }
+        }
+    })
+    .await
+    .expect("missing pong");
+}
+
+async fn ticket_url(srv: &OutOfProcessSandbox, token: &str) -> String {
+    let (status, response) = srv
+        .request_with_token(Method::POST, "/api/auth/ws-ticket", token, None)
+        .await
+        .expect("request ticket");
+    assert_eq!(status, StatusCode::OK);
+    let ticket = response["ticket"].as_str().expect("ws ticket");
+    format!("ws://127.0.0.1:{}/ws?ticket={ticket}", srv.port)
+}
+
+async fn expect_turn(ws: &mut Socket, sid: &str) -> [i64; 2] {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut seq = [0, 0];
+        loop {
+            let frame = read_frame(ws).await;
+            for event in frame["events"].as_array().into_iter().flatten() {
+                if event["type"] != "agent.item.completed" || event["payload"]["sessionId"] != sid {
+                    continue;
+                }
+                let item = &event["payload"]["item"];
+                let n = event["seq"].as_i64().expect("item sequence");
+                if item["kind"] == "user_message" && item["input"]["text"] == "after revoke" {
+                    seq[0] = n;
+                }
+                if item["kind"] == "assistant_message" && item["text"] == "conformance ok" {
+                    seq[1] = n;
+                    assert!(seq[0] > 0 && seq[0] < seq[1]);
+                    return seq;
+                }
+            }
+        }
+    })
+    .await
+    .expect("missing user or assistant item")
+}
+
+async fn revoke_subscriptions(provider: SupportedProvider) {
+    let srv = OutOfProcessSandbox::start(SandboxLaunchConfig {
+        label: format!("revoke-{}", provider.id()),
+        paths: RunnerPaths {
+            server_bin: env!("CARGO_BIN_EXE_af-desk-server").into(),
+            migrations_dir: migrations_dir(),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await
+    .expect("isolated server");
+    fake_provider::build_universal_fake_cli(
+        &srv.path("bin").join(provider.descriptor().binary_name),
+        &fake_provider::FakeCliSpec::default(),
+    );
+    let old = srv
+        .provision_mobile_token("mobile:standard")
+        .await
+        .expect("pair device");
+    let other = srv
+        .provision_mobile_token("mobile:readonly")
+        .await
+        .expect("pair observer");
+    let url = format!("ws://127.0.0.1:{}/ws", srv.port);
+    let mut direct = connect_ws(&url, Some(&old)).await.expect("direct");
+    let mut ticket = connect_ws(&ticket_url(&srv, &old).await, None)
+        .await
+        .expect("ticket");
+    let unused = ticket_url(&srv, &old).await;
+    let mut observer = connect_ws(&url, Some(&other)).await.expect("observer");
+    let mut owner = connect_ws(&url, Some(SANDBOX_TOKEN)).await.expect("owner");
+    for socket in [&mut direct, &mut ticket, &mut observer, &mut owner] {
+        assert_eq!(read_frame(socket).await["type"], "hello");
+        expect_pong(socket).await;
+    }
+
+    let (status, revoked) = srv
+        .request_with_token(Method::DELETE, "/api/mobile/devices/current", &old, None)
+        .await
+        .expect("revoke");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(revoked["revoked"], true);
+    let (status, session) = srv
+        .request(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": provider.id(), "cwd": srv.path("repos/main"), "text": "after revoke"
+            })),
+        )
+        .await
+        .expect("owner send");
+    assert_eq!(status, StatusCode::CREATED);
+    let sid = session["sessionId"].as_str().expect("session");
+    let seq = expect_turn(&mut owner, sid).await;
+    assert_eq!(expect_turn(&mut observer, sid).await, seq);
+
+    let replay = Message::text(json!({"type":"subscribe","fromSeq":0}).to_string());
+    assert_revoked(&mut direct).await;
+    let _ = ticket.send(replay.clone()).await;
+    assert_revoked(&mut ticket).await;
+    for (token, expected) in [
+        (&old, StatusCode::UNAUTHORIZED),
+        (&other, StatusCode::FORBIDDEN),
+    ] {
+        let (status, _) = srv
+            .request_with_token(
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                token,
+                Some(json!({"text":"denied"})),
+            )
+            .await
+            .expect("denied write");
+        assert_eq!(status, expected);
+    }
+    let snap = srv.wait_for_session_terminal(sid).await.expect("snapshot");
+    assert_eq!(snap["turns"].as_array().expect("turns").len(), 1);
+    assert_eq!(snap["items"].as_array().expect("items").len(), 2);
+    assert_eq!(snap["items"][0]["item"]["input"]["text"], "after revoke");
+    assert_eq!(snap["items"][1]["item"]["text"], "conformance ok");
+    let fresh = srv
+        .provision_mobile_token("mobile:standard")
+        .await
+        .expect("pair again");
+    let mut restored = connect_ws(&url, Some(&fresh)).await.expect("new session");
+    assert_eq!(read_frame(&mut restored).await["type"], "hello");
+    restored.send(replay).await.expect("replay");
+    assert_eq!(expect_turn(&mut restored, sid).await, seq);
+    assert_eq!(
+        connect_ws(&url, Some(&old)).await.err(),
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    assert_eq!(
+        connect_ws(&unused, None).await.err(),
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    expect_pong(&mut observer).await;
+    expect_pong(&mut restored).await;
+    let (status, _) = srv
+        .request(Method::DELETE, "/api/network/devices", None)
+        .await
+        .expect("revoke all");
+    assert_eq!(status, StatusCode::OK);
+    assert_revoked(&mut observer).await;
+    assert_revoked(&mut restored).await;
+    expect_pong(&mut owner).await;
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn revoked_subscriptions_stop_live_and_replay() {
+    for provider in SupportedProvider::ALL {
+        revoke_subscriptions(provider).await;
     }
 }
 
@@ -553,7 +751,6 @@ async fn mobile_pair_e2e_flow_and_revocation() {
         serde_json::from_str(pong_msg.to_text().expect("pong text")).expect("pong json");
     assert_eq!(pong_json["type"], "pong");
     assert_eq!(pong_json["id"], "pair-ws-1");
-    let _ = ws.close(None).await;
 
     let mut ws_direct = connect_ws(&format!("ws://127.0.0.1:{port}/ws"), Some(&session_token))
         .await
@@ -566,7 +763,6 @@ async fn mobile_pair_e2e_flow_and_revocation() {
     let direct_json: Value =
         serde_json::from_str(direct_hello.to_text().expect("text")).expect("json");
     assert_eq!(direct_json["type"], "hello");
-    let _ = ws_direct.close(None).await;
 
     let (st, del_resp) = send_http(
         port,
@@ -580,6 +776,8 @@ async fn mobile_pair_e2e_flow_and_revocation() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(del_resp["ok"], true);
     assert_eq!(del_resp["revoked"], true);
+    assert_revoked(&mut ws).await;
+    assert_revoked(&mut ws_direct).await;
 
     let (st, post_revoke_snap) = send_http(
         port,
@@ -837,6 +1035,16 @@ async fn mobile_pair_e2e_flow_and_revocation() {
     assert_eq!(st, StatusCode::OK);
     assert!(snap_after_restart.get("seq").is_some());
 
+    let restarted_url = format!("ws://127.0.0.1:{restarted_port}/ws");
+    assert_eq!(
+        connect_ws(&restarted_url, Some(&session_token)).await.err(),
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    let mut resumed = connect_ws(&restarted_url, Some(&token_2))
+        .await
+        .expect("restored session");
+    assert_eq!(read_frame(&mut resumed).await["type"], "hello");
+
     let (st, clear_all) = send_http(
         restarted_port,
         "DELETE",
@@ -848,6 +1056,7 @@ async fn mobile_pair_e2e_flow_and_revocation() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(clear_all["ok"], true);
+    assert_revoked(&mut resumed).await;
 
     let (st, after_clear_all) = send_http(
         restarted_port,

@@ -276,7 +276,23 @@ pub async fn handle(
         ));
     }
     if path == "/auth/ws-ticket" && *method == Method::POST {
-        let ticket = ctx.state.issue_ws_ticket();
+        let ticket = if ctx.actor.starts_with("mobile:") {
+            let Some(ticket) = ctx
+                .bearer_token
+                .and_then(|token| ctx.state.issue_mobile_ws_ticket(token))
+            else {
+                return Some(json_error_opts(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "Mobile session required.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            };
+            ticket
+        } else {
+            ctx.state.issue_ws_ticket()
+        };
         let expires_at = (Utc::now() + chrono::Duration::seconds(60))
             .to_rfc3339_opts(SecondsFormat::Millis, true);
         return Some(json_response_opts(

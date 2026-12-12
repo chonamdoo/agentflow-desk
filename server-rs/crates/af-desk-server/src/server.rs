@@ -12,12 +12,13 @@ use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
 use bytes::{Buf, Bytes};
+use futures_util::{FutureExt, StreamExt};
 use http::header::{
     AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN, SET_COOKIE,
     TRANSFER_ENCODING,
 };
 use http::{HeaderValue, Method, Request, Response, StatusCode, Version};
-use http_body_util::Full;
+use http_body_util::{BodyStream, Full, StreamBody};
 use hyper::body::{Body, Incoming};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, WriteHalf};
@@ -2898,6 +2899,22 @@ fn dispatch_service_request(
     })
 }
 
+fn bearer_token(parts: &http::request::Parts) -> Option<&str> {
+    parts
+        .headers
+        .get(AUTHORIZATION)
+        .and_then(|val| val.to_str().ok())
+        .and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ") {
+                Some(trimmed[7..].trim())
+            } else {
+                None
+            }
+        })
+        .filter(|s| !s.is_empty())
+}
+
 async fn handle_http_request(
     mut req: Request<Incoming>,
     req_id: u64,
@@ -2938,7 +2955,14 @@ async fn handle_http_request(
     }
 
     let ingress_mode = ctx.ingress_mode;
-    let ticket_check = |ticket: &str| state.batch2_state.take_ws_ticket(ticket);
+    let ticket_subscription = std::sync::OnceLock::new();
+    let ticket_check = |ticket: &str| {
+        state.batch2_state.take_ws_ticket(ticket)
+            || state
+                .batch2_state
+                .take_mobile_ws_ticket(ticket)
+                .is_some_and(|subscription| ticket_subscription.set(subscription).is_ok())
+    };
     let cds_check = |token: &str, host: &str| -> Option<String> {
         state.batch2_state.verify_cds_token_for_host(token, host)
     };
@@ -3268,6 +3292,20 @@ async fn handle_http_request(
             }
             return Ok(resp);
         }
+        let mobile_bearer = auth_parts.actor.starts_with("mobile:");
+        let mobile = if mobile_bearer {
+            bearer_token(&parts).and_then(|token| state.batch2_state.mobile_subscription(token))
+        } else {
+            ticket_subscription.into_inner()
+        };
+        if (mobile_bearer && mobile.is_none())
+            || mobile.as_ref().is_some_and(|session| !session.is_active())
+        {
+            return Ok(ws_rejected_response(
+                empty_status_response(StatusCode::UNAUTHORIZED),
+                is_head,
+            ));
+        }
         let pre_ws_watch = if let Some(attach_sess) = auth_parts.attach_session.as_ref() {
             let revoke_rx = state.ssh_attach.subscribe_revocations();
             if !state.ssh_attach.is_session_active(&attach_sess.session_id) {
@@ -3317,6 +3355,14 @@ async fn handle_http_request(
             })
         {
             if let Some(fut) = fut_opt {
+                let fut: NativeWsFuture = match mobile {
+                    Some(session) => Box::pin(async move {
+                        let guarded = session.guard(fut.into_stream());
+                        tokio::pin!(guarded);
+                        let _ = guarded.next().await;
+                    }),
+                    None => fut,
+                };
                 let _ = ctx.native_ws_tx.send((fut, pre_ws_watch));
                 return Ok(resp);
             }
@@ -3681,6 +3727,18 @@ async fn dispatch_authenticated(
                         ));
                     }
                     Batch4HttpOutcome::Streaming(resp) => {
+                        let resp = if actor.starts_with("mobile:") {
+                            let Some(session) = bearer_token(&parts)
+                                .and_then(|token| state.batch2_state.mobile_subscription(token))
+                            else {
+                                return Ok(empty_status_response(StatusCode::UNAUTHORIZED));
+                            };
+                            resp.map(|body| {
+                                BoxBody::new(StreamBody::new(session.guard(BodyStream::new(body))))
+                            })
+                        } else {
+                            resp
+                        };
                         return Ok(attach_cookie(resp, set_cookie));
                     }
                 }
@@ -3713,19 +3771,7 @@ async fn dispatch_authenticated(
             .and_then(|val| val.to_str().ok())
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let bearer_token = parts
-            .headers
-            .get(AUTHORIZATION)
-            .and_then(|val| val.to_str().ok())
-            .and_then(|raw| {
-                let trimmed = raw.trim();
-                if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ") {
-                    Some(trimmed[7..].trim())
-                } else {
-                    None
-                }
-            })
-            .filter(|s| !s.is_empty());
+        let bearer_token = bearer_token(&parts);
         let batch2_ctx = Batch2Context {
             db,
             state: &state.batch2_state,
