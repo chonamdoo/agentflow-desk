@@ -8,7 +8,13 @@ import com.agentflow.mobile.core.model.RoomCardRemoteSettledException
 import com.agentflow.mobile.core.model.RoomMessagesPage
 import com.agentflow.mobile.core.model.RoomOwnerCardStatus
 import com.agentflow.mobile.core.model.RoomReplyTarget
-import com.agentflow.mobile.core.model.RoomSendMode
+import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.domain.repository.PendingRoomDelivery
+import com.agentflow.mobile.domain.repository.RoomDeliveryContext
+import com.agentflow.mobile.domain.repository.RoomSubmission
+import com.agentflow.mobile.domain.repository.RoomThreadSnapshot
+import com.agentflow.mobile.domain.repository.SessionExpiry
+import java.util.UUID
 import com.agentflow.mobile.core.model.RoomSendResult
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
@@ -51,6 +57,9 @@ class RoomRepositoryImpl @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val api: AgentFlowApiService,
     private val realtimeRepository: DeskRealtimeRepository,
+    private val registry: ActiveHostRegistry,
+    private val outbox: RoomOutbox,
+    private val expiry: SessionExpiry,
 ) : RoomRepository {
 
     override suspend fun listRooms(): Result<List<RoomSummary>> = runCatching {
@@ -68,10 +77,31 @@ class RoomRepositoryImpl @Inject constructor(
         body.rooms.ifEmpty { body.items }.map(DeskMappers::mapRoom)
     }
 
-    override suspend fun getRoom(roomId: String): Result<RoomSummary> = runCatching {
-        requireConnectedHost()
-        val response = api.getRoom(roomId)
-        if (response.code() == 401) throw UnauthorizedSessionException()
+    override suspend fun getRoom(roomId: String): Result<RoomSummary> = openThread(roomId).map { it.room }
+
+    private fun endpoint() = (hostRepository.activeProfile.value ?: throw HostNotConnectedException()).let { host ->
+        val endpoint = registry.snapshot()?.takeIf { it.baseUrl == host.baseUrl } ?: throw HostNotConnectedException()
+        if (expiry.isExpired(host)) throw UnauthorizedSessionException()
+        host to endpoint
+    }
+
+    private fun key(context: RoomDeliveryContext): RoomDeliveryKey {
+        val (host, endpoint) = endpoint()
+        val key = RoomDeliveryKey(host, endpoint, context.roomId, context.scope)
+        if (key.context != context) throw HostNotConnectedException()
+        return key
+    }
+
+    override fun isCurrentDelivery(context: RoomDeliveryContext): Boolean = runCatching { key(context) }.isSuccess
+
+    override suspend fun openThread(roomId: String): Result<RoomThreadSnapshot> = runCatching {
+        val (host, endpoint) = endpoint()
+        val response = api.getRoom(roomId, endpoint.binding)
+        if (registry.snapshot() !== endpoint || hostRepository.activeProfile.value?.id != host.id) throw HostNotConnectedException()
+        if (response.code() == 401) {
+            expiry.expire(host)
+            throw UnauthorizedSessionException()
+        }
         val body = response.body()
         if (!response.isSuccessful || body == null) {
             val err = parseApiError(response.errorBody()?.string())
@@ -80,7 +110,14 @@ class RoomRepositoryImpl @Inject constructor(
                     ?: "그룹 대화를 불러오지 못했습니다 (HTTP ${response.code()})",
             )
         }
-        DeskMappers.decodeRoomPayload(body)
+        val room = DeskMappers.decodeRoomPayload(body)
+        require(room.roomId == roomId) { "다른 방의 응답입니다" }
+        val scope = ((body["roomSendScope"] ?: (body["room"] as? JsonObject)?.get("roomSendScope")) as? JsonPrimitive)
+            ?.content?.takeIf { it.length == 64 && !endpoint.bearerToken.isNullOrBlank() }
+        val key = scope?.let { RoomDeliveryKey(host, endpoint, roomId, it) }
+        val pending = key?.let { outbox.pending(it) }
+        if (registry.snapshot() !== endpoint || hostRepository.activeProfile.value?.id != host.id) throw HostNotConnectedException()
+        RoomThreadSnapshot(room, key?.context, pending)
     }
 
     override suspend fun listRoomMessagesPage(
@@ -177,49 +214,9 @@ class RoomRepositoryImpl @Inject constructor(
         DeskMappers.decodeRoomPayload(body)
     }
 
-    override suspend fun sendMessage(
-        roomId: String,
-        content: String,
-        turnSeq: Int?,
-    ): Result<RoomSendResult> = sendMessage(roomId, content, turnSeq, emptyList(), null, false)
-
-    override suspend fun sendMessage(
-        roomId: String,
-        content: String,
-        turnSeq: Int?,
-        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
-    ): Result<RoomSendResult> = sendMessage(roomId, content, turnSeq, attachments, null, false)
-
-    override suspend fun sendMessage(
-        roomId: String,
-        content: String,
-        turnSeq: Int?,
-        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
-        sendMode: RoomSendMode?,
-        resume: Boolean,
-    ): Result<RoomSendResult> = sendMessage(roomId, content, turnSeq, attachments, sendMode, resume, null)
-
-    override suspend fun sendMessage(
-        roomId: String,
-        content: String,
-        turnSeq: Int?,
-        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
-        sendMode: RoomSendMode?,
-        resume: Boolean,
-        deepDrill: Boolean?,
-    ): Result<RoomSendResult> = sendMessage(roomId, content, turnSeq, attachments, sendMode, resume, deepDrill, null)
-
-    override suspend fun sendMessage(
-        roomId: String,
-        content: String,
-        turnSeq: Int?,
-        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
-        sendMode: RoomSendMode?,
-        resume: Boolean,
-        deepDrill: Boolean?,
-        replyTarget: RoomReplyTarget?,
-    ): Result<RoomSendResult> = runCatching {
+    override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> = runCatching {
         requireMutableScope()
+        val (content, turnSeq, attachments, sendMode, resume, deepDrill, replyTarget) = submission
         val cleanContent = content.trim()
         require(cleanContent.isNotEmpty() || attachments.isNotEmpty() || resume) { "보낼 메시지를 입력하세요" }
         val uploadAttachments = attachments
@@ -231,28 +228,51 @@ class RoomRepositoryImpl @Inject constructor(
                     dataBase64 = it.dataBase64,
                 )
             }
-        val replyTargetDto = toReplyTargetDto(replyTarget)
-        val response = api.sendRoomMessage(
-            roomId = roomId,
-            request = SendRoomMessageRequestDto(
-                content = cleanContent,
-                turnSeq = turnSeq,
-                attachments = uploadAttachments,
-                sendMode = sendMode?.wire,
-                resume = if (resume) true else null,
-                deepDrill = deepDrill,
-                replyTarget = replyTargetDto,
-            ),
+        val request = SendRoomMessageRequestDto(
+            clientMessageId = UUID.randomUUID().toString(),
+            roomSendScope = context.scope,
+            content = cleanContent,
+            turnSeq = turnSeq,
+            attachments = uploadAttachments,
+            sendMode = sendMode?.wire,
+            resume = if (resume) true else null,
+            deepDrill = deepDrill,
+            replyTarget = toReplyTargetDto(replyTarget),
         )
-        if (response.code() == 401) throw UnauthorizedSessionException()
+        outbox.deliver(key(context), request, null) { post(context, it) }
+    }
+
+    override suspend fun retry(context: RoomDeliveryContext, pending: PendingRoomDelivery) = runCatching {
+        requireMutableScope()
+        outbox.deliver(key(context), null, pending) { post(context, it) }
+    }
+
+    override suspend fun discard(context: RoomDeliveryContext, pending: PendingRoomDelivery) = runCatching {
+        outbox.discard(key(context), pending)
+    }
+
+    private suspend fun post(context: RoomDeliveryContext, request: SendRoomMessageRequestDto): RoomSendResult {
+        val (host, endpoint) = endpoint()
+        if (!MobileScope.isMobileOwner(host.scope) ||
+            RoomDeliveryKey(host, endpoint, context.roomId, context.scope).context != context
+        ) throw RoomPostRefused("연결 또는 전송 권한이 변경되었습니다")
+        val response = api.sendRoomMessage(context.roomId, request, endpoint.binding)
+        if (response.code() == 401) {
+            if (registry.snapshot() === endpoint && hostRepository.activeProfile.value?.id == host.id) expiry.expire(host)
+            throw UnauthorizedSessionException()
+        }
         val body = response.body()
         if (!response.isSuccessful || body == null) {
             val err = parseApiError(response.errorBody()?.string())
-            throw IllegalStateException(
-                mapRoomError(response.code(), err?.code, err?.message, "그룹 메시지를 보내지 못했습니다"),
-            )
+            val message = mapRoomError(response.code(), err?.code, err?.message, "그룹 메시지를 보내지 못했습니다")
+            if (response.code() in 400..499 && response.code() !in setOf(408, 425, 429) &&
+                err?.code != null && err.code != "room_message_id_conflict"
+            ) throw RoomPostRefused(message)
+            throw IllegalStateException(message)
         }
-        DeskMappers.decodeRoomSendResult(body, roomId)
+        return DeskMappers.decodeRoomSendResult(body, context.roomId).also {
+            require(it.room == null || it.room?.roomId == context.roomId) { "다른 방의 응답입니다" }
+        }
     }
 
     override suspend fun stopRoom(

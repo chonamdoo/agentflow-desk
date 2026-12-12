@@ -110,6 +110,8 @@ import okhttp3.RequestBody
 import okhttp3.ResponseBody
 import okio.BufferedSink
 import retrofit2.Response
+import com.agentflow.mobile.core.network.interceptor.HostBinding
+import retrofit2.http.Tag
 import retrofit2.http.Body
 import retrofit2.http.DELETE
 import retrofit2.http.GET
@@ -221,6 +223,7 @@ interface AgentFlowApiService {
     @GET("/api/bots/rooms/{roomId}")
     suspend fun getRoom(
         @Path("roomId") roomId: String,
+        @Tag binding: HostBinding,
     ): Response<JsonObject>
 
     @GET("/api/bots/rooms/{roomId}/messages")
@@ -240,6 +243,7 @@ interface AgentFlowApiService {
     suspend fun sendRoomMessage(
         @Path("roomId") roomId: String,
         @Body request: SendRoomMessageRequestDto,
+        @Tag binding: HostBinding,
     ): Response<JsonObject>
 
     @POST("/api/bots/rooms/{roomId}/stop")

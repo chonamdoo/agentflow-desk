@@ -1,6 +1,12 @@
 package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
+import com.agentflow.mobile.core.network.interceptor.HostBinding
+import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
+import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import org.junit.rules.TemporaryFolder
 import com.agentflow.mobile.core.network.dto.AfActRequestDto
 import com.agentflow.mobile.core.network.dto.RoomMessagesPageResponseDto
 import com.agentflow.mobile.core.network.dto.RoomsResponseDto
@@ -129,14 +135,14 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun actOnRun(request: AfActRequestDto): Response<AfOperationResponseDto> = unused()
     override suspend fun getRooms(): Response<RoomsResponseDto> = unused()
     override suspend fun createRoom(request: CreateRoomRequestDto): Response<JsonObject> = unused()
-    override suspend fun getRoom(roomId: String): Response<JsonObject> = unused()
+    override suspend fun getRoom(roomId: String, binding: HostBinding): Response<JsonObject> = unused()
     override suspend fun getRoomMessagesPage(
         roomId: String,
         limit: Int,
         beforeSeq: String?,
     ): Response<RoomMessagesPageResponseDto> = unused()
     override suspend fun updateRoom(roomId: String, request: PatchRoomRequestDto): Response<JsonObject> = unused()
-    override suspend fun sendRoomMessage(roomId: String, request: SendRoomMessageRequestDto): Response<JsonObject> = unused()
+    override suspend fun sendRoomMessage(roomId: String, request: SendRoomMessageRequestDto, binding: HostBinding): Response<JsonObject> = unused()
     override suspend fun stopRoom(roomId: String, request: StopRoomRequestDto): Response<JsonObject> = unused()
     override suspend fun haltRoom(roomId: String, request: StopRoomRequestDto): Response<JsonObject> = unused()
     override suspend fun commitRoomCard(roomId: String, cardId: String, request: CommitRoomCardRequestDto): Response<JsonObject> = unused()
@@ -214,7 +220,16 @@ open class StubApiService : AgentFlowApiService {
     private fun <T> unused(): T = throw UnsupportedOperationException("endpoint not used by this test")
 }
 
-/** A connected host; `removed` collects the profile ids the code under test forgot. */
+internal suspend fun TemporaryFolder.roomRepository(
+    host: HostConnectionRepository,
+    api: AgentFlowApiService,
+    realtime: DeskRealtimeRepository,
+): RoomRepositoryImpl {
+    val registry = ActiveHostRegistry()
+    registry.update(host.activeProfile.value?.baseUrl, host.activeBearerToken())
+    return RoomRepositoryImpl(host, api, realtime, registry, RoomOutbox(root, NetworkModule.provideJson()), SessionExpiry())
+}
+
 class FakeHostRepository(val removed: MutableList<String> = mutableListOf()) : com.agentflow.mobile.domain.repository.HostConnectionRepository {
     private val profile = com.agentflow.mobile.core.model.HostProfile(
         id = "pair-desk",

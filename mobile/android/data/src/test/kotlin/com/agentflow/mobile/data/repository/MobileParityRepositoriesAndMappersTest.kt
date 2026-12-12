@@ -36,9 +36,14 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.agentflow.mobile.core.network.interceptor.HostBinding
+import com.agentflow.mobile.domain.repository.RoomSubmission
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
 import retrofit2.Response
 
 class MobileParityRepositoriesAndMappersTest {
+    @get:Rule val directory = TemporaryFolder()
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -157,11 +162,12 @@ class MobileParityRepositoriesAndMappersTest {
                 return Response.success(body)
             }
 
-            override suspend fun getRoom(roomId: String): Response<JsonObject> {
+            override suspend fun getRoom(roomId: String, binding: HostBinding): Response<JsonObject> {
                 val body = json.parseToJsonElement(
                     """
                     {
                       "roomId": "$roomId",
+                      "roomSendScope": "${"a".repeat(64)}",
                       "name": "리뷰 룸",
                       "mode": "coordinator",
                       "state": "COMPLETED",
@@ -192,7 +198,7 @@ class MobileParityRepositoriesAndMappersTest {
                 return Response.success(body)
             }
 
-            override suspend fun sendRoomMessage(roomId: String, request: SendRoomMessageRequestDto): Response<JsonObject> {
+            override suspend fun sendRoomMessage(roomId: String, request: SendRoomMessageRequestDto, binding: HostBinding): Response<JsonObject> {
                 sentReq = request
                 val body = json.parseToJsonElement(
                     """
@@ -241,7 +247,7 @@ class MobileParityRepositoriesAndMappersTest {
         val realtime = object : DeskRealtimeRepository {
             override fun observeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
         }
-        val repo = RoomRepositoryImpl(FakeHostRepository(), api, realtime)
+        val repo = directory.roomRepository(FakeHostRepository(), api, realtime)
 
         val tooFew = repo.createRoom(name = "혼자 방", botIds = listOf("bot-a"))
         assertTrue(tooFew.isFailure)
@@ -263,7 +269,8 @@ class MobileParityRepositoriesAndMappersTest {
         assertEquals(3, updated.members.size)
         assertEquals("확장 리뷰", patchedReq?.name)
 
-        val sent = repo.sendMessage("room-new", content = "@bot-b 후속 점검 부탁해").getOrThrow()
+        val context = requireNotNull(repo.openThread("room-new").getOrThrow().context)
+        val sent = repo.submit(context, RoomSubmission("@bot-b 후속 점검 부탁해", null)).getOrThrow()
         assertEquals("@bot-b 후속 점검 부탁해", sentReq?.content)
         assertEquals("rmsg-followup", sent.message?.messageId)
         assertTrue(sent.room?.isRunning == true)

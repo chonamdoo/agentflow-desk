@@ -104,11 +104,15 @@ class NetworkJsonNullFieldsTest {
         val botEncoded = json.encodeToString(
             SendRoomMessageRequestDto.serializer(),
             SendRoomMessageRequestDto(
+                clientMessageId = "send-1",
+                roomSendScope = "a".repeat(64),
                 content = "설계 검토 부탁",
                 replyTarget = RoomReplyTargetDto(mode = "bot", botId = "bot-design"),
             ),
         )
         val botObj = json.parseToJsonElement(botEncoded).jsonObject
+        assertEquals("send-1", botObj["clientMessageId"]?.jsonPrimitive?.content)
+        assertEquals("a".repeat(64), botObj["roomSendScope"]?.jsonPrimitive?.content)
         val botTarget = botObj["replyTarget"]!!.jsonObject
         assertEquals("bot", botTarget["mode"]?.jsonPrimitive?.content)
         assertEquals("bot-design", botTarget["botId"]?.jsonPrimitive?.content)
@@ -116,6 +120,8 @@ class NetworkJsonNullFieldsTest {
         val allEncoded = json.encodeToString(
             SendRoomMessageRequestDto.serializer(),
             SendRoomMessageRequestDto(
+                clientMessageId = "send-1",
+                roomSendScope = "a".repeat(64),
                 content = "모두 의견 주세요",
                 replyTarget = RoomReplyTargetDto(mode = "all"),
             ),
@@ -128,6 +134,8 @@ class NetworkJsonNullFieldsTest {
         val autoEncoded = json.encodeToString(
             SendRoomMessageRequestDto.serializer(),
             SendRoomMessageRequestDto(
+                clientMessageId = "send-1",
+                roomSendScope = "a".repeat(64),
                 content = "자동 라우팅",
                 replyTarget = null,
             ),

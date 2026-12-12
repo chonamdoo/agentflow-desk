@@ -128,6 +128,7 @@ import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.formatProviderModelBadge
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
+import com.agentflow.mobile.domain.repository.PendingRoomDelivery
 import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.ui.components.ChatScreenList
 import kotlinx.collections.immutable.ImmutableList
@@ -190,6 +191,8 @@ fun RoomThreadScreen(
     onAttachmentError: (String) -> Unit = {},
     onInsertMention: (String) -> Unit,
     onSendMessage: () -> Unit,
+    onRetryDelivery: (PendingRoomDelivery) -> Unit,
+    onDiscardDelivery: (PendingRoomDelivery) -> Unit,
     onSelectSendMode: (RoomSendMode) -> Unit = {},
     onSelectReplyTarget: (RoomReplyTarget) -> Unit = {},
     onReplyToBot: (botId: String, botName: String) -> Unit = { botId, botName ->
@@ -217,6 +220,7 @@ fun RoomThreadScreen(
         !estopActive &&
         hostMode != HostMode.QUARANTINE &&
         hostMode != HostMode.ADOPTING
+    val canStartDelivery = state.delivery != null && state.pending == null
     var showEditMembersSheet by remember { mutableStateOf(false) }
     val composerFocusRequester = remember(room?.roomId) { FocusRequester() }
 
@@ -374,7 +378,7 @@ fun RoomThreadScreen(
                             body = haltReason,
                             tone = NoticeTone.WARN,
                         )
-                        if (room.canResume && !hasHaltedOwnerCard && canMutate) {
+                        if (room.canResume && !hasHaltedOwnerCard && canMutate && canStartDelivery) {
                             PrimaryActionButton(
                                 label = if (state.isSending) "재개하는 중…" else "다시 이어서 실행",
                                 onClick = { onResumeRoom(null) },
@@ -422,7 +426,7 @@ fun RoomThreadScreen(
                         botDisplayName = botDisplayName,
                         effectiveStatus = effectiveStatus,
                         canMutate = canMutate,
-                        canResumeRoom = room.canResume,
+                        canResumeRoom = room.canResume && canStartDelivery,
                         isRoomEstopped = room.isEstopped,
                         isCommitting = card.cardId in state.committingCardIds,
                         isResuming = state.isSending,
@@ -549,14 +553,25 @@ fun RoomThreadScreen(
                 }
             }
         }
-        if (room != null && room.canSendMessage) {
+        val pending = state.pending
+        if (pending != null) {
+            NoticeBox(
+                title = if (pending.damaged) "보류한 기록이 손상됐습니다" else "전송 결과를 확인하지 못했습니다",
+                body = "대화 내역을 확인하세요. 기록을 지우면 이 요청을 다시 보낼 수 없습니다.",
+                tone = NoticeTone.WARN,
+            )
+            if (!pending.damaged && canMutate) {
+                PrimaryActionButton("같은 요청 다시 보내기", { onRetryDelivery(pending) }, enabled = !state.isSending)
+            }
+            SecondaryActionButton("기록 지우기", { onDiscardDelivery(pending) }, enabled = !state.isSending)
+        } else if (room != null && room.canSendMessage) {
             val hasPendingAskOwner = room.pendingAskOwnerCard(liveNowMs) != null
             RoomComposerBar(
                 roomKey = room.roomId,
                 input = state.composerInput,
                 attachments = state.attachments,
                 isSending = state.isSending,
-                canSend = canMutate && (state.composerInput.isNotBlank() || state.attachments.isNotEmpty()) && !state.isSending,
+                canSend = canStartDelivery && canMutate && (state.composerInput.isNotBlank() || state.attachments.isNotEmpty()) && !state.isSending,
                 isRunning = isLiveActive,
                 isStopping = state.isStopping,
                 isCompleted = room.isCompleted,
@@ -1531,6 +1546,7 @@ private fun RoomComposerBar(
             placeholder = when {
                 hasPendingAskOwner -> "확인이 필요한 질문에 답변하세요…"
                 isRunning && selectedSendMode == RoomSendMode.STEER -> "진행 중인 대화에 방향 추가 (@봇 멘션)"
+                isRunning && selectedSendMode == RoomSendMode.QUEUE -> "현재 작업이 끝나면 보낼 메시지"
                 isRunning -> "멈추고 새 지시 보내기 (@봇 멘션)"
                 isCompleted -> "후속 메시지를 보내 이어가기 (@봇 멘션)"
                 else -> "그룹에 메시지 보내기, @로 봇 멘션"

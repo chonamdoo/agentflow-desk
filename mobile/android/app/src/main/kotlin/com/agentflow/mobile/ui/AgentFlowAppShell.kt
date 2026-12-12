@@ -395,6 +395,9 @@ fun AgentFlowAppShell(
     LaunchedEffect(activeHost, homeState.authExpired) {
         if (lastHost != activeHost || homeState.authExpired) {
             briefingViewModel.syncSession(false, null)
+            if (lastHost?.id != activeHost?.id || lastHost?.baseUrl != activeHost?.baseUrl ||
+                lastHost?.pairedAtEpochMs != activeHost?.pairedAtEpochMs || homeState.authExpired
+            ) roomThreadViewModel.resetConnection()
             if (lastHost != null && lastHost != activeHost && currentKey is AppDestination.ProjectSession) pop()
             lastHost = activeHost
         }
@@ -736,8 +739,8 @@ fun AgentFlowAppShell(
                     val installedBots = remember(snapshot?.bots) {
                         snapshot?.bots.orEmpty().toImmutableList()
                     }
-                    LaunchedEffect(key.roomId) {
-                        roomThreadViewModel.openRoom(key.roomId, cachedRoom)
+                    LaunchedEffect(key.roomId, activeHost?.id, activeHost?.baseUrl, activeHost?.pairedAtEpochMs, realtimeConnected) {
+                        if (realtimeConnected) roomThreadViewModel.openRoom(key.roomId, cachedRoom)
                     }
                     RoomThreadScreen(
                         state = roomThreadState,
@@ -752,6 +755,8 @@ fun AgentFlowAppShell(
                         onAttachmentError = roomThreadViewModel::reportAttachmentError,
                         onInsertMention = roomThreadViewModel::insertMention,
                         onSendMessage = { roomThreadViewModel.sendMessage() },
+                        onRetryDelivery = roomThreadViewModel::retryDelivery,
+                        onDiscardDelivery = roomThreadViewModel::discardDelivery,
                         onSelectSendMode = roomThreadViewModel::selectSendMode,
                         onSelectReplyTarget = roomThreadViewModel::selectReplyTarget,
                         onReplyToBot = roomThreadViewModel::replyToBot,
