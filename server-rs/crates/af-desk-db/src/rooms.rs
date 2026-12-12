@@ -24,6 +24,30 @@ pub const PIPELINE_MAX_HOPS: i64 = 6;
 /// Maximum visits per bot allowed in a single room execution chain.
 pub const MAX_VISITS_PER_BOT: i64 = 2;
 
+pub fn register_room_attachment_tx(
+    tx: &Connection,
+    room_id: &str,
+    attachment: &crate::write_sessions::RegisterArtifactParams<'_>,
+) -> Result<(), DbError> {
+    let now = now_millis();
+    tx.execute(
+        "INSERT INTO temp_blob (id, relpath, kind, expires_ms, phase, created_at)
+         VALUES (?1, ?2, 'chat_attachment', ?3, 'live', ?4)",
+        params![
+            attachment.id,
+            attachment.rel_path,
+            now + crate::storage_maintenance::TEMP_ATTACHMENT_TTL_MS,
+            now
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO blob_pin (blob_id, kind, owner_id, created_at)
+         VALUES (?1, 'chat_message', ?2, ?3)",
+        params![attachment.id, room_id, now],
+    )?;
+    crate::write_sessions::register_artifact_on_conn(tx, attachment)
+}
+
 pub fn is_schedule_only_bot_fields(
     slug: &str,
     kind: &str,
@@ -3033,7 +3057,7 @@ impl DeskDb {
 
     /// Appends a message to a room with `turn_seq` CAS check, `sendMode` interruption handling, follow-up round reactivation, and optional handoff routing.
     pub fn send_p4_room_message(&self, room_id: &str, body: &Value) -> Result<Value, DbError> {
-        self.send_p4_room_message_inner(room_id, body, None)
+        self.send_p4_room_message_inner(room_id, body, None, None)
     }
 
     pub fn send_p4_room_message_recording(
@@ -3042,7 +3066,17 @@ impl DeskDb {
         body: &Value,
         grant_flags: &crate::room_summary::RoomGrantFlags,
     ) -> Result<Value, DbError> {
-        self.send_p4_room_message_inner(room_id, body, Some(grant_flags))
+        self.send_p4_room_message_inner(room_id, body, Some(grant_flags), None)
+    }
+
+    pub fn send_p4_room_message_with_uploads(
+        &self,
+        room_id: &str,
+        body: &Value,
+        grant_flags: &crate::room_summary::RoomGrantFlags,
+        publish: &mut dyn FnMut(&Connection) -> Result<(), DbError>,
+    ) -> Result<Value, DbError> {
+        self.send_p4_room_message_inner(room_id, body, Some(grant_flags), Some(publish))
     }
 
     fn send_p4_room_message_inner(
@@ -3050,6 +3084,7 @@ impl DeskDb {
         room_id: &str,
         body: &Value,
         grant_flags: Option<&crate::room_summary::RoomGrantFlags>,
+        publish: Option<&mut dyn FnMut(&Connection) -> Result<(), DbError>>,
     ) -> Result<Value, DbError> {
         let send_mode = match body.get("sendMode") {
             None | Some(Value::Null) => RoomSendMode::Default,
@@ -3160,7 +3195,7 @@ impl DeskDb {
 
         self.with_conn(|conn| {
             let mut queued_item_opt: Option<Value> = None;
-            let (msg, steered_in_flight) = with_write_tx(conn, |tx| {
+            let apply = |tx: &Connection| {
                 let mut room = load_room_row(tx, room_id)?;
                 let was_awaiting_owner = room.state == "AWAITING_OWNER";
                 let in_flight = matches!(room.state.as_str(), "TURN_ACTIVE" | "ROUTING");
@@ -3439,9 +3474,16 @@ impl DeskDb {
                     emit_room_updated_event_tx(tx, room_id)?;
                 }
                 Ok((msg.unwrap_or(Value::Null), false))
+            };
+            let (msg, steered_in_flight, mut out) = with_write_tx(conn, |tx| {
+                let (msg, steered) = apply(tx)?;
+                let row = load_room_row(tx, room_id)?;
+                let summary = serialize_room_summary(tx, &row, true)?;
+                if let Some(publish) = publish {
+                    publish(tx)?;
+                }
+                Ok((msg, steered, summary))
             })?;
-            let row = load_room_row(conn, room_id)?;
-            let mut out = serialize_room_summary(conn, &row, true)?;
             if let Some(map) = out.as_object_mut() {
                 if let Some(q_item) = queued_item_opt {
                     map.insert("queued".to_string(), Value::Bool(true));

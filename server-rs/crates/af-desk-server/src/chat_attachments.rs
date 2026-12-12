@@ -544,6 +544,39 @@ pub(crate) struct PendingUploads {
 }
 
 impl PendingUploads {
+    pub(crate) fn files(&self) -> &[SavedChatAttachment] {
+        &self.files
+    }
+
+    pub(crate) fn publish_room(
+        &mut self,
+        tx: &af_desk_db::rusqlite::Connection,
+        room_id: &str,
+    ) -> Result<(), af_desk_db::DbError> {
+        for (att, bytes) in self.files.iter().zip(&self.contents) {
+            let rel_path = relative_attachment_path(&self.data_dir, &att.path)
+                .ok_or_else(|| std::io::Error::other("invalid room attachment path"))?;
+            let sha256 = format!("{:x}", Sha256::digest(bytes));
+            af_desk_db::rooms::register_room_attachment_tx(
+                tx,
+                room_id,
+                &RegisterArtifactParams {
+                    id: &att.id,
+                    kind: if att.is_image { "image" } else { "file" },
+                    name: &att.name,
+                    media_type: &att.mime_type,
+                    rel_path: &rel_path,
+                    size_bytes: att.size_bytes as i64,
+                    sha256: Some(&sha256),
+                    project_id: None,
+                    session_id: None,
+                },
+            )?;
+        }
+        self.publish()?;
+        Ok(())
+    }
+
     pub(crate) fn has_uploads(&self) -> bool {
         !self.files.is_empty()
     }
@@ -590,6 +623,18 @@ impl Drop for PendingUploads {
             let _ = fs::remove_file(&saved.path);
         }
     }
+}
+
+pub(crate) fn prepare_room_uploads(
+    data_dir: &Path,
+    room_id: &str,
+    body: &Value,
+) -> Result<(Value, PendingUploads), AttachmentError> {
+    stage_chat_attachments(
+        data_dir,
+        &["rooms", &sanitize_path_segment(room_id, "default")],
+        body,
+    )
 }
 
 pub(crate) fn stage_session_uploads(
@@ -1737,6 +1782,78 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn room_upload_metadata_follows_commit_even_if_response_receiver_is_gone() {
+        let root = std::env::temp_dir().join(new_uuid());
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open_in_memory(Some(&migrations)).unwrap();
+        db.create_or_upsert_p4_room(&json!({"roomId":"files"}))
+            .unwrap();
+        let flags = crate::policy_shadow::room_turn_grant_flags(
+            "files",
+            af_protocol::policy::ElevationGrant::Absent,
+        );
+        let body = json!({"content":"keep","attachments":[
+            {"name":"note.txt","mimeType":"text/plain","dataBase64":"aGVsbG8="}
+        ]});
+        let (response, receiver) = tokio::sync::oneshot::channel();
+        drop(receiver);
+        let (sanitized, mut pending) = prepare_room_uploads(&root, "files", &body).unwrap();
+        let path = pending.files()[0].path.clone();
+        let sent = db
+            .send_p4_room_message_with_uploads("files", &sanitized, &flags, &mut |tx| {
+                pending.publish_room(tx, "files")
+            })
+            .unwrap();
+        let _ = response.send((sent, pending.finish()));
+        let before = db.get_p4_room("files").unwrap();
+        let (sanitized, mut pending) = prepare_room_uploads(&root, "files", &body).unwrap();
+        let rejected_path = pending.files()[0].path.clone();
+        let result = db.send_p4_room_message_with_uploads("files", &sanitized, &flags, &mut |tx| {
+            pending.publish_room(tx, "files")?;
+            Err(std::io::Error::other("publication interrupted").into())
+        });
+        assert!(matches!(result, Err(af_desk_db::DbError::Io(_))));
+        drop(pending);
+        assert!(!rejected_path.exists());
+        assert_eq!(fs::read(&path).unwrap(), b"hello");
+        assert_eq!(
+            db.get_p4_room("files").unwrap()["messages"],
+            before["messages"]
+        );
+        let rows: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+            "SELECT COUNT(*) FROM artifacts a JOIN temp_blob t ON t.id=a.id AND t.relpath=a.path
+             JOIN blob_pin p ON p.blob_id=t.id WHERE p.owner_id='files' AND a.sha256=?1",
+            [format!("{:x}", Sha256::digest(b"hello"))], |row| row.get(0),
+        )?)
+            })
+            .unwrap();
+        assert_eq!(rows, 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancelled_room_upload_keeps_previously_accepted_files() {
+        let root = std::env::temp_dir().join(format!("af-room-cancel-{}", new_uuid()));
+        let body = json!({"attachments": [
+            {"name":"note.txt","mimeType":"text/plain","dataBase64":"YWJjZGVmZ2g="}
+        ]});
+        let (_, mut accepted) = prepare_room_uploads(&root, "kept", &body).unwrap();
+        accepted.publish().unwrap();
+        let saved = accepted.finish();
+        let (_, mut pending) = prepare_room_uploads(&root, "cancelled", &body).unwrap();
+        let path = pending.files()[0].path.clone();
+        assert!(!path.exists());
+        pending.publish().unwrap();
+        assert!(path.is_file());
+        drop(pending);
+        assert!(!path.exists());
+        assert_eq!(fs::read(&saved[0].path).unwrap(), b"abcdefgh");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
