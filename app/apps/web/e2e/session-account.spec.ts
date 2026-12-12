@@ -121,6 +121,29 @@ for (const provider of ["claude", "codex", "agy"]) {
       expect((await detail()).session.accountId).toBe(first);
       expect(calls()).toEqual([first]);
       await api("POST", `${path}/switch-account`, { accountId: second });
+      const { code } = await api("POST", "/network/mobile-pair", {
+        scope: "mobile:readonly",
+        allowLoopback: true,
+      });
+      const { sessionToken, scope, boundHost } = await api("POST", "/auth/pair/exchange", {
+        code,
+        deviceName: "Read only",
+        scope: "mobile:readonly",
+      });
+      expect(scope).toBe("mobile:readonly");
+      expect(typeof sessionToken).toBe("string");
+      expect(boundHost).toBe(`127.0.0.1:${new URL(server.url).port}`);
+      const restricted = () =>
+        fetch(`http://${boundHost}/api${path}/switch-account`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${sessionToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ accountId: third }),
+        });
+      expect((await restricted()).status).toBe(403);
+      expect((await detail()).session.accountId).toBe(second);
+      await api("DELETE", "/network/devices");
+      expect((await restricted()).status).toBe(401);
+      expect((await detail()).session.accountId).toBe(second);
       await page.goto(`${server.url}${path}`);
       const trigger = page.getByRole("button", { name: /Provider and model:/ });
       const select = page.getByLabel("프로바이더 계정 선택");
@@ -133,13 +156,47 @@ for (const provider of ["claude", "codex", "agy"]) {
       await expect(select).toBeEnabled();
       await expect(select).toHaveValue(second);
       expect((await detail()).session.accountId).toBe(second);
-      await page.route(url, (route) => route.abort("internetdisconnected"), { times: 1 });
-      const failed = page.waitForEvent("requestfailed", (req) => req.url() === url);
+      await page.context().setOffline(true);
+      try {
+        const disconnected = page.waitForEvent("requestfailed", (req) => req.url() === url);
+        await select.selectOption(third);
+        await disconnected;
+        await expect(select).toBeEnabled();
+        await expect(select).toHaveValue(second);
+      } finally {
+        await page.context().setOffline(false);
+      }
+      const input = page.locator("textarea:visible").last();
+      const send = page.getByRole("button", { name: /^(전송|Send)$/ });
+      let sent = 0;
+      page.on("request", (req) => {
+        if (req.method() === "POST" && req.url() === `${server.url}/api${path}/messages`) sent++;
+      });
+      const cdp = await page.context().newCDPSession(page);
+      const throttle = (latency: number) =>
+        cdp.send("Network.emulateNetworkConditions", {
+          offline: false,
+          latency,
+          downloadThroughput: -1,
+          uploadThroughput: -1,
+        });
+      await throttle(2200);
       await select.selectOption(third);
-      await failed;
-      await expect(select).toBeEnabled();
+      try {
+        await expect.poll(async () => (await detail()).session.accountId).toBe(third);
+        await page.keyboard.press("Escape");
+        await input.fill("keep draft");
+        await input.press("Enter");
+        await expect(input).toHaveValue("keep draft");
+        await expect(send).toBeDisabled();
+        await api("POST", `${path}/switch-account`, { accountId: second });
+      } finally {
+        await throttle(0);
+      }
+      await expect(send).toBeEnabled();
+      expect(sent).toBe(0);
+      await trigger.click();
       await expect(select).toHaveValue(second);
-      expect((await detail()).session.accountId).toBe(second);
       const switched = page.waitForResponse(url);
       await select.selectOption(third);
       expect((await switched).request().postDataJSON()).toEqual({ accountId: third });
@@ -148,12 +205,21 @@ for (const provider of ["claude", "codex", "agy"]) {
       await page.reload();
       await trigger.click();
       await expect(select).toHaveValue(third);
-      await page.screenshot({ path: testInfo.outputPath("confirmed.png") });
+      await page.screenshot({ path: testInfo.outputPath("confirmed.png"), animations: "disabled" });
       await page.keyboard.press("Escape");
       expect(calls()).toEqual([first]);
-      const input = page.locator("textarea:visible").last();
+      await throttle(2200);
       await input.fill("follow up");
       await input.press("Enter");
+      try {
+        await expect.poll(() => sent).toBe(1);
+        await trigger.click();
+        await expect(select).toBeDisabled();
+        await page.keyboard.press("Escape");
+      } finally {
+        await throttle(0);
+        await cdp.detach();
+      }
       await expect(page.getByText(`confirmed-${third}`, { exact: true }).first()).toBeVisible();
       expect((await detail()).session.accountId).toBe(third);
       expect(calls()).toEqual([first, third]);

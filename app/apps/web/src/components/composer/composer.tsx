@@ -386,6 +386,9 @@ export function SessionComposer({
     onError: (e) => toast.error(t("composer.stopError"), { description: e.message }),
   });
 
+  const sending =
+    send.isPending || sideChatPending || interceptedSend.isPending || interceptSending;
+
   // The server refuses input to an archived project's sessions: say so instead of a composer.
   if (archived) {
     return (
@@ -420,7 +423,11 @@ export function SessionComposer({
         compact ? null : (
           <div className="flex flex-wrap items-center gap-1.5">
             {extraOptions}
-            <SessionOptions session={session} running={running} />
+            <SessionOptions
+              session={session}
+              running={running}
+              sending={sending || switchingAccount}
+            />
           </div>
         )
       }
@@ -429,13 +436,7 @@ export function SessionComposer({
       running={running}
       stoppable={checking}
       canSteer={provider?.capabilities.steer ?? false}
-      sending={
-        switchingAccount ||
-        send.isPending ||
-        sideChatPending ||
-        interceptedSend.isPending ||
-        interceptSending
-      }
+      sending={switchingAccount || sending}
       onSend={
         sideChatAvailable
           ? (input, sendMode) => {

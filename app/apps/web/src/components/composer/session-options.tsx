@@ -9,7 +9,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { AUTONOMY, supportsReadOnly } from "@/components/thread/autonomy";
 import { useClient } from "@/lib/api";
-import { snapshotKey, useEnabledProviders } from "@/lib/queries";
+import { sessionRecordKey, snapshotKey, useEnabledProviders } from "@/lib/queries";
 import { NOT_A_REPO_ACTION_REASON, useHandoffBlocked } from "@/lib/session-actions";
 import { useUiStore } from "@/stores/ui";
 import { ChecksToggle } from "./checks-toggle";
@@ -57,7 +57,15 @@ export function appliesFrom(
  * on that provider (§9), and in the orchestrator's or a PM's they point to the role's provider
  * setting (§8.1). The pickers show the server's values, never a local-only choice.
  */
-export function SessionOptions({ session, running }: { session: Session; running: boolean }) {
+export function SessionOptions({
+  session,
+  running,
+  sending = false,
+}: {
+  session: Session;
+  running: boolean;
+  sending?: boolean;
+}) {
   const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -66,22 +74,44 @@ export function SessionOptions({ session, running }: { session: Session; running
   const liveAutonomy = providerInfo?.capabilities.liveAutonomy ?? false;
   const setHandoff = useUiStore((s) => s.setHandoff);
   const handoffBlocked = useHandoffBlocked(session);
-  const applySession = (updated: Session) =>
+  const applySession = (updated: Session) => {
+    const replace = (current: Session) =>
+      current.id === updated.id && current.updatedAt <= updated.updatedAt ? updated : current;
     queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-      s ? { ...s, sessions: s.sessions.map((x) => (x.id === updated.id ? updated : x)) } : s,
+      s ? { ...s, sessions: s.sessions.map(replace) } : s,
     );
+    queryClient.setQueryData<Session | null>(
+      sessionRecordKey(updated.id),
+      (current) => current && replace(current),
+    );
+  };
   const scope = { id: `session-options-${session.id}` };
   const account = useMutation({
     scope,
     mutationKey: ["session-account", session.id],
-    mutationFn: (id: string) => client.setSessionAccount(session.id, id),
-    onSuccess: (updated) => {
-      applySession(updated);
-      toast.success("이 세션의 계정을 변경했습니다.");
+    networkMode: "always",
+    retry: false,
+    mutationFn: async (id: string) => {
+      const outcome = await client.setSessionAccount(session.id, id).then(
+        () => ({ ok: true as const }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
+      const [latest] = await client.getSessions([session.id]);
+      if (!latest || latest.id !== session.id) throw new Error("세션을 다시 열어 주세요.");
+      applySession(latest);
+      if (!outcome.ok) throw outcome.error;
     },
-    onError: async (e) => {
-      toast.error("계정을 변경하지 못했습니다.", { description: e.message });
-      await queryClient.invalidateQueries({ queryKey: snapshotKey });
+    onSuccess: (_, id) => {
+      const current =
+        queryClient
+          .getQueryData<Snapshot>(snapshotKey)
+          ?.sessions.find((x) => x.id === session.id) ??
+        queryClient.getQueryData<Session>(sessionRecordKey(session.id));
+      if (current?.accountId === id) toast.success("이 세션의 계정을 변경했습니다.");
+      else toast.warning("다른 변경이 있습니다. 전송 전에 현재 계정을 확인해 주세요.");
+    },
+    onError: (e) => {
+      toast.error("전송 전에 세션 계정을 다시 확인해 주세요.", { description: e.message });
     },
   });
   const update = useMutation({
@@ -136,9 +166,9 @@ export function SessionOptions({ session, running }: { session: Session; running
           effort: session.effort,
         }}
         sessionAccount={{
-          disabled: running || account.isPending,
+          disabled: running || sending || account.isPending,
           select: (id) => {
-            if (!running && !account.isPending && id !== (session.accountId ?? null))
+            if (!running && !sending && !account.isPending && id !== (session.accountId ?? null))
               account.mutate(id);
           },
         }}

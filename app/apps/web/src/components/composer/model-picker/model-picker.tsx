@@ -449,11 +449,7 @@ export function ModelPicker({
                 </option>
               )}
               {providerAccounts.map((entry) => (
-                <option
-                  key={entry.account.id}
-                  value={entry.account.id}
-                  disabled={!!sessionAccount && entry.account.authMode !== "subscription_cli"}
-                >
+                <option key={entry.account.id} value={entry.account.id}>
                   {entry.account.label}
                   {entry.status.quotaSnapshot.worstRemainingPercent !== null
                     ? ` (${entry.status.quotaSnapshot.worstRemainingPercent}%)`
