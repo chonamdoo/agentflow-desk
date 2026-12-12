@@ -4,7 +4,7 @@ import {
   type Session,
   type UserInputInit,
 } from "@codeden/contracts";
-import { useMutation } from "@tanstack/react-query";
+import { useIsMutating, useMutation } from "@tanstack/react-query";
 import {
   Archive,
   ArrowUp,
@@ -40,6 +40,7 @@ import {
   draftInput,
   isSendKey,
 } from "./composer-box";
+import { useAccountRecovery } from "./session-account";
 import { SessionOptions } from "./session-options";
 import { hasCompletedAssistantReply, parseSideChatDraft } from "./side-chat-command";
 import { SuggestionMenu, suggestionOptionId, suggestionStatus } from "./suggestion-menu";
@@ -328,6 +329,9 @@ export function SessionComposer({
   const capabilities = useSnapshotData((s) => s.capabilities, undefined);
   const sideChatAvailable = isCapabilityAvailable(capabilities, "sessions.side_chat");
   const archived = useProjectArchived(session.projectId);
+  const switchingAccount = useIsMutating({ mutationKey: ["session-account", session.id] }) > 0;
+  const recovery = useAccountRecovery(session.id);
+  const accountLocked = switchingAccount || recovery.data === true;
   const { setText, addAttachments, clear } = useComposerStore.getState();
   const openSideChat = useLayoutStore((s) => s.openSideChat);
   const hasCompletedReply = useTranscriptsStore((s) =>
@@ -385,6 +389,9 @@ export function SessionComposer({
     onError: (e) => toast.error(t("composer.stopError"), { description: e.message }),
   });
 
+  const sending =
+    send.isPending || sideChatPending || interceptedSend.isPending || interceptSending;
+
   // The server refuses input to an archived project's sessions: say so instead of a composer.
   if (archived) {
     return (
@@ -419,16 +426,39 @@ export function SessionComposer({
         compact ? null : (
           <div className="flex flex-wrap items-center gap-1.5">
             {extraOptions}
-            <SessionOptions session={session} running={running} />
+            <SessionOptions
+              session={session}
+              running={running}
+              sending={sending || accountLocked}
+            />
           </div>
         )
       }
-      pinnedBanner={pinnedBanner}
+      pinnedBanner={
+        recovery.data ? (
+          <>
+            {pinnedBanner}
+            <div role="alert" className="flex items-center justify-between gap-2 text-sm">
+              전송 전에 서버에서 계정을 확인해 주세요.
+              <Button
+                type="button"
+                size="sm"
+                disabled={recovery.isFetching}
+                onClick={() => void recovery.refetch()}
+              >
+                계정 다시 확인
+              </Button>
+            </div>
+          </>
+        ) : (
+          pinnedBanner
+        )
+      }
       footer={compact ? undefined : <ExecutionLocationBar session={session} />}
       running={running}
       stoppable={checking}
       canSteer={provider?.capabilities.steer ?? false}
-      sending={send.isPending || sideChatPending || interceptedSend.isPending || interceptSending}
+      sending={accountLocked || sending}
       onSend={
         sideChatAvailable
           ? (input, sendMode) => {

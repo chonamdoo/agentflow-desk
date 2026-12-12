@@ -47,6 +47,7 @@ import { useRefreshModels } from "./use-refresh-models";
 export interface ModelPickerProps {
   providers: ProviderInfo[];
   accounts?: readonly ProviderAccountWithStatus[];
+  sessionAccount?: { disabled: boolean; select: (id: string) => void };
   /** The current choice; `null` shows `placeholder` (e.g. "Auto"). */
   value: ModelChoice | null;
   onChange: (next: ModelChoice) => void;
@@ -85,6 +86,7 @@ const valueKey = (v: ModelChoice | null) =>
 export function ModelPicker({
   providers: listed,
   accounts,
+  sessionAccount,
   value,
   onChange,
   lockedProvider,
@@ -280,9 +282,11 @@ export function ModelPicker({
     (entry) =>
       entry.account.enabled &&
       entry.account.archivedAt === null &&
-      entry.account.providerKind === (tab?.kind === "provider" ? tab.id : shown?.provider),
+      entry.account.providerKind ===
+        (lockedProvider ?? (tab?.kind === "provider" ? tab.id : shown?.provider)),
   );
-  const selectedAccount = effectiveAccounts?.find((entry) => entry.account.id === shown?.accountId);
+  const accountId = sessionAccount ? value?.accountId : shown?.accountId;
+  const selectedAccount = effectiveAccounts?.find((entry) => entry.account.id === accountId);
   const triggerReady =
     !provider ||
     providerConnectionNotice(
@@ -296,7 +300,7 @@ export function ModelPicker({
       <PopoverTrigger asChild disabled={disabled}>
         <PickerTrigger
           providerId={shown?.provider ?? null}
-          accountLabel={selectedAccount?.account.label ?? null}
+          accountLabel={selectedAccount?.account.label ?? (accountId ? "계정 확인 필요" : null)}
           provider={provider}
           resolved={resolved}
           modelId={shown?.model ?? null}
@@ -416,14 +420,20 @@ export function ModelPicker({
             )}
           </div>
         )}
-        {providerAccounts.length > 1 && (
+        {(providerAccounts.length > 1 ||
+          (sessionAccount && (accountId || providerAccounts.length > 0))) && (
           <div className="flex items-center gap-2 border-t border-border bg-muted/20 px-3 py-1.5 text-xs">
             <span className="shrink-0 text-muted-foreground">계정</span>
             <select
               aria-label="프로바이더 계정 선택"
-              value={shown?.accountId ?? ""}
+              value={accountId ?? ""}
+              disabled={sessionAccount?.disabled}
               onChange={(e) => {
                 const nextAccountId = e.target.value || null;
+                if (sessionAccount) {
+                  if (nextAccountId) sessionAccount.select(nextAccountId);
+                  return;
+                }
                 if (shown) {
                   commit({ ...shown, accountId: nextAccountId });
                 } else if (tab?.kind === "provider") {
@@ -432,7 +442,12 @@ export function ModelPicker({
               }}
               className="h-7 min-w-0 flex-1 rounded border border-border bg-background px-2 text-xs text-foreground"
             >
-              <option value="">자동 (우선순위)</option>
+              {(!sessionAccount || !accountId) && <option value="">자동 (우선순위)</option>}
+              {accountId && !providerAccounts.some((entry) => entry.account.id === accountId) && (
+                <option disabled value={accountId}>
+                  {selectedAccount?.account.label ?? "계정 확인 필요"}
+                </option>
+              )}
               {providerAccounts.map((entry) => (
                 <option key={entry.account.id} value={entry.account.id}>
                   {entry.account.label}

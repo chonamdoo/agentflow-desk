@@ -21,6 +21,7 @@ import {
   StartFreshRoleResponse,
   SwarmBatchDecision,
 } from "@codeden/contracts";
+import { z } from "zod";
 import type { CodeDenClient } from "./client";
 import type {
   ConfirmHomeProjectRequestInput,
@@ -222,7 +223,12 @@ export function httpGithubApi(http: Fetcher): GithubApi {
 
 type SessionAndConflictApi = Pick<
   CodeDenClient,
-  "updateSession" | "archiveSession" | "unarchiveSession" | "listConflicts" | "resolveConflict"
+  | "updateSession"
+  | "setSessionAccount"
+  | "archiveSession"
+  | "unarchiveSession"
+  | "listConflicts"
+  | "resolveConflict"
 >;
 
 /** `PATCH /api/sessions/:id` and `/api/conflicts` (§8.4). */
@@ -230,6 +236,18 @@ export function httpSessionConflictApi(http: Fetcher): SessionAndConflictApi {
   return {
     updateSession: (id, patch) =>
       http.call("PATCH", `/sessions/${enc(id)}`, patch, (v) => Session.parse(v)),
+    setSessionAccount: async (id, accountId) => {
+      const path = `/sessions/${enc(id)}`;
+      const session = await http.post(
+        `${path}/switch-account`,
+        { accountId },
+        (v) => z.object({ session: Session, turn: z.null() }).parse(v).session,
+      );
+      if (session.id !== id || session.accountId !== accountId) {
+        throw new Error("저장된 세션과 계정을 다시 확인해 주세요.");
+      }
+      return session;
+    },
     archiveSession: (id, opts) =>
       http.post(`/sessions/${enc(id)}/archive`, opts ?? {}, (v) => ArchiveSessionResponse.parse(v)),
     unarchiveSession: (id) =>

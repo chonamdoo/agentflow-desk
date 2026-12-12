@@ -6,11 +6,10 @@ import {
 } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { useRef } from "react";
 import { toast } from "sonner";
 import { AUTONOMY, supportsReadOnly } from "@/components/thread/autonomy";
 import { useClient } from "@/lib/api";
-import { snapshotKey, useEnabledProviders } from "@/lib/queries";
+import { sessionRecordKey, snapshotKey, useEnabledProviders } from "@/lib/queries";
 import { NOT_A_REPO_ACTION_REASON, useHandoffBlocked } from "@/lib/session-actions";
 import { useUiStore } from "@/stores/ui";
 import { ChecksToggle } from "./checks-toggle";
@@ -18,6 +17,7 @@ import { PickerFooterAction } from "./model-picker/footer";
 import { roleSwitchHint } from "./model-picker/logic";
 import { ModelPicker } from "./model-picker/model-picker";
 import { AutonomyPicker, PlanToggle } from "./pickers";
+import { applySession, confirmAccount } from "./session-account";
 
 function changeSummary(patch: UpdateSessionRequest): string {
   if (patch.planMode !== undefined) return patch.planMode ? "Plan mode on" : "Plan mode off";
@@ -58,7 +58,15 @@ export function appliesFrom(
  * on that provider (§9), and in the orchestrator's or a PM's they point to the role's provider
  * setting (§8.1). The pickers show the server's values, never a local-only choice.
  */
-export function SessionOptions({ session, running }: { session: Session; running: boolean }) {
+export function SessionOptions({
+  session,
+  running,
+  sending = false,
+}: {
+  session: Session;
+  running: boolean;
+  sending?: boolean;
+}) {
   const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -67,12 +75,40 @@ export function SessionOptions({ session, running }: { session: Session; running
   const liveAutonomy = providerInfo?.capabilities.liveAutonomy ?? false;
   const setHandoff = useUiStore((s) => s.setHandoff);
   const handoffBlocked = useHandoffBlocked(session);
+  const scope = { id: `session-options-${session.id}` };
+  const account = useMutation({
+    scope,
+    mutationKey: ["session-account", session.id],
+    networkMode: "always",
+    retry: false,
+    mutationFn: async (id: string) => {
+      const sessionId = session.id;
+      const outcome = await client.setSessionAccount(sessionId, id).then(
+        (updated) => ({ ok: true as const, updated }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
+      if (outcome.ok) applySession(queryClient, outcome.updated);
+      await confirmAccount(client, queryClient, sessionId);
+      if (!outcome.ok) throw outcome.error;
+    },
+    onSuccess: (_, id) => {
+      const current =
+        queryClient
+          .getQueryData<Snapshot>(snapshotKey)
+          ?.sessions.find((x) => x.id === session.id) ??
+        queryClient.getQueryData<Session>(sessionRecordKey(session.id));
+      if (current?.accountId === id) toast.success("이 세션의 계정을 변경했습니다.");
+      else toast.warning("다른 변경이 있습니다. 전송 전에 현재 계정을 확인해 주세요.");
+    },
+    onError: (e) => {
+      toast.error("전송 전에 세션 계정을 다시 확인해 주세요.", { description: e.message });
+    },
+  });
   const update = useMutation({
+    scope,
     mutationFn: (patch: UpdateSessionRequest) => client.updateSession(session.id, patch),
     onSuccess: (updated, patch) => {
-      queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-        s ? { ...s, sessions: s.sessions.map((x) => (x.id === updated.id ? updated : x)) } : s,
-      );
+      applySession(queryClient, updated);
       toast.success(changeSummary(patch), {
         id: `session-options-${session.id}`,
         description: appliesFrom(patch, running, liveAutonomy),
@@ -80,11 +116,7 @@ export function SessionOptions({ session, running }: { session: Session; running
     },
     onError: (e) => toast.error("Couldn't change the session", { description: e.message }),
   });
-  // Changes go out one at a time, so a model pick and an effort pick land in order.
-  const queue = useRef<Promise<unknown>>(Promise.resolve());
-  const save = (patch: UpdateSessionRequest) => {
-    queue.current = queue.current.then(() => update.mutateAsync(patch)).catch(() => {});
-  };
+  const save = (patch: UpdateSessionRequest) => update.mutate(patch);
 
   return (
     <>
@@ -117,7 +149,19 @@ export function SessionOptions({ session, running }: { session: Session; running
                 />
               )
         }
-        value={{ provider: session.provider, model: session.model, effort: session.effort }}
+        value={{
+          provider: session.provider,
+          accountId: session.accountId,
+          model: session.model,
+          effort: session.effort,
+        }}
+        sessionAccount={{
+          disabled: running || sending || account.isPending,
+          select: (id) => {
+            if (!running && !sending && !account.isPending && id !== (session.accountId ?? null))
+              account.mutate(id);
+          },
+        }}
         shortcut
         onChange={(next) => {
           const patch: UpdateSessionRequest = {};
