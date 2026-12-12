@@ -1254,10 +1254,18 @@ public struct RoomDetailView: View {
         VStack(spacing: 0) {
             if let record = store.state.pending {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                    Text(record.damaged ? "보류 기록이 손상됐어요. 대화 내역을 확인한 뒤 기록을 지워 주세요." : "전송 결과를 확인하지 못했어요. 다시 보내도 한 번만 실행돼요.")
-                        .font(.footnote)
+                    Group {
+                        if record.confirmed {
+                            Text("전송됐지만 기기에서 기록을 지우지 못했어요. 기록만 지워 주세요.")
+                        } else if record.damaged {
+                            Text("보류 기록이 손상됐어요. 대화 내역을 확인한 뒤 기록을 지워 주세요.")
+                        } else {
+                            Text("전송 결과를 확인하지 못했어요. 다시 보내도 한 번만 실행돼요.")
+                        }
+                    }
+                    .font(.footnote)
                     HStack {
-                        if !record.damaged && canMutate {
+                        if !record.damaged && !record.confirmed && canMutate {
                             Button("같은 요청 다시 보내기") { store.send(.retryDelivery(record)) }
                                 .accessibilityIdentifier("room-send-retry")
                         }

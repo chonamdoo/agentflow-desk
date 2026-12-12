@@ -203,7 +203,7 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
             var iterator = stream.makeAsyncIterator()
             let sent = await iterator.next()
             let bytes = try XCTUnwrap(sent)
-            let encrypted = try Data(contentsOf: folder.appending(path: key.context.slot))
+            let encrypted = try Data(contentsOf: folder.appending(path: key.owner).appending(path: key.context.slot))
             XCTAssertNil(encrypted.range(of: Data(request.content.utf8)))
             let restart = RoomOutbox(directory: folder)
             let foreign = try await restart.pending(other)
@@ -225,6 +225,25 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
             }
             let empty = try await restart.pending(key)
             XCTAssertNil(empty)
+            do {
+                _ = try await restart.deliver(key, request: request, retry: nil) { _ in throw URLError(.timedOut) }
+                XCTFail("Expected timeout")
+            } catch let failure as RoomDeliveryDeferred {
+                XCTAssertEqual(failure.record, saved)
+            }
+            do {
+                _ = try await restart.deliver(key, request: nil, retry: saved) { _ in
+                    throw RoomRequestRefused(cause: .serverRefused(code: "turn_seq_conflict", message: "conflict"))
+                }
+                XCTFail("Expected rejected retry")
+            } catch let rejected as RoomRetryRejected {
+                XCTAssertEqual(rejected.draft.composerText, request.content)
+                XCTAssertEqual(rejected.draft.attachments.first?.dataBase64, attachment.dataBase64)
+                XCTAssertEqual(rejected.draft.attachments.first?.sizeBytes, attachment.sizeBytes)
+                XCTAssertEqual(rejected.draft.replyTarget, .bot(botId: "editor", displayName: "editor"))
+            }
+            let removed = try await restart.pending(key)
+            XCTAssertNil(removed)
         }
     }
 
@@ -996,10 +1015,18 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         apply(.messageSent(a, roomId: a.id))
         XCTAssertTrue(state.canStartDelivery)
         apply(.updateComposer("private"))
+        apply(.deliveryLoaded(roomId: a.id, context: nil, pending: nil))
+        XCTAssertEqual(state.composerText, "private")
+        XCTAssertFalse(state.canStartDelivery)
+        apply(.deliveryLoaded(roomId: a.id, context: slot, pending: nil))
+        XCTAssertEqual(state.composerText, "private")
         apply(.open(roomId: "b"))
         apply(.open(roomId: a.id))
         apply(.loaded(a))
         apply(.deliveryLoaded(roomId: a.id, context: .init(roomId: a.id, scope: "second", slot: "2"), pending: nil))
+        apply(.deliveryDeferred(slot, pending, message: "stale"))
+        XCTAssertNil(state.pending)
+        XCTAssertEqual(state.delivery?.slot, "2")
         XCTAssertEqual(state.composerText, "")
         XCTAssertTrue(state.canStartDelivery)
     }

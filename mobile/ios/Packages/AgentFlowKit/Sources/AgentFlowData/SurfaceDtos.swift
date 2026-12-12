@@ -704,7 +704,7 @@ public struct PatchRoomRequestDTO: Encodable, Sendable {
     }
 }
 
-public struct RoomReplyTargetDTO: Encodable, Sendable, Equatable {
+public struct RoomReplyTargetDTO: Codable, Sendable, Equatable {
     public let mode: String
     public let botId: String?
 
@@ -725,8 +725,8 @@ public struct RoomReplyTargetDTO: Encodable, Sendable, Equatable {
     }
 }
 
-public struct SendRoomMessageRequestDTO: Encodable, Sendable {
-    public let clientMessageId = UUID().uuidString
+public struct SendRoomMessageRequestDTO: Codable, Sendable {
+    public let clientMessageId: String
     public let roomSendScope: String
     public let content: String
     public let turnSeq: Int?
@@ -748,6 +748,7 @@ public struct SendRoomMessageRequestDTO: Encodable, Sendable {
         deepDrill: Bool? = nil,
         replyTarget: RoomReplyTarget? = nil
     ) {
+        self.clientMessageId = UUID().uuidString
         self.content = content
         self.roomSendScope = roomSendScope
         self.turnSeq = turnSeq

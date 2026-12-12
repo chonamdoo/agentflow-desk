@@ -445,6 +445,12 @@ public final class AppStores {
             let connection = selfRoomConnection.current
             Task {
                 guard connection == selfRoomConnection.current else { return }
+                @MainActor func current(_ context: RoomDeliveryContext) async -> Bool {
+                    let matches = await roomRepo.isCurrentDelivery(context)
+                    guard connection == selfRoomConnection.current else { return false }
+                    if !matches { dispatch(.deliveryInvalidated(context)) }
+                    return matches
+                }
                 @MainActor func finish(_ context: RoomDeliveryContext, request: SendRoomMessageRequestDTO? = nil, retry: PendingRoomDelivery? = nil) async {
                     let id = context.roomId
                     defer {
@@ -452,17 +458,24 @@ public final class AppStores {
                     }
                     do {
                         let room = try await roomRepo.deliverRoomMessage(context, request: request, retry: retry)
-                        guard connection == selfRoomConnection.current else { return }
+                        guard await current(context) else { return }
                         dispatch(.messageSent(room, roomId: id))
                         botsStore.send(.roomUpserted(room))
                     } catch {
-                        guard connection == selfRoomConnection.current else { return }
-                        if let deferred = error as? RoomDeliveryDeferred {
+                        guard await current(context) else { return }
+                        if let confirmed = error as? RoomDeliveryConfirmed {
+                            dispatch(.messageSent(confirmed.room, roomId: id))
+                            botsStore.send(.roomUpserted(confirmed.room))
+                            dispatch(.deliveryLoaded(roomId: id, context: context, pending: confirmed.record))
+                        } else if let rejected = error as? RoomRetryRejected {
+                            dispatch(.retryRejected(context, rejected.draft, message: Self.roomErrorMessage(rejected.cause)))
+                        } else if let deferred = error as? RoomDeliveryDeferred {
                             notifyIfUnauthorized(deferred.cause)
                             dispatch(.deliveryDeferred(context, deferred.record, message: Self.roomErrorMessage(deferred.cause)))
                         } else {
                             notifyIfUnauthorized(error)
                             dispatch(Self.roomPostFailure(error, roomId: id))
+                            if retry != nil { dispatch(.refresh) }
                         }
                     }
                 }
@@ -534,12 +547,13 @@ public final class AppStores {
                 case .discardDelivery(let context, let record):
                     do {
                         try await roomRepo.discardRoomMessage(context, record: record)
-                        guard connection == selfRoomConnection.current else { return }
+                        guard await current(context) else { return }
                         deliveryChanges[context.roomId, default: 0] += 1
                         dispatch(.deliveryDiscarded(context, record))
                     } catch {
-                        guard connection == selfRoomConnection.current else { return }
+                        guard await current(context) else { return }
                         dispatch(.sendFailed(Self.errorMessage(error), roomId: context.roomId))
+                        dispatch(.refresh)
                     }
                 case .postStop(let roomId):
                     do {

@@ -72,7 +72,7 @@ public final class AgentFlowAPIClient: Sendable {
     }
 
     func postEncoded<Response: Decodable & Sendable>(
-        baseURL: URL, path: String, data: Data, bearerToken: String?
+        baseURL: URL, path: String, data: Data, bearerToken: String?, classifyRoomRefusal: Bool = false
     ) async throws -> Response {
         let request = try buildRequest(
             baseURL: baseURL,
@@ -82,7 +82,8 @@ public final class AgentFlowAPIClient: Sendable {
             bearerToken: bearerToken,
             bodyData: data
         )
-        return try await execute(request)
+        let result = try await sendRaw(request, classifyRoomRefusal: classifyRoomRefusal)
+        return try decode(Response.self, from: result.data)
     }
 
     public func patch<Body: Encodable & Sendable, Response: Decodable & Sendable>(
@@ -188,7 +189,7 @@ public final class AgentFlowAPIClient: Sendable {
         try await sendRaw(request).data
     }
 
-    private func sendRaw(_ request: URLRequest) async throws -> (data: Data, response: HTTPURLResponse) {
+    private func sendRaw(_ request: URLRequest, classifyRoomRefusal: Bool = false) async throws -> (data: Data, response: HTTPURLResponse) {
         let data: Data
         let response: URLResponse
         do {
@@ -204,6 +205,12 @@ public final class AgentFlowAPIClient: Sendable {
         }
 
         let envelope = (200..<300).contains(http.statusCode) ? nil : try? decoder.decode(ApiErrorEnvelope.self, from: data)
+
+        if classifyRoomRefusal, (400..<500).contains(http.statusCode),
+           ![401, 408, 425, 429].contains(http.statusCode), let code = envelope?.error?.code,
+           code != "room_message_id_conflict" {
+            throw RoomRequestRefused(cause: .serverRefused(code: code, message: envelope?.error?.message ?? code))
+        }
 
         if http.statusCode == 401 {
             guard let code = envelope?.error?.code, !Self.sessionAuthErrorCodes.contains(code) else {
