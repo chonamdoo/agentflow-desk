@@ -1836,6 +1836,24 @@ fn ensure_room_provider_support(
     Ok(())
 }
 
+pub(super) fn direct_chat_error(
+    err: af_desk_db::DbError,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
+    match err {
+        af_desk_db::DbError::Conflict {
+            code: "delegation_agy_read_only",
+            message,
+        } => crate::providers::agy_read_only_unavailable_response_with_message(
+            Some(ctx.data_dir),
+            &message,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        err => db_error_response(err, &ctx.as_batch1()),
+    }
+}
+
 fn is_owner_room_message(body: &Value) -> bool {
     let has_bot_sender = body
         .get("senderBotId")
@@ -5273,14 +5291,18 @@ async fn handle_bot_subroute(
             let attachments_for_turn = saved_attachments.clone();
             let actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
-                let (payload, mut turn) =
-                    prepare_direct_chat_turn(db, &bot_id, &body, &attachments_for_turn)?;
+                let (payload, mut turn) = prepare_direct_chat_turn(
+                    db,
+                    &bot_id,
+                    &body,
+                    &attachments_for_turn,
+                    actor_grant,
+                )?;
                 if let Some(turn) = turn.as_mut() {
                     turn.model_selection = selection;
                     turn.effort_override = effort_override;
                     turn.attachment_context = attachment_context;
                     turn.attachments = attachments_for_turn;
-                    turn.elevation_grant = actor_grant;
                 }
                 Ok((payload, turn))
             })
@@ -5314,7 +5336,7 @@ async fn handle_bot_subroute(
                     }
                     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
                 }
-                Err(err) => db_error_response(err, &b1),
+                Err(err) => direct_chat_error(err, ctx),
             });
         }
     }

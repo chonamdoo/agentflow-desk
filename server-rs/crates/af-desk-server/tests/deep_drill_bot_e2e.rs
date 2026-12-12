@@ -583,6 +583,51 @@ async fn emergency_stop_blocks_bot_messages_and_session_mentions() {
 }
 
 #[tokio::test]
+async fn direct_chat_refuses_an_unsupported_read_only_colleague_before_spawning_or_saving() {
+    let fixture = Fixture::start().await;
+    fixture.create_bot().await;
+    let (status, created) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId":"publisher","slug":"publisher","displayName":"Publisher",
+                "agentHarness":"agy","writeMode":"workspace_write"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    for _ in 0..2 {
+        let (status, response) = fixture
+            .request(
+                Method::POST,
+                "/api/bots/drill-id/messages",
+                json!({"content":"@publisher check", "clientMessageId":"blocked"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{response}");
+        assert_eq!(response["error"]["capability"], "providers.agy_read_only");
+    }
+    for id in ["publisher", "drill-id"] {
+        let (status, history) = fixture
+            .request(
+                Method::GET,
+                &format!("/api/bots/{id}/messages"),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(history["messages"], json!([]));
+    }
+    assert!(!fixture.root.join("count").exists());
+    fixture.finish().await;
+}
+
+fn scoped_reply(detail: &str) -> bool {
+    detail.contains("1회") && detail.contains("본문만 전달") && detail.contains("이 대화에만 회신")
+}
+
+#[tokio::test]
 async fn direct_chat_mention_delegates_to_deep_drill_and_injects_clean_pass2_result() {
     let fixture = Fixture::start().await;
     fixture.release_rewrite();
@@ -686,6 +731,50 @@ async fn direct_chat_mention_delegates_to_deep_drill_and_injects_clean_pass2_res
     assert_eq!(status, StatusCode::OK);
     assert_eq!(history["messages"], json!([]));
     assert!(!fixture.root.join("count").exists());
+    for field in [
+        "approvalId",
+        "proposedAction",
+        "challengeId",
+        "authResponse",
+    ] {
+        let (status, denied) = fixture
+            .request(
+                Method::POST,
+                "/api/bots/market-research/messages",
+                json!({"content":"@{drill-id} confirm", (field):"control"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{denied}");
+        assert_eq!(denied["error"]["code"], "delegation_control_message");
+    }
+    for field in [
+        "originClass",
+        "senderBotId",
+        "authorBotId",
+        "completionId",
+        "parentInvocationId",
+    ] {
+        let (status, denied) = fixture
+            .request(
+                Method::POST,
+                "/api/bots/market-research/messages",
+                json!({"content":"@{drill-id} follow-up", (field):"bot"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+        assert_eq!(denied["error"]["code"], "delegation_origin");
+    }
+    let sensitive = format!("@drill-id Bearer {}{}", "sk-ant-", "a".repeat(48));
+    let (status, denied) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/market-research/messages",
+            json!({"content":sensitive}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(denied["error"]["code"], "secret_detected");
+    assert!(!fixture.root.join("count").exists());
     let mut ws = fixture.ws().await;
     let (status, created) = fixture
         .request(
@@ -693,7 +782,8 @@ async fn direct_chat_mention_delegates_to_deep_drill_and_injects_clean_pass2_res
             "/api/bots/market-research/messages",
             json!({
                 "clientMessageId": "deleg-1",
-                "content": "@market-research `@other`\n> @shadow 인용\n@{drill-id}에게 AI 코딩 툴 시장 조사"
+                "content": "@market-research `@other`\n> @shadow 인용\n@{drill-id}에게 AI 코딩 툴 시장 조사",
+                "attachments":[{"name":"host-only.txt","mimeType":"text/plain","dataBase64":"aGVsbG8="}]
             }),
         )
         .await;
@@ -759,6 +849,19 @@ async fn direct_chat_mention_delegates_to_deep_drill_and_injects_clean_pass2_res
     assert!(!pass2_prompt.contains("<rewritten_prompt>"));
 
     let host_prompt = fixture.invocation(3, "prompt");
+    let host_args = fixture.invocation(3, "argv");
+    assert!(host_prompt.contains("host-only.txt"));
+    let host_dir = host_args
+        .lines()
+        .find(|arg| arg.ends_with("/conv-market-research-id"))
+        .expect("host file access");
+    for (pass, prompt) in [(1, &pass1_prompt), (2, &pass2_prompt)] {
+        let args = fixture.invocation(pass, "argv");
+        for private in ["host-only.txt", host_dir, "hello", "aGVsbG8="] {
+            assert!(!args.contains(private));
+            assert!(!prompt.contains(private));
+        }
+    }
     assert!(
         host_prompt.contains(
             "[협업 봇 @딥 드릴 분석 결과]\nDeep Drill Pass 2 clean market research findings."
@@ -793,7 +896,7 @@ async fn direct_chat_mention_delegates_to_deep_drill_and_injects_clean_pass2_res
     assert!(
         tool_events.iter().any(|ev| ev["kind"] == "bot"
             && ev["name"] == "딥 드릴"
-            && ev["detail"] == "협업 분석"),
+            && ev["detail"].as_str().is_some_and(scoped_reply)),
         "{tool_events:?}"
     );
     assert!(
@@ -996,7 +1099,7 @@ async fn bot_instructions_mention_does_not_auto_delegate_and_explicit_korean_men
             && ev["name"] == "딥 드릴"
             && ev["tool"] == "딥 드릴"
             && ev["status"] == "done"
-            && ev["detail"] == "협업 분석"),
+            && ev["detail"].as_str().is_some_and(scoped_reply)),
         "{tool_events:?}"
     );
     assert!(

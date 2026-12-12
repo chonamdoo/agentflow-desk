@@ -767,15 +767,19 @@ pub async fn handle_pinned_release_skill_turn(
         let attachment_context = input.attachment_context;
         let actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
         let res = run_db(ctx.db, move |db| {
-            let (mut payload, mut turn) =
-                prepare_direct_chat_turn(db, &bid_turn, &body_owned, &attachments_for_turn)?;
+            let (mut payload, mut turn) = prepare_direct_chat_turn(
+                db,
+                &bid_turn,
+                &body_owned,
+                &attachments_for_turn,
+                actor_grant,
+            )?;
             if let Some(turn) = turn.as_mut() {
                 turn.model_selection = model_selection;
                 turn.effort_override = effort_override;
                 turn.attachment_context = attachment_context;
                 turn.attachments = attachments_for_turn;
                 turn.pinned_skill = Some((skill_label.clone(), skill_instructions));
-                turn.elevation_grant = actor_grant;
             }
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("release".to_string(), Value::String(skill_label));
@@ -812,7 +816,7 @@ pub async fn handle_pinned_release_skill_turn(
                 }
                 json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
             }
-            Err(err) => db_error_response(err, &b1),
+            Err(err) => super::bots_platform::direct_chat_error(err, ctx),
         });
     }
 
