@@ -1,0 +1,41 @@
+<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AgentFlow · 대화와 작업</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo",system-ui,sans-serif;background:#f2f1f6;color:#24212f;letter-spacing:-.025em;word-break:keep-all}a{color:#664796;text-decoration:none}a:hover{text-decoration:underline}button,select,a.open{font:inherit;font-weight:570;cursor:pointer;border-radius:13px;min-height:42px;padding:8px 14px;color:#3b354e;border:1px solid #e1dfea;background:white}button[aria-pressed=true],a.open{background:#382856;color:#fff;border-color:#382856}
+main,header{width:min(1370px,94vw);margin:auto}header,.line,nav,.buttons{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{padding:22px 0}header img{height:34px}header strong{font-size:20px;letter-spacing:-.045em}.buttons,header nav{margin-left:auto}h1{font-size:29px;letter-spacing:-.048em;margin:20px 0 4px}p{margin:0 0 22px;color:#6b6579}nav{gap:7px}section{margin-bottom:37px}.line{justify-content:space-between;margin:0 0 13px}.line span{color:#746391;font-size:13px;margin-right:12px}.line b{font-size:17px}#grid{display:grid;align-items:start;gap:24px;margin:26px 0 48px}#grid.mobile{grid-template-columns:repeat(3,1fr)}.shot img{width:100%;height:auto;display:block;border-radius:17px;box-shadow:0 4px 16px #251a4312}#grid.mobile .shot img{border-radius:29px}iframe{display:block;border:0;overflow:hidden;transform-origin:top left;background:#1b1a21}dialog{border:0;border-radius:20px;padding:0;max-width:98vw;max-height:99dvh;overflow:hidden;background:#fff}dialog::backdrop{background:#17131fbd}dialog .line{padding:8px 12px;margin:0}.frame{margin:auto;overflow:hidden}.heading{border-bottom:1px solid #dcd9e6;padding:0 0 17px}small{color:#615973}footer{padding:28px 0 46px;border-top:1px solid #dcd9e6}.stack{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+@media(max-width:900px){#grid.mobile{grid-template-columns:repeat(2,1fr)}header nav{margin-left:0}}
+@media(max-width:610px){#grid.mobile{grid-template-columns:1fr}main,header{width:92vw}h1{font-size:23px;margin-top:4px}button,select,a.open{font-size:14px;padding:8px 10px}header strong{font-size:18px}.buttons{margin-left:0}#grid{gap:4px}.line b{font-size:15px}}
+</style>
+<header><img src="images/existing-icon.png" alt=""><strong>AgentFlow</strong><nav><a class="open" href="Mobile.html">프로젝트 · 봇 · 이슈 열기</a><a href="index.html">기존 시안 전체</a>　<a href="design-qa.md">검증 기록</a></nav></header>
+<main><div class="heading"><h1>대화와 작업 이어가기</h1><p>프로젝트 24개 · 대화 960개 · 개인 봇 3개 · 그룹 2개. 화면을 누르면 그 상태에서 직접 조작할 수 있습니다.</p><div class="line"><nav id="devices"></nav><div class="buttons"><select id="theme" aria-label="테마"><option value="dark">다크</option><option value="light">라이트</option></select><select id="jump" aria-label="화면 이동"><option value="">화면 이동</option></select></div></div><small>브라우저용 시안입니다. 새로고침하면 초기화됩니다. 저장소 기록은 2026년 12월 12일 22시 37분 기준입니다.</small></div><div id="grid"></div><footer><a href="all.html">기존 전체 화면 모음</a>　　 <a href="compare.html">이전 제품과 비교</a>　　 <a href="AgentFlow.html">데스크톱 조작</a></footer></main>
+<dialog id="demo"><div class="line"><b id="name"></b><div class="stack"><a id="raw" target="_blank" rel="noopener">새 창</a><button id="close">닫기</button></div></div><div class="frame"><iframe title="AgentFlow 작동 시안"></iframe></div></dialog>
+<script>
+const $=id=>document.getElementById(id)
+const devices=[[390,844,'iOS'],[360,740,'Android'],[1280,800,'웹'],[1440,900,'Mac']]
+const list={project:'프로젝트 개요',bot:'봇 상세',pulls:'이슈 · PR',home:'홈',projects:'프로젝트 목록',search:'같은 제목 찾기',session:'이전 대화',bots:'개인 봇과 그룹',personal:'개인 봇 대화',create:'그룹 만들기',group:'그룹 대화',reply:'답장할 봇 선택',addressed:'멘션과 첨부',offline:'연결 끊김',sent:'요청 후',approval:'변경 승인'}
+let sel=Number(new URLSearchParams(location.search).get('device'))||390
+if(!devices.some(([w])=>w===sel))sel=390
+const frame=document.querySelector('iframe'),wrap=document.querySelector('.frame')
+function fit(){
+ const [w,h]=devices.find(d=>d[0]===sel)
+ const scale=Math.min(1,(innerWidth-20)/w,(innerHeight-88)/h)
+ frame.width=w;frame.height=h;frame.style.transform='scale('+scale+')';wrap.style.width=w*scale+'px';wrap.style.height=h*scale+'px'
+}
+function draw(){
+ const [w,h,p]=devices.find(d=>d[0]===sel),mobile=w<700,theme=$('theme').value
+ $('devices').innerHTML=devices.map(([n,height,label])=>`<button aria-pressed="${w===n}" data-width="${n}">${label} · ${n}</button>`).join('')
+ const flows=Object.entries(list).filter(([id])=>mobile||!['bot','project','pulls','approval'].includes(id))
+ $('jump').innerHTML='<option value="">화면 이동</option>'+flows.map(([id,t])=>`<option value="${id}">${t}</option>`).join('')
+ $('grid').className=mobile?'mobile':''
+ $('grid').innerHTML=flows.map(([key,title],n)=>{
+ const src='journeys/'+w+'-'+theme+'-'+key+'.png',url=(mobile?'Mobile':'AgentFlow')+'.html?p='+p+'&theme='+theme+'&flow='+key
+ return `<section id="${key}"><div class="line"><b><span>${String(n+1).padStart(2,'0')}</span>${title}</b><a href="${src}" target="_blank" rel="noopener">원본 ↗</a></div><a class="shot" data-name="${title}" href="${url}"><img src="${src}" loading="lazy" width="${w}" height="${h}" alt="${title} 조작"></a></section>`
+ }).join('')
+}
+$('devices').onclick=e=>{if(e.target.dataset.width){sel=+e.target.dataset.width;draw()}}
+$('theme').onchange=draw
+$('jump').onchange=e=>$(e.target.value)?.scrollIntoView()
+$('grid').onclick=e=>{const a=e.target.closest('.shot');if(!a||e.metaKey||e.ctrlKey)return;e.preventDefault();fit();$('name').textContent=a.dataset.name;$('raw').href=a.href;frame.src=a.href;$('demo').showModal()}
+$('close').onclick=()=>$('demo').close()
+$('demo').onclose=()=>frame.src='about:blank'
+window.onresize=fit;draw()
+</script></html>
