@@ -288,6 +288,22 @@ pub struct RegisterArtifactParams<'a> {
     pub session_id: Option<&'a str>,
 }
 
+pub(crate) fn register_artifact_on_conn(
+    conn: &Connection,
+    input: &RegisterArtifactParams<'_>,
+) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO artifacts \
+         (id, kind, name, media_type, path, size_bytes, sha256, project_id, session_id, thread_id, item_id, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, ?10)",
+        params![
+            input.id, input.kind, input.name, input.media_type, input.rel_path,
+            input.size_bytes, input.sha256, input.project_id, input.session_id, now_iso(),
+        ],
+    )?;
+    Ok(())
+}
+
 fn stamp_genui_block_ids(mut entry: Value, item_id: &str) -> Value {
     let fence_index = entry.get("fenceIndex").and_then(Value::as_u64).unwrap_or(0);
     let block_id = format!("{item_id}:{fence_index}");
@@ -2589,29 +2605,7 @@ impl DeskDb {
         &self,
         input: &crate::write_sessions::RegisterArtifactParams<'_>,
     ) -> Result<(), DbError> {
-        let now = now_iso();
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                tx.execute(
-                    "INSERT OR IGNORE INTO artifacts \
-                     (id, kind, name, media_type, path, size_bytes, sha256, project_id, session_id, thread_id, item_id, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, ?10)",
-                    params![
-                        input.id,
-                        input.kind,
-                        input.name,
-                        input.media_type,
-                        input.rel_path,
-                        input.size_bytes,
-                        input.sha256,
-                        input.project_id,
-                        input.session_id,
-                        now,
-                    ],
-                )?;
-                Ok(())
-            })
-        })
+        self.with_write_tx(|tx| register_artifact_on_conn(tx, input))
     }
 
     pub fn next_queued_session_turn_with_attachments(

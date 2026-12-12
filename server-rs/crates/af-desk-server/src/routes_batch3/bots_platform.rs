@@ -2625,7 +2625,7 @@ async fn handle_rooms_route(
                 prepare_room_uploads(&data_dir_for_att, &rid_for_att, &raw_body)
             })
             .await;
-            let (mut body, pending) = match ingest_res {
+            let (mut body, mut pending) = match ingest_res {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(err)) => return Some(ctx.err(err.status, err.code, &err.message)),
                 Err(err) => {
@@ -2694,31 +2694,20 @@ async fn handle_rooms_route(
                         Some(&rid_for_db),
                     )?;
                 }
-                let sent = db.send_p4_room_message_recording(
-                    &rid_for_db,
-                    &body,
-                    &crate::policy_shadow::room_turn_grant_flags(&rid_for_db, room_msg_grant),
-                )?;
+                let flags =
+                    crate::policy_shadow::room_turn_grant_flags(&rid_for_db, room_msg_grant);
+                let sent = if pending.has_uploads() {
+                    db.send_p4_room_message_with_uploads(&rid_for_db, &body, &flags, &mut |tx| {
+                        pending.publish_room(tx, &rid_for_db)
+                    })?
+                } else {
+                    db.send_p4_room_message_recording(&rid_for_db, &body, &flags)?
+                };
                 Ok((sent, pending.finish()))
             })
             .await;
             Some(match res {
                 Ok((v, saved_attachments)) => {
-                    register_saved_attachments_as_temp_blobs(
-                        ctx.db,
-                        ctx.data_dir,
-                        &saved_attachments,
-                    )
-                    .await;
-                    register_saved_attachments_as_artifacts(
-                        ctx.db,
-                        ctx.data_dir,
-                        None,
-                        None,
-                        &saved_attachments,
-                    )
-                    .await;
-                    pin_saved_attachments(ctx.db, &room_id, &saved_attachments).await;
                     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     let queued_only = v["queued"].as_bool() == Some(true);
                     let steered_in_flight = v["steered"].as_bool() == Some(true)
