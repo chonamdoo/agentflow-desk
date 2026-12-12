@@ -1070,7 +1070,7 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         let attachment = ChatAttachmentDraft(id: "a", name: "file.txt", mimeType: "text/plain", dataBase64: "YQ==", sizeBytes: 1)
         let target = RoomReplyTarget.bot(botId: "b", displayName: "두 번째")
         let resume = RoomDetailIntent.resumeRoom(prompt: nil, now: now)
-        for status in ["HALTED_BUDGET", "HALTED_LOOP", "ESTOPPED", "ARCHIVED", "PAUSED", "STOPPED", "HALTED"] {
+        for status in ["HALTED_BUDGET", "HALTED_LOOP", "ESTOPPED", "ARCHIVED", "CLOSED", "PAUSED", "STOPPED", "HALTED"] {
             let room = RoomSummary(id: "r", name: "방", mode: "coordinator", state: status, memberCount: 2, maxHops: 6, turnSeq: 7, members: ["a", "b"])
             let draft = RoomDetailState(roomId: "r", room: room, composerText: " 확인 ", attachments: [attachment], replyTarget: target)
             let blocked = reducer.reduce(state: draft, intent: .sendMessage(now: now))
@@ -1086,7 +1086,7 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
                 .postMessage(roomId: "r", content: "확인", turnSeq: 7, targetBotId: nil, attachments: [attachment], sendMode: nil, resume: true, replyTarget: target)
             ])
             XCTAssertTrue(reducer.reduce(state: first.state, intent: resume).effects.isEmpty)
-            let failed = reducer.reduce(state: first.state, intent: .sendFailed("turn_seq_conflict", roomId: "r"))
+            let failed = reducer.reduce(state: first.state, intent: .sendFailed("다른 기기에서 재개했습니다.", roomId: "r", code: "turn_seq_conflict"))
             XCTAssertEqual(failed.effects, [.fetchRoom(roomId: "r")])
             XCTAssertEqual(failed.state.composerText, draft.composerText)
             XCTAssertEqual(failed.state.attachments, draft.attachments)

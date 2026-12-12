@@ -488,7 +488,7 @@ public final class AppStores {
                         await MainActor.run { botsStore.send(.roomUpserted(room)) }
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.sendFailed(Self.roomErrorMessage(error), roomId: roomId))
+                        dispatch(Self.roomPostFailure(error, roomId: roomId))
                     }
                 case .postStop(let roomId):
                     do {
@@ -1031,6 +1031,14 @@ public final class AppStores {
             }
         }
         return error.localizedDescription
+    }
+
+    static func roomPostFailure(_ error: Error, roomId: String) -> RoomDetailIntent {
+        let message = roomErrorMessage(error)
+        if case DomainError.serverRefused(let code, _) = error {
+            return .sendFailed(message, roomId: roomId, code: code)
+        }
+        return .sendFailed(message, roomId: roomId)
     }
 
     private static func roomErrorMessage(_ error: Error) -> String {

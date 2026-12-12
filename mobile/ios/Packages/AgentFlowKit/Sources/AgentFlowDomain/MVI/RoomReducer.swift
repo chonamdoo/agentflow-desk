@@ -141,7 +141,7 @@ public enum RoomDetailIntent: Sendable, Equatable {
     case sendMessage(now: Date)
     case resumeRoom(prompt: String?, now: Date)
     case messageSent(RoomSummary, roomId: String? = nil)
-    case sendFailed(String, roomId: String? = nil)
+    case sendFailed(String, roomId: String? = nil, code: String? = nil)
     case stopRoom
     case stopBot(botId: String)
     case roomStopped(RoomSummary, roomId: String? = nil)
@@ -560,7 +560,7 @@ public struct RoomDetailReducer: MviReducer {
             }
             return ReduceResult(state: next)
 
-        case .sendFailed(let message, let explicitRoomId):
+        case .sendFailed(let message, let explicitRoomId, let code):
             let targetRoomId = explicitRoomId ?? next.roomId
             if let targetRoomId {
                 next.sendingRoomIds.remove(targetRoomId)
@@ -596,7 +596,7 @@ public struct RoomDetailReducer: MviReducer {
             next.sendingAttachmentCount = 0
             next.awaitingReplySince = nil
             next.errorMessage = message
-            if let targetRoomId, next.room?.canResume == true {
+            if let targetRoomId, code == "room_not_active" || code == "turn_seq_conflict" {
                 next.isLoading = true
                 return ReduceResult(state: next, effects: [.fetchRoom(roomId: targetRoomId)])
             }
