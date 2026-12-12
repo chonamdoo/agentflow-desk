@@ -366,6 +366,21 @@ async fn checkpoints_restore_handoff_and_review_real_server_journey() {
     assert_eq!(before["slopMeter"]["recent7dLessonCount"], 4);
     assert_eq!(before["slopMeter"]["tightenVerificationRecommended"], false);
 
+    let nested = harness.repo_dir.join("unborn");
+    fs::create_dir(&nested).unwrap();
+    run_git_sync(&nested, &["init", "-b", "main"]);
+    let (status, failed) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            Some(json!({"index": 0})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{failed}");
+    assert_eq!(failed["error"]["code"], "restore_failed");
+    assert!(nested.join(".git").is_dir());
+    fs::remove_dir_all(nested).unwrap();
+
     let (st, restore_t1) = harness
         .call(
             Method::POST,
@@ -627,6 +642,37 @@ async fn checkpoints_restore_handoff_and_review_real_server_journey() {
     );
     assert!(!review_wt_path.join("dirty_after_cp.txt").exists());
     assert!(!review_wt_path.join("added_after_t1.txt").exists());
+    let review_file = review_wt_path.join("src/lib.rs");
+    let source_file = harness.repo_dir.join("src/lib.rs");
+    let source_bytes = fs::read(&source_file).unwrap();
+    let original_history = wait_for_checkpoint_count(&harness, &sid, 4).await;
+    let review_history = wait_for_checkpoint_count(&harness, &review_id, 2).await;
+    fs::write(&review_file, "external change\n").unwrap();
+    for request in [
+        json!({"index": 0, "paths": ["src/lib.rs"]}),
+        json!({"turnId": review_history[1]["turnId"]}),
+        json!({"index": 0}),
+    ] {
+        let (status, body) = harness
+            .call(
+                Method::POST,
+                &format!("/api/sessions/{review_id}/restore"),
+                Some(request),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "session_read_only");
+        assert_eq!(fs::read(&review_file).unwrap(), b"external change\n");
+        assert_eq!(fs::read(&source_file).unwrap(), source_bytes);
+    }
+    assert_eq!(
+        wait_for_checkpoint_count(&harness, &sid, 4).await,
+        original_history
+    );
+    assert_eq!(
+        wait_for_checkpoint_count(&harness, &review_id, 2).await,
+        review_history
+    );
 
     let review_path = format!("/api/sessions/{sid}/review");
     let db = harness.server().state().db.clone().unwrap();
