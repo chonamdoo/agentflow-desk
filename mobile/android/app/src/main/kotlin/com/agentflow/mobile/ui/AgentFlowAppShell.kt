@@ -721,7 +721,6 @@ fun AgentFlowAppShell(
                             push(AppDestination.HealthStudio)
                         },
                         onOpenRoom = { room ->
-                            roomThreadViewModel.openRoom(room.roomId, room)
                             push(AppDestination.RoomThread(room.roomId))
                         },
                         onCreateRoomClick = { showCreateRoomSheet = true },
@@ -739,9 +738,19 @@ fun AgentFlowAppShell(
                     val installedBots = remember(snapshot?.bots) {
                         snapshot?.bots.orEmpty().toImmutableList()
                     }
-                    LaunchedEffect(key.roomId, activeHost?.id, activeHost?.baseUrl, activeHost?.pairedAtEpochMs, realtimeConnected) {
-                        if (realtimeConnected) roomThreadViewModel.openRoom(key.roomId, cachedRoom)
+                    if (activeHost == null || homeState.authExpired) {
+                        androidx.compose.foundation.layout.Column {
+                            TextButton(::pop) { Text("뒤로") }
+                            if (homeState.authExpired) Text("세션이 만료되었습니다")
+                            TextButton({ push(AppDestination.Pairing) }) { Text("기기 다시 연결") }
+                        }
+                        return@entry
                     }
+                    if (lastHost != activeHost) return@entry
+                    LaunchedEffect(key.roomId, activeHost.id, activeHost.baseUrl, activeHost.pairedAtEpochMs) {
+                        roomThreadViewModel.openRoom(key.roomId, cachedRoom)
+                    }
+                    if (roomThreadState.roomId != key.roomId) return@entry
                     RoomThreadScreen(
                         state = roomThreadState,
                         installedBots = installedBots,

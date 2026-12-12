@@ -26,6 +26,32 @@ class RoomOutboxTest {
     private fun outbox() = RoomOutbox(folder.root, NetworkModule.provideJson())
 
     @Test
+    fun pendingReadableDuringPostAndRefusedRetryIsNotOfferedAgain() = runTest {
+        val key = key("device")
+        val store = outbox()
+        val request = SendRoomMessageRequestDto(clientMessageId = "first", roomSendScope = scope, content = "draft")
+        val interrupted = runCatching {
+            store.deliver(key, request, null) {
+                val current = requireNotNull(store.pending(key))
+                assertEquals("first", current.id)
+                assertTrue(runCatching { store.discard(key, current) }.isFailure)
+                throw IOException("lost")
+            }
+        }.exceptionOrNull() as RoomDeliveryDeferred
+        val conflict = runCatching {
+            store.deliver(key, null, interrupted.pending) { throw RoomPostRefused("전송 번호 충돌") }
+        }.exceptionOrNull() as RoomDeliveryDeferred
+        assertEquals("전송 번호 충돌", conflict.message)
+        val restarted = outbox()
+        val refused = requireNotNull(restarted.pending(key))
+        assertEquals(conflict.pending, refused)
+        assertFalse(refused.canRetry)
+        assertTrue(runCatching { restarted.deliver(key, null, interrupted.pending) { RoomSendResult() } }.isFailure)
+        restarted.discard(key, refused)
+        assertNull(restarted.pending(key))
+    }
+
+    @Test
     fun lostReplySurvivesRestartAndCannotBeReplayedUnderAnotherToken() = runTest {
         val key = key("first")
         for (mode in RoomSendMode.entries) {
@@ -53,7 +79,7 @@ class RoomOutboxTest {
             assertNull(restarted.pending(key))
             file.writeBytes(byteArrayOf(1))
             val broken = requireNotNull(restarted.pending(key))
-            assertTrue(broken.damaged)
+            assertFalse(broken.canRetry)
             assertTrue(runCatching { restarted.discard(key, pending) }.isFailure)
             assertEquals(broken, restarted.pending(key))
             restarted.discard(key, broken)

@@ -298,7 +298,7 @@ class RoomThreadViewModel @Inject constructor(
     }
 
     fun retryDelivery(record: PendingRoomDelivery) {
-        if (!record.damaged) deliver(retry = record, consumeText = false)
+        if (record.canRetry) deliver(retry = record, consumeText = false)
     }
 
     private fun currentDelivery(epoch: Long, context: RoomDeliveryContext): Boolean {

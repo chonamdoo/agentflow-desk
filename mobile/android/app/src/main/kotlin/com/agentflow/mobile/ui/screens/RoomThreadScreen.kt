@@ -220,7 +220,7 @@ fun RoomThreadScreen(
         !estopActive &&
         hostMode != HostMode.QUARANTINE &&
         hostMode != HostMode.ADOPTING
-    val canStartDelivery = state.delivery != null && state.pending == null
+    val canStartDelivery = state.delivery != null && state.delivery?.roomId == state.roomId && state.pending == null
     var showEditMembersSheet by remember { mutableStateOf(false) }
     val composerFocusRequester = remember(room?.roomId) { FocusRequester() }
 
@@ -553,14 +553,15 @@ fun RoomThreadScreen(
                 }
             }
         }
-        val pending = state.pending
+        val pending = state.pending?.takeIf { state.delivery != null && state.delivery?.roomId == state.roomId }
         if (pending != null) {
             NoticeBox(
-                title = if (pending.damaged) "보류한 기록이 손상됐습니다" else "전송 결과를 확인하지 못했습니다",
-                body = "대화 내역을 확인하세요. 기록을 지우면 이 요청을 다시 보낼 수 없습니다.",
+                title = pending.notice,
+                body = if (pending.canRetry) "대화 내역을 확인하세요. 기록을 지우면 이 요청을 다시 보낼 수 없습니다."
+                    else "대화 내역을 확인하세요. 보류 기록을 지운 뒤 새 메시지를 작성할 수 있습니다.",
                 tone = NoticeTone.WARN,
             )
-            if (!pending.damaged && canMutate) {
+            if (pending.canRetry && canMutate) {
                 PrimaryActionButton("같은 요청 다시 보내기", { onRetryDelivery(pending) }, enabled = !state.isSending)
             }
             SecondaryActionButton("기록 지우기", { onDiscardDelivery(pending) }, enabled = !state.isSending)

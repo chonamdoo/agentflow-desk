@@ -23,9 +23,8 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -55,8 +54,21 @@ internal class RoomPostRefused(message: String) : Exception(message)
 class RoomOutbox internal constructor(private val directory: File, private val json: Json) {
     @Inject constructor(@ApplicationContext context: Context, json: Json) : this(File(context.noBackupFilesDir, "pending-rooms"), json)
 
-    private val locks = Array(32) { Mutex() }
-    private fun lock(key: RoomDeliveryKey) = locks[key.context.slot.hashCode() and locks.lastIndex]
+    private val active = mutableSetOf<String>()
+
+    private inline fun <T> withSlot(key: RoomDeliveryKey, action: () -> T): T {
+        val id = key.context.slot
+        check(synchronized(active) { active.add(id) }) { "이 대화의 전송이 아직 끝나지 않았습니다" }
+        return try {
+            action()
+        } finally {
+            synchronized(active) { active.remove(id) }
+        }
+    }
+
+    @Serializable
+    private class Stored(val request: SendRoomMessageRequestDto, val refusal: String? = null)
+
     private fun file(key: RoomDeliveryKey) = File(directory, key.context.slot).toPath()
     private class Saved(val record: PendingRoomDelivery, val request: SendRoomMessageRequestDto?)
 
@@ -66,14 +78,16 @@ class RoomOutbox internal constructor(private val directory: File, private val j
         } catch (_: NoSuchFileException) {
             return null
         }
-        fun damaged() = Saved(PendingRoomDelivery(digest(bytes), damaged = true), null)
+        fun damaged() = Saved(PendingRoomDelivery(digest(bytes), "보류한 기록이 손상됐습니다"), null)
         if (bytes.size < 28) return damaged()
         return try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key.secret, GCMParameterSpec(128, bytes, 0, 12))
             val body = cipher.doFinal(bytes, 12, bytes.size - 12)
-            val request = json.decodeFromString<SendRoomMessageRequestDto>(body.decodeToString())
-            if (request.roomSendScope != key.context.scope) damaged() else Saved(PendingRoomDelivery(request.clientMessageId), request)
+            val stored = json.decodeFromString<Stored>(body.decodeToString())
+            val request = stored.request
+            if (request.roomSendScope != key.context.scope) damaged()
+            else Saved(PendingRoomDelivery(request.clientMessageId, stored.refusal), request)
         } catch (_: GeneralSecurityException) {
             damaged()
         } catch (_: SerializationException) {
@@ -81,11 +95,11 @@ class RoomOutbox internal constructor(private val directory: File, private val j
         }
     }
 
-    private fun save(key: RoomDeliveryKey, request: SendRoomMessageRequestDto) {
+    private fun save(key: RoomDeliveryKey, request: SendRoomMessageRequestDto, refusal: String? = null) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key.secret)
         require(cipher.iv.size == 12)
-        val bytes = cipher.doFinal(json.encodeToString(request).toByteArray())
+        val bytes = cipher.doFinal(json.encodeToString(Stored(request, refusal)).toByteArray())
         Files.createDirectories(directory.toPath())
         val target = file(key)
         val temp = target.resolveSibling("${key.context.slot}.writing")
@@ -98,11 +112,11 @@ class RoomOutbox internal constructor(private val directory: File, private val j
     }
 
     internal suspend fun pending(key: RoomDeliveryKey) = withContext(Dispatchers.IO) {
-        lock(key).withLock { read(key)?.record }
+        read(key)?.record
     }
 
     internal suspend fun discard(key: RoomDeliveryKey, record: PendingRoomDelivery) = withContext(Dispatchers.IO) {
-        lock(key).withLock {
+        withSlot(key) {
             check(read(key)?.record == record) { "전송 기록이 바뀌었습니다" }
             Files.delete(file(key))
         }
@@ -114,10 +128,10 @@ class RoomOutbox internal constructor(private val directory: File, private val j
         retry: PendingRoomDelivery?,
         send: suspend (SendRoomMessageRequestDto) -> RoomSendResult,
     ) = withContext(Dispatchers.IO) {
-        lock(key).withLock {
+        withSlot(key) {
             val existing = read(key)
             val body = when {
-                retry != null && request == null && existing?.record == retry && !retry.damaged -> requireNotNull(existing.request)
+                retry != null && request == null && existing?.record == retry && retry.canRetry -> requireNotNull(existing.request)
                 request != null && retry == null && existing == null -> request.also { save(key, it) }
                 else -> error("전송 기록이 바뀌었습니다. 대화방을 다시 확인하세요.")
             }
@@ -128,8 +142,12 @@ class RoomOutbox internal constructor(private val directory: File, private val j
                 result
             } catch (error: CancellationException) {
                 throw error
+            } catch (error: RoomPostRefused) {
+                if (retry == null && Files.deleteIfExists(file(key))) throw error
+                val refusal = requireNotNull(error.message)
+                save(key, body, refusal)
+                throw RoomDeliveryDeferred(record.copy(refusal = refusal), error)
             } catch (error: Exception) {
-                if (retry == null && error is RoomPostRefused && file(key).toFile().delete()) throw error
                 throw RoomDeliveryDeferred(record, error)
             }
         }

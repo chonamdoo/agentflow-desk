@@ -7,7 +7,10 @@ import com.agentflow.mobile.core.model.RoomSummary
 
 data class RoomDeliveryContext(val roomId: String, val scope: String, val slot: String)
 
-data class PendingRoomDelivery(val id: String, val damaged: Boolean = false)
+data class PendingRoomDelivery(val id: String, val refusal: String? = null) {
+    val canRetry: Boolean get() = refusal == null
+    val notice: String get() = refusal ?: "전송 결과를 확인하지 못했습니다"
+}
 
 data class RoomThreadSnapshot(
     val room: RoomSummary,
@@ -26,4 +29,4 @@ data class RoomSubmission(
 )
 
 class RoomDeliveryDeferred(val pending: PendingRoomDelivery, cause: Throwable) :
-    Exception("전송 결과를 확인하지 못했습니다. 대화 내역을 확인한 뒤 같은 요청을 다시 보낼 수 있습니다.", cause)
+    Exception(pending.notice, cause)

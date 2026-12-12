@@ -264,11 +264,18 @@ class RoomRepositoryImpl @Inject constructor(
         val body = response.body()
         if (!response.isSuccessful || body == null) {
             val err = parseApiError(response.errorBody()?.string())
-            val message = mapRoomError(response.code(), err?.code, err?.message, "그룹 메시지를 보내지 못했습니다")
-            if (response.code() in 400..499 && response.code() !in setOf(408, 425, 429) &&
-                err?.code != null && err.code != "room_message_id_conflict"
-            ) throw RoomPostRefused(message)
-            throw IllegalStateException(message)
+            val code = response.code()
+            if (code in 400..499 && code != 408 && code != 425 && code != 429 && err?.code != null) {
+                val message = when {
+                    err.code == "room_message_id_conflict" -> "같은 전송 번호로 다른 내용이 등록됐습니다"
+                    err.code == "turn_seq_conflict" -> "대화 순서가 바뀌어 전송이 거절됐습니다"
+                    code == 403 -> "이 대화에 메시지를 보낼 권한이 없습니다"
+                    code == 404 -> "대화방을 찾을 수 없습니다"
+                    else -> mapRoomError(code, err.code, null, "서버에서 전송을 거절했습니다 (HTTP $code)")
+                }
+                throw RoomPostRefused(message)
+            }
+            throw IllegalStateException("그룹 메시지의 수락 여부를 확인할 수 없습니다 (HTTP $code)")
         }
         return DeskMappers.decodeRoomSendResult(body, context.roomId).also {
             require(it.room == null || it.room?.roomId == context.roomId) { "다른 방의 응답입니다" }
