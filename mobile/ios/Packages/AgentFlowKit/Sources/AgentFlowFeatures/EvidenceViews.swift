@@ -53,9 +53,9 @@ public struct EvidenceListView: View {
                 ? selected
                 : nil
         }
-        let visibleProjects = activeSelection.map { selected in
-            projectItems.filter { $0.id == selected }
-        } ?? projectItems
+        let selectedProject = activeSelection.flatMap { selected in
+            projectItems.first { $0.id == selected }
+        }
         let registeredIds = Set(projectItems.map(\.id))
         let orphanRuns = (activeSelection.map { selected in
             allRuns.filter { $0.projectId == selected && !registeredIds.contains($0.projectId ?? "") }
@@ -120,7 +120,7 @@ public struct EvidenceListView: View {
                         .buttonStyle(TactileCardButtonStyle())
                     }
 
-                    if visibleProjects.isEmpty && visibleRuns.isEmpty {
+                    if (activeSelection == nil ? projectItems.isEmpty : selectedProject == nil) && visibleRuns.isEmpty {
                         EmptyStateCard(
                             title: "등록된 프로젝트나 진행 중인 작업이 없습니다",
                             detail: "프로젝트 선택에서 추가를 누르면 연결된 Desk의 저장소를 등록할 수 있습니다."
@@ -133,7 +133,7 @@ public struct EvidenceListView: View {
                         projectRows("최근 대화", directory.recent)
                         projectRows("프로젝트", directory.other)
                     }
-                    ForEach(activeSelection == nil ? [] : visibleProjects) { project in
+                    if let project = selectedProject {
                         let projectRuns = page == .tasks ? visibleRuns.filter { $0.projectId == project.id } : []
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                             SectionHeading(text: project.name)
@@ -194,6 +194,7 @@ public struct EvidenceListView: View {
                                 runRowButton(card, palette: palette)
                             }
                         }
+                        .id("workspace-detail-\(project.id)")
                     }
 
                     if !orphanRuns.isEmpty {
@@ -268,6 +269,7 @@ public struct EvidenceListView: View {
                     .agentFlowCard()
                 }
                 .buttonStyle(TactileCardButtonStyle())
+                .accessibilityIdentifier("workspace-project-\(project.id)")
             }
         }
     }

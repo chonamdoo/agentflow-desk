@@ -198,7 +198,7 @@ public struct SettingsView: View {
     #if DEBUG
     @Environment(\.settingsBodyObserver) private var bodyObserver
     #endif
-    private let connection: ConnectionStore
+    let connection: ConnectionStore
     private let bots: BotsStore?
     private let accountFailover: AccountFailoverStore?
     private let mcpInstalls: [McpInstallSummary]
@@ -213,13 +213,11 @@ public struct SettingsView: View {
     private let onOpenDesignReference: (DesignReference) -> Void
     private let onPair: () -> Void
     @State private var actionRelay: SettingsActionRelay
-    private var page: DeskPreference?
-    private var router: AppRouter?
+    private var controls: PreferenceControls?
 
-    func focused(on page: DeskPreference, router: AppRouter) -> Self {
+    func focused(on page: DeskPreference, router: AppRouter, images: ImagePreferences) -> Self {
         var detail = self
-        detail.page = page
-        detail.router = router
+        detail.controls = PreferenceControls(page: page, connection: connection, failover: accountFailover, router: router, images: images)
         return detail
     }
 
@@ -294,9 +292,8 @@ public struct SettingsView: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                if let page, let router {
-                    PreferenceControls(page: page, connection: connection, failover: accountFailover, router: router)
-                }
+                let page = controls?.page
+                if let controls { controls }
                 if page == nil || page == .notifications {
                     SettingsThisDeviceContainer(connection: connection)
                 }
@@ -341,7 +338,7 @@ public struct SettingsView: View {
             .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .screenBackground(palette)
-        .navigationTitle(page?.rawValue ?? "설정")
+        .navigationTitle(controls?.title ?? "설정")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.large)
         #endif

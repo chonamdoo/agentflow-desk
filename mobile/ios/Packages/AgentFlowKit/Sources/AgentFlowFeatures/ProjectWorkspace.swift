@@ -232,8 +232,6 @@ private struct ProjectVision: View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             if let failure = action.failure { RefusalNoticeBanner(title: "비전을 확인하세요", detail: failure) }
             if let original {
-                TextEditor(text: $text).frame(minHeight: 200).accessibilityLabel("프로젝트 비전")
-                    .disabled(action.busy || !connection.state.canEditWorkspace)
                 HStack {
                     Button("되돌리기") { text = original }.disabled(action.busy || text == original)
                     Spacer()
@@ -241,13 +239,15 @@ private struct ProjectVision: View {
                         let draft = text
                         let id = project.id
                         action.run(connection) { client in
-                            guard try await client.vision(id) == original else {
-                                throw DomainError.invalidInput("다른 곳에서 비전을 변경했습니다. 초안을 복사한 뒤 다시 불러오세요.")
-                            }
-                            _ = try await client.vision(id, saving: draft)
+                            try await client.saveVision(id, original: original, draft: draft)
                         } success: { self.original = draft }
-                    }.disabled(action.busy || text == original || !connection.state.canEditWorkspace)
+                    }
+                    .disabled(action.busy || text == original || !connection.state.canEditWorkspace)
+                    .accessibilityIdentifier("project-vision-save")
                 }
+                TextEditor(text: $text).frame(minHeight: 200).accessibilityLabel("프로젝트 비전")
+                    .accessibilityIdentifier("project-vision-editor")
+                    .disabled(action.busy || !connection.state.canEditWorkspace)
             } else if action.failure == nil { ProgressView() }
             if action.failure != nil { Button("다시 불러오기") { revision += 1 } }
         }

@@ -75,6 +75,26 @@ final class WorkspaceNavigationTests: XCTestCase {
         XCTAssertEqual(DeskPreference.matches(""), DeskPreference.allCases)
     }
 
+    func testUtilityModelSearchAndTitleRequireExplicitSnapshotSupport() throws {
+        let cases: [(String, Bool)] = [
+            ("", false),
+            (#""capabilities":{"schema":1,"items":{}},"#, false),
+            (#""capabilities":{"schema":2,"items":{"settings.utility_model":{"state":"available"}}},"#, false),
+            (#""capabilities":{"schema":1,"items":{"settings.utility_model":{"state":"unavailable","reason":"disabled"}}},"#, false),
+            (#""capabilities":{"schema":1,"items":{"settings.utility_model":{"state":"available"}}},"#, true)
+        ]
+        for (capabilities, expected) in cases {
+            let body = #"{\#(capabilities)"settings":{"imageGeneration":{"engine":"auto"},"utilityModel":{"provider":"auto","model":"configured"}}}"#
+            let settings = try JSONDecoder().decode(WorkspaceClient.ModelSettings.self, from: Data(body.utf8))
+            let available = settings.utilityModelAvailable
+            XCTAssertEqual(settings.imageGeneration?.engine, "auto")
+            XCTAssertEqual(settings.utilityModel?.provider, expected ? "auto" : nil)
+            XCTAssertEqual(DeskPreference.matches("보조 모델", utilityModelAvailable: available), expected ? [.images] : [])
+            XCTAssertEqual(DeskPreference.matches("이미지", utilityModelAvailable: available), [.images])
+            XCTAssertEqual(DeskPreference.images.title(utilityModelAvailable: available).contains("보조 모델"), expected)
+        }
+    }
+
     func testUnpricedTurnsAreNotZeroCost() throws {
         func overview(_ unpriced: Int) throws -> UsageOverview {
             let decoder = JSONDecoder()

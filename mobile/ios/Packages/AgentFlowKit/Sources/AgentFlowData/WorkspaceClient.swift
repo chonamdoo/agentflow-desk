@@ -133,18 +133,28 @@ package struct WorkspaceClient: Sendable {
         return catalog.models
     }
 
-    package func vision(_ projectId: String, saving text: String? = nil) async throws -> String {
-        struct Document: Decodable { let projectId: String; let vision: String }
-        let path = "/api/projects/\(try segment(projectId))/vision"
-        let result: Document
-        if let text {
-            result = try await api.put(baseURL: host.baseURL, path: path, body: ["contents": text], bearerToken: token(write: true))
-            guard result.vision == text else { throw Self.mismatch }
-        } else {
-            result = try await api.get(baseURL: host.baseURL, path: path, bearerToken: token())
-        }
+    private struct VisionDocument: Decodable {
+        let projectId: String
+        let vision: String
+    }
+
+    package func vision(_ projectId: String) async throws -> String {
+        let result: VisionDocument = try await api.get(
+            baseURL: host.baseURL, path: "/api/projects/\(try segment(projectId))/vision", bearerToken: token()
+        )
         guard result.projectId == projectId else { throw Self.mismatch }
         return result.vision
+    }
+
+    package func saveVision(_ projectId: String, original: String, draft: String) async throws {
+        guard try await vision(projectId) == original else {
+            throw DomainError.invalidInput("다른 곳에서 비전을 변경했습니다. 초안을 복사한 뒤 다시 불러오세요.")
+        }
+        let result: VisionDocument = try await api.put(
+            baseURL: host.baseURL, path: "/api/projects/\(try segment(projectId))/vision",
+            body: ["vision": draft], bearerToken: token(write: true)
+        )
+        guard result.projectId == projectId, result.vision == draft else { throw Self.mismatch }
     }
 
     package struct ModelSettings: Decodable, Sendable {
@@ -159,11 +169,34 @@ package struct WorkspaceClient: Sendable {
             package let model: String?
         }
         package let imageGeneration: ImageOptions?
+        package let utilityModelAvailable: Bool
         package let utilityModel: UtilityOptions?
+
+        private enum Key: String, CodingKey {
+            case settings, imageGeneration, utilityModel, capabilities, schema, items, state
+            case utilityFlag = "settings.utility_model"
+        }
+
+        package init(from decoder: Decoder) throws {
+            let snapshot = try decoder.container(keyedBy: Key.self)
+            let settings = try snapshot.nestedContainer(keyedBy: Key.self, forKey: .settings)
+            imageGeneration = try settings.decodeIfPresent(ImageOptions.self, forKey: .imageGeneration)
+            if let capabilities = try? snapshot.nestedContainer(keyedBy: Key.self, forKey: .capabilities),
+               (try? capabilities.decode(Int.self, forKey: .schema)) == 1,
+               let items = try? capabilities.nestedContainer(keyedBy: Key.self, forKey: .items),
+               let flag = try? items.nestedContainer(keyedBy: Key.self, forKey: .utilityFlag),
+               (try? flag.decode(String.self, forKey: .state)) == "available" {
+                utilityModelAvailable = true
+                utilityModel = try settings.decodeIfPresent(UtilityOptions.self, forKey: .utilityModel)
+            } else {
+                utilityModelAvailable = false
+                utilityModel = nil
+            }
+        }
     }
 
     package func modelSettings() async throws -> ModelSettings {
-        try await api.get(baseURL: host.baseURL, path: "/api/settings", bearerToken: token())
+        try await api.get(baseURL: host.baseURL, path: "/api/snapshot", bearerToken: token())
     }
 
     package func addAccount(_ provider: AccountFailoverProvider, label: String) async throws {

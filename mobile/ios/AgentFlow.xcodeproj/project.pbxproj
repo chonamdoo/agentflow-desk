@@ -12,6 +12,7 @@
 		87918798547F1C21566B8F33 /* AgentFlowData in Frameworks */ = {isa = PBXBuildFile; productRef = 76724C86DDD8207897CE1B12 /* AgentFlowData */; };
 		8DA732CC5DE1FBFC424381C1 /* AgentFlowApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F95A439A647FD4DC462744BE /* AgentFlowApp.swift */; };
 		9705589282A33EC7C02B53F0 /* McpReadOnlyRealServerUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75BC3B35B75E7321B462ACA6 /* McpReadOnlyRealServerUITests.swift */; };
+		156406B63EECA550356231BA = {isa = PBXBuildFile; fileRef = EC933DA87C108A412FA147D8; };
 		DC9B7B87D7298B9A9B26407D /* AgentFlowFeatures in Frameworks */ = {isa = PBXBuildFile; productRef = 8D6E1B311B572C2D67CF8493 /* AgentFlowFeatures */; };
 		F0B137AF87E2ACBC1BFCF3C7 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = D56FD297B09256535331A0AE /* Assets.xcassets */; };
 		FB513E898637A8A8EDF2604F /* AgentFlowDesignSystem in Frameworks */ = {isa = PBXBuildFile; productRef = 7CD3333153FEC45DEB219E0F /* AgentFlowDesignSystem */; };
@@ -32,6 +33,7 @@
 		663B210E4718C00A8CCE36F3 /* AgentFlowUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = AgentFlowUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		6B94C65ABCBF80BB48643985 /* AgentFlow.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = AgentFlow.entitlements; sourceTree = "<group>"; };
 		75BC3B35B75E7321B462ACA6 /* McpReadOnlyRealServerUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = McpReadOnlyRealServerUITests.swift; sourceTree = "<group>"; };
+		EC933DA87C108A412FA147D8 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceRealServerUITests.swift; sourceTree = "<group>"; };
 		775053CE7D14D16ED31EC4D6 /* AgentFlowKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = AgentFlowKit; path = Packages/AgentFlowKit; sourceTree = SOURCE_ROOT; };
 		7FA87B13A6F00394B6F9534A /* AgentFlow.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = AgentFlow.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		D56FD297B09256535331A0AE /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -58,6 +60,7 @@
 			isa = PBXGroup;
 			children = (
 				75BC3B35B75E7321B462ACA6 /* McpReadOnlyRealServerUITests.swift */,
+				EC933DA87C108A412FA147D8,
 			);
 			path = UITests;
 			sourceTree = "<group>";
@@ -206,6 +209,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				9705589282A33EC7C02B53F0 /* McpReadOnlyRealServerUITests.swift in Sources */,
+				156406B63EECA550356231BA,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

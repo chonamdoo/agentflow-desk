@@ -8,7 +8,7 @@ enum DeskPreference: String, CaseIterable, Identifiable {
     case notifications = "알림과 음성"
     case shortcuts = "단축키"
     case accounts = "모델과 계정"
-    case images = "이미지와 보조 모델"
+    case images = "이미지 생성"
     case permissions = "권한과 프로젝트"
     case bots = "봇 관리"
     case connectors = "MCP와 소셜 연결"
@@ -40,7 +40,7 @@ enum DeskPreference: String, CaseIterable, Identifiable {
         case .notifications: "알림 권한 · 조용한 시간 · 음성 입력"
         case .shortcuts: "키보드로 검색하고 닫기"
         case .accounts: "계정 추가 · 제공자 · 대체 계정"
-        case .images: "이미지 생성 엔진 · 일일 한도 · 보조 모델"
+        case .images: "이미지 생성 엔진 · 일일 한도"
         case .permissions: "모바일 권한 · 프로젝트 기본값 · 확인 기준"
         case .bots: "봇 목록 · 이름과 색상 · 캐릭터"
         case .connectors: "설치 목록 · 커넥터 상태"
@@ -52,9 +52,15 @@ enum DeskPreference: String, CaseIterable, Identifiable {
         }
     }
 
-    static func matches(_ raw: String) -> [Self] {
+    func title(utilityModelAvailable: Bool) -> String {
+        self == .images && utilityModelAvailable ? "이미지와 보조 모델" : rawValue
+    }
+
+    static func matches(_ raw: String, utilityModelAvailable: Bool = false) -> [Self] {
         let query = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return allCases.filter { query.isEmpty || "\($0.group.rawValue) \($0.rawValue) \($0.detail)".localizedStandardContains(query) }
+        return allCases.filter {
+            query.isEmpty || "\($0.group.rawValue) \($0.title(utilityModelAvailable: utilityModelAvailable)) \($0.detail)".localizedStandardContains(query)
+        }
     }
 }
 
@@ -63,14 +69,37 @@ struct SettingsHub: View {
     let router: AppRouter
     @State private var query = ""
     @State private var page: DeskPreference?
+    @State private var models: WorkspaceClient.ModelSettings?
+    @State private var failure: String?
+    @State private var retry = 0
+    @State private var loadedRequest: ModelRequest?
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.scenePhase) private var scenePhase
+
+    private struct ModelRequest: Equatable {
+        let profile: RemoteHostProfile?
+        let instanceId: String?
+        let healthy: Bool?
+        let retry: Int
+    }
 
     var body: some View {
-        let matches = DeskPreference.matches(query)
+        let connection = settings.connection
+        let state = connection.state
+        let request = ModelRequest(
+            profile: state.requiresRepair || scenePhase == .background ? nil : state.activeProfile,
+            instanceId: state.health?.instanceId, healthy: state.health?.ok, retry: retry
+        )
+        let images = ImagePreferences(
+            settings: loadedRequest == request ? models : nil,
+            failure: loadedRequest == request ? failure : nil,
+            retry: { retry += 1 }
+        )
+        let matches = DeskPreference.matches(query, utilityModelAvailable: images.utilityModelAvailable)
         let palette = AgentFlowPalette.resolved(for: scheme)
         Group {
             if let page {
-                settings.focused(on: page, router: router)
+                settings.focused(on: page, router: router, images: images)
                     .safeAreaInset(edge: .top, alignment: .leading, spacing: 0) {
                         Button { self.page = nil } label: {
                             Label("설정 목록", systemImage: "chevron.left").frame(minHeight: 44)
@@ -94,7 +123,7 @@ struct SettingsHub: View {
                                 VStack(spacing: 0) {
                                     ForEach(rows) { item in
                                         Button { select(item) } label: {
-                                            NavRowLabel(title: item.rawValue, subtitle: item.detail)
+                                            NavRowLabel(title: item.title(utilityModelAvailable: images.utilityModelAvailable), subtitle: item.detail)
                                         }
                                         .buttonStyle(TactileCardButtonStyle())
                                         if item != rows.last { Divider() }
@@ -110,6 +139,21 @@ struct SettingsHub: View {
                 .screenBackground(palette)
             }
         }
+        .task(id: request) {
+            models = nil
+            failure = nil
+            loadedRequest = request
+            do {
+                guard request.profile != nil, let client = state.workspace else { throw DomainError.noActiveProfile }
+                let result = try await client.modelSettings()
+                guard !Task.isCancelled else { return }
+                models = result
+            } catch {
+                guard !Task.isCancelled else { return }
+                if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+                failure = (error as? DomainError)?.userFacingMessageKo ?? "Desk 연결을 확인하세요."
+            }
+        }
     }
 
     private func select(_ item: DeskPreference) {
@@ -123,6 +167,8 @@ struct PreferenceControls: View {
     let connection: ConnectionStore
     let failover: AccountFailoverStore?
     let router: AppRouter
+    let images: ImagePreferences
+    var title: String { page.title(utilityModelAvailable: images.utilityModelAvailable) }
     @AppStorage("desk.appearance") private var appearance = "system"
     @AppStorage("home.showSuggestions") private var suggestions = true
     @AppStorage("home.sendSuggestion") private var immediate = false
@@ -158,7 +204,7 @@ struct PreferenceControls: View {
         case .shortcuts:
             KeyValueCard(rows: [("홈에서 전체 검색", "⌘ K"), ("검색 결과가 한 개일 때 선택", "Return"), ("검색 닫기", "Esc")])
         case .images:
-            ImagePreferences(connection: connection)
+            images
         case .permissions:
             Button("모바일 권한 확인") { router.push(.capabilities) }
             Button("프로젝트와 새 세션 기본값") { router.projectsPath.removeAll(); router.selectedTab = .projects }
@@ -214,40 +260,32 @@ private struct AddAccountSheet: View {
     }
 }
 
-private struct ImagePreferences: View {
-    let connection: ConnectionStore
-    @State private var settings: WorkspaceClient.ModelSettings?
-    @State private var failure: String?
-    @State private var retry = 0
+struct ImagePreferences: View {
+    let settings: WorkspaceClient.ModelSettings?
+    let failure: String?
+    let retry: () -> Void
+
+    var utilityModelAvailable: Bool { settings?.utilityModelAvailable == true }
 
     var body: some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             if let failure {
-                EmptyStateCard(title: "모델 설정을 불러오지 못했습니다", detail: failure, actionTitle: "다시 시도") { retry += 1 }
+                EmptyStateCard(title: "모델 설정을 불러오지 못했습니다", detail: failure, actionTitle: "다시 시도", action: retry)
             } else if let settings {
                 KeyValueCard(rows: [
                     ("이미지 엔진", settings.imageGeneration?.engine ?? "정보 없음"),
                     ("기본 크기", settings.imageGeneration?.defaultSize ?? "정보 없음"),
                     ("품질", settings.imageGeneration?.quality ?? "정보 없음"),
-                    ("일일 한도", settings.imageGeneration?.dailyCap.map { "\($0)장" } ?? "정보 없음"),
-                    ("보조 모델 제공자", settings.utilityModel?.provider ?? "정보 없음"),
-                    ("보조 모델", settings.utilityModel?.model ?? "지정 안 됨")
+                    ("일일 한도", settings.imageGeneration?.dailyCap.map { "\($0)장" } ?? "정보 없음")
                 ])
-                Text("이미지 생성과 보조 모델 설정은 데스크톱에서 변경합니다.").font(.footnote)
+                if utilityModelAvailable {
+                    KeyValueCard(rows: [
+                        ("보조 모델 제공자", settings.utilityModel?.provider ?? "정보 없음"),
+                        ("보조 모델", settings.utilityModel?.model ?? "지정 안 됨")
+                    ])
+                }
+                Text("이 설정은 데스크톱에서 변경합니다.").font(.footnote)
             } else { ProgressView() }
         }
-        .task(id: retry) {
-            failure = nil
-            do {
-                guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
-                let result = try await client.modelSettings()
-                if !Task.isCancelled { settings = result }
-            } catch {
-                guard !Task.isCancelled else { return }
-                if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
-                failure = (error as? DomainError)?.userFacingMessageKo ?? "Desk 연결을 확인하세요."
-            }
-        }
-        .onChange(of: connection.state.activeProfile?.id) { _, _ in settings = nil; retry += 1 }
     }
 }

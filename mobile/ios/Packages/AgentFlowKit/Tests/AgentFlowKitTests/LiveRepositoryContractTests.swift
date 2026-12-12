@@ -1704,6 +1704,62 @@ extension LiveRepositoryContractTests {
         XCTAssertTrue(MockDeskURLProtocol.recordedRequests().isEmpty)
     }
 
+    func testVisionEditChecksOriginalAndWritesOnlyTheVisionFieldOnce() async throws {
+        let (repo, profiles) = try await makeRepository()
+        let current = await profiles.activeProfile()
+        let workspace = repo.workspace(for: try XCTUnwrap(current))
+        let draft = "# 다음 목표\n\n  한국어 & \"인용\"\n"
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.path, "/api/projects/p1/vision")
+            if request.httpMethod == "GET" {
+                return (try self.response(url), Data(#"{"projectId":"p1","vision":"원본"}"#.utf8))
+            }
+            let body = try self.jsonBody(request)
+            XCTAssertEqual(body as? [String: String], ["vision": draft])
+            let receipt = Data(##"{"ok":true,"projectId":"p1","vision":"# 다음 목표\n\n  한국어 & \"인용\"\n"}"##.utf8)
+            return (try self.response(url), receipt)
+        }
+        try await workspace.saveVision("p1", original: "원본", draft: draft)
+        XCTAssertEqual(MockDeskURLProtocol.recordedRequests().map(\.httpMethod), ["GET", "PUT"])
+    }
+
+    func testVisionChangedOnDeskPreservesRemoteEditWithoutWriting() async throws {
+        let (repo, profiles) = try await makeRepository()
+        let current = await profiles.activeProfile()
+        let workspace = repo.workspace(for: try XCTUnwrap(current))
+        MockDeskURLProtocol.configure { request in
+            (try self.response(XCTUnwrap(request.url)), Data(#"{"projectId":"p1","vision":"다른 곳에서 수정"}"#.utf8))
+        }
+        do {
+            try await workspace.saveVision("p1", original: "원본", draft: "모바일 수정")
+            XCTFail("원본이 변경된 비전을 덮어썼습니다.")
+        } catch DomainError.invalidInput(let message) {
+            XCTAssertTrue(message.contains("초안"))
+        }
+        XCTAssertEqual(MockDeskURLProtocol.recordedRequests().map(\.httpMethod), ["GET"])
+    }
+
+    func testModelSettingsDropTheUtilityModelWhenTheNextSnapshotDisablesIt() async throws {
+        let (repo, profiles) = try await makeRepository()
+        let current = await profiles.activeProfile()
+        let workspace = repo.workspace(for: try XCTUnwrap(current))
+        for available in [true, false] {
+            MockDeskURLProtocol.configure { request in
+                let url = try XCTUnwrap(request.url)
+                XCTAssertEqual(url.path, "/api/snapshot")
+                let flag = available ? #"{"state":"available"}"# : #"{"state":"unavailable","reason":"disabled"}"#
+                let body = #"{"capabilities":{"schema":1,"items":{"settings.utility_model":\#(flag)}},"settings":{"imageGeneration":{"dailyCap":0},"utilityModel":{"provider":"auto","model":"configured"}}}"#
+                return (try self.response(url), Data(body.utf8))
+            }
+            let settings = try await workspace.modelSettings()
+            XCTAssertEqual(settings.imageGeneration?.dailyCap, 0)
+            XCTAssertEqual(settings.utilityModelAvailable, available)
+            XCTAssertEqual(settings.utilityModel?.model, available ? "configured" : nil)
+            XCTAssertEqual(MockDeskURLProtocol.recordedRequests().map(\.httpMethod), ["GET"])
+        }
+    }
+
     func testProjectRegistrationRequiresKitReceiptAndDoesNotRetryAsLegacyCreation() async throws {
         let (repo, profiles) = try await makeRepository()
         let current = await profiles.activeProfile()
