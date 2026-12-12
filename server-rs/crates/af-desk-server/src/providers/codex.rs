@@ -850,7 +850,7 @@ impl QuotaProbe for CodexAdapter {
             account,
         )?;
         tokio::time::timeout(DISCOVERY_TIMEOUT, async {
-            let mut cmd = Command::new(bin);
+            let mut cmd = crate::git_env::command_tokio_without_git_env(bin);
             cmd.arg("app-server")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -1328,7 +1328,7 @@ async fn discover_codex_models(
     bin_path: &Path,
     child_env: &ChildDiscoveryEnv,
 ) -> Result<Vec<Value>, String> {
-    let mut cmd = Command::new(bin_path);
+    let mut cmd = crate::git_env::command_tokio_without_git_env(bin_path);
     cmd.arg("app-server")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -1204,6 +1204,12 @@ fn metrics_exact_spec_6_3_h1_h4_gr1_gr4_c1_c4_n1_n3_and_denominators() {
                 Some(FindingOutcome::NotWorthFixing),
             ),
         ],
+        diff_loc: None,
+        shadow_observation: false,
+        would_be_auto: false,
+        outcome_resolved: None,
+        reviewer_pair_kind: None,
+        same_provider_duplicate: false,
     };
 
     let unit2 = UnitMetricsRecord {
@@ -1266,6 +1272,12 @@ fn metrics_exact_spec_6_3_h1_h4_gr1_gr4_c1_c4_n1_n3_and_denominators() {
                 Some(FindingOutcome::Fixed),
             ),
         ],
+        diff_loc: None,
+        shadow_observation: false,
+        would_be_auto: false,
+        outcome_resolved: None,
+        reviewer_pair_kind: None,
+        same_provider_duplicate: false,
     };
 
     let unit3 = UnitMetricsRecord {
@@ -1322,6 +1334,12 @@ fn metrics_exact_spec_6_3_h1_h4_gr1_gr4_c1_c4_n1_n3_and_denominators() {
                 None,
             ),
         ],
+        diff_loc: None,
+        shadow_observation: false,
+        would_be_auto: false,
+        outcome_resolved: None,
+        reviewer_pair_kind: None,
+        same_provider_duplicate: false,
     };
 
     let unit4 = UnitMetricsRecord {
@@ -1352,6 +1370,12 @@ fn metrics_exact_spec_6_3_h1_h4_gr1_gr4_c1_c4_n1_n3_and_denominators() {
         spot_checked: false,
         spot_problem: false,
         findings: vec![],
+        diff_loc: None,
+        shadow_observation: false,
+        would_be_auto: false,
+        outcome_resolved: None,
+        reviewer_pair_kind: None,
+        same_provider_duplicate: false,
     };
 
     let input = MetricsInput {

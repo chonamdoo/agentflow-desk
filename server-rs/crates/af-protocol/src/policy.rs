@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-const ALWAYS_FORBIDDEN_CONFIG_DIR_SEGMENTS: &[&str] = &[".git", ".ssh", ".aws"];
 pub const MAX_POLICY_SYMLINK_HOPS: usize = 16;
 
 pub const FORBIDDEN_CONFIG_FILENAMES: &[&str] = &[
@@ -31,12 +30,18 @@ pub const STANDARD_PROVIDER_HOME_ENV_VARS: &[(&str, bool)] = &[
     ("AGY_HOME", false),
 ];
 
-const HOME_CONFIG_ALLOWED_PREFIXES: &[&str] = &[
+pub const HOME_CONFIG_ALLOWED_PREFIXES: &[&str] = &[
     ".claude/",
     ".codex/",
     ".gemini/antigravity-cli/",
     ".agents/",
 ];
+
+pub fn is_allowed_home_config_relative_path(normalized_rel: &str) -> bool {
+    HOME_CONFIG_ALLOWED_PREFIXES
+        .iter()
+        .any(|prefix| normalized_rel.starts_with(prefix))
+}
 
 const AGENTFLOW_INSTRUCTIONS_FILE: &str = "INSTRUCTIONS.md";
 
@@ -266,19 +271,8 @@ pub fn is_protected_config_write_target(input: &ConfigWritePolicyInput<'_>) -> b
     if is_forbidden_config_filename(&norm_rel) || is_forbidden_config_filename(&norm_target) {
         return true;
     }
-    for candidate in [&norm_rel, &norm_target] {
-        for segment in candidate.split('/') {
-            if segment == ".." {
-                return true;
-            }
-            let seg_lower = fold_path_case(segment);
-            if ALWAYS_FORBIDDEN_CONFIG_DIR_SEGMENTS
-                .iter()
-                .any(|protected| seg_lower == *protected)
-            {
-                return true;
-            }
-        }
+    if is_protected_write_target(&norm_rel, &[]) {
+        return true;
     }
     let target_folded = fold_path_case(&norm_target);
     let norm_data = normalize_slash_path(input.resolved_data_dir);
@@ -288,29 +282,23 @@ pub fn is_protected_config_write_target(input: &ConfigWritePolicyInput<'_>) -> b
         return true;
     }
 
-    let target_has_agent_flow = norm_target
-        .split('/')
-        .any(|seg| fold_path_case(seg) == ".agent-flow")
-        || norm_rel
-            .split('/')
-            .any(|seg| fold_path_case(seg) == ".agent-flow");
-    let target_in_data_dir = path_equals_or_under_folded(&target_folded, &data_folded);
-    if target_has_agent_flow || target_in_data_dir {
-        let is_allowed_agentflow_instructions = input.root == ConfigWriteRoot::Agentflow
-            && norm_rel == AGENTFLOW_INSTRUCTIONS_FILE
-            && (target_folded
+    let is_allowed_agentflow_instructions = input.root == ConfigWriteRoot::Agentflow
+        && norm_rel == AGENTFLOW_INSTRUCTIONS_FILE
+        && (target_folded
+            == fold_path_case(&join_normalized_path(
+                input.resolved_base_dir,
+                &format!(".agent-flow/{AGENTFLOW_INSTRUCTIONS_FILE}"),
+            ))
+            || target_folded
                 == fold_path_case(&join_normalized_path(
-                    input.resolved_base_dir,
-                    &format!(".agent-flow/{AGENTFLOW_INSTRUCTIONS_FILE}"),
-                ))
-                || target_folded
-                    == fold_path_case(&join_normalized_path(
-                        &norm_data,
-                        AGENTFLOW_INSTRUCTIONS_FILE,
-                    )));
-        if !is_allowed_agentflow_instructions {
-            return true;
-        }
+                    &norm_data,
+                    AGENTFLOW_INSTRUCTIONS_FILE,
+                )));
+
+    if path_equals_or_under_folded(&target_folded, &data_folded)
+        && !is_allowed_agentflow_instructions
+    {
+        return true;
     }
 
     let resolve_home_provider_dir = |home_dir: &str, rel: &str| -> String {
@@ -355,19 +343,23 @@ pub fn is_protected_config_write_target(input: &ConfigWritePolicyInput<'_>) -> b
         }),
     };
 
-    for dir in input.protected_login_dirs {
-        let dir_folded = fold_path_case(&normalize_slash_path(dir));
-        if !path_equals_or_under_folded(&target_folded, &dir_folded) {
-            continue;
-        }
-        let exempted = allowed_login_dir_folded.as_deref().is_some_and(|allowed| {
-            allowed == dir_folded && path_strictly_under_folded(&target_folded, allowed)
-        });
-        if !exempted {
-            return true;
-        }
-    }
-    false
+    let non_exempt_login_dirs: Vec<String> = input
+        .protected_login_dirs
+        .iter()
+        .filter(|dir| {
+            let dir_folded = fold_path_case(&normalize_slash_path(dir));
+            !allowed_login_dir_folded.as_deref().is_some_and(|allowed| {
+                allowed == dir_folded && path_strictly_under_folded(&target_folded, allowed)
+            })
+        })
+        .cloned()
+        .collect();
+
+    is_protected_write_target_allowing_agent_flow(
+        &norm_target,
+        &non_exempt_login_dirs,
+        is_allowed_agentflow_instructions,
+    )
 }
 
 #[cfg(test)]
@@ -475,5 +467,31 @@ mod tests {
             "/policy-test-root/HOME/ÜBER/secret",
             &["/policy-test-root/home/über".to_string()],
         ));
+        assert!(is_allowed_home_config_relative_path(".claude/CLAUDE.md"));
+        assert!(is_allowed_home_config_relative_path(".codex/config.toml"));
+        assert!(is_allowed_home_config_relative_path(
+            ".gemini/antigravity-cli/settings.json"
+        ));
+        assert!(is_allowed_home_config_relative_path(".agents/rules.md"));
+        assert!(!is_allowed_home_config_relative_path(".ssh/config"));
+        assert!(!is_allowed_home_config_relative_path(".claude"));
+        assert!(is_protected_config_write_target(&ConfigWritePolicyInput {
+            root: ConfigWriteRoot::Agentflow,
+            resolved_base_dir: "/policy-test-root/repo/.git",
+            normalized_rel: "INSTRUCTIONS.md",
+            resolved_target: "/policy-test-root/repo/.git/.agent-flow/INSTRUCTIONS.md",
+            resolved_data_dir: "/policy-test-root/data",
+            resolved_home_dir: Some("/policy-test-root/home"),
+            protected_login_dirs: &login_dirs,
+        }));
+        assert!(is_protected_config_write_target(&ConfigWritePolicyInput {
+            root: ConfigWriteRoot::Agentflow,
+            resolved_base_dir: "/policy-test-root/home/.claude",
+            normalized_rel: "INSTRUCTIONS.md",
+            resolved_target: "/policy-test-root/home/.claude/.agent-flow/INSTRUCTIONS.md",
+            resolved_data_dir: "/policy-test-root/data",
+            resolved_home_dir: Some("/policy-test-root/home"),
+            protected_login_dirs: &login_dirs,
+        }));
     }
 }

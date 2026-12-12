@@ -5,6 +5,8 @@ import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.BotLiveReducer
 import com.agentflow.mobile.domain.mvi.BotLiveUiIntent
 import com.agentflow.mobile.domain.mvi.BotLiveUiState
+import com.agentflow.mobile.domain.mvi.McpFailureSource
+import com.agentflow.mobile.ui.screens.mcpErrorBannerTitle
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -80,10 +82,30 @@ class McpMarketplaceMobileTest {
         assertFalse("github" in finished.mcpBusyInstallIds)
         assertTrue(finished.mcpInstalls[0].isAttached("bot-2"))
 
-        val failed = BotLiveReducer.reduce(
+        val loadFailed = BotLiveReducer.reduce(
             finished,
-            BotLiveUiIntent.McpFailed("불러오기 실패"),
+            BotLiveUiIntent.McpLoadFailed("새로고침 불러오기 실패"),
         ).state
-        assertEquals("불러오기 실패", failed.mcpError)
+        assertEquals("새로고침 불러오기 실패", loadFailed.mcpError)
+        assertEquals(McpFailureSource.LOAD, loadFailed.mcpErrorSource)
+        assertEquals(3, loadFailed.mcpInstalls.size)
+        assertEquals("MCP 연결 목록 불러오기 실패", mcpErrorBannerTitle(loadFailed.mcpErrorSource))
+
+        val toggleStartedAgain = BotLiveReducer.reduce(
+            loadFailed,
+            BotLiveUiIntent.McpToggleStarted("github"),
+        ).state
+        assertEquals(null, toggleStartedAgain.mcpError)
+        assertEquals(null, toggleStartedAgain.mcpErrorSource)
+        assertTrue("github" in toggleStartedAgain.mcpBusyInstallIds)
+
+        val toggleFailed = BotLiveReducer.reduce(
+            toggleStartedAgain,
+            BotLiveUiIntent.McpToggleFailed("연결 변경 실패", "github"),
+        ).state
+        assertEquals("연결 변경 실패", toggleFailed.mcpError)
+        assertEquals(McpFailureSource.TOGGLE, toggleFailed.mcpErrorSource)
+        assertFalse("github" in toggleFailed.mcpBusyInstallIds)
+        assertEquals("MCP 연결 변경 실패", mcpErrorBannerTitle(toggleFailed.mcpErrorSource))
     }
 }

@@ -140,6 +140,7 @@ import com.agentflow.mobile.domain.mvi.BotLiveUiState
 import com.agentflow.mobile.domain.mvi.FormSubmitState
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
+import com.agentflow.mobile.domain.mvi.McpFailureSource
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.ui.components.ChatScreenList
@@ -596,6 +597,7 @@ fun BotThreadScreen(
             mcpInstalls = live.mcpInstalls,
             mcpBusyInstallIds = live.mcpBusyInstallIds,
             mcpError = live.mcpError,
+            mcpErrorSource = live.mcpErrorSource,
             canToggleMcp = canToggleMcp,
             onToggleMcpInstall = onToggleMcpInstall,
             mcpToggleAvailable = mcpToggleAvailable,
@@ -744,6 +746,7 @@ private fun BotThreadMessageList(
     mcpInstalls: ImmutableList<McpInstallSummary>,
     mcpBusyInstallIds: Set<String>,
     mcpError: String?,
+    mcpErrorSource: McpFailureSource? = null,
     canToggleMcp: Boolean,
     onToggleMcpInstall: (String, Boolean) -> Unit,
     mcpToggleAvailable: Boolean,
@@ -1065,7 +1068,11 @@ private fun BotThreadMessageList(
             item(key = "mcp-section", contentType = "section") { SectionLabel("연결된 MCP 도구") }
             if (mcpError != null) {
                 item(key = "mcp-error", contentType = "notice") {
-                    NoticeBox("MCP 목록 불러오기 실패", mcpError, tone = NoticeTone.DANGER)
+                    NoticeBox(
+                        mcpErrorBannerTitle(mcpErrorSource),
+                        mcpError,
+                        tone = NoticeTone.DANGER,
+                    )
                 }
             }
             val showMcpToggle = mcpToggleAvailable && canToggleMcp
@@ -2237,4 +2244,9 @@ private fun BotAutomationRowCard(
             )
         }
     }
+}
+
+internal fun mcpErrorBannerTitle(source: McpFailureSource?): String = when (source) {
+    McpFailureSource.TOGGLE -> "MCP 연결 변경 실패"
+    McpFailureSource.LOAD, null -> "MCP 연결 목록 불러오기 실패"
 }

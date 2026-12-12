@@ -51,6 +51,10 @@ const BRK_OPEN: i32 = 1;
 const INP_OK: i32 = 0;
 const INP_TRIPPED: i32 = 1;
 
+const PROV_NONE: i32 = 0;
+const PROV_SAME: i32 = 1;
+const PROV_CROSS: i32 = 2;
+
 const MAX_REVIEW_ROUNDS: i32 = 3;
 const MAX_REJECTIONS_PER_ROUND: i32 = 2;
 const MAX_EXT_PUSHES: i32 = 2;
@@ -77,18 +81,20 @@ const I_BRK_TRIP: usize = 18;
 const I_CAP_NH: usize = 19;
 const I_HUMAN_DEC: usize = 20;
 const I_EXT: usize = 21;
+const I_PROV: usize = 22;
+const I_REV_CNT: usize = 23;
 
-const F_GATE: [&str; 22] = [
+const F_GATE: [&str; 24] = [
     "stage", "head", "round", "opened", "rej", "mhead", "ahead", "cov", "fstate", "foutcome",
     "fcloser", "req", "tier", "thead", "elig", "slot", "brk", "binp", "brktrip", "capnh", "hdec",
-    "ext",
+    "ext", "prov", "revcnt",
 ];
 
-type GateState = [i32; 22];
+type GateState = [i32; 24];
 
 const INIT_GATE: GateState = [
     ST_START, 0, 0, 0, 0, -1, -1, COV_NONE, FS_NONE, FO_NONE, FC_NONE, REQ_HUMAN, TIER_STD, -1,
-    ELIG_NONE, SLOT_NONE, BRK_CLOSED, INP_OK, 0, 0, 0, 0,
+    ELIG_NONE, SLOT_NONE, BRK_CLOSED, INP_OK, 0, 0, 0, 0, PROV_NONE, 0,
 ];
 
 #[derive(Clone, Copy)]
@@ -106,6 +112,7 @@ struct GateCfg {
     breaker_auto_close: bool,
     recompute_on_head_change: bool,
     author_closes_non_fixed: bool,
+    require_cross_provider_distinct: bool,
 }
 
 impl Default for GateCfg {
@@ -124,6 +131,7 @@ impl Default for GateCfg {
             breaker_auto_close: false,
             recompute_on_head_change: true,
             author_closes_non_fixed: false,
+            require_cross_provider_distinct: true,
         }
     }
 }
@@ -148,6 +156,8 @@ fn gate_violations(s: &GateState) -> Vec<&'static str> {
     let brk_trip = s[I_BRK_TRIP];
     let cap_nh = s[I_CAP_NH];
     let human_dec = s[I_HUMAN_DEC];
+    let prov = s[I_PROV];
+    let rev_cnt = s[I_REV_CNT];
 
     let mut viols = Vec::new();
     if opened > MAX_REVIEW_ROUNDS {
@@ -194,6 +204,9 @@ fn gate_violations(s: &GateState) -> Vec<&'static str> {
     {
         viols.push("I9 차단·주요 지적이 리뷰어 수락이나 사람 결정 없이 Fixed 외 결과로 닫혔다");
     }
+    if stage == ST_ACCEPTED && (rev_cnt < 2 || prov != PROV_CROSS) {
+        viols.push("I10 같은 프로바이더 리뷰 2회로 승인 수(교차 프로바이더)를 채웠다");
+    }
     viols
 }
 
@@ -216,7 +229,7 @@ fn compute_eligibility(req: i32, tier: i32, brk: i32, c: &GateCfg) -> (i32, i32)
 fn canonical_terminal(stage: i32, req: i32, tier: i32, cap_nh: i32, human_dec: i32) -> GateState {
     [
         stage, 0, 0, 0, 0, -1, -1, COV_NONE, FS_NONE, FO_NONE, FC_NONE, req, tier, -1, ELIG_NONE,
-        SLOT_NONE, BRK_CLOSED, INP_OK, 0, cap_nh, human_dec, 0,
+        SLOT_NONE, BRK_CLOSED, INP_OK, 0, cap_nh, human_dec, 0, PROV_NONE, 0,
     ]
 }
 
@@ -414,6 +427,8 @@ fn trans_gate(s: &GateState, c: &GateCfg) -> Vec<Step<GateState>> {
                 let (e, sl) = compute_eligibility(req, tier, brk, c);
                 nx[I_ELIG] = e;
                 nx[I_SLOT] = sl;
+                nx[I_PROV] = PROV_CROSS;
+                nx[I_REV_CNT] = 2;
                 push_prog(
                     &mut out,
                     format!(
@@ -498,6 +513,8 @@ fn trans_gate(s: &GateState, c: &GateCfg) -> Vec<Step<GateState>> {
             let (e, sl) = compute_eligibility(req, tier, brk, c);
             nx[I_ELIG] = e;
             nx[I_SLOT] = sl;
+            nx[I_PROV] = PROV_CROSS;
+            nx[I_REV_CNT] = 2;
             push_prog(
                 &mut out,
                 "prog:[변이] partial 커버리지에서 Approve Accept 허용".to_string(),
@@ -529,10 +546,70 @@ fn trans_gate(s: &GateState, c: &GateCfg) -> Vec<Step<GateState>> {
             nx[I_FOUTCOME] = nf_outcome;
             nx[I_FCLOSER] = nf_closer;
             nx[I_THEAD] = head;
+            nx[I_PROV] = PROV_CROSS;
+            nx[I_REV_CNT] = 2;
             let (e, sl) = compute_eligibility(req, tier, brk, c);
             nx[I_ELIG] = e;
             nx[I_SLOT] = sl;
-            push_prog(&mut out, format!("prog:R12 Approve Accept({why})"), nx);
+            push_prog(
+                &mut out,
+                format!("prog:R12 Approve Accept(교차 프로바이더, {why})"),
+                nx,
+            );
+
+            if c.require_cross_provider_distinct {
+                if rej < MAX_REJECTIONS_PER_ROUND || !c.enforce_rejection_cap {
+                    let mut nx_dup = *s;
+                    nx_dup[I_REJ] = rej + 1;
+                    push_prog(
+                        &mut out,
+                        format!(
+                            "prog:R23 같은 프로바이더 리뷰 2회 반려(round={round}, rej={})",
+                            rej + 1
+                        ),
+                        nx_dup,
+                    );
+                } else {
+                    let mut nx_dup_nh = *s;
+                    nx_dup_nh[I_STAGE] = ST_NEEDS_HUMAN;
+                    nx_dup_nh[I_REJ] = 0;
+                    nx_dup_nh[I_MHEAD] = -1;
+                    nx_dup_nh[I_COV] = COV_FAILED;
+                    nx_dup_nh[I_PROV] = PROV_NONE;
+                    nx_dup_nh[I_REV_CNT] = 0;
+                    if round >= MAX_REVIEW_ROUNDS {
+                        nx_dup_nh[I_CAP_NH] = 1;
+                    }
+                    push_prog(
+                        &mut out,
+                        "prog:R23 같은 프로바이더 리뷰 2회 반려 한도 초과 → NeedsHuman".to_string(),
+                        nx_dup_nh,
+                    );
+                }
+            } else {
+                let mut nx_same = *s;
+                nx_same[I_STAGE] = ST_ACCEPTED;
+                nx_same[I_REJ] = 0;
+                nx_same[I_MHEAD] = -1;
+                nx_same[I_AHEAD] = head;
+                nx_same[I_COV] = COV_COMPLETE;
+                nx_same[I_FSTATE] = nf_state;
+                nx_same[I_FOUTCOME] = nf_outcome;
+                nx_same[I_FCLOSER] = nf_closer;
+                nx_same[I_THEAD] = head;
+                nx_same[I_PROV] = PROV_SAME;
+                nx_same[I_REV_CNT] = 2;
+                let (e, sl) = compute_eligibility(req, tier, brk, c);
+                nx_same[I_ELIG] = e;
+                nx_same[I_SLOT] = sl;
+                push_prog(
+                    &mut out,
+                    format!(
+                        "prog:[변이] 교차 프로바이더 검사 제거 → 같은 프로바이더 리뷰 2회 Approve Accept({why})"
+                    ),
+                    nx_same,
+                );
+            }
         }
 
         if round < MAX_REVIEW_ROUNDS || !c.cap_round3_to_needs_human {
@@ -683,6 +760,8 @@ fn trans_gate(s: &GateState, c: &GateCfg) -> Vec<Step<GateState>> {
                     nx[I_THEAD] = head + 1;
                     nx[I_ELIG] = ELIG_HUMAN_ONLY;
                     nx[I_SLOT] = SLOT_NONE;
+                    nx[I_PROV] = PROV_NONE;
+                    nx[I_REV_CNT] = 0;
                     let tn = if next_tier == TIER_STD {
                         "Standard"
                     } else {
@@ -745,6 +824,8 @@ fn trans_gate(s: &GateState, c: &GateCfg) -> Vec<Step<GateState>> {
                 nx[I_THEAD] = -1;
                 nx[I_ELIG] = ELIG_NONE;
                 nx[I_SLOT] = SLOT_NONE;
+                nx[I_PROV] = PROV_NONE;
+                nx[I_REV_CNT] = 0;
                 push_prog(
                     &mut out,
                     format!(
@@ -760,6 +841,8 @@ fn trans_gate(s: &GateState, c: &GateCfg) -> Vec<Step<GateState>> {
                 nx[I_THEAD] = -1;
                 nx[I_ELIG] = ELIG_NONE;
                 nx[I_SLOT] = SLOT_NONE;
+                nx[I_PROV] = PROV_NONE;
+                nx[I_REV_CNT] = 0;
                 nx[I_CAP_NH] = 1;
                 push_prog(
                     &mut out,
@@ -777,6 +860,8 @@ fn trans_gate(s: &GateState, c: &GateCfg) -> Vec<Step<GateState>> {
             nx[I_THEAD] = -1;
             nx[I_ELIG] = ELIG_NONE;
             nx[I_SLOT] = SLOT_NONE;
+            nx[I_PROV] = PROV_NONE;
+            nx[I_REV_CNT] = 0;
             push_prog(
                 &mut out,
                 format!(
@@ -1107,7 +1192,7 @@ fn gate_mutations() -> [(
     &'static str,
     &'static [&'static str],
     &'static [&'static str],
-); 9] {
+); 10] {
     [
         (
             GateCfg {
@@ -1190,6 +1275,15 @@ fn gate_mutations() -> [(
             &["I9"],
             &["LIVENESS"],
         ),
+        (
+            GateCfg {
+                require_cross_provider_distinct: false,
+                ..GateCfg::default()
+            },
+            "mut10_same_provider_dual 같은 프로바이더 리뷰 2회로 승인 수 채움",
+            &["I10"],
+            &["LIVENESS"],
+        ),
     ]
 }
 
@@ -1197,16 +1291,16 @@ fn main() -> ExitCode {
     let show = std::env::args().any(|a| a == "--trace");
     let mut ok = true;
 
-    println!("== 모델 1: Rust Review Gate 상태 기계 (불변식 I1~I9, 변이 9개) ==");
+    println!("== 모델 1: Rust Review Gate 상태 기계 (불변식 I1~I10, 변이 10개) ==");
     ok &= check_gate(
-        "설계(모든 가드 켬, I1~I9)",
+        "설계(모든 가드 켬, I1~I10)",
         &GateCfg::default(),
         &[],
         &[],
         show,
     );
 
-    println!("-- 변이 9개: 지정한 불변식의 반례가 나와야 한다");
+    println!("-- 변이 10개: 지정한 불변식의 반례가 나와야 한다");
     let muts = gate_mutations();
     let mut detected = 0usize;
     for (cfg, name, must, never) in muts {
@@ -1349,7 +1443,7 @@ mod tests {
     }
 
     #[test]
-    fn all_nine_gate_mutations_fail_expected_invariants() {
+    fn all_ten_gate_mutations_fail_expected_invariants() {
         for (cfg, name, must, never) in gate_mutations() {
             let res = run_gate(&cfg);
             let got = found_set(&res);
@@ -1366,6 +1460,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn clean_gate_model_rejects_same_provider_dual_review_and_mutation_triggers_i10() {
+        let res = run_gate(&GateCfg::default());
+        let reviewing = res
+            .state_table
+            .iter()
+            .find(|s| {
+                s[I_STAGE] == ST_REVIEWING && s[I_MHEAD] == s[I_HEAD] && s[I_FSTATE] == FS_NONE
+            })
+            .expect("reviewing state must be reachable");
+        let steps = trans_gate(reviewing, &GateCfg::default());
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.label.contains("R23 같은 프로바이더 리뷰 2회 반려")),
+            "R23 must reject same-provider duplicate approval"
+        );
+        let mut_res = run_gate(&GateCfg {
+            require_cross_provider_distinct: false,
+            ..GateCfg::default()
+        });
+        let mut_got = found_set(&mut_res);
+        assert!(
+            mut_got.contains("I10"),
+            "dropping cross-provider distinctness check must violate I10, got {mut_got:?}"
+        );
+        assert!(
+            !mut_got.contains("LIVENESS"),
+            "mut10 must not emit spurious LIVENESS, got {mut_got:?}"
+        );
     }
 
     #[test]

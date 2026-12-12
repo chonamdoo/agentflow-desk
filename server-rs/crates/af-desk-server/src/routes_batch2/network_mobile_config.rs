@@ -38,7 +38,7 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::ssh_attach::DeviceExchangeInput;
 use crate::static_web::resolve_environment_id;
 use crate::tailscale_serve::{DEFAULT_TAILSCALE_SERVE_PORT, write_json_atomic_durable};
-use af_protocol::policy::ConfigWriteRoot;
+use af_protocol::policy::{ConfigWriteRoot, is_allowed_home_config_relative_path};
 
 pub async fn handle(
     method: &Method,
@@ -1536,15 +1536,7 @@ async fn resolve_agent_config_file_target(
         };
         (proj_dir, ConfigWriteRoot::Project)
     } else if root_name == "home" {
-        let allowed_home_prefix = [
-            ".claude/",
-            ".codex/",
-            ".gemini/antigravity-cli/",
-            ".agents/",
-        ]
-        .iter()
-        .any(|prefix| normalized_rel.starts_with(prefix));
-        if !allowed_home_prefix {
+        if !is_allowed_home_config_relative_path(&normalized_rel) {
             return Err(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "invalid_path",

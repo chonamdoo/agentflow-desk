@@ -281,6 +281,12 @@ object BotChatComposerReducer {
 }
 
 @Immutable
+enum class McpFailureSource {
+    LOAD,
+    TOGGLE,
+}
+
+@Immutable
 data class BotLiveUiState(
     val bot: BotSummary? = null,
     val streamState: AgUiStreamState = AgUiStreamState(),
@@ -293,6 +299,7 @@ data class BotLiveUiState(
     val mcpInstalls: ImmutableList<McpInstallSummary> = persistentListOf(),
     val mcpBusyInstallIds: Set<String> = emptySet(),
     val mcpError: String? = null,
+    val mcpErrorSource: McpFailureSource? = null,
     val mcpPreviewServers: ImmutableList<McpPreviewServer> = persistentListOf(),
     val browserCapability: BotBrowserCapabilityState = BotBrowserCapabilityState(),
     val routines: ImmutableList<BotRoutineSummary> = persistentListOf(),
@@ -335,7 +342,8 @@ sealed interface BotLiveUiIntent {
     @Immutable data class McpInstallsLoaded(val installs: List<McpInstallSummary>) : BotLiveUiIntent
     @Immutable data class McpToggleStarted(val installId: String) : BotLiveUiIntent
     @Immutable data class McpToggled(val install: McpInstallSummary) : BotLiveUiIntent
-    @Immutable data class McpFailed(val message: String) : BotLiveUiIntent
+    @Immutable data class McpLoadFailed(val message: String) : BotLiveUiIntent
+    @Immutable data class McpToggleFailed(val message: String, val installId: String? = null) : BotLiveUiIntent
     @Immutable data class McpPreviewLoaded(val servers: List<McpPreviewServer>) : BotLiveUiIntent
     @Immutable data class DetailLoaded(
         val bot: BotSummary,
@@ -404,12 +412,14 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
                 state.copy(
                     mcpInstalls = intent.installs.toImmutableList(),
                     mcpError = null,
+                    mcpErrorSource = null,
                 ),
             )
             is BotLiveUiIntent.McpToggleStarted -> Reduction(
                 state.copy(
                     mcpBusyInstallIds = state.mcpBusyInstallIds + intent.installId,
                     mcpError = null,
+                    mcpErrorSource = null,
                 ),
             )
             is BotLiveUiIntent.McpToggled -> Reduction(
@@ -419,12 +429,24 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
                         .map { if (it.installId == intent.install.installId) intent.install else it }
                         .toImmutableList(),
                     mcpError = null,
+                    mcpErrorSource = null,
                 ),
             )
-            is BotLiveUiIntent.McpFailed -> Reduction(
+            is BotLiveUiIntent.McpLoadFailed -> Reduction(
                 state.copy(
-                    mcpBusyInstallIds = emptySet(),
                     mcpError = intent.message,
+                    mcpErrorSource = McpFailureSource.LOAD,
+                ),
+            )
+            is BotLiveUiIntent.McpToggleFailed -> Reduction(
+                state.copy(
+                    mcpBusyInstallIds = if (intent.installId != null) {
+                        state.mcpBusyInstallIds - intent.installId
+                    } else {
+                        emptySet()
+                    },
+                    mcpError = intent.message,
+                    mcpErrorSource = McpFailureSource.TOGGLE,
                 ),
             )
             is BotLiveUiIntent.McpPreviewLoaded -> Reduction(
