@@ -14486,6 +14486,25 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
     }
 
     #[test]
+    fn classify_cli_turn_error_auth_fixtures() {
+        let codex_logged_out =
+            super::classify_cli_turn_error("codex", "Not logged in", "", Some(1));
+        assert_eq!(codex_logged_out.code, "auth_required");
+
+        let rate_limit_wins_over_auth = super::classify_cli_turn_error(
+            "codex",
+            "Not logged in",
+            "HTTP 429 rate limit exceeded",
+            Some(1),
+        );
+        assert_eq!(rate_limit_wins_over_auth.code, "usage_limit_reached");
+
+        let generic =
+            super::classify_cli_turn_error("codex", "", "unexpected internal failure", Some(1));
+        assert_eq!(generic.code, "cli_exit_nonzero");
+    }
+
+    #[test]
     fn handoff_preserves_failed_turns_and_attachments_while_excluding_queued() {
         let turns = vec![
             json!({ "id": "t1", "status": "completed" }),
