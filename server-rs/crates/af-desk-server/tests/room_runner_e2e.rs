@@ -688,6 +688,49 @@ async fn two_bot_sequential_relay_shared_history_wire_schema_and_ws_events() {
 }
 
 #[tokio::test]
+async fn room_message_rejection_discards_only_the_failed_upload() {
+    let fixture = Fixture::start().await;
+    let (status, room) = fixture
+        .request(Method::POST, "/api/rooms", json!({"roomId": "attachments"}))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{room}");
+    let file = json!({"name": "note.txt", "mimeType": "text/plain", "dataBase64": "aGVsbG8="});
+    let url = "/api/rooms/attachments/messages";
+    let dir = fixture
+        .data_dir()
+        .join("chat-attachments/rooms/attachments");
+    let (status, accepted) = fixture
+        .request(
+            Method::POST,
+            url,
+            json!({"content": "keep", "attachments": [file]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    let saved = fs::read_dir(&dir)
+        .expect("uploads")
+        .next()
+        .expect("file")
+        .expect("entry")
+        .path();
+    let (status, rejected) = fixture
+        .request(
+            Method::POST,
+            url,
+            json!({"content": "discard", "turnSeq": -1, "attachments": [file]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+    assert_eq!(rejected["error"]["code"], "turn_seq_conflict");
+    assert_eq!(fs::read(&saved).expect("kept file"), b"hello");
+    assert_eq!(fs::read_dir(&dir).expect("uploads").count(), 1);
+    let after = fixture.open_db().get_p4_room("attachments").expect("room");
+    assert_eq!(after["messages"], accepted["messages"]);
+    assert_eq!(fixture.call_count(), 0);
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn mention_routing_followup_after_completed_and_patch_room() {
     let fixture = Fixture::start().await;
     fixture.create_two_bots().await;

@@ -544,6 +544,10 @@ pub(crate) struct PendingUploads {
 }
 
 impl PendingUploads {
+    pub(crate) fn files(&self) -> &[SavedChatAttachment] {
+        &self.files
+    }
+
     pub(crate) fn has_uploads(&self) -> bool {
         !self.files.is_empty()
     }
@@ -590,6 +594,20 @@ impl Drop for PendingUploads {
             let _ = fs::remove_file(&saved.path);
         }
     }
+}
+
+pub(crate) fn prepare_room_uploads(
+    data_dir: &Path,
+    room_id: &str,
+    body: &Value,
+) -> Result<(Value, PendingUploads), AttachmentError> {
+    let (sanitized, mut pending) = stage_chat_attachments(
+        data_dir,
+        &["rooms", &sanitize_path_segment(room_id, "default")],
+        body,
+    )?;
+    pending.publish().map_err(storage_error)?;
+    Ok((sanitized, pending))
 }
 
 pub(crate) fn stage_session_uploads(
@@ -1737,6 +1755,23 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn cancelled_room_upload_keeps_previously_accepted_files() {
+        let root = std::env::temp_dir().join(format!("af-room-cancel-{}", new_uuid()));
+        let body = json!({"attachments": [
+            {"name":"note.txt","mimeType":"text/plain","dataBase64":"YWJjZGVmZ2g="}
+        ]});
+        let (_, accepted) = prepare_room_uploads(&root, "kept", &body).unwrap();
+        let saved = accepted.finish();
+        let (_, pending) = prepare_room_uploads(&root, "cancelled", &body).unwrap();
+        let path = pending.files()[0].path.clone();
+        assert!(path.is_file());
+        drop(pending);
+        assert!(!path.exists());
+        assert_eq!(fs::read(&saved[0].path).unwrap(), b"abcdefgh");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
