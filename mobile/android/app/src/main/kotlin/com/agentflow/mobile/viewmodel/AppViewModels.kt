@@ -567,7 +567,7 @@ class BotLiveViewModel @Inject constructor(
                         }
                         mutableState.value = BotLiveReducer.reduce(
                             mutableState.value,
-                            BotLiveUiIntent.McpFailed(message),
+                            BotLiveUiIntent.McpLoadFailed(message),
                         ).state
                     }
                 botChat.loadMcpPreview(botId = bot.botId)
@@ -1018,7 +1018,7 @@ class BotLiveViewModel @Inject constructor(
                     val message = error.message ?: "MCP 연결 변경에 실패했습니다"
                     mutableState.value = BotLiveReducer.reduce(
                         mutableState.value,
-                        BotLiveUiIntent.McpFailed(message),
+                        BotLiveUiIntent.McpToggleFailed(message, installId),
                     ).state
                     effectChannel.trySend(message)
                 }

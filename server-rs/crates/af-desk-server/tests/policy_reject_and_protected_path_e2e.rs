@@ -399,6 +399,42 @@ async fn p8_protected_paths_block_agent_config_write_and_execution_starts() {
         );
     }
 
+    let (st_home_disallowed, resp_home_disallowed) = http_req(
+        port,
+        Method::PUT,
+        "/api/agent-config/file",
+        Some(json!({
+            "root": "home",
+            "path": "notes.md",
+            "content": "disallowed\n"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_home_disallowed,
+        StatusCode::BAD_REQUEST,
+        "home root outside allowed provider prefixes must return 400: {resp_home_disallowed}"
+    );
+    assert_eq!(resp_home_disallowed["error"]["code"], "invalid_path");
+
+    let (st_home_cred, resp_home_cred) = http_req(
+        port,
+        Method::PUT,
+        "/api/agent-config/file",
+        Some(json!({
+            "root": "home",
+            "path": ".claude/.credentials.json",
+            "content": "{}\n"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_home_cred,
+        StatusCode::FORBIDDEN,
+        "home root protected credential target must return 403: {resp_home_cred}"
+    );
+    assert_eq!(resp_home_cred["error"]["code"], "forbidden_file");
+
     #[cfg(unix)]
     {
         let loop_path = repo_dir.join("loop_a").display().to_string();

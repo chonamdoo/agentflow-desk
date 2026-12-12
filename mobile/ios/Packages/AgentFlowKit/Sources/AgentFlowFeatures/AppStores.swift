@@ -272,7 +272,7 @@ public final class AppStores {
                         dispatch(.mcpInstallsLoaded(try await botRepo.fetchMcpInstalls()))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.mcpFailed("MCP 연결 목록을 불러오지 못했습니다: \(error.localizedDescription)"))
+                        dispatch(.mcpLoadFailed("MCP 연결 목록을 불러오지 못했습니다: \(error.localizedDescription)"))
                     }
                 case .patchMcpInstall(let installId, let botId, let enabled):
                     do {
@@ -280,7 +280,7 @@ public final class AppStores {
                         dispatch(.mcpToggled(updated))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.mcpFailed(error.localizedDescription))
+                        dispatch(.mcpToggleFailed(error.localizedDescription))
                     }
                 case .patchBotState(let botId, let active):
                     do {

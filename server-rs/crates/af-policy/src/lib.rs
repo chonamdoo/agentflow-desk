@@ -423,7 +423,11 @@ pub fn path_equals_or_under_folded(target_folded: &str, dir_folded: &str) -> boo
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
-pub fn is_protected_write_target(path: &str, protected_login_dirs: &[String]) -> bool {
+pub fn is_protected_write_target_allowing_agent_flow(
+    path: &str,
+    protected_login_dirs: &[String],
+    allow_agent_flow_segment: bool,
+) -> bool {
     let norm = normalize_slash_path(path);
     if norm.is_empty() {
         return false;
@@ -433,6 +437,9 @@ pub fn is_protected_write_target(path: &str, protected_login_dirs: &[String]) ->
             return true;
         }
         let seg_lower = fold_path_case(segment);
+        if allow_agent_flow_segment && seg_lower == ".agent-flow" {
+            continue;
+        }
         if PROTECTED_DIR_SEGMENTS
             .iter()
             .any(|protected| seg_lower == *protected)
@@ -449,6 +456,10 @@ pub fn is_protected_write_target(path: &str, protected_login_dirs: &[String]) ->
         }
     }
     false
+}
+
+pub fn is_protected_write_target(path: &str, protected_login_dirs: &[String]) -> bool {
+    is_protected_write_target_allowing_agent_flow(path, protected_login_dirs, false)
 }
 
 pub fn has_protected_write_target(input: &ProtectedPathInput) -> bool {
