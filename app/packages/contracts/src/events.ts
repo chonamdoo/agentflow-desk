@@ -622,6 +622,7 @@ const EventEnvelopeUnion = z.discriminatedUnion("type", [
   agentEvent("item.completed", ItemCompletedEvent),
   agentEvent("usage.updated", UsageUpdatedEvent),
   // Domain events.
+  globalEvent("room.updated", z.object({ roomId: Id, turnSeq: z.number().int().nonnegative() })),
   globalEvent("project.created", z.object({ project: Project })),
   globalEvent("project.updated", z.object({ project: Project })),
   globalEvent("project.archived", z.object({ projectId: Id })),

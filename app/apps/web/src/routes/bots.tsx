@@ -841,6 +841,12 @@ export function BotsPage({
     const offBot = onBotEvent(handleLiveBotEvent);
     const offBotChatMessage = onBotChatMessageEvent(handleBotChatMessageEvent);
     const offLive = onLiveEvent((env) => {
+      if (env.type === "room.updated") {
+        if (env.payload.roomId === selectedRoomIdRef.current) {
+          void loadRoomDetail(env.payload.roomId);
+        }
+        return;
+      }
       if ((env as { type?: string }).type === "bot.genui_block") {
         scheduleLiveRefresh();
         return;
@@ -857,7 +863,7 @@ export function BotsPage({
       offBotChatMessage();
       offLive();
     };
-  }, [handleBotChatMessageEvent, handleLiveBotEvent, scheduleLiveRefresh]);
+  }, [handleBotChatMessageEvent, handleLiveBotEvent, loadRoomDetail, scheduleLiveRefresh]);
 
   useEffect(() => {
     const prev = prevSocketStateRef.current;

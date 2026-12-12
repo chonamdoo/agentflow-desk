@@ -119,7 +119,8 @@ export type CommitRoomCardResult =
 export interface PostBotRoomMessagePayload {
   readonly content: string;
   readonly replyTarget?: RoomReplyTarget;
-  readonly sendMode?: "steer" | "stop_and_send";
+  readonly sendMode?: "steer" | "stop_and_send" | "queue";
+  readonly turnSeq?: number;
   readonly attachments?: readonly Attachment[];
 }
 
@@ -128,6 +129,7 @@ export type PostBotRoomMessageResult =
       readonly ok: true;
       readonly room: BotRoomSummary | null;
       readonly message: BotRoomMessageRow | null;
+      readonly queued?: boolean;
     }
   | {
       readonly ok: false;
@@ -1617,6 +1619,9 @@ export function normalizeRoomSummary(raw: unknown): BotRoomSummary {
     roomId,
     name: readOptionalTrimmedString(obj.name) ?? roomId,
     memberCount,
+    ...(typeof obj.turnSeq === "number" && Number.isSafeInteger(obj.turnSeq)
+      ? { turnSeq: obj.turnSeq }
+      : {}),
     ...(members !== undefined ? { members } : {}),
     activeChainStatus:
       (readOptionalTrimmedString(obj.activeChainStatus) as BotRoomSummary["activeChainStatus"]) ??
@@ -1691,7 +1696,8 @@ export async function postBotRoomMessage(
         body: JSON.stringify({
           content: payload.content,
           ...(payload.replyTarget ? { replyTarget: payload.replyTarget } : {}),
-          ...(payload.sendMode ? { sendMode: payload.sendMode } : {}),
+          sendMode: payload.sendMode ?? "steer",
+          ...(payload.turnSeq !== undefined ? { turnSeq: payload.turnSeq } : {}),
           ...(payload.attachments && payload.attachments.length > 0
             ? { attachments: payload.attachments }
             : {}),
@@ -1712,7 +1718,7 @@ export async function postBotRoomMessage(
     const room = roomSource ? normalizeRoomSummary(roomSource) : null;
     const messageSource = readRecord(body?.message);
     const message = messageSource ? normalizeRoomMessageRow(messageSource, roomId) : null;
-    return { ok: true, room, message };
+    return { ok: true, room, message, queued: body?.queued === true };
   } catch {
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
   }

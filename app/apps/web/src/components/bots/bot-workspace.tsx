@@ -1,5 +1,4 @@
 import {
-  type Attachment,
   BOT_BROWSER_INTERACT_CAPABILITY,
   BOT_BROWSER_READ_CAPABILITY,
   type BotRealtimeEvent,
@@ -128,6 +127,7 @@ import {
   type CommitRoomCardPayload,
   type CommitRoomCardResult,
   commitRoomCard,
+  type PostBotRoomMessagePayload,
   type PostBotRoomMessageResult,
   patchBot,
   postBotRoomMessage,
@@ -288,6 +288,7 @@ export interface BotRoomSummary {
   memberCount: number;
   members?: readonly string[];
   activeChainStatus: BotRoomChainStatus;
+  turnSeq?: number;
   pipelineMaxHops?: number;
   taint?: 0 | 1;
   state?: string;
@@ -382,9 +383,7 @@ export interface BotWorkspaceProps {
   ) => Promise<CommitRoomCardResult>;
   readonly onSendRoomMessage?: (
     roomId: string,
-    content: string,
-    replyTarget?: RoomReplyTarget,
-    attachments?: readonly Attachment[],
+    payload: PostBotRoomMessagePayload,
   ) => Promise<PostBotRoomMessageResult>;
   readonly onRefreshRoom?: (roomId: string) => void;
   readonly onOpenCodingSessionPrefill?: (prefill: {
@@ -591,7 +590,8 @@ const BOT_WRITE_MODES: ReadonlyArray<{
   {
     mode: "workspace_write",
     title: "작업 폴더 수정",
-    description: "전용 작업 폴더 안에서 파일을 만들고 수정합니다. 프로젝트 저장소 안에서는 읽기 전용입니다.",
+    description:
+      "전용 작업 폴더 안에서 파일을 만들고 수정합니다. 프로젝트 저장소 안에서는 읽기 전용입니다.",
   },
 ];
 
@@ -1624,7 +1624,10 @@ export function BotWorkspace({
     void handleAttachRoomFiles(roomId, files);
   };
 
-  const handleSendRoomMessage = async (room: BotRoomSummary) => {
+  const handleSendRoomMessage = async (
+    room: BotRoomSummary,
+    sendMode: PostBotRoomMessagePayload["sendMode"] = "steer",
+  ) => {
     const roomId = room.roomId;
     const rawText = roomPromptByRoomId[roomId] ?? "";
     const trimmed = rawText.trim();
@@ -1648,15 +1651,14 @@ export function BotWorkspace({
     setRoomSendErrorByRoomId((prev) => ({ ...prev, [roomId]: null }));
     setRoomReplyMenuOpen(false);
     try {
-      const result = onSendRoomMessage
-        ? inputAttachments
-          ? await onSendRoomMessage(roomId, trimmed, replyTarget, inputAttachments)
-          : await onSendRoomMessage(roomId, trimmed, replyTarget)
-        : await postBotRoomMessage(roomId, {
-            content: trimmed,
-            ...(replyTarget ? { replyTarget } : {}),
-            ...(inputAttachments ? { attachments: inputAttachments } : {}),
-          });
+      const send = onSendRoomMessage ?? postBotRoomMessage;
+      const result = await send(roomId, {
+        content: trimmed,
+        sendMode,
+        ...(sendMode !== "steer" ? { turnSeq: room.turnSeq } : {}),
+        ...(replyTarget ? { replyTarget } : {}),
+        ...(inputAttachments ? { attachments: inputAttachments } : {}),
+      });
       if (!result.ok) {
         if (
           replyTarget?.mode === "bot" &&
@@ -1669,6 +1671,7 @@ export function BotWorkspace({
         toast.error(result.error);
         return;
       }
+      if (result.queued) toast.success("대기열에 추가했어요.");
       setRoomPromptByRoomId((prev) => ({ ...prev, [roomId]: "" }));
       if (currentAttachments.length > 0) {
         setRoomAttachmentsByRoomId((prev) => {
@@ -3574,6 +3577,8 @@ export function BotWorkspace({
               const hasActiveRoomWorkingItem = roomWorkingItemsResolved.some(
                 (item) => item.status === "running" || item.status === "late",
               );
+              const phase = mapRoomStatusToFsm(activeRoom.activeChainStatus, activeRoom.state);
+              const responding = phase === "TURN_ACTIVE" || phase === "ROUTING";
               const activeRoomStopHandler = onStopRoom
                 ? () => onStopRoom(activeRoom.roomId)
                 : onToggleBotState && hasActiveRoomWorkingItem
@@ -3998,6 +4003,36 @@ export function BotWorkspace({
                           </p>
                         ) : null}
                       </div>
+                      {responding &&
+                      (activeRoomPrompt.trim() || activeRoomAttachments.length > 0) ? (
+                        <div className="flex flex-wrap items-center gap-2 px-3.5 pt-2 text-xs">
+                          <span className="text-muted-foreground">보내기: 답변을 이어서 진행</span>
+                          {activeRoomAttachments.length === 0 ? (
+                            <button
+                              type="button"
+                              className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
+                              disabled={
+                                estopActive ||
+                                activeRoomSendBusy ||
+                                activeRoom.turnSeq === undefined
+                              }
+                              onClick={() => void handleSendRoomMessage(activeRoom, "queue")}
+                            >
+                              대기열에 추가
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
+                            disabled={
+                              estopActive || activeRoomSendBusy || activeRoom.turnSeq === undefined
+                            }
+                            onClick={() => void handleSendRoomMessage(activeRoom, "stop_and_send")}
+                          >
+                            답변 중단 후 보내기
+                          </button>
+                        </div>
+                      ) : null}
                       <div className="mt-2.5 flex min-w-0 items-center justify-between gap-2 rounded-b-[15px] border-t border-[var(--line,var(--border))] bg-[var(--sunk,var(--muted))]/35 px-3.5 py-2">
                         <div className="flex min-w-0 flex-1 items-center gap-1.5">
                           <button
@@ -4100,7 +4135,7 @@ export function BotWorkspace({
                             ) : null}
                           </div>
                         </div>
-                        {(activeRoom.activeChainStatus === "running" || hasActiveRoomWorkingItem) &&
+                        {(responding || hasActiveRoomWorkingItem) &&
                         !estopActive &&
                         !activeRoomSendBusy &&
                         !activeRoomPrompt.trim() &&
