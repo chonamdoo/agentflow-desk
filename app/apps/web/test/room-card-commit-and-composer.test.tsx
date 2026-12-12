@@ -218,28 +218,34 @@ describe("Group Room API clients (commitRoomCard, postBotRoomMessage, fetchBotRo
       );
 
     await postBotRoomMessage("room-alpha", {
+      clientMessageId: "intent-bot",
       content: "설계 확인",
       replyTarget: { mode: "bot", botId: "bot-architect" },
     });
     await postBotRoomMessage("room-alpha", {
+      clientMessageId: "intent-all",
       content: "모두 의견 주세요",
       replyTarget: { mode: "all" },
     });
     await postBotRoomMessage("room-alpha", {
+      clientMessageId: "intent-auto",
       content: "자동 라우팅",
     });
 
     expect(JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body))).toEqual({
+      clientMessageId: "intent-bot",
       content: "설계 확인",
       sendMode: "steer",
       replyTarget: { mode: "bot", botId: "bot-architect" },
     });
     expect(JSON.parse(String(fetchSpy.mock.calls[1]?.[1]?.body))).toEqual({
+      clientMessageId: "intent-all",
       content: "모두 의견 주세요",
       sendMode: "steer",
       replyTarget: { mode: "all" },
     });
     expect(JSON.parse(String(fetchSpy.mock.calls[2]?.[1]?.body))).toEqual({
+      clientMessageId: "intent-auto",
       content: "자동 라우팅",
       sendMode: "steer",
     });
@@ -253,6 +259,7 @@ describe("Group Room API clients (commitRoomCard, postBotRoomMessage, fetchBotRo
       );
 
     await postBotRoomMessage("room-att", {
+      clientMessageId: "intent-file",
       content: "첨부 확인",
       replyTarget: { mode: "bot", botId: "bot-research" },
       attachments: [
@@ -267,6 +274,7 @@ describe("Group Room API clients (commitRoomCard, postBotRoomMessage, fetchBotRo
     });
 
     expect(JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body))).toEqual({
+      clientMessageId: "intent-file",
       content: "첨부 확인",
       sendMode: "steer",
       replyTarget: { mode: "bot", botId: "bot-research" },
@@ -763,6 +771,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     fireEvent.submit(composerForm);
     await waitFor(() => {
       expect(onSendRoomMessage).toHaveBeenCalledWith("room-ux-1", {
+        clientMessageId: expect.any(String),
         content: "이 부분 조금 더 다듬어 주세요",
         sendMode: "steer",
         replyTarget: { mode: "bot", botId: "bot-architect" },
@@ -778,6 +787,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     fireEvent.submit(composerForm);
     await waitFor(() => {
       expect(onSendRoomMessage).toHaveBeenCalledWith("room-ux-1", {
+        clientMessageId: expect.any(String),
         content: "전체 의견 부탁드립니다",
         sendMode: "steer",
         replyTarget: { mode: "all" },
@@ -882,6 +892,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     fireEvent.submit(composerForm);
     await waitFor(() => {
       expect(onSendRoomMessage).toHaveBeenCalledTimes(2);
+      expect(onSendRoomMessage.mock.calls[1]).toEqual(firstCall);
     });
     await waitFor(() => {
       expect((roomInput as HTMLTextAreaElement).value).toBe("");
@@ -1064,6 +1075,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     fireEvent.submit(screen.getByTestId("room-composer-form"));
     await waitFor(() => {
       expect(onSendRoomMessage).toHaveBeenCalledWith("room-reconcile", {
+        clientMessageId: expect.any(String),
         content: "다시 보내기",
         sendMode: "steer",
       });
@@ -1461,9 +1473,14 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     await screen.findByTestId("room-composer-error");
     expect(input.value).toBe("새 요청");
     expect(send.mock.calls.map(([, payload]) => payload)).toEqual([
-      { content: "추가 지시", sendMode: "steer" },
-      { content: "다음 요청", sendMode: "queue", turnSeq: 6 },
-      { content: "새 요청", sendMode: "stop_and_send", turnSeq: 6 },
+      { clientMessageId: expect.any(String), content: "추가 지시", sendMode: "steer" },
+      { clientMessageId: expect.any(String), content: "다음 요청", sendMode: "queue", turnSeq: 6 },
+      {
+        clientMessageId: expect.any(String),
+        content: "새 요청",
+        sendMode: "stop_and_send",
+        turnSeq: 6,
+      },
     ]);
   });
 

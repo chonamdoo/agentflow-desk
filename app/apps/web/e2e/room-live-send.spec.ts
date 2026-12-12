@@ -92,7 +92,11 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
         await page.goto(server.launchUrl);
         if (mode.startsWith("resume") || mode === "estopped") {
           const state =
-            mode === "estopped" ? "ESTOPPED" : mode === "resume-budget" ? "HALTED_BUDGET" : "HALTED_LOOP";
+            mode === "estopped"
+              ? "ESTOPPED"
+              : mode === "resume-budget"
+                ? "HALTED_BUDGET"
+                : "HALTED_LOOP";
           const halted = await api(`${room}/halt`, { state });
           expect(halted.state).toBe(state);
           await page.goto(`${server.url}/bots?room=check-send`);
@@ -163,7 +167,11 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           if (archive) {
             await expect(resume).toHaveCount(0);
             const saved = await api(room);
-            expect([saved.state, saved.messages, existsSync(marker)]).toEqual(["ARCHIVED", [], false]);
+            expect([saved.state, saved.messages, existsSync(marker)]).toEqual([
+              "ARCHIVED",
+              [],
+              false,
+            ]);
             await page.reload();
             await expect(page.getByTestId("bot-workspace")).toBeVisible();
             await expect(resume).toHaveCount(0);
@@ -244,6 +252,20 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
         expect(rect?.x).toBeGreaterThanOrEqual(0);
         expect((rect?.x ?? 0) + (rect?.width ?? 0)).toBeLessThanOrEqual(width);
         await page.screenshot({ path: info.outputPath("choices.png") });
+        let firstRequest: string | null = null;
+        let firstId: string | undefined;
+        await page.route(`**/${room}/messages`, async (route) => {
+          if (route.request().method() !== "POST" || firstRequest !== null) {
+            await route.continue();
+            return;
+          }
+          firstRequest = route.request().postData();
+          const delivered = await route.fetch();
+          expect(delivered.status()).toBe(200);
+          const original = await delivered.json();
+          firstId = original.queueItem?.queueId ?? original.message?.messageId;
+          await route.abort("failed");
+        });
         const pending = page.waitForResponse(
           (r) => r.request().method() === "POST" && r.url().endsWith(`/${room}/messages`),
         );
@@ -251,10 +273,22 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
         else if (mode === "queue")
           await page.getByRole("button", { name: "대기열에 추가" }).click();
         else await replace.click();
+        const retry = page.getByRole("button", { name: "같은 요청 다시 보내기" });
+        await expect(retry).toBeEnabled();
+        await expect(input).toHaveValue("두 번째 요청");
+        await expect(input).toBeDisabled();
+        expect(firstId).toBeTruthy();
+        await retry.scrollIntoViewIfNeeded();
+        await page.screenshot({ path: info.outputPath("retry.png") });
+        await retry.click();
         const response = await pending;
+        expect(response.request().postData()).toBe(firstRequest);
+        expect(response.request().postDataJSON().clientMessageId).toBeTruthy();
         expect(response.status(), await response.text()).toBe(200);
         expect(response.request().postDataJSON().sendMode).toBe(mode);
         const ack = await response.json();
+        expect(ack.duplicate).toBe(true);
+        expect(ack.queueItem?.queueId ?? ack.message?.messageId).toBe(firstId);
         expect(ack.queued).toBe(mode === "queue");
         expect(ack.steered).toBe(mode === "steer");
         if (mode === "stop_and_send") {

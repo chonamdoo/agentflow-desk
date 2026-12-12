@@ -1026,6 +1026,19 @@ export function BotWorkspace({
   >({});
   const [roomReplyMenuOpen, setRoomReplyMenuOpen] = useState(false);
   const [roomSendBusyByRoomId, setRoomSendBusyByRoomId] = useState<Record<string, boolean>>({});
+  const sendingRooms = useRef(new Set<string>());
+  const [roomRetries, setRoomRetries] = useState<ReadonlyMap<string, PostBotRoomMessagePayload>>(
+    () => new Map(),
+  );
+  const clearRoomRetry = (roomId: string) => {
+    setRoomRetries((prev) => {
+      if (!prev.has(roomId)) return prev;
+      const next = new Map(prev);
+      next.delete(roomId);
+      return next;
+    });
+    setRoomSendErrorByRoomId((prev) => ({ ...prev, [roomId]: null }));
+  };
   const [roomSendErrorByRoomId, setRoomSendErrorByRoomId] = useState<Record<string, string | null>>(
     {},
   );
@@ -1631,7 +1644,7 @@ export function BotWorkspace({
   const handleRoomDrop = (roomId: string, event: DragEvent<HTMLFormElement>) => {
     event.preventDefault();
     setRoomDragging(false);
-    if (estopActive || roomSendBusyByRoomId[roomId]) return;
+    if (estopActive || sendingRooms.current.has(roomId) || roomRetries.has(roomId)) return;
     const files = Array.from(event.dataTransfer.files);
     if (files.length === 0) return;
     void handleAttachRoomFiles(roomId, files);
@@ -1641,16 +1654,23 @@ export function BotWorkspace({
     room: BotRoomSummary,
     action: PostBotRoomMessagePayload["sendMode"] | "resume" = "steer",
   ) => {
-    const resume = action === "resume";
-    if (roomComposerMode(room) !== (resume ? "resume" : "send")) return;
     const roomId = room.roomId;
+    const retry = roomRetries.get(roomId);
+    const resume = retry ? retry.resume === true : action === "resume";
+    const mode = roomComposerMode(room);
+    if (
+      mode === "blocked" ||
+      (mode === "resume" && !resume) ||
+      (!retry && resume && mode !== "resume")
+    )
+      return;
     const rawText = roomPromptByRoomId[roomId] ?? "";
     const trimmed = rawText.trim();
     const currentAttachments = roomAttachmentsRef.current[roomId] ?? [];
     if (
       (trimmed.length === 0 && currentAttachments.length === 0) ||
       estopActive ||
-      roomSendBusyByRoomId[roomId]
+      sendingRooms.current.has(roomId)
     ) {
       return;
     }
@@ -1660,22 +1680,32 @@ export function BotWorkspace({
       setRoomReplyTargetByRoomId((prev) => ({ ...prev, [roomId]: null }));
     }
     const replyTarget = reconciledReplyTarget ?? undefined;
-    const inputAttachments =
-      currentAttachments.length > 0 ? toInputAttachments(currentAttachments) : undefined;
+    const payload: PostBotRoomMessagePayload = retry ?? {
+      clientMessageId: globalThis.crypto.randomUUID(),
+      content: trimmed,
+      sendMode: action === "resume" ? "steer" : action,
+      ...(resume ? { resume: true } : {}),
+      ...(action !== "steer" ? { turnSeq: room.turnSeq } : {}),
+      ...(replyTarget ? { replyTarget } : {}),
+      ...(currentAttachments.length ? { attachments: toInputAttachments(currentAttachments) } : {}),
+    };
+    sendingRooms.current.add(roomId);
     setRoomSendBusyByRoomId((prev) => ({ ...prev, [roomId]: true }));
     setRoomSendErrorByRoomId((prev) => ({ ...prev, [roomId]: null }));
     setRoomReplyMenuOpen(false);
     try {
       const send = onSendRoomMessage ?? postBotRoomMessage;
-      const result = await send(roomId, {
-        content: trimmed,
-        sendMode: resume ? "steer" : action,
-        ...(resume ? { resume: true } : {}),
-        ...(action !== "steer" ? { turnSeq: room.turnSeq } : {}),
-        ...(replyTarget ? { replyTarget } : {}),
-        ...(inputAttachments ? { attachments: inputAttachments } : {}),
-      });
+      const result = await send(roomId, payload);
       if (!result.ok) {
+        if (
+          result.statusCode === undefined ||
+          result.statusCode >= 500 ||
+          result.statusCode === 408
+        ) {
+          setRoomRetries((prev) => new Map(prev).set(roomId, payload));
+        } else {
+          clearRoomRetry(roomId);
+        }
         if (
           replyTarget?.mode === "bot" &&
           (result.code === "invalid_reply_target" ||
@@ -1688,8 +1718,9 @@ export function BotWorkspace({
         toast.error(result.error);
         return;
       }
+      if (retry) clearRoomRetry(roomId);
       if (result.queued) toast.success("대기열에 추가했어요.");
-      else if (action === "stop_and_send" && result.message)
+      else if (payload.sendMode === "stop_and_send" && result.message)
         toast.success("이전 답변을 중단하고 새 요청을 보냈어요.");
       setRoomPromptByRoomId((prev) => ({ ...prev, [roomId]: "" }));
       if (currentAttachments.length > 0) {
@@ -1710,6 +1741,7 @@ export function BotWorkspace({
       onRefreshRoom?.(roomId);
       onRefreshWorkspace?.();
     } finally {
+      sendingRooms.current.delete(roomId);
       setRoomSendBusyByRoomId((prev) => ({ ...prev, [roomId]: false }));
     }
   };
@@ -3551,6 +3583,8 @@ export function BotWorkspace({
               );
               const activeRoomMemberIds = new Set(activeRoomMembers.map((m) => m.botId));
               const activeRoomSendBusy = Boolean(roomSendBusyByRoomId[activeRoom.roomId]);
+              const retry = roomRetries.get(activeRoom.roomId);
+              const draftLocked = estopActive || activeRoomSendBusy || Boolean(retry);
               const sendDisabled =
                 estopActive ||
                 activeRoomSendBusy ||
@@ -3975,7 +4009,7 @@ export function BotWorkspace({
                       onSubmit={handleRoomComposerSubmit}
                       onDragOver={(event) => {
                         event.preventDefault();
-                        if (estopActive || activeRoomSendBusy) {
+                        if (draftLocked) {
                           if (event.dataTransfer) {
                             event.dataTransfer.dropEffect = "none";
                           }
@@ -3998,7 +4032,7 @@ export function BotWorkspace({
                         multiple
                         data-testid="room-file-input"
                         className="sr-only"
-                        disabled={estopActive || activeRoomSendBusy}
+                        disabled={draftLocked}
                         onChange={(event) => {
                           const picked = Array.from(event.target.files ?? []);
                           event.target.value = "";
@@ -4007,7 +4041,9 @@ export function BotWorkspace({
                       />
                       <AttachmentStrip
                         items={activeRoomAttachments}
-                        onRemove={(id) => handleRemoveRoomAttachment(activeRoom.roomId, id)}
+                        onRemove={(id) => {
+                          if (!draftLocked) handleRemoveRoomAttachment(activeRoom.roomId, id);
+                        }}
                       />
                       <div className="px-3.5 pt-3">
                         <textarea
@@ -4025,7 +4061,7 @@ export function BotWorkspace({
                           }}
                           onPaste={(event) => handleRoomPaste(activeRoom.roomId, event)}
                           onKeyDown={handleRoomPromptKeyDown}
-                          disabled={estopActive || activeRoomSendBusy}
+                          disabled={draftLocked}
                           placeholder="그룹에 메시지 보내기, @로 봇 멘션"
                           className="block min-h-[76px] max-h-48 w-full resize-y border-0 bg-transparent px-1 py-1 text-[13px] leading-relaxed text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-none disabled:opacity-45"
                         />
@@ -4039,8 +4075,20 @@ export function BotWorkspace({
                           </p>
                         ) : null}
                       </div>
-                      {responding &&
-                      (activeRoomPrompt.trim() || activeRoomAttachments.length > 0) ? (
+                      {retry ? (
+                        <div className="flex flex-wrap items-center gap-2 px-3.5 pt-2 text-xs">
+                          <span>이전 요청의 결과를 확인하지 못했어요.</span>
+                          <button
+                            type="button"
+                            disabled={activeRoomSendBusy}
+                            className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
+                            onClick={() => clearRoomRetry(activeRoom.roomId)}
+                          >
+                            새 요청으로 편집
+                          </button>
+                        </div>
+                      ) : responding &&
+                        (activeRoomPrompt.trim() || activeRoomAttachments.length > 0) ? (
                         <div className="flex flex-wrap items-center gap-2 px-3.5 pt-2 text-xs">
                           <span className="text-muted-foreground">보내기: 답변을 이어서 진행</span>
                           <button
@@ -4068,7 +4116,7 @@ export function BotWorkspace({
                             data-testid="room-attach-btn"
                             aria-label="파일 첨부"
                             title="파일 첨부"
-                            disabled={estopActive || activeRoomSendBusy}
+                            disabled={draftLocked}
                             onClick={() => roomFileInputRef.current?.click()}
                             className="inline-flex size-7 shrink-0 items-center justify-center rounded-full border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] text-muted-foreground transition-colors hover:bg-[var(--s3,var(--accent))] hover:text-foreground disabled:opacity-45"
                           >
@@ -4080,7 +4128,7 @@ export function BotWorkspace({
                               data-testid="room-reply-target-pill"
                               aria-haspopup="menu"
                               aria-expanded={roomReplyMenuOpen}
-                              disabled={estopActive || activeRoomSendBusy}
+                              disabled={draftLocked}
                               onClick={() => setRoomReplyMenuOpen((open) => !open)}
                               className="inline-flex max-w-full min-w-0 items-center gap-1 rounded-full border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--s3,var(--accent))] disabled:opacity-45"
                             >
@@ -4177,6 +4225,18 @@ export function BotWorkspace({
                             className="ds-press inline-flex size-8 shrink-0 items-center justify-center rounded-full border border-[var(--line-2,var(--border))] bg-[var(--s3,var(--secondary))] text-foreground shadow-[var(--lift-1)] hover:shadow-[var(--lift-2)]"
                           >
                             <Square className="size-3 fill-current" />
+                          </button>
+                        ) : retry ? (
+                          <button
+                            type="submit"
+                            disabled={
+                              sendDisabled ||
+                              composerMode === "blocked" ||
+                              (composerMode === "resume" && !retry.resume)
+                            }
+                            className="ds-press shrink-0 rounded-full bg-[var(--action,var(--foreground))] px-3 py-2 text-xs font-medium text-[var(--action-ink,var(--background))] disabled:opacity-40"
+                          >
+                            같은 요청 다시 보내기
                           </button>
                         ) : composerMode === "resume" ? (
                           <button
