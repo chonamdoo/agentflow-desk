@@ -191,6 +191,7 @@ struct RoutineEdit {
     mode: SchedulePresetMode,
     arg: String,
     weekly_days: Option<String>,
+    invalid_weekly_cron: bool,
     timezone: Option<String>,
     timezone_idx: usize,
     prompt: String,
@@ -319,17 +320,26 @@ impl RoutineModalState {
                     .unwrap_or_else(|| "09:00".to_string()),
             };
             self.schedule_arg_composer.replace_text_in_range(None, &arg);
-            self.timezone_idx = routine
+            let timezone = routine
                 .timezone
                 .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .or_else(|| {
                     routine
                         .quiet_hours
-                        .as_ref()
-                        .and_then(|qh| qh.timezone.as_deref())
-                })
-                .and_then(|tz| PRESET_TIMEZONES.iter().position(|p| *p == tz))
-                .unwrap_or(0);
+                        .as_ref()?
+                        .timezone
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            self.timezone_idx = timezone.map_or(0, |tz| {
+                PRESET_TIMEZONES
+                    .iter()
+                    .position(|p| *p == tz)
+                    .unwrap_or(PRESET_TIMEZONES.len())
+            });
             self.paused = routine
                 .paused
                 .unwrap_or(routine.watch_disabled || routine.state == "paused");
@@ -369,34 +379,39 @@ impl RoutineModalState {
                     .filter(|d| !d.is_empty())
                     .map(|d| d.join(","))
                     .or_else(|| {
-                        routine
-                            .cron
-                            .as_deref()?
-                            .split_whitespace()
-                            .nth(4)
-                            .map(str::to_owned)
+                        let mut fields = routine.cron.as_deref()?.split_whitespace();
+                        let days = fields.nth(4)?;
+                        fields.next().is_none().then(|| days.to_owned())
                     })
             } else {
                 None
             };
-            if routine
-                .timezone
-                .as_deref()
-                .is_some_and(|tz| !PRESET_TIMEZONES.contains(&tz))
-            {
-                self.timezone_idx = PRESET_TIMEZONES.len();
-            }
             self.original = Some(RoutineEdit {
                 mode: self.mode,
                 arg,
+                invalid_weekly_cron: self.mode == SchedulePresetMode::Weekly
+                    && weekly_days.is_none()
+                    && routine
+                        .cron
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()),
                 weekly_days,
-                timezone: routine.timezone.clone(),
+                timezone: timezone.map(str::to_owned),
                 timezone_idx: self.timezone_idx,
                 prompt: self.prompt_composer.text().trim().to_owned(),
                 paused: self.paused,
                 missed_policy: self.missed_policy,
                 overlap_policy: self.overlap_policy,
-                quiet_hours: routine.quiet_hours.clone(),
+                quiet_hours: routine.quiet_hours.as_ref().map(|qh| RoutineQuietHours {
+                    start: self.quiet_start_composer.text().to_owned(),
+                    end: self.quiet_end_composer.text().to_owned(),
+                    timezone: qh
+                        .timezone
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|tz| !tz.is_empty())
+                        .map(str::to_owned),
+                }),
                 critical: self.critical,
                 workflow_id: self.selected_workflow_id.clone(),
             });
@@ -459,6 +474,13 @@ impl RoutineModalState {
                 Some(format!("{m} {h} * * *"))
             }
             SchedulePresetMode::Weekly => {
+                if self
+                    .original
+                    .as_ref()
+                    .is_some_and(|edit| edit.invalid_weekly_cron)
+                {
+                    return None;
+                }
                 let (h, m) = parse_hhmm(if arg.is_empty() { "09:00" } else { arg })?;
                 let days = self
                     .original
@@ -601,7 +623,13 @@ impl RoutineModalState {
         let effective_paused =
             self.paused || self.host_mode != HostMode::Normal || self.estop_active;
 
+        if self.editing_routine_id.is_some() != original.is_some() {
+            return Err("원래 일정을 확인할 수 없습니다. 일정을 다시 열어 주세요.".into());
+        }
         if let (Some(routine_id), Some(edit)) = (&self.editing_routine_id, original) {
+            if edit.paused && !self.paused && effective_paused {
+                return Err("전체 정지나 재개 대기를 해제한 뒤 일정을 재개해 주세요.".into());
+            }
             Ok(RoutineSavePayload::Patch {
                 bot_id: self.bot_id.clone(),
                 routine_id: routine_id.clone(),
@@ -616,7 +644,7 @@ impl RoutineModalState {
                     interval_minutes,
                     timezone: (self.timezone_idx != edit.timezone_idx)
                         .then(|| self.timezone().to_string()),
-                    paused: (effective_paused != edit.paused).then_some(effective_paused),
+                    paused: (self.paused != edit.paused).then_some(self.paused),
                     missed_policy: (self.missed_policy != edit.missed_policy)
                         .then(|| self.missed_policy.wire_value().to_string()),
                     overlap_policy: (self.overlap_policy != edit.overlap_policy)
@@ -1422,7 +1450,9 @@ impl Render for RoutineModal {
             .gap(px(space::S3U));
 
         if self.state.host_mode != HostMode::Normal || self.state.estop_active {
-            let reason = if self.state.estop_active {
+            let reason = if self.state.editing_routine_id.is_some() {
+                "지금은 일정을 재개할 수 없습니다. 제목만 바꾸면 기존 일시정지 설정을 유지합니다."
+            } else if self.state.estop_active {
                 "전체 봇 멈춤 활성 상태입니다. 저장 시 일시정지 상태로 기록됩니다."
             } else {
                 "재개 대기 상태입니다. 저장 시 일시정지 상태로 기록되며 재개 후 실행됩니다."
@@ -2176,6 +2206,63 @@ mod tests {
         state.reset_for_bot("other".into(), None, vec![], HostMode::Normal, false);
         state.mode = SchedulePresetMode::Weekly;
         assert_eq!(state.preview_cron().as_deref(), Some("0 9 * * 1,2,3,4,5"));
+    }
+
+    #[test]
+    fn protected_edits_neither_overwrite_pause_nor_resume_the_routine() {
+        let mut routine = BotRoutineSummary {
+            routine_id: "weekly".into(),
+            title: Some("회의".into()),
+            schedule_mode: Some("weekly".into()),
+            time_of_day: Some("09:15".into()),
+            cron: Some("0 15 9 * * 1,3".into()),
+            timezone: Some("  ".into()),
+            critical: Some(true),
+            paused: Some(false),
+            ..Default::default()
+        };
+        let mut state = RoutineModalState::default();
+        for (host, stopped) in [(HostMode::BootHold, false), (HostMode::Normal, true)] {
+            routine.paused = Some(false);
+            state.reset_for_bot("bot".into(), Some(&routine), vec![], host, stopped);
+            assert_eq!(state.timezone(), PRESET_TIMEZONES[0]);
+            assert!(state.preview_cron().is_none());
+            state.title_composer.clear();
+            state.title_composer.replace_text_in_range(None, "수정");
+            let RoutineSavePayload::Patch { patch, .. } = state.build_payload().unwrap() else {
+                panic!("edit was converted into create")
+            };
+            assert_eq!(
+                serde_json::to_value(patch).unwrap(),
+                serde_json::json!({"title":"수정"})
+            );
+            routine.paused = Some(true);
+            state.reset_for_bot("bot".into(), Some(&routine), vec![], host, stopped);
+            state.paused = false;
+            assert!(state.build_payload().is_err());
+        }
+        state.schedule_arg_composer.clear();
+        state
+            .schedule_arg_composer
+            .replace_text_in_range(None, "10:30");
+        assert!(state.build_payload().is_err());
+        routine.cron = Some("15 9 * * 1,3".into());
+        state.reset_for_bot(
+            "bot".into(),
+            Some(&routine),
+            vec![],
+            HostMode::Normal,
+            false,
+        );
+        state.paused = false;
+        state.critical = false;
+        let RoutineSavePayload::Patch { patch, .. } = state.build_payload().unwrap() else {
+            panic!("expected explicit resume")
+        };
+        assert_eq!(patch.paused, Some(false));
+        assert_eq!(patch.critical, Some(false));
+        state.editing_routine_id = None;
+        assert!(state.build_payload().is_err());
     }
 
     #[test]
