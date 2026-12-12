@@ -222,8 +222,6 @@ class ProjectSessionViewModel internal constructor(
                                     turnStartedAtEpochMs = null,
                                     isInterrupting = false,
                                 )
-                            } else if (turnId.isNotEmpty()) {
-                                return@collect
                             }
                             loadInternal(
                                 sessionId = sessionId,
@@ -499,7 +497,8 @@ class ProjectSessionViewModel internal constructor(
             linkedCardState = resolvedCardState,
         )
         val turnActive = mergedSession.isActiveTurn
-        if (!turnActive && (current.session?.isActiveTurn == true || !current.liveProgressLabel.isNullOrBlank())) {
+        if (!turnActive && lastProgressTurnId != null) {
+            expectActivePollsRemaining = 0
             lastProgressTurnId?.let(::recordTerminalTurn)
             lastProgressTurnId = null
         }
