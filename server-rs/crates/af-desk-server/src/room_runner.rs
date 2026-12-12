@@ -1567,40 +1567,117 @@ fn collect_room_extra_readable_dirs(
     dirs
 }
 
+struct RoomTurnPolicy {
+    turn: crate::providers::BotTurnPermission,
+    input: af_protocol::policy::AutonomyInput,
+    autonomy: af_protocol::policy::AutonomyLevel,
+    ask: af_protocol::policy::ApprovalAskPolicy,
+}
+
+fn effective_room_turn(
+    db: &DeskDb,
+    settings: &Value,
+    bot_id: &str,
+    provider: SupportedProvider,
+    model: Option<&str>,
+    caller_grant: af_protocol::policy::ElevationGrant,
+    input: crate::providers::BotTurnPermissionInput,
+) -> RoomTurnPolicy {
+    let mut turn = crate::providers::resolve_bot_turn_permission(input);
+    let policy = crate::policy_shadow::build_bot_or_room_autonomy_input(
+        crate::policy_shadow::BotRoomAutonomyParams {
+            db,
+            settings,
+            bot_id,
+            provider: provider.id(),
+            model,
+            permission_policy: turn.permission.policy(),
+            parent_policy: None,
+            attended: !matches!(
+                input.context,
+                BotTurnContext::DeepDrillPass1 | BotTurnContext::DeepDrillPass2
+            ),
+            caller_grant,
+        },
+    );
+    let (autonomy, ask) = af_protocol::policy::effective_autonomy(&policy);
+    turn.permission = turn.permission.clamp_bot_turn_with_policy(autonomy, ask);
+    RoomTurnPolicy {
+        turn,
+        input: policy,
+        autonomy,
+        ask,
+    }
+}
+
+pub(crate) fn room_target_rejection(
+    db: &DeskDb,
+    room_id: Option<&str>,
+    bot_id: &str,
+    targeted_single: bool,
+    deep_drill: bool,
+    grant: af_protocol::policy::ElevationGrant,
+) -> Result<Option<crate::providers::ProviderError>, DbError> {
+    let bot = db.get_bot(bot_id)?;
+    let (provider_id, model, _) = resolve_bot_provider(db, bot_id)?;
+    let provider =
+        SupportedProvider::from_id(&provider_id).map_err(|err| DbError::InvalidInput {
+            code: "unknown_provider",
+            message: err.to_string(),
+        })?;
+    let context = BotTurnContext::Room {
+        targeted_single,
+        is_deep_drill: deep_drill || is_deep_drill_bot(&bot),
+    };
+    let settings = db
+        .data_dir()
+        .map(af_desk_db::read_settings_json)
+        .unwrap_or_default();
+    let RoomTurnPolicy { turn, .. } = effective_room_turn(
+        db,
+        &settings,
+        bot_id,
+        provider,
+        model.as_deref(),
+        grant,
+        crate::providers::BotTurnPermissionInput {
+            profile: tool_profile_for_bot(&bot),
+            write_mode: BotWriteMode::from_bot(&bot),
+            context,
+            cwd_kind: crate::bot_chat_runner::precheck_cwd_kind(db, bot_id, context, room_id)?,
+        },
+    );
+    Ok(crate::providers::bot_turn_rejection(
+        db.data_dir(),
+        provider,
+        &turn,
+    ))
+}
+
 async fn run_room_cli_pass(
     params: &RoomCliRunParams<'_>,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> TurnExecutionResult {
-    let mut turn =
-        crate::providers::resolve_bot_turn_permission(crate::providers::BotTurnPermissionInput {
+    let room_settings = af_desk_db::read_settings_json(&params.runtime.data_dir);
+    let RoomTurnPolicy {
+        turn,
+        input: room_autonomy_input,
+        autonomy: enforced_room_autonomy,
+        ask: enforced_room_ask,
+    } = effective_room_turn(
+        &params.runtime.db,
+        &room_settings,
+        params.bot_id,
+        params.provider,
+        params.model,
+        params.elevation_grant,
+        crate::providers::BotTurnPermissionInput {
             profile: params.tool_profile,
             write_mode: params.write_mode,
             context: params.turn_context,
             cwd_kind: params.cwd_kind,
-        });
-    let room_settings = af_desk_db::read_settings_json(&params.runtime.data_dir);
-    let room_attended = !matches!(
-        params.turn_context,
-        BotTurnContext::DeepDrillPass1 | BotTurnContext::DeepDrillPass2
-    );
-    let room_autonomy_input = crate::policy_shadow::build_bot_or_room_autonomy_input(
-        crate::policy_shadow::BotRoomAutonomyParams {
-            db: &params.runtime.db,
-            settings: &room_settings,
-            bot_id: params.bot_id,
-            provider: params.provider.id(),
-            model: params.model,
-            permission_policy: turn.permission.policy(),
-            parent_policy: None,
-            attended: room_attended,
-            caller_grant: params.elevation_grant,
         },
     );
-    let (enforced_room_autonomy, enforced_room_ask) =
-        af_protocol::policy::effective_autonomy(&room_autonomy_input);
-    turn.permission = turn
-        .permission
-        .clamp_bot_turn_with_policy(enforced_room_autonomy, enforced_room_ask);
     let effective_permission = turn.permission;
     if let Err(err) = crate::providers::ensure_provider_supports_bot_turn(
         Some(&params.runtime.data_dir),

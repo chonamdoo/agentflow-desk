@@ -133,6 +133,16 @@ impl Fixture {
     }
 
     async fn request(&self, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
+        self.request_as(TOKEN, method, path, body).await
+    }
+
+    async fn request_as(
+        &self,
+        token: &str,
+        method: Method,
+        path: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
         let port = self.server.port();
         let socket = TcpStream::connect(("127.0.0.1", port))
             .await
@@ -151,7 +161,7 @@ impl Fixture {
             .uri(path)
             .header("host", format!("127.0.0.1:{port}"))
             .header("content-type", "application/json")
-            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("authorization", format!("Bearer {token}"))
             .body(Full::new(payload))
             .expect("request");
         let response = sender.send_request(request).await.expect("HTTP response");
@@ -1760,14 +1770,83 @@ async fn room_bot_on_agy_executes_via_acp_stdio_without_print_flags() {
         .await;
     assert_eq!(st, StatusCode::CREATED, "{created_room_write}");
 
+    let (status, issued) = fixture
+        .request(
+            Method::POST,
+            "/api/network/mobile-pair",
+            json!({"allowLoopback": true, "scope": "mobile:standard"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, session) = fixture
+        .request(
+            Method::POST,
+            "/api/auth/pair/exchange",
+            json!({
+                "code": issued["code"], "env": issued["environmentId"],
+                "deviceId": "room-ios", "deviceName": "room-ios", "platform": "ios"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let token = session["sessionToken"].as_str().expect("mobile session");
+    let message = json!({
+        "content": "AGY 방 응답 확인",
+        "replyTarget": {"mode": "bot", "botId": "bot-agy-write"}
+    });
+    let (st, refusal) = fixture
+        .request_as(
+            token,
+            Method::POST,
+            "/api/bots/rooms/room-agy-write/messages",
+            message.clone(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{refusal}");
+    assert_eq!(refusal["error"]["capability"], "providers.agy_read_only");
+    let idle = fixture.wait_for_room_state("room-agy-write", "IDLE").await;
+    assert_eq!(idle["messages"], json!([]));
+    assert_eq!(fixture.call_count(), 0);
+    let (st, halted) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-agy-write/halt",
+            json!({"state": "HALTED_LOOP"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{halted}");
+    let before = fixture
+        .wait_for_room_state("room-agy-write", "HALTED_LOOP")
+        .await;
+    let resume = json!({
+        "content": "AGY 방 응답 확인", "resume": true, "turnSeq": before["turnSeq"],
+        "replyTarget": {"mode": "bot", "botId": "bot-agy-write"}
+    });
+    for _ in 0..2 {
+        let (st, refusal) = fixture
+            .request_as(
+                token,
+                Method::POST,
+                "/api/bots/rooms/room-agy-write/messages",
+                resume.clone(),
+            )
+            .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{refusal}");
+        assert_eq!(refusal["error"]["code"], "capability_unavailable");
+        assert_eq!(refusal["error"]["capability"], "providers.agy_read_only");
+        let room = fixture
+            .wait_for_room_state("room-agy-write", "HALTED_LOOP")
+            .await;
+        for key in ["turnSeq", "activeChainId", "messages", "ownerCards"] {
+            assert_eq!(room[key], before[key], "{key}");
+        }
+        assert_eq!(fixture.call_count(), 0);
+    }
     let (st, sent_write) = fixture
         .request(
             Method::POST,
             "/api/bots/rooms/room-agy-write/messages",
-            json!({
-                "content": "AGY 방 응답 확인",
-                "replyTarget": { "mode": "bot", "botId": "bot-agy-write" }
-            }),
+            resume,
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{sent_write}");
@@ -1779,6 +1858,20 @@ async fn room_bot_on_agy_executes_via_acp_stdio_without_print_flags() {
     assert_eq!(msgs[1]["senderBotId"], "bot-agy-write");
     assert_eq!(msgs[1]["provider"], "agy");
     assert_eq!(msgs[1]["content"], "AGY_REPLY_V1");
+    assert_eq!(fixture.call_count(), 1);
+    let (st, follow_up) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-agy-write/messages",
+            message,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{follow_up}");
+    let room = fixture
+        .wait_for_room_state("room-agy-write", "COMPLETED")
+        .await;
+    assert_eq!(room["messages"][3]["senderBotId"], "bot-agy-write");
+    assert_eq!(fixture.call_count(), 2);
 
     let argv = fixture.invocation(1, "argv");
     let args: Vec<&str> = argv.lines().collect();

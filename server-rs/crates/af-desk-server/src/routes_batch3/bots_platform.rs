@@ -1824,15 +1824,18 @@ fn agy_ro_conflict(err: &crate::providers::ProviderError) -> af_desk_db::DbError
     }
 }
 
-fn ensure_room_agy_read_only_ok(
+fn ensure_room_provider_support(
     db: &af_desk_db::DeskDb,
-    members: Option<&[Value]>,
-    mode: Option<&str>,
-    coordinator_bot_id: Option<&str>,
+    room: &Value,
     target: Option<(&str, bool)>,
     is_deep_drill: bool,
     room_id: Option<&str>,
+    grant: af_protocol::policy::ElevationGrant,
 ) -> Result<(), af_desk_db::DbError> {
+    let members = room
+        .get("memberBotIds")
+        .or_else(|| room.get("members"))
+        .and_then(Value::as_array);
     let (check_id, check_targeted_single) = if let Some((bot_id, targeted)) = target {
         (Some(bot_id), targeted)
     } else {
@@ -1848,31 +1851,21 @@ fn ensure_room_agy_read_only_ok(
         (first, false)
     };
     if let Some(target_id) = check_id
-        && let Some(err) = crate::bot_chat_runner::bot_turn_provider_rejection(
+        && let Some(err) = crate::room_runner::room_target_rejection(
             db,
-            target_id,
-            None,
-            crate::providers::BotTurnContext::Room {
-                targeted_single: check_targeted_single,
-                is_deep_drill,
-            },
             room_id,
+            target_id,
+            check_targeted_single,
+            is_deep_drill,
+            grant,
         )?
     {
         return Err(agy_ro_conflict(&err));
     }
-    if mode == Some("coordinator")
-        && let Some(coord_id) = coordinator_bot_id
-        && let Some(err) = crate::bot_chat_runner::bot_turn_provider_rejection(
-            db,
-            coord_id,
-            None,
-            crate::providers::BotTurnContext::Room {
-                targeted_single: false,
-                is_deep_drill: true,
-            },
-            room_id,
-        )?
+    if room.get("mode").and_then(Value::as_str) == Some("coordinator")
+        && let Some(coord_id) = room.get("coordinatorBotId").and_then(Value::as_str)
+        && let Some(err) =
+            crate::room_runner::room_target_rejection(db, room_id, coord_id, false, true, grant)?
     {
         return Err(agy_ro_conflict(&err));
     }
@@ -2394,21 +2387,16 @@ async fn handle_rooms_route(
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let has_starter = starter_prompt.is_some();
+                let grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
                 let res = run_db(ctx.db, move |db| {
                     if auto_run && has_starter {
-                        let members = body
-                            .get("memberBotIds")
-                            .or_else(|| body.get("members"))
-                            .and_then(Value::as_array)
-                            .map(Vec::as_slice);
-                        ensure_room_agy_read_only_ok(
+                        ensure_room_provider_support(
                             db,
-                            members,
-                            body.get("mode").and_then(Value::as_str),
-                            body.get("coordinatorBotId").and_then(Value::as_str),
+                            &body,
                             None,
                             create_deep_drill,
                             None,
+                            grant,
                         )?;
                     }
                     db.create_or_upsert_p4_room(&body)
@@ -2442,8 +2430,7 @@ async fn handle_rooms_route(
                                         crate::triangulation::is_triangulation_owner_actor(
                                             ctx.actor,
                                         ),
-                                    elevation_grant:
-                                        crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
+                                    elevation_grant: grant,
                                 },
                             );
                         }
@@ -2676,19 +2663,16 @@ async fn handle_rooms_route(
             let res = run_db(ctx.db, move |db| {
                 if should_spawn {
                     let room = db.get_p4_room(&rid_for_db)?;
-                    ensure_room_agy_read_only_ok(
+                    ensure_room_provider_support(
                         db,
-                        room.get("members")
-                            .and_then(Value::as_array)
-                            .map(Vec::as_slice),
-                        room.get("mode").and_then(Value::as_str),
-                        room.get("coordinatorBotId").and_then(Value::as_str),
+                        &room,
                         reply_bot_id
                             .as_deref()
                             .map(|id| (id, true))
                             .or(explicit_for_check.as_deref().map(|id| (id, false))),
                         room_deep_drill,
                         Some(&rid_for_db),
+                        room_msg_grant,
                     )?;
                 }
                 let flags =
@@ -2732,9 +2716,7 @@ async fn handle_rooms_route(
                                 owner_initiated: crate::triangulation::is_triangulation_owner_actor(
                                     ctx.actor,
                                 ),
-                                elevation_grant: crate::policy_shadow::elevation_grant_for_actor(
-                                    ctx.actor,
-                                ),
+                                elevation_grant: room_msg_grant,
                             },
                         );
                     } else if should_spawn && is_stop_and_send && !has_members {
@@ -2777,6 +2759,7 @@ async fn handle_rooms_route(
             let rid_check = room_id.clone();
             let body_check = body.clone();
             let explicit_for_adv = explicit_target.clone();
+            let grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
             let check = run_db(ctx.db, move |db| {
                 let snap = db.load_p4_room_execution_snapshot(&rid_check)?;
                 if let Some(expected) = body_check
@@ -2812,17 +2795,13 @@ async fn handle_rooms_route(
                 });
                 if has_registered_bot {
                     let room_val = db.get_p4_room(&rid_check)?;
-                    ensure_room_agy_read_only_ok(
+                    ensure_room_provider_support(
                         db,
-                        room_val
-                            .get("members")
-                            .and_then(Value::as_array)
-                            .map(Vec::as_slice),
-                        room_val.get("mode").and_then(Value::as_str),
-                        room_val.get("coordinatorBotId").and_then(Value::as_str),
+                        &room_val,
                         explicit_for_adv.as_deref().map(|id| (id, false)),
                         false,
                         Some(&rid_check),
+                        grant,
                     )?;
                     Ok(Some((snap, room_val)))
                 } else {
@@ -2857,9 +2836,7 @@ async fn handle_rooms_route(
                             owner_initiated: crate::triangulation::is_triangulation_owner_actor(
                                 ctx.actor,
                             ),
-                            elevation_grant: crate::policy_shadow::elevation_grant_for_actor(
-                                ctx.actor,
-                            ),
+                            elevation_grant: grant,
                         },
                     );
                     Some(json_response_opts(
