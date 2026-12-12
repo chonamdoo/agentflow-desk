@@ -7,6 +7,7 @@ export interface ApiRequestErrorDetails {
   readonly timedOut?: boolean;
   readonly diagnostic?: AfStartRefusalDiagnostic;
   readonly currentSha256?: string | null;
+  readonly deferReason?: string;
 }
 
 /** A failed API call, with the server's error code when it sent one. */
@@ -17,6 +18,7 @@ export class ApiRequestError extends Error {
   readonly timedOut?: boolean;
   readonly diagnostic?: AfStartRefusalDiagnostic;
   readonly currentSha256?: string | null;
+  readonly deferReason?: string;
 
   constructor(
     readonly status: number,
@@ -34,6 +36,9 @@ export class ApiRequestError extends Error {
       this.diagnostic = details.diagnostic;
       if ("currentSha256" in details) {
         this.currentSha256 = details.currentSha256;
+      }
+      if (details.deferReason !== undefined) {
+        this.deferReason = details.deferReason;
       }
     }
   }
@@ -85,7 +90,7 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
     }
     if (!res.ok) {
       const payload = (await res.json().catch(() => null)) as {
-        error?: string | { code?: string; message?: string };
+        error?: string | { code?: string; message?: string; deferReason?: string };
         feature?: string;
         code?: number;
         stdout?: string;
@@ -104,6 +109,12 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
           ? typeof payload.currentSha256 === "string" || payload.currentSha256 === null
             ? payload.currentSha256
             : undefined
+          : undefined;
+      const deferReason =
+        typeof payload?.error === "object" &&
+        payload?.error !== null &&
+        typeof payload.error.deferReason === "string"
+          ? payload.error.deferReason
           : undefined;
       const errCode = typeof payload?.error === "string" ? payload.error : payload?.error?.code;
       const errMessage =
@@ -129,11 +140,13 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
             timedOut: payload.timedOut,
             ...(diagnostic !== undefined ? { diagnostic } : {}),
             ...(currentSha256 !== undefined ? { currentSha256 } : {}),
+            ...(deferReason !== undefined ? { deferReason } : {}),
           }
-        : diagnostic !== undefined || currentSha256 !== undefined
+        : diagnostic !== undefined || currentSha256 !== undefined || deferReason !== undefined
           ? {
               ...(diagnostic !== undefined ? { diagnostic } : {}),
               ...(currentSha256 !== undefined ? { currentSha256 } : {}),
+              ...(deferReason !== undefined ? { deferReason } : {}),
             }
           : undefined;
       const finalMessage =

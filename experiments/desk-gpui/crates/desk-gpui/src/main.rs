@@ -10387,6 +10387,44 @@ impl DeskApp {
                 self.provider_accounts_state.error_message = res.err();
                 cx.notify();
             }
+            BackendMsg::ProviderCliUpdateLoaded {
+                provider_id,
+                result,
+                clear_error,
+                ..
+            } => {
+                self.provider_accounts_state.apply_cli_update_loaded(
+                    provider_id,
+                    result,
+                    clear_error,
+                );
+                cx.notify();
+            }
+            BackendMsg::ProviderCliReinstallStarted { root, .. } => {
+                self.provider_accounts_state.cli_reinstalling_root = Some(root);
+                cx.notify();
+            }
+            BackendMsg::ProviderCliReinstallResult {
+                provider_id,
+                root,
+                result,
+                ..
+            } => {
+                if self
+                    .provider_accounts_state
+                    .cli_reinstalling_root
+                    .as_deref()
+                    == Some(root.as_str())
+                {
+                    self.provider_accounts_state.cli_reinstalling_root = None;
+                }
+                if let Err(err) = result {
+                    self.provider_accounts_state
+                        .cli_update_errors
+                        .insert(provider_id, err);
+                }
+                cx.notify();
+            }
             BackendMsg::AccountLoginCommandLoaded(_, _, res) => match res {
                 Ok(cmd) => {
                     self.provider_accounts_state.login_command = Some(cmd);
@@ -11374,6 +11412,13 @@ impl DeskApp {
             self.af_workflow_defaults =
                 af_workflow_codec::parse_workflow_defaults_from_settings(&registry, &snap.settings);
             self.provider_accounts_state.sync_from_snapshot(snap);
+            let gen_id = self.quota_connection_generation.load(Ordering::Acquire);
+            let cli_ids = self
+                .provider_accounts_state
+                .take_unfetched_cli_update_providers(gen_id);
+            if !cli_ids.is_empty() {
+                self.backend.load_provider_cli_updates(gen_id, cli_ids);
+            }
             if let Some(mode) = snap.host_mode {
                 let headless =
                     self.surface_state.host_mode.headless_host || self.connection_mode.is_remote();
@@ -14685,6 +14730,15 @@ impl DeskApp {
                     }
                     ProviderSettingsAction::PatchFailoverSettings(patch) => {
                         backend.patch_provider_settings(view_generation, patch);
+                    }
+                    ProviderSettingsAction::TriggerProviderCliUpdate(id) => {
+                        backend.trigger_provider_cli_update(view_generation, id);
+                    }
+                    ProviderSettingsAction::ReinstallAfRoot { provider_id, root } => {
+                        backend.reinstall_af_root(view_generation, provider_id, root);
+                    }
+                    ProviderSettingsAction::ReloadProviderCliUpdate(id) => {
+                        backend.reload_provider_cli_update(view_generation, id);
                     }
                 },
                 move |search_action| {

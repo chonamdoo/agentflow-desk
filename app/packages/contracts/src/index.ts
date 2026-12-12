@@ -62,6 +62,7 @@ export * from "./project-config";
 export * from "./projects-api";
 export * from "./provider";
 export * from "./provider-accounts";
+export * from "./provider-cli-update";
 export * from "./provider-history";
 export * from "./qa";
 export * from "./redact";

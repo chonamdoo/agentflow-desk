@@ -6,6 +6,7 @@ pub mod delegation;
 pub mod factory;
 pub mod host_mode;
 pub mod policy;
+pub mod provider_cli_update;
 pub mod review_verdict;
 pub use af_policy::{policy_scalars, swarm_scalars};
 pub mod settings;
@@ -27,6 +28,10 @@ pub use policy::{
     PolicyModelTarget, ProtectedPathInput, ResolvedModel, StopInput, StopSweepDecision,
     effective_autonomy, effective_policy, has_protected_write_target, is_protected_write_target,
     normalize_provider_key, provider_decision, resolve_model, stop_decision, stop_sweep,
+};
+pub use provider_cli_update::{
+    ProviderCliUpdateOutcome, ProviderCliUpdateRecord, ProviderCliUpdateState,
+    ProviderCliUpdateStatus,
 };
 pub use settings::{
     AF_ATTACH_DEFAULT_BACKOFF_MS, AF_ATTACH_DEFAULT_FAST_EXIT_THRESHOLD_MS,

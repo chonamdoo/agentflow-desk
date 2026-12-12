@@ -2,8 +2,10 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use desk_protocol::{
-    AccountAuthState, AccountLoginCommandResponse, HostDeploymentKind, ProviderAccountAuthMode,
-    ProviderAccountWithStatus, ProviderInfo, ProviderRegistry, RateLimitWindow, Snapshot,
+    AccountAuthState, AccountLoginCommandResponse, CapabilityId, HostDeploymentKind,
+    ProviderAccountAuthMode, ProviderAccountWithStatus, ProviderCliUpdateOutcome,
+    ProviderCliUpdateState, ProviderCliUpdateStatus, ProviderInfo, ProviderRegistry,
+    RateLimitWindow, Snapshot, is_capability_available,
 };
 use gpui::{
     Div, FontWeight, Hsla, InteractiveElement, ParentElement, SharedString, Stateful, Styled, div,
@@ -17,7 +19,9 @@ use crate::theme::{
     StatusTone, ThemePalette, danger_pill_colors, genui, primary_action_style, radius, space,
     status_pill, type_scale,
 };
-use crate::ui_components::{quota_period_name, quota_reading, quota_reset_label, quota_reset_passed};
+use crate::ui_components::{
+    quota_period_name, quota_reading, quota_reset_label, quota_reset_passed,
+};
 
 type AccountWindows<'a> = BTreeMap<(&'a str, Cow<'a, str>), Vec<&'a RateLimitWindow>>;
 
@@ -134,6 +138,9 @@ pub enum ProviderSettingsAction {
     DeleteAccount(String),
     DismissLoginCommand,
     PatchFailoverSettings(Value),
+    TriggerProviderCliUpdate(String),
+    ReinstallAfRoot { provider_id: String, root: String },
+    ReloadProviderCliUpdate(String),
 }
 
 pub const ACCOUNT_FAILOVER_PROVIDERS: [&str; 3] = ["claude", "codex", "agy"];
@@ -275,6 +282,12 @@ pub struct ProviderAccountsViewState {
     pub login_command: Option<AccountLoginCommandResponse>,
     pub login_command_notice: Option<String>,
     pub auth_expired_providers: std::collections::HashSet<String>,
+    pub cli_update_available: bool,
+    pub cli_updates: BTreeMap<String, ProviderCliUpdateStatus>,
+    pub cli_update_fetched_generation: Option<u64>,
+    pub cli_update_fetched_providers: HashSet<String>,
+    pub cli_update_errors: BTreeMap<String, String>,
+    pub cli_reinstalling_root: Option<String>,
 }
 
 impl Default for ProviderAccountsViewState {
@@ -294,6 +307,12 @@ impl Default for ProviderAccountsViewState {
             login_command: None,
             login_command_notice: None,
             auth_expired_providers: std::collections::HashSet::new(),
+            cli_update_available: false,
+            cli_updates: BTreeMap::new(),
+            cli_update_errors: BTreeMap::new(),
+            cli_reinstalling_root: None,
+            cli_update_fetched_generation: None,
+            cli_update_fetched_providers: HashSet::new(),
         }
     }
 }
@@ -350,6 +369,53 @@ impl ProviderAccountsViewState {
         self.registry = snap.provider_registry();
         self.installed_providers = snap.runner.providers.clone();
         self.sync_from_settings(&snap.settings);
+        self.cli_update_available =
+            is_capability_available(snap.capabilities.as_ref(), CapabilityId::ProvidersCliUpdate);
+        if !self.cli_update_available {
+            self.cli_update_fetched_generation = None;
+            self.cli_update_fetched_providers.clear();
+        }
+    }
+
+    pub fn take_unfetched_cli_update_providers(&mut self, generation: u64) -> Vec<String> {
+        if !self.cli_update_available {
+            self.cli_update_fetched_generation = None;
+            self.cli_update_fetched_providers.clear();
+            return Vec::new();
+        }
+        if self.cli_update_fetched_generation != Some(generation) {
+            self.cli_update_fetched_generation = Some(generation);
+            self.cli_update_fetched_providers.clear();
+        }
+        let mut pending = Vec::new();
+        for provider in &self.installed_providers {
+            let norm = self.registry.normalize_or_raw(&provider.id);
+            if matches!(norm.as_str(), "claude" | "codex" | "agy")
+                && self.cli_update_fetched_providers.insert(norm.clone())
+            {
+                pending.push(norm);
+            }
+        }
+        pending
+    }
+
+    pub fn apply_cli_update_loaded(
+        &mut self,
+        provider_id: String,
+        result: Result<ProviderCliUpdateStatus, String>,
+        clear_error: bool,
+    ) {
+        match result {
+            Ok(status) => {
+                if clear_error {
+                    self.cli_update_errors.remove(&provider_id);
+                }
+                self.cli_updates.insert(provider_id, status);
+            }
+            Err(err) => {
+                self.cli_update_errors.insert(provider_id, err);
+            }
+        }
     }
 
     pub fn sync_from_settings(&mut self, settings: &Value) {
@@ -701,7 +767,11 @@ impl ProviderAccountsViewState {
         let (auth_ko, _) = auth_state_badge(status.auth_state);
         let auth_wire = auth_state_search_key(status.auth_state);
         let auth_mode_ko = auth_mode_text(acct.auth_mode);
-        let enabled_text = if acct.enabled { "활성 사용중" } else { "비활성" };
+        let enabled_text = if acct.enabled {
+            "활성 사용중"
+        } else {
+            "비활성"
+        };
 
         let haystack = [
             acct.label.as_str(),
@@ -744,16 +814,25 @@ impl ProviderAccountsViewState {
         for item in &self.accounts {
             for w in &item.status.quota_snapshot.windows {
                 if w.provider == item.account.provider_kind
-                    && w.account_id.as_deref().is_none_or(|id| id == item.account.id)
+                    && w.account_id
+                        .as_deref()
+                        .is_none_or(|id| id == item.account.id)
                 {
                     insert_quota_window(
-                        by_account.entry((&w.provider, Cow::Borrowed(item.account.id.as_str()))).or_default(), w, now,
+                        by_account
+                            .entry((&w.provider, Cow::Borrowed(item.account.id.as_str())))
+                            .or_default(),
+                        w,
+                        now,
                     );
                 }
             }
         }
         for w in &self.windows {
-            let id = w.account_id.as_deref().map(Cow::Borrowed)
+            let id = w
+                .account_id
+                .as_deref()
+                .map(Cow::Borrowed)
                 .unwrap_or_else(|| Cow::Owned(format!("default:{}", w.provider)));
             insert_quota_window(by_account.entry((&w.provider, id)).or_default(), w, now);
         }
@@ -764,31 +843,43 @@ impl ProviderAccountsViewState {
         self.status_bar_meters_at(chrono::Utc::now().timestamp(), None)
     }
 
-    fn status_bar_meters_at(&self, now: i64, offset: Option<chrono::FixedOffset>) -> Vec<StatusBarQuotaMeter> {
+    fn status_bar_meters_at(
+        &self,
+        now: i64,
+        offset: Option<chrono::FixedOffset>,
+    ) -> Vec<StatusBarQuotaMeter> {
         let mut by_account = self.account_windows(now);
         let mut meters = Vec::new();
         for item in &self.accounts {
             let a = &item.account;
-            let raw = by_account.remove(&(a.provider_kind.as_str(), Cow::Borrowed(a.id.as_str()))).unwrap_or_default();
-            if !a.enabled || a.archived_at.is_some() || self.is_provider_disabled(&a.provider_kind) {
+            let raw = by_account
+                .remove(&(a.provider_kind.as_str(), Cow::Borrowed(a.id.as_str())))
+                .unwrap_or_default();
+            if !a.enabled || a.archived_at.is_some() || self.is_provider_disabled(&a.provider_kind)
+            {
                 continue;
             }
-            let connected = matches!(item.status.auth_state, AccountAuthState::Ready | AccountAuthState::Expiring);
+            let connected = matches!(
+                item.status.auth_state,
+                AccountAuthState::Ready | AccountAuthState::Expiring
+            );
             let custom = !a.id.starts_with("default:")
-                && !matches!(item.status.auth_state, AccountAuthState::NotConnected | AccountAuthState::Unknown);
+                && !matches!(
+                    item.status.auth_state,
+                    AccountAuthState::NotConnected | AccountAuthState::Unknown
+                );
             if !connected && !custom && !raw.iter().any(|w| !window_expired(w, now)) {
                 continue;
             }
             let (status, warning) = status_bar_auth_copy(item.status.auth_state);
-            let fallback = if is_manual_refresh_only_provider(&self.registry, &a.provider_kind)
-                && connected
-            {
-                "수동 새로고침"
-            } else if connected && a.auth_mode == ProviderAccountAuthMode::SubscriptionCli {
-                "주간 한도 미확인"
-            } else {
-                status
-            };
+            let fallback =
+                if is_manual_refresh_only_provider(&self.registry, &a.provider_kind) && connected {
+                    "수동 새로고침"
+                } else if connected && a.auth_mode == ProviderAccountAuthMode::SubscriptionCli {
+                    "주간 한도 미확인"
+                } else {
+                    status
+                };
             meters.push(build_account_meter(
                 &self.registry,
                 &a.id,
@@ -803,9 +894,16 @@ impl ProviderAccountsViewState {
         }
         for ((provider, account), raw) in by_account {
             if !self.is_provider_disabled(provider) && raw.iter().any(|w| !window_expired(w, now)) {
-                let label = raw.iter().find_map(|w| w.account_label.as_deref()).unwrap_or_else(|| {
-                    if account.starts_with("default:") { "" } else { account.as_ref() }
-                });
+                let label = raw
+                    .iter()
+                    .find_map(|w| w.account_label.as_deref())
+                    .unwrap_or_else(|| {
+                        if account.starts_with("default:") {
+                            ""
+                        } else {
+                            account.as_ref()
+                        }
+                    });
                 meters.push(build_account_meter(
                     &self.registry,
                     &account,
@@ -827,11 +925,7 @@ impl ProviderAccountsViewState {
         if target < 0 || (target as usize) >= self.accounts.len() {
             return None;
         }
-        let mut ids: Vec<String> = self
-            .accounts
-            .iter()
-            .map(|a| a.account.id.clone())
-            .collect();
+        let mut ids: Vec<String> = self.accounts.iter().map(|a| a.account.id.clone()).collect();
         ids.swap(index, target as usize);
         Some(ids)
     }
@@ -912,15 +1006,26 @@ pub fn display_provider_name(registry: &ProviderRegistry, kind: &str) -> String 
 }
 
 fn window_expired(w: &RateLimitWindow, now: i64) -> bool {
-    w.stale || w.status.eq_ignore_ascii_case("expired") || w.status.eq_ignore_ascii_case("stale")
+    w.stale
+        || w.status.eq_ignore_ascii_case("expired")
+        || w.status.eq_ignore_ascii_case("stale")
         || quota_reset_passed(w.resets_at.as_deref(), now)
 }
 
-fn insert_quota_window<'a>(windows: &mut Vec<&'a RateLimitWindow>, new: &'a RateLimitWindow, now: i64) {
+fn insert_quota_window<'a>(
+    windows: &mut Vec<&'a RateLimitWindow>,
+    new: &'a RateLimitWindow,
+    now: i64,
+) {
     let period = quota_period_name(&new.window_id);
-    if let Some(prev) = windows.iter_mut().find(|w| quota_period_name(&w.window_id) == period) {
-        let observed = |w: &RateLimitWindow| chrono::DateTime::parse_from_rfc3339(&w.observed_at).ok();
-        let preference = observed(new).cmp(&observed(prev))
+    if let Some(prev) = windows
+        .iter_mut()
+        .find(|w| quota_period_name(&w.window_id) == period)
+    {
+        let observed =
+            |w: &RateLimitWindow| chrono::DateTime::parse_from_rfc3339(&w.observed_at).ok();
+        let preference = observed(new)
+            .cmp(&observed(prev))
             .then_with(|| window_expired(prev, now).cmp(&window_expired(new, now)))
             .then_with(|| prev.window_id.cmp(&new.window_id));
         if preference.is_ge() {
@@ -931,8 +1036,17 @@ fn insert_quota_window<'a>(windows: &mut Vec<&'a RateLimitWindow>, new: &'a Rate
     }
 }
 
-fn build_status_bar_window(w: &RateLimitWindow, now: i64, offset: Option<chrono::FixedOffset>) -> StatusBarQuotaWindow {
-    let (remaining_percent, state, tone) = quota_reading(if w.stale { "stale" } else { &w.status }, w.used_percent, window_expired(w, now), 80.0);
+fn build_status_bar_window(
+    w: &RateLimitWindow,
+    now: i64,
+    offset: Option<chrono::FixedOffset>,
+) -> StatusBarQuotaWindow {
+    let (remaining_percent, state, tone) = quota_reading(
+        if w.stale { "stale" } else { &w.status },
+        w.used_percent,
+        window_expired(w, now),
+        80.0,
+    );
     let (_, period) = quota_period_name(&w.window_id);
     let severity_label_ko = match (remaining_percent, tone) {
         (None, _) => Some(state.to_string()),
@@ -943,9 +1057,16 @@ fn build_status_bar_window(w: &RateLimitWindow, now: i64, offset: Option<chrono:
     };
     StatusBarQuotaWindow {
         window_id: w.window_id.clone(),
-        window_label_ko: if remaining_percent.is_some() { format!("{period} 남음") } else { period.to_string() },
+        window_label_ko: if remaining_percent.is_some() {
+            format!("{period} 남음")
+        } else {
+            period.to_string()
+        },
         remaining_percent,
-        resets_at_short: w.resets_at.as_deref().and_then(|t| quota_reset_label(t, offset)),
+        resets_at_short: w
+            .resets_at
+            .as_deref()
+            .and_then(|t| quota_reset_label(t, offset)),
         severity_label_ko,
         is_limited: tone == StatusTone::Failed,
         is_warning: tone == StatusTone::Needs,
@@ -953,15 +1074,33 @@ fn build_status_bar_window(w: &RateLimitWindow, now: i64, offset: Option<chrono:
 }
 
 #[expect(clippy::too_many_arguments, reason = "Render one account with its observed windows and authentication fallback")]
-fn build_account_meter(registry: &ProviderRegistry, account: &str, provider: &str, label: &str, raw: &[&RateLimitWindow],
-                       now: i64, offset: Option<chrono::FixedOffset>, fallback: &str, auth_warning: bool) -> StatusBarQuotaMeter {
-    let mut windows: Vec<_> = raw.iter()
+fn build_account_meter(
+    registry: &ProviderRegistry,
+    account: &str,
+    provider: &str,
+    label: &str,
+    raw: &[&RateLimitWindow],
+    now: i64,
+    offset: Option<chrono::FixedOffset>,
+    fallback: &str,
+    auth_warning: bool,
+) -> StatusBarQuotaMeter {
+    let mut windows: Vec<_> = raw
+        .iter()
         .filter(|w| !window_expired(w, now) || quota_period_name(&w.window_id).0 == 0)
-        .map(|w| build_status_bar_window(w, now, offset)).collect();
+        .map(|w| build_status_bar_window(w, now, offset))
+        .collect();
     windows.sort_by(|a, b| quota_period_name(&a.window_id).cmp(&quota_period_name(&b.window_id)));
-    let primary_window = windows.iter().max_by_key(|w| {
-        (w.is_limited, w.is_warning, w.remaining_percent.map(std::cmp::Reverse))
-    }).cloned();
+    let primary_window = windows
+        .iter()
+        .max_by_key(|w| {
+            (
+                w.is_limited,
+                w.is_warning,
+                w.remaining_percent.map(std::cmp::Reverse),
+            )
+        })
+        .cloned();
     let name = display_provider_name(registry, provider);
     let label = label.trim();
     let label = if label.is_empty() || label.eq_ignore_ascii_case(&name) {
@@ -976,9 +1115,15 @@ fn build_account_meter(registry: &ProviderRegistry, account: &str, provider: &st
         provider_kind: provider.to_string(),
         label,
         remaining_percent: primary_window.as_ref().and_then(|w| w.remaining_percent),
-        status_label_ko: (primary_window.is_none() || (fallback == "주간 한도 미확인"
-            && !windows.iter().any(|w| quota_period_name(&w.window_id).0 == 0))).then(|| fallback.to_string()),
-        is_warning: primary_window.as_ref().map_or(auth_warning, |w| w.is_warning),
+        status_label_ko: (primary_window.is_none()
+            || (fallback == "주간 한도 미확인"
+                && !windows
+                    .iter()
+                    .any(|w| quota_period_name(&w.window_id).0 == 0)))
+        .then(|| fallback.to_string()),
+        is_warning: primary_window
+            .as_ref()
+            .map_or(auth_warning, |w| w.is_warning),
         is_limited: primary_window.as_ref().is_some_and(|w| w.is_limited),
         primary_window,
         windows,
@@ -1008,13 +1153,24 @@ pub(crate) fn account_quota_detail_with_mode(
         parts.push("주간 한도 미확인".to_string());
     }
     for ((_, period), w) in rows {
-        let (pct, state, tone) = quota_reading(if w.stale { "stale" } else { &w.status }, w.used_percent, window_expired(w, now), 80.0);
+        let (pct, state, tone) = quota_reading(
+            if w.stale { "stale" } else { &w.status },
+            w.used_percent,
+            window_expired(w, now),
+            80.0,
+        );
         let mut text = match pct {
-            Some(pct) if tone == StatusTone::Failed && pct > 0 => format!("{period} {pct}% 남음 · {state}"),
+            Some(pct) if tone == StatusTone::Failed && pct > 0 => {
+                format!("{period} {pct}% 남음 · {state}")
+            }
             Some(pct) => format!("{period} {pct}% 남음"),
             None => format!("{period} {state}"),
         };
-        if let Some(reset) = w.resets_at.as_deref().and_then(|t| quota_reset_label(t, None)) {
+        if let Some(reset) = w
+            .resets_at
+            .as_deref()
+            .and_then(|t| quota_reset_label(t, None))
+        {
             text.push_str(&format!(" ({reset} 초기화)"));
         }
         parts.push(text);
@@ -1229,9 +1385,7 @@ fn render_provider_accounts_settings_observed_internal(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(action_fg)
                                 .cursor_pointer()
-                                .on_click(move |_, _, _| {
-                                    cb(ProviderSettingsAction::OpenAddAccount)
-                                })
+                                .on_click(move |_, _, _| cb(ProviderSettingsAction::OpenAddAccount))
                                 .child("+ 계정 추가"),
                         )
                 }),
@@ -1471,7 +1625,10 @@ fn render_provider_accounts_settings_observed_internal(
                                         .text_color(rgb(palette.text_secondary))
                                         .child(format!(
                                             "{} · {}",
-                                            display_provider_name(&state.registry, &acct.provider_kind),
+                                            display_provider_name(
+                                                &state.registry,
+                                                &acct.provider_kind
+                                            ),
                                             auth_mode_text(acct.auth_mode)
                                         )),
                                 )
@@ -1553,27 +1710,19 @@ fn render_provider_accounts_settings_observed_internal(
                 .flex_wrap()
                 .items_center()
                 .gap(px(space::S1_5U));
-            if !is_filtering
-                && let Some(reordered) = state.reorder_accounts_ids(idx, -1)
-            {
+            if !is_filtering && let Some(reordered) = state.reorder_accounts_ids(idx, -1) {
                 let cb = on_action.clone();
-                actions_row = actions_row.child(small_btn(
-                    palette,
-                    ("acct-up", idx),
-                    "↑",
-                    move || cb(ProviderSettingsAction::ReorderAccounts(reordered.clone())),
-                ));
+                actions_row =
+                    actions_row.child(small_btn(palette, ("acct-up", idx), "↑", move || {
+                        cb(ProviderSettingsAction::ReorderAccounts(reordered.clone()))
+                    }));
             }
-            if !is_filtering
-                && let Some(reordered) = state.reorder_accounts_ids(idx, 1)
-            {
+            if !is_filtering && let Some(reordered) = state.reorder_accounts_ids(idx, 1) {
                 let cb = on_action.clone();
-                actions_row = actions_row.child(small_btn(
-                    palette,
-                    ("acct-down", idx),
-                    "↓",
-                    move || cb(ProviderSettingsAction::ReorderAccounts(reordered.clone())),
-                ));
+                actions_row =
+                    actions_row.child(small_btn(palette, ("acct-down", idx), "↓", move || {
+                        cb(ProviderSettingsAction::ReorderAccounts(reordered.clone()))
+                    }));
             }
             if acct.auth_mode == ProviderAccountAuthMode::SubscriptionCli {
                 let cb = on_action.clone();
@@ -1631,12 +1780,10 @@ fn render_provider_accounts_settings_observed_internal(
             if !acct.id.starts_with("default:") {
                 let cb = on_action.clone();
                 let id = acct.id.clone();
-                actions_row = actions_row.child(small_btn(
-                    palette,
-                    ("acct-del", idx),
-                    "삭제",
-                    move || cb(ProviderSettingsAction::DeleteAccount(id.clone())),
-                ));
+                actions_row =
+                    actions_row.child(small_btn(palette, ("acct-del", idx), "삭제", move || {
+                        cb(ProviderSettingsAction::DeleteAccount(id.clone()))
+                    }));
             }
 
             row = row.child(actions_row);
@@ -1728,11 +1875,16 @@ fn render_provider_accounts_settings_observed_internal(
                             .flex_wrap()
                             .items_center()
                             .gap(px(space::S1_5U))
-                            .child(small_btn(palette, "acct-login-copy", "명령 복사", move || {
-                                copy_cb(ProviderSettingsAction::CopyLoginCommand(
-                                    copy_payload.clone(),
-                                ))
-                            }))
+                            .child(small_btn(
+                                palette,
+                                "acct-login-copy",
+                                "명령 복사",
+                                move || {
+                                    copy_cb(ProviderSettingsAction::CopyLoginCommand(
+                                        copy_payload.clone(),
+                                    ))
+                                },
+                            ))
                             .child(small_btn(
                                 palette,
                                 "acct-login-terminal",
@@ -1759,9 +1911,12 @@ fn render_provider_accounts_settings_observed_internal(
                                     }
                                 },
                             ))
-                            .child(small_btn(palette, "acct-login-close", "닫기", move || {
-                                close_cb(ProviderSettingsAction::DismissLoginCommand)
-                            })),
+                            .child(small_btn(
+                                palette,
+                                "acct-login-close",
+                                "닫기",
+                                move || close_cb(ProviderSettingsAction::DismissLoginCommand),
+                            )),
                     ),
             )
             .child(
@@ -1799,7 +1954,12 @@ fn render_provider_accounts_settings_observed_internal(
                             if let Some(lbl) = children.first().copied() {
                                 map.insert("acct-login-env-label", lbl);
                             }
-                            for (i, chip) in children.iter().skip(1).take(ENV_CHIP_KEYS.len()).enumerate() {
+                            for (i, chip) in children
+                                .iter()
+                                .skip(1)
+                                .take(ENV_CHIP_KEYS.len())
+                                .enumerate()
+                            {
                                 map.insert(ENV_CHIP_KEYS[i], *chip);
                             }
                         }
@@ -2312,6 +2472,17 @@ fn render_provider_accounts_settings_observed_internal(
             ));
         }
         providers_card = providers_card.child(row);
+        if let Some(cli_status) = visible_provider_cli_update(state, &item.id) {
+            providers_card = providers_card.child(render_provider_cli_update_row(
+                idx,
+                &item.id,
+                cli_status,
+                state.cli_update_errors.get(&item.id).map(String::as_str),
+                state.cli_reinstalling_root.as_deref(),
+                palette,
+                on_action.clone(),
+            ));
+        }
     }
 
     div()
@@ -2323,6 +2494,236 @@ fn render_provider_accounts_settings_observed_internal(
         .child(providers_card)
         .child(accounts_card)
         .child(failover_card)
+}
+
+pub fn visible_provider_cli_update<'a>(
+    state: &'a ProviderAccountsViewState,
+    provider_id: &str,
+) -> Option<&'a ProviderCliUpdateStatus> {
+    if !state.cli_update_available {
+        return None;
+    }
+    let status = state.cli_updates.get(provider_id)?;
+    if !status.installed {
+        return None;
+    }
+    Some(status)
+}
+
+fn cli_update_outcome_label(outcome: ProviderCliUpdateOutcome) -> (&'static str, StatusTone) {
+    match outcome {
+        ProviderCliUpdateOutcome::Updated => ("업데이트됨", StatusTone::Done),
+        ProviderCliUpdateOutcome::Unchanged => ("최신 상태", StatusTone::Idle),
+        ProviderCliUpdateOutcome::Failed => ("업데이트 실패", StatusTone::Failed),
+        ProviderCliUpdateOutcome::Unknown => ("결과 확인 불가", StatusTone::Needs),
+    }
+}
+
+fn render_provider_cli_update_row(
+    idx: usize,
+    provider_id: &str,
+    status: &ProviderCliUpdateStatus,
+    error_text: Option<&str>,
+    reinstalling_root: Option<&str>,
+    palette: &'static ThemePalette,
+    on_action: impl Fn(ProviderSettingsAction) + Clone + 'static,
+) -> Div {
+    let is_updating = status.state == ProviderCliUpdateState::Updating;
+    let mut header = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2U))
+        .child({
+            let mut info = div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.text_secondary))
+                        .child("CLI 업데이트"),
+                );
+            if let Some(ref ver) = status.current_version {
+                info = info.child(
+                    div()
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.text_tertiary))
+                        .child(ver.clone()),
+                );
+            }
+            if status.latest_version.is_none() {
+                info = info.child(
+                    div()
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.text_tertiary))
+                        .child("새 판 확인 불가"),
+                );
+            } else if let Some(ref latest) = status.latest_version {
+                info = info.child(
+                    div()
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.text_tertiary))
+                        .child(format!("최신: {latest}")),
+                );
+            }
+            if is_updating {
+                info = info.child(status_pill(palette, "●", "업데이트 중…", StatusTone::Idle));
+            } else if let Some(ref last) = status.last_update {
+                let (label, tone) = cli_update_outcome_label(last.outcome);
+                info = info.child(status_pill(palette, "●", label, tone));
+            }
+            info
+        });
+
+    if !is_updating {
+        let cb = on_action.clone();
+        let pid = provider_id.to_string();
+        header = header.child(small_btn(
+            palette,
+            ("provider-cli-update-btn", idx),
+            "CLI 업데이트",
+            move || {
+                cb(ProviderSettingsAction::TriggerProviderCliUpdate(
+                    pid.clone(),
+                ))
+            },
+        ));
+    }
+
+    let mut container = div()
+        .w_full()
+        .min_w_0()
+        .px(px(space::S3U))
+        .py(px(space::S2U))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .flex_col()
+        .gap(px(space::S1_5U))
+        .child(header);
+
+    if let Some(last) = &status.last_update {
+        if last.before_version.is_some() || last.after_version.is_some() {
+            let before = last.before_version.as_deref().unwrap_or("?");
+            let after = last.after_version.as_deref().unwrap_or("?");
+            container = container.child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.text_tertiary))
+                    .child(format!("{before} → {after}")),
+            );
+        }
+        if last.outcome == ProviderCliUpdateOutcome::Failed && !last.detail.trim().is_empty() {
+            let (danger_fg, _, _) = danger_pill_colors(palette);
+            container = container.child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(danger_fg)
+                    .child(last.detail.trim().to_string()),
+            );
+        }
+    }
+
+    if let Some(err) = error_text {
+        let (danger_fg, _, _) = danger_pill_colors(palette);
+        container = container.child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .text_color(danger_fg)
+                .child(err.to_string()),
+        );
+    }
+
+    if status.af_reinstall_needed {
+        let mut banner = div()
+            .w_full()
+            .min_w_0()
+            .p(px(space::S2U))
+            .rounded(px(radius::SM))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_col()
+            .gap(px(space::S1_5U))
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.text_primary))
+                    .child("이 프로바이더를 쓰는 af 프로젝트는 재설치가 필요합니다"),
+            );
+        match &status.af_reinstall_roots {
+            None => {
+                let cb = on_action.clone();
+                let pid = provider_id.to_string();
+                banner = banner.child(small_btn(
+                    palette,
+                    ("provider-cli-reinstall-reload-btn", idx),
+                    "목록 다시 불러오기",
+                    move || cb(ProviderSettingsAction::ReloadProviderCliUpdate(pid.clone())),
+                ));
+            }
+            Some(roots) => {
+                for (root_idx, root) in roots.iter().enumerate() {
+                    let cb = on_action.clone();
+                    let pid = provider_id.to_string();
+                    let root_path = root.clone();
+                    let busy = reinstalling_root == Some(root.as_str());
+                    let btn_label = if busy {
+                        "재설치 중…"
+                    } else {
+                        "재설치"
+                    };
+                    banner = banner.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::S2U))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(palette.text_secondary))
+                                    .child(root.clone()),
+                            )
+                            .child(small_btn(
+                                palette,
+                                ("provider-cli-reinstall-btn", idx * 64 + root_idx),
+                                btn_label,
+                                move || {
+                                    if !busy {
+                                        cb(ProviderSettingsAction::ReinstallAfRoot {
+                                            provider_id: pid.clone(),
+                                            root: root_path.clone(),
+                                        });
+                                    }
+                                },
+                            )),
+                    );
+                }
+            }
+        }
+        container = container.child(banner);
+    }
+
+    container
 }
 
 fn small_btn(
@@ -2385,11 +2786,7 @@ fn toggle_chip(
         .text_color(text)
         .cursor_pointer()
         .on_click(move |_, _, _| on_click())
-        .child(format!(
-            "{} {}",
-            if active { "●" } else { "○" },
-            label
-        ))
+        .child(format!("{} {}", if active { "●" } else { "○" }, label))
 }
 
 #[cfg(test)]
@@ -2446,8 +2843,8 @@ mod tests {
     }
 
     fn sample_accounts_test_registry() -> ProviderRegistry {
-        let make = |id: &str, display_name: &str, aliases: &[&str]| {
-            desk_protocol::ProviderDescriptorDto {
+        let make =
+            |id: &str, display_name: &str, aliases: &[&str]| desk_protocol::ProviderDescriptorDto {
                 id: id.to_string(),
                 display_name: display_name.to_string(),
                 aliases: aliases.iter().map(|s| (*s).to_string()).collect(),
@@ -2462,8 +2859,7 @@ mod tests {
                 cli_sync_supported: false,
                 cli_sync_path: None,
                 config_root: None,
-            }
-        };
+            };
         ProviderRegistry::new(vec![
             make("claude", "Claude", &["claude-code"]),
             make("codex", "Codex", &[]),
@@ -2523,7 +2919,10 @@ mod tests {
         assert_eq!(meters[0].provider_kind, "claude");
         assert_eq!(meters[0].label, "Claude 개인");
         assert_eq!(meters[0].remaining_percent, Some(0));
-        assert_eq!(meters[0].status_label_ko.as_deref(), Some("주간 한도 미확인"));
+        assert_eq!(
+            meters[0].status_label_ko.as_deref(),
+            Some("주간 한도 미확인")
+        );
         assert!(meters[0].is_limited);
         assert_eq!(meters[1].account_key, "a2");
         assert_eq!(meters[1].provider_kind, "claude");
@@ -2534,7 +2933,10 @@ mod tests {
         assert_eq!(meters[2].provider_kind, "codex");
         assert_eq!(meters[2].label, "Codex #1");
         assert_eq!(meters[2].remaining_percent, None);
-        assert_eq!(meters[2].status_label_ko.as_deref(), Some("주간 한도 미확인"));
+        assert_eq!(
+            meters[2].status_label_ko.as_deref(),
+            Some("주간 한도 미확인")
+        );
         assert!(!meters[2].is_warning);
         assert!(!meters[2].is_limited);
 
@@ -2718,7 +3120,10 @@ mod tests {
         assert_eq!(meters[0].remaining_percent, Some(28));
         assert_eq!(meters[1].account_key, "default:codex");
         assert_eq!(meters[1].label, "Codex (기본)");
-        assert_eq!(meters[1].status_label_ko.as_deref(), Some("주간 한도 미확인"));
+        assert_eq!(
+            meters[1].status_label_ko.as_deref(),
+            Some("주간 한도 미확인")
+        );
         assert_eq!(meters[2].account_key, "acct-api-err");
 
         let single_claude_state = ProviderAccountsViewState {
@@ -3010,8 +3415,13 @@ mod tests {
         }
 
         state.accounts[1].status.quota_snapshot.status = "limited".to_string();
-        state.accounts[1].status.quota_snapshot.worst_remaining_percent = Some(0.0);
-        state.windows.retain(|w| w.account_id.as_deref() != Some("c2"));
+        state.accounts[1]
+            .status
+            .quota_snapshot
+            .worst_remaining_percent = Some(0.0);
+        state
+            .windows
+            .retain(|w| w.account_id.as_deref() != Some("c2"));
         state.windows.push(RateLimitWindow {
             provider: "claude".to_string(),
             account_id: Some("c2".to_string()),
@@ -3035,8 +3445,12 @@ mod tests {
         }
 
         state.accounts[3].status.quota_snapshot.status = "limited".to_string();
-        state.accounts[3].status.quota_snapshot.worst_remaining_percent = Some(5.0);
-        state.accounts[3].status.quota_snapshot.resets_at = Some("2026-12-07T00:00:30Z".to_string());
+        state.accounts[3]
+            .status
+            .quota_snapshot
+            .worst_remaining_percent = Some(5.0);
+        state.accounts[3].status.quota_snapshot.resets_at =
+            Some("2026-12-07T00:00:30Z".to_string());
         {
             let windows = state.account_windows(now);
             assert_eq!(
@@ -3074,7 +3488,13 @@ mod tests {
 
     #[test]
     fn search_filtering_matches_label_provider_email_id_and_auth_status() {
-        let mut a1 = mk_acct("acct-work", "claude", "Claude 업무", AccountAuthState::Ready, true);
+        let mut a1 = mk_acct(
+            "acct-work",
+            "claude",
+            "Claude 업무",
+            AccountAuthState::Ready,
+            true,
+        );
         a1.status.account_email = Some("dev@acme.test".to_string());
         let mut a2 = mk_acct(
             "acct-agy",
@@ -3084,7 +3504,13 @@ mod tests {
             true,
         );
         a2.status.account_email = Some("alt@acme.test".to_string());
-        let a3 = mk_acct("acct-codex", "codex", "Codex CLI", AccountAuthState::Error, false);
+        let a3 = mk_acct(
+            "acct-codex",
+            "codex",
+            "Codex CLI",
+            AccountAuthState::Error,
+            false,
+        );
 
         let state = ProviderAccountsViewState {
             registry: test_registry(),
@@ -3224,9 +3650,15 @@ mod tests {
         };
 
         let active = state.active_account_ids_by_provider();
-        assert_eq!(active.get("claude").map(String::as_str), Some("claude-first-ready"));
+        assert_eq!(
+            active.get("claude").map(String::as_str),
+            Some("claude-first-ready")
+        );
         assert_eq!(active.get("codex").map(String::as_str), Some("codex-ready"));
-        assert_eq!(active.get("agy").map(String::as_str), Some("agy-expiring-only"));
+        assert_eq!(
+            active.get("agy").map(String::as_str),
+            Some("agy-expiring-only")
+        );
         assert!(!active.contains_key("gemini"));
 
         assert!(state.is_active_account("claude-first-ready"));
@@ -3240,9 +3672,8 @@ mod tests {
 
     #[test]
     fn local_reset_time_formatting_handles_offsets_rollovers_and_midnight() {
-        let format_resets_at_short_with_offset = |t: &str, m: i32| {
-            quota_reset_label(t, chrono::FixedOffset::east_opt(m * 60))
-        };
+        let format_resets_at_short_with_offset =
+            |t: &str, m: i32| quota_reset_label(t, chrono::FixedOffset::east_opt(m * 60));
         assert_eq!(
             format_resets_at_short_with_offset("2026-12-01T04:00:00Z", 540).as_deref(),
             Some("12/1 13:00")
@@ -3276,7 +3707,10 @@ mod tests {
             Some("1/1 05:00")
         );
         assert_eq!(format_resets_at_short_with_offset("", 540), None);
-        assert_eq!(format_resets_at_short_with_offset("not-a-timestamp", 540), None);
+        assert_eq!(
+            format_resets_at_short_with_offset("not-a-timestamp", 540),
+            None
+        );
         assert_eq!(
             format_resets_at_short_with_offset("2026-02-30T10:00:00Z", 540),
             None
@@ -3369,7 +3803,9 @@ mod tests {
             ..Default::default()
         };
 
-        let now = chrono::DateTime::parse_from_rfc3339("2026-11-30T01:01:00Z").unwrap().timestamp();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-30T01:01:00Z")
+            .unwrap()
+            .timestamp();
         let meters = state.status_bar_meters_at(now, chrono::FixedOffset::east_opt(540 * 60));
         assert_eq!(meters.len(), 3);
 
@@ -3395,12 +3831,21 @@ mod tests {
         assert_eq!(meters[2].windows.len(), 2);
         assert_eq!(meters[2].windows[0].window_label_ko, "주간 남음");
         assert_eq!(meters[2].windows[0].remaining_percent, Some(21));
-        assert_eq!(meters[2].windows[0].severity_label_ko.as_deref(), Some("적음"));
-        assert_eq!(meters[2].windows[0].resets_at_short.as_deref(), Some("12/3 00:00"));
+        assert_eq!(
+            meters[2].windows[0].severity_label_ko.as_deref(),
+            Some("적음")
+        );
+        assert_eq!(
+            meters[2].windows[0].resets_at_short.as_deref(),
+            Some("12/3 00:00")
+        );
         assert!(meters[2].windows[0].is_warning);
         assert_eq!(meters[2].windows[1].window_label_ko, "5시간 남음");
         assert_eq!(meters[2].windows[1].remaining_percent, Some(74));
-        assert_eq!(meters[2].windows[1].resets_at_short.as_deref(), Some("11/30 13:30"));
+        assert_eq!(
+            meters[2].windows[1].resets_at_short.as_deref(),
+            Some("11/30 13:30")
+        );
         assert_eq!(meters[2].windows[1].severity_label_ko, None);
 
         let gemini_p = meters[2].primary_window.as_ref().expect("gemini primary");
@@ -3413,7 +3858,11 @@ mod tests {
         stale_week.window_id = "seven_day".into();
         stale_week.stale = true;
         stale_week.observed_at = "2026-11-30T01:00:00Z".into();
-        updated.accounts[1].status.quota_snapshot.windows.push(stale_week);
+        updated.accounts[1]
+            .status
+            .quota_snapshot
+            .windows
+            .push(stale_week);
         let merged = updated.status_bar_meters_at(now, None);
         assert_eq!(merged[1].windows.len(), 1);
         assert_eq!(merged[1].windows[0].remaining_percent, None);
@@ -3439,7 +3888,10 @@ mod tests {
         assert!(detail.contains("5시간 74% 남음"));
         assert!(detail.contains("초기화"));
 
-        for mode in [crate::theme::ThemeMode::Dark, crate::theme::ThemeMode::Light] {
+        for mode in [
+            crate::theme::ThemeMode::Dark,
+            crate::theme::ThemeMode::Light,
+        ] {
             let palette = ThemePalette::for_mode(mode);
             let _ = render_provider_accounts_settings_observed_with_search(
                 &state,
@@ -3524,16 +3976,16 @@ mod tests {
     #[test]
     fn isolated_login_command_formats_env_vars_and_uses_standard_provider_copy() {
         let mut env = HashMap::new();
-        env.insert("CODEX_HOME".to_string(), "/tmp/profiles/codex work".to_string());
+        env.insert(
+            "CODEX_HOME".to_string(),
+            "/tmp/profiles/codex work".to_string(),
+        );
         env.insert("AGY_HOME".to_string(), "/tmp/profiles/agy".to_string());
         let cmd = AccountLoginCommandResponse {
             account_id: "acct-codex-2".to_string(),
             command: "codex login".to_string(),
             argv: vec!["codex".to_string(), "login".to_string()],
-            env_keys: vec![
-                "CODEX_HOME".to_string(),
-                "CLAUDE_CONFIG_DIR".to_string(),
-            ],
+            env_keys: vec!["CODEX_HOME".to_string(), "CLAUDE_CONFIG_DIR".to_string()],
             env,
             cwd: "/tmp".to_string(),
             profile_dir: "/tmp/profiles/codex work".to_string(),
@@ -3543,7 +3995,10 @@ mod tests {
         assert_eq!(
             entries,
             vec![
-                ("AGY_HOME".to_string(), Some("/tmp/profiles/agy".to_string())),
+                (
+                    "AGY_HOME".to_string(),
+                    Some("/tmp/profiles/agy".to_string())
+                ),
                 ("CLAUDE_CONFIG_DIR".to_string(), None),
                 (
                     "CODEX_HOME".to_string(),
@@ -3561,7 +4016,10 @@ mod tests {
             login_command_notice: Some("명령을 복사했습니다.".to_string()),
             ..Default::default()
         };
-        for mode in [crate::theme::ThemeMode::Dark, crate::theme::ThemeMode::Light] {
+        for mode in [
+            crate::theme::ThemeMode::Dark,
+            crate::theme::ThemeMode::Light,
+        ] {
             let palette = ThemePalette::for_mode(mode);
             let _ = render_provider_accounts_settings(&state, palette, |_| {});
         }
@@ -3578,7 +4036,13 @@ mod tests {
         let mut state = ProviderAccountsViewState {
             registry: test_registry(),
             accounts: vec![
-                mk_acct("a-claude", "claude", "Claude", AccountAuthState::NeedsLogin, true),
+                mk_acct(
+                    "a-claude",
+                    "claude",
+                    "Claude",
+                    AccountAuthState::NeedsLogin,
+                    true,
+                ),
                 mk_acct("a-codex", "codex", "Codex", AccountAuthState::Ready, true),
             ],
             ..Default::default()
@@ -3946,5 +4410,95 @@ exit 1
             ThemePalette::for_mode(crate::theme::ThemeMode::Light),
             |_| {},
         );
+    }
+
+    #[test]
+    fn cli_update_row_stays_hidden_when_capability_is_off() {
+        let mut state = ProviderAccountsViewState {
+            cli_update_available: false,
+            ..Default::default()
+        };
+        state.cli_updates.insert(
+            "claude".to_string(),
+            ProviderCliUpdateStatus {
+                provider: "claude".to_string(),
+                installed: true,
+                current_version: Some("1.0.0".to_string()),
+                latest_version: None,
+                new_version_available: None,
+                state: ProviderCliUpdateState::Idle,
+                last_update: None,
+                af_reinstall_needed: false,
+                af_reinstall_roots: Some(Vec::new()),
+            },
+        );
+        assert!(visible_provider_cli_update(&state, "claude").is_none());
+
+        state.cli_update_available = true;
+        assert!(visible_provider_cli_update(&state, "claude").is_some());
+    }
+
+    #[test]
+    fn take_unfetched_cli_update_providers_dedups_per_generation_and_resets() {
+        let mut state = ProviderAccountsViewState {
+            cli_update_available: true,
+            installed_providers: vec![
+                ProviderInfo {
+                    id: "claude".to_string(),
+                    display_name: "Claude".to_string(),
+                    capabilities: Default::default(),
+                    models: Vec::new(),
+                },
+                ProviderInfo {
+                    id: "codex".to_string(),
+                    display_name: "Codex".to_string(),
+                    capabilities: Default::default(),
+                    models: Vec::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            state.take_unfetched_cli_update_providers(1),
+            vec!["claude".to_string(), "codex".to_string()]
+        );
+        assert!(state.take_unfetched_cli_update_providers(1).is_empty());
+        assert_eq!(
+            state.take_unfetched_cli_update_providers(2),
+            vec!["claude".to_string(), "codex".to_string()]
+        );
+        state.cli_update_available = false;
+        assert!(state.take_unfetched_cli_update_providers(2).is_empty());
+        state.cli_update_available = true;
+        assert_eq!(
+            state.take_unfetched_cli_update_providers(2),
+            vec!["claude".to_string(), "codex".to_string()]
+        );
+    }
+
+    #[test]
+    fn apply_cli_update_loaded_preserves_error_on_background_fetch() {
+        let mut state = ProviderAccountsViewState::default();
+        state.cli_update_errors.insert(
+            "claude".to_string(),
+            "진행 중인 af 작업이 있어 업데이트를 미뤘습니다 (af_run_active)".to_string(),
+        );
+        let status = ProviderCliUpdateStatus {
+            provider: "claude".to_string(),
+            installed: true,
+            current_version: Some("1.0.0".to_string()),
+            latest_version: None,
+            new_version_available: None,
+            state: ProviderCliUpdateState::Idle,
+            last_update: None,
+            af_reinstall_needed: false,
+            af_reinstall_roots: Some(Vec::new()),
+        };
+        state.apply_cli_update_loaded("claude".to_string(), Ok(status.clone()), false);
+        assert!(state.cli_update_errors.contains_key("claude"));
+        assert_eq!(state.cli_updates.get("claude"), Some(&status));
+
+        state.apply_cli_update_loaded("claude".to_string(), Ok(status), true);
+        assert!(!state.cli_update_errors.contains_key("claude"));
     }
 }

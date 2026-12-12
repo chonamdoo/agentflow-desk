@@ -29,6 +29,8 @@ import {
   Project,
   ProjectChecksResponse,
   PromoteSessionResponse,
+  ProviderCliUpdateStatus,
+  ProviderCliUpdateTriggerResponse,
   ProviderHistoryResponse,
   RefreshModelsResponse,
   RefreshProjectResponse,
@@ -292,6 +294,14 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     refreshModels: (providerId) =>
       post(`/providers/${encodeURIComponent(providerId)}/refresh-models`, {}, (v) =>
         RefreshModelsResponse.parse(v),
+      ),
+    getProviderCliUpdate: (providerId) =>
+      get(`/providers/${encodeURIComponent(providerId)}/update`, (v) =>
+        ProviderCliUpdateStatus.parse(v),
+      ),
+    triggerProviderCliUpdate: (providerId) =>
+      post(`/providers/${encodeURIComponent(providerId)}/update`, {}, (v) =>
+        ProviderCliUpdateTriggerResponse.parse(v),
       ),
     getProviderHistory: (providerId) =>
       get(`/providers/${encodeURIComponent(providerId)}/history`, (v) =>

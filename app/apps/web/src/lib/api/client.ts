@@ -44,6 +44,8 @@ import type {
   ProjectCheck,
   PromoteSessionRequestInit,
   PromoteSessionResponse,
+  ProviderCliUpdateStatus,
+  ProviderCliUpdateTriggerResponse,
   ProviderHistoryResponse,
   RefreshModelsResponse,
   RefreshProjectResponse,
@@ -354,6 +356,8 @@ export interface CodeDenClient extends AfCompositionsApi {
   // First-run setup (§14).
   /** Detection results; `refresh` re-runs every check instead of using the cache. */
   getSetupStatus(opts?: { refresh?: boolean }): Promise<SetupStatus>;
+  getProviderCliUpdate(providerId: string): Promise<ProviderCliUpdateStatus>;
+  triggerProviderCliUpdate(providerId: string): Promise<ProviderCliUpdateTriggerResponse>;
   /** The npm registry version check and self-update state (`settings.updates.mode`). */
   getUpdates(opts?: { refresh?: boolean }): Promise<UpdateStatus>;
   /** One-click self-update: install, restart, roll back, release notes (§16). */

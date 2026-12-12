@@ -1,8 +1,11 @@
+use std::collections::BTreeMap;
+
 use desk_protocol::{
     AccountAuthState, AccountQuotaSnapshot, HostCompatibility, HostDeploymentKind,
     ProfileIsolation, ProviderAccount, ProviderAccountAuthMode, ProviderAccountStatus,
-    ProviderAccountWithStatus, ProviderDescriptorDto, ProviderInfo, ProviderRegistry,
-    RateLimitWindow,
+    ProviderAccountWithStatus, ProviderCliUpdateOutcome, ProviderCliUpdateRecord,
+    ProviderCliUpdateState, ProviderCliUpdateStatus, ProviderDescriptorDto, ProviderInfo,
+    ProviderRegistry, RateLimitWindow,
 };
 use gpui::{ParentElement, ScrollHandle, Styled, div, px};
 
@@ -22,6 +25,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ProviderAccountsView, SOUR
     "error", Blocked, error, || sv(&["계정 목록을 불러오지 못했습니다."]), None;
     "auth-expired", Blocked, auth_expired, || sv(&["재로그인 필요", "다시 로그인"]), None;
     "long-text", LongText, long_text, || sv(&["매우긴프로바이더계정별칭-사내호환게이트웨이운영자용-01"]), None;
+    "cli-update", Typical, cli_update, || sv(&["CLI 업데이트", "새 판 확인 불가", "이 프로바이더를 쓰는 af 프로젝트는 재설치가 필요합니다"]), None;
 );
 
 fn typical(fx: &mut FixtureCx) -> GalleryView {
@@ -47,6 +51,40 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
             ),
         ],
         windows: vec![rate_win("claude", Some("a1"), "Claude 업무", 32.0)],
+        ..Default::default()
+    };
+    view_from_state(fx, state, "")
+}
+
+fn cli_update(fx: &mut FixtureCx) -> GalleryView {
+    let mut cli_updates = BTreeMap::new();
+    cli_updates.insert(
+        "claude".to_string(),
+        ProviderCliUpdateStatus {
+            provider: "claude".to_string(),
+            installed: true,
+            current_version: Some("2.0.0".to_string()),
+            latest_version: None,
+            new_version_available: None,
+            state: ProviderCliUpdateState::Idle,
+            last_update: Some(ProviderCliUpdateRecord {
+                started_at: "2026-12-12T00:00:00Z".to_string(),
+                finished_at: "2026-12-12T00:00:05Z".to_string(),
+                outcome: ProviderCliUpdateOutcome::Updated,
+                before_version: Some("1.0.0".to_string()),
+                after_version: Some("2.0.0".to_string()),
+                exit_code: Some(0),
+                detail: String::new(),
+            }),
+            af_reinstall_needed: true,
+            af_reinstall_roots: Some(vec!["/tmp/demo-repo".to_string()]),
+        },
+    );
+    let state = ProviderAccountsViewState {
+        registry: sample_registry(),
+        installed_providers: installed(),
+        cli_update_available: true,
+        cli_updates,
         ..Default::default()
     };
     view_from_state(fx, state, "")
