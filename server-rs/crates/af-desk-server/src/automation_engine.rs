@@ -60,6 +60,29 @@ impl From<DbError> for AutomationExecuteError {
     }
 }
 
+fn lock_admission<'a>(
+    db: &DeskDb,
+    state: &'a Batch3State,
+) -> Result<(std::sync::MutexGuard<'a, ()>, Option<std::fs::File>), DbError> {
+    let guard = state
+        .automation_admission
+        .lock()
+        .map_err(|_| DbError::Poisoned)?;
+    let Some(path) = db.db_path() else {
+        return Ok((guard, None));
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+    }
+    let file = options.open(path.with_extension("automation.lock"))?;
+    file.lock()?;
+    Ok((guard, Some(file)))
+}
+
 struct RunDispatchOpts<'a> {
     triggered_by: &'a str,
     trigger_context: Option<&'a Value>,
@@ -1176,10 +1199,7 @@ pub async fn execute_manual_automation_run(
                 let effective_model =
                     crate::policy_shadow::resolved_model_for_cli(&policy_resolved);
                 let wk = normalize_work_key(auto.work_key.as_deref(), &auto.id);
-                let _admission = wait_state
-                    .automation_admission
-                    .lock()
-                    .map_err(|_| DbError::Poisoned)?;
+                let _admission = lock_admission(db, &wait_state)?;
                 let behind: Vec<String> = db
                     .find_active_automation_runs(&auto.id, &wk, eff.as_deref())?
                     .into_iter()
@@ -1426,7 +1446,7 @@ async fn execute_automation_run_inner(
             })
         });
         let wk = normalize_work_key(auto.work_key.as_deref(), &auto.id);
-        let admission = state.automation_admission.lock().map_err(|_| DbError::Poisoned)?;
+        let admission = lock_admission(&db, &state)?;
         if trig == "cron"
             && let Some(slot) = wk_clone.as_deref()
             && db.has_automation_run_for_work_key(&auto.id, slot)?
@@ -1800,26 +1820,11 @@ pub async fn run_automation_scheduler_tick(
             {
                 return Ok(None);
             }
-            let _admission = state
-                .automation_admission
-                .lock()
-                .map_err(|_| DbError::Poisoned)?;
+            let _admission = lock_admission(db, &state)?;
             if db.has_automation_run_for_work_key(&auto_c.id, &sk_c)? {
                 return Ok(None);
             }
-            let skipped = if db.consume_automation_skip_next(&auto_c.id, eff_pid.as_deref())? {
-                Some(db.create_automation_run_with_details(run_spec(
-                    &auto_c.id,
-                    eff_pid.as_deref(),
-                    "cron",
-                    "skipped",
-                    None,
-                    Some("skip_next"),
-                    Some(&sk_c),
-                ))?)
-            } else {
-                None
-            };
+            let skipped = db.consume_automation_skip_next(&auto_c, eff_pid.as_deref(), &sk_c)?;
             Ok(Some((eff_pid, skipped)))
         })
         .await

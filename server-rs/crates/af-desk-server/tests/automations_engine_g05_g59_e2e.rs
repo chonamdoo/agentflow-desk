@@ -2,9 +2,7 @@
 
 use af_desk_db::write_sessions::TurnOrigin;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -45,15 +43,21 @@ fn unique_temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn hold_test_turns(root: &Path, state: &ServerState) {
-    let cli = root.join("test-automation-provider");
-    fs::write(&cli, "#!/bin/sh\nexec /bin/sleep 15\n").expect("write isolated provider");
-    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).expect("provider mode");
+fn hold_test_turns(root: &Path, state: &ServerState) -> fs::File {
+    let cli = root.join(format!(
+        "test-automation-provider{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    fs::copy(env!("CARGO_BIN_EXE_fake_provider"), &cli).expect("isolated provider");
+    fs::write(cli.with_extension("json"), r#"{"provider":"hold"}"#).expect("provider mode");
+    let gate = fs::File::create(cli.with_extension("hold")).expect("test gate");
+    gate.lock().expect("hold until server shutdown");
     *state
         .batch3_state
         .test_provider_bin
         .lock()
         .expect("provider") = Some(cli);
+    gate
 }
 
 async fn send_req(
@@ -129,10 +133,11 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
             .await
             .expect("from_config"),
     );
-    hold_test_turns(&root, &state);
+    let provider_gate = hold_test_turns(&root, &state);
     let signals = ShutdownSignals::register().expect("signals");
     let srv_state = Arc::clone(&state);
     let srv_task = tokio::spawn(async move {
+        let _gate = provider_gate;
         let _ = serve_with_signals(listener, srv_state, signals).await;
     });
 
@@ -563,10 +568,11 @@ async fn start_test_server(
             .await
             .expect("from_config"),
     );
-    hold_test_turns(&root, &state);
+    let provider_gate = hold_test_turns(&root, &state);
     let signals = ShutdownSignals::register().expect("signals");
     let srv_state = Arc::clone(&state);
     let srv_task = tokio::spawn(async move {
+        let _gate = provider_gate;
         let _ = serve_with_signals(listener, srv_state, signals).await;
     });
     let (st, proj) = send_req(
@@ -961,12 +967,20 @@ async fn manual_and_two_scheduler_ticks_admit_one_session_and_replay_no_slot() {
     let base = 1_765_200_000_000;
     let mut first = AutomationSchedulerState::new(base);
     let mut second = AutomationSchedulerState::new(base);
+    let independent = AutomationRuntime {
+        db: Arc::new(af_desk_db::DeskDb::open(db.db_path().unwrap(), None).unwrap()),
+        state: Arc::new(Default::default()),
+        realtime: Arc::clone(&state.batch4_state),
+        data_dir: runtime.data_dir.clone(),
+    };
+    *independent.state.test_provider_bin.lock().unwrap() =
+        runtime.state.test_provider_bin.lock().unwrap().clone();
     let path = format!("/api/automations/{}/run", auto.id);
     let input = json!({ "projectId": pid });
     let ((status, reply), mut runs, other) = tokio::join!(
         send_req(port, "POST", &path, Some(&input)),
         run_automation_scheduler_tick(&runtime, &gate, &mut first, base + 60_000),
-        run_automation_scheduler_tick(&runtime, &gate, &mut second, base + 60_000),
+        run_automation_scheduler_tick(&independent, &gate, &mut second, base + 60_000),
     );
     runs.extend(other);
     assert_eq!(runs.len(), 1);
@@ -1022,7 +1036,7 @@ async fn manual_and_two_scheduler_ticks_admit_one_session_and_replay_no_slot() {
         data_dir: runtime.data_dir,
     };
     *runtime.state.test_provider_bin.lock().expect("provider") =
-        Some(root.join("test-automation-provider"));
+        independent.state.test_provider_bin.lock().unwrap().clone();
     let mut restarted = AutomationSchedulerState::new(base);
     let replay =
         run_automation_scheduler_tick(&runtime, &gate, &mut restarted, base + 60_000).await;
@@ -1056,6 +1070,81 @@ async fn manual_and_two_scheduler_ticks_admit_one_session_and_replay_no_slot() {
             .unwrap()
             .len(),
         3
+    );
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g05_failed_skip_record_survives_reopen_and_allows_separate_manual_runs() {
+    let (root, port, state, srv_task, pid) = start_test_server("skip-failure").await;
+    let db = state.db.as_ref().expect("db");
+    let auto = db
+        .create_automation(&json!({
+            "name": "Skip once",
+            "enabled": true,
+            "trigger": { "type": "cron", "expression": "* * * * *" },
+            "action": { "type": "start_session", "prompt": "Routine" },
+            "target": { "type": "project", "projectId": pid }
+        }))
+        .expect("automation");
+    db.set_automation_schedule_flag(&auto.id, &pid, Some(false), Some(true), false)
+        .unwrap();
+    db.with_conn(|conn| {
+        conn.execute_batch("CREATE TEMP TRIGGER fail_skip BEFORE INSERT ON automation_runs
+            WHEN NEW.skip_reason = 'skip_next' BEGIN SELECT RAISE(ABORT, 'skip record failure'); END;")?;
+        Ok(())
+    }).expect("inject failed insert");
+    let slot = format!("cron:{}:{}", auto.id, 1_765_200_060_000_i64 / 60_000);
+    assert!(
+        db.consume_automation_skip_next(&auto, Some(&pid), &slot)
+            .is_err()
+    );
+    let reopened = af_desk_db::DeskDb::open(db.db_path().unwrap(), None).unwrap();
+    assert!(
+        !reopened
+            .has_automation_run_for_work_key(&auto.id, &slot)
+            .unwrap()
+    );
+    let runtime = AutomationRuntime {
+        db: Arc::new(reopened),
+        state: Arc::clone(&state.batch3_state),
+        realtime: Arc::clone(&state.batch4_state),
+        data_dir: state.data_dir.clone().expect("data dir"),
+    };
+    let gate = PowerGate::from_provider(FakePowerStateProvider::new(false, true, 1));
+    let mut sched = AutomationSchedulerState::new(1_765_200_000_000);
+    let skipped =
+        run_automation_scheduler_tick(&runtime, &gate, &mut sched, 1_765_200_060_000).await;
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].skip_reason.as_deref(), Some("skip_next"));
+    assert!(skipped[0].session_id.is_none());
+    assert!(db.has_automation_run_for_work_key(&auto.id, &slot).unwrap());
+    for _ in 0..2 {
+        let (st, body) = send_req(
+            port,
+            "POST",
+            &format!("/api/automations/{}/run", auto.id),
+            Some(&json!({"projectId": pid})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let rid = body["run"]["id"].as_str().expect("manual id");
+        let (st, _) = send_req(
+            port,
+            "POST",
+            &format!("/api/automations/runs/{rid}/cancel"),
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    assert_eq!(
+        db.list_sessions(Some(&pid), None, None, false)
+            .unwrap()
+            .len(),
+        2
     );
     let _ = state.shutdown_tx.send(true);
     srv_task.abort();
