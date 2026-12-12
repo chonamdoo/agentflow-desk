@@ -203,8 +203,10 @@ object DeskMappers {
                 tainted = dto.tainted,
             ),
             botProseNote = "",
-            createdAtEpochMs = parseInstantMs(dto.createdAt) ?: summary?.createdAtEpochMs ?: 0L,
-            expiresAtEpochMs = dto.expiresAtMs,
+            createdAtEpochMs = dto.createdAt?.contentOrNull?.let {
+                it.toLongOrNull()?.let(::normalizeEpochMs) ?: parseInstantMs(it)
+            } ?: summary?.createdAtEpochMs ?: 0L,
+            expiresAtEpochMs = parseInstantMs(dto.expiresAt) ?: dto.expiresAtMs,
             cardId = matchingCard?.cardId?.ifBlank { dto.cardId } ?: dto.cardId,
             summary = summary,
             sendPreview = sendPreview,

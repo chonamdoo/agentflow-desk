@@ -528,6 +528,7 @@ data class DeskSnapshot(
     val orchestratorSessionId: String?,
     val hostMode: HostMode = HostMode.NORMAL,
     val projects: List<RegisteredProject> = emptyList(),
+    val approvalReadFailed: Boolean = false,
 )
 
 @Serializable

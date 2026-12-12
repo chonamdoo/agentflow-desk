@@ -54,15 +54,23 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
             val snapBody = snapRes.body()
                 ?: throw IllegalStateException("스냅샷 본문이 비어 있습니다")
             val botsRes = runCatching { apiService.getBots() }.getOrNull()
-            val approvalsRes = runCatching { apiService.getBotApprovals() }.getOrNull()
+            val approvalBody = try {
+                val response = apiService.getBotApprovals()
+                if (response.code() == 401) throw UnauthorizedSessionException()
+                response.body()
+            } catch (_: kotlinx.serialization.SerializationException) {
+                null
+            } catch (_: java.io.IOException) {
+                null
+            }
             val statusRes = runCatching { apiService.getBotsStatus() }.getOrNull()
             val roomsRes = runCatching { apiService.getRooms() }.getOrNull()
-            val cardsById = approvalsRes?.body()?.cards.orEmpty().associateBy { it.approvalId }
-            val approvals = approvalsRes?.body()?.approvals.orEmpty()
+            val cardsById = approvalBody?.cards.orEmpty().associateBy { it.approvalId }
+            val approvals = approvalBody?.approvals.orEmpty()
                 .filter { it.status == "pending" }
                 .map { dto -> DeskMappers.mapApproval(dto, cardsById[dto.approvalId]) }
             val status = statusRes?.body()
-            val estopActive = status?.estop ?: approvalsRes?.body()?.estop ?: false
+            val estopActive = status?.estop ?: approvalBody?.estop ?: false
             val bots = botsRes?.body()?.bots.orEmpty()
                 .filterNot { it.state.equals("archived", ignoreCase = true) }
                 .map { dto ->
@@ -81,6 +89,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                 ),
                 bots = bots,
                 approvals = approvals,
+                approvalReadFailed = approvalBody == null,
                 rooms = roomsRes?.body()?.let { body ->
                     body.rooms.ifEmpty { body.items }
                 }.orEmpty().map(DeskMappers::mapRoom),

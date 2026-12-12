@@ -6,6 +6,7 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.WorkflowRunStatus
 import com.agentflow.mobile.core.network.dto.BotApprovalDto
+import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
 import com.agentflow.mobile.core.network.dto.BotCapabilityDto
 import com.agentflow.mobile.core.network.dto.BotDetailResponseDto
 import com.agentflow.mobile.core.network.dto.BotDto
@@ -55,6 +56,38 @@ import org.junit.Test
 import retrofit2.Response
 
 class BotParityMappersAndReposTest {
+    @Test
+    fun pendingApprovalSurvivesWireTimestampsAndFailedReadsAreNotEmptySuccesses() = runTest {
+        var payload = """
+            {"approvals":[{"approvalId":"a","botId":"b","createdAt":1797077379232,
+             "expiresAt":"2026-12-12T12:24:39.232Z","status":"pending","actionClass":"send"}],
+             "cards":[{"approvalId":"a","descriptor":{"tool":"send","target":"C_TEST"}}]}
+        """.trimIndent()
+        var status = 200
+        val api = object : StubApiService() {
+            override suspend fun getBotApprovals(): Response<BotApprovalsResponseDto> {
+                if (status != 200) return Response.error(status, "".toResponseBody())
+                return Response.success(kotlinx.serialization.json.Json.decodeFromString<BotApprovalsResponseDto>(payload))
+            }
+        }
+        val repository = DeskSnapshotRepositoryImpl(FakeHostRepository(), api)
+        val pending = repository.fetchSnapshot().getOrThrow()
+        assertEquals("send → C_TEST", pending.boardCards.single().title)
+        assertEquals(1797077379232L, pending.approvals.single().createdAtEpochMs)
+        assertEquals(1797078279232L, pending.approvals.single().expiresAtEpochMs)
+        payload = """{"approvals":[]}"""
+        val empty = repository.fetchSnapshot().getOrThrow()
+        assertTrue(empty.boardCards.isEmpty())
+        assertFalse(empty.approvalReadFailed)
+        for (invalid in listOf("{}", """{"approvals":[{}]}""", """{"approvals":true}""")) {
+            payload = invalid
+            assertTrue(repository.fetchSnapshot().getOrThrow().approvalReadFailed)
+        }
+        status = 503
+        assertTrue(repository.fetchSnapshot().getOrThrow().approvalReadFailed)
+        status = 401
+        assertTrue(repository.fetchSnapshot().exceptionOrNull() is com.agentflow.mobile.domain.repository.UnauthorizedSessionException)
+    }
 
     @Test
     fun mapsOutboundSendPreviewOnApprovalsAndBotDetailAndConnectorsAndTemplates() {

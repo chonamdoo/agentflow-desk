@@ -232,23 +232,34 @@ fun BoardScreen(
             item { NoticeBox("최신 상태를 받지 못했습니다", state.errorMessage.orEmpty(), tone = NoticeTone.WARN, emphasized = false) }
         }
 
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                view.chips.forEach { chip ->
-                    FilterPill(
-                        label = "${chip.filter.labelKo} ${chip.count}",
-                        selected = chip.filter == state.filter || (state.filter !in view.chips.map { it.filter } && chip.filter == BoardFilter.ALL),
-                        onClick = { onSelectFilter(chip.filter) },
-                        icon = chip.filter.kind?.let { waitingKindIcon(it) },
-                    )
+        if (snapshot.approvalReadFailed) {
+            item {
+                EmptyStateCard(
+                    title = "승인 요청을 불러오지 못했습니다",
+                    body = "대기 중인 승인이 있을 수 있습니다. 연결을 확인하고 다시 시도하세요.",
+                    actionLabel = "다시 시도",
+                    onAction = onRetry,
+                )
+            }
+        } else {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    view.chips.forEach { chip ->
+                        FilterPill(
+                            label = "${chip.filter.labelKo} ${chip.count}",
+                            selected = chip.filter == state.filter || (state.filter !in view.chips.map { it.filter } && chip.filter == BoardFilter.ALL),
+                            onClick = { onSelectFilter(chip.filter) },
+                            icon = chip.filter.kind?.let { waitingKindIcon(it) },
+                        )
+                    }
                 }
             }
         }
 
-        if (view.attention.isEmpty() && view.notFailures.isEmpty()) {
+        if (!snapshot.approvalReadFailed && state.errorMessage == null && view.attention.isEmpty() && view.notFailures.isEmpty()) {
             item {
                 EmptyStateCard(
                     title = "처리할 항목이 없습니다",

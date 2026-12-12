@@ -177,7 +177,7 @@ class DeskMappersTest {
         val dto = com.agentflow.mobile.core.network.dto.BotApprovalDto(
             approvalId = "apr_1", cardId = "apr:apr_1", botId = "bot-fin", botName = "Finance Recon", runId = "run_91c4",
             actionId = "act-1", actionClass = "financial", payloadSha256 = "b".repeat(64), policyEpoch = 7,
-            createdAt = "2023-11-14T22:03:20Z", expiresAtMs = now + 5 * 60_000L,
+            createdAt = kotlinx.serialization.json.JsonPrimitive("2023-11-14T22:03:20Z"), expiresAtMs = now + 5 * 60_000L,
             summary = com.agentflow.mobile.core.network.dto.ApprovalSummaryDto(
                 tool = "pay.invoice", target = "Vendor A",
                 amount = com.agentflow.mobile.core.network.dto.ApprovalAmountDto(420000, "KRW", "₩420,000"),

@@ -322,6 +322,14 @@ async fn g10_bot_approvals_cards_send_preview_deny_and_needs_you_question_option
 
     let (st, list_before) = req_json(p, "GET", "/api/bots/approvals", None).await;
     assert_eq!(st, StatusCode::OK, "{list_before}");
+    let pending = &list_before["approvals"][0];
+    assert_eq!(pending["approvalId"], appr_send_1);
+    assert_eq!(pending["status"], "pending");
+    let created = pending["createdAt"].as_i64().unwrap();
+    let expires = chrono::DateTime::parse_from_rfc3339(pending["expiresAt"].as_str().unwrap())
+        .unwrap()
+        .timestamp_millis();
+    assert!(expires > created && created > 1_000_000_000_000);
     let cards = list_before["cards"].as_array().expect("cards array");
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0]["approvalId"], appr_send_1);
@@ -430,6 +438,19 @@ async fn g10_bot_approvals_cards_send_preview_deny_and_needs_you_question_option
     assert_eq!(st, StatusCode::CONFLICT, "{bad_sha_deny}");
     assert_eq!(bad_sha_deny["error"]["code"], "payload_hash_mismatch");
 
+    let (st, late) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/issue",
+        Some(json!({
+            "approvalId": appr_send_2,
+            "action": "approve",
+            "payloadSha256": sha_send_2,
+            "policyEpoch": send_req_2["policyEpoch"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{late}");
     let (st, deny_ok) = req_json(
         p,
         "POST",
@@ -443,10 +464,21 @@ async fn g10_bot_approvals_cards_send_preview_deny_and_needs_you_question_option
     .await;
     assert_eq!(st, StatusCode::OK, "{deny_ok}");
     assert_eq!(deny_ok["status"], "denied");
+    let (st, stale) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({ "kind": "ticket", "ticket": late["ticket"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale}");
+    assert_eq!(stale["error"]["code"], "approval_not_pending");
+    assert_eq!(mock.count(), 1);
 
     let (st, after_deny) = req_json(p, "GET", "/api/bots/approvals", None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(after_deny["cards"].as_array().unwrap().is_empty());
+    assert!(after_deny["approvals"].as_array().unwrap().is_empty());
 
     let db = h.db();
     let outbound_state: String = db

@@ -132,7 +132,8 @@ data class BotApprovalDto(
     val payloadSha256: String = "",
     val policyEpoch: Int = 1,
     val status: String = "pending",
-    val createdAt: String = "",
+    val createdAt: JsonPrimitive? = null,
+    val expiresAt: String? = null,
     val expiresAtMs: Long = 0L,
     val summary: ApprovalSummaryDto? = null,
     val sendPreview: OutboundSendPreviewDto? = null,
@@ -162,7 +163,7 @@ data class NeedsYouCardDto(
 @Serializable
 data class BotApprovalsResponseDto(
     val estop: Boolean = false,
-    val approvals: List<BotApprovalDto> = emptyList(),
+    val approvals: List<BotApprovalDto>,
     val cards: List<NeedsYouCardDto> = emptyList(),
 )
 
