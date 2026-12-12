@@ -103,6 +103,7 @@ const INIT_GATE: GateState = [
 #[derive(Clone, Copy)]
 struct GateCfg {
     max_rounds: i32,
+    reset_on_restart: bool,
     check_head_match: bool,
     reject_counts_as_round: bool,
     enforce_rejection_cap: bool,
@@ -123,6 +124,7 @@ impl Default for GateCfg {
     fn default() -> Self {
         Self {
             max_rounds: MAX_REVIEW_ROUNDS,
+            reset_on_restart: false,
             check_head_match: true,
             reject_counts_as_round: false,
             enforce_rejection_cap: true,
@@ -289,6 +291,16 @@ fn trans_gate(s: &GateState, c: &GateCfg) -> Vec<Step<GateState>> {
 
     if stage == ST_MERGED || stage == ST_CLOSED {
         return out;
+    }
+
+    if stage == ST_REVIEWING {
+        let mut restored = *s;
+        restored[I_ROUND] = if c.reset_on_restart { 0 } else { opened };
+        push_env(
+            &mut out,
+            "env:재기동 후 열린 라운드 수 복원".into(),
+            restored,
+        );
     }
 
     if stage == ST_START {
@@ -651,6 +663,18 @@ fn trans_gate(s: &GateState, c: &GateCfg) -> Vec<Step<GateState>> {
             );
         }
         return out;
+    }
+
+    if stage == ST_NEEDS_HUMAN && fstate == FS_OPEN && c.author_closes_non_fixed {
+        let mut closed = *s;
+        closed[I_FSTATE] = FS_CLOSED;
+        closed[I_FOUTCOME] = FO_NON_FIXED;
+        closed[I_FCLOSER] = FC_AUTHOR;
+        push_prog(
+            &mut out,
+            "prog:[변이] 최종 라운드의 미해결 지적을 작성자가 혼자 닫음".into(),
+            closed,
+        );
     }
 
     if stage == ST_REVISING {
@@ -1313,17 +1337,31 @@ fn main() -> ExitCode {
         );
     }
 
-    println!("-- 변이 10개: 지정한 불변식의 반례가 나와야 한다");
-    let muts = gate_mutations();
-    let mut detected = 0usize;
-    for (cfg, name, must, never) in muts {
-        let good = check_gate(name, &cfg, must, never, show);
-        if good {
-            detected += 1;
+    for max_rounds in 1..=MAX_REVIEW_ROUNDS {
+        let restart = GateCfg {
+            max_rounds,
+            reset_on_restart: true,
+            ..GateCfg::default()
+        };
+        ok &= check_gate(
+            "재기동 시 라운드 초기화",
+            &restart,
+            &["I1"],
+            &["LIVENESS"],
+            show,
+        );
+        let muts = gate_mutations();
+        let mut detected = 0usize;
+        for (mut cfg, name, must, never) in muts {
+            cfg.max_rounds = max_rounds;
+            let good = check_gate(name, &cfg, must, never, show);
+            if good {
+                detected += 1;
+            }
+            ok &= good;
         }
-        ok &= good;
+        println!("{max_rounds}라운드 변이 검출: {detected} / {}", muts.len());
     }
-    println!("변이 검출: {detected} / {}", muts.len());
     ok &= subscription::check(show);
 
     println!();

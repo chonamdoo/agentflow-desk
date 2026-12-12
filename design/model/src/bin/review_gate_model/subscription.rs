@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use af_design_model::{ExploreResult, Outcome, Step, StepKind, explore, found, report};
 
 const READY: i32 = 0;
@@ -5,8 +7,6 @@ const RUNNING: i32 = 1;
 const APPROVE: i32 = 2;
 const CHANGES: i32 = 3;
 const FAILED: i32 = 4;
-const ACCEPT: i32 = 5;
-const BLOCK: i32 = 6;
 const ACTIVE: i32 = 0;
 const ENDING: i32 = 1;
 const REVOKED: i32 = 2;
@@ -14,24 +14,17 @@ const UNKNOWN: i32 = 3;
 const SHORT: i32 = 1;
 const WEEK: i32 = 2;
 const MODEL: i32 = 4;
-const PRIMARY: i32 = 0;
-const ALTERNATE: i32 = 1;
-const UNLISTED: i32 = 2;
-const A: usize = 0;
-const B: usize = 1;
-const ATTEMPT: usize = 2;
-const ACCESS: usize = 3;
-const LIMITS: usize = 4;
-const LOST: usize = 5;
-const RESULT: usize = 6;
-const CHANGED: usize = 7;
-const RESET: usize = 8;
-const LATE: usize = 9;
-const PRIOR: usize = 10;
-type State = [i32; 11];
-const FIELDS: [&str; 11] = [
-    "slot_a", "slot_b", "attempt", "access", "limited", "lost", "result", "new_head", "reset",
-    "late", "prior",
+const VERDICT: usize = 0;
+const BACKUP: usize = 1;
+const ACCESS: usize = 2;
+const LIMITS: usize = 3;
+const LOST: usize = 4;
+const RESET: usize = 5;
+const PRIOR: usize = 6;
+const LATE: usize = 7;
+type State = [i32; 8];
+const FIELDS: [&str; 8] = [
+    "verdict", "backup", "access", "limits", "lost", "reset", "prior", "late",
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -42,97 +35,73 @@ enum Variant {
     ForgetLoss,
     IgnoreAttempt,
     ReuseApproval,
-    IgnoreHead,
     AnyBackup,
-    SlotQuorum,
-    SkipFailure,
-    IgnoreChanges,
+    SwitchOnFailure,
+    SwitchOnUnknown,
 }
 
 struct Config {
     variant: Variant,
-    same_provider: bool,
     backup: bool,
 }
 
-fn violations(s: &State, cfg: &Config) -> Option<&'static str> {
-    if s[ATTEMPT] != PRIMARY && !cfg.backup {
-        return Some("R4 승인하지 않은 계정으로 전환했다");
-    }
-    if s[RESULT] == ACCEPT && s[LATE] == 2 {
-        return Some("R9 최신 시도가 실패했는데 이전 승인을 재사용했다");
-    }
-    if s[LATE] != 0 {
-        return Some("R3 교체한 시도의 지연 응답을 채택했다");
-    }
-    if s[RESULT] != ACCEPT {
-        return None;
-    }
-    if s[CHANGED] != 0 {
-        return Some("R5 다른 SHA 또는 tree의 결과를 채택했다");
-    }
-    if s[A] == CHANGES || s[B] == CHANGES {
-        return Some("R8 변경 요청을 무시했다");
-    }
-    if s[A] != APPROVE || s[B] != APPROVE {
-        return Some("R7 미완료 슬롯을 승인으로 셌다");
-    }
-    if cfg.same_provider {
-        return Some("R6 두 슬롯을 다른 제공자로 셌다");
-    }
-    if s[LOST] != 0 || !matches!(s[ACCESS], ACTIVE | ENDING) {
-        return Some("R2 무효화된 구독의 결과를 채택했다");
-    }
-    if s[LIMITS] != 0 {
-        return Some("R1 해제되지 않은 사용 제한을 무시했다");
-    }
-    None
+fn valid(s: &State, variant: Variant) -> bool {
+    (matches!(s[ACCESS], ACTIVE | ENDING) || variant == Variant::IgnoreAccess)
+        && (s[LIMITS] == 0 || (variant == Variant::FirstReset && s[RESET] != 0))
+        && (s[LOST] == 0 || variant == Variant::ForgetLoss)
 }
 
 fn transitions(s: &State, cfg: &Config) -> Vec<Step<State>> {
     let mut out = Vec::new();
-    if let Some(reason) = violations(s, cfg) {
-        out.push(Step {
-            label: "결과 검증".into(),
-            kind: StepKind::Env,
-            target: Outcome::Viol(reason),
-        });
-        return out;
-    }
-    if s[RESULT] != READY {
-        return out;
-    }
     let mut push = |kind, label: &str, changes: &[(usize, i32)]| {
         let mut next = *s;
         for &(index, value) in changes {
             next[index] = value;
         }
+        let violation = if next[BACKUP] != s[BACKUP] && !cfg.backup {
+            Some("R4 승인하지 않은 계정으로 전환했다")
+        } else if next[BACKUP] != s[BACKUP]
+            && (s[ACCESS] == UNKNOWN || (s[ACCESS] != REVOKED && s[LIMITS] == 0))
+        {
+            Some("R10 소진이나 이용권 상실을 확인하지 않고 대체했다")
+        } else if next[LATE] != 0 {
+            Some("R3 교체한 시도의 지연 응답을 채택했다")
+        } else if s[VERDICT] == FAILED && next[VERDICT] == APPROVE {
+            Some("R9 최신 시도가 실패했는데 이전 승인을 재사용했다")
+        } else if (s[VERDICT] == READY && next[VERDICT] == RUNNING)
+            || (next[VERDICT] == APPROVE && valid(&next, cfg.variant))
+        {
+            if next[LOST] != 0 || !matches!(next[ACCESS], ACTIVE | ENDING) {
+                Some("R2 무효화된 구독으로 시작하거나 결과를 채택했다")
+            } else if next[LIMITS] != 0 {
+                Some("R1 해제되지 않은 사용 제한을 무시했다")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         out.push(Step {
             label: label.into(),
             kind,
-            target: Outcome::State(next),
+            target: violation.map_or(Outcome::State(next), Outcome::Viol),
         });
     };
-    let v = cfg.variant;
-    let access = s[ACCESS] < REVOKED || v == Variant::IgnoreAccess;
-    let quota = s[LIMITS] == 0 || (v == Variant::FirstReset && s[RESET] != 0);
-    let valid = access && quota && (s[LOST] == 0 || v == Variant::ForgetLoss);
-    if s[CHANGED] == 0 {
-        push(StepKind::Env, "새 SHA 또는 tree 관측", &[(CHANGED, 1)]);
-    }
     if s[ACCESS] == ACTIVE {
         push(StepKind::Env, "만료 전 해지 예약", &[(ACCESS, ENDING)]);
     }
-    if s[ACCESS] < REVOKED {
-        for status in [REVOKED, UNKNOWN] {
-            push(
-                StepKind::Env,
-                "만료·철회 또는 인증 불명",
-                &[(ACCESS, status), (LOST, i32::from(s[A] != READY))],
-            );
-        }
-    } else {
-        push(StepKind::Env, "재인증 또는 재구독", &[(ACCESS, ACTIVE)]);
+    if s[ACCESS] != REVOKED {
+        push(
+            StepKind::Env,
+            "만료 또는 즉시 철회",
+            &[(ACCESS, REVOKED), (LOST, i32::from(s[VERDICT] != READY))],
+        );
+    }
+    if s[ACCESS] != UNKNOWN {
+        push(StepKind::Env, "인증 상태 미확인", &[(ACCESS, UNKNOWN)]);
+    }
+    if matches!(s[ACCESS], UNKNOWN | REVOKED) {
+        push(StepKind::Env, "이용권 유효 확인", &[(ACCESS, ACTIVE)]);
     }
     for window in [SHORT, WEEK, MODEL] {
         if s[LIMITS] & window == 0 {
@@ -149,34 +118,37 @@ fn transitions(s: &State, cfg: &Config) -> Vec<Step<State>> {
             );
         }
     }
-    if s[B] == RUNNING {
-        for verdict in [APPROVE, CHANGES, FAILED] {
-            push(StepKind::Prog, "B 응답 또는 실패", &[(B, verdict)]);
-        }
+    let v = cfg.variant;
+    if s[VERDICT] == READY && valid(s, v) {
+        push(StepKind::Prog, "호출", &[(VERDICT, RUNNING)]);
     }
-    if s[A] == READY && valid {
-        push(StepKind::Prog, "A 시작", &[(A, RUNNING)]);
-    }
-    if s[A] == RUNNING {
-        if valid {
+    if s[VERDICT] == RUNNING {
+        if valid(s, v) {
             for verdict in [APPROVE, CHANGES] {
-                push(StepKind::Prog, "A 응답", &[(A, verdict)]);
+                push(StepKind::Prog, "현재 시도 응답", &[(VERDICT, verdict)]);
             }
         }
-        push(StepKind::Prog, "A 호출 실패 또는 제한 응답", &[(A, FAILED)]);
-    }
-    if s[ATTEMPT] == PRIMARY
-        && (s[A] == FAILED || (!valid && s[A] != CHANGES))
-        && (cfg.backup || v == Variant::AnyBackup)
-    {
-        let next = if cfg.backup { ALTERNATE } else { UNLISTED };
         push(
             StepKind::Prog,
-            "A 대체 계정 선택 후 상태 재조회",
+            "일시 장애 또는 시간 초과",
+            &[(VERDICT, FAILED)],
+        );
+    }
+    let confirmed = s[ACCESS] != UNKNOWN && (s[ACCESS] == REVOKED || s[LIMITS] != 0);
+    if s[BACKUP] == 0
+        && s[VERDICT] != CHANGES
+        && (cfg.backup || v == Variant::AnyBackup)
+        && (confirmed
+            || (s[VERDICT] == FAILED && v == Variant::SwitchOnFailure)
+            || (s[ACCESS] == UNKNOWN && v == Variant::SwitchOnUnknown))
+    {
+        push(
+            StepKind::Prog,
+            "지정한 대체 후보 재조회",
             &[
-                (A, READY),
-                (ATTEMPT, next),
-                (PRIOR, s[A]),
+                (VERDICT, READY),
+                (BACKUP, 1),
+                (PRIOR, s[VERDICT]),
                 (ACCESS, UNKNOWN),
                 (LIMITS, 0),
                 (RESET, 0),
@@ -184,52 +156,27 @@ fn transitions(s: &State, cfg: &Config) -> Vec<Step<State>> {
             ],
         );
     }
-    if s[PRIOR] == RUNNING && s[A] == RUNNING {
-        let stale = v == Variant::IgnoreAttempt;
+    if matches!(s[PRIOR], RUNNING | FAILED) {
         push(
             StepKind::Env,
             "원래 시도의 늦은 승인",
-            &[
-                (A, if stale { APPROVE } else { RUNNING }),
-                (LATE, i32::from(stale)),
-            ],
+            &[(LATE, i32::from(v == Variant::IgnoreAttempt))],
         );
     }
-    if s[A] >= APPROVE && s[B] >= APPROVE {
-        let passes = |result| match result {
-            APPROVE => true,
-            FAILED => v == Variant::SkipFailure,
-            CHANGES => v == Variant::IgnoreChanges,
-            _ => false,
-        };
-        let reused = v == Variant::ReuseApproval && s[A] == FAILED && s[PRIOR] == APPROVE;
-        let accept = valid
-            && (passes(s[A]) || reused)
-            && passes(s[B])
-            && (!cfg.same_provider || v == Variant::SlotQuorum)
-            && (s[CHANGED] == 0 || v == Variant::IgnoreHead);
-        push(
-            StepKind::Prog,
-            "동일 버전의 모든 슬롯 집계",
-            &[
-                (RESULT, if accept { ACCEPT } else { BLOCK }),
-                (LATE, if accept && reused { 2 } else { 0 }),
-            ],
-        );
+    if s[PRIOR] == APPROVE && s[VERDICT] == FAILED && v == Variant::ReuseApproval {
+        push(StepKind::Prog, "이전 승인 재사용", &[(VERDICT, APPROVE)]);
     }
     out
 }
 
 fn run(cfg: &Config, show: bool) -> ExploreResult<State> {
-    let mut init = [0; FIELDS.len()];
-    init[B] = RUNNING;
     explore(
-        init,
+        [0; FIELDS.len()],
         cfg,
         show,
         transitions,
         |s| {
-            if s[RESULT] == READY && s[A] != READY && violations(s, cfg).is_none() {
+            if s[VERDICT] == RUNNING {
                 vec!["LIVENESS"]
             } else {
                 vec![]
@@ -240,22 +187,184 @@ fn run(cfg: &Config, show: bool) -> ExploreResult<State> {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Receipt {
+    provider: u8,
+    verdict: i32,
+    valid: bool,
+}
+
+fn receipts(states: &[State], providers: [u8; 2]) -> BTreeSet<Receipt> {
+    states
+        .iter()
+        .map(|s| Receipt {
+            provider: providers[s[BACKUP] as usize],
+            verdict: s[VERDICT],
+            valid: valid(s, Variant::Design),
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Join {
+    Design,
+    InitialProviders,
+    IgnoreHead,
+    SkipFailure,
+    IgnoreChanges,
+    IgnoreSecondAccess,
+}
+
+fn join_violations(states: &[State], variant: Join) -> BTreeSet<&'static str> {
+    let mut violations = BTreeSet::new();
+    let mut accepted = false;
+    let mut collapsed = false;
+    for primary_b in [0, 1] {
+        let a = receipts(states, [0, 1]);
+        let b = receipts(states, [primary_b, 2]);
+        for left in &a {
+            for right in &b {
+                for current in [false, true] {
+                    let passes = |r: &Receipt| match r.verdict {
+                        APPROVE => true,
+                        FAILED => variant == Join::SkipFailure,
+                        CHANGES => variant == Join::IgnoreChanges,
+                        _ => false,
+                    };
+                    let distinct = if variant == Join::InitialProviders {
+                        primary_b != 0
+                    } else {
+                        left.provider != right.provider
+                    };
+                    let accept = (current || variant == Join::IgnoreHead)
+                        && distinct
+                        && left.valid
+                        && (right.valid || variant == Join::IgnoreSecondAccess)
+                        && passes(left)
+                        && passes(right);
+                    if current
+                        && left.provider == 1
+                        && primary_b == 1
+                        && right.provider == 1
+                        && left.valid
+                        && right.valid
+                        && left.verdict == APPROVE
+                        && right.verdict == APPROVE
+                    {
+                        collapsed = true;
+                    }
+                    if !accept {
+                        continue;
+                    }
+                    accepted = true;
+                    if !current {
+                        violations.insert("R5");
+                    }
+                    if left.provider == right.provider {
+                        violations.insert("R6");
+                    }
+                    if !left.valid || !right.valid {
+                        violations.insert("R2");
+                    }
+                    if [left, right].iter().any(|r| r.verdict == FAILED) {
+                        violations.insert("R7");
+                    }
+                    if [left, right].iter().any(|r| r.verdict == CHANGES) {
+                        violations.insert("R8");
+                    }
+                }
+            }
+        }
+    }
+    if !accepted || !collapsed {
+        violations.insert("COVERAGE");
+    }
+    violations
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Policy {
+    slot: (&'static str, &'static str, &'static str),
+    account: u8,
+    backups: [u8; 2],
+    rounds: u8,
+    parallel: u8,
+}
+
+fn policy_roundtrip() -> bool {
+    let policy = Policy {
+        slot: ("codex", "model", "high"),
+        account: 1,
+        backups: [2, 3],
+        rounds: 3,
+        parallel: 1,
+    };
+    let legacy = |p: Policy| (p.slot, p.parallel);
+    let extended = |p: Policy| (legacy(p), p.account, p.backups, p.rounds);
+    let cases = [
+        Policy {
+            account: 4,
+            ..policy
+        },
+        Policy {
+            backups: [3, 2],
+            ..policy
+        },
+        Policy {
+            rounds: 1,
+            ..policy
+        },
+    ];
+    let collisions = cases
+        .iter()
+        .filter(|p| legacy(**p) == legacy(policy))
+        .count();
+    println!(
+        "afdesk/6 변이: 계정·대체 순서·라운드 구별 실패 {collisions} / {}",
+        cases.len()
+    );
+    collisions == cases.len() && cases.into_iter().all(|p| extended(p) != extended(policy))
+}
+
 pub(super) fn check(show: bool) -> bool {
     println!("== 병렬 리뷰: 구독·중첩 한도·시도별 증거 ==");
-    let mut ok = true;
-    for same_provider in [false, true] {
-        for backup in [false, true] {
-            let cfg = Config {
+    let mut ok = policy_roundtrip();
+    for backup in [false, true] {
+        let result = run(
+            &Config {
                 variant: Variant::Design,
-                same_provider,
                 backup,
-            };
-            let result = run(&cfg, show);
-            let title = format!("동일 제공자={same_provider}, 지정 대체={backup}");
-            ok &= report(&title, &result, &FIELDS, true, None, show);
-            ok &= result.state_table.iter().any(|s| {
-                s[RESULT] == ACCEPT && s[ACCESS] == ENDING && (s[ATTEMPT] == ALTERNATE) == backup
-            }) != same_provider;
+            },
+            show,
+        );
+        ok &= report(
+            &format!("슬롯별 탐색: 지정 대체={backup}"),
+            &result,
+            &FIELDS,
+            true,
+            None,
+            show,
+        );
+        ok &= result.state_table.iter().any(|s| {
+            s[VERDICT] == APPROVE
+                && s[ACCESS] == ENDING
+                && valid(s, Variant::Design)
+                && (s[BACKUP] == 1) == backup
+        });
+        if backup {
+            let pairs = [
+                (Join::Design, None),
+                (Join::InitialProviders, Some("R6")),
+                (Join::IgnoreHead, Some("R5")),
+                (Join::SkipFailure, Some("R7")),
+                (Join::IgnoreChanges, Some("R8")),
+                (Join::IgnoreSecondAccess, Some("R2")),
+            ];
+            for (variant, expected) in pairs {
+                let got = join_violations(&result.state_table, variant);
+                println!("두 슬롯 집계: 기대 {expected:?}, 관측 {got:?}");
+                ok &= got == expected.into_iter().collect();
+            }
         }
     }
     let mutants = [
@@ -264,17 +373,14 @@ pub(super) fn check(show: bool) -> bool {
         (Variant::ForgetLoss, "R2"),
         (Variant::IgnoreAttempt, "R3"),
         (Variant::AnyBackup, "R4"),
-        (Variant::IgnoreHead, "R5"),
-        (Variant::SlotQuorum, "R6"),
-        (Variant::SkipFailure, "R7"),
-        (Variant::IgnoreChanges, "R8"),
         (Variant::ReuseApproval, "R9"),
+        (Variant::SwitchOnFailure, "R10"),
+        (Variant::SwitchOnUnknown, "R10"),
     ];
     let mut detected = 0;
     for (variant, expected) in mutants {
         let cfg = Config {
             variant,
-            same_provider: variant == Variant::SlotQuorum,
             backup: variant != Variant::AnyBackup,
         };
         let result = run(&cfg, show);
@@ -283,7 +389,7 @@ pub(super) fn check(show: bool) -> bool {
             detected += 1;
         }
     }
-    println!("구독 변이 검출: {detected} / {}", mutants.len());
+    println!("슬롯 변이 검출: {detected} / {}", mutants.len());
     ok && detected == mutants.len()
 }
 
