@@ -78,8 +78,7 @@ assert_grep "create-vm.sh passes --no-scopes" '--no-scopes' "$GCP_DIR/create-vm.
 assert_grep "create-vm.sh keeps /data disk on VM delete" 'auto-delete=no' "$GCP_DIR/create-vm.sh"
 
 assert_grep "snapshot-schedule.sh defaults to asia-northeast3" 'REGION="asia-northeast3"' "$GCP_DIR/snapshot-schedule.sh"
-assert_grep "snapshot-schedule.sh retains 7 daily snapshots" '--max-retention-days=7' "$GCP_DIR/snapshot-schedule.sh"
-assert_grep "snapshot-schedule.sh retains 4 weekly snapshots (28d)" '--max-retention-days=28' "$GCP_DIR/snapshot-schedule.sh"
+assert_grep "snapshot-schedule.sh retains daily snapshots for four weeks" '--max-retention-days=28' "$GCP_DIR/snapshot-schedule.sh"
 assert_grep "snapshot-schedule.sh preserves auto snapshots on disk delete" 'keep-auto-snapshots' "$GCP_DIR/snapshot-schedule.sh"
 
 assert_grep "firewall-zero-ingress.sh enforces DENY INGRESS all" '--action=DENY' "$GCP_DIR/firewall-zero-ingress.sh"
@@ -136,13 +135,11 @@ fi
 
 DRY_SNAP=$(env -u GCP_PROJECT PATH=/usr/bin:/bin bash "$GCP_DIR/snapshot-schedule.sh" --dry-run)
 if printf '%s\n' "$DRY_SNAP" | grep -q -- '--daily-schedule' && \
-   printf '%s\n' "$DRY_SNAP" | grep -q -- '--max-retention-days=7' && \
-   printf '%s\n' "$DRY_SNAP" | grep -q -- '--weekly-schedule=sunday' && \
    printf '%s\n' "$DRY_SNAP" | grep -q -- '--max-retention-days=28' && \
    printf '%s\n' "$DRY_SNAP" | grep -q 'add-resource-policies'; then
-  pass "snapshot-schedule.sh --dry-run defines daily(7d) + weekly(4w) attached to /data disk"
+  pass "snapshot-schedule.sh --dry-run defines daily(28d) attached to /data disk"
 else
-  fail "snapshot-schedule.sh --dry-run defines daily(7d) + weekly(4w) attached to /data disk"
+  fail "snapshot-schedule.sh --dry-run defines daily(28d) attached to /data disk"
 fi
 
 DRY_FW=$(env -u GCP_PROJECT PATH=/usr/bin:/bin bash "$GCP_DIR/firewall-zero-ingress.sh" --dry-run --include-ipv6)
@@ -519,10 +516,10 @@ fi
 
 : > "$MOCK_LOG"
 env PATH="$MOCK_BIN:$PATH" bash "$GCP_DIR/snapshot-schedule.sh" --project test-proj >/dev/null
-if grep -q 'compute resource-policies create snapshot-schedule afdesk-data-daily-7d .*--max-retention-days=7' "$MOCK_LOG" && \
-   grep -q 'compute resource-policies create snapshot-schedule afdesk-data-weekly-4w .*--max-retention-days=28' "$MOCK_LOG" && \
-   grep -q 'compute disks add-resource-policies afdesk-vm-data .*--resource-policies=afdesk-data-daily-7d,afdesk-data-weekly-4w' "$MOCK_LOG"; then
-  pass "mocked gcloud: snapshot-schedule.sh creates daily(7d) + weekly(4w) and attaches to /data disk"
+if grep -q 'compute resource-policies create snapshot-schedule afdesk-data-daily-28d .*--max-retention-days=28' "$MOCK_LOG" && \
+   [ "$(grep -c 'compute disks add-resource-policies' "$MOCK_LOG")" -eq 1 ] && \
+   grep -q 'compute disks add-resource-policies afdesk-vm-data .*--resource-policies=afdesk-data-daily-28d$' "$MOCK_LOG"; then
+  pass "mocked gcloud: snapshot-schedule.sh attaches exactly one daily schedule to /data"
 else
   fail "mocked gcloud: snapshot-schedule.sh"
 fi
@@ -570,11 +567,12 @@ cat > "$MOCK_BIN_EXISTING/gcloud" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 case "$*" in
-  *"compute resource-policies describe afdesk-data-daily-7d "*)
-    printf '{"name":"afdesk-data-daily-7d","snapshotSchedulePolicy":{"retentionPolicy":{"maxRetentionDays":7,"onSourceDiskDelete":"KEEP_AUTO_SNAPSHOTS"},"schedule":{"dailySchedule":{"daysInCycle":1}}}}\n'
+  *"compute disks describe "*)
+    echo "https://www.googleapis.com/compute/v1/projects/test-proj/regions/asia-northeast3/resourcePolicies/${ATTACHED_POLICY:-afdesk-data-daily-28d}"
     ;;
-  *"compute resource-policies describe afdesk-data-weekly-4w "*)
-    printf '{"name":"afdesk-data-weekly-4w","snapshotSchedulePolicy":{"retentionPolicy":{"maxRetentionDays":28,"onSourceDiskDelete":"KEEP_AUTO_SNAPSHOTS"},"schedule":{"weeklySchedule":{"dayOfWeeks":[{"day":"SUNDAY"}]}}}}\n'
+  *"compute disks add-resource-policies "*) exit 1 ;;
+  *"compute resource-policies describe afdesk-data-daily-28d "*)
+    printf '{"snapshotSchedulePolicy":{"retentionPolicy":{"maxRetentionDays":28,"onSourceDiskDelete":"KEEP_AUTO_SNAPSHOTS"},"schedule":{"dailySchedule":{"daysInCycle":1,"startTime":"18:00"}},"snapshotProperties":{"storageLocations":["asia-northeast3"]}}}\n'
     ;;
   *)
     exit 0
@@ -584,7 +582,7 @@ EOF
 chmod +x "$MOCK_BIN_EXISTING/gcloud"
 
 if env PATH="$MOCK_BIN_EXISTING:$PATH" bash "$GCP_DIR/snapshot-schedule.sh" --project test-proj >/dev/null; then
-  pass "mocked gcloud: snapshot-schedule.sh accepts matching existing daily(7d)/weekly(28d) policies"
+  pass "mocked gcloud: snapshot-schedule.sh does not reattach a matching policy"
 else
   fail "mocked gcloud: snapshot-schedule.sh accepts matching existing policies"
 fi
@@ -595,8 +593,8 @@ cat > "$MOCK_BIN_DRIFT/gcloud" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 case "$*" in
-  *"compute resource-policies describe afdesk-data-daily-7d "*)
-    printf '{"name":"afdesk-data-daily-7d","snapshotSchedulePolicy":{"retentionPolicy":{"maxRetentionDays":3,"onSourceDiskDelete":"KEEP_AUTO_SNAPSHOTS"},"schedule":{"dailySchedule":{"daysInCycle":1}}}}\n'
+  *"compute resource-policies describe afdesk-data-daily-28d "*)
+    printf '{"snapshotSchedulePolicy":{"retentionPolicy":{"maxRetentionDays":3,"onSourceDiskDelete":"KEEP_AUTO_SNAPSHOTS"},"schedule":{"dailySchedule":{"daysInCycle":1,"startTime":"18:00"}},"snapshotProperties":{"storageLocations":["asia-northeast3"]}}}\n'
     ;;
   *)
     exit 0
@@ -606,7 +604,7 @@ EOF
 chmod +x "$MOCK_BIN_DRIFT/gcloud"
 
 if ! env PATH="$MOCK_BIN_DRIFT:$PATH" bash "$GCP_DIR/snapshot-schedule.sh" --project test-proj >/dev/null 2>&1; then
-  pass "mocked gcloud: snapshot-schedule.sh rejects drifted existing policy retention (3d != 7d)"
+  pass "mocked gcloud: snapshot-schedule.sh rejects drifted existing policy retention (3d != 28d)"
 else
   fail "mocked gcloud: snapshot-schedule.sh rejects drifted existing policy retention"
 fi

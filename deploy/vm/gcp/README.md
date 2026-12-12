@@ -34,6 +34,7 @@ Per `design/DESIGN.md` ยง0.5 (UD2) and `design/SPEC/notes/cloud-desk-final.md` ย
 - [ ] **Never copy Mac subscription OAuth/session files** (`~/.claude*`, `~/.codex/auth.json`) onto the VM or commit any API keys/tokens to git.
 - [ ] **Keep all credentials on the root volume** (excluded from `/data` snapshots) and never store API keys or tokens inside `/data` or `agentflow-desk` git repositories.
 - [ ] **GitHub write token** lives only in `/etc/afdesk/git-credential` (`afdesk:afdesk`, `0400`, root volume) and is injected only into `af publish` child processes (never `process.env`, worker envs, or `.git/config`).
+- Fresh GCP hosts without that file start without publish credentials. To enable publishing, install the scoped credential first, remove `/etc/systemd/user/afdesk-server.service.d/no-publish.conf`, then run `systemctl --user daemon-reload` and `systemctl --user restart afdesk-server` as `afdesk`. A missing or invalid configured credential still stops startup.
 - [ ] **Zero GCP credentials on the VM:** no `~/.config/gcloud`, no `GOOGLE_APPLICATION_CREDENTIALS`, and no attached GCE service account.
 
 ## 4. Provisioning & Backup Workflow
@@ -58,7 +59,7 @@ deploy/vm/gcp/firewall-zero-ingress.sh --project <gcp-project> --network default
 # 2. Operator workstation: create /data disk + Ubuntu 24.04 VM in asia-northeast3-a
 deploy/vm/gcp/create-vm.sh --project <gcp-project> --zone asia-northeast3-a
 
-# 3. Operator workstation: attach daily (7d) + weekly (4w) encrypted snapshot schedules to /data disk
+# 3. GCE supports one schedule per disk. Keep daily /data snapshots for 28 days.
 deploy/vm/gcp/snapshot-schedule.sh --project <gcp-project> --region asia-northeast3 --zone asia-northeast3-a --disk afdesk-vm-data
 
 # 4. Inside the VM (first boot only when /data is unformatted):

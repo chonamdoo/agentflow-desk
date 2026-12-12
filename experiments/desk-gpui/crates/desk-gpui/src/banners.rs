@@ -538,6 +538,7 @@ fn truncate_remote_label(raw: &str, max_chars: usize) -> String {
 }
 
 /// Renders the 4-step Remote Attach progress/error card matching `screen-remote.html`.
+#[cfg(any(feature = "gallery", all(unix, feature = "test-support")))]
 pub fn render_remote_attach_card(
     progress: &RemoteAttachProgress,
     palette: &'static ThemePalette,

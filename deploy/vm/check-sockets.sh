@@ -56,12 +56,18 @@ if [ -z "$NFT_FILE" ]; then
   NFT_FILE="$TMP_NFT"
 fi
 
-python3 - "$SS_FILE" "$NFT_FILE" "$ALLOW_STOPPED" <<'PY'
+PEER_URLS=""
+if [ -n "$TMP_SS" ] && command -v tailscale >/dev/null 2>&1; then
+  PEER_URLS=$(tailscale status --json | jq -r '.Self.PeerAPIURL[]?')
+fi
+
+python3 - "$SS_FILE" "$NFT_FILE" "$ALLOW_STOPPED" "$PEER_URLS" <<'PY'
 import ipaddress
 import re
 import sys
 
-ss_path, nft_path, allow_stopped_raw = sys.argv[1], sys.argv[2], sys.argv[3]
+ss_path, nft_path, allow_stopped_raw, peer_urls = sys.argv[1:5]
+peer_endpoints = set(peer_urls.splitlines())
 allow_stopped = allow_stopped_raw == "1"
 
 with open(nft_path, "r", encoding="utf-8") as fh:
@@ -89,6 +95,7 @@ TAILNET_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
 
 def split_addr_port(raw):
     raw = raw.strip()
+    raw = raw.replace("%tailscale0:", ":")
     if raw.startswith("["):
         end = raw.rfind("]:")
         if end == -1:
@@ -153,6 +160,10 @@ with open(ss_path, "r", encoding="utf-8") as fh:
                 if procs and not (procs & {"sshd", "systemd"}):
                     errors.append(f"unexpected process on port 22: {line}")
                 continue
+            if is_tailnet(addr) and procs == {"tailscaled"} and "%tailscale0:" in local:
+                host = f"[{addr}]" if ":" in addr else addr
+                if f"http://{host}:{port}" in peer_endpoints:
+                    continue
             if is_tailnet(addr) and port == "443":
                 if procs and "tailscaled" not in procs:
                     errors.append(f"unexpected process on tailnet :443: {line}")

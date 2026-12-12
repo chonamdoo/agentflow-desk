@@ -31,7 +31,6 @@ SSH_KEY_OVERRIDE=""
 CORE_SOURCE_DIR="${AF_CORE_SOURCE_DIR:-}"
 ACTIVATE=0
 SKIP_SNAPSHOT_SCHEDULE=0
-KEEP_IAP_BOOTSTRAP_RULE=0
 DRY_RUN=0
 
 IAP_RULE_NAME="afdesk-bootstrap-iap-ssh"
@@ -76,7 +75,6 @@ Options:
   --core-dir <path>        Local agentflow-core git checkout at AF_CORE_SHA
   --activate               Set activeTarget to this profile after up/register
   --skip-snapshots         Skip snapshot-schedule.sh attachment during up
-  --keep-iap-rule          Keep IAP TCP:22 rule (35.235.240.0/20) if Tailscale is deferred
   --dry-run                Print planned actions without calling gcloud or mutating VM
   -h, --help               Show this help
 EOF
@@ -112,7 +110,6 @@ while [ "$#" -gt 0 ]; do
     --core-dir) shift; CORE_SOURCE_DIR="${1:-}" ;;
     --activate) ACTIVATE=1 ;;
     --skip-snapshots) SKIP_SNAPSHOT_SCHEDULE=1 ;;
-    --keep-iap-rule) KEEP_IAP_BOOTSTRAP_RULE=1 ;;
     --dry-run) DRY_RUN=1 ;;
     -h|--help) usage; exit 0 ;;
     *)
@@ -318,9 +315,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
   1. Generate dedicated SSH keys in ${HOST_KEY_DIR} (0700 dir, 0600 attach + cli keys)
   2. Create or reuse /data disk (${DATA_DISK_NAME}) and VM (${INSTANCE_NAME}, ${MACHINE_TYPE}, --no-service-account --no-scopes):
      bash ${SCRIPT_DIR}/create-vm.sh --project ${PROJECT} --zone ${ZONE} --instance ${INSTANCE_NAME} --machine-type ${MACHINE_TYPE} --network ${NETWORK} --tag ${NETWORK_TAG}
-  3. Attach daily(7d) + weekly(4w) encrypted snapshot schedules to ${DATA_DISK_NAME}:
+  3. Attach one daily encrypted snapshot schedule (28-day retention) to ${DATA_DISK_NAME}:
      bash ${SCRIPT_DIR}/snapshot-schedule.sh --project ${PROJECT} --region ${REGION} --zone ${ZONE} --disk ${DATA_DISK_NAME}
-  4. Apply temporary IAP-only TCP:22 rule (${IAP_RULE_NAME}, source=${IAP_SOURCE_CIDR}, priority=${IAP_PRIORITY}) for zero-public-IP bootstrap
+  4. Apply temporary IAP-only TCP:22 rule (${IAP_RULE_NAME}, source=${IAP_SOURCE_CIDR}, priority=${IAP_PRIORITY}) without public SSH
   5. Package local server-rs + deploy/vm + migrations + pinned agentflow-core (${AF_CORE_SHA}) without credentials and upload via --tunnel-through-iap
   6. Build /usr/local/bin/{af,af-desk-server,af-desk-host}, format /dev/disk/by-id/google-${DEVICE_NAME}, install /etc/ssh/authorized_keys.d/afdesk, run provision.sh --init-binding, resume host, and join Tailscale
   7. Delete ${IAP_RULE_NAME} and enforce permanent zero-ingress VPC firewall:
@@ -341,12 +338,14 @@ ATTACH_PUB=$(cat "${ATTACH_KEY_PATH}.pub")
 CLI_PUB=$(cat "${CLI_KEY_PATH}.pub")
 
 gcloud services enable compute.googleapis.com iap.googleapis.com --project="$PROJECT" >/dev/null
+bash "$SCRIPT_DIR/firewall-zero-ingress.sh" --project "$PROJECT" --network "$NETWORK" --tag "$NETWORK_TAG" --include-ipv6
 
 EXISTING_STATUS=$(gcloud compute instances describe "$INSTANCE_NAME" \
   --project="$PROJECT" \
   --zone="$ZONE" \
   --format="value(status)" 2>/dev/null || true)
 
+NEW_DATA_DISK=0
 if [ -z "$EXISTING_STATUS" ]; then
   EXISTING_DISK=$(gcloud compute disks describe "$DATA_DISK_NAME" \
     --project="$PROJECT" \
@@ -355,6 +354,8 @@ if [ -z "$EXISTING_STATUS" ]; then
   CREATE_EXTRA=()
   if [ -n "$EXISTING_DISK" ]; then
     CREATE_EXTRA+=(--existing-data-disk)
+  else
+    NEW_DATA_DISK=1
   fi
   bash "$SCRIPT_DIR/create-vm.sh" \
     --project "$PROJECT" \
@@ -368,6 +369,13 @@ elif [ "$EXISTING_STATUS" != "RUNNING" ]; then
   gcloud compute instances start "$INSTANCE_NAME" --project="$PROJECT" --zone="$ZONE"
 fi
 
+gcloud compute instances describe "$INSTANCE_NAME" --project="$PROJECT" --zone="$ZONE" --format=json |
+  jq -e --arg tag "$NETWORK_TAG" --arg network "$NETWORK" --arg disk "$DATA_DISK_NAME" --arg device "$DEVICE_NAME" '
+    ((.serviceAccounts // []) | length == 0) and (.tags.items | index($tag) != null)
+    and (.networkInterfaces | length == 1 and (.[0].network | endswith("/networks/" + $network)))
+    and any(.disks[]; .deviceName == $device and (.boot | not) and (.source | endswith("/disks/" + $disk)))
+  ' >/dev/null || { echo "FAIL: VM identity, credentials, network or disk mismatch" >&2; exit 1; }
+
 if [ "$SKIP_SNAPSHOT_SCHEDULE" -eq 0 ]; then
   bash "$SCRIPT_DIR/snapshot-schedule.sh" \
     --project "$PROJECT" \
@@ -376,39 +384,47 @@ if [ "$SKIP_SNAPSHOT_SCHEDULE" -eq 0 ]; then
     --disk "$DATA_DISK_NAME"
 fi
 
-remove_iap_rule() {
-  if [ "$KEEP_IAP_BOOTSTRAP_RULE" -eq 0 ]; then
-    gcloud compute firewall-rules delete "$IAP_RULE_NAME" \
-      --project="$PROJECT" \
-      --quiet >/dev/null 2>&1 || true
-  fi
+check_host() {
+  ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
+    -i "$CLI_KEY_PATH" "$1" '/usr/local/bin/af-desk-host host status --json' |
+    jq -e '.mode == "normal"' >/dev/null
 }
 
+if [ -n "$EXISTING_STATUS" ] && [ -f "$REGISTRY_FILE" ]; then
+  REGISTERED_DEST=$(jq -r --arg id "$PROFILE_ID" --arg project "$PROJECT" --arg zone "$ZONE" --arg vm "$INSTANCE_NAME" '
+    .hosts[]? | select(.id == $id and .gcpProject == $project and .region == $zone and .instanceName == $vm)
+    | .destination' "$REGISTRY_FILE")
+  if [[ "$REGISTERED_DEST" =~ ^afdesk@100\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    bash "$SCRIPT_DIR/firewall-zero-ingress.sh" --check --project "$PROJECT" --network "$NETWORK" --tag "$NETWORK_TAG" --include-ipv6
+    check_host "$REGISTERED_DEST"
+    if [ "$ACTIVATE" -eq 1 ]; then
+      set_active_target_only "$PROFILE_ID"
+    fi
+    echo "Cloud Host Ready: $PROFILE_ID ($REGISTERED_DEST)"
+    exit 0
+  fi
+fi
+
 STAGE_DIR=$(mktemp -d)
+IAP_CREATED=0
+remove_iap_rule() {
+  if [ "$IAP_CREATED" -eq 1 ]; then
+    gcloud compute firewall-rules delete "$IAP_RULE_NAME" --project="$PROJECT" --quiet
+    IAP_CREATED=0
+  fi
+}
 cleanup_up() {
   rm -rf "$STAGE_DIR"
+  remove_iap_rule
 }
 trap cleanup_up EXIT
 
-if gcloud compute firewall-rules describe "$IAP_RULE_NAME" --project="$PROJECT" >/dev/null 2>&1; then
-  gcloud compute firewall-rules update "$IAP_RULE_NAME" \
-    --project="$PROJECT" \
-    --priority="$IAP_PRIORITY" \
-    --source-ranges="$IAP_SOURCE_CIDR" \
-    --rules="tcp:22" \
-    --target-tags="$NETWORK_TAG" >/dev/null
-else
-  gcloud compute firewall-rules create "$IAP_RULE_NAME" \
-    --project="$PROJECT" \
-    --network="$NETWORK" \
-    --direction=INGRESS \
-    --priority="$IAP_PRIORITY" \
-    --action=ALLOW \
-    --rules="tcp:22" \
-    --source-ranges="$IAP_SOURCE_CIDR" \
-    --target-tags="$NETWORK_TAG" \
-    --description="Temporary IAP-only SSH bootstrap for AgentFlow Desk" >/dev/null
-fi
+gcloud compute firewall-rules create "$IAP_RULE_NAME" \
+  --project="$PROJECT" --network="$NETWORK" --direction=INGRESS \
+  --priority="$IAP_PRIORITY" --action=ALLOW --rules="tcp:22" \
+  --source-ranges="$IAP_SOURCE_CIDR" --target-tags="$NETWORK_TAG" \
+  --description="Temporary IAP-only SSH bootstrap for AgentFlow Desk" >/dev/null
+IAP_CREATED=1
 
 echo "Waiting for IAP SSH connectivity to $INSTANCE_NAME ($ZONE)..."
 IAP_READY=0
@@ -419,7 +435,7 @@ for _ in $(seq 1 30); do
     --tunnel-through-iap \
     --quiet \
     --ssh-flag="-o ConnectTimeout=8" \
-    --command="sudo nft delete table inet afdesk_filter >/dev/null 2>&1 || true; echo READY" >/dev/null 2>&1; then
+    --command="sudo -n true" </dev/null; then
     IAP_READY=1
     break
   fi
@@ -434,18 +450,10 @@ echo "Packaging clean source bundle on operator workstation (zero credentials)..
 BUNDLE_ROOT="$STAGE_DIR/bundle"
 mkdir -p "$BUNDLE_ROOT/vm" "$BUNDLE_ROOT/vm/migrations" "$BUNDLE_ROOT/desk"
 
-cp -a "$VM_DIR/." "$BUNDLE_ROOT/vm/"
-cp -a "$REPO_ROOT/server-rs/crates/af-desk-db/migrations/." "$BUNDLE_ROOT/vm/migrations/"
-
-tar -C "$REPO_ROOT" \
-  --exclude='server-rs/target' \
-  --exclude='.git' \
-  -cf - server-rs | tar -C "$BUNDLE_ROOT/desk" -xf -
-
-if [ -d "$REPO_ROOT/app/apps/web/dist" ]; then
-  mkdir -p "$BUNDLE_ROOT/vm/web-dist"
-  cp -a "$REPO_ROOT/app/apps/web/dist/." "$BUNDLE_ROOT/vm/web-dist/"
-fi
+git -C "$REPO_ROOT" archive HEAD server-rs skills | tar -C "$BUNDLE_ROOT/desk" -xf -
+git -C "$REPO_ROOT" ls-files -z -- deploy/vm | COPYFILE_DISABLE=1 tar -C "$REPO_ROOT" --null -T - -cf - |
+  tar -C "$BUNDLE_ROOT/vm" --strip-components=2 -xf -
+cp -R "$BUNDLE_ROOT/desk/server-rs/crates/af-desk-db/migrations/." "$BUNDLE_ROOT/vm/migrations/"
 
 RESOLVED_CORE_DIR=""
 if [ -n "$CORE_SOURCE_DIR" ] && [ -d "$CORE_SOURCE_DIR/.git" ]; then
@@ -458,8 +466,8 @@ mkdir -p "$BUNDLE_ROOT/af-core"
 if [ -n "$RESOLVED_CORE_DIR" ] && git -C "$RESOLVED_CORE_DIR" cat-file -e "${AF_CORE_SHA}^{commit}" 2>/dev/null; then
   git -C "$RESOLVED_CORE_DIR" archive "$AF_CORE_SHA" | tar -C "$BUNDLE_ROOT/af-core" -xf -
 else
-  git clone --quiet "$AF_CORE_REPO" "$STAGE_DIR/core-clone"
-  git -C "$STAGE_DIR/core-clone" archive "$AF_CORE_SHA" | tar -C "$BUNDLE_ROOT/af-core" -xf -
+  core_slug=${AF_CORE_REPO#https://github.com/}
+  gh api "repos/${core_slug%.git}/tarball/$AF_CORE_SHA" | tar -C "$BUNDLE_ROOT/af-core" --strip-components=1 -xzf -
 fi
 
 cat > "$BUNDLE_ROOT/authorized_keys.afdesk" <<EOF
@@ -468,25 +476,21 @@ no-port-forwarding,no-agent-forwarding,no-X11-forwarding ${CLI_PUB}
 EOF
 
 BUNDLE_TAR="$STAGE_DIR/afdesk-bootstrap.tar.gz"
-tar -C "$BUNDLE_ROOT" -czf "$BUNDLE_TAR" .
+COPYFILE_DISABLE=1 tar -C "$BUNDLE_ROOT" -czf "$BUNDLE_TAR" .
 
 echo "Uploading source bundle to $INSTANCE_NAME over IAP..."
-gcloud compute scp "$BUNDLE_TAR" "${INSTANCE_NAME}:/tmp/afdesk-bootstrap.tar.gz" \
+gcloud compute scp "$BUNDLE_TAR" "${INSTANCE_NAME}:afdesk-bootstrap.tar.gz" \
   --project="$PROJECT" \
   --zone="$ZONE" \
   --tunnel-through-iap \
   --quiet
 
 echo "Building and provisioning pure-Rust AgentFlow Desk on $INSTANCE_NAME..."
-TAILSCALE_AUTHKEY_VAL="${AFDESK_TAILSCALE_AUTHKEY:-}"
-
-gcloud compute ssh "$INSTANCE_NAME" \
-  --project="$PROJECT" \
-  --zone="$ZONE" \
-  --tunnel-through-iap \
-  --quiet \
-  --command="sudo env DEVICE_NAME='${DEVICE_NAME}' RUST_VERSION='${RUST_VERSION}' TS_KEY='${TAILSCALE_AUTHKEY_VAL}' bash -s" <<'REMOTE_EOF'
+{
+  printf 'TS_KEY=%q\n' "${AFDESK_TAILSCALE_AUTHKEY:-}"
+  cat <<'REMOTE_EOF'
 set -euo pipefail
+{
 umask 0022
 
 export DEBIAN_FRONTEND=noninteractive
@@ -498,96 +502,89 @@ apt-get install -y -qq \
 if ! command -v tailscale >/dev/null 2>&1; then
   curl -fsSL https://tailscale.com/install.sh | sh
 fi
-systemctl enable --now tailscaled >/dev/null 2>&1 || true
+systemctl enable --now tailscaled
+if [ -n "$TS_KEY" ]; then
+  tailscale up --auth-key=file:/dev/stdin --ssh=false <<<"$TS_KEY"
+else
+  tailscale up --ssh=false --qr=false --timeout=20m </dev/null &
+  LOGIN_PID=$!
+fi
+unset TS_KEY
 
-WORK="/tmp/afdesk-build"
-rm -rf "$WORK"
-mkdir -p "$WORK"
-tar -C "$WORK" -xzf /tmp/afdesk-bootstrap.tar.gz
-rm -f /tmp/afdesk-bootstrap.tar.gz
+WORK=$(mktemp -d /var/tmp/afdesk-build.XXXXXXXX)
+trap 'rm -rf "$WORK"' EXIT
+tar -C "$WORK" -xzf afdesk-bootstrap.tar.gz
+rm -f afdesk-bootstrap.tar.gz
 
 export RUSTUP_HOME="/root/.rustup"
 export CARGO_HOME="/root/.cargo"
 if [ ! -x "/root/.cargo/bin/cargo" ]; then
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION"
 fi
-export PATH="/root/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+export PATH="/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export CARGO_TARGET_DIR=/var/cache/afdesk/target
+export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
 rustup toolchain install "$RUST_VERSION" --profile minimal >/dev/null
 
-if [ ! -x /usr/local/bin/af ]; then
-  cargo build --release --locked --manifest-path "$WORK/af-core/Cargo.toml" -p af-cli --bin af
-  install -m 0755 -o root -g root "$WORK/af-core/target/release/af" /usr/local/bin/af
-fi
-
-cargo build --release --locked --manifest-path "$WORK/desk/server-rs/Cargo.toml" \
+cargo +"$RUST_VERSION" build --release --locked --manifest-path "$WORK/af-core/Cargo.toml" -p af-cli --bin af
+cargo +"$RUST_VERSION" build --release --locked --manifest-path "$WORK/desk/server-rs/Cargo.toml" \
   -p af-desk-server --bin af-desk-server --bin af-desk-host
-install -m 0755 -o root -g root "$WORK/desk/server-rs/target/release/af-desk-server" /usr/local/bin/af-desk-server
-install -m 0755 -o root -g root "$WORK/desk/server-rs/target/release/af-desk-host" /usr/local/bin/af-desk-host
+if [ -n "${LOGIN_PID:-}" ]; then
+  wait "$LOGIN_PID"
+fi
+TS_IP=$(tailscale ip -4)
+install -m 0755 -o root -g root "$CARGO_TARGET_DIR"/release/{af,af-desk-server,af-desk-host} /usr/local/bin/
 
 DATA_DEV="/dev/disk/by-id/google-${DEVICE_NAME}"
 if [ ! -b "$DATA_DEV" ]; then
   echo "FAIL: data disk $DATA_DEV not attached" >&2
   exit 1
 fi
-if ! blkid "$DATA_DEV" >/dev/null 2>&1; then
-  mkfs.ext4 -F -L afdesk-data "$DATA_DEV"
+if [ "$NEW_DATA_DISK" = 1 ]; then
+  mkfs.ext4 -L afdesk-data "$DATA_DEV" </dev/null
+elif [ "$(blkid -p -s TYPE -o value "$DATA_DEV")" != ext4 ]; then
+  echo "FAIL: expected an ext4 filesystem on existing disk $DATA_DEV; refusing to format" >&2
+  exit 1
 fi
 
 install -d -m 0755 -o root -g root /etc/ssh/authorized_keys.d
 install -m 0644 -o root -g root "$WORK/authorized_keys.afdesk" /etc/ssh/authorized_keys.d/afdesk
 
+if [ ! -e /etc/xdg/systemd/user/afdesk-server.service ] && [ ! -e /etc/afdesk/git-credential ]; then
+  install -D -m 0644 -o root -g root /dev/stdin /etc/systemd/user/afdesk-server.service.d/no-publish.conf <<'UNIT'
+[Service]
+UnsetEnvironment=CODEDEN_GIT_CREDENTIAL_FILE
+UNIT
+fi
 bash "$WORK/vm/provision.sh" --init-binding --data-device "$DATA_DEV"
 if [ "$(/usr/local/sbin/afdesk-hostctl status | awk -F= '/^mode=/{print $2}')" = "boot-hold" ]; then
   /usr/local/sbin/afdesk-hostctl resume
 fi
 
-rm -rf "$WORK"
-
-if [ -n "${TS_KEY:-}" ]; then
-  tailscale up --auth-key="$TS_KEY" --ssh=false
+/opt/afdesk/gcp/backup-status.sh --check-vm-no-gcp-creds --check-metadata
+/opt/afdesk/provision.sh --check
+if ! curl -fsS --retry 10 --retry-delay 1 --retry-connrefused --max-time 5 http://127.0.0.1:4317/api/health >/dev/null; then
+  echo "FAIL: check journalctl --user -u afdesk-server.service as afdesk" >&2
+  exit 1
 fi
+/opt/afdesk/check-sockets.sh
+printf 'AFDESK_HOST %s %s\n' "$TS_IP" "$(cut -d' ' -f1-2 /etc/ssh/ssh_host_ed25519_key.pub)"
+} </dev/null
 REMOTE_EOF
+} | gcloud compute ssh "$INSTANCE_NAME" \
+  --project="$PROJECT" --zone="$ZONE" --tunnel-through-iap --quiet \
+  --command="sudo env DEVICE_NAME='${DEVICE_NAME}' NEW_DATA_DISK=$NEW_DATA_DISK RUST_VERSION='${RUST_VERSION}' bash -s" |
+  tee "$STAGE_DIR/provision.out"
 
-TS_IP=$(gcloud compute ssh "$INSTANCE_NAME" \
-  --project="$PROJECT" \
-  --zone="$ZONE" \
-  --tunnel-through-iap \
-  --quiet \
-  --command="sudo nft delete table inet afdesk_filter >/dev/null 2>&1 || true; tailscale ip -4 2>/dev/null | head -n 1 || true" | tr -d '\r\n')
-
-if [ -z "$TS_IP" ]; then
-  echo "Tailscale login required on $INSTANCE_NAME. Generating one-time Tailscale auth URL..."
-  gcloud compute ssh "$INSTANCE_NAME" \
-    --project="$PROJECT" \
-    --zone="$ZONE" \
-    --tunnel-through-iap \
-    --quiet \
-    --command="sudo tailscale up --ssh=false --qr=false"
-  TS_IP=$(gcloud compute ssh "$INSTANCE_NAME" \
-    --project="$PROJECT" \
-    --zone="$ZONE" \
-    --tunnel-through-iap \
-    --quiet \
-    --command="tailscale ip -4 | head -n 1" | tr -d '\r\n')
-fi
-
-gcloud compute ssh "$INSTANCE_NAME" \
-  --project="$PROJECT" \
-  --zone="$ZONE" \
-  --tunnel-through-iap \
-  --quiet \
-  --command="sudo nft -f /etc/nftables.d/afdesk-filter.nft && sudo /opt/afdesk/gcp/backup-status.sh --check-vm-no-gcp-creds --check-metadata && sudo /opt/afdesk/provision.sh --check && sudo /opt/afdesk/check-sockets.sh"
-
-if [ -n "$TS_IP" ] && [ "$KEEP_IAP_BOOTSTRAP_RULE" -eq 0 ]; then
-  remove_iap_rule
-  bash "$SCRIPT_DIR/firewall-zero-ingress.sh" \
-    --project "$PROJECT" \
-    --network "$NETWORK" \
-    --tag "$NETWORK_TAG" \
-    --include-ipv6
-fi
-
+remove_iap_rule
+bash "$SCRIPT_DIR/firewall-zero-ingress.sh" --check --project "$PROJECT" --network "$NETWORK" --tag "$NETWORK_TAG" --include-ipv6
+read -r TS_IP KEY_TYPE HOST_KEY < <(awk '$1=="AFDESK_HOST" {print $2,$3,$4}' "$STAGE_DIR/provision.out")
+[[ "$TS_IP" =~ ^100\.[0-9]+\.[0-9]+\.[0-9]+$ && "$KEY_TYPE" == ssh-ed25519 && -n "$HOST_KEY" ]] || exit 1
 FINAL_DEST="afdesk@${TS_IP}"
+if ! ssh-keygen -F "$TS_IP" -f "$HOME/.ssh/known_hosts" >/dev/null 2>&1; then
+  printf '%s %s %s\n' "$TS_IP" "$KEY_TYPE" "$HOST_KEY" >> "$HOME/.ssh/known_hosts"
+fi
+check_host "$FINAL_DEST"
 write_registry_entry "$FINAL_DEST" "$ATTACH_KEY_PATH" "$ACTIVATE"
 
 cat <<EOF

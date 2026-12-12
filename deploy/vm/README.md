@@ -89,7 +89,7 @@ Reuses `provision.sh`, `afdesk-hostctl`, `systemd/*`, and `firewall/nftables-afd
   - `deploy/vm/gcp/firewall-zero-ingress.sh` (priority-100 `DENY` `INGRESS` `all` on `afdesk-vm`, `--check` audit, `--dry-run`)
   - `deploy/vm/gcp/create-vm.sh` (Ubuntu 24.04 in `asia-northeast3-a`, `device-name=afdesk-data`, `--no-service-account --no-scopes`, `--dry-run`)
 - Encrypted `/data` snapshots & EV-3 restore drill (zero GCP credentials on VM):
-  - `deploy/vm/gcp/snapshot-schedule.sh` (daily 7d + weekly 4w GCE resource policies attached only to `/data` disk)
+  - `deploy/vm/gcp/snapshot-schedule.sh` (one GCE schedule for `/data` only, daily snapshots retained for 28 days)
   - `deploy/vm/gcp/backup-status.sh` (operator RPO `<= 24h` check + `--check-vm-no-gcp-creds --check-metadata`)
   - `deploy/vm/gcp/restore-volume.sh` (`new-instance` and `same-instance-rollback` snapshot-to-disk drills)
 - **Google Developer Program credit guidance:** Configure billing budget alerts before creating resources, default to `e2-standard-4` (or `e2-standard-2` for initial tests) + `pd-balanced` (`30GB` boot + `100GB` `/data` with `auto-delete=no`), and stop the VM when idle while keeping `/data` intact.
