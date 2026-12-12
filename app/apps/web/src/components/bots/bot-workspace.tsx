@@ -1033,17 +1033,17 @@ export function BotWorkspace({
     () => new Map(),
   );
   const [outboxes, setOutboxes] = useState<ReadonlyMap<string, RoomOutbox | null>>(() => new Map());
-  const clearRoomRetry = async (roomId: string) => {
+  const clearRoomRetry = (roomId: string, id: string, confirmed: boolean) => {
     const outbox = outboxes.get(roomId);
     if (outbox) {
       try {
-        await outbox.clear();
+        outbox.clear(id, confirmed);
       } catch {
         toast.error("전송 기록을 지우지 못했어요. 새로고침하면 이전 요청이 다시 표시될 수 있어요.");
       }
     }
     setRoomRetries((prev) => {
-      if (!prev.has(roomId)) return prev;
+      if (prev.get(roomId)?.clientMessageId !== id) return prev;
       const next = new Map(prev);
       next.delete(roomId);
       return next;
@@ -1760,7 +1760,7 @@ export function BotWorkspace({
         ) {
           setRoomRetries((prev) => new Map(prev).set(roomId, payload));
         } else {
-          await clearRoomRetry(roomId);
+          clearRoomRetry(roomId, payload.clientMessageId, false);
         }
         if (
           replyTarget?.mode === "bot" &&
@@ -1775,7 +1775,7 @@ export function BotWorkspace({
         toast.error(result.error);
         return;
       }
-      await clearRoomRetry(roomId);
+      clearRoomRetry(roomId, payload.clientMessageId, true);
       if (result.queued) toast.success("대기열에 추가했어요.");
       else if (payload.sendMode === "stop_and_send" && result.message)
         toast.success("이전 답변을 중단하고 새 요청을 보냈어요.");
@@ -4160,7 +4160,10 @@ export function BotWorkspace({
                             type="button"
                             disabled={activeRoomSendBusy}
                             className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
-                            onClick={() => void clearRoomRetry(draftKey)}
+                            onClick={() => {
+                              if (!sendingRooms.current.has(draftKey))
+                                clearRoomRetry(draftKey, retry.clientMessageId, false);
+                            }}
                           >
                             새 요청으로 편집
                           </button>

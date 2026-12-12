@@ -48,7 +48,7 @@ export function restoredAttachments(payload: PostBotRoomMessagePayload): Compose
 }
 
 const table = "pending";
-const tabKey = "room-outbox-tab";
+const slotPrefix = "room-outbox:";
 const encoder = new TextEncoder();
 
 async function access<T>(
@@ -88,36 +88,44 @@ async function access<T>(
 export interface RoomOutbox {
   read(): Promise<PostBotRoomMessagePayload | null>;
   save(payload: PostBotRoomMessagePayload): Promise<void>;
-  clear(): Promise<void>;
+  clear(clientMessageId: string, confirmed: boolean): void;
 }
 
 export async function openRoomOutbox(scope: string): Promise<RoomOutbox> {
-  let tab = sessionStorage.getItem(tabKey);
-  if (!tab) {
-    tab = roomRequestId();
-    sessionStorage.setItem(tabKey, tab);
-  }
-  const material = encoder.encode(`${tab}:${scope}`);
-  const slot = await crypto.subtle.digest("SHA-256", material);
-  const bits = await crypto.subtle.digest(
-    "SHA-256",
-    encoder.encode(`room-request-v1:${tab}:${scope}`),
-  );
-  const key = await crypto.subtle.importKey("raw", bits, "AES-GCM", false, ["encrypt", "decrypt"]);
+  const scopeHash = await crypto.subtle.digest("SHA-256", encoder.encode(scope));
+  const pointer =
+    slotPrefix +
+    Array.from(new Uint8Array(scopeHash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const keyFor = async (slot: string) => {
+    const bits = await crypto.subtle.digest(
+      "SHA-256",
+      encoder.encode(`room-request-v1:${slot}:${scope}`),
+    );
+    return crypto.subtle.importKey("raw", bits, "AES-GCM", false, ["encrypt", "decrypt"]);
+  };
   return {
     async read(): Promise<PostBotRoomMessagePayload | null> {
+      const slot = sessionStorage.getItem(pointer);
+      if (!slot) return null;
       const record = await access("readonly", (store) => store.get(slot));
-      if (!record) return null;
+      if (!record) {
+        if (sessionStorage.getItem(pointer) === slot) sessionStorage.removeItem(pointer);
+        return null;
+      }
+      const key = await keyFor(slot);
       const bytes = await crypto.subtle.decrypt(
         { name: "AES-GCM", iv: record.iv },
         key,
         record.cipher,
       );
       const payload = Pending.parse(JSON.parse(new TextDecoder().decode(bytes)));
-      if (payload.roomSendScope !== scope) throw new Error("전송 계정이 바뀌었어요.");
+      if (payload.roomSendScope !== scope || payload.clientMessageId !== slot)
+        throw new Error("전송 계정이 바뀌었어요.");
       return payload;
     },
     async save(payload: PostBotRoomMessagePayload) {
+      const slot = payload.clientMessageId;
+      const key = await keyFor(slot);
       const iv = crypto.getRandomValues(new Uint8Array(12));
       const cipher = await crypto.subtle.encrypt(
         { name: "AES-GCM", iv },
@@ -125,9 +133,15 @@ export async function openRoomOutbox(scope: string): Promise<RoomOutbox> {
         encoder.encode(JSON.stringify(payload)),
       );
       await access("readwrite", (store) => store.put({ iv, cipher, saved: Date.now() }, slot));
+      sessionStorage.setItem(pointer, slot);
     },
-    async clear() {
-      await access("readwrite", (store) => store.delete(slot));
+    clear(slot, confirmed) {
+      if (sessionStorage.getItem(pointer) === slot) sessionStorage.removeItem(pointer);
+      if (confirmed) {
+        void access("readwrite", (store) => store.delete(slot)).catch(() => {
+          console.warn("확인된 전송 기록을 정리하지 못했어요.");
+        });
+      }
     },
   };
 }

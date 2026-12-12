@@ -18,6 +18,7 @@ for (const width of [390, 1440]) {
     "estopped",
     "signed-out",
     "offline",
+    "cloned-tab",
   ]) {
     test(`room ${mode} at ${width}px delivers each owner request once`, async ({ page }, info) => {
       let marker = "";
@@ -92,6 +93,44 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
         });
         await page.setViewportSize({ width, height: 900 });
         await page.goto(server.launchUrl);
+        if (mode === "cloned-tab") {
+          await page.goto(`${server.url}/bots?room=check-send`);
+          const input = page.getByTestId("room-composer-input");
+          await input.fill("첫 번째 탭");
+          const popup = page.waitForEvent("popup");
+          await page.evaluate(() => {
+            window.open(location.href, "_blank");
+          });
+          const other = await popup;
+          const otherInput = other.getByTestId("room-composer-input");
+          await otherInput.fill("두 번째 탭");
+          const routePath = `**/${room}/messages`;
+          let first = "";
+          await page.route(routePath, (route) => {
+            first = route.request().postData() ?? "";
+            return route.abort("failed");
+          });
+          await input.press("Enter");
+          const retry = page.getByRole("button", { name: "같은 요청 다시 보내기" });
+          await expect(retry).toBeEnabled();
+          expect(first).not.toBe("");
+          await otherInput.press("Enter");
+          await expect.poll(() => existsSync(marker)).toBe(true);
+          writeFileSync(`${marker}.release`, "ok");
+          await expect.poll(async () => (await api(room)).state).toBe("COMPLETED");
+          await expect(otherInput).toHaveValue("");
+          await other.close();
+          await page.unroute(routePath);
+          await page.reload();
+          await expect(input).toHaveValue("첫 번째 탭");
+          const retried = page.waitForRequest(
+            (req) => req.method() === "POST" && req.url().endsWith(`/${room}/messages`),
+          );
+          await retry.click();
+          expect((await retried).postData()).toBe(first);
+          await expect.poll(() => readFileSync(marker, "utf8")).toBe("AB");
+          return;
+        }
         if (mode === "signed-out" || mode === "offline") {
           await page.goto(`${server.url}/bots?room=check-send`);
           const input = page.getByTestId("room-composer-input");
