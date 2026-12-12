@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::{Host, Url};
 
-use super::policy::BrowserTool;
 use super::redaction::scan_html_input_signals;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,11 +286,7 @@ pub fn is_terminal_run_state(run_state: &str) -> bool {
 pub fn guard_browser_interaction(
     run_state: &str,
     active_wall: Option<&WallDetection>,
-    tool: BrowserTool,
 ) -> Result<(), WallGuardError> {
-    if tool == BrowserTool::BrowserClose {
-        return Ok(());
-    }
     let state = run_state.trim();
     if state == "WAITING_HUMAN_WALL" || active_wall.is_some() {
         let (kind, signal) = active_wall.map_or_else(

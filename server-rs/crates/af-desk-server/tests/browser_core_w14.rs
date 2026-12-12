@@ -392,60 +392,21 @@ fn wall_detector_and_waiting_human_wall_guard_block_interactions_until_terminal_
         .is_none()
     );
 
+    assert!(guard_browser_interaction("RUNNING", None).is_ok());
     assert!(matches!(
-        guard_browser_interaction(
-            "WAITING_HUMAN_WALL",
-            Some(&captcha),
-            BrowserTool::BrowserClick
-        ),
+        guard_browser_interaction("RUNNING", Some(&captcha)),
         Err(WallGuardError::BlockedByHumanWall { .. })
     ));
-    assert!(matches!(
-        guard_browser_interaction(
-            "WAITING_HUMAN_WALL",
-            Some(&captcha),
-            BrowserTool::BrowserType
-        ),
-        Err(WallGuardError::BlockedByHumanWall { .. })
-    ));
-    assert!(
-        guard_browser_interaction(
-            "WAITING_HUMAN_WALL",
-            Some(&captcha),
-            BrowserTool::BrowserClose
-        )
-        .is_ok()
-    );
-    assert!(matches!(
-        guard_browser_interaction("RUNNING", Some(&captcha), BrowserTool::BrowserClick),
-        Err(WallGuardError::BlockedByHumanWall { .. })
-    ));
-    assert!(guard_browser_interaction("RUNNING", None, BrowserTool::BrowserClick).is_ok());
-    for tool in [
-        BrowserTool::BrowserOpen,
-        BrowserTool::BrowserClick,
-        BrowserTool::BrowserType,
-        BrowserTool::BrowserScreenshot,
-        BrowserTool::BrowserSnapshot,
-        BrowserTool::BrowserExtract,
+    for state in [
+        "WAITING_HUMAN_WALL",
+        "WAITING_APPROVAL",
+        "WAITING_DELEGATION",
+        "NEEDS_YOU",
     ] {
-        assert!(guard_browser_interaction("RUNNING", None, tool).is_ok());
-        assert!(guard_browser_interaction("RUNNING", Some(&captcha), tool).is_err());
-        for state in [
-            "WAITING_HUMAN_WALL",
-            "WAITING_APPROVAL",
-            "WAITING_DELEGATION",
-            "DONE",
-            "CANCELLED",
-            "FAILED",
-            "ESTOPPED",
-            "QUIET_SKIP",
-        ] {
-            assert!(
-                guard_browser_interaction(state, None, tool).is_err(),
-                "{state}: {tool:?}"
-            );
-        }
+        assert!(matches!(
+            guard_browser_interaction(state, None),
+            Err(WallGuardError::BlockedByHumanWall { .. })
+        ));
     }
 
     let finish = resolve_human_wall("WAITING_HUMAN_WALL", WallResolveAction::Finish)
@@ -463,14 +424,19 @@ fn wall_detector_and_waiting_human_wall_guard_block_interactions_until_terminal_
         Err(WallGuardError::NotWaitingHumanWall { .. })
     ));
     assert!(WallResolveAction::parse("resume").is_err());
-    assert!(matches!(
-        guard_browser_interaction("DONE", None, BrowserTool::BrowserClick),
-        Err(WallGuardError::RunAlreadyTerminal { .. })
-    ));
-    assert!(matches!(
-        guard_browser_interaction("QUIET_SKIP", None, BrowserTool::BrowserClick),
-        Err(WallGuardError::RunAlreadyTerminal { .. })
-    ));
+    for state in [
+        "DONE",
+        "CANCELLED",
+        "FAILED",
+        "ABORTED",
+        "ESTOPPED",
+        "QUIET_SKIP",
+    ] {
+        assert!(matches!(
+            guard_browser_interaction(state, None),
+            Err(WallGuardError::RunAlreadyTerminal { .. })
+        ));
+    }
 
     let unquoted_pw = WallDetector::detect(&WallDetectionInput {
         url: "https://app.example.com/gate",

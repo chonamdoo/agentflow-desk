@@ -333,7 +333,7 @@ async fn handle_action(
 
     let current_wall = guard.as_ref().and_then(|s| s.active_wall.as_ref());
     let effective_state = run_state.as_deref().unwrap_or("RUNNING");
-    if let Err(err) = guard_browser_interaction(effective_state, current_wall, decision.tool) {
+    if let Err(err) = guard_browser_interaction(effective_state, current_wall) {
         return ctx.err(
             StatusCode::CONFLICT,
             "blocked_by_human_wall",
