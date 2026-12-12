@@ -441,6 +441,31 @@ async fn backup_restore_persists_lists_validates_and_sanitizes_per_contract() {
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{remote_err}");
 
+    for (route, request) in [
+        (
+            "/api/bots/backups/restore",
+            json!({ "fileName": file_name, "botId": bot_id }),
+        ),
+        (
+            "/api/bots/backups/restore",
+            json!({ "backupId": "absent", "scope": { "botId": bot_id } }),
+        ),
+        (
+            "/api/bots/backups/restore?botId=backup-alpha",
+            json!({ "fileName": file_name }),
+        ),
+    ] {
+        let (st, rejected) = req_json(h2.port(), "POST", route, Some(request)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{rejected}");
+        assert_eq!(rejected["error"]["code"], "invalid_restore_request");
+    }
+    let (st, retained) = req_json(h2.port(), "GET", &format!("/api/bots/{bot2_id}"), None).await;
+    assert_eq!(st, StatusCode::OK, "{retained}");
+    assert_eq!(retained["bot"]["botId"], bot2_id);
+    let (st, original) = req_json(h2.port(), "GET", &format!("/api/bots/{bot_id}"), None).await;
+    assert_eq!(st, StatusCode::OK, "{original}");
+    assert_eq!(original["bot"]["policyEpoch"], 7);
+
     let (st, restored) = req_json(
         h2.port(),
         "POST",
