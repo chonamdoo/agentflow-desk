@@ -226,7 +226,7 @@ pub fn spawn_room_run(runtime: RoomRunnerRuntime, req: RoomRunRequest) {
         if cancel_rx.try_recv().is_ok() {
             return;
         }
-        execute_room_chain(&runtime, &req, &exec_run_id, &mut cancel_rx, &activity_tx).await;
+        execute_room_chain(&runtime, req, &exec_run_id, &mut cancel_rx, &activity_tx).await;
     });
 }
 
@@ -3105,7 +3105,7 @@ async fn run_room_deep_drill_entry_pass1(
 
 async fn execute_room_chain(
     runtime: &RoomRunnerRuntime,
-    req: &RoomRunRequest,
+    mut req: RoomRunRequest,
     run_id: &str,
     cancel_rx: &mut oneshot::Receiver<()>,
     activity_tx: &tokio::sync::watch::Sender<u64>,
@@ -3211,7 +3211,7 @@ async fn execute_room_chain(
                 };
                 (false, Some(subset), first_bot, cleaned_task)
             } else {
-                let Some(first_bot) = pick_initial_bot(&initial_snapshot, &active_members, req)
+                let Some(first_bot) = pick_initial_bot(&initial_snapshot, &active_members, &req)
                 else {
                     return;
                 };
@@ -3486,6 +3486,32 @@ async fn execute_room_chain(
             )
             .await;
             return;
+        }
+
+        if turns_executed == 0 && trigger_message_id != req.trigger_message_id {
+            let rid = req.room_id.clone();
+            let data_dir = runtime.data_dir.clone();
+            let message_id = trigger_message_id.clone();
+            let files = run_db(&runtime.db, move |db| {
+                let id =
+                    message_id.ok_or_else(|| std::io::Error::other("missing follow-up message"))?;
+                crate::chat_attachments::load_room_turn_attachments(db, &data_dir, &rid, &id)
+            })
+            .await;
+            let Ok(files) = files else {
+                halt_room_with_guard(
+                    runtime,
+                    &req.room_id,
+                    json!({
+                        "reason": "room_attachment_unavailable",
+                        "expectedChainId": expected_chain_id,
+                        "turnSeq": snapshot.turn_seq,
+                    }),
+                )
+                .await;
+                return;
+            };
+            req.attachments = files;
         }
 
         let pre_turn_max_seq = snapshot

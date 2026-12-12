@@ -344,6 +344,17 @@ async fn handle_room_queue(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            if [body.get("attachments"), body.pointer("/input/attachments")]
+                .into_iter()
+                .flatten()
+                .any(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+            {
+                return Some(ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "파일은 messages에서 sendMode=queue로 보내세요.",
+                ));
+            }
             let rid = room_id.to_string();
             let queue_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {

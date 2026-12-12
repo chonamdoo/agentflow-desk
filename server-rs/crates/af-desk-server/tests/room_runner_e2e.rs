@@ -342,6 +342,23 @@ case "$prompt" in
         fi
         exit 0
         ;;
+    *"QUEUE_FILES_GATE"*)
+        printf '%s\n' "$prompt" | while IFS= read -r line; do
+            case "$line" in
+                *" bytes): "*) /bin/cat "${line#* bytes): }" >> "$root/call-$count.bytes" ;;
+            esac
+        done
+        if [ "$count" = 1 ]; then
+            : > "$root/queue.ready"
+            while [ ! -e "$root/queue.release" ]; do /bin/sleep 0.02; done
+        fi
+        if [ "$provider" = "codex" ]; then
+            printf '%s\n' '{"thread_id":"file-a","last_agent_message":"A_DONE"}'
+        else
+            printf '%s\n' "{\"session_id\":\"file-$count\",\"result\":\"B_DONE\"}"
+        fi
+        exit 0
+        ;;
     *"SLOW_TURN"*)
         printf '%s\n' "$$" > "$root/slow.pid"
         while true; do /bin/sleep 0.05; done
@@ -684,6 +701,99 @@ async fn two_bot_sequential_relay_shared_history_wire_schema_and_ws_events() {
             || chain_summary.contains("CLAUDE_REVIEW_V2")
     );
 
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn room_queue_delivers_only_each_messages_own_files() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (status, room) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms",
+            json!({
+                "roomId":"files", "memberBotIds":["bot-a","bot-b"]
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{room}");
+    let url = "/api/rooms/files/messages";
+    let file = |data: &str| json!({"name":"same.txt","mimeType":"text/plain","dataBase64":data});
+    let (status, first) = fixture
+        .request(
+            Method::POST,
+            url,
+            json!({
+                "content":"QUEUE_FILES_GATE first","replyTarget":{"mode":"bot","botId":"bot-a"},
+                "attachments":[file("Zmlyc3Q=")]
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    tokio::time::timeout(TIMEOUT, async {
+        while !fixture.root.join("queue.ready").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("A started");
+    for (name, attachments) in [
+        ("delete", json!([file("ZGVsZXRl")])),
+        ("second", json!([file("c2Vjb25k")])),
+        ("empty", json!([])),
+        ("fourth", json!([file("Zm91cg=="), file("Zml2ZQ==")])),
+    ] {
+        let (status, sent) = fixture
+            .request(
+                Method::POST,
+                url,
+                json!({
+                    "content":format!("QUEUE_FILES_GATE {name}"), "sendMode":"queue",
+                    "replyTarget":{"mode":"bot","botId":"bot-b"}, "attachments":attachments
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{sent}");
+        assert_eq!(sent["queued"], true);
+        if name == "delete" {
+            let id = sent["queueItem"]["queueId"].as_str().unwrap();
+            let (status, deleted) = fixture
+                .request(
+                    Method::DELETE,
+                    &format!("/api/rooms/files/queue/{id}"),
+                    Value::Null,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{deleted}");
+            assert!(
+                fixture
+                    .open_db()
+                    .room_message_attachment_ids("files", id)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+    fs::write(fixture.root.join("queue.release"), "").unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        while fixture.call_count() < 4 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("queue drained");
+    let room = fixture.wait_for_room_state("files", "COMPLETED").await;
+    assert_eq!(room["queuedCount"], 0);
+    assert_eq!(fixture.call_count(), 4);
+    assert_eq!(fixture.invocation(1, "provider"), "codex");
+    assert_eq!(fixture.invocation(1, "bytes"), "first");
+    for i in 2..=4 {
+        assert_eq!(fixture.invocation(i, "provider"), "claude");
+    }
+    assert_eq!(fixture.invocation(2, "bytes"), "second");
+    assert!(!fixture.invocation(3, "prompt").contains("[Attached files]"));
+    assert_eq!(fixture.invocation(4, "bytes"), "fourfive");
     fixture.finish().await;
 }
 
