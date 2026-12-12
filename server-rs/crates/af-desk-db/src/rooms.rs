@@ -893,7 +893,7 @@ fn emit_room_completed_event_tx(
     Ok(())
 }
 
-fn verify_turn_seq_cas(body: &Value, current_turn_seq: i64) -> Result<(), DbError> {
+pub(crate) fn verify_turn_seq_cas(body: &Value, current_turn_seq: i64) -> Result<(), DbError> {
     let Some(supplied_val) = body.get("turnSeq").or_else(|| body.get("expectedTurnSeq")) else {
         return Ok(());
     };
@@ -3157,6 +3157,7 @@ impl DeskDb {
                 let was_awaiting_owner = room.state == "AWAITING_OWNER";
                 let in_flight = matches!(room.state.as_str(), "TURN_ACTIVE" | "ROUTING");
                 if origin_class == "owner" && send_mode == RoomSendMode::Queue && in_flight {
+                    verify_turn_seq_cas(body, room.turn_seq)?;
                     let content = raw_content.as_deref().ok_or_else(|| DbError::InvalidInput {
                         code: "invalid_request",
                         message: "content is required".to_string(),
