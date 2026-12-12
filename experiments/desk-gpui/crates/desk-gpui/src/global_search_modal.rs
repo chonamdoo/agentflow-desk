@@ -274,6 +274,8 @@ struct Directory {
     scroll: UniformListScrollHandle,
     previous_query: ComposerBuffer,
     pick: Option<DirectoryPick>,
+    load: Option<Task<()>>,
+    load_error: Option<&'static str>,
 }
 
 impl Directory {
@@ -359,8 +361,42 @@ impl GlobalSearchModal {
             scroll: UniformListScrollHandle::new(),
             previous_query: std::mem::replace(&mut self.query_buffer, ComposerBuffer::new()),
             pick,
+            load: None,
+            load_error: None,
         });
         cx.notify();
+    }
+
+    pub(crate) fn load_directory(
+        &mut self,
+        load: impl Future<Output = Result<Vec<DirectoryEntry>, &'static str>> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(directory) = &mut self.directory else {
+            return;
+        };
+        directory.load = Some(cx.spawn(async move |this, cx| {
+            let result = load.await;
+            let _ = this.update(cx, |modal, cx| {
+                let Some(directory) = &mut modal.directory else {
+                    return;
+                };
+                directory.load = None;
+                match result {
+                    Ok(entries) => {
+                        directory.entries = entries;
+                        modal.refilter_directory();
+                    }
+                    Err(error) => directory.load_error = Some(error),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn directory_count(&self) -> Option<usize> {
+        self.directory.as_ref().map(|d| d.matches.len())
     }
 
     fn leave_directory(&mut self) -> Option<Directory> {
@@ -432,12 +468,10 @@ impl GlobalSearchModal {
         }
     }
 
-    pub(crate) fn project_sessions(&self, project_id: &str, archived: bool) -> Vec<DirectoryEntry> {
+    pub(crate) fn project_pm_sessions(&self, project_id: &str) -> Vec<DirectoryEntry> {
         let mut entries: Vec<_> = self.sessions.values()
             .filter(|s| {
-                s.archived == archived
-                    && (archived || s.role == "pm")
-                    && s.project_id.as_deref() == Some(project_id)
+                !s.archived && s.role == "pm" && s.project_id.as_deref() == Some(project_id)
             })
             .map(|s| DirectoryEntry {
                 id: s.id.clone(),
@@ -812,14 +846,27 @@ impl GlobalSearchModal {
             .py(px(space::S2U))
             .text_size(px(type_scale::XS2))
             .text_color(rgb(palette.fg2))
-            .child(format!("{} · {count}개", directory.title));
+            .child(if directory.load.is_some() || directory.load_error.is_some() {
+                directory.title.to_string()
+            } else {
+                format!("{} · {count}개", directory.title)
+            });
         let body = div().flex_1().min_h_0().w_full().overflow_hidden();
         let body = if count == 0 {
+            let message = if directory.load.is_some() {
+                "보관한 대화를 불러오는 중입니다."
+            } else if let Some(error) = directory.load_error {
+                error
+            } else if directory.entries.is_empty() {
+                "표시할 항목이 없습니다."
+            } else {
+                "일치하는 항목이 없어요. 다른 이름이나 이름의 일부를 입력하세요."
+            };
             body.flex()
                 .items_center()
                 .justify_center()
                 .text_color(rgb(palette.fg2))
-                .child("일치하는 항목이 없어요. 다른 이름이나 이름의 일부를 입력하세요.")
+                .child(message)
         } else {
             body.child(
                 uniform_list(

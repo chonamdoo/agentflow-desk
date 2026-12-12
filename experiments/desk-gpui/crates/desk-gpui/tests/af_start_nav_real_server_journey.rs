@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
     AfStartRefusalDiagnostic, AfStartRunOutcome, AfStartRunRequest, DeskClient, DeskConfig,
-    HostMode,
+    HostMode, StartSessionOutcome, StartSessionRequest,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, Bounds, Keystroke, WindowBounds, WindowOptions,
@@ -418,6 +418,123 @@ async fn prepare_factory_throttle(client: &DeskClient, data_dir: &Path) {
         .expect("unknown cost pass");
 }
 
+async fn create_project_chat(client: &DeskClient, title: String) -> String {
+    let outcome = client
+        .start_session(&StartSessionRequest {
+            project_id: Some("proj-nav-1".into()),
+            provider: Some("claude".into()),
+            title: Some(title),
+            create_worktree: Some(false),
+            ..Default::default()
+        })
+        .await
+        .expect("create project chat without a turn");
+    let StartSessionOutcome::Started { session_id, .. } = outcome else {
+        panic!("project chat was not created: {outcome:?}");
+    };
+    session_id
+}
+
+async fn seed_project_archive(client: &DeskClient) -> String {
+    let first = create_project_chat(client, "한글로 길게 기록한 프로젝트 결정 사항 ".repeat(4)).await;
+    client.archive_session(&first, false).await.unwrap();
+    for i in 1..=100 {
+        let sid = create_project_chat(client, format!("최근 대화 {i}")).await;
+        client.archive_session(&sid, false).await.unwrap();
+    }
+    let snapshot = client.get_snapshot().await.unwrap();
+    assert!(!snapshot.sessions.iter().any(|s| s.id == first));
+    first
+}
+
+async fn verify_project_archive(
+    cx: &mut gpui::AsyncApp,
+    app: &gpui::Entity<DeskApp>,
+    win: AnyWindowHandle,
+    runtime: &tokio::runtime::Runtime,
+    client: &DeskClient,
+    first: &str,
+) {
+    win.update(cx, |_, window, cx| {
+        window.draw(cx).clear();
+        app.read(cx).project_archive_focus.focus(window);
+    })
+    .unwrap();
+    let key = |cx: &mut gpui::AsyncApp, name: &str| {
+        win.update(cx, |_, window, cx| {
+            window.draw(cx).clear();
+            window.dispatch_keystroke(Keystroke::parse(name).unwrap(), cx);
+        })
+        .unwrap();
+    };
+    key(cx, "enter");
+    wait_for_ui(cx, "all three project archive pages", |cx| {
+        app.read_with(cx, |app, cx| {
+            app.show_global_search_modal
+                && app.global_search_modal.read(cx).directory_count() == Some(101)
+        })
+        .unwrap()
+    })
+    .await;
+    key(cx, "end");
+    key(cx, "escape");
+    wait_for_ui(cx, "archive closed without selecting", |cx| {
+        app.read_with(cx, |app, _| !app.show_global_search_modal).unwrap()
+    })
+    .await;
+    win.update(cx, |_, window, cx| {
+        window.draw(cx).clear();
+        let app = app.read(cx);
+        assert!(app.project_archive_focus.is_focused(window));
+        assert_ne!(app.active_session_id.as_deref(), Some(first));
+    })
+    .unwrap();
+    key(cx, "space");
+    wait_for_ui(cx, "reopened project archive", |cx| {
+        app.read_with(cx, |app, cx| {
+            app.global_search_modal.read(cx).directory_count() == Some(101)
+        })
+        .unwrap()
+    })
+    .await;
+    key(cx, "end");
+    key(cx, "enter");
+    wait_for_ui(cx, "oldest archived chat loaded from the server", |cx| {
+        app.read_with(cx, |app, cx| {
+            let pane = app.thread_pane.read(cx);
+            !app.show_global_search_modal
+                && app.project_tab == ProjectTab::Chat
+                && app.active_session_id.as_deref() == Some(first)
+                && pane.displayed_session_id.as_deref() == Some(first)
+                && pane.session_title.contains("프로젝트 결정 사항")
+                && pane.is_session_archived()
+                && !pane.can_send()
+        })
+        .unwrap()
+    })
+    .await;
+    let fresh = runtime.block_on(create_project_chat(client, "현재 대화".into()));
+    wait_for_ui(cx, "live project chat after archive selection", |cx| {
+        app.read_with(cx, |app, cx| {
+            app.task_pane.read(cx).sessions.iter().any(|s| s.id == fresh)
+        })
+        .unwrap()
+    })
+    .await;
+    win.update(cx, |_, window, cx| {
+        window.draw(cx).clear();
+        let app = app.read(cx);
+        assert_eq!(app.active_session_id.as_deref(), Some(first));
+        let pane = app.thread_pane.read(cx);
+        assert_eq!(pane.displayed_session_id.as_deref(), Some(first));
+        assert!(!pane.can_send());
+    })
+    .unwrap();
+    let saved = runtime.block_on(client.get_session_snapshot(first, None)).unwrap();
+    assert!(saved.session.archived_at.is_some());
+    assert!(saved.turns.is_empty());
+}
+
 async fn wait_for_ui(
     cx: &mut gpui::AsyncApp,
     description: &str,
@@ -677,6 +794,7 @@ pub fn run() {
         .block_on(client.refresh_provider_models("claude"))
         .expect("discover Claude models");
     runtime.block_on(prepare_factory_throttle(&client, &data_dir));
+    let oldest_archive = runtime.block_on(seed_project_archive(&client));
     backend.connect_client(client.clone());
     let bench = Arc::new(Mutex::new(BenchTracker::start_from(
         Instant::now(),
@@ -1040,6 +1158,7 @@ pub fn run() {
                     .expect("verify Escape preserves prior Qa tab");
 
                 verify_start_modes(cx, &app_entity, &ui_tx_flow, any_win, &probe, &click_probe, &marker_path).await;
+                verify_project_archive(cx, &app_entity, any_win, &runtime, &client, &oldest_archive).await;
                 verify_factory_readouts(cx, runtime, client, bounds).await;
                 backend.shutdown();
                 if let Ok(mut guard) = server_guard_exit.lock() {

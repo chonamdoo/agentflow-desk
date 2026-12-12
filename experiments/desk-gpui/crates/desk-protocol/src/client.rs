@@ -1319,6 +1319,22 @@ impl DeskClient {
         decode_json_response(response).await
     }
 
+    pub async fn archived_sessions_page(
+        &self,
+        project_id: &str,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Session>, Option<String>), DeskError> {
+        let project_id = validate_orchestration_project_id(project_id)?;
+        let mut url = self.config.http_url("api/projects")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .extend([project_id, "sessions", "archived"]);
+        if let Some(cursor) = cursor {
+            url.query_pairs_mut().append_pair("cursor", cursor);
+        }
+        parse_archived_sessions_page(self.get_url_json(url).await?, project_id)
+    }
+
     /// Calls `POST /api/sessions/:id/archive` to archive a session and optionally force-remove its worktree.
     pub async fn archive_session(
         &self,
@@ -1854,6 +1870,28 @@ async fn response_bytes(response: reqwest::Response) -> Result<impl AsRef<[u8]>,
         });
     }
     Ok(bytes)
+}
+
+fn parse_archived_sessions_page(
+    mut page: serde_json::Value,
+    project_id: &str,
+) -> Result<(Vec<Session>, Option<String>), DeskError> {
+    let rows = page
+        .get_mut("sessions")
+        .ok_or_else(|| DeskError::Protocol("missing project archive sessions".into()))?;
+    let sessions: Vec<Session> = serde_json::from_value(rows.take())?;
+    if sessions.iter().any(|session| {
+        session.project_id.as_deref() != Some(project_id)
+            || session.archived_at.as_deref().is_none_or(str::is_empty)
+    }) {
+        return Err(DeskError::Protocol("invalid project archive entry".into()));
+    }
+    let cursor = match page.get_mut("nextCursor").map(serde_json::Value::take) {
+        Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(cursor)) if !cursor.is_empty() => Some(cursor),
+        _ => return Err(DeskError::Protocol("invalid project archive cursor".into())),
+    };
+    Ok((sessions, cursor))
 }
 
 fn parse_work_items_response(
@@ -2629,6 +2667,24 @@ mod tests {
 
         let calls = fs::read_to_string(&calls_log).expect("read af calls");
         assert!(calls.contains("retro --json"));
+    }
+
+    #[test]
+    fn archive_pages_keep_old_sessions_and_require_project_scope_and_cursor() {
+        let mut page = json!({
+            "sessions": [{
+                "id": "old", "projectId": "p", "role": "pm", "status": "archived",
+                "archivedAt": "2026-12-04T00:00:00Z", "title": "오래된 대화"
+            }],
+            "nextCursor": "2026-12-04T00:00:00+00:00|old"
+        });
+        let (sessions, cursor) = parse_archived_sessions_page(page.clone(), "p").unwrap();
+        assert_eq!(sessions[0].id, "old");
+        assert_eq!(cursor.as_deref(), Some("2026-12-04T00:00:00+00:00|old"));
+        assert!(parse_archived_sessions_page(page.clone(), "other").is_err());
+        page["sessions"][0]["archivedAt"] = json!(null);
+        assert!(parse_archived_sessions_page(page, "p").is_err());
+        assert!(parse_archived_sessions_page(json!({"sessions": []}), "p").is_err());
     }
 
     #[tokio::test]

@@ -402,6 +402,55 @@ fn reconcile_home_recipient(
     }
 }
 
+async fn project_archive_entries(
+    backend: Arc<BackendController>,
+    project_id: String,
+    generation: u64,
+) -> Result<Vec<DirectoryEntry>, &'static str> {
+    let client = backend
+        .current_desk_client()
+        .ok_or("Desk 서버에 연결한 뒤 보관함을 다시 여세요.")?;
+    let mut entries = Vec::new();
+    let mut cursors = HashSet::new();
+    let mut cursor = None;
+    loop {
+        if backend.connection_generation() != generation {
+            return Err("연결이 변경됐습니다. 보관함을 다시 여세요.");
+        }
+        let page_client = client.clone();
+        let pid = project_id.clone();
+        let page = backend.runtime.spawn(async move {
+            page_client.archived_sessions_page(&pid, cursor.as_deref()).await
+        });
+        let (sessions, next) = page
+            .await
+            .map_err(|_| "보관함 조회가 중단됐습니다. 보관함을 다시 여세요.")?
+            .map_err(|_| "보관한 대화를 불러오지 못했습니다. 연결을 확인하고 보관함을 다시 여세요.")?;
+        if backend.connection_generation() != generation {
+            return Err("연결이 변경됐습니다. 보관함을 다시 여세요.");
+        }
+        entries.extend(sessions.into_iter().map(|session| {
+            let title = session.title.filter(|t| !t.trim().is_empty()).unwrap_or(session.purpose);
+            DirectoryEntry {
+                id: session.id,
+                title: if title.trim().is_empty() {
+                    "대화 세션".into()
+                } else {
+                    normalize_session_title(&title)
+                },
+                detail: format!("{} · {}", session.provider, session.archived_at.unwrap_or_default()),
+            }
+        }));
+        let Some(next) = next else {
+            return Ok(entries);
+        };
+        if !cursors.insert(next.clone()) {
+            return Err("보관함의 다음 페이지를 확인하지 못했습니다. 보관함을 다시 여세요.");
+        }
+        cursor = Some(next);
+    }
+}
+
 fn project_directory(
     projects: &[desk_protocol::Project],
     picker: ProjectPicker,
@@ -2222,6 +2271,7 @@ pub struct DeskApp {
     settings_navigation_scroll: ScrollHandle,
     project_overview: Option<(String, ProjectDetail)>,
     project_overview_scroll: ScrollHandle,
+    project_archive_focus: FocusHandle,
     settings_focus: FocusHandle,
     pending_settings_focus: bool,
     automations_pane: Entity<AutomationsPane>,
@@ -4968,6 +5018,7 @@ impl DeskApp {
             settings_navigation_scroll: ScrollHandle::new(),
             project_overview: None,
             project_overview_scroll: ScrollHandle::new(),
+            project_archive_focus: cx.focus_handle(),
             settings_focus: cx.focus_handle(),
             pending_settings_focus: false,
             automations_pane,
@@ -6314,7 +6365,7 @@ impl DeskApp {
         entries: Vec<DirectoryEntry>,
         pick: impl Fn(&mut Self, &str, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.show_global_search_modal
             || self.show_mobile_pairing_modal
             || self.show_connect_wizard
@@ -6329,7 +6380,7 @@ impl DeskApp {
             || self.show_mcp_install_modal
             || self.pending_delete_confirm.is_some()
         {
-            return;
+            return false;
         }
         let host = cx.weak_entity();
         let generation = self.backend.connection_generation();
@@ -6351,6 +6402,7 @@ impl DeskApp {
         self.show_global_search_modal = true;
         self.pending_global_search_focus = true;
         cx.notify();
+        true
     }
 
     fn pick_project(&mut self, picker: ProjectPicker, cx: &mut Context<Self>) {
@@ -6608,7 +6660,10 @@ impl DeskApp {
                 .reset_for_connection_epoch(generation);
             self.host_status_revision_guard
                 .reset_for_connection_epoch(generation);
-            self.thread_pane.update(cx, |pane, _| pane.suspend_send());
+            self.thread_pane.update(cx, |pane, _| {
+                pane.archive_project_id = None;
+                pane.suspend_send();
+            });
             self.thread_gen.fetch_add(1, Ordering::Relaxed);
             self.settings_document_connection
                 .store(u64::MAX, Ordering::Release);
@@ -7662,66 +7717,7 @@ impl DeskApp {
                 self.home_project_request_state.dismiss();
                 cx.notify();
             }
-            BackendMsg::SelectSession(sid) => {
-                self.project_overview = None;
-                self.new_task_draft_mode = false;
-                *self.draft_project_slot.lock().expect("draft_project") = None;
-                *self.draft_model_slot.lock().expect("draft_model") = None;
-                let changed = self.active_session_id.as_deref() != Some(sid.as_str());
-                self.active_session_id = Some(sid.clone());
-                *session_slot.lock().expect("sid") = Some(sid.clone());
-                if changed {
-                    self.load_session_surfaces(&sid, cx);
-                } else {
-                    let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                    self.backend.request_thread(sid.clone(), t_gen);
-                }
-                if self.orchestrator_session_id.as_deref() == Some(sid.as_str()) {
-                    self.center_mode = CenterMode::Home;
-                    self.last_workspace_mode = CenterMode::Home;
-                } else if let Some(proj_id) = self
-                    .task_pane
-                    .read(cx)
-                    .sessions
-                    .iter()
-                    .find(|s| s.id == sid)
-                    .and_then(|s| s.project_id.clone())
-                {
-                    self.active_project_id = Some(proj_id.clone());
-                    self.sync_self_improvement_project_scope();
-                    self.center_mode = CenterMode::Project;
-                    self.last_workspace_mode = CenterMode::Project;
-                    self.project_tab = ProjectTab::Chat;
-                    self.task_pane.update(cx, |pane, _| {
-                        pane.collapsed_projects.remove(&proj_id);
-                    });
-                } else if matches!(
-                    self.center_mode,
-                    CenterMode::Setup
-                        | CenterMode::WorkspaceEmpty
-                        | CenterMode::Confirm
-                        | CenterMode::Bots
-                        | CenterMode::Connections
-                        | CenterMode::AgentConfig
-                        | CenterMode::Schedule
-                        | CenterMode::HealthStudio
-                        | CenterMode::Reports
-                        | CenterMode::Settings
-                ) {
-                    self.center_mode = CenterMode::Home;
-                    self.last_workspace_mode = CenterMode::Home;
-                }
-                self.sync_sidebar_projects(cx);
-                self.sync_thread_pending_approvals(cx);
-                self.sync_sidebar_selection(cx);
-                self.sync_thread_model_picker(cx);
-                self.backend
-                    .refresh_mcp_preview(self.active_project_id.clone(), None);
-                self.sync_thread_resumable_session(cx);
-                self.sync_thread_side_chat_context(cx);
-                self.refresh_thread_slash_commands(cx);
-                cx.notify();
-            }
+            BackendMsg::SelectSession(sid) => self.select_session(sid, cx),
             BackendMsg::SelectProject(project_id) => {
                 self.project_overview = None;
                 let pending_task = self
@@ -12864,6 +12860,11 @@ impl DeskApp {
 
         if let Some(active_sid) = self.active_session_id.clone()
             && !sessions.iter().any(|s| s.id == active_sid)
+            && !self.thread_pane.read(cx).archive_project_id.as_deref().is_some_and(|pid| {
+                self.active_project_id.as_deref() == Some(pid)
+                    && self.has_project(pid)
+                    && self.thread_pane.read(cx).session_id.as_ref() == Some(&active_sid)
+            })
         {
             let next_sid = if self.center_mode == CenterMode::Home {
                 self.orchestrator_session_id.clone()
@@ -14667,24 +14668,116 @@ impl DeskApp {
         )
     }
 
+    fn select_session(&mut self, sid: String, cx: &mut Context<Self>) {
+        self.project_overview = None;
+        self.new_task_draft_mode = false;
+        *self.draft_project_slot.lock().expect("draft_project") = None;
+        *self.draft_model_slot.lock().expect("draft_model") = None;
+        let changed = self.active_session_id.as_deref() != Some(sid.as_str());
+        self.active_session_id = Some(sid.clone());
+        *self.session_slot.lock().expect("sid") = Some(sid.clone());
+        if changed {
+            self.load_session_surfaces(&sid, cx);
+        } else {
+            let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            self.backend.request_thread(sid.clone(), t_gen);
+        }
+        if self.orchestrator_session_id.as_deref() == Some(sid.as_str()) {
+            self.center_mode = CenterMode::Home;
+            self.last_workspace_mode = CenterMode::Home;
+        } else if let Some(proj_id) = self
+            .task_pane
+            .read(cx)
+            .sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .and_then(|s| s.project_id.clone())
+        {
+            self.active_project_id = Some(proj_id.clone());
+            self.sync_self_improvement_project_scope();
+            self.center_mode = CenterMode::Project;
+            self.last_workspace_mode = CenterMode::Project;
+            self.project_tab = ProjectTab::Chat;
+            self.task_pane.update(cx, |pane, _| {
+                pane.collapsed_projects.remove(&proj_id);
+            });
+        } else if matches!(
+            self.center_mode,
+            CenterMode::Setup
+                | CenterMode::WorkspaceEmpty
+                | CenterMode::Confirm
+                | CenterMode::Bots
+                | CenterMode::Connections
+                | CenterMode::AgentConfig
+                | CenterMode::Schedule
+                | CenterMode::HealthStudio
+                | CenterMode::Reports
+                | CenterMode::Settings
+        ) {
+            self.center_mode = CenterMode::Home;
+            self.last_workspace_mode = CenterMode::Home;
+        }
+        self.sync_sidebar_projects(cx);
+        self.sync_thread_pending_approvals(cx);
+        self.sync_sidebar_selection(cx);
+        self.sync_thread_model_picker(cx);
+        self.backend
+            .refresh_mcp_preview(self.active_project_id.clone(), None);
+        self.sync_thread_resumable_session(cx);
+        self.sync_thread_side_chat_context(cx);
+        self.refresh_thread_slash_commands(cx);
+        cx.notify();
+    }
+
     fn open_project_archive(&mut self, cx: &mut Context<Self>) {
         let Some(pid) = self.active_project_id.clone() else {
             return;
         };
-        let entries = self.global_search_modal.read(cx).project_sessions(&pid, true);
-        self.open_directory(
+        let load = project_archive_entries(
+            self.backend.clone(),
+            pid.clone(),
+            self.backend.connection_generation(),
+        );
+        if self.open_directory(
             "보관함 · 읽기 전용 대화",
-            entries,
+            Vec::new(),
             move |this, id, _, cx| {
-                if this.active_project_id.as_ref() == Some(&pid) && this.has_project(&pid) {
+                if this.center_mode == CenterMode::Project
+                    && this.active_project_id.as_ref() == Some(&pid)
+                    && this.has_project(&pid)
+                {
                     this.search_return_focus = None;
                     this.project_tab = ProjectTab::Chat;
-                    let _ = this.backend.ui_tx.try_send(BackendMsg::SelectSession(id.to_owned()));
-                    cx.notify();
+                    this.select_session(id.to_owned(), cx);
+                    this.thread_pane.update(cx, |pane, cx| {
+                        pane.archive_project_id = Some(pid.clone());
+                        pane.session_archived = true;
+                        cx.notify();
+                    });
                 }
             },
             cx,
-        );
+        ) {
+            self.global_search_modal.update(cx, |modal, cx| modal.load_directory(load, cx));
+        }
+    }
+
+    fn render_project_archive_button(
+        &self,
+        id: &'static str,
+        palette: &'static ThemePalette,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        ui_components::render_secondary_button(id, "보관함", palette)
+            .tab_index(0)
+            .focus(|s| s.border_color(palette.active_border()))
+            .on_click(cx.listener(|this, _, _, cx| this.open_project_archive(cx)))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    this.open_project_archive(cx);
+                    cx.stop_propagation();
+                }
+            }))
     }
 
     fn show_project_detail(&mut self, detail: ProjectDetail, cx: &mut Context<Self>) {
@@ -14737,8 +14830,7 @@ impl DeskApp {
                         this.project_tab = ProjectTab::TasksPr;
                         cx.notify();
                     })))
-                    .child(ui_components::render_secondary_button("overview-archive", "보관함", palette)
-                        .on_click(cx.listener(|this, _, _, cx| this.open_project_archive(cx))))
+                    .child(self.render_project_archive_button("overview-archive", palette, cx))
                     .child(ui_components::render_secondary_button("overview-vision", "프로젝트 비전", palette)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.switch_session_submode(CenterMode::FactoryIncidents, window, cx);
@@ -14806,7 +14898,7 @@ impl DeskApp {
                 }
             }
             ProjectDetail::Manager => {
-                let sessions = self.global_search_modal.read(cx).project_sessions(&project.id, false);
+                let sessions = self.global_search_modal.read(cx).project_pm_sessions(&project.id);
                 if sessions.is_empty() {
                     body = body.child("진행 중인 담당 PM 대화가 없습니다.");
                 }
@@ -15466,8 +15558,8 @@ impl DeskApp {
                                 }
                             }))
                     }))
-                    .child(ui_components::render_secondary_button("project-archive", "보관함", palette)
-                        .on_click(cx.listener(|this, _, _, cx| this.open_project_archive(cx))))
+                    .child(self.render_project_archive_button("project-archive", palette, cx)
+                        .track_focus(&self.project_archive_focus))
                     .child(ui_components::render_secondary_button("project-switch", "프로젝트 전환", palette)
                         .on_click(cx.listener(|this, _, _, cx| this.pick_project(ProjectPicker::Switch, cx)))),
             );
