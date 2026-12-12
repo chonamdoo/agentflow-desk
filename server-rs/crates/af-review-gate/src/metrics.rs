@@ -92,6 +92,10 @@ fn default_standard_tier() -> RiskTier {
     RiskTier::Standard
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnitMetricsRecord {
@@ -150,6 +154,14 @@ pub struct UnitMetricsRecord {
     pub findings: Vec<FindingRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_loc: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shadow_observation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome_resolved: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_pair_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub same_provider_duplicate: bool,
 }
 
 pub type MetricUnit = UnitMetricsRecord;
@@ -185,6 +197,10 @@ impl Default for UnitMetricsRecord {
             spot_problem: false,
             findings: Vec::new(),
             diff_loc: None,
+            shadow_observation: false,
+            outcome_resolved: None,
+            reviewer_pair_kind: None,
+            same_provider_duplicate: false,
         }
     }
 }

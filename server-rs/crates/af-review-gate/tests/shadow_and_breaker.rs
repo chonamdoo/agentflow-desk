@@ -22,8 +22,9 @@ use af_review_gate::policy::{DEFAULT_POLICY_REL_PATH, GateMode, GatePolicy, pars
 use af_review_gate::rounds::RoundState;
 use af_review_gate::shadow::{
     SHADOW_LINK_SCHEMA, SHADOW_RECORD_SCHEMA, ShadowEvalRecord, ShadowLinkResult,
-    ShadowRecordResult, breaker_events_from_units, detect_same_provider_duplicate,
-    normalize_provider_name, parse_metric_units_jsonl, parse_shadow_ledger_jsonl,
+    ShadowRecordResult, append_shadow_record, breaker_events_from_units,
+    detect_same_provider_duplicate, normalize_provider_name, parse_metric_units_jsonl,
+    parse_shadow_ledger_jsonl,
 };
 use af_review_gate::submission::{
     ClaimState, CoverageClaim, ReviewSubmission, ReviewerRef, Verdict,
@@ -111,20 +112,28 @@ fn clean_auto_unit_with_loc(id: &str, diff_loc: usize, followup_fix: bool) -> Me
         coverage_terminal: Some(CoverageTerminal::Complete),
         first_pass_approved: true,
         diff_loc: Some(diff_loc),
+        outcome_resolved: Some(true),
         ..UnitMetricsRecord::default()
     }
 }
 
 #[test]
-fn shadow_record_records_eval_without_altering_merge_and_respects_class_b_off() {
+fn shadow_record_pins_base_blob_evaluates_would_be_auto_aligns_loc_and_respects_class_b_off() {
     let repo = new_temp_repo("record");
     let t0 = 1_762_000_000i64;
     let base_sha = commit_file(
         &repo.0,
-        "src/base.rs",
-        "pub fn base() -> i32 { 1 }\n",
-        "chore: base",
+        DEFAULT_POLICY_REL_PATH,
+        r#"{"schema":1,"trusted_requesters":["human:alice"],"mode":"shadow"}"#,
+        "chore: base shadow policy",
         t0,
+    );
+    let docs_sha = commit_file(
+        &repo.0,
+        "docs/readme.md",
+        "# Guide\nline 1\nline 2\n",
+        "docs: guide",
+        t0 + 30,
     );
     let small_sha = commit_file(
         &repo.0,
@@ -145,12 +154,23 @@ fn shadow_record_records_eval_without_altering_merge_and_respects_class_b_off() 
         "feat: large change",
         t0 + 120,
     );
+    let delete_only_sha = commit_file(
+        &repo.0,
+        "src/large.rs",
+        "pub fn f_0() -> usize { 0 }\n",
+        "refactor: trim large file",
+        t0 + 180,
+    );
 
-    let policy_path = repo.0.join("shadow-policy.json");
-    fs::write(&policy_path, r#"{"schema":1,"mode":"shadow"}"#).expect("write policy");
+    fs::write(
+        repo.0.join(DEFAULT_POLICY_REL_PATH),
+        r#"{"schema":1,"mode":"enforce"}"#,
+    )
+    .expect("tamper working tree policy");
+
     let ledger_path = repo.0.join("shadow-ledger.jsonl");
 
-    let out_small = Command::new(bin_path())
+    let out_docs = Command::new(bin_path())
         .args([
             "shadow-record",
             "--repo-root",
@@ -158,13 +178,56 @@ fn shadow_record_records_eval_without_altering_merge_and_respects_class_b_off() 
             "--base",
             &base_sha,
             "--head",
-            &small_sha,
+            &docs_sha,
             "--policy",
-            policy_path.to_str().expect("policy str"),
+            DEFAULT_POLICY_REL_PATH,
+            "--ledger",
+            ledger_path.to_str().expect("ledger str"),
+            "--requested-by",
+            "human:alice",
+            "--reviewers",
+            "claude:opus,codex:gpt",
+        ])
+        .env_remove("AFDESK_B_OFF")
+        .env_remove("AF_B_OFF")
+        .output()
+        .expect("run shadow-record docs");
+    assert!(
+        out_docs.status.success(),
+        "shadow-record docs failed: {}",
+        String::from_utf8_lossy(&out_docs.stderr)
+    );
+    let res_docs: ShadowRecordResult =
+        serde_json::from_slice(&out_docs.stdout).expect("parse docs result");
+    assert_eq!(res_docs.schema, SHADOW_RECORD_SCHEMA);
+    assert!(!res_docs.disabled);
+    assert_eq!(res_docs.mode, Some(GateMode::Shadow));
+    assert!(!res_docs.merge_behavior_altered);
+    let rec_docs = res_docs.record.expect("docs record");
+    assert_eq!(rec_docs.mode, GateMode::Shadow);
+    assert_eq!(rec_docs.tier, RiskTier::Low);
+    assert_eq!(rec_docs.diff_loc, 0);
+    assert_eq!(rec_docs.size_stratum, "small");
+    assert_eq!(rec_docs.eligibility, MergeEligibility::Auto);
+    assert!(rec_docs.would_be_auto);
+    assert!(rec_docs.review_evaluated);
+    assert_eq!(rec_docs.reviewer_pair_kind, "cross_provider");
+    assert!(!rec_docs.same_provider_duplicate);
+    assert_eq!(rec_docs.recorded_at_epoch_sec, t0 + 30);
+
+    let out_small = Command::new(bin_path())
+        .args([
+            "shadow-record",
+            "--repo-root",
+            repo.0.to_str().expect("repo str"),
+            "--base",
+            &docs_sha,
+            "--head",
+            &small_sha,
             "--ledger",
             ledger_path.to_str().expect("ledger str"),
             "--reviewers",
-            "Claude:opus:s1,claude:sonnet:s2",
+            "Claude:opus:s1,anthropic:sonnet:s2",
         ])
         .env_remove("AFDESK_B_OFF")
         .env_remove("AF_B_OFF")
@@ -177,18 +240,19 @@ fn shadow_record_records_eval_without_altering_merge_and_respects_class_b_off() 
     );
     let res_small: ShadowRecordResult =
         serde_json::from_slice(&out_small.stdout).expect("parse shadow-record result");
-    assert_eq!(res_small.schema, SHADOW_RECORD_SCHEMA);
-    assert!(!res_small.disabled);
-    assert_eq!(res_small.mode, Some(GateMode::Shadow));
-    assert!(!res_small.merge_behavior_altered);
     let rec_small = res_small.record.expect("small record");
     assert_eq!(rec_small.tier, RiskTier::Standard);
     assert_eq!(rec_small.size_stratum, "small");
-    assert!(rec_small.diff_loc <= 949);
+    assert_eq!(rec_small.diff_loc, 3);
     assert_eq!(rec_small.mode, GateMode::Shadow);
     assert_eq!(rec_small.eligibility, MergeEligibility::HumanOnly);
+    assert!(!rec_small.would_be_auto);
     assert!(rec_small.same_provider_duplicate);
-    assert_eq!(rec_small.normalized_providers, vec!["claude", "claude"]);
+    assert_eq!(rec_small.reviewer_pair_kind, "same_provider");
+    assert_eq!(
+        rec_small.normalized_providers,
+        vec!["anthropic", "anthropic"]
+    );
     assert!(!rec_small.merge_behavior_altered);
 
     let out_large = Command::new(bin_path())
@@ -200,8 +264,6 @@ fn shadow_record_records_eval_without_altering_merge_and_respects_class_b_off() 
             &small_sha,
             "--head",
             &large_sha,
-            "--policy",
-            policy_path.to_str().expect("policy str"),
             "--ledger",
             ledger_path.to_str().expect("ledger str"),
             "--reviewers",
@@ -216,14 +278,61 @@ fn shadow_record_records_eval_without_altering_merge_and_respects_class_b_off() 
         serde_json::from_slice(&out_large.stdout).expect("parse large result");
     let rec_large = res_large.record.expect("large record");
     assert_eq!(rec_large.size_stratum, "large");
-    assert!(rec_large.diff_loc > 949);
+    assert_eq!(rec_large.diff_loc, 960);
     assert!(!rec_large.same_provider_duplicate);
-    assert_eq!(rec_large.normalized_providers, vec!["claude", "codex"]);
+    assert_eq!(rec_large.normalized_providers, vec!["anthropic", "openai"]);
+
+    let out_del = Command::new(bin_path())
+        .args([
+            "shadow-record",
+            "--repo-root",
+            repo.0.to_str().expect("repo str"),
+            "--base",
+            &large_sha,
+            "--head",
+            &delete_only_sha,
+            "--ledger",
+            ledger_path.to_str().expect("ledger str"),
+        ])
+        .env_remove("AFDESK_B_OFF")
+        .env_remove("AF_B_OFF")
+        .output()
+        .expect("run shadow-record delete-only");
+    assert!(out_del.status.success());
+    let res_del: ShadowRecordResult =
+        serde_json::from_slice(&out_del.stdout).expect("parse delete-only result");
+    let rec_del = res_del.record.expect("delete-only record");
+    assert_eq!(rec_del.diff_loc, 0);
+    assert_eq!(rec_del.size_stratum, "small");
+    assert!(!rec_del.review_evaluated);
+    assert_eq!(rec_del.reviewer_pair_kind, "none");
+
+    let disk_policy = repo.0.join("external-policy.json");
+    fs::write(&disk_policy, r#"{"schema":1,"mode":"enforce"}"#).expect("write disk policy");
+    let out_abs = Command::new(bin_path())
+        .args([
+            "shadow-record",
+            "--repo-root",
+            repo.0.to_str().expect("repo str"),
+            "--base",
+            &base_sha,
+            "--head",
+            &small_sha,
+            "--policy",
+            disk_policy.to_str().expect("disk policy str"),
+            "--ledger",
+            ledger_path.to_str().expect("ledger str"),
+        ])
+        .env_remove("AFDESK_B_OFF")
+        .env_remove("AF_B_OFF")
+        .output()
+        .expect("run shadow-record absolute policy");
+    assert_eq!(out_abs.status.code(), Some(2));
 
     let ledger_records: Vec<ShadowEvalRecord> =
         parse_shadow_ledger_jsonl(&fs::read_to_string(&ledger_path).expect("read shadow ledger"))
             .expect("parse ledger jsonl");
-    assert_eq!(ledger_records.len(), 2);
+    assert_eq!(ledger_records.len(), 4);
 
     let disabled_ledger = repo.0.join("disabled-ledger.jsonl");
     for env_key in ["AFDESK_B_OFF", "AF_B_OFF"] {
@@ -236,8 +345,6 @@ fn shadow_record_records_eval_without_altering_merge_and_respects_class_b_off() 
                 &base_sha,
                 "--head",
                 &small_sha,
-                "--policy",
-                policy_path.to_str().expect("policy str"),
                 "--ledger",
                 disabled_ledger.to_str().expect("disabled ledger str"),
                 "--reviewers",
@@ -258,7 +365,7 @@ fn shadow_record_records_eval_without_altering_merge_and_respects_class_b_off() 
 }
 
 #[test]
-fn eligibility_consumes_gate_mode_shadow_without_changing_merge_decision() {
+fn eligibility_consumes_gate_mode_shadow_non_fatally_without_changing_merge_decision() {
     let repo = new_temp_repo("elig-mode");
     let t0 = 1_762_100_000i64;
     let base_sha = commit_file(
@@ -399,8 +506,42 @@ fn eligibility_consumes_gate_mode_shadow_without_changing_merge_decision() {
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].mode, GateMode::Shadow);
     assert_eq!(recorded[0].eligibility, MergeEligibility::Auto);
+    assert!(recorded[0].would_be_auto);
     assert!(!recorded[0].same_provider_duplicate);
     assert!(!recorded[0].merge_behavior_altered);
+
+    let unwritable_dir_ledger = repo.0.join("dir-not-file");
+    fs::create_dir_all(&unwritable_dir_ledger).expect("create dir");
+    let with_broken_shadow = Command::new(bin_path())
+        .args([
+            "eligibility",
+            "--manifest",
+            manifest_path.to_str().expect("manifest str"),
+            "--submission",
+            sub_path.to_str().expect("sub str"),
+            "--repo-root",
+            repo.0.to_str().expect("repo str"),
+            "--current-head",
+            &head_sha,
+            "--requested-by",
+            "human:alice",
+            "--breaker-events",
+            breaker_path.to_str().expect("breaker str"),
+            "--shadow-ledger",
+            unwritable_dir_ledger.to_str().expect("dir ledger str"),
+        ])
+        .env_remove("AFDESK_B_OFF")
+        .env_remove("AF_B_OFF")
+        .output()
+        .expect("run eligibility with failing shadow ledger");
+    assert_eq!(with_broken_shadow.status.code(), Some(0));
+    let non_fatal_report: EligibilityReport =
+        serde_json::from_slice(&with_broken_shadow.stdout).expect("parse non-fatal report");
+    assert_eq!(non_fatal_report, baseline_report);
+    assert!(
+        String::from_utf8_lossy(&with_broken_shadow.stderr).contains("non-fatal"),
+        "expected non-fatal warning on stderr"
+    );
 
     let off_ledger = repo.0.join("elig-shadow-off.jsonl");
     let with_off = Command::new(bin_path())
@@ -429,15 +570,15 @@ fn eligibility_consumes_gate_mode_shadow_without_changing_merge_decision() {
 }
 
 #[test]
-fn shadow_link_produces_deterministic_attributed_followup_fix_units_for_breaker() {
+fn shadow_link_excludes_unmatched_and_immature_and_feeds_nonzero_shadow_breaker_window() {
     let repo = new_temp_repo("link");
     let t0 = 1_762_200_000i64;
 
     let base_sha = commit_file(
         &repo.0,
-        "src/init.rs",
-        "pub fn init() -> i32 { 0 }\n",
-        "chore: init",
+        DEFAULT_POLICY_REL_PATH,
+        r#"{"schema":1,"mode":"shadow"}"#,
+        "chore: shadow policy",
         t0,
     );
     let buggy_sha = commit_file(
@@ -455,13 +596,11 @@ fn shadow_link_produces_deterministic_attributed_followup_fix_units_for_breaker(
         t0 + 1_200,
     );
 
-    let policy_path = repo.0.join("policy.json");
-    fs::write(&policy_path, r#"{"schema":1,"mode":"shadow"}"#).expect("write policy");
     let ledger_path = repo.0.join("ledger.jsonl");
 
     for (base, head, revs) in [
         (&base_sha, &buggy_sha, "claude:a,codex:b"),
-        (&buggy_sha, &clean_sha, "claude:a,claude:b"),
+        (&buggy_sha, &clean_sha, "claude:a,anthropic:b"),
     ] {
         let out = Command::new(bin_path())
             .args([
@@ -472,8 +611,6 @@ fn shadow_link_produces_deterministic_attributed_followup_fix_units_for_breaker(
                 base,
                 "--head",
                 head,
-                "--policy",
-                policy_path.to_str().expect("policy str"),
                 "--ledger",
                 ledger_path.to_str().expect("ledger str"),
                 "--reviewers",
@@ -493,6 +630,65 @@ fn shadow_link_produces_deterministic_attributed_followup_fix_units_for_breaker(
         "fix(calc): handle overflow and offset",
         t0 + 86_400,
     );
+
+    let immature_sha = commit_file(
+        &repo.0,
+        "src/recent.rs",
+        "pub fn recent() -> i32 { 9 }\n",
+        "feat(recent): immature window commit",
+        t0 + 10 * 86_400,
+    );
+    let out_immature = Command::new(bin_path())
+        .args([
+            "shadow-record",
+            "--repo-root",
+            repo.0.to_str().expect("repo str"),
+            "--base",
+            &clean_sha,
+            "--head",
+            &immature_sha,
+            "--ledger",
+            ledger_path.to_str().expect("ledger str"),
+        ])
+        .env_remove("AFDESK_B_OFF")
+        .env_remove("AF_B_OFF")
+        .output()
+        .expect("record immature commit");
+    assert!(out_immature.status.success());
+
+    let _tip_sha = commit_file(
+        &repo.0,
+        "src/later.rs",
+        "pub fn later() -> i32 { 15 }\n",
+        "feat(later): advance tip past 14d for early commits",
+        t0 + 15 * 86_400,
+    );
+
+    append_shadow_record(
+        &ledger_path,
+        &ShadowEvalRecord {
+            schema: SHADOW_RECORD_SCHEMA.to_string(),
+            unit_id: "unmatched-unit".to_string(),
+            base_sha: base_sha.clone(),
+            head_sha: "0000000000000000000000000000000000000001".to_string(),
+            policy_sha256: "abc".to_string(),
+            mode: GateMode::Shadow,
+            tier: RiskTier::Standard,
+            diff_loc: 10,
+            size_stratum: "small".to_string(),
+            eligibility: MergeEligibility::HumanOnly,
+            would_be_auto: false,
+            eligibility_reasons: Vec::new(),
+            reviewers: Vec::new(),
+            normalized_providers: Vec::new(),
+            reviewer_pair_kind: "none".to_string(),
+            same_provider_duplicate: false,
+            review_evaluated: false,
+            recorded_at_epoch_sec: t0,
+            merge_behavior_altered: false,
+        },
+    )
+    .expect("append unmatched record");
 
     let units_path = repo.0.join("units.jsonl");
     let link_out1 = Command::new(bin_path())
@@ -522,10 +718,13 @@ fn shadow_link_produces_deterministic_attributed_followup_fix_units_for_breaker(
         serde_json::from_slice(&link_out1.stdout).expect("parse shadow-link result");
     assert_eq!(link_res1.schema, SHADOW_LINK_SCHEMA);
     assert!(!link_res1.disabled);
-    assert_eq!(link_res1.ledger_records, 2);
+    assert_eq!(link_res1.ledger_records, 4);
     assert_eq!(link_res1.linked_units, 2);
     assert_eq!(link_res1.followup_fix_true_count, 1);
     assert_eq!(link_res1.followup_fix_false_count, 1);
+    assert_eq!(link_res1.unmatched_records, 1);
+    assert_eq!(link_res1.pending_window_records, 1);
+    assert_eq!(link_res1.skipped_attribution_errors, 0);
 
     let units_raw1 = fs::read_to_string(&units_path).expect("read units jsonl");
     let units = parse_metric_units_jsonl(&units_raw1).expect("parse units jsonl");
@@ -536,7 +735,16 @@ fn shadow_link_produces_deterministic_attributed_followup_fix_units_for_breaker(
         .find(|u| u.unit_id == buggy_sha)
         .expect("buggy unit");
     assert!(buggy_unit.followup_fix_within_14d);
-    assert!(buggy_unit.diff_loc.is_some_and(|loc| loc > 0 && loc <= 949));
+    assert!(buggy_unit.shadow_observation);
+    assert_eq!(buggy_unit.outcome_resolved, Some(true));
+    assert!(buggy_unit.review_evaluated);
+    assert_eq!(
+        buggy_unit.reviewer_pair_kind.as_deref(),
+        Some("cross_provider")
+    );
+    assert!(!buggy_unit.same_provider_duplicate);
+    assert_eq!(buggy_unit.merged_at_epoch_sec, Some(t0 + 600));
+    assert_eq!(buggy_unit.diff_loc, Some(3));
     assert!(!buggy_unit.auto_merged);
 
     let clean_unit = units
@@ -544,7 +752,16 @@ fn shadow_link_produces_deterministic_attributed_followup_fix_units_for_breaker(
         .find(|u| u.unit_id == clean_sha)
         .expect("clean unit");
     assert!(!clean_unit.followup_fix_within_14d);
-    assert!(clean_unit.diff_loc.is_some_and(|loc| loc > 0 && loc <= 949));
+    assert!(clean_unit.shadow_observation);
+    assert_eq!(clean_unit.outcome_resolved, Some(true));
+    assert!(clean_unit.review_evaluated);
+    assert_eq!(
+        clean_unit.reviewer_pair_kind.as_deref(),
+        Some("same_provider")
+    );
+    assert!(clean_unit.same_provider_duplicate);
+    assert_eq!(clean_unit.merged_at_epoch_sec, Some(t0 + 1_200));
+    assert_eq!(clean_unit.diff_loc, Some(3));
     assert!(!clean_unit.auto_merged);
 
     let link_out2 = Command::new(bin_path())
@@ -566,19 +783,80 @@ fn shadow_link_produces_deterministic_attributed_followup_fix_units_for_breaker(
         .output()
         .expect("run shadow-link 2");
     assert!(link_out2.status.success());
-    let units_raw2 = fs::read_to_string(&units_path).expect("read units jsonl 2");
-    assert_eq!(units_raw1, units_raw2);
+    assert_eq!(
+        units_raw1,
+        fs::read_to_string(&units_path).expect("read units jsonl 2")
+    );
 
-    let thresholds = BreakerThresholds::default();
-    let breaker_events = breaker_events_from_units(units, &thresholds, 1);
-    let breaker_report = evaluate_breaker(
+    let default_thresholds = BreakerThresholds::default();
+    let breaker_events = breaker_events_from_units(units.clone(), &default_thresholds, 1);
+    let default_report = evaluate_breaker(
         &breaker_events,
-        &thresholds,
+        &default_thresholds,
         None,
         &BreakerGuards::default(),
     );
-    assert_eq!(breaker_report.state, BreakerState::Closed);
-    assert!(!breaker_report.stratified_b3_ready);
+    assert_eq!(default_report.state, BreakerState::Closed);
+    assert!(!default_report.stratified_b3_ready);
+    assert_eq!(default_report.shadow_small_stratum_b3.window_total, 2);
+    assert_eq!(default_report.shadow_small_stratum_b3.fixes, 1);
+    assert_eq!(
+        default_report.shadow_small_stratum_b3.outcome,
+        StratumB3Outcome::InsufficientSamples
+    );
+
+    let unconfigured_min2 = BreakerThresholds {
+        small_followup: StratumFollowupThreshold {
+            baseline_bps: None,
+            min_samples: 2,
+            delta_bps: 1_000,
+        },
+        ..BreakerThresholds::default()
+    };
+    let unconfigured_report = evaluate_breaker(
+        &breaker_events,
+        &unconfigured_min2,
+        None,
+        &BreakerGuards::default(),
+    );
+    assert_eq!(unconfigured_report.state, BreakerState::Closed);
+    assert_eq!(unconfigured_report.shadow_small_stratum_b3.window_total, 2);
+    assert_eq!(
+        unconfigured_report.shadow_small_stratum_b3.outcome,
+        StratumB3Outcome::BaselineUnconfigured
+    );
+
+    let configured_min2 = BreakerThresholds {
+        small_followup: StratumFollowupThreshold {
+            baseline_bps: Some(2_400),
+            min_samples: 2,
+            delta_bps: 1_000,
+        },
+        ..BreakerThresholds::default()
+    };
+    let breached_report = evaluate_breaker(
+        &breaker_events,
+        &configured_min2,
+        None,
+        &BreakerGuards::default(),
+    );
+    assert_eq!(breached_report.state, BreakerState::Open);
+    assert_eq!(breached_report.shadow_small_stratum_b3.window_total, 2);
+    assert_eq!(breached_report.shadow_small_stratum_b3.fixes, 1);
+    assert_eq!(
+        breached_report.shadow_small_stratum_b3.outcome,
+        StratumB3Outcome::Breached
+    );
+    assert_eq!(
+        breached_report.causes,
+        vec![BreakerCause::StratifiedFollowupFixRateExceeded {
+            stratum: SizeStratum::Small,
+            fixes: 1,
+            window_total: 2,
+            baseline_bps: 2_400,
+            max_delta_bps: 1_000,
+        }]
+    );
 
     let disabled_units = repo.0.join("disabled-units.jsonl");
     let link_off = Command::new(bin_path())
@@ -602,12 +880,58 @@ fn shadow_link_produces_deterministic_attributed_followup_fix_units_for_breaker(
 }
 
 #[test]
-fn stratified_b3_trips_on_stratum_regression_and_stays_safe_on_insufficient_samples() {
-    let thresholds = BreakerThresholds::default();
+fn stratified_b3_supports_unconfigured_and_configured_baselines_and_excludes_unresolved() {
+    let default_thresholds = BreakerThresholds::default();
+    assert_eq!(default_thresholds.small_followup.baseline_bps, None);
+    assert_eq!(default_thresholds.large_followup.baseline_bps, None);
+
+    let large_only_units: Vec<MetricUnit> = (0..100)
+        .map(|idx| clean_auto_unit_with_loc(&format!("lg-unconf-{idx}"), 1_500, idx < 50))
+        .collect();
+    let snap_unconf = snapshot_from_metrics_input(
+        &MetricsInput {
+            units: large_only_units,
+            extra_findings: Vec::new(),
+            clean_change_samples: None,
+        },
+        &default_thresholds,
+    );
+    let rep_unconf = evaluate_breaker(
+        &[BreakerEvent::InputObserved {
+            generation: 1,
+            metrics_snapshot: snap_unconf,
+        }],
+        &default_thresholds,
+        None,
+        &BreakerGuards::default(),
+    );
+    assert_eq!(rep_unconf.state, BreakerState::Closed);
+    assert!(!rep_unconf.stratified_b3_ready);
+    assert_eq!(
+        rep_unconf.large_stratum_b3.outcome,
+        StratumB3Outcome::BaselineUnconfigured
+    );
+
+    let configured_thresholds = BreakerThresholds {
+        small_followup: StratumFollowupThreshold {
+            baseline_bps: Some(2_400),
+            min_samples: 100,
+            delta_bps: 1_000,
+        },
+        large_followup: StratumFollowupThreshold {
+            baseline_bps: Some(4_600),
+            min_samples: 100,
+            delta_bps: 1_000,
+        },
+        ..BreakerThresholds::default()
+    };
 
     let mut small_regressed_units: Vec<MetricUnit> = (0..100)
         .map(|idx| clean_auto_unit_with_loc(&format!("small-{idx}"), 120, idx < 35))
         .collect();
+    let mut unresolved_unit = clean_auto_unit_with_loc("small-unresolved", 120, false);
+    unresolved_unit.outcome_resolved = Some(false);
+    small_regressed_units.push(unresolved_unit);
     small_regressed_units.push(clean_auto_unit_with_loc("large-only-1", 1_500, true));
 
     let snap_small = snapshot_from_metrics_input(
@@ -616,7 +940,7 @@ fn stratified_b3_trips_on_stratum_regression_and_stays_safe_on_insufficient_samp
             extra_findings: Vec::new(),
             clean_change_samples: None,
         },
-        &thresholds,
+        &configured_thresholds,
     );
     assert_eq!(snap_small.small_followup_window, 100);
     assert_eq!(snap_small.small_followup_fixes, 35);
@@ -628,7 +952,7 @@ fn stratified_b3_trips_on_stratum_regression_and_stays_safe_on_insufficient_samp
             generation: 1,
             metrics_snapshot: snap_small,
         }],
-        &thresholds,
+        &configured_thresholds,
         None,
         &BreakerGuards::default(),
     );
@@ -725,12 +1049,12 @@ fn stratified_b3_trips_on_stratum_regression_and_stays_safe_on_insufficient_samp
 
     let custom = BreakerThresholds {
         small_followup: StratumFollowupThreshold {
-            baseline_bps: 2_000,
+            baseline_bps: Some(2_000),
             min_samples: 25,
             delta_bps: 500,
         },
         large_followup: StratumFollowupThreshold {
-            baseline_bps: 4_000,
+            baseline_bps: Some(4_000),
             min_samples: 25,
             delta_bps: 500,
         },
@@ -844,32 +1168,48 @@ fn stratified_b3_trips_on_stratum_regression_and_stays_safe_on_insufficient_samp
     let legacy_unit: MetricUnit = serde_json::from_str(r#"{"unit_id":"legacy-1"}"#)
         .expect("legacy unit without diff_loc must deserialize");
     assert_eq!(legacy_unit.diff_loc, None);
+    assert!(!legacy_unit.shadow_observation);
+    assert_eq!(legacy_unit.outcome_resolved, None);
 
     let legacy_policy = parse_policy_json(r#"{"schema":1}"#).expect("legacy policy parses");
     assert_eq!(legacy_policy.mode, GateMode::Shadow);
-    assert_eq!(legacy_policy.breaker.small_followup.baseline_bps, 2_400);
-    assert_eq!(legacy_policy.breaker.large_followup.baseline_bps, 4_600);
+    assert_eq!(legacy_policy.breaker.small_followup.baseline_bps, None);
+    assert_eq!(legacy_policy.breaker.large_followup.baseline_bps, None);
 }
 
 #[test]
-fn provider_normalization_and_same_provider_duplicate_detection_are_exact() {
-    assert_eq!(normalize_provider_name(" Claude:opus-4 "), "claude");
-    assert_eq!(normalize_provider_name("CODEX/gpt-5"), "codex");
+fn provider_normalization_and_same_provider_duplicate_detection_cover_aliases() {
+    assert_eq!(normalize_provider_name(" Claude:opus-4 "), "anthropic");
+    assert_eq!(normalize_provider_name("anthropic/sonnet"), "anthropic");
+    assert_eq!(normalize_provider_name("CODEX/gpt-5"), "openai");
+    assert_eq!(normalize_provider_name("openai:o3"), "openai");
+    assert_eq!(normalize_provider_name("agy:pro"), "google");
+    assert_eq!(normalize_provider_name("gemini/2.5"), "google");
     assert_eq!(normalize_provider_name("   "), "");
 
-    let (provs_dup, dup) =
-        detect_same_provider_duplicate(&["Claude:r1".to_string(), "claude/r2".to_string()]);
-    assert!(dup);
-    assert_eq!(provs_dup, vec!["claude", "claude"]);
+    let (provs_claude_alias, dup_claude) =
+        detect_same_provider_duplicate(&["Claude:r1".to_string(), "anthropic/r2".to_string()]);
+    assert!(dup_claude);
+    assert_eq!(provs_claude_alias, vec!["anthropic", "anthropic"]);
+
+    let (provs_openai_alias, dup_openai) =
+        detect_same_provider_duplicate(&["codex:r1".to_string(), "openai/r2".to_string()]);
+    assert!(dup_openai);
+    assert_eq!(provs_openai_alias, vec!["openai", "openai"]);
+
+    let (provs_google_alias, dup_google) =
+        detect_same_provider_duplicate(&["agy:r1".to_string(), "gemini:r2".to_string()]);
+    assert!(dup_google);
+    assert_eq!(provs_google_alias, vec!["google", "google"]);
 
     let (provs_cross, cross_dup) =
         detect_same_provider_duplicate(&["claude:r1".to_string(), "codex:r2".to_string()]);
     assert!(!cross_dup);
-    assert_eq!(provs_cross, vec!["claude", "codex"]);
+    assert_eq!(provs_cross, vec!["anthropic", "openai"]);
 
     let (provs_single, single_dup) = detect_same_provider_duplicate(&["claude".to_string()]);
     assert!(!single_dup);
-    assert_eq!(provs_single, vec!["claude"]);
+    assert_eq!(provs_single, vec!["anthropic"]);
 }
 
 #[test]

@@ -21,8 +21,6 @@ pub const DEFAULT_MAX_UNJUDGED_AUTO_MERGES: u64 = 1;
 pub const DEFAULT_PHASE2_MIN_MAIN_CI_WINDOW: u64 = 20;
 pub const DEFAULT_PHASE2_MAX_MAIN_CI_RED_BPS: u32 = 1_000;
 pub const STRATIFIED_SMALL_MAX_LOC: usize = 949;
-pub const DEFAULT_SMALL_FOLLOWUP_FIX_BASELINE_BPS: u32 = 2_400;
-pub const DEFAULT_LARGE_FOLLOWUP_FIX_BASELINE_BPS: u32 = 4_600;
 pub const DEFAULT_STRATIFIED_FOLLOWUP_MIN_SAMPLES: u64 = 100;
 pub const DEFAULT_STRATIFIED_FOLLOWUP_DELTA_BPS: u32 = 1_000;
 
@@ -105,7 +103,8 @@ impl SizeStratum {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StratumFollowupThreshold {
-    pub baseline_bps: u32,
+    #[serde(default)]
+    pub baseline_bps: Option<u32>,
     #[serde(default = "default_stratified_followup_min_samples")]
     pub min_samples: u64,
     #[serde(default = "default_stratified_followup_delta_bps")]
@@ -117,10 +116,11 @@ impl StratumFollowupThreshold {
         if self.min_samples == 0 {
             return Err(format!("breaker.{label}.min_samples must be >= 1"));
         }
-        if self.baseline_bps > BPS_SCALE {
+        if let Some(baseline_bps) = self.baseline_bps
+            && baseline_bps > BPS_SCALE
+        {
             return Err(format!(
-                "breaker.{label}.baseline_bps ({}) must be <= {BPS_SCALE}",
-                self.baseline_bps
+                "breaker.{label}.baseline_bps ({baseline_bps}) must be <= {BPS_SCALE}"
             ));
         }
         if self.delta_bps > BPS_SCALE {
@@ -135,7 +135,7 @@ impl StratumFollowupThreshold {
 
 fn default_small_followup_threshold() -> StratumFollowupThreshold {
     StratumFollowupThreshold {
-        baseline_bps: DEFAULT_SMALL_FOLLOWUP_FIX_BASELINE_BPS,
+        baseline_bps: None,
         min_samples: default_stratified_followup_min_samples(),
         delta_bps: default_stratified_followup_delta_bps(),
     }
@@ -143,7 +143,7 @@ fn default_small_followup_threshold() -> StratumFollowupThreshold {
 
 fn default_large_followup_threshold() -> StratumFollowupThreshold {
     StratumFollowupThreshold {
-        baseline_bps: DEFAULT_LARGE_FOLLOWUP_FIX_BASELINE_BPS,
+        baseline_bps: None,
         min_samples: default_stratified_followup_min_samples(),
         delta_bps: default_stratified_followup_delta_bps(),
     }
@@ -293,6 +293,14 @@ pub struct BreakerMetricsSnapshot {
     pub large_followup_window: u64,
     #[serde(default)]
     pub large_followup_fixes: u64,
+    #[serde(default)]
+    pub shadow_small_followup_window: u64,
+    #[serde(default)]
+    pub shadow_small_followup_fixes: u64,
+    #[serde(default)]
+    pub shadow_large_followup_window: u64,
+    #[serde(default)]
+    pub shadow_large_followup_fixes: u64,
 }
 
 impl BreakerMetricsSnapshot {
@@ -312,6 +320,10 @@ impl BreakerMetricsSnapshot {
             small_followup_fixes: 0,
             large_followup_window: 0,
             large_followup_fixes: 0,
+            shadow_small_followup_window: 0,
+            shadow_small_followup_fixes: 0,
+            shadow_large_followup_window: 0,
+            shadow_large_followup_fixes: 0,
         }
     }
 }
@@ -352,7 +364,7 @@ pub fn snapshot_from_metrics_input(
     let reviewable_auto: Vec<_> = auto_units
         .iter()
         .copied()
-        .filter(|u| !u.non_reviewable_escape_e)
+        .filter(|u| !u.non_reviewable_escape_e && u.outcome_resolved != Some(false))
         .collect();
     let auto_merge_followup_window = u64::try_from(reviewable_auto.len()).unwrap_or(u64::MAX);
     let auto_merge_followup_fixes = u64::try_from(
@@ -387,6 +399,31 @@ pub fn snapshot_from_metrics_input(
         }
     }
 
+    let mut shadow_small_followup_window = 0u64;
+    let mut shadow_small_followup_fixes = 0u64;
+    let mut shadow_large_followup_window = 0u64;
+    let mut shadow_large_followup_fixes = 0u64;
+    for unit in input.units.iter().filter(|u| {
+        u.shadow_observation && !u.non_reviewable_escape_e && u.outcome_resolved != Some(false)
+    }) {
+        let Some(diff_loc) = unit.diff_loc else {
+            continue;
+        };
+        match SizeStratum::from_diff_loc(diff_loc) {
+            SizeStratum::Small => {
+                shadow_small_followup_window = shadow_small_followup_window.saturating_add(1);
+                if unit.followup_fix_within_14d {
+                    shadow_small_followup_fixes = shadow_small_followup_fixes.saturating_add(1);
+                }
+            }
+            SizeStratum::Large => {
+                shadow_large_followup_window = shadow_large_followup_window.saturating_add(1);
+                if unit.followup_fix_within_14d {
+                    shadow_large_followup_fixes = shadow_large_followup_fixes.saturating_add(1);
+                }
+            }
+        }
+    }
     let spot_units: Vec<_> = input.units.iter().filter(|u| u.spot_checked).collect();
     let spot_window_len = usize::try_from(thresholds.spot_check_window_size).unwrap_or(usize::MAX);
     let recent_spot = tail_slice(&spot_units, spot_window_len);
@@ -409,6 +446,10 @@ pub fn snapshot_from_metrics_input(
         small_followup_fixes,
         large_followup_window,
         large_followup_fixes,
+        shadow_small_followup_window,
+        shadow_small_followup_fixes,
+        shadow_large_followup_window,
+        shadow_large_followup_fixes,
     }
 }
 
@@ -648,6 +689,7 @@ impl Default for BreakerGuards {
 pub enum StratumB3Outcome {
     #[default]
     InsufficientSamples,
+    BaselineUnconfigured,
     Healthy,
     Breached,
     InvalidCounts,
@@ -659,7 +701,7 @@ pub struct StratumB3Status {
     pub window_total: u64,
     pub fixes: u64,
     pub min_samples: u64,
-    pub baseline_bps: u32,
+    pub baseline_bps: Option<u32>,
     pub delta_bps: u32,
     pub outcome: StratumB3Outcome,
     pub sufficient_samples: bool,
@@ -672,7 +714,7 @@ impl Default for StratumB3Status {
             window_total: 0,
             fixes: 0,
             min_samples: DEFAULT_STRATIFIED_FOLLOWUP_MIN_SAMPLES,
-            baseline_bps: DEFAULT_SMALL_FOLLOWUP_FIX_BASELINE_BPS,
+            baseline_bps: None,
             delta_bps: DEFAULT_STRATIFIED_FOLLOWUP_DELTA_BPS,
             outcome: StratumB3Outcome::InsufficientSamples,
             sufficient_samples: false,
@@ -687,7 +729,7 @@ pub fn evaluate_stratum_b3(
     threshold: &StratumFollowupThreshold,
 ) -> StratumB3Status {
     let min_samples = threshold.min_samples.max(1);
-    let baseline_bps = threshold.baseline_bps.min(BPS_SCALE);
+    let baseline_bps = threshold.baseline_bps.map(|base| base.min(BPS_SCALE));
     let delta_bps = threshold.delta_bps.min(BPS_SCALE);
     if fixes > window_total {
         return StratumB3Status {
@@ -713,7 +755,19 @@ pub fn evaluate_stratum_b3(
             sufficient_samples: false,
         };
     }
-    let limit_bps = baseline_bps.saturating_add(delta_bps);
+    let Some(base) = baseline_bps else {
+        return StratumB3Status {
+            stratum,
+            window_total,
+            fixes,
+            min_samples,
+            baseline_bps: None,
+            delta_bps,
+            outcome: StratumB3Outcome::BaselineUnconfigured,
+            sufficient_samples: true,
+        };
+    };
+    let limit_bps = base.saturating_add(delta_bps);
     let lhs = u128::from(fixes) * u128::from(BPS_SCALE);
     let rhs = u128::from(window_total) * u128::from(limit_bps);
     let outcome = if lhs > rhs {
@@ -726,7 +780,7 @@ pub fn evaluate_stratum_b3(
         window_total,
         fixes,
         min_samples,
-        baseline_bps,
+        baseline_bps: Some(base),
         delta_bps,
         outcome,
         sufficient_samples: true,
@@ -747,6 +801,10 @@ pub struct BreakerReport {
     pub small_stratum_b3: StratumB3Status,
     #[serde(default)]
     pub large_stratum_b3: StratumB3Status,
+    #[serde(default)]
+    pub shadow_small_stratum_b3: StratumB3Status,
+    #[serde(default)]
+    pub shadow_large_stratum_b3: StratumB3Status,
     pub causes: Vec<BreakerCause>,
     pub active_breaches: Vec<BreakerCause>,
     pub inputs_sha256: String,
@@ -809,7 +867,7 @@ pub fn evaluate_snapshot_breaches(
     let max_spot_problems = thresholds.max_spot_check_problems.max(1);
     let max_unjudged = thresholds.max_unjudged_auto_merges.max(1);
 
-    let count_checks: [(&str, u64, u64); 8] = [
+    let count_checks: [(&str, u64, u64); 10] = [
         (
             "auto_merge_reverts_in_window",
             snapshot.auto_merge_reverts_in_window,
@@ -839,6 +897,16 @@ pub fn evaluate_snapshot_breaches(
             "large_followup_fixes",
             snapshot.large_followup_fixes,
             snapshot.large_followup_window,
+        ),
+        (
+            "shadow_small_followup_fixes",
+            snapshot.shadow_small_followup_fixes,
+            snapshot.shadow_small_followup_window,
+        ),
+        (
+            "shadow_large_followup_fixes",
+            snapshot.shadow_large_followup_fixes,
+            snapshot.shadow_large_followup_window,
         ),
         (
             "spot_check_problems",
@@ -907,14 +975,28 @@ pub fn evaluate_snapshot_breaches(
             snapshot.large_followup_fixes,
             &thresholds.large_followup,
         ),
+        (
+            SizeStratum::Small,
+            snapshot.shadow_small_followup_window,
+            snapshot.shadow_small_followup_fixes,
+            &thresholds.small_followup,
+        ),
+        (
+            SizeStratum::Large,
+            snapshot.shadow_large_followup_window,
+            snapshot.shadow_large_followup_fixes,
+            &thresholds.large_followup,
+        ),
     ] {
         let status = evaluate_stratum_b3(stratum, window_total, fixes, cfg);
-        if status.outcome == StratumB3Outcome::Breached {
+        if status.outcome == StratumB3Outcome::Breached
+            && let Some(baseline_bps) = status.baseline_bps
+        {
             breaches.push(BreakerCause::StratifiedFollowupFixRateExceeded {
                 stratum,
                 fixes,
                 window_total,
-                baseline_bps: status.baseline_bps,
+                baseline_bps,
                 max_delta_bps: status.delta_bps,
             });
         }
@@ -983,6 +1065,10 @@ pub fn evaluate_breaker(
         evaluate_stratum_b3(SizeStratum::Small, 0, 0, &thresholds.small_followup);
     let mut large_stratum_b3 =
         evaluate_stratum_b3(SizeStratum::Large, 0, 0, &thresholds.large_followup);
+    let mut shadow_small_stratum_b3 =
+        evaluate_stratum_b3(SizeStratum::Small, 0, 0, &thresholds.small_followup);
+    let mut shadow_large_stratum_b3 =
+        evaluate_stratum_b3(SizeStratum::Large, 0, 0, &thresholds.large_followup);
     let mut stratified_b3_ready = false;
     let mut trip_causes: Vec<BreakerCause> = Vec::new();
     let mut active_breaches: Vec<BreakerCause> = Vec::new();
@@ -1023,6 +1109,18 @@ pub fn evaluate_breaker(
                     SizeStratum::Large,
                     metrics_snapshot.large_followup_window,
                     metrics_snapshot.large_followup_fixes,
+                    &thresholds.large_followup,
+                );
+                shadow_small_stratum_b3 = evaluate_stratum_b3(
+                    SizeStratum::Small,
+                    metrics_snapshot.shadow_small_followup_window,
+                    metrics_snapshot.shadow_small_followup_fixes,
+                    &thresholds.small_followup,
+                );
+                shadow_large_stratum_b3 = evaluate_stratum_b3(
+                    SizeStratum::Large,
+                    metrics_snapshot.shadow_large_followup_window,
+                    metrics_snapshot.shadow_large_followup_fixes,
                     &thresholds.large_followup,
                 );
                 stratified_b3_ready = small_stratum_b3.outcome == StratumB3Outcome::Healthy
@@ -1208,6 +1306,8 @@ pub fn evaluate_breaker(
         stratified_b3_ready,
         small_stratum_b3,
         large_stratum_b3,
+        shadow_small_stratum_b3,
+        shadow_large_stratum_b3,
         causes: trip_causes,
         active_breaches,
         inputs_sha256,

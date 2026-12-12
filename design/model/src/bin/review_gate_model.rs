@@ -564,7 +564,7 @@ fn trans_gate(s: &GateState, c: &GateCfg) -> Vec<Step<GateState>> {
                     push_prog(
                         &mut out,
                         format!(
-                            "prog:R22 같은 프로바이더 리뷰 2회 반려(round={round}, rej={})",
+                            "prog:R23 같은 프로바이더 리뷰 2회 반려(round={round}, rej={})",
                             rej + 1
                         ),
                         nx_dup,
@@ -582,7 +582,7 @@ fn trans_gate(s: &GateState, c: &GateCfg) -> Vec<Step<GateState>> {
                     }
                     push_prog(
                         &mut out,
-                        "prog:R22 같은 프로바이더 리뷰 2회 반려 한도 초과 → NeedsHuman".to_string(),
+                        "prog:R23 같은 프로바이더 리뷰 2회 반려 한도 초과 → NeedsHuman".to_string(),
                         nx_dup_nh,
                     );
                 }
@@ -1476,8 +1476,8 @@ mod tests {
         assert!(
             steps
                 .iter()
-                .any(|step| step.label.contains("R22 같은 프로바이더 리뷰 2회 반려")),
-            "R22 must reject same-provider duplicate approval"
+                .any(|step| step.label.contains("R23 같은 프로바이더 리뷰 2회 반려")),
+            "R23 must reject same-provider duplicate approval"
         );
         let mut_res = run_gate(&GateCfg {
             require_cross_provider_distinct: false,

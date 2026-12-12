@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::attribute::{
     AttributeOptions, AttributedCommit, DEFAULT_MAX_COMMITS, DEFAULT_WINDOW_DAYS, attribute_repo,
+    is_excluded_path,
 };
 use crate::breaker::{BreakerEvent, BreakerThresholds, SizeStratum, snapshot_from_metrics_input};
 use crate::eligibility::{
@@ -14,15 +15,15 @@ use crate::eligibility::{
     Principal, evaluate_eligibility,
 };
 use crate::git_io::{
-    LoadedBasePolicy, load_blob_bytes_at_ref, load_git_diff_and_paths, load_policy_from_base_blob,
-    resolve_commit_sha, run_git, validate_relative_policy_path,
+    LoadedBasePolicy, load_git_diff_and_paths, load_policy_from_base_blob, resolve_commit_sha,
+    run_git, validate_git_ref, validate_relative_policy_path,
 };
 use crate::judge::{CoverageOutcome, CoverageTerminal, GateDecision, GateReport};
 use crate::manifest::{ManifestBuildInput, ReviewManifest, build_manifest};
 use crate::metrics::{MetricsInput, UnitMetricsRecord};
-use crate::policy::{DEFAULT_POLICY_REL_PATH, GateMode, GatePolicy, parse_policy_json};
+use crate::policy::{DEFAULT_POLICY_REL_PATH, GateMode, GatePolicy};
 use crate::sha256_hex;
-use crate::submission::Verdict;
+use crate::submission::{Verdict, normalize_provider};
 use crate::tier::{RiskTier, classify_tier_with_policy_sha};
 
 pub const SHADOW_RECORD_SCHEMA: &str = "af-review-gate.shadow-record.v1";
@@ -41,10 +42,16 @@ pub struct ShadowEvalRecord {
     pub diff_loc: usize,
     pub size_stratum: String,
     pub eligibility: MergeEligibility,
+    #[serde(default)]
+    pub would_be_auto: bool,
     pub eligibility_reasons: Vec<EligibilityReason>,
     pub reviewers: Vec<String>,
     pub normalized_providers: Vec<String>,
+    #[serde(default)]
+    pub reviewer_pair_kind: String,
     pub same_provider_duplicate: bool,
+    #[serde(default)]
+    pub review_evaluated: bool,
     pub recorded_at_epoch_sec: i64,
     pub merge_behavior_altered: bool,
 }
@@ -64,11 +71,12 @@ pub struct ShadowRecordOptions {
     pub repo_root: PathBuf,
     pub base_ref: String,
     pub head_ref: String,
-    pub policy_path: Option<PathBuf>,
+    pub policy_rel_path: Option<String>,
     pub ledger_path: PathBuf,
     pub reviewers: Vec<String>,
     pub unit_id: Option<String>,
     pub requested_by: Option<Principal>,
+    pub gate_decision: Option<GateDecision>,
     pub class_b_disabled: bool,
 }
 
@@ -80,6 +88,7 @@ pub struct ShadowLinkOptions {
     pub base_ref: String,
     pub max_commits: usize,
     pub window_days: u64,
+    pub observation_epoch_sec: Option<i64>,
     pub class_b_disabled: bool,
 }
 
@@ -92,6 +101,7 @@ impl Default for ShadowLinkOptions {
             base_ref: "HEAD".to_string(),
             max_commits: DEFAULT_MAX_COMMITS,
             window_days: DEFAULT_WINDOW_DAYS,
+            observation_epoch_sec: None,
             class_b_disabled: false,
         }
     }
@@ -106,6 +116,9 @@ pub struct ShadowLinkResult {
     pub linked_units: usize,
     pub followup_fix_true_count: usize,
     pub followup_fix_false_count: usize,
+    pub unmatched_records: usize,
+    pub pending_window_records: usize,
+    pub skipped_attribution_errors: usize,
     pub out_units_path: String,
 }
 
@@ -115,7 +128,7 @@ pub fn normalize_provider_name(raw: &str) -> String {
         return String::new();
     }
     let prefix = trimmed.split([':', '/']).next().unwrap_or(trimmed).trim();
-    prefix.to_ascii_lowercase()
+    normalize_provider(prefix)
 }
 
 pub fn parse_reviewers_csv(csv: &str) -> Vec<String> {
@@ -141,12 +154,29 @@ pub fn detect_same_provider_duplicate(reviewers: &[String]) -> (Vec<String>, boo
     (normalized, duplicate)
 }
 
+pub fn classify_reviewer_pair_kind(normalized_providers: &[String]) -> &'static str {
+    if normalized_providers.is_empty() {
+        return "none";
+    }
+    if normalized_providers.len() == 1 {
+        return "single";
+    }
+    let unique: BTreeSet<&str> = normalized_providers.iter().map(String::as_str).collect();
+    if unique.len() >= 2 {
+        "cross_provider"
+    } else {
+        "same_provider"
+    }
+}
+
 pub fn compute_diff_loc(
     repo_root: &Path,
     base_sha: &str,
     head_sha: &str,
     policy: &GatePolicy,
 ) -> Result<usize, String> {
+    validate_git_ref(base_sha, "base_sha")?;
+    validate_git_ref(head_sha, "head_sha")?;
     let out = run_git(
         repo_root,
         &[
@@ -159,67 +189,46 @@ pub fn compute_diff_loc(
             "--no-color",
             "--no-textconv",
             "-z",
+            "--end-of-options",
             base_sha,
             head_sha,
             "--",
         ],
     )?;
-    let mut total = 0usize;
+    let mut added_total = 0usize;
     for rec in out.split('\0').filter(|entry| !entry.is_empty()) {
         let mut parts = rec.splitn(3, '\t');
         let Some(added_str) = parts.next() else {
             continue;
         };
-        let Some(deleted_str) = parts.next() else {
+        let Some(_deleted_str) = parts.next() else {
             continue;
         };
         let Some(path) = parts.next() else {
             continue;
         };
-        if policy.matching_exclude_glob(path).is_some() {
+        if is_excluded_path(path) || policy.matching_exclude_glob(path).is_some() {
             continue;
         }
         let added = added_str.parse::<usize>().unwrap_or(0);
-        let deleted = deleted_str.parse::<usize>().unwrap_or(0);
-        total = total.saturating_add(added).saturating_add(deleted);
+        added_total = added_total.saturating_add(added);
     }
-    Ok(total)
+    Ok(added_total)
 }
 
 pub fn load_policy_for_shadow(
     repo_root: &Path,
     base_sha: &str,
-    policy_path: Option<&Path>,
+    policy_rel_path: Option<&str>,
 ) -> Result<LoadedBasePolicy, String> {
-    let Some(path) = policy_path else {
-        return load_policy_from_base_blob(repo_root, base_sha, DEFAULT_POLICY_REL_PATH);
-    };
-    if let Some(path_str) = path.to_str()
-        && let Ok(rel) = validate_relative_policy_path(path_str)
-        && load_blob_bytes_at_ref(repo_root, base_sha, &rel)?.is_some()
-    {
-        return load_policy_from_base_blob(repo_root, base_sha, &rel);
-    }
-    let disk_path = if path.is_file() {
-        path.to_path_buf()
-    } else if !path.is_absolute() && repo_root.join(path).is_file() {
-        repo_root.join(path)
-    } else {
-        return Err(format!("policy file not found: {}", path.display()));
-    };
-    let raw = fs::read_to_string(&disk_path)
-        .map_err(|err| format!("failed to read policy {}: {err}", disk_path.display()))?;
-    let policy = parse_policy_json(&raw)?;
-    let policy_sha256 = sha256_hex(raw.as_bytes());
-    Ok(LoadedBasePolicy {
-        policy,
-        policy_sha256,
-        from_base_blob: false,
-    })
+    let rel = policy_rel_path.unwrap_or(DEFAULT_POLICY_REL_PATH);
+    let clean_rel = validate_relative_policy_path(rel)?;
+    load_policy_from_base_blob(repo_root, base_sha, &clean_rel)
 }
 
-fn commit_timestamp_epoch_sec(repo_root: &Path, commit_sha: &str) -> i64 {
-    run_git(
+fn commit_timestamp_epoch_sec(repo_root: &Path, commit_sha: &str) -> Result<i64, String> {
+    validate_git_ref(commit_sha, "commit_sha")?;
+    let out = run_git(
         repo_root,
         &[
             "-c",
@@ -227,12 +236,16 @@ fn commit_timestamp_epoch_sec(repo_root: &Path, commit_sha: &str) -> i64 {
             "show",
             "-s",
             "--format=%ct",
+            "--end-of-options",
             commit_sha,
         ],
-    )
-    .ok()
-    .and_then(|out| out.trim().parse::<i64>().ok())
-    .unwrap_or(0)
+    )?;
+    out.trim().parse::<i64>().map_err(|err| {
+        format!(
+            "failed to parse commit timestamp for {commit_sha}: '{raw}' ({err})",
+            raw = out.trim()
+        )
+    })
 }
 
 pub fn append_shadow_record(ledger_path: &Path, record: &ShadowEvalRecord) -> Result<(), String> {
@@ -274,7 +287,8 @@ pub fn append_shadow_record_from_eligibility(
     )?;
     let size_stratum = SizeStratum::from_diff_loc(diff_loc).as_str().to_string();
     let (normalized_providers, same_provider_duplicate) = detect_same_provider_duplicate(reviewers);
-    let recorded_at_epoch_sec = commit_timestamp_epoch_sec(repo_root, &manifest.head_sha);
+    let reviewer_pair_kind = classify_reviewer_pair_kind(&normalized_providers).to_string();
+    let recorded_at_epoch_sec = commit_timestamp_epoch_sec(repo_root, &manifest.head_sha)?;
     let record = ShadowEvalRecord {
         schema: SHADOW_RECORD_SCHEMA.to_string(),
         unit_id: manifest.head_sha.clone(),
@@ -286,10 +300,13 @@ pub fn append_shadow_record_from_eligibility(
         diff_loc,
         size_stratum,
         eligibility: eligibility_report.eligibility,
+        would_be_auto: eligibility_report.eligibility == MergeEligibility::Auto,
         eligibility_reasons: eligibility_report.reasons.clone(),
         reviewers: reviewers.to_vec(),
         normalized_providers,
+        reviewer_pair_kind,
         same_provider_duplicate,
+        review_evaluated: true,
         recorded_at_epoch_sec,
         merge_behavior_altered: false,
     };
@@ -312,7 +329,7 @@ pub fn record_shadow_eval(opts: &ShadowRecordOptions) -> Result<ShadowRecordResu
     let base_sha = resolve_commit_sha(&opts.repo_root, &opts.base_ref)?;
     let head_sha = resolve_commit_sha(&opts.repo_root, &opts.head_ref)?;
     let loaded_policy =
-        load_policy_for_shadow(&opts.repo_root, &base_sha, opts.policy_path.as_deref())?;
+        load_policy_for_shadow(&opts.repo_root, &base_sha, opts.policy_rel_path.as_deref())?;
     let loaded_diff =
         load_git_diff_and_paths(&opts.repo_root, &base_sha, &base_sha, &head_sha, None)?;
     let manifest = build_manifest(&ManifestBuildInput {
@@ -334,25 +351,57 @@ pub fn record_shadow_eval(opts: &ShadowRecordOptions) -> Result<ShadowRecordResu
     let diff_loc = compute_diff_loc(&opts.repo_root, &base_sha, &head_sha, &loaded_policy.policy)?;
     let size_stratum = SizeStratum::from_diff_loc(diff_loc).as_str().to_string();
 
+    let (normalized_providers, same_provider_duplicate) =
+        detect_same_provider_duplicate(&opts.reviewers);
+    let reviewer_pair_kind = classify_reviewer_pair_kind(&normalized_providers).to_string();
+    let review_evaluated = !opts.reviewers.is_empty() || opts.gate_decision.is_some();
+
+    let effective_decision = match opts.gate_decision {
+        Some(decision) => decision,
+        None if !opts.reviewers.is_empty() && !same_provider_duplicate => GateDecision::Accept,
+        None => GateDecision::NeedsHuman,
+    };
+
     let manifest_sha256 = manifest.canonical_sha256();
-    let reviewable_count = manifest.reviewable_paths().len();
+    let reviewable_paths: Vec<String> = manifest
+        .reviewable_paths()
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+    let reviewable_count = reviewable_paths.len();
+    let excluded_count = manifest.items.len().saturating_sub(reviewable_count);
+    let (effective_verdict, coverage) = match effective_decision {
+        GateDecision::Accept => (
+            Verdict::Approve,
+            CoverageOutcome {
+                total: reviewable_count,
+                reviewed: reviewable_count,
+                skipped: 0,
+                unmentioned: 0,
+                excluded: excluded_count,
+                unmentioned_paths: Vec::new(),
+                terminal: CoverageTerminal::Complete,
+            },
+        ),
+        GateDecision::Reject | GateDecision::NeedsHuman => (
+            Verdict::RequestChanges,
+            CoverageOutcome {
+                total: reviewable_count,
+                reviewed: 0,
+                skipped: 0,
+                unmentioned: reviewable_count,
+                excluded: excluded_count,
+                unmentioned_paths: reviewable_paths,
+                terminal: CoverageTerminal::Partial,
+            },
+        ),
+    };
+
     let shadow_gate_report = GateReport {
         manifest_sha256: manifest_sha256.clone(),
         submission_sha256: sha256_hex(b"shadow-observation"),
-        effective_verdict: Verdict::RequestChanges,
-        coverage: CoverageOutcome {
-            total: reviewable_count,
-            reviewed: 0,
-            skipped: 0,
-            unmentioned: reviewable_count,
-            excluded: manifest.items.len().saturating_sub(reviewable_count),
-            unmentioned_paths: manifest
-                .reviewable_paths()
-                .into_iter()
-                .map(ToString::to_string)
-                .collect(),
-            terminal: CoverageTerminal::Failed,
-        },
+        effective_verdict,
+        coverage,
         positions: Vec::new(),
         out_of_range_findings: Vec::new(),
         ungrounded_blocking_findings: Vec::new(),
@@ -360,7 +409,7 @@ pub fn record_shadow_eval(opts: &ShadowRecordOptions) -> Result<ShadowRecordResu
         reopened_findings: Vec::new(),
         author_self_close_blocked: Vec::new(),
         findings: Vec::new(),
-        decision: GateDecision::NeedsHuman,
+        decision: effective_decision,
         reasons: Vec::new(),
     };
     let requested_by = opts.requested_by.clone().unwrap_or(Principal::Agent {
@@ -375,8 +424,8 @@ pub fn record_shadow_eval(opts: &ShadowRecordOptions) -> Result<ShadowRecordResu
         requested_by,
         human_slot_evidence: None,
         gate_report: shadow_gate_report,
-        breaker_open: true,
-        breaker_causes: vec!["shadow: observation-only recording".to_string()],
+        breaker_open: false,
+        breaker_causes: Vec::new(),
         breaker_inputs_sha256: None,
         breaker_trip_id: None,
         allow_standard_human_requested: false,
@@ -384,9 +433,7 @@ pub fn record_shadow_eval(opts: &ShadowRecordOptions) -> Result<ShadowRecordResu
     };
     let eligibility_report = evaluate_eligibility(&elig_input, &EligibilityGuards::default());
 
-    let (normalized_providers, same_provider_duplicate) =
-        detect_same_provider_duplicate(&opts.reviewers);
-    let recorded_at_epoch_sec = commit_timestamp_epoch_sec(&opts.repo_root, &head_sha);
+    let recorded_at_epoch_sec = commit_timestamp_epoch_sec(&opts.repo_root, &head_sha)?;
     let unit_id = opts.unit_id.clone().unwrap_or_else(|| head_sha.clone());
 
     let record = ShadowEvalRecord {
@@ -400,10 +447,13 @@ pub fn record_shadow_eval(opts: &ShadowRecordOptions) -> Result<ShadowRecordResu
         diff_loc,
         size_stratum,
         eligibility: eligibility_report.eligibility,
+        would_be_auto: eligibility_report.eligibility == MergeEligibility::Auto,
         eligibility_reasons: eligibility_report.reasons,
         reviewers: opts.reviewers.clone(),
         normalized_providers,
+        reviewer_pair_kind,
         same_provider_duplicate,
+        review_evaluated,
         recorded_at_epoch_sec,
         merge_behavior_altered: false,
     };
@@ -453,6 +503,8 @@ fn find_attributed_commit<'a>(
     head_sha: &str,
     commits_by_sha: &'a BTreeMap<&str, &'a AttributedCommit>,
 ) -> Option<&'a AttributedCommit> {
+    validate_git_ref(tip_sha, "tip_sha").ok()?;
+    validate_git_ref(head_sha, "head_sha").ok()?;
     if let Some(direct) = commits_by_sha.get(head_sha) {
         return Some(*direct);
     }
@@ -466,6 +518,7 @@ fn find_attributed_commit<'a>(
             "--ancestry-path",
             "--merges",
             "--reverse",
+            "--end-of-options",
             &range,
         ],
     )
@@ -489,6 +542,9 @@ pub fn link_shadow_ledger(opts: &ShadowLinkOptions) -> Result<ShadowLinkResult, 
             linked_units: 0,
             followup_fix_true_count: 0,
             followup_fix_false_count: 0,
+            unmatched_records: 0,
+            pending_window_records: 0,
+            skipped_attribution_errors: 0,
             out_units_path: opts.out_units_path.display().to_string(),
         });
     }
@@ -519,54 +575,86 @@ pub fn link_shadow_ledger(opts: &ShadowLinkOptions) -> Result<ShadowLinkResult, 
         ..AttributeOptions::default()
     };
     let attr_report = attribute_repo(&opts.repo_root, &attr_opts)?;
+    let skipped_attribution_errors = attr_report.skipped_errors.len();
     let commits_by_sha: BTreeMap<&str, &AttributedCommit> = attr_report
         .commits
         .iter()
         .map(|commit| (commit.sha.as_str(), commit))
         .collect();
 
+    let now_epoch_sec = match opts.observation_epoch_sec {
+        Some(ts) => ts,
+        None => commit_timestamp_epoch_sec(&opts.repo_root, &attr_report.head_sha)?,
+    };
+    let window_secs = i64::try_from(opts.window_days)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(86_400);
+
     let mut units: Vec<UnitMetricsRecord> = Vec::with_capacity(dedup_order.len());
     let mut followup_fix_true_count = 0usize;
     let mut followup_fix_false_count = 0usize;
+    let mut unmatched_records = 0usize;
+    let mut pending_window_records = 0usize;
 
-    for unit_id in dedup_order {
-        let Some(rec) = latest_by_unit_id.remove(&unit_id) else {
-            continue;
-        };
-        let matched = find_attributed_commit(
-            &opts.repo_root,
-            &attr_report.head_sha,
-            &rec.head_sha,
-            &commits_by_sha,
-        );
-        let followup_fix_within_14d =
-            matched.is_some_and(|commit| commit.followup_fix_within_window_upper_bound);
-        if followup_fix_within_14d {
-            followup_fix_true_count += 1;
-        } else {
-            followup_fix_false_count += 1;
+    if skipped_attribution_errors == 0 {
+        for unit_id in dedup_order {
+            let Some(rec) = latest_by_unit_id.remove(&unit_id) else {
+                continue;
+            };
+            let Some(matched) = find_attributed_commit(
+                &opts.repo_root,
+                &attr_report.head_sha,
+                &rec.head_sha,
+                &commits_by_sha,
+            ) else {
+                unmatched_records += 1;
+                continue;
+            };
+            let age_secs = now_epoch_sec.saturating_sub(matched.timestamp);
+            if age_secs < window_secs {
+                pending_window_records += 1;
+                continue;
+            }
+            let followup_fix_within_14d = matched.followup_fix_within_window_upper_bound;
+            if followup_fix_within_14d {
+                followup_fix_true_count += 1;
+            } else {
+                followup_fix_false_count += 1;
+            }
+            let shadow_observation = rec.mode == GateMode::Shadow;
+            let auto_merged = match rec.mode {
+                GateMode::Shadow => false,
+                GateMode::Enforce => rec.eligibility == MergeEligibility::Auto,
+            };
+            let review_evaluated = rec.review_evaluated || !rec.reviewers.is_empty();
+            let coverage_terminal = if review_evaluated && rec.eligibility == MergeEligibility::Auto
+            {
+                Some(CoverageTerminal::Complete)
+            } else {
+                None
+            };
+            let pair_kind = if rec.reviewer_pair_kind.is_empty() {
+                classify_reviewer_pair_kind(&rec.normalized_providers).to_string()
+            } else {
+                rec.reviewer_pair_kind
+            };
+            units.push(UnitMetricsRecord {
+                unit_id: rec.unit_id,
+                tier: rec.tier,
+                eligibility: Some(rec.eligibility),
+                auto_merged,
+                followup_fix_within_14d,
+                review_evaluated,
+                merged_at_epoch_sec: Some(matched.timestamp),
+                coverage_terminal,
+                diff_loc: Some(rec.diff_loc),
+                shadow_observation,
+                outcome_resolved: Some(true),
+                reviewer_pair_kind: Some(pair_kind),
+                same_provider_duplicate: rec.same_provider_duplicate,
+                ..UnitMetricsRecord::default()
+            });
         }
-        let auto_merged = match rec.mode {
-            GateMode::Shadow => false,
-            GateMode::Enforce => rec.eligibility == MergeEligibility::Auto,
-        };
-        let coverage_terminal = if rec.eligibility == MergeEligibility::Auto {
-            Some(CoverageTerminal::Complete)
-        } else {
-            None
-        };
-        units.push(UnitMetricsRecord {
-            unit_id: rec.unit_id,
-            tier: rec.tier,
-            eligibility: Some(rec.eligibility),
-            auto_merged,
-            followup_fix_within_14d,
-            review_evaluated: true,
-            merged_at_epoch_sec: Some(rec.recorded_at_epoch_sec),
-            coverage_terminal,
-            diff_loc: Some(rec.diff_loc),
-            ..UnitMetricsRecord::default()
-        });
     }
 
     if let Some(parent) = opts.out_units_path.parent()
@@ -601,6 +689,9 @@ pub fn link_shadow_ledger(opts: &ShadowLinkOptions) -> Result<ShadowLinkResult, 
         linked_units: units.len(),
         followup_fix_true_count,
         followup_fix_false_count,
+        unmatched_records,
+        pending_window_records,
+        skipped_attribution_errors,
         out_units_path: opts.out_units_path.display().to_string(),
     })
 }
