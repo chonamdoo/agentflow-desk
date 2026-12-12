@@ -421,6 +421,32 @@ fn wall_detector_and_waiting_human_wall_guard_block_interactions_until_terminal_
         Err(WallGuardError::BlockedByHumanWall { .. })
     ));
     assert!(guard_browser_interaction("RUNNING", None, BrowserTool::BrowserClick).is_ok());
+    for tool in [
+        BrowserTool::BrowserOpen,
+        BrowserTool::BrowserClick,
+        BrowserTool::BrowserType,
+        BrowserTool::BrowserScreenshot,
+        BrowserTool::BrowserSnapshot,
+        BrowserTool::BrowserExtract,
+    ] {
+        assert!(guard_browser_interaction("RUNNING", None, tool).is_ok());
+        assert!(guard_browser_interaction("RUNNING", Some(&captcha), tool).is_err());
+        for state in [
+            "WAITING_HUMAN_WALL",
+            "WAITING_APPROVAL",
+            "WAITING_DELEGATION",
+            "DONE",
+            "CANCELLED",
+            "FAILED",
+            "ESTOPPED",
+            "QUIET_SKIP",
+        ] {
+            assert!(
+                guard_browser_interaction(state, None, tool).is_err(),
+                "{state}: {tool:?}"
+            );
+        }
+    }
 
     let finish = resolve_human_wall("WAITING_HUMAN_WALL", WallResolveAction::Finish)
         .expect("finish resolves waiting wall");

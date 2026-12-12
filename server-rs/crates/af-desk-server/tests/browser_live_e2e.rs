@@ -571,6 +571,81 @@ async fn workbench_browser_live_ws_and_http_e2e() {
     h.shutdown().await;
 }
 
+async fn assert_browser_run_blocked(
+    h: &TestHarness,
+    fixture: &FixtureServer,
+    bot_id: &str,
+    run_id: &str,
+    waiting: bool,
+) {
+    let base = format!("/api/bots/{bot_id}/browser");
+    let (status, before) = h
+        .json_req(Method::GET, &format!("{base}/state"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(before["open"], waiting);
+    let artifacts = || {
+        fs::read_dir(h.root.join("data/bot-browser-artifacts").join(bot_id))
+            .expect("bot artifacts")
+            .map(|entry| entry.expect("artifact").file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let files = artifacts();
+    assert!(!files.is_empty());
+    let calls = fixture.clicked_green.load(Ordering::Relaxed);
+    for tool in [
+        "browser_open",
+        "browser_click",
+        "browser_type",
+        "browser_snapshot",
+        "browser_extract",
+        "browser_screenshot",
+    ] {
+        let (st, err) = h
+            .json_req(
+                Method::POST,
+                &format!("{base}/action"),
+                Some(json!({
+                    "tool": tool,
+                    "url": fixture.url("/clicked-green"),
+                    "selector": "form",
+                    "text": "late",
+                    "runId": run_id
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{tool}: {err}");
+        assert_eq!(err["error"]["code"], "blocked_by_human_wall");
+    }
+    if waiting {
+        let (st, err) = h
+            .json_req(
+                Method::POST,
+                &format!("{base}/action"),
+                Some(json!({ "tool": "browser_open", "url": fixture.url("/clicked-green") })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{err}");
+        assert_eq!(err["error"]["code"], "blocked_by_human_wall");
+    }
+    let (st, err) = h
+        .json_req(
+            Method::POST,
+            &format!("{base}/action"),
+            Some(json!({ "tool": "browser_upload", "runId": run_id, "files": ["late.txt"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["error"]["code"], "unknown_browser_tool");
+    let (status, after) = h
+        .json_req(Method::GET, &format!("{base}/state"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(before, after);
+    assert_eq!(artifacts(), files);
+    assert_eq!(fixture.clicked_green.load(Ordering::Relaxed), calls);
+}
+
 #[tokio::test]
 async fn bots_browser_live_w14_redaction_wall_and_fail_closed_e2e() {
     let h = TestHarness::start("bots").await;
@@ -868,15 +943,7 @@ async fn bots_browser_live_w14_redaction_wall_and_fail_closed_e2e() {
         .await;
     assert!(st_trav == StatusCode::BAD_REQUEST || st_trav == StatusCode::NOT_FOUND);
 
-    let (st_blocked_click, blocked_click) = h
-        .json_req(
-            Method::POST,
-            &format!("/api/bots/{bot_id}/browser/action"),
-            Some(json!({ "tool": "browser_click", "runId": run_id, "selector": "form" })),
-        )
-        .await;
-    assert_eq!(st_blocked_click, StatusCode::CONFLICT, "{blocked_click}");
-    assert_eq!(blocked_click["error"]["code"], "blocked_by_human_wall");
+    assert_browser_run_blocked(&h, &fixture, &bot_id, &run_id, true).await;
 
     let (st_bad_resolve, bad_resolve) = h
         .json_req(
@@ -913,6 +980,7 @@ async fn bots_browser_live_w14_redaction_wall_and_fail_closed_e2e() {
     assert_eq!(resolved["ok"], true);
     assert_eq!(resolved["runId"], run_id);
     assert_eq!(resolved["runState"], "DONE");
+    assert_browser_run_blocked(&h, &fixture, &bot_id, &run_id, false).await;
 
     let (st_second, second_err) = h
         .json_req(

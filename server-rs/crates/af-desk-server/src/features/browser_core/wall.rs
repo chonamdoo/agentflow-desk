@@ -289,7 +289,7 @@ pub fn guard_browser_interaction(
     active_wall: Option<&WallDetection>,
     tool: BrowserTool,
 ) -> Result<(), WallGuardError> {
-    if !tool.is_interact() {
+    if tool == BrowserTool::BrowserClose {
         return Ok(());
     }
     let state = run_state.trim();

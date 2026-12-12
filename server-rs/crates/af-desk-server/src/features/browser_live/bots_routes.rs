@@ -314,6 +314,8 @@ async fn handle_action(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    let slot = manager.bot_slot(&policy.bot_id).await;
+    let mut guard = slot.lock().await;
     let run_state = if let Some(ref rid) = run_id {
         let b_clone = policy.bot_id.clone();
         let r_clone = rid.clone();
@@ -329,20 +331,14 @@ async fn handle_action(
         None
     };
 
-    let slot = manager.bot_slot(&policy.bot_id).await;
-    let mut guard = slot.lock().await;
-    let current_wall = guard.as_ref().and_then(|s| s.active_wall.clone());
-    if decision.tool.is_interact() {
-        let effective_state = run_state.as_deref().unwrap_or("RUNNING");
-        if let Err(err) =
-            guard_browser_interaction(effective_state, current_wall.as_ref(), decision.tool)
-        {
-            return ctx.err(
-                StatusCode::CONFLICT,
-                "blocked_by_human_wall",
-                &err.to_string(),
-            );
-        }
+    let current_wall = guard.as_ref().and_then(|s| s.active_wall.as_ref());
+    let effective_state = run_state.as_deref().unwrap_or("RUNNING");
+    if let Err(err) = guard_browser_interaction(effective_state, current_wall, decision.tool) {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "blocked_by_human_wall",
+            &err.to_string(),
+        );
     }
 
     let exec = BotToolExecContext {
