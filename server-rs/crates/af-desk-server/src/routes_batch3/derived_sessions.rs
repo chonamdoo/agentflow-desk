@@ -1915,6 +1915,24 @@ async fn run_get_checkpoints(
     ))
 }
 
+fn restore_is_read_only(db: &DeskDb, data_dir: &Path, session: &SessionRecord) -> bool {
+    session
+        .forked_from
+        .as_ref()
+        .and_then(|source| source.get("kind"))
+        .and_then(Value::as_str)
+        == Some("review")
+        || af_desk_db::normalize_autonomy_level(Some(&session.autonomy)) == Some("read_only")
+        || crate::policy_shadow::evaluate_session_autonomy_on_db(
+            db,
+            &af_desk_db::read_settings_json(data_dir),
+            session,
+            None,
+            None,
+        )
+        .0 == af_protocol::policy::AutonomyLevel::ReadOnly
+}
+
 async fn run_restore(
     ctx: &Batch3Context<'_>,
     sid: &str,
@@ -1994,11 +2012,15 @@ async fn run_restore(
     }
 
     let sid_owned = sid.to_string();
+    let data_dir = ctx.data_dir.to_path_buf();
     let (session, checkpoints) = run_db(ctx.db, move |db| {
-        Ok((
-            db.get_session(&sid_owned)?,
-            db.list_session_checkpoints(&sid_owned)?,
-        ))
+        let session = db.get_session(&sid_owned)?;
+        let checkpoints = if restore_is_read_only(db, &data_dir, &session) {
+            None
+        } else {
+            Some(db.list_session_checkpoints(&sid_owned)?)
+        };
+        Ok((session, checkpoints))
     })
     .await
     .map_err(|e| RouteErr::db(e, ctx))?;
@@ -2018,6 +2040,12 @@ async fn run_restore(
         ));
     }
 
+    const READ_ONLY: (&str, &str) = (
+        "session_read_only",
+        "Cannot restore files in a read-only session",
+    );
+    let checkpoints = checkpoints
+        .ok_or_else(|| RouteErr::json(StatusCode::CONFLICT, READ_ONLY.0, READ_ONLY.1))?;
     let target_cp = if let Some(tid) = turn_id {
         let turn_cp = checkpoints
             .iter()
@@ -2077,14 +2105,31 @@ async fn run_restore(
     };
 
     let sid_restore = sid.to_string();
+    let db = Arc::clone(ctx.db);
+    let data_dir = ctx.data_dir.to_path_buf();
     let (restored, deleted) =
         run_with_workspace_write_lease(ctx, &top, "restore_failed", move |leased_top| async move {
-            restore_commit_into_workdir(&leased_top, &sid_restore, &commit_to_restore, &paths)
-                .await
-                .map_err(|m| (StatusCode::CONFLICT, "restore_failed", m))
+            let sid = sid_restore.clone();
+            let read_only = run_db(&db, move |db| {
+                Ok(restore_is_read_only(db, &data_dir, &db.get_session(&sid)?))
+            })
+            .await?;
+            if read_only {
+                return Ok(Err((
+                    StatusCode::CONFLICT,
+                    READ_ONLY.0,
+                    READ_ONLY.1.to_string(),
+                )));
+            }
+            let result =
+                restore_commit_into_workdir(&leased_top, &sid_restore, &commit_to_restore, &paths)
+                    .await
+                    .map_err(|m| (StatusCode::CONFLICT, "restore_failed", m));
+            Ok(result)
         })
         .await
         .map_err(|r| RouteErr::Raw(Box::new(r)))?
+        .map_err(|e| RouteErr::db(e, ctx))?
         .map_err(|(s, c, m)| RouteErr::json(s, c, m))?;
 
     let capture_failed = crate::self_improvement::capture_rollback(
