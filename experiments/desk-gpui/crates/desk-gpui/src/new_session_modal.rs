@@ -54,9 +54,11 @@ pub struct NewSessionState {
     pub available_providers: Vec<String>,
     pub disabled_providers: Vec<String>,
     pub available_picker_providers: Vec<PickerProvider>,
+    pub picker_loaded: bool,
     pub picker_providers: Vec<PickerProvider>,
     pub selected_provider_id: Option<String>,
     pub selected_model_id: Option<String>,
+    pub needs_reselection: bool,
     pub selected_effort: Option<String>,
     pub accounts: Vec<ProviderAccountWithStatus>,
     pub selected_account_id: Option<String>,
@@ -129,7 +131,9 @@ impl NewSessionState {
         if let Some(pid) = &self.selected_provider_id
             && !self.providers.iter().any(|p| p == pid)
         {
+            self.needs_reselection = true;
             self.selected_provider_id = None;
+            self.selected_account_id = None;
             self.selected_model_id = None;
             self.selected_effort = None;
         }
@@ -154,6 +158,7 @@ impl NewSessionState {
             .collect();
         if let Some(pid) = self.selected_provider_id.clone() {
             if is_provider_in_disabled_list(&self.registry, &pid, &self.disabled_providers) {
+                self.needs_reselection = true;
                 self.selected_provider_id = None;
                 self.selected_model_id = None;
                 self.selected_effort = None;
@@ -166,10 +171,11 @@ impl NewSessionState {
                     effort: self.selected_effort.clone(),
                 },
                 true,
-                true,
             ) {
                 self.selected_model_id = norm.model;
                 self.selected_effort = norm.effort;
+            } else if self.picker_loaded || self.selected_model_id.is_some() {
+                self.needs_reselection = true;
             }
         } else {
             self.selected_model_id = None;
@@ -199,13 +205,22 @@ impl NewSessionState {
     }
 
     pub fn sync_picker_providers(&mut self, providers: Vec<PickerProvider>) {
+        self.picker_loaded = true;
         self.available_picker_providers = providers;
         self.rebuild_picker_providers();
+    }
+
+    fn confirm_selection(&mut self) {
+        self.needs_reselection = false;
+        if self.error_message.as_deref() == Some(crate::model_picker::RESELECT_MODEL_KO) {
+            self.error_message = None;
+        }
     }
 
     pub fn select_model(&mut self, selection: ModelSelection) {
         let trimmed = selection.provider.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            self.confirm_selection();
             self.selected_provider_id = None;
             self.selected_model_id = None;
             self.selected_effort = None;
@@ -216,11 +231,19 @@ impl NewSessionState {
         if is_provider_in_disabled_list(&self.registry, trimmed, &self.disabled_providers) {
             return;
         }
-        let normalized = if self.picker_providers.is_empty() {
+        let normalized = if !self.picker_loaded
+            && selection.model.is_none()
+            && self.providers.iter().any(|pid| pid == trimmed)
+        {
             selection
+        } else if let Some(normalized) =
+            normalize_selection(&self.picker_providers, &selection, true)
+        {
+            normalized
         } else {
-            normalize_selection(&self.picker_providers, &selection, true, true).unwrap_or(selection)
+            return;
         };
+        self.confirm_selection();
         let provider_changed =
             self.selected_provider_id.as_deref() != Some(normalized.provider.as_str());
         self.selected_provider_id = Some(normalized.provider);
@@ -259,6 +282,7 @@ impl NewSessionState {
         if self.providers.is_empty() {
             return;
         }
+        self.confirm_selection();
         let cur = self
             .selected_provider_id
             .as_ref()
@@ -280,11 +304,11 @@ impl NewSessionState {
                     effort: None,
                 },
                 true,
-                true,
             ) {
                 self.selected_model_id = norm.model;
                 self.selected_effort = norm.effort;
             } else {
+                self.needs_reselection = self.picker_loaded;
                 self.selected_model_id = None;
                 self.selected_effort = None;
             }
@@ -364,6 +388,10 @@ impl NewSessionState {
     }
 
     pub fn build_submit(&mut self) -> Option<NewSessionSubmit> {
+        if self.needs_reselection {
+            self.error_message = Some(crate::model_picker::RESELECT_MODEL_KO.to_string());
+            return None;
+        }
         if self.read_only_guard_reason().is_some() {
             return None;
         }
@@ -560,8 +588,8 @@ impl NewSessionModal {
             self.state.submitting = true;
             self.state.error_message = None;
             (self.on_submit)(payload);
-            cx.notify();
         }
+        cx.notify();
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1395,14 +1423,47 @@ mod tests {
 
         state.sync_disabled_providers(vec!["claude".to_string()]);
         assert_eq!(state.providers, vec!["auto", "codex", "gemini"]);
-        assert_eq!(state.selected_provider_label(), "auto");
+        state.composer.replace_text_in_range(None, "보존할 초안");
+        assert!(state.build_submit().is_none());
 
         state.cycle_provider();
+        assert_eq!(state.build_submit().unwrap().text, "보존할 초안");
         assert_eq!(state.selected_provider_label(), "codex");
 
         state.sync_disabled_providers(Vec::new());
         assert_eq!(state.providers, vec!["auto", "claude", "codex", "gemini"]);
         assert_eq!(state.selected_provider_label(), "codex");
+    }
+
+    #[test]
+    fn provider_without_model_needs_reselection_after_empty_refresh() {
+        let mut state = NewSessionState::default();
+        state.sync_options(Vec::new(), vec!["codex".into()]);
+        state.composer.replace_text_in_range(None, "보존");
+        let choice = ModelSelection {
+            provider: "codex".into(),
+            model: None,
+            effort: None,
+        };
+        state.select_model(choice.clone());
+        assert_eq!(
+            state.build_submit().unwrap().provider.as_deref(),
+            Some("codex")
+        );
+        state.sync_picker_providers(Vec::new());
+        state.select_model(choice.clone());
+        assert!(state.build_submit().is_none());
+        state.sync_picker_providers(vec![PickerProvider {
+            id: "codex".into(),
+            display_name: "Codex".into(),
+            supports_effort: false,
+            models: vec![],
+            discovery_status: None,
+            discovery_error: None,
+        }]);
+        assert!(state.build_submit().is_none());
+        state.select_model(choice);
+        assert_eq!(state.build_submit().unwrap().text, "보존");
     }
 
     #[test]
@@ -1538,7 +1599,28 @@ mod tests {
         assert_eq!(state.selected_model_id.as_deref(), Some("opus"));
         assert_eq!(state.selected_effort.as_deref(), Some("medium"));
 
+        let mut refreshed = state.picker_providers.clone();
+        refreshed[0].models.retain(|m| m.id != "opus");
+        state.sync_picker_providers(refreshed);
+        assert!(state.build_submit().is_none());
+        assert_eq!(state.selected_model_id.as_deref(), Some("opus"));
+        assert_eq!(state.composer.text(), "새 작업 요청");
+        state.select_model(ModelSelection {
+            provider: "claude".into(),
+            model: Some("sonnet".into()),
+            effort: Some("low".into()),
+        });
+        state.select_model(ModelSelection {
+            provider: "claude".into(),
+            model: Some("opus".into()),
+            effort: None,
+        });
+        let submit = state.build_submit().expect("explicit choice");
+        assert_eq!(submit.model.as_deref(), Some("sonnet"));
+        assert_eq!(submit.effort.as_deref(), Some("low"));
+
         state.sync_disabled_providers(vec!["claude".to_string()]);
+        assert!(state.build_submit().is_none());
         assert_eq!(state.picker_providers.len(), 1);
         assert_eq!(state.picker_providers[0].id, "codex");
         assert_eq!(state.selected_provider_label(), "auto");

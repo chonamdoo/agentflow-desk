@@ -2261,6 +2261,7 @@ pub struct DeskApp {
     session_model_context_slot: Arc<Mutex<HashMap<String, SessionModelContext>>>,
     explicit_model_override_sessions: Arc<Mutex<HashSet<String>>>,
     picker_providers: Vec<PickerProvider>,
+    picker_catalog_loaded: bool,
     settings_providers: serde_json::Value,
     pub(crate) sessions_meta: HashMap<String, SessionModelMeta>,
     side_chat_sessions: HashSet<String>,
@@ -5006,6 +5007,7 @@ impl DeskApp {
             session_model_context_slot,
             explicit_model_override_sessions,
             picker_providers: Vec::new(),
+            picker_catalog_loaded: false,
             settings_providers: serde_json::Value::Null,
             provider_registry: Default::default(),
             provider_registry_slot,
@@ -5897,7 +5899,6 @@ impl DeskApp {
                 .lock()
                 .expect("draft_models_by_project")
                 .get(pid)
-                .filter(|saved| !self.is_provider_disabled(&saved.provider))
                 .cloned();
             if let Some(saved) = saved_project_draft {
                 Some(saved)
@@ -5934,13 +5935,7 @@ impl DeskApp {
             }
         } else {
             *self.draft_project_slot.lock().expect("draft_project") = None;
-            let saved_home_draft = self
-                .draft_model_slot
-                .lock()
-                .expect("draft_model")
-                .as_ref()
-                .filter(|saved| !self.is_provider_disabled(&saved.provider))
-                .cloned();
+            let saved_home_draft = self.draft_model_slot.lock().expect("draft_model").clone();
             saved_home_draft.or_else(|| self.resolve_role_default("orchestrator"))
         };
 
@@ -5949,9 +5944,19 @@ impl DeskApp {
         }
         let auth_needed = self.auth_needed_picker_providers();
         let thread_registry = self.provider_registry.clone();
+        let catalog = self.picker_catalog_loaded.then_some(enabled_providers);
+        let scope = if let Some(sid) = &self.active_session_id {
+            thread_pane::PickerScope::Session(sid.clone())
+        } else if self.center_mode == CenterMode::Project
+            && let Some(pid) = &self.active_project_id
+        {
+            thread_pane::PickerScope::Project(pid.clone())
+        } else {
+            thread_pane::PickerScope::Home
+        };
         self.thread_pane.update(cx, |pane, cx| {
             pane.set_provider_registry(thread_registry, cx);
-            pane.set_model_picker_state(enabled_providers, selection, false, cx);
+            pane.set_model_picker_state(scope, catalog, selection, false, cx);
             pane.set_auth_needed_providers(auth_needed, cx);
         });
     }
@@ -12185,6 +12190,7 @@ impl DeskApp {
             self.setup_state.settings_setup_completed =
                 desk_protocol::is_setup_completed_in_settings(&snap.settings)
                     || settings_doc.is_setup_completed();
+            self.picker_catalog_loaded = true;
             self.picker_providers = parse_picker_providers_with_registry(
                 &registry,
                 &snap.runner.providers,
@@ -13117,17 +13123,18 @@ impl DeskApp {
             modal.set_registry(snap_registry.clone(), cx);
             modal.set_providers(bot_picker_providers, cx);
         });
-        let af_start_picker_providers = state.snapshot.as_ref().map(|snap| {
-            model_picker::parse_picker_providers(&snap.runner.providers)
-                .into_iter()
-                .filter(|p| !self.is_provider_disabled(&p.id))
-                .collect()
-        });
+        let af_start_picker_providers = state
+            .snapshot
+            .as_ref()
+            .map(|snap| model_picker::parse_picker_providers(&snap.runner.providers));
+        let accounts = &self.provider_accounts_state;
         let af_start_wf_defaults = self.af_workflow_defaults.clone();
         self.af_start_modal.update(cx, |modal, cx| {
             modal.state.set_registry(snap_registry.clone());
             if let Some(providers) = af_start_picker_providers {
-                modal.state.set_picker_providers(providers);
+                modal
+                    .state
+                    .set_runner_catalog(providers, |id| accounts.is_provider_disabled(id));
             }
             modal.state.sync_workflow_defaults(af_start_wf_defaults);
             cx.notify();

@@ -5977,8 +5977,10 @@ impl BotsPane {
     }
 
     fn select_bot_model(&mut self, bot_id: &str, next: ModelSelection, cx: &mut Context<Self>) {
-        let normalized =
-            normalize_selection(&self.picker_providers, &next, false, false).unwrap_or(next);
+        let Some(normalized) = normalize_selection(&self.picker_providers, &next, false) else {
+            self.close_model_picker(cx);
+            return;
+        };
         self.optimistic_bot_models
             .insert(bot_id.to_string(), normalized.clone());
         self.model_picker_tab_provider = Some(normalized.provider.clone());

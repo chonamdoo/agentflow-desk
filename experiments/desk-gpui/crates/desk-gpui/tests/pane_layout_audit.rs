@@ -1848,7 +1848,13 @@ fn measure_thread_pane(
                 .to_string();
         pane.session_status = "running".to_string();
         pane.layout_probe = Some(Arc::clone(&probe));
-        pane.set_model_picker_state(sample_picker_providers(), None, false, cx);
+        pane.set_model_picker_state(
+            Default::default(),
+            Some(sample_picker_providers()),
+            None,
+            false,
+            cx,
+        );
         pane
     });
 

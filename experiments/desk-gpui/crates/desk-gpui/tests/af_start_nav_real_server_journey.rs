@@ -85,7 +85,7 @@ if [ "$1" = "install" ]; then
   exit 78
 fi
 if [ "$1" = "start" ]; then
-  printf '%s\n' "$@" > "{start_marker_str}"
+  printf '%s\n' "$@" >> "{start_marker_str}"
   case "$*" in
     *journey-start-*)
       while [ "$#" -gt 1 ]; do
@@ -618,6 +618,9 @@ async fn verify_start_modes(
     marker_path: &Path,
 ) {
     for provider in ["claude", "codex"] {
+        if let Err(error) = std::fs::remove_file(marker_path) {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        }
         ui_tx
             .send(BackendMsg::OpenAfStartModal {
                 project_id: "proj-nav-1".into(),
@@ -666,6 +669,67 @@ async fn verify_start_modes(
                 })
             })
             .expect("select provider and model");
+        if managed {
+            let original = app_entity
+                .update(cx, |app, cx| {
+                    app.af_start_modal.update(cx, |modal, cx| {
+                        let original = modal.state.picker_providers.clone();
+                        let mut refreshed = original.clone();
+                        let provider = refreshed.iter_mut().find(|p| p.id == "claude").unwrap();
+                        provider.models.retain(|m| m.id != DISCOVERED_MODEL);
+                        modal.state.set_picker_providers(refreshed);
+                        cx.notify();
+                        original
+                    })
+                })
+                .expect("refresh provider catalog");
+            any_win
+                .update(cx, |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+            cx.update(|cx| {
+                trigger_rendered_click(any_win, probe, click_probe, "af-start-submit", cx)
+            })
+            .expect("submit removed model");
+            app_entity
+                .update(cx, |app, cx| {
+                    assert!(app.show_af_start_modal);
+                    app.af_start_modal.update(cx, |modal, cx| {
+                        assert_eq!(
+                            modal.state.validation_error_ko.as_deref(),
+                            Some(crate::model_picker::RESELECT_MODEL_KO)
+                        );
+                        assert_eq!(modal.state.title_composer.text(), title);
+                        assert!(!modal.state.submitting);
+                        assert!(!marker_path.exists());
+                        modal.state.set_picker_providers(original);
+                        cx.notify();
+                    });
+                })
+                .expect("restore catalog without user selection");
+            any_win
+                .update(cx, |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+            cx.update(|cx| {
+                trigger_rendered_click(any_win, probe, click_probe, "af-start-submit", cx)
+            })
+            .expect("submit after automatic catalog restoration");
+            app_entity
+                .update(cx, |app, cx| {
+                    assert!(app.show_af_start_modal);
+                    app.af_start_modal.update(cx, |modal, cx| {
+                        assert!(!marker_path.exists());
+                        assert!(!modal.state.submitting);
+                        assert_eq!(modal.state.title_composer.text(), title);
+                        assert_eq!(
+                            modal.state.validation_error_ko.as_deref(),
+                            Some(crate::model_picker::RESELECT_MODEL_KO)
+                        );
+                        modal.state.select_model(Some(DISCOVERED_MODEL.into()));
+                        cx.notify();
+                    });
+                })
+                .expect("reselect after refusal");
+        }
         any_win
             .update(cx, |_, window, cx| window.draw(cx).clear())
             .expect("draw start modal");
@@ -679,6 +743,7 @@ async fn verify_start_modes(
         .await;
         let log = std::fs::read_to_string(marker_path).expect("read fake af arguments");
         let argv: Vec<_> = log.lines().collect();
+        assert_eq!(argv.iter().filter(|arg| **arg == "start").count(), 1);
         assert!(
             argv.windows(2).any(|pair| pair == ["--title", &title]),
             "{argv:?}"
