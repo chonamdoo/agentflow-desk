@@ -3712,7 +3712,9 @@ mod tests {
                 let resp_body = match step {
                     0 => {
                         assert!(
-                            req.starts_with("POST /api/orchestration/home/project-request HTTP/1.1"),
+                            req.starts_with(
+                                "POST /api/orchestration/home/project-request HTTP/1.1"
+                            ),
                             "unexpected direct request: {req}"
                         );
                         assert_eq!(parsed["content"], "Ship login fix");
@@ -3731,7 +3733,9 @@ mod tests {
                     }
                     1 => {
                         assert!(
-                            req.starts_with("POST /api/orchestration/home/project-request HTTP/1.1"),
+                            req.starts_with(
+                                "POST /api/orchestration/home/project-request HTTP/1.1"
+                            ),
                             "unexpected ambiguous request: {req}"
                         );
                         assert_eq!(parsed["projectName"], "dup");

@@ -773,72 +773,94 @@ fn verify_project_picker(
         let callback = Rc::clone(&picks);
         let holder = Rc::new(RefCell::new(None));
         let output = Rc::clone(&holder);
-        let picker = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    point(px(0.0), px(0.0)), size(px(width), px(height)),
-                ))),
-                show: false,
-                focus: true,
-                ..Default::default()
-            },
-            move |_, cx| {
-                let entity = cx.new(|cx| {
-                let mut modal = GlobalSearchModal::new(cx, GlobalSearchCallbacks {
-                    on_search: Arc::new(|_, _, _| panic!("project names reached transcript search")),
-                    on_jump: Arc::new(|_, _, _| panic!("project selection jumped to a transcript")),
-                    on_close: Arc::new(|| {}),
-                });
-                modal.set_theme_mode(mode, cx);
-                modal.open_directory(
-                    "프로젝트 전환",
-                    entries,
-                    Some(Rc::new(move |id, _, _| callback.borrow_mut().push(id.to_owned()))),
-                    cx,
-                );
-                modal
-                });
-                *output.borrow_mut() = Some(entity.clone());
-                entity
-            },
-        ).map_err(|e| format!("open project picker: {e}"))?;
+        let picker = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(px(width), px(height)),
+                    ))),
+                    show: false,
+                    focus: true,
+                    ..Default::default()
+                },
+                move |_, cx| {
+                    let entity = cx.new(|cx| {
+                        let mut modal = GlobalSearchModal::new(
+                            cx,
+                            GlobalSearchCallbacks {
+                                on_search: Arc::new(|_, _, _| {
+                                    panic!("project names reached transcript search")
+                                }),
+                                on_jump: Arc::new(|_, _, _| {
+                                    panic!("project selection jumped to a transcript")
+                                }),
+                                on_close: Arc::new(|| {}),
+                            },
+                        );
+                        modal.set_theme_mode(mode, cx);
+                        modal.open_directory(
+                            "프로젝트 전환",
+                            entries,
+                            Some(Rc::new(move |id, _, _| {
+                                callback.borrow_mut().push(id.to_owned())
+                            })),
+                            cx,
+                        );
+                        modal
+                    });
+                    *output.borrow_mut() = Some(entity.clone());
+                    entity
+                },
+            )
+            .map_err(|e| format!("open project picker: {e}"))?;
         let modal = holder.borrow_mut().take().ok_or("missing picker entity")?;
         let window: AnyWindowHandle = picker.into();
-        window.update(cx, |_, window, cx| {
-            let key = |name: &str, window: &mut Window, cx: &mut App| {
-                window.dispatch_keystroke(Keystroke {
-                    modifiers: Modifiers::default(),
-                    key: name.to_owned(),
-                    key_char: None,
-                }, cx);
+        window
+            .update(cx, |_, window, cx| {
+                let key = |name: &str, window: &mut Window, cx: &mut App| {
+                    window.dispatch_keystroke(
+                        Keystroke {
+                            modifiers: Modifiers::default(),
+                            key: name.to_owned(),
+                            key_char: None,
+                        },
+                        cx,
+                    );
+                    window.draw(cx).clear();
+                };
+                modal.update(cx, |m, cx| m.open_and_focus(window, cx));
                 window.draw(cx).clear();
-            };
-            modal.update(cx, |m, cx| m.open_and_focus(window, cx));
-            window.draw(cx).clear();
-            key("end", window, cx);
-            key("enter", window, cx);
-            modal.update(cx, |m, cx| {
-                let next = Rc::clone(&picks);
-                m.open_directory(
-                    "프로젝트 전환",
-                    crate::project_directory(projects, crate::ProjectPicker::Switch),
-                    Some(Rc::new(move |id, _, _| next.borrow_mut().push(id.to_owned()))),
-                    cx,
-                );
-                m.open_and_focus(window, cx);
-                m.replace_text_in_range(None, "없는결과", window, cx);
-            });
-            window.draw(cx).clear();
-            key("enter", window, cx);
-            modal.update(cx, |m, cx| {
-                m.replace_text_in_range(Some(0..4), "한글끝번호100", window, cx);
-            });
-            window.draw(cx).clear();
-            key("enter", window, cx);
-            window.remove_window();
-        }).map_err(|e| format!("drive project picker: {e}"))?;
+                key("end", window, cx);
+                key("enter", window, cx);
+                modal.update(cx, |m, cx| {
+                    let next = Rc::clone(&picks);
+                    m.open_directory(
+                        "프로젝트 전환",
+                        crate::project_directory(projects, crate::ProjectPicker::Switch),
+                        Some(Rc::new(move |id, _, _| {
+                            next.borrow_mut().push(id.to_owned())
+                        })),
+                        cx,
+                    );
+                    m.open_and_focus(window, cx);
+                    m.replace_text_in_range(None, "없는결과", window, cx);
+                });
+                window.draw(cx).clear();
+                key("enter", window, cx);
+                modal.update(cx, |m, cx| {
+                    m.replace_text_in_range(Some(0..4), "한글끝번호100", window, cx);
+                });
+                window.draw(cx).clear();
+                key("enter", window, cx);
+                window.remove_window();
+            })
+            .map_err(|e| format!("drive project picker: {e}"))?;
         if picks.borrow().as_slice() != [last, expected_id.to_owned()] {
-            return Err(format!("End, empty and Korean selection: {:?}", picks.borrow()));
+            return Err(format!(
+                "End, empty and Korean selection: {:?}",
+                picks.borrow()
+            ));
         }
     }
     Ok(())
@@ -1034,11 +1056,14 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
                 "path": folder,
             }),
         );
-        last_id = reply["project"]["id"].as_str()
-            .ok_or_else(|| format!("missing project ID for {index}"))?.to_owned();
+        last_id = reply["project"]["id"]
+            .as_str()
+            .ok_or_else(|| format!("missing project ID for {index}"))?
+            .to_owned();
         ids.insert(last_id.clone());
     }
-    let mut snapshot = rt.block_on(client.get_snapshot())
+    let mut snapshot = rt
+        .block_on(client.get_snapshot())
         .map_err(|e| format!("project snapshot: {e}"))?;
     snapshot.projects.retain(|p| ids.contains(&p.id));
     verify_project_picker(cx, &snapshot.projects, &last_id)?;

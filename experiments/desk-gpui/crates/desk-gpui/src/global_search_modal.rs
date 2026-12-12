@@ -13,8 +13,8 @@ use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
-    Pixels, Point, ScrollHandle, SharedString, Stateful, Styled, StyledText, Task, TextRun,
-    ScrollStrategy, UTF16Selection, UnderlineStyle, UniformListScrollHandle, Window, actions, div,
+    Pixels, Point, ScrollHandle, ScrollStrategy, SharedString, Stateful, Styled, StyledText, Task,
+    TextRun, UTF16Selection, UnderlineStyle, UniformListScrollHandle, Window, actions, div,
     prelude::*, px, rgb, rgba, size, uniform_list,
 };
 
@@ -445,7 +445,11 @@ impl GlobalSearchModal {
             (self.callbacks.on_close)();
             pick(id, window, cx);
         } else {
-            self.project_filter = self.projects.iter().find(|p| p.id == id).map(|p| p.id.clone());
+            self.project_filter = self
+                .projects
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| p.id.clone());
             self.trigger_search(None, false, cx);
         }
         cx.notify();
@@ -469,7 +473,9 @@ impl GlobalSearchModal {
     }
 
     pub(crate) fn project_pm_sessions(&self, project_id: &str) -> Vec<DirectoryEntry> {
-        let mut entries: Vec<_> = self.sessions.values()
+        let mut entries: Vec<_> = self
+            .sessions
+            .values()
             .filter(|s| {
                 !s.archived && s.role == "pm" && s.project_id.as_deref() == Some(project_id)
             })
@@ -477,7 +483,8 @@ impl GlobalSearchModal {
                 id: s.id.clone(),
                 title: s.title.clone(),
                 detail: format!("{} · {}", s.provider, s.status),
-            }).collect();
+            })
+            .collect();
         entries.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.id.cmp(&b.id)));
         entries
     }
@@ -656,11 +663,16 @@ impl GlobalSearchModal {
             self.selected_index = 0;
             return;
         }
-        let next = self.selected_index.saturating_add_signed(delta).min(len - 1);
+        let next = self
+            .selected_index
+            .saturating_add_signed(delta)
+            .min(len - 1);
         if next != self.selected_index {
             self.selected_index = next;
             if let Some(directory) = &self.directory {
-                directory.scroll.scroll_to_item(next, ScrollStrategy::Center);
+                directory
+                    .scroll
+                    .scroll_to_item(next, ScrollStrategy::Center);
             }
             cx.notify();
         }
@@ -827,12 +839,13 @@ impl GlobalSearchModal {
             .child(div().flex_1().min_w_0().overflow_hidden().child(input))
             .when(!self.query_buffer.text().is_empty(), |row| {
                 row.child(
-                    render_filter_pill("directory-clear", "지우기", false, palette)
-                        .on_click(cx.listener(|this, _, _, cx| {
+                    render_filter_pill("directory-clear", "지우기", false, palette).on_click(
+                        cx.listener(|this, _, _, cx| {
                             this.query_buffer.clear();
                             this.refilter_directory();
                             cx.notify();
-                        })),
+                        }),
+                    ),
                 )
             })
             .child(
@@ -846,11 +859,13 @@ impl GlobalSearchModal {
             .py(px(space::S2U))
             .text_size(px(type_scale::XS2))
             .text_color(rgb(palette.fg2))
-            .child(if directory.load.is_some() || directory.load_error.is_some() {
-                directory.title.to_string()
-            } else {
-                format!("{} · {count}개", directory.title)
-            });
+            .child(
+                if directory.load.is_some() || directory.load_error.is_some() {
+                    directory.title.to_string()
+                } else {
+                    format!("{} · {count}개", directory.title)
+                },
+            );
         let body = div().flex_1().min_h_0().w_full().overflow_hidden();
         let body = if count == 0 {
             let message = if directory.load.is_some() {
@@ -875,7 +890,8 @@ impl GlobalSearchModal {
                     cx.processor(move |this, range: Range<usize>, _, cx| {
                         let mut rows = Vec::with_capacity(range.len());
                         for ix in range {
-                            let Some(entry) = this.directory.as_ref().and_then(|d| d.entry(ix)) else {
+                            let Some(entry) = this.directory.as_ref().and_then(|d| d.entry(ix))
+                            else {
                                 continue;
                             };
                             let id = entry.id.clone();
@@ -890,7 +906,11 @@ impl GlobalSearchModal {
                                     .flex()
                                     .flex_col()
                                     .gap(px(space::S1U))
-                                    .bg(if selected { rgb(palette.s2) } else { rgb(palette.s1) })
+                                    .bg(if selected {
+                                        rgb(palette.s2)
+                                    } else {
+                                        rgb(palette.s1)
+                                    })
                                     .border_1()
                                     .border_color(if selected {
                                         palette.active_border()
@@ -936,12 +956,11 @@ impl GlobalSearchModal {
             .text_size(px(type_scale::XS2))
             .text_color(rgb(palette.fg2))
             .when_some(directory.entry(self.selected_index), |footer, entry| {
-                footer.child(
-                    div()
-                        .truncate()
-                        .text_color(rgb(palette.fg))
-                        .child(format!("{} / {count}   {}", self.selected_index + 1, entry.title)),
-                )
+                footer.child(div().truncate().text_color(rgb(palette.fg)).child(format!(
+                    "{} / {count}   {}",
+                    self.selected_index + 1,
+                    entry.title
+                )))
             })
             .child("↑ ↓ 이동    Home 처음    End 마지막    Enter 선택    Esc 돌아가기");
         build_global_search_card_shell(palette, header, heading, body, footer)
@@ -1515,23 +1534,37 @@ pub fn render_global_search_surface(
                 |project| project.name.clone(),
             );
         project_row = project_row.child(
-            render_filter_pill("global-search-choose-project", label, snap.project_filter.is_some(), palette)
-                .min_w_0()
-                .max_w_full()
-                .truncate()
-                .on_click(move |_, _, app| {
-                    modal.update(app, |this, cx| {
-                        let entries = this.projects.iter().map(|project| DirectoryEntry {
+            render_filter_pill(
+                "global-search-choose-project",
+                label,
+                snap.project_filter.is_some(),
+                palette,
+            )
+            .min_w_0()
+            .max_w_full()
+            .truncate()
+            .on_click(move |_, _, app| {
+                modal.update(app, |this, cx| {
+                    let entries = this
+                        .projects
+                        .iter()
+                        .map(|project| DirectoryEntry {
                             id: project.id.clone(),
                             title: project.name.clone(),
                             detail: project.id.clone(),
-                        }).collect();
-                        this.open_directory("검색할 프로젝트", entries, None, cx);
-                    });
-                }),
+                        })
+                        .collect();
+                    this.open_directory("검색할 프로젝트", entries, None, cx);
+                });
+            }),
         );
     }
-    for (ix, proj) in snap.projects.iter().enumerate().filter(|_| snap.projects.len() <= 3) {
+    for (ix, proj) in snap
+        .projects
+        .iter()
+        .enumerate()
+        .filter(|_| snap.projects.len() <= 3)
+    {
         let pid = proj.id.clone();
         let mut pill = render_filter_pill(
             ("global-search-proj", ix),
@@ -2011,7 +2044,12 @@ impl Render for GlobalSearchModal {
         let input_hook = SearchQueryInputHook {
             modal: Some(cx.entity().clone()),
             palette,
-            placeholder: self.directory.as_ref().map_or("전체 대화·도구·명령·파일 검색…", |d| d.title),
+            placeholder: self
+                .directory
+                .as_ref()
+                .map_or("전체 대화·도구·명령·파일 검색…", |d| {
+                    d.title
+                }),
             text: query_text.clone(),
             selected,
             marked,
@@ -2060,19 +2098,19 @@ impl Render for GlobalSearchModal {
             )
         };
         card.id("global-search-modal")
-        .key_context("GlobalSearchModal")
-        .track_focus(&self.focus_handle)
-        .on_action(cx.listener(Self::handle_paste))
-        .on_key_down(cx.listener(Self::handle_key_down))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                this.focus_handle.focus(window);
-                CursorBlink::touch(this, |v| &mut v.cursor_blink, cx);
-                cx.notify();
-            }),
-        )
+            .key_context("GlobalSearchModal")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::handle_paste))
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.focus_handle.focus(window);
+                    CursorBlink::touch(this, |v| &mut v.cursor_blink, cx);
+                    cx.notify();
+                }),
+            )
     }
 }
 

@@ -286,6 +286,10 @@ pub mod channels_ops {
     pub const CONFIRM_CODE_INPUT_W_PX: f32 = 170.0;
 }
 
+pub mod settings_layout {
+    pub const CARD_MAX_WIDTH_PX: f32 = 760.0;
+}
+
 pub mod thread_layout {
     pub const READING_MAX_WIDTH_PX: f32 = 780.0;
     pub const OTHER_BODY_LINE_HEIGHT_PX: f32 = 19.0;

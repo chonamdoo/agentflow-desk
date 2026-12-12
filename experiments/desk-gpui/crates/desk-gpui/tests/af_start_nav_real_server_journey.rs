@@ -436,7 +436,8 @@ async fn create_project_chat(client: &DeskClient, title: String) -> String {
 }
 
 async fn seed_project_archive(client: &DeskClient) -> String {
-    let first = create_project_chat(client, "한글로 길게 기록한 프로젝트 결정 사항 ".repeat(4)).await;
+    let first =
+        create_project_chat(client, "한글로 길게 기록한 프로젝트 결정 사항 ".repeat(4)).await;
     client.archive_session(&first, false).await.unwrap();
     for i in 1..=100 {
         let sid = create_project_chat(client, format!("최근 대화 {i}")).await;
@@ -479,7 +480,8 @@ async fn verify_project_archive(
     key(cx, "end");
     key(cx, "escape");
     wait_for_ui(cx, "archive closed without selecting", |cx| {
-        app.read_with(cx, |app, _| !app.show_global_search_modal).unwrap()
+        app.read_with(cx, |app, _| !app.show_global_search_modal)
+            .unwrap()
     })
     .await;
     win.update(cx, |_, window, cx| {
@@ -516,7 +518,11 @@ async fn verify_project_archive(
     let fresh = runtime.block_on(create_project_chat(client, "현재 대화".into()));
     wait_for_ui(cx, "live project chat after archive selection", |cx| {
         app.read_with(cx, |app, cx| {
-            app.task_pane.read(cx).sessions.iter().any(|s| s.id == fresh)
+            app.task_pane
+                .read(cx)
+                .sessions
+                .iter()
+                .any(|s| s.id == fresh)
         })
         .unwrap()
     })
@@ -530,7 +536,9 @@ async fn verify_project_archive(
         assert!(!pane.can_send());
     })
     .unwrap();
-    let saved = runtime.block_on(client.get_session_snapshot(first, None)).unwrap();
+    let saved = runtime
+        .block_on(client.get_session_snapshot(first, None))
+        .unwrap();
     assert!(saved.session.archived_at.is_some());
     assert!(saved.turns.is_empty());
 }
