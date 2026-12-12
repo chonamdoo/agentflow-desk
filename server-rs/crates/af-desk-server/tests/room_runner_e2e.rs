@@ -68,6 +68,10 @@ struct Fixture {
 impl Fixture {
     async fn start() -> Self {
         let root = std::env::temp_dir().join(format!("room-runner-e2e-{}", uuid::Uuid::new_v4()));
+        Self::start_at(root).await
+    }
+
+    async fn start_at(root: PathBuf) -> Self {
         let lock_home = root.join("lock");
         fs::create_dir_all(&lock_home).expect("create server lock directory");
         let server = spawn_server_with_isolated_discovery(
@@ -339,6 +343,26 @@ case "$prompt" in
             printf '%s\n' "{\"thread_id\":\"t-fresh-$count\",\"last_agent_message\":\"FRESH_BOT_A_REPLY\"}"
         else
             printf '%s\n' "{\"session_id\":\"s-fresh-$count\",\"result\":\"FRESH_BOT_B_REPLY\"}"
+        fi
+        exit 0
+        ;;
+    *"QUEUE_FILES_GATE"*)
+        printf '%s\n' "$prompt" | while IFS= read -r line; do
+            case "$line" in
+                *" bytes): "*)
+                    /bin/cat "${line#* bytes): }" >> "$root/call-$count.bytes"
+                    printf '\n' >> "$root/call-$count.bytes"
+                    ;;
+            esac
+        done
+        if [ "$count" = 1 ]; then
+            : > "$root/queue.ready"
+            while [ ! -e "$root/queue.release" ]; do /bin/sleep 0.02; done
+        fi
+        if [ "$provider" = "codex" ]; then
+            printf '%s\n' '{"thread_id":"file-a","last_agent_message":"A_DONE"}'
+        else
+            printf '%s\n' "{\"session_id\":\"file-$count\",\"result\":\"B_DONE\"}"
         fi
         exit 0
         ;;
@@ -684,6 +708,170 @@ async fn two_bot_sequential_relay_shared_history_wire_schema_and_ws_events() {
             || chain_summary.contains("CLAUDE_REVIEW_V2")
     );
 
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn room_queue_delivers_only_each_messages_own_files() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (status, room) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms",
+            json!({
+                "roomId":"files", "memberBotIds":["bot-a","bot-b"]
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{room}");
+    let url = "/api/rooms/files/messages";
+    let file = |data: &str| json!({"name":"same.txt","mimeType":"text/plain","dataBase64":data});
+    let (status, first) = fixture
+        .request(
+            Method::POST,
+            url,
+            json!({
+                "content":"QUEUE_FILES_GATE first","replyTarget":{"mode":"bot","botId":"bot-a"},
+                "attachments":[file("Zmlyc3Q=")]
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    tokio::time::timeout(TIMEOUT, async {
+        while !fixture.root.join("queue.ready").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("A started");
+    for (name, attachments) in [
+        ("delete", json!([file("ZGVsZXRl")])),
+        ("second", json!([file("c2Vjb25k")])),
+        ("empty", json!([])),
+        ("fourth", json!([file("Zm91cg=="), file("Zml2ZQ==")])),
+    ] {
+        let (status, sent) = fixture
+            .request(
+                Method::POST,
+                url,
+                json!({
+                    "content":format!("QUEUE_FILES_GATE {name}"), "sendMode":"queue",
+                    "replyTarget":{"mode":"bot","botId":"bot-b"}, "attachments":attachments
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{sent}");
+        assert_eq!(sent["queued"], true);
+        if name == "delete" {
+            let id = sent["queueItem"]["queueId"].as_str().unwrap();
+            let (status, deleted) = fixture
+                .request(
+                    Method::DELETE,
+                    &format!("/api/rooms/files/queue/{id}"),
+                    Value::Null,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{deleted}");
+            assert!(
+                fixture
+                    .open_db()
+                    .room_message_attachment_ids("files", id)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+    fs::write(fixture.root.join("queue.release"), "").unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        while fixture.call_count() < 4 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("queue drained");
+    let room = fixture.wait_for_room_state("files", "COMPLETED").await;
+    assert_eq!(room["queuedCount"], 0);
+    assert_eq!(fixture.call_count(), 4);
+    assert_eq!(fixture.invocation(1, "provider"), "codex");
+    assert_eq!(fixture.invocation(1, "bytes"), "first\n");
+    for i in 2..=4 {
+        assert_eq!(fixture.invocation(i, "provider"), "claude");
+    }
+    assert_eq!(fixture.invocation(2, "bytes"), "second\n");
+    assert!(!fixture.invocation(3, "prompt").contains("[Attached files]"));
+    assert_eq!(fixture.invocation(4, "bytes"), "four\nfive\n");
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn room_queue_restores_only_the_waiting_file_after_halt_and_restart() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (status, room) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms",
+            json!({
+                "roomId":"restart", "memberBotIds":["bot-a","bot-b"]
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{room}");
+    let url = "/api/rooms/restart/messages";
+    let (status, first) = fixture
+        .request(
+            Method::POST,
+            url,
+            json!({
+                "content":"QUEUE_FILES_GATE first", "replyTarget":{"mode":"bot","botId":"bot-a"}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    tokio::time::timeout(TIMEOUT, async {
+        while !fixture.root.join("queue.ready").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("A started");
+    let (status, waiting) = fixture.request(Method::POST, url, json!({
+        "content":"QUEUE_FILES_GATE second","sendMode":"queue","replyTarget":{"mode":"bot","botId":"bot-b"},
+        "attachments":[{"name":"wait.txt","mimeType":"text/plain","dataBase64":"c2Vjb25k"}]
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{waiting}");
+    assert_eq!(waiting["queued"], true);
+    let (status, halted) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms/restart/halt",
+            json!({"reason":"manual_halt"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{halted}");
+    fixture.server.shutdown().await;
+    let fixture = Fixture::start_at(fixture.root).await;
+    let room = fixture.wait_for_room_state("restart", "HALTED_LOOP").await;
+    assert_eq!(room["queuedCount"], 1);
+    assert_eq!(fixture.call_count(), 1);
+    let (status, resume) = fixture.request(Method::POST, url, json!({
+        "content":"QUEUE_FILES_GATE resume", "resume":true,"replyTarget":{"mode":"bot","botId":"bot-a"}
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{resume}");
+    tokio::time::timeout(TIMEOUT, async {
+        while fixture.call_count() < 3 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("B started");
+    let room = fixture.wait_for_room_state("restart", "COMPLETED").await;
+    assert_eq!(room["queuedCount"], 0);
+    assert_eq!(fixture.call_count(), 3);
+    assert!(!fixture.invocation(2, "prompt").contains("[Attached files]"));
+    assert_eq!(fixture.invocation(3, "provider"), "claude");
+    assert_eq!(fixture.invocation(3, "bytes"), "second\n");
     fixture.finish().await;
 }
 
@@ -1497,7 +1685,9 @@ async fn steer_vs_stop_and_send_per_bot_halt_and_budget_resume_work_end_to_end()
         .request(
             Method::POST,
             "/api/bots/rooms/room-steer-1/messages",
-            json!({ "content": "STEER_DELAYED initial standup topic" }),
+            json!({ "content": "STEER_DELAYED initial standup topic",
+                "attachments":[{"name":"original.txt","mimeType":"text/plain","dataBase64":"Zmlyc3Q="}]
+            }),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{initial_sent}");
@@ -1550,6 +1740,7 @@ async fn steer_vs_stop_and_send_per_bot_halt_and_budget_resume_work_end_to_end()
             "/api/bots/rooms/room-steer-1/messages",
             json!({
                 "content": "STEER_FOCUS_MOBILE focus on mobile latency next",
+                "attachments":[{"name":"steered.txt","mimeType":"text/plain","dataBase64":"c2Vjb25k"}],
                 "sendMode": "steer",
                 "turnSeq": 0
             }),
@@ -1568,6 +1759,8 @@ async fn steer_vs_stop_and_send_per_bot_halt_and_budget_resume_work_end_to_end()
         bot_b_prompt.contains("STEER_FOCUS_MOBILE"),
         "bot-b must see steered owner message: {bot_b_prompt}"
     );
+    assert!(bot_b_prompt.contains("- steered.txt (text/plain, 6 bytes):"));
+    assert!(!bot_b_prompt.contains("- original.txt (text/plain, 5 bytes):"));
     assert!(
         bot_b_prompt.contains("<quoted_room_history>"),
         "transcript must use untrusted quoted framing: {bot_b_prompt}"

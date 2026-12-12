@@ -2440,7 +2440,6 @@ async fn handle_rooms_route(
                                     explicit_target_bot_id: None,
                                     reply_target: RoomReplyTarget::Auto,
                                     deep_drill: create_deep_drill,
-                                    attachments: Vec::new(),
                                     owner_initiated:
                                         crate::triangulation::is_triangulation_owner_actor(
                                             ctx.actor,
@@ -2703,11 +2702,12 @@ async fn handle_rooms_route(
                 } else {
                     db.send_p4_room_message_recording(&rid_for_db, &body, &flags)?
                 };
-                Ok((sent, pending.finish()))
+                pending.finish();
+                Ok(sent)
             })
             .await;
             Some(match res {
-                Ok((v, saved_attachments)) => {
+                Ok(v) => {
                     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     let queued_only = v["queued"].as_bool() == Some(true);
                     let steered_in_flight = v["steered"].as_bool() == Some(true)
@@ -2731,7 +2731,6 @@ async fn handle_rooms_route(
                                 explicit_target_bot_id: explicit_target,
                                 reply_target,
                                 deep_drill: room_deep_drill,
-                                attachments: saved_attachments,
                                 owner_initiated: crate::triangulation::is_triangulation_owner_actor(
                                     ctx.actor,
                                 ),
@@ -2836,11 +2835,12 @@ async fn handle_rooms_route(
 
             match check {
                 Ok(Some((snap, room_val))) => {
-                    let last_user_content = snap
+                    let last_user = snap
                         .messages
                         .iter()
                         .rev()
-                        .find(|m| m["senderRole"].as_str() == Some("user"))
+                        .find(|m| m["senderRole"].as_str() == Some("user"));
+                    let last_user_content = last_user
                         .and_then(|m| m["content"].as_str())
                         .unwrap_or("Continue the group room discussion.")
                         .to_string();
@@ -2849,12 +2849,13 @@ async fn handle_rooms_route(
                         RoomRunRequest {
                             room_id,
                             chain_id: snap.active_chain_id,
-                            trigger_message_id: None,
+                            trigger_message_id: last_user
+                                .and_then(|m| m["messageId"].as_str())
+                                .map(str::to_owned),
                             trigger_content: last_user_content,
                             explicit_target_bot_id: explicit_target,
                             reply_target: RoomReplyTarget::Auto,
                             deep_drill: false,
-                            attachments: Vec::new(),
                             owner_initiated: crate::triangulation::is_triangulation_owner_actor(
                                 ctx.actor,
                             ),

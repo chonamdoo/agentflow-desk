@@ -1550,10 +1550,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     expect(within(composerForm).queryByTestId("room-composer-stop-btn")).toBeNull();
     expect(
       within(composerForm).getByRole("button", { name: "대기열에 추가" }).hasAttribute("disabled"),
-    ).toBe(true);
-    expect(
-      within(composerForm).getByText("첨부 파일을 빼야 대기열에 추가할 수 있어요."),
-    ).toBeTruthy();
+    ).toBe(false);
     expect(within(composerForm).getByTestId("room-composer-submit-btn")).toBeTruthy();
 
     const unrelatedBot: BotRosterItem = {

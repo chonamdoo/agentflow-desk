@@ -4028,16 +4028,11 @@ export function BotWorkspace({
                           <button
                             type="button"
                             className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
-                            disabled={disableIntervention || activeRoomAttachments.length > 0}
+                            disabled={disableIntervention}
                             onClick={() => void handleSendRoomMessage(activeRoom, "queue")}
                           >
                             대기열에 추가
                           </button>
-                          {activeRoomAttachments.length > 0 ? (
-                            <span className="text-muted-foreground">
-                              첨부 파일을 빼야 대기열에 추가할 수 있어요.
-                            </span>
-                          ) : null}
                           <button
                             type="button"
                             className="rounded-lg border px-2 py-1.5 disabled:opacity-45"

@@ -3069,12 +3069,25 @@ impl DeskDb {
         self.send_p4_room_message_inner(room_id, body, Some(grant_flags), None)
     }
 
+    pub fn room_message_attachment_ids(
+        &self,
+        room_id: &str,
+        message_id: &str,
+    ) -> Result<Vec<String>, DbError> {
+        self.with_conn(|conn| {
+            match load_room_meta(conn, room_id, &format!("attachments:{message_id}"))? {
+                Some(ids) => Ok(serde_json::from_str(&ids)?),
+                None => Ok(Vec::new()),
+            }
+        })
+    }
+
     pub fn send_p4_room_message_with_uploads(
         &self,
         room_id: &str,
         body: &Value,
         grant_flags: &crate::room_summary::RoomGrantFlags,
-        publish: &mut dyn FnMut(&Connection) -> Result<(), DbError>,
+        publish: &mut dyn FnMut(&Connection) -> Result<Vec<String>, DbError>,
     ) -> Result<Value, DbError> {
         self.send_p4_room_message_inner(room_id, body, Some(grant_flags), Some(publish))
     }
@@ -3084,7 +3097,7 @@ impl DeskDb {
         room_id: &str,
         body: &Value,
         grant_flags: Option<&crate::room_summary::RoomGrantFlags>,
-        publish: Option<&mut dyn FnMut(&Connection) -> Result<(), DbError>>,
+        publish: Option<&mut dyn FnMut(&Connection) -> Result<Vec<String>, DbError>>,
     ) -> Result<Value, DbError> {
         let send_mode = match body.get("sendMode") {
             None | Some(Value::Null) => RoomSendMode::Default,
@@ -3194,7 +3207,6 @@ impl DeskDb {
         let now = now_millis();
 
         self.with_conn(|conn| {
-            let mut queued_item_opt: Option<Value> = None;
             let apply = |tx: &Connection| {
                 let mut room = load_room_row(tx, room_id)?;
                 let was_awaiting_owner = room.state == "AWAITING_OWNER";
@@ -3223,8 +3235,7 @@ impl DeskDb {
                         crate::room_summary::record_room_queue_flag_tx(tx, flags, &q_item, now)?;
                     }
                     emit_room_updated_event_tx(tx, room_id)?;
-                    queued_item_opt = Some(q_item);
-                    return Ok((Value::Null, false));
+                    return Ok((Value::Null, false, Some(q_item)));
                 }
                 let reactivate_completed = origin_class == "owner" && room.state == "COMPLETED";
                 let reactivate_halted = origin_class == "owner"
@@ -3372,7 +3383,7 @@ impl DeskDb {
                                 next_turn_seq,
                                 room.hops,
                             )?;
-                            return Ok((msg.unwrap_or(Value::Null), false));
+                            return Ok((msg.unwrap_or(Value::Null), false, None));
                         }
                         members[next_idx].clone()
                     };
@@ -3430,7 +3441,7 @@ impl DeskDb {
                         crate::room_summary::record_room_steer_flag_tx(tx, flags, now)?;
                     }
                     emit_room_updated_event_tx(tx, room_id)?;
-                    return Ok((msg.unwrap_or(Value::Null), true));
+                    return Ok((msg.unwrap_or(Value::Null), true, None));
                 } else {
                     let next_owner = if start_new_round {
                         members.first().cloned()
@@ -3473,16 +3484,23 @@ impl DeskDb {
                     }
                     emit_room_updated_event_tx(tx, room_id)?;
                 }
-                Ok((msg.unwrap_or(Value::Null), false))
+                Ok((msg.unwrap_or(Value::Null), false, None))
             };
-            let (msg, steered_in_flight, mut out) = with_write_tx(conn, |tx| {
-                let (msg, steered) = apply(tx)?;
+            let (msg, steered_in_flight, queued_item_opt, mut out) = with_write_tx(conn, |tx| {
+                let (msg, steered, queued_item_opt) = apply(tx)?;
                 let row = load_room_row(tx, room_id)?;
                 let summary = serialize_room_summary(tx, &row, true)?;
                 if let Some(publish) = publish {
-                    publish(tx)?;
+                    let owner = queued_item_opt.as_ref().and_then(|q| q["queueId"].as_str())
+                        .or_else(|| msg["messageId"].as_str())
+                        .ok_or_else(|| DbError::InvalidInput {
+                            code: "invalid_request",
+                            message: "Room attachments require a message".to_string(),
+                        })?;
+                    let ids = publish(tx)?;
+                    set_room_meta_tx(tx, room_id, &format!("attachments:{owner}"), Some(&serde_json::to_string(&ids)?))?;
                 }
-                Ok((msg, steered, summary))
+                Ok((msg, steered, queued_item_opt, summary))
             })?;
             if let Some(map) = out.as_object_mut() {
                 if let Some(q_item) = queued_item_opt {

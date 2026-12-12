@@ -235,6 +235,13 @@ impl DeskDb {
                         message: format!("Queue item {queue_id} not found"),
                     });
                 }
+                let key = format!("attachments:{queue_id}");
+                if let Some(ids) = load_room_meta(tx, room_id, &key)? {
+                    for id in serde_json::from_str::<Vec<String>>(&ids)? {
+                        tx.execute("DELETE FROM blob_pin WHERE kind='chat_message' AND owner_id=?1 AND blob_id=?2", params![room_id, id])?;
+                    }
+                    set_room_meta_tx(tx, room_id, &key, None)?;
+                }
                 save_room_queue_tx(tx, room_id, &items)?;
                 emit_room_updated_event_tx(tx, room_id)?;
                 Ok(items)
@@ -294,6 +301,21 @@ impl DeskDb {
                     now,
                     &msg_meta,
                 )?;
+                if let Some(queue_id) = next_item["queueId"].as_str() {
+                    let key = format!("attachments:{queue_id}");
+                    if let Some(ids) = load_room_meta(tx, room_id, &key)? {
+                        let message_id = msg["messageId"]
+                            .as_str()
+                            .ok_or_else(|| std::io::Error::other("missing room message id"))?;
+                        set_room_meta_tx(
+                            tx,
+                            room_id,
+                            &format!("attachments:{message_id}"),
+                            Some(&ids),
+                        )?;
+                        set_room_meta_tx(tx, room_id, &key, None)?;
+                    }
+                }
                 let next_owner = members.first().cloned();
                 let next_state = if next_owner.is_some() {
                     "TURN_ACTIVE"

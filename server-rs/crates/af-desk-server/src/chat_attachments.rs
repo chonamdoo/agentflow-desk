@@ -552,7 +552,7 @@ impl PendingUploads {
         &mut self,
         tx: &af_desk_db::rusqlite::Connection,
         room_id: &str,
-    ) -> Result<(), af_desk_db::DbError> {
+    ) -> Result<Vec<String>, af_desk_db::DbError> {
         for (att, bytes) in self.files.iter().zip(&self.contents) {
             let rel_path = relative_attachment_path(&self.data_dir, &att.path)
                 .ok_or_else(|| std::io::Error::other("invalid room attachment path"))?;
@@ -574,7 +574,7 @@ impl PendingUploads {
             )?;
         }
         self.publish()?;
-        Ok(())
+        Ok(self.files.iter().map(|att| att.id.clone()).collect())
     }
 
     pub(crate) fn has_uploads(&self) -> bool {
@@ -746,6 +746,47 @@ fn relative_attachment_path(data_dir: &Path, path: &Path) -> Option<String> {
     })?;
     let rel_str = rel.to_string_lossy().replace('\\', "/");
     (!rel_str.is_empty()).then_some(rel_str)
+}
+
+pub(crate) fn load_room_turn_attachments(
+    db: &DeskDb,
+    data_dir: &Path,
+    room_id: &str,
+    message_id: &str,
+) -> Result<Vec<SavedChatAttachment>, af_desk_db::DbError> {
+    let ids = db.room_message_attachment_ids(room_id, message_id)?;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let unavailable = || std::io::Error::other("room attachment unavailable");
+    let root = fs::canonicalize(data_dir)?;
+    let dir = root
+        .join("chat-attachments/rooms")
+        .join(sanitize_path_segment(room_id, "default"));
+    check_attachment_directory(&root, &dir, false).map_err(|_| unavailable())?;
+    ids.into_iter()
+        .map(|id| {
+            let file = db.get_artifact(&id)?;
+            let path = resolve_contained_attachment_file(data_dir, &data_dir.join(file.path))
+                .ok_or_else(unavailable)?;
+            if path.parent() != Some(dir.as_path())
+                || !(0..=MAX_SINGLE_ATTACHMENT_BYTES as i64).contains(&file.size_bytes)
+                || fs::metadata(&path)?.len() != file.size_bytes as u64
+                || file.sha256.is_none()
+                || sha256_hex_file(&path) != file.sha256
+            {
+                return Err(unavailable().into());
+            }
+            Ok(SavedChatAttachment {
+                id,
+                name: file.name,
+                mime_type: file.media_type,
+                size_bytes: file.size_bytes as usize,
+                path,
+                is_image: file.kind == "image",
+            })
+        })
+        .collect()
 }
 
 fn sha256_hex_file(path: &Path) -> Option<String> {
