@@ -805,8 +805,77 @@ async fn room_queue_delivers_only_each_messages_own_files() {
 }
 
 #[tokio::test]
+async fn room_queue_rechecks_after_claim_and_rolls_back_failed_launch() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let db = fixture.open_db();
+    for case in ["remove", "delete", "tools", "spawn", "keep"] {
+        db.create_or_upsert_p4_room(&json!({"roomId":case,"memberBotIds":["bot-a","bot-b"]}))
+            .unwrap();
+        let queued = db
+            .enqueue_p4_room_queue(case, &json!({"targetBotId":" bot-b ","content":"private"}))
+            .unwrap();
+        let qid = queued["queueItem"]["queueId"].as_str().unwrap();
+        let (_, claim) = db
+            .pop_next_p4_room_queued_item_and_open_turn(case)
+            .unwrap()
+            .unwrap();
+        let cid = claim["room"]["activeChainId"].as_str().unwrap();
+        assert_eq!(claim["message"]["pendingQueueId"], qid);
+        match case {
+            "remove" => {
+                db.update_p4_room(
+                    case,
+                    &json!({"memberBotIds":["bot-a"],"turnSeq":claim["room"]["turnSeq"]}),
+                )
+                .unwrap();
+            }
+            "delete" => {
+                db.delete_p4_room_queued_item(case, qid).unwrap();
+            }
+            "tools" => {
+                db.update_bot("bot-b", &json!({"toolProfile":"no_tools"}))
+                    .unwrap();
+            }
+            _ => {}
+        }
+        let mut launches = 0;
+        let admission = db.with_room_bot_launch(
+            case,
+            Some(cid),
+            "bot-b",
+            |_| true,
+            || {
+                launches += 1;
+                if case == "spawn" {
+                    return Err(std::io::Error::other("executable unavailable"));
+                }
+                Ok(())
+            },
+        );
+        if case == "spawn" {
+            assert!(matches!(admission, Err(af_desk_db::DbError::Io(_))));
+        } else {
+            assert_eq!(admission.unwrap().is_some(), case == "keep", "{case}");
+        }
+        assert_eq!(launches, usize::from(matches!(case, "keep" | "spawn")));
+        let room = db.get_p4_room(case).unwrap();
+        assert_eq!(
+            room["queuedCount"],
+            usize::from(!matches!(case, "keep" | "delete"))
+        );
+        assert_eq!(
+            room["messages"].to_string().contains("private"),
+            case == "keep"
+        );
+    }
+    drop(db);
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn room_queue_holds_removed_recipients_until_explicit_resume_after_rejoin() {
-    for replace in [false, true] {
+    for case in ["patch", "replace", "pause", "tools", "write", "keep"] {
         let fixture = Fixture::start().await;
         fixture.create_two_bots().await;
         let (status, room) = fixture
@@ -819,6 +888,12 @@ async fn room_queue_holds_removed_recipients_until_explicit_resume_after_rejoin(
             )
             .await;
         assert_eq!(status, StatusCode::CREATED, "{room}");
+        if case == "write" {
+            fixture
+                .open_db()
+                .update_bot("bot-b", &json!({"writeMode":"workspace_write"}))
+                .unwrap();
+        }
         let url = "/api/rooms/hold/messages";
         let (status, first) = fixture
             .request(
@@ -843,23 +918,72 @@ async fn room_queue_holds_removed_recipients_until_explicit_resume_after_rejoin(
             "attachments":[{"name":"wait.txt","mimeType":"text/plain","dataBase64":"c2Vjb25k"}]
         })).await;
         assert_eq!(status, StatusCode::OK, "{waiting}");
-        let (method, path, expected) = if replace {
-            (Method::POST, "/api/rooms", StatusCode::CREATED)
-        } else {
-            (Method::PATCH, "/api/rooms/hold", StatusCode::OK)
-        };
-        let (status, changed) = fixture
-            .request(
-                method,
-                path,
-                json!({
-                    "roomId":"hold", "memberBotIds":["bot-a"],"turnSeq":waiting["turnSeq"]
-                }),
-            )
-            .await;
-        assert_eq!(status, expected, "{changed}");
+        match case {
+            "patch" | "replace" => {
+                let (method, path, expected) = if case == "replace" {
+                    (Method::POST, "/api/rooms", StatusCode::CREATED)
+                } else {
+                    (Method::PATCH, "/api/rooms/hold", StatusCode::OK)
+                };
+                let (status, changed) = fixture
+                    .request(
+                        method,
+                        path,
+                        json!({
+                            "roomId":"hold","memberBotIds":["bot-a"],"turnSeq":waiting["turnSeq"]
+                        }),
+                    )
+                    .await;
+                assert_eq!(status, expected, "{changed}");
+            }
+            "keep" => {}
+            _ => {
+                let patch = match case {
+                    "pause" => json!({"state":"paused"}),
+                    "tools" => json!({"toolProfile":"no_tools"}),
+                    "write" => json!({"writeMode":"read_only"}),
+                    _ => unreachable!(),
+                };
+                fixture.open_db().update_bot("bot-b", &patch).unwrap();
+            }
+        }
         fs::write(fixture.root.join("queue.release"), "").unwrap();
+        if case == "keep" {
+            tokio::time::timeout(TIMEOUT, async {
+                while fixture.call_count() < 2 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("B received the queued request");
+            let room = fixture.wait_for_room_state("hold", "COMPLETED").await;
+            assert_eq!(room["queuedCount"], 0);
+            assert_eq!(fixture.call_count(), 2);
+            assert_eq!(fixture.invocation(2, "provider"), "claude");
+            assert_eq!(fixture.invocation(2, "bytes"), "second\n");
+            assert!(fixture.invocation(2, "prompt").contains("private"));
+            fixture.finish().await;
+            continue;
+        }
         let room = fixture.wait_for_room_state("hold", "HALTED_LOOP").await;
+        assert_eq!(
+            room["ownerCards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|v| v["status"] == "pending")
+                .count(),
+            1
+        );
+        assert!(
+            room["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|msg| msg["toolEvents"].as_array().is_none_or(Vec::is_empty))
+        );
+        assert!(!fixture.invocation(1, "prompt").contains("private"));
+        assert!(!fixture.root.join("call-1.bytes").exists());
         assert_eq!(room["haltReason"], "room_target_unavailable");
         assert_eq!(room["queuedCount"], 1);
         assert_eq!(
@@ -868,6 +992,10 @@ async fn room_queue_holds_removed_recipients_until_explicit_resume_after_rejoin(
         );
         assert!(!room["messages"].to_string().contains("private"));
         assert_eq!(fixture.call_count(), 1);
+        if !matches!(case, "patch" | "replace") {
+            fixture.finish().await;
+            continue;
+        }
         fixture.server.shutdown().await;
         let fixture = Fixture::start_at(fixture.root).await;
         let room = fixture.wait_for_room_state("hold", "HALTED_LOOP").await;

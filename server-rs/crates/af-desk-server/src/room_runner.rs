@@ -1995,33 +1995,33 @@ async fn run_room_cli_pass(
             });
         }
     };
-    let room_id = params.snapshot.room_id.clone();
-    let bot_id = params.bot_id.to_string();
-    let current = run_db(&params.runtime.db, move |db| {
-        db.active_p4_room_member(&room_id, &bot_id)
-    })
-    .await;
-    if !matches!(current, Ok(Some(ref bot))
-        if (params.write_mode == BotWriteMode::ReadOnly || BotWriteMode::from_bot(bot) == params.write_mode)
-        && (params.tool_profile == ToolProfile::NoTools || tool_profile_for_bot(bot) == params.tool_profile))
-    {
-        if let Some(mcp_session) = readonly_mcp_session {
-            mcp_session.server.close();
-        }
-        halt_room_with_guard(
-            params.runtime,
-            &params.snapshot.room_id,
-            json!({
-                "reason":"room_target_unavailable",
-                "expectedChainId":params.snapshot.active_chain_id,
-            }),
-        )
-        .await;
-        return TurnExecutionResult::Stopped {
-            trigger: StopTrigger::RoomInactive,
-            unsettled_tokens: 0,
-        };
-    }
+    let launch = |cmd: &mut tokio::process::Command| {
+        params
+            .runtime
+            .db
+            .with_room_bot_launch(
+                &params.snapshot.room_id,
+                params.snapshot.active_chain_id.as_deref(),
+                params.bot_id,
+                |bot| {
+                    (params.write_mode == BotWriteMode::ReadOnly
+                        || BotWriteMode::from_bot(bot) == params.write_mode)
+                        && (params.tool_profile == ToolProfile::NoTools
+                            || tool_profile_for_bot(bot) == params.tool_profile)
+                },
+                || cmd.spawn(),
+            )
+            .map_err(|err| match err {
+                DbError::Io(source) => CliTurnError::new("cli_spawn_failed", source.to_string()),
+                other => CliTurnError::new("room_admission_failed", other.to_string()),
+            })?
+            .ok_or_else(|| {
+                CliTurnError::new(
+                    "room_target_unavailable",
+                    "Room recipient is no longer authorized",
+                )
+            })
+    };
     let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
     let mut acp_cancel_tx = Some(acp_cancel_tx);
     let pass_outcome = {
@@ -2038,6 +2038,7 @@ async fn run_room_cli_pass(
                 usage_sink: Some(Arc::clone(&usage_sink)),
                 file_sink: Some(Arc::clone(&file_sink)),
                 activity_sink: Some(Arc::clone(&activity_sink)),
+                launch_gate: Some(&launch),
                 cancel_rx: Some(acp_cancel_rx),
             },
             |signal| {
@@ -2133,6 +2134,26 @@ async fn run_room_cli_pass(
             }
         }
         RoomPassOutcome::Finished(output) => match *output {
+            Err(err)
+                if matches!(
+                    err.code,
+                    "room_target_unavailable" | "room_admission_failed"
+                ) =>
+            {
+                halt_room_with_guard(
+                    params.runtime,
+                    &params.snapshot.room_id,
+                    json!({
+                        "reason":err.code,
+                        "expectedChainId":params.snapshot.active_chain_id,
+                    }),
+                )
+                .await;
+                TurnExecutionResult::Stopped {
+                    trigger: StopTrigger::RoomInactive,
+                    unsettled_tokens: 0,
+                }
+            }
             Ok(mut out) => {
                 if let Some(server) = native_routing {
                     out.routing_call = server.close_and_take().map(Box::new);
@@ -3183,6 +3204,7 @@ async fn execute_room_chain(
         .clone()
         .or_else(|| initial_snapshot.active_chain_id.clone());
     let mut trigger_message_id = req.trigger_message_id.clone();
+    let mut pending_queue_seq = None;
     let mut loaded_message_id: Option<String> = None;
     let mut attachments = Vec::new();
 
@@ -3961,6 +3983,7 @@ async fn execute_room_chain(
                                         .unwrap_or(&[]),
                                     expected_chain_id.as_deref(),
                                     pre_turn_max_seq,
+                                    pending_queue_seq,
                                 )
                         {
                             let rid_reopen = req.room_id.clone();
@@ -4087,16 +4110,23 @@ async fn execute_room_chain(
                         .await
                         {
                             let rid_q_grant = req.room_id.clone();
+                            let pending = reopened
+                                .pointer("/message/pendingQueueId")
+                                .and_then(Value::as_str);
+                            pending_queue_seq =
+                                pending.and_then(|_| reopened["message"]["turnSeq"].as_i64());
+                            let pending_launch = pending.is_some();
                             let qid_for_grant = queued_item
                                 .get("queueId")
                                 .and_then(Value::as_str)
                                 .map(ToString::to_string);
                             active_elevation_grant = match qid_for_grant {
                                 Some(qid) => run_db(&runtime.db, move |db| {
-                                    Ok(crate::policy_shadow::take_room_queue_grant_db(
+                                    Ok(crate::policy_shadow::room_queue_grant_db(
                                         db,
                                         &rid_q_grant,
                                         &qid,
+                                        pending_launch,
                                     ))
                                 })
                                 .await
@@ -4109,9 +4139,12 @@ async fn execute_room_chain(
                                 .pointer("/room/activeChainId")
                                 .and_then(Value::as_str)
                                 .map(ToString::to_string);
-                            trigger_message_id = reopened
-                                .pointer("/message/messageId")
-                                .and_then(Value::as_str)
+                            trigger_message_id = pending
+                                .or_else(|| {
+                                    reopened
+                                        .pointer("/message/messageId")
+                                        .and_then(Value::as_str)
+                                })
                                 .map(ToString::to_string);
                             let q_content = queued_item
                                 .get("content")
@@ -4282,11 +4315,13 @@ fn latest_unhandled_steer_after_seq(
     messages: &[Value],
     chain_id: Option<&str>,
     pre_turn_max_seq: i64,
+    pending_queue_seq: Option<i64>,
 ) -> Option<(String, String, Option<Value>)> {
     let cid = chain_id?;
     let msg = messages.iter().rev().find(|msg| {
         msg["senderRole"].as_str() == Some("user")
             && msg["chainId"].as_str() == Some(cid)
+            && pending_queue_seq.is_none_or(|seq| msg["turnSeq"] != seq)
             && msg["seqOrder"]
                 .as_i64()
                 .is_some_and(|seq| seq > pre_turn_max_seq)
@@ -5934,7 +5969,7 @@ mod tests {
                 "replyTarget": { "mode": "all" },
             }),
         ];
-        let found = latest_unhandled_steer_after_seq(&msgs, Some("c-1"), 1)
+        let found = latest_unhandled_steer_after_seq(&msgs, Some("c-1"), 1, None)
             .expect("steered message should be detected");
         assert_eq!(found.0, "m-2");
         assert_eq!(found.1, "@beta 참고해서 모두 답변해줘");

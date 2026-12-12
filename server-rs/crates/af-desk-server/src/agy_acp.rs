@@ -147,6 +147,7 @@ pub(crate) struct AcpTurnRequest<'a> {
     pub(crate) file_sink: Option<FileEvidenceSink>,
     pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
     pub(crate) cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    pub(crate) launch_gate: Option<&'a crate::providers::drivers::LaunchGate<'a>>,
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     pub(crate) sandbox_host:
         Option<&'a crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext>,
@@ -3673,6 +3674,7 @@ pub async fn run_agy_pm_turn_with_sandbox_config(
             usage_sink: None,
             file_sink: None,
             evidence_sink: None,
+            launch_gate: None,
             cancel_rx: None,
             tool_approval: None,
             sandbox_host: None,
@@ -3706,6 +3708,7 @@ pub async fn run_agy_pm_turn_with_default_sandbox_and_host(
             usage_sink: None,
             file_sink: None,
             evidence_sink: None,
+            launch_gate: None,
             cancel_rx: None,
             tool_approval: None,
             sandbox_host: host,
@@ -4001,12 +4004,15 @@ where
     {
         command.process_group(0);
     }
-    let mut child = command.spawn().map_err(|err| {
-        CliTurnError::new(
-            "cli_spawn_failed",
-            format!("Failed to start agy acp: {err}"),
-        )
-    })?;
+    let mut child = match request.launch_gate {
+        Some(launch) => launch(&mut command)?,
+        None => command.spawn().map_err(|err| {
+            CliTurnError::new(
+                "cli_spawn_failed",
+                format!("Failed to start agy acp: {err}"),
+            )
+        })?,
+    };
     let child_pgid = child.id();
     let reap_grace = pgid_reap_grace_duration();
     let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
@@ -5630,6 +5636,7 @@ done
                 usage_sink: None,
                 file_sink: None,
                 evidence_sink: None,
+                launch_gate: None,
                 cancel_rx: Some(cancel_rx),
                 tool_approval: None,
                 sandbox_host: None,
@@ -7327,6 +7334,7 @@ done
                 usage_sink: None,
                 file_sink: None,
                 evidence_sink: None,
+                launch_gate: None,
                 cancel_rx: None,
                 tool_approval: None,
                 sandbox_host: None,
@@ -9804,6 +9812,7 @@ done
                     usage_sink: None,
                     file_sink: None,
                     evidence_sink: None,
+                    launch_gate: None,
                     cancel_rx: None,
                     tool_approval: None,
                     sandbox_host: None,

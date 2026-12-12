@@ -453,16 +453,7 @@ pub(crate) fn active_room_member_on_conn(
         Err(DbError::NotFound { .. }) => return Ok(None),
         Err(err) => return Err(err),
     };
-    if bot["botId"] != bot_id
-        || bot["state"] != "active"
-        || !is_room_eligible_bot_fields(
-            bot["slug"].as_str().unwrap_or_default(),
-            bot["kind"].as_str().unwrap_or_default(),
-            bot["role"].as_str().unwrap_or_default(),
-            "active",
-            bot["originTemplateId"].as_str(),
-        )
-    {
+    if bot["botId"] != bot_id || bot["state"] != "active" || bot["roomEligible"] != true {
         return Ok(None);
     }
     match crate::read_bots::ensure_bot_exec_host_local_ready_on_conn(conn, bot_id) {
@@ -1054,6 +1045,7 @@ pub(crate) fn open_fresh_chain_tx(
         params![chain_id, now_ms, room.room_id],
     )?;
     set_room_meta_tx(tx, &room.room_id, "halt_reason", None)?;
+    set_room_meta_tx(tx, &room.room_id, "queue_launch", None)?;
     room.active_chain_id = Some(chain_id.clone());
     room.hops = 0;
     room.pending_pipeline_index = 0;
@@ -2552,14 +2544,6 @@ impl DeskDb {
                 }
             }
         })
-    }
-
-    pub fn active_p4_room_member(
-        &self,
-        room_id: &str,
-        bot_id: &str,
-    ) -> Result<Option<Value>, DbError> {
-        self.with_conn(|conn| active_room_member_on_conn(conn, room_id, bot_id))
     }
 
     /// Updates the room's active speaking bot and broadcasts a `room.updated` event.

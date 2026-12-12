@@ -39,6 +39,99 @@ pub(crate) fn save_room_queue_tx(
     }
 }
 
+enum QueueTarget<'a> {
+    Auto,
+    All,
+    Bot(&'a str),
+    Invalid,
+}
+
+fn queue_target(item: &Value) -> QueueTarget<'_> {
+    let reply = &item["replyTarget"];
+    if reply.is_null() {
+        return item["targetBotId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or(QueueTarget::Auto, QueueTarget::Bot);
+    }
+    match reply["mode"].as_str().map(str::trim) {
+        Some(mode) if mode.eq_ignore_ascii_case("all") => QueueTarget::All,
+        Some(mode) if mode.eq_ignore_ascii_case("bot") => reply["botId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or(QueueTarget::Invalid, QueueTarget::Bot),
+        _ => QueueTarget::Invalid,
+    }
+}
+
+#[test]
+fn room_queue_legacy_blank_is_automatic_but_an_empty_explicit_recipient_is_not() {
+    for raw in ["", "  "] {
+        assert!(matches!(
+            queue_target(&json!({"targetBotId":raw})),
+            QueueTarget::Auto
+        ));
+        assert!(matches!(
+            queue_target(&json!({"replyTarget":{"mode":"bot","botId":raw}})),
+            QueueTarget::Invalid
+        ));
+    }
+    assert!(matches!(
+        queue_target(&json!({"replyTarget":null,"targetBotId":" bot-b "})),
+        QueueTarget::Bot("bot-b")
+    ));
+}
+
+fn queue_scope(bot: &Value) -> String {
+    json!([
+        bot["botId"],
+        bot["role"],
+        bot["writeMode"],
+        bot["toolProfile"],
+        bot["projectId"],
+        bot["execHostId"],
+        bot["bindingGeneration"],
+        bot["autonomyLevel"]
+    ])
+    .to_string()
+}
+
+fn scope_matches(
+    conn: &rusqlite::Connection,
+    room_id: &str,
+    queue_id: &str,
+    bot: &Value,
+) -> Result<bool, DbError> {
+    Ok(
+        load_room_meta(conn, room_id, &format!("queue_scope:{queue_id}"))?
+            .is_none_or(|scope| scope == queue_scope(bot)),
+    )
+}
+
+fn move_queue_files(
+    tx: &rusqlite::Connection,
+    room_id: &str,
+    queue_id: &str,
+    msg: &Value,
+) -> Result<(), DbError> {
+    let key = format!("attachments:{queue_id}");
+    if let Some(ids) = load_room_meta(tx, room_id, &key)? {
+        let message_id = msg["messageId"]
+            .as_str()
+            .ok_or_else(|| std::io::Error::other("missing room message id"))?;
+        set_room_meta_tx(
+            tx,
+            room_id,
+            &format!("attachments:{message_id}"),
+            Some(&ids),
+        )?;
+        set_room_meta_tx(tx, room_id, &key, None)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn push_room_queue_tx(
     tx: &rusqlite::Connection,
     room_id: &str,
@@ -55,14 +148,29 @@ pub(crate) fn push_room_queue_tx(
             message: format!("Room queue is full (max {MAX_ROOM_QUEUE_LEN} messages)"),
         });
     }
+    let queue_id = format!("rq_{}", new_uuid());
     let item = json!({
-        "queueId": format!("rq_{}", new_uuid()),
+        "queueId": queue_id,
         "content": content,
         "targetBotId": target_bot_id,
         "replyTarget": reply_target.cloned(),
         "deepDrill": deep_drill,
         "createdAt": now_ms,
     });
+    if let QueueTarget::Bot(id) = queue_target(&item) {
+        let bot = crate::rooms::active_room_member_on_conn(tx, room_id, id)?.ok_or_else(|| {
+            DbError::InvalidInput {
+                code: "room_target_unavailable",
+                message: "The requested room recipient cannot run".to_owned(),
+            }
+        })?;
+        set_room_meta_tx(
+            tx,
+            room_id,
+            &format!("queue_scope:{queue_id}"),
+            Some(&queue_scope(&bot)),
+        )?;
+    }
     items.push(item.clone());
     save_room_queue_tx(tx, room_id, &items)?;
     Ok((item, items))
@@ -235,6 +343,7 @@ impl DeskDb {
                         message: format!("Queue item {queue_id} not found"),
                     });
                 }
+                set_room_meta_tx(tx, room_id, &format!("queue_scope:{queue_id}"), None)?;
                 let key = format!("attachments:{queue_id}");
                 if let Some(ids) = load_room_meta(tx, room_id, &key)? {
                     for id in serde_json::from_str::<Vec<String>>(&ids)? {
@@ -249,6 +358,76 @@ impl DeskDb {
             let row = load_room_row(conn, room_id)?;
             let room_val = serialize_room_summary(conn, &row, true)?;
             Ok(json!({ "ok": true, "queue": queue, "room": room_val }))
+        })
+    }
+
+    pub fn with_room_bot_launch<T>(
+        &self,
+        room_id: &str,
+        chain_id: Option<&str>,
+        bot_id: &str,
+        permits: impl FnOnce(&Value) -> bool,
+        launch: impl FnOnce() -> std::io::Result<T>,
+    ) -> Result<Option<T>, DbError> {
+        self.with_write_tx(|tx| {
+            let room = load_room_row(tx, room_id)?;
+            if let Some(cid) = chain_id
+                && (room.active_chain_id.as_deref() != Some(cid)
+                    || room.state != "TURN_ACTIVE"
+                    || room.turn_owner.as_deref() != Some(bot_id))
+            {
+                return Ok(None);
+            }
+            let Some(bot) = crate::rooms::active_room_member_on_conn(tx, room_id, bot_id)? else {
+                return Ok(None);
+            };
+            if !permits(&bot) {
+                return Ok(None);
+            }
+            let Some(raw) = load_room_meta(tx, room_id, "queue_launch")? else {
+                return Ok(Some(launch()?));
+            };
+            let (queue_id, seq): (String, i64) = serde_json::from_str(&raw)?;
+            let mut items = load_room_queue_on_conn(tx, room_id)?;
+            let Some(item) = items.first() else {
+                return Ok(None);
+            };
+            if item["queueId"] != queue_id
+                || !matches!(queue_target(item), QueueTarget::Bot(id) if id == bot_id)
+                || !scope_matches(tx, room_id, &queue_id, &bot)?
+            {
+                return Ok(None);
+            }
+            let msg = insert_room_message_tx(
+                tx,
+                room_id,
+                chain_id,
+                "owner",
+                "owner",
+                item["content"]
+                    .as_str()
+                    .ok_or_else(|| std::io::Error::other("missing queued content"))?,
+                now_millis(),
+                &RoomMessageMeta {
+                    turn_seq: Some(seq),
+                    reply_target: Some(json!({"mode":"bot","botId":bot_id})),
+                    handoff_to: (room.mode == "pipeline" && item["targetBotId"].is_string())
+                        .then(|| bot_id.to_owned()),
+                    ..RoomMessageMeta::default()
+                },
+            )?;
+            move_queue_files(tx, room_id, &queue_id, &msg)?;
+            items.remove(0);
+            save_room_queue_tx(tx, room_id, &items)?;
+            set_room_meta_tx(tx, room_id, "queue_launch", None)?;
+            set_room_meta_tx(tx, room_id, &format!("queue_scope:{queue_id}"), None)?;
+            tx.execute(
+                "DELETE FROM desk_flags WHERE key = ?1",
+                [format!("room_queue_grant:{room_id}:{queue_id}")],
+            )?;
+            emit_room_message_event_tx(tx, room_id, chain_id, &room.state, room.turn_seq, &msg)?;
+            emit_room_updated_event_tx(tx, room_id)?;
+            Ok(Some(launch()?))
         })
     }
 
@@ -269,30 +448,36 @@ impl DeskDb {
                 }
                 let mut next_item = items.remove(0);
                 let chain_id = open_fresh_chain_tx(tx, &mut room, now)?;
-                let target = &next_item["replyTarget"];
-                let explicit = match target["mode"].as_str().map(str::trim) {
-                    Some(mode) if mode.eq_ignore_ascii_case("bot") => {
-                        Some(target["botId"].as_str().unwrap_or_default().trim())
-                    }
-                    Some(mode) if mode.eq_ignore_ascii_case("all") => None,
-                    _ if target.is_null() => next_item["targetBotId"].as_str(),
-                    _ => Some(""),
-                };
-                if let Some(id) = explicit {
-                    if crate::rooms::active_room_member_on_conn(tx, room_id, id)?.is_none() {
-                        crate::rooms::halt_room_loop_tx(
-                            tx,
-                            &room,
-                            &chain_id,
-                            "room_target_unavailable",
-                            Some(id),
-                            now,
+                match queue_target(&next_item) {
+                    QueueTarget::Bot(id) => {
+                        let queue_id = next_item["queueId"].as_str()
+                            .ok_or_else(|| std::io::Error::other("missing room queue id"))?;
+                        let bot = crate::rooms::active_room_member_on_conn(tx, room_id, id)?;
+                        let allowed = match bot {
+                            Some(bot) => scope_matches(tx, room_id, queue_id, &bot)?,
+                            None => false,
+                        };
+                        if !allowed {
+                            crate::rooms::halt_room_loop_tx(tx, &room, &chain_id, "room_target_unavailable", Some(id), now)?;
+                            return Ok(None);
+                        }
+                        let seq = room.turn_seq + 1;
+                        set_room_meta_tx(tx, room_id, "queue_launch", Some(&serde_json::to_string(&(queue_id,seq))?))?;
+                        tx.execute(
+                            "UPDATE p4_rooms SET state='TURN_ACTIVE', turn_owner=?1, turn_seq=?2, updated_at=?3 WHERE room_id=?4",
+                            params![id, seq, now, room_id],
                         )?;
+                        emit_room_updated_event_tx(tx, room_id)?;
+                        let claim = json!({"pendingQueueId":queue_id,"turnSeq":seq});
+                        next_item["replyTarget"] = json!({"mode":"bot","botId":id});
+                        return Ok(Some((next_item,claim)));
+                    }
+                    QueueTarget::Invalid => {
+                        crate::rooms::halt_room_loop_tx(tx,&room,&chain_id,"invalid_reply_target",None,now)?;
                         return Ok(None);
                     }
-                    next_item["replyTarget"] = json!({"mode":"bot", "botId":id});
-                } else if !target.is_null() {
-                    next_item["replyTarget"] = json!({"mode":"all"});
+                    QueueTarget::All => next_item["replyTarget"] = json!({"mode":"all"}),
+                    QueueTarget::Auto => {}
                 }
                 save_room_queue_tx(tx, room_id, &items)?;
                 let content = next_item
@@ -327,19 +512,7 @@ impl DeskDb {
                     &msg_meta,
                 )?;
                 if let Some(queue_id) = next_item["queueId"].as_str() {
-                    let key = format!("attachments:{queue_id}");
-                    if let Some(ids) = load_room_meta(tx, room_id, &key)? {
-                        let message_id = msg["messageId"]
-                            .as_str()
-                            .ok_or_else(|| std::io::Error::other("missing room message id"))?;
-                        set_room_meta_tx(
-                            tx,
-                            room_id,
-                            &format!("attachments:{message_id}"),
-                            Some(&ids),
-                        )?;
-                        set_room_meta_tx(tx, room_id, &key, None)?;
-                    }
+                    move_queue_files(tx, room_id, queue_id, &msg)?;
                 }
                 let next_owner = members.first().cloned();
                 let next_state = if next_owner.is_some() {

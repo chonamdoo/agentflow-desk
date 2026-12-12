@@ -5341,6 +5341,7 @@ mod file_stream_tests {
                     usage_sink: None,
                     file_sink: None,
                     activity_sink: None,
+                    launch_gate: None,
                     cancel_rx: None,
                 },
                 |_| {},
@@ -6423,6 +6424,7 @@ async fn run_gated_session_turn_attempt(
         usage_sink: Some(Arc::clone(ctx.usage_sink)),
         file_sink: Some(Arc::clone(ctx.file_sink)),
         activity_sink: Some(Arc::clone(ctx.activity_sink)),
+        launch_gate: None,
         cancel_rx: Some(acp_cancel_rx),
     };
     let activity_for_progress = Arc::clone(ctx.activity_sink);
@@ -9228,6 +9230,7 @@ async fn execute_session_failover_attempt(
             usage_sink: Some(Arc::clone(&usage_sink)),
             file_sink: Some(Arc::clone(&file_sink)),
             activity_sink: None,
+            launch_gate: None,
             cancel_rx: Some(acp_rx),
         };
         let fo_tool_approval = (attempt_permission.policy() == TurnPermissionPolicy::Supervised
@@ -10810,6 +10813,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 usage_sink: None,
                 file_sink: None,
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: None,
             },
             move |signal| {
@@ -10904,6 +10908,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                     usage_sink: None,
                     file_sink: None,
                     activity_sink: None,
+                    launch_gate: None,
                     cancel_rx: None,
                 },
                 move |_| {
@@ -11045,6 +11050,7 @@ done
                 usage_sink: Some(Arc::clone(&usage_sink)),
                 file_sink: None,
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: None,
             },
             move |signal| signal_sink.lock().expect("signals").push(signal),
@@ -11167,6 +11173,7 @@ done
                 usage_sink: None,
                 file_sink: None,
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: None,
             },
             |_| {},
@@ -12096,6 +12103,7 @@ exit 0\n",
                     usage_sink: None,
                     file_sink: None,
                     activity_sink: None,
+                    launch_gate: None,
                     cancel_rx: None,
                 },
                 |_| {},
