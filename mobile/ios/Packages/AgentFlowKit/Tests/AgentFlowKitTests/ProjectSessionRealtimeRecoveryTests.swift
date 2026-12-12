@@ -316,6 +316,33 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
         ])
     }
 
+    func testPartialClocksDoNotReviveATerminatedTurnOrRegressTheCurrentStep() {
+        var cursor = DeskRealtimeFrameParser.SessionCursor()
+        func feed(_ turn: String, _ label: String, _ seq: Int?, _ ts: Int?, terminal: Bool = false) -> [DeskSessionEvent] {
+            let frame = """
+            {"seq":\(seq.map(String.init) ?? "null"),"ts":\(ts.map(String.init) ?? "null"),
+             "type":"agent.turn.\(terminal ? "completed" : "progress")",
+             "payload":{"sessionId":"\(sessionId)","turnId":"\(turn)","label":"\(label)"}}
+            """
+            return DeskRealtimeFrameParser.parseSessionEvents(from: Data(frame.utf8), sessionId: sessionId, cursor: &cursor)
+        }
+        func step(_ turn: String, _ label: String) -> [DeskSessionEvent] {
+            [.progress(sessionId: sessionId, turnId: turn, label: label)]
+        }
+        XCTAssertEqual(feed("a", "1/4", nil, nil), step("a", "1/4"))
+        XCTAssertEqual(feed("a", "1/4", nil, nil), [])
+        XCTAssertEqual(feed("a", "2/4", 89, nil), step("a", "2/4"))
+        XCTAssertEqual(feed("a", "1/4", 89, 100), [])
+        XCTAssertEqual(feed("a", "3/4", 89, nil), step("a", "3/4"))
+        XCTAssertEqual(feed("a", "", 89, 150, terminal: true), [.terminal(sessionId: sessionId, turnId: "a")])
+        XCTAssertEqual(feed("b", "1/4", 90, 200), step("b", "1/4"))
+        XCTAssertEqual(feed("a", "4/4", 90, 300), [])
+        XCTAssertEqual(feed("a", "4/4", nil, nil), [])
+        XCTAssertEqual(feed("old", "3/4", 90, nil), [])
+        XCTAssertEqual(feed("b", "2/4", 90, 200), step("b", "2/4"))
+        XCTAssertEqual(feed("b", "3/4", 90, 210), step("b", "3/4"))
+    }
+
     func testSameCursorRejectsAmbiguousReplayWithoutConsumingDurableEvents() {
         var cursor = DeskRealtimeFrameParser.SessionCursor()
         func parse(_ seq: Int, _ turn: String, _ label: String, session: String, type: String = "agent.turn.progress") -> [DeskSessionEvent] {

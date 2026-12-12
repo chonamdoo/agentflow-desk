@@ -123,7 +123,7 @@ public enum DeskRealtimeFrameParser {
 
     struct SessionCursor {
         var sequence: Int64?
-        var progress: (turn: String, timestamp: Int64?)?
+        var progress: (turn: String, label: String, timestamp: Int64?)?
         var retiredTurns: Set<String> = []
         var deliveredDurable = true
 
@@ -132,8 +132,6 @@ public enum DeskRealtimeFrameParser {
             if let sequence, seq < sequence { return false }
             if seq != sequence {
                 sequence = seq
-                progress = nil
-                retiredTurns.removeAll(keepingCapacity: true)
                 deliveredDurable = false
             }
             if ephemeral { return true }
@@ -142,18 +140,36 @@ public enum DeskRealtimeFrameParser {
             return true
         }
 
-        mutating func acceptProgress(turn: String, seq: Int64?, timestamp: Int64?) -> Bool {
-            guard accept(seq, ephemeral: true), !retiredTurns.contains(turn) else { return false }
-            if let previous = progress {
+        private static func advances(_ label: String, after previous: String) -> Bool {
+            func step(_ value: String) -> (Int, Int)? {
+                let parts = value.split(separator: "/", maxSplits: 1)
+                guard parts.count == 2, let n = Int(parts[0]), let total = Int(parts[1]),
+                      total > 0, (0...total).contains(n) else { return nil }
+                return (n, total)
+            }
+            guard let (before, limit) = step(previous), let (after, total) = step(label) else { return false }
+            return total == limit && after > before
+        }
+
+        mutating func acceptProgress(turn: String, label: String, seq: Int64?, timestamp: Int64?) -> Bool {
+            guard !retiredTurns.contains(turn) else { return false }
+            let advancesCursor = seq.map { $0 >= 0 && $0 > (sequence ?? -1) } ?? false
+            var highWater = timestamp
+            if let previous = progress, !retiredTurns.contains(previous.turn), !advancesCursor {
+                if let last = previous.timestamp, let timestamp, timestamp < last { return false }
                 if previous.turn == turn {
-                    if seq != nil && timestamp == nil { return false }
-                    if let last = previous.timestamp, (timestamp ?? last) <= last { return false }
-                } else {
-                    if let last = previous.timestamp, let timestamp, timestamp < last { return false }
-                    retiredTurns.insert(previous.turn)
+                    let newer = if let last = previous.timestamp, let timestamp { timestamp > last } else { false }
+                    guard newer || Self.advances(label, after: previous.label) else { return false }
+                    highWater = timestamp ?? previous.timestamp
+                } else if previous.timestamp != nil && timestamp == nil {
+                    return false
                 }
             }
-            progress = (turn, timestamp)
+            guard accept(seq, ephemeral: true) else { return false }
+            if let previous = progress, previous.turn != turn, !previous.turn.isEmpty {
+                retiredTurns.insert(previous.turn)
+            }
+            progress = (turn, label, highWater)
             return true
         }
     }
@@ -190,7 +206,7 @@ public enum DeskRealtimeFrameParser {
                 }
                 let trimmedLabel = payload.label.trimmingCharacters(in: .whitespacesAndNewlines)
                 let trimmedTurnId = payload.turnId.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard cursor.acceptProgress(turn: trimmedTurnId, seq: envelope.seq, timestamp: envelope.ts) else { continue }
+                guard cursor.acceptProgress(turn: trimmedTurnId, label: trimmedLabel, seq: envelope.seq, timestamp: envelope.ts) else { continue }
                 signals.append(
                     .progress(
                         .progress(
