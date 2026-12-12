@@ -1843,9 +1843,8 @@ impl DeskDb {
     }
 
     pub fn get_automation_run(&self, run_id: &str) -> Result<AutomationRunRecord, DbError> {
-        self.list_scheduled_runs(200)?
-            .into_iter()
-            .find(|r| r.id == run_id)
+        self.query_automation_runs("WHERE id = ?1", [run_id])?
+            .pop()
             .ok_or_else(|| DbError::NotFound {
                 code: "automation_run_not_found",
                 message: format!("No automation run {run_id}"),
@@ -2036,18 +2035,13 @@ impl DeskDb {
         work_key: &str,
         project_id: Option<&str>,
     ) -> Result<Vec<AutomationRunRecord>, DbError> {
-        Ok(self
-            .list_scheduled_runs(200)?
-            .into_iter()
-            .filter(|r| {
-                matches!(r.status.as_str(), "queued" | "running")
-                    && (r.automation_id == automation_id || r.work_key == work_key)
-                    && match (project_id, r.project_id.as_deref()) {
-                        (Some(want), Some(actual)) => want == actual,
-                        _ => true,
-                    }
-            })
-            .collect())
+        self.query_automation_runs(
+            "WHERE status IN ('queued', 'running')
+               AND (automation_id = ?1 OR work_key = ?2)
+               AND (?3 IS NULL OR project_id IS NULL OR project_id = ?3)
+             ORDER BY started_at DESC",
+            params![automation_id, work_key, project_id],
+        )
     }
 
     pub fn is_automation_run_session(&self, session_id: &str) -> Result<bool, DbError> {

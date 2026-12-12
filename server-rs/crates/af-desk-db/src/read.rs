@@ -1060,12 +1060,20 @@ impl DeskDb {
 
     pub fn list_scheduled_runs(&self, limit: usize) -> Result<Vec<AutomationRunRecord>, DbError> {
         let clamped = crate::validation::clamp_page_limit(limit) as i64;
+        self.query_automation_runs("ORDER BY started_at DESC LIMIT ?1", [clamped])
+    }
+
+    pub(crate) fn query_automation_runs(
+        &self,
+        clause: &'static str,
+        args: impl rusqlite::Params,
+    ) -> Result<Vec<AutomationRunRecord>, DbError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT id, automation_id, project_id, status, triggered_by, started_by, purpose, work_key, scope, progress, skip_reason, session_id, issue_number, started_at, finished_at, error
-                 FROM automation_runs ORDER BY started_at DESC LIMIT ?1",
-            )?;
-            let rows = stmt.query_map([clamped], |r| {
+                 FROM automation_runs {clause}"
+            ))?;
+            let rows = stmt.query_map(args, |r| {
                 Ok(AutomationRunRecord {
                     id: r.get(0)?,
                     automation_id: r.get(1)?,

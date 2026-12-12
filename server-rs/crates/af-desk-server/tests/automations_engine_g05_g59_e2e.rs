@@ -2,6 +2,8 @@
 
 use af_desk_db::write_sessions::TurnOrigin;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,6 +43,17 @@ fn unique_temp_dir(label: &str) -> PathBuf {
     ));
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
+}
+
+fn hold_test_turns(root: &Path, state: &ServerState) {
+    let cli = root.join("test-automation-provider");
+    fs::write(&cli, "#!/bin/sh\nexec /bin/sleep 15\n").expect("write isolated provider");
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).expect("provider mode");
+    *state
+        .batch3_state
+        .test_provider_bin
+        .lock()
+        .expect("provider") = Some(cli);
 }
 
 async fn send_req(
@@ -116,6 +129,7 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
             .await
             .expect("from_config"),
     );
+    hold_test_turns(&root, &state);
     let signals = ShutdownSignals::register().expect("signals");
     let srv_state = Arc::clone(&state);
     let srv_task = tokio::spawn(async move {
@@ -549,6 +563,7 @@ async fn start_test_server(
             .await
             .expect("from_config"),
     );
+    hold_test_turns(&root, &state);
     let signals = ShutdownSignals::register().expect("signals");
     let srv_state = Arc::clone(&state);
     let srv_task = tokio::spawn(async move {
@@ -918,6 +933,130 @@ async fn g05_g59_manual_overlap_conflict_and_cancel_stops_session_turn_regressio
     assert_ne!(snap2["session"]["status"], "running");
     assert_ne!(snap2["turns"][0]["status"], "running");
 
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn manual_and_two_scheduler_ticks_admit_one_session_and_replay_no_slot() {
+    let (root, port, state, srv_task, pid) = start_test_server("cron-race").await;
+    let db = state.db.as_ref().expect("db");
+    let auto = db
+        .create_automation(&json!({
+            "name": "Admission",
+            "enabled": true,
+            "trigger": { "type": "cron", "expression": "* * * * *" },
+            "action": { "type": "start_session", "prompt": "Scheduled work" },
+            "target": { "type": "project", "projectId": pid }
+        }))
+        .expect("cron");
+    let runtime = AutomationRuntime {
+        db: Arc::clone(db),
+        state: Arc::clone(&state.batch3_state),
+        realtime: Arc::clone(&state.batch4_state),
+        data_dir: state.data_dir.clone().expect("data dir"),
+    };
+    let gate = PowerGate::from_provider(FakePowerStateProvider::new(false, true, 1));
+    let base = 1_765_200_000_000;
+    let mut first = AutomationSchedulerState::new(base);
+    let mut second = AutomationSchedulerState::new(base);
+    let path = format!("/api/automations/{}/run", auto.id);
+    let input = json!({ "projectId": pid });
+    let ((status, reply), mut runs, other) = tokio::join!(
+        send_req(port, "POST", &path, Some(&input)),
+        run_automation_scheduler_tick(&runtime, &gate, &mut first, base + 60_000),
+        run_automation_scheduler_tick(&runtime, &gate, &mut second, base + 60_000),
+    );
+    runs.extend(other);
+    assert_eq!(runs.len(), 1);
+    let slot = &runs[0];
+    let winner = match status {
+        StatusCode::OK => {
+            assert_eq!(slot.skip_reason.as_deref(), Some("overlap"));
+            assert!(slot.session_id.is_none());
+            reply["run"]["id"].as_str().expect("manual")
+        }
+        StatusCode::CONFLICT => {
+            assert_eq!(slot.status, "running");
+            assert_eq!(reply["existing"][0]["id"], slot.id);
+            &slot.id
+        }
+        _ => panic!("unexpected response {status}: {reply}"),
+    };
+    assert_eq!(
+        db.list_sessions(Some(&pid), None, None, false)
+            .unwrap()
+            .len(),
+        1
+    );
+    for _ in 0..201 {
+        db.create_automation_run_with_details(AutomationRunSpec {
+            automation_id: &auto.id,
+            project_id: Some(&pid),
+            triggered_by: "manual",
+            status: "skipped",
+            session_id: None,
+            skip_reason: Some("manual"),
+            work_key_override: None,
+        })
+        .expect("later history");
+    }
+    let (st, conflict) = send_req(port, "POST", &path, Some(&input)).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(conflict["existing"][0]["id"], winner);
+    let (st, _) = send_req(
+        port,
+        "POST",
+        &format!("/api/automations/runs/{winner}/cancel"),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let runtime = AutomationRuntime {
+        db: Arc::new(
+            af_desk_db::DeskDb::open(db.db_path().expect("db path"), None).expect("reopen db"),
+        ),
+        state: Arc::new(Default::default()),
+        realtime: Arc::clone(&state.batch4_state),
+        data_dir: runtime.data_dir,
+    };
+    *runtime.state.test_provider_bin.lock().expect("provider") =
+        Some(root.join("test-automation-provider"));
+    let mut restarted = AutomationSchedulerState::new(base);
+    let replay =
+        run_automation_scheduler_tick(&runtime, &gate, &mut restarted, base + 60_000).await;
+    assert!(replay.is_empty());
+    let next = run_automation_scheduler_tick(&runtime, &gate, &mut restarted, base + 120_000).await;
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].status, "running");
+    assert_ne!(next[0].work_key, slot.work_key);
+    assert_eq!(
+        db.list_sessions(Some(&pid), None, None, false)
+            .unwrap()
+            .len(),
+        2
+    );
+    runtime
+        .db
+        .update_automation(
+            &auto.id,
+            &json!({
+                "guards": { "overlapPolicy": "run-anyway" }
+            }),
+        )
+        .expect("explicit overlap");
+    let allowed =
+        run_automation_scheduler_tick(&runtime, &gate, &mut restarted, base + 180_000).await;
+    assert_eq!(allowed.len(), 1);
+    assert_eq!(allowed[0].status, "running");
+    assert_ne!(allowed[0].session_id, next[0].session_id);
+    assert_eq!(
+        db.list_sessions(Some(&pid), None, None, false)
+            .unwrap()
+            .len(),
+        3
+    );
     let _ = state.shutdown_tx.send(true);
     srv_task.abort();
     let _ = fs::remove_dir_all(&root);
