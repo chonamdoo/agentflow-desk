@@ -743,5 +743,57 @@ class BotLivePhaseAndFilterViewModelTest {
         runCurrent()
 
         assertEquals("MCP 연결 목록을 불러오지 못했습니다: HTTP 503", vm.state.value.mcpError)
+        assertEquals(
+            com.agentflow.mobile.domain.mvi.McpFailureSource.LOAD,
+            vm.state.value.mcpErrorSource,
+        )
+    }
+
+    @Test
+    fun toggleMcpInstallFailureSurfacesToggleFailureSource() = runTest(mainDispatcher) {
+        val bot = sampleBot()
+        val signals = MutableSharedFlow<AgUiStreamSignal>(extraBufferCapacity = 8)
+        val events = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 8)
+        val install = com.agentflow.mobile.core.model.McpInstallSummary(
+            installId = "github",
+            titleKo = "GitHub",
+            transport = "streamable-http",
+            riskTier = "read_only",
+            pinnedVersion = "1.0.0",
+            enabled = true,
+            targetBotIds = listOf(bot.botId),
+            lastTestOk = true,
+            lastToolCount = 2,
+        )
+        val repo = object : BotChatRepository {
+            override suspend fun loadModels(botId: String) = Result.success(emptyList<ChatModelOption>())
+            override suspend fun loadMessages(botId: String, conversationId: String?): Result<BotChatThread> =
+                Result.success(BotChatThread(conversationId = "conv-1", messages = emptyList()))
+            override suspend fun sendMessage(
+                botId: String,
+                prompt: String,
+                conversationId: String?,
+                selection: ChatModelOption?,
+            ) = Result.failure<BotChatSendResult>(UnsupportedOperationException())
+            override suspend fun loadMcpInstalls() = Result.success(listOf(install))
+            override suspend fun loadMcpPreview(projectId: String?, botId: String?) =
+                Result.success(emptyList<com.agentflow.mobile.core.model.McpPreviewServer>())
+            override suspend fun toggleBotMcpInstall(installId: String, botId: String, enabled: Boolean) =
+                Result.failure<com.agentflow.mobile.core.model.McpInstallSummary>(
+                    IllegalStateException("HTTP 403"),
+                )
+        }
+
+        val vm = createViewModel(repo, signals, events)
+        vm.attach(bot)
+        runCurrent()
+        vm.toggleBotMcpInstall("github", bot.botId, false)
+        runCurrent()
+
+        assertEquals("HTTP 403", vm.state.value.mcpError)
+        assertEquals(
+            com.agentflow.mobile.domain.mvi.McpFailureSource.TOGGLE,
+            vm.state.value.mcpErrorSource,
+        )
     }
 }

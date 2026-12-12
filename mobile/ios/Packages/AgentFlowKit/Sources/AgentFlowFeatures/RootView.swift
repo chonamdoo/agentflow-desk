@@ -351,6 +351,7 @@ public struct RootView: View {
                 canToggleMcp: canToggleMcp,
                 mcpBusyInstallIds: stores.bots.state.mcpBusyInstallIds,
                 mcpError: stores.bots.state.mcpError,
+                mcpErrorSource: stores.bots.state.mcpErrorSource,
                 mcpPreviewServers: stores.bots.state.mcpPreviewByBotId[botId] ?? [],
                 mcpPreviewError: stores.bots.state.mcpPreviewError,
                 botIntegrations: stores.bots.state.botIntegrationsByBotId[botId] ?? [],

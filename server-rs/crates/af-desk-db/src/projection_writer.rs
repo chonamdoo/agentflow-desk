@@ -1581,4 +1581,88 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn apply_snapshot_without_corrupt_rebuild_rebuilds_intact_db_on_schema_mismatch() {
+        let dir = temp_dir("strict-schema-mismatch");
+        let db_path = dir.join("projection.db");
+        {
+            let conn = Connection::open(&db_path).expect("open old schema projection db");
+            conn.execute_batch(
+                "CREATE TABLE projects (id TEXT PRIMARY KEY, path TEXT, kit_json TEXT);
+                 CREATE TABLE runs (project TEXT, run TEXT, origin TEXT, card_state TEXT, desired TEXT, row_json TEXT, PRIMARY KEY (project, run));
+                 CREATE TABLE cards (project TEXT, key TEXT, origin TEXT, title TEXT, provider TEXT, host TEXT, request_id TEXT, run TEXT, card_state TEXT, PRIMARY KEY (project, key));
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+                 INSERT INTO meta (k, v) VALUES ('board_schema', 'af-board/0');
+                 INSERT INTO meta (k, v) VALUES ('schema_version', '0');",
+            )
+            .expect("seed intact db missing cards.exec_args_json");
+            let quick: String = conn
+                .query_row("PRAGMA quick_check(1);", [], |r| r.get(0))
+                .expect("quick_check on old schema db");
+            assert_eq!(quick, "ok");
+            assert!(
+                !has_valid_schema(&conn),
+                "db missing cards.exec_args_json must fail schema check"
+            );
+        }
+
+        let writer = ProjectionWriter::for_data_dir(&dir);
+        let sha = "2222222222222222222222222222222222222222";
+        let snap = sample_snapshot("proj-schema-upgrade", "/tmp/repo-up", "/tmp/wt-up", sha);
+        let report = writer
+            .apply_snapshot_json_without_corrupt_rebuild(&snap.to_string())
+            .expect("intact db with schema mismatch must rebuild instead of failing as corrupt");
+        assert!(report.rebuilt);
+        assert_eq!(report.committed_projects, 1);
+        assert!(report.is_complete());
+
+        {
+            let conn = Connection::open(&db_path).expect("reopen rebuilt projection db");
+            assert!(has_valid_schema(&conn));
+            let board_schema: String = conn
+                .query_row("SELECT v FROM meta WHERE k = 'board_schema'", [], |r| {
+                    r.get(0)
+                })
+                .expect("read board_schema after rebuild");
+            assert_eq!(board_schema, BOARD_SCHEMA_V1);
+            let stale_version: Option<String> = conn
+                .query_row("SELECT v FROM meta WHERE k = 'schema_version'", [], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .expect("query stale schema_version");
+            assert_eq!(stale_version, None);
+
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES ('board_schema', 'af-board/0')",
+                [],
+            )
+            .expect("set mismatched board_schema metadata on valid-DDL db");
+        }
+
+        let sha2 = "3333333333333333333333333333333333333333";
+        let snap2 = sample_snapshot("proj-schema-upgrade", "/tmp/repo-up", "/tmp/wt-up", sha2);
+        let steady_report = writer
+            .apply_snapshot_json_without_corrupt_rebuild(&snap2.to_string())
+            .expect("valid-DDL db with mismatched board_schema updates in place");
+        assert!(!steady_report.rebuilt);
+        assert_eq!(steady_report.committed_projects, 1);
+
+        let conn = Connection::open(&db_path).expect("reopen updated projection db");
+        let updated_schema: String = conn
+            .query_row("SELECT v FROM meta WHERE k = 'board_schema'", [], |r| {
+                r.get(0)
+            })
+            .expect("read board_schema after in-place update");
+        assert_eq!(updated_schema, BOARD_SCHEMA_V1);
+        let reader = ProjectionReader::for_data_dir(&dir);
+        assert_eq!(
+            reader
+                .lookup_pr_commit_sha("proj-schema-upgrade", Some("/tmp/repo-up"), Some("run-1"))
+                .expect("reader after schema upgrade"),
+            ProjectionPrShaLookup::Found(sha2.to_string())
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
