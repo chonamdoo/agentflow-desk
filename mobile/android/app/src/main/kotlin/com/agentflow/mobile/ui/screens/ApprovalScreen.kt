@@ -56,6 +56,7 @@ import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.OutboundSendPreview
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.ui.UiFormat
@@ -275,10 +276,18 @@ fun OutboundSendPreviewCard(
     )
 }
 
+internal fun HomeUiState.approvalReadNotice(): String? = when {
+    authExpired -> "인증이 만료되었습니다. 호스트에 다시 연결하세요."
+    activeHost == null -> "승인 요청을 보려면 호스트에 연결하세요."
+    errorMessage != null -> errorMessage
+    snapshot == null -> "승인 요청을 불러오는 중입니다."
+    else -> snapshot?.approvalReadError
+}
+
 @Composable
 fun ApprovalScreen(
     item: BotApprovalItem?,
-    readError: String?,
+    readNotice: String?,
     inbox: InboxUiState,
     nowMs: Long,
     dispatch: (InboxUiIntent) -> Unit,
@@ -291,8 +300,8 @@ fun ApprovalScreen(
     val tokens = AgentFlowTokens.colors
     ScreenList(modifier = modifier) {
         item { BackHeader(onBack = onBack, label = "확인") }
-        if (readError != null) {
-            item { NoticeBox(title = "승인 요청을 확인할 수 없습니다", body = readError) }
+        if (readNotice != null) {
+            item { NoticeBox(title = "승인 요청", body = readNotice) }
             return@ScreenList
         }
         if (item == null) {

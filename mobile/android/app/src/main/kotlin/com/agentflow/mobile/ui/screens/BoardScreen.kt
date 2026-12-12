@@ -146,8 +146,7 @@ fun BoardScreen(
     val tokens = AgentFlowTokens.colors
     val snapshot = state.snapshot
     val view = snapshot?.let { BoardProjection.project(it.boardCards, state.filter) }
-    val countsAvailable = snapshot != null && snapshot.approvalReadError == null &&
-        state.errorMessage == null && !state.authExpired && state.activeHost != null
+    val countsAvailable = state.approvalReadNotice() == null
 
     ScreenList(modifier = modifier) {
         item {

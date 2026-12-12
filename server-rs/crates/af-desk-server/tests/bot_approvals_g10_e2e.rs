@@ -707,59 +707,68 @@ async fn g10_bot_approvals_cards_send_preview_deny_and_needs_you_question_option
     assert_eq!(st, StatusCode::FORBIDDEN, "{ro_denied}");
     assert_eq!(ro_denied["error"]["code"], "forbidden");
 
-    let (st, race) = req_json(
-        p,
-        "POST",
-        "/api/connectors/slack-g10/send-request",
-        Some(json!({
-            "botId": bot_id,
-            "runId": "run-race",
-            "preview": send_preview
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED, "{race}");
-    let mut tickets = Vec::new();
-    for action in ["approve", "deny"] {
-        let (st, issued) = req_json(
+    let sends_before_decisions = mock.count();
+    for concurrent in [false, true] {
+        let (st, race) = req_json(
             p,
             "POST",
-            "/api/bots/tickets/issue",
+            "/api/connectors/slack-g10/send-request",
             Some(json!({
-                "approvalId": race["approvalId"],
-                "action": action,
-                "payloadSha256": race["preview"]["payloadSha256"],
-                "policyEpoch": race["policyEpoch"]
+                "botId": bot_id,
+                "runId": if concurrent { "run-race" } else { "run-deny-first" },
+                "preview": send_preview
             })),
         )
         .await;
-        assert_eq!(st, StatusCode::CREATED, "{issued}");
-        tickets.push(json!({ "kind": "ticket", "ticket": issued["ticket"] }));
+        assert_eq!(st, StatusCode::CREATED, "{race}");
+        let mut tickets = Vec::new();
+        for action in ["approve", "deny"] {
+            let (st, issued) = req_json(
+                p,
+                "POST",
+                "/api/bots/tickets/issue",
+                Some(json!({
+                    "approvalId": race["approvalId"],
+                    "action": action,
+                    "payloadSha256": race["preview"]["payloadSha256"],
+                    "policyEpoch": race["policyEpoch"]
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{issued}");
+            tickets.push(json!({ "kind": "ticket", "ticket": issued["ticket"] }));
+        }
+        let dispatch = |body| req_json(p, "POST", "/api/bots/tickets/dispatch", Some(body));
+        let (approve, deny) = if concurrent {
+            tokio::join!(dispatch(tickets[0].clone()), dispatch(tickets[1].clone()))
+        } else {
+            let denied = dispatch(tickets[1].clone()).await;
+            assert_eq!(denied.0, StatusCode::OK, "{denied:?}");
+            (dispatch(tickets[0].clone()).await, denied)
+        };
+        let (winner, loser, index, expected) = if approve.0 == StatusCode::OK {
+            (approve, deny, 0, "approved")
+        } else {
+            (deny, approve, 1, "denied")
+        };
+        assert_eq!(winner.0, StatusCode::OK, "{winner:?}");
+        assert_eq!(winner.1["status"], expected);
+        assert_eq!(loser.0, StatusCode::CONFLICT, "{loser:?}");
+        assert_eq!(loser.1["error"]["code"], "approval_not_pending");
+        let (st, replay) = dispatch(tickets.swap_remove(index)).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{replay}");
+        assert_eq!(replay["error"]["code"], "ticket_already_consumed");
+        let (st, pending) = req_json(p, "GET", "/api/bots/approvals", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            pending["approvals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["approvalId"] != race["approvalId"])
+        );
+        assert_eq!(mock.count(), sends_before_decisions);
     }
-    let dispatch = |body| req_json(p, "POST", "/api/bots/tickets/dispatch", Some(body));
-    let (approve, deny) = tokio::join!(dispatch(tickets[0].clone()), dispatch(tickets[1].clone()));
-    let (winner, loser, index, expected) = if approve.0 == StatusCode::OK {
-        (approve, deny, 0, "approved")
-    } else {
-        (deny, approve, 1, "denied")
-    };
-    assert_eq!(winner.0, StatusCode::OK, "{winner:?}");
-    assert_eq!(winner.1["status"], expected);
-    assert_eq!(loser.0, StatusCode::CONFLICT, "{loser:?}");
-    assert_eq!(loser.1["error"]["code"], "approval_not_pending");
-    let (st, replay) = dispatch(tickets.swap_remove(index)).await;
-    assert_eq!(st, StatusCode::CONFLICT, "{replay}");
-    assert_eq!(replay["error"]["code"], "ticket_already_consumed");
-    let (st, pending) = req_json(p, "GET", "/api/bots/approvals", None).await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(
-        pending["approvals"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|item| item["approvalId"] != race["approvalId"])
-    );
-    assert_eq!(mock.count(), 1);
 
     h.shutdown().await;
 }

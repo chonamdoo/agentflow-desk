@@ -50,6 +50,7 @@ import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.TopLevelTab
 import com.agentflow.mobile.ui.screens.ApprovalScreen
 import com.agentflow.mobile.ui.screens.BoardScreen
+import com.agentflow.mobile.ui.screens.approvalReadNotice
 import com.agentflow.mobile.ui.screens.BotCatalogScreen
 import com.agentflow.mobile.ui.screens.BotThreadScreen
 import com.agentflow.mobile.ui.screens.BriefingScreen
@@ -357,8 +358,8 @@ fun AgentFlowAppShell(
     val currentKey = backStack.lastOrNull() ?: AppDestination.Home
     val currentTab = TopLevelTab.entries.firstOrNull { it.destination == currentKey }
     val unread = NotificationProjection.project(snapshot?.notifications.orEmpty(), NotificationFilter.ALL, lastRead).unreadCount
-    val approvalReadError = homeState.errorMessage ?: snapshot?.approvalReadError
-    val pendingConfirmCount = if (approvalReadError == null && snapshot != null) {
+    val approvalNotice = homeState.approvalReadNotice()
+    val pendingConfirmCount = if (approvalNotice == null && snapshot != null) {
         BoardProjection.project(snapshot.boardCards, BoardFilter.ALL).titleCount
     } else {
         0
@@ -786,7 +787,7 @@ fun AgentFlowAppShell(
                 entry<AppDestination.Approval> { key ->
                     ApprovalScreen(
                         item = snapshot?.approvals?.firstOrNull { it.approvalId == key.approvalId },
-                        readError = approvalReadError,
+                        readNotice = approvalNotice,
                         inbox = inboxState,
                         nowMs = nowMs,
                         dispatch = inboxViewModel::dispatch,

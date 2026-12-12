@@ -50,6 +50,7 @@ import com.agentflow.mobile.domain.usecase.LoadHomeDashboardUseCase
 import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
 import com.agentflow.mobile.domain.usecase.OrderApprovalsNarrowFirstUseCase
 import com.agentflow.mobile.ui.screens.QrScanDebouncer
+import com.agentflow.mobile.ui.screens.approvalReadNotice
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import com.agentflow.mobile.viewmodel.HomeViewModel
 import kotlinx.coroutines.CompletableDeferred
@@ -108,6 +109,18 @@ class AppViewModelsTest {
         evidence = emptyList(),
         orchestratorSessionId = null,
     )
+
+    @Test
+    fun onlyAnAuthoritativeApprovalListCanReportAnAbsentRequest() {
+        val first = com.agentflow.mobile.domain.mvi.HomeUiState(activeHost = sampleHost())
+        assertTrue(first.approvalReadNotice().orEmpty().contains("불러오는 중"))
+        val loaded = first.copy(snapshot = emptySnapshot())
+        assertEquals(null, loaded.approvalReadNotice())
+        assertTrue(loaded.copy(authExpired = true).approvalReadNotice().orEmpty().contains("만료"))
+        assertTrue(loaded.copy(activeHost = null).approvalReadNotice().orEmpty().contains("연결"))
+        assertEquals("목록 오류", loaded.copy(snapshot = emptySnapshot().copy(approvalReadError = "목록 오류")).approvalReadNotice())
+        assertEquals("연결 실패", loaded.copy(errorMessage = "연결 실패").approvalReadNotice())
+    }
 
     private class FakeHostConnectionRepo(initial: HostProfile? = null) : HostConnectionRepository {
         override val profiles = MutableStateFlow(listOfNotNull(initial))
