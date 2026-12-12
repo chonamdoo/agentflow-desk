@@ -784,8 +784,10 @@ fn match_bot_mention<'a>(
     bots: &'a [Value],
     state: &'static str,
 ) -> Option<(&'a Value, String)> {
-    let (bot, before, after) = bot_mentions(prompt, bots, Some(state)).next()?;
-    Some((bot?, mention_task(prompt, before, after)))
+    let (bot, before, after) = bot_mentions(prompt, bots, MentionMode::Session(state))
+        .next()?
+        .ok()?;
+    Some((bot, mention_task(prompt, before, after)))
 }
 
 fn mention_task(prompt: &str, before: &str, after: &str) -> String {
@@ -801,16 +803,25 @@ fn mention_task(prompt: &str, before: &str, after: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MentionMode {
+    Direct,
+    Session(&'static str),
+}
+
 fn bot_mentions<'a, 'p>(
     prompt: &'p str,
     bots: &'a [Value],
-    state: Option<&'static str>,
-) -> impl Iterator<Item = (Option<&'a Value>, &'p str, &'p str)> {
+    mode: MentionMode,
+) -> impl Iterator<Item = Result<(&'a Value, &'p str, &'p str), DbError>> {
+    let direct = matches!(mode, MentionMode::Direct);
     let mut names: Vec<(&Value, String)> = Vec::new();
-    for bot in bots
-        .iter()
-        .filter(|bot| state.is_none_or(|s| bot["state"] == s))
-    {
+    for bot in bots {
+        if let MentionMode::Session(state) = mode
+            && bot["state"] != state
+        {
+            continue;
+        }
         for field in ["slug", "displayName"] {
             if let Some(name) = bot[field].as_str().filter(|name| !name.is_empty()) {
                 names.push((bot, name.to_owned()));
@@ -828,16 +839,26 @@ fn bot_mentions<'a, 'p>(
         let before = &prompt[..index];
         if masked[index]
             || before.ends_with(|ch: char| {
-                !is_mention_prefix_boundary(ch)
-                    && !(state.is_none() && matches!(ch, ',' | '，' | '、'))
+                !is_mention_prefix_boundary(ch) && !(direct && matches!(ch, ',' | '，' | '、'))
             })
         {
             return None;
         }
-        if state.is_none() && before.rsplit('\n').next()?.trim_start().starts_with('>') {
+        if direct && before.rsplit('\n').next()?.trim_start().starts_with('>') {
             return None;
         }
         let suffix = &prompt[index + 1..];
+        if direct && let Some(explicit) = suffix.strip_prefix('{') {
+            let exact = explicit.split_once('}').and_then(|(id, tail)| {
+                let after = strip_mention_boundary(tail)?;
+                let bot = bots.iter().find(|bot| bot["botId"] == id)?;
+                Some((bot, before, after))
+            });
+            return Some(exact.ok_or_else(|| DbError::InvalidInput {
+                code: "invalid_bot_mention",
+                message: "봇 ID를 확인하고 @{봇 ID} 형식으로 다시 지정하세요.".to_string(),
+            }));
+        }
         let mut best: Option<(&Value, &str, usize)> = None;
         for (bot, name) in &names {
             if best.is_some_and(|(_, _, len)| name.chars().count() < len) {
@@ -848,17 +869,24 @@ fn bot_mentions<'a, 'p>(
             else {
                 continue;
             };
-            if state.is_some() {
-                return Some((Some(*bot), before, after));
+            if !direct {
+                return Some(Ok((*bot, before, after)));
             }
             if let Some((other, _, _)) = best
                 && other["botId"] != bot["botId"]
             {
-                return Some((None, before, after));
+                return Some(Err(DbError::InvalidInput {
+                    code: "ambiguous_bot_mention",
+                    message: format!(
+                        "같은 이름의 봇이 있어요. 봇 ID로 한 명만 지정하세요. 예: @{{{}}}, @{{{}}}",
+                        other["botId"].as_str().expect("stored bot id"),
+                        bot["botId"].as_str().expect("stored bot id"),
+                    ),
+                }));
             }
             best = Some((*bot, after, name.chars().count()));
         }
-        best.map(|(bot, after, _)| (Some(bot), before, after))
+        best.map(|(bot, after, _)| Ok((bot, before, after)))
     })
 }
 
@@ -3993,13 +4021,8 @@ fn find_direct_delegation_target<'a>(
     bots: &'a [Value],
 ) -> Result<Option<(&'a Value, String)>, DbError> {
     let mut selected: Option<(&Value, &str, &str)> = None;
-    for (bot, before, after) in bot_mentions(source, bots, None) {
-        let Some(bot) = bot else {
-            return Err(DbError::InvalidInput {
-                code: "ambiguous_bot_mention",
-                message: "같은 이름의 봇이 있어요. 고유한 @slug로 다시 지정하세요.".to_string(),
-            });
-        };
+    for mention in bot_mentions(source, bots, MentionMode::Direct) {
+        let (bot, before, after) = mention?;
         if bot["botId"] == host_id {
             continue;
         }
@@ -4014,8 +4037,13 @@ fn find_direct_delegation_target<'a>(
     let Some((bot, before, after)) = selected else {
         return Ok(None);
     };
+    ensure_direct_collaborator_active(bot)?;
+    Ok(Some((bot, mention_task(source, before, after))))
+}
+
+fn ensure_direct_collaborator_active(bot: &Value) -> Result<(), DbError> {
     match bot["state"].as_str() {
-        Some("active") => Ok(Some((bot, mention_task(source, before, after)))),
+        Some("active") => Ok(()),
         Some("estopped") => Err(DbError::Forbidden {
             code: "estop_active",
             message: "Desk emergency stop is active".to_string(),
@@ -4039,12 +4067,13 @@ async fn resolve_direct_delegation_context(
     let mentioned = run_db(&runtime.db, move |db| db.get_bot(&target))
         .await
         .map_err(bot_db_error)?;
-    if mentioned["botId"] != id.as_str() || mentioned["state"] != "active" {
+    if mentioned["botId"] != id.as_str() {
         return Err(CliTurnError::new(
             "bot_unavailable",
             "지정한 봇을 사용할 수 없습니다. 다시 선택하세요.",
         ));
     }
+    ensure_direct_collaborator_active(&mentioned).map_err(bot_db_error)?;
     let mentioned_name = sanitize_progress_display_name(mentioned["displayName"].as_str());
     let (delegated_output, delegated_events) =
         run_delegated_bot_turn(runtime, turn, &mentioned, task, cancel).await?;
@@ -8422,6 +8451,18 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         );
         assert_eq!(resolve_mentioned_bot("@딥드릴러 조사", &bots), None);
 
+        let stopped = json!({"botId":"stop-id", "slug":"halt", "state":"estopped"});
+        assert!(matches!(
+            find_direct_delegation_target("host-id", "@halt", std::slice::from_ref(&stopped)),
+            Err(DbError::Forbidden {
+                code: "estop_active",
+                ..
+            })
+        ));
+        assert_eq!(
+            bot_db_error(ensure_direct_collaborator_active(&stopped).unwrap_err()).code,
+            "estop_active"
+        );
         let resolve = |source: &str| find_direct_delegation_target("host-id", source, &bots);
         for input in [
             "B2B SaaS 온보딩 시장 조사",
