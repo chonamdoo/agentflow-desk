@@ -560,6 +560,7 @@ pub fn build_agy_probe_child_env(
     for (key, value) in parent_env {
         if is_stripped_publish_credential_env_key(key, publish_isolation_active)
             || af_vault::is_scrubbed_vault_env_key(key)
+            || crate::git_env::GIT_ENV_STRIP_KEYS.contains(&key.as_str())
         {
             continue;
         }
@@ -584,6 +585,9 @@ pub fn build_agy_probe_child_env(
         child_env.insert(key.clone(), value.clone());
     }
     af_vault::scrub_vault_env_map(&mut child_env);
+    for key in crate::git_env::GIT_ENV_STRIP_KEYS {
+        child_env.remove(key);
+    }
     child_env
 }
 
@@ -611,7 +615,7 @@ async fn run_agy_probe_command(
     let parent_env: Vec<(String, String)> = std::env::vars().collect();
     let child_env = build_agy_probe_child_env(&parent_env, search_path, home, account_env);
 
-    let mut cmd = Command::new(bin);
+    let mut cmd = crate::git_env::command_tokio_without_git_env(bin);
     cmd.env_clear()
         .envs(&child_env)
         .args(subcommand.args())
@@ -619,6 +623,7 @@ async fn run_agy_probe_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::git_env::strip_git_env_tokio(&mut cmd);
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
     #[cfg(unix)]
     cmd.process_group(0);
@@ -1069,7 +1074,7 @@ async fn discover_agy_models_cli(
     extra_env: Option<&BTreeMap<String, String>>,
     timeout: Duration,
 ) -> Result<Vec<Value>, String> {
-    let mut cmd = Command::new(bin_path);
+    let mut cmd = crate::git_env::command_tokio_without_git_env(bin_path);
     cmd.args(AGY_MODELS_SUBCOMMAND_ARGS)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1276,7 +1281,7 @@ async fn discover_agy_models_via_promptless_acp(
     timeout: Duration,
 ) -> Result<Vec<Value>, String> {
     let scratch_dir = ScratchDiscoveryDir::create();
-    let mut cmd = Command::new(bin_path);
+    let mut cmd = crate::git_env::command_tokio_without_git_env(bin_path);
     cmd.args(AGY_MODEL_DISCOVERY_ACP_ARGS)
         .current_dir(scratch_dir.path())
         .stdin(Stdio::piped())

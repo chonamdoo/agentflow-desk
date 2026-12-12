@@ -546,13 +546,94 @@ fn source_scan_forbids_raw_git_command_outside_git_env_helper() {
         }
     }
 
+    for required_key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_PREFIX",
+    ] {
+        assert!(
+            GIT_ENV_STRIP_KEYS.contains(&required_key),
+            "GIT_ENV_STRIP_KEYS must contain {required_key}"
+        );
+    }
+
+    let raw_cmd_git_program = concat!("Command::new(", "git_program()", ")");
+    let raw_cmd_bin = concat!("Command::new(", "bin", ")");
+    let raw_cmd_bin_path = concat!("Command::new(", "bin_path", ")");
+
     let tamper_gate = manifest_dir.join("src/features/af_cli/tamper_verdict_gate.rs");
-    let tamper_text = fs::read_to_string(&tamper_gate).expect("read tamper_verdict_gate.rs");
+    let tamper_compact =
+        strip_whitespace(&fs::read_to_string(&tamper_gate).expect("read tamper_verdict_gate.rs"));
     assert!(
-        tamper_text.contains(".env_clear()"),
-        "tamper_verdict_gate.rs must retain .env_clear() when invoking git_program()"
+        tamper_compact.contains("command_tokio_without_git_env(git_program())")
+            && !tamper_compact.contains(raw_cmd_git_program),
+        "tamper_verdict_gate.rs must invoke git_program() via git_env::command_tokio_without_git_env"
     );
 
+    let codex_rs = manifest_dir.join("src/providers/codex.rs");
+    let codex_compact = strip_whitespace(&fs::read_to_string(&codex_rs).expect("read codex.rs"));
+    assert!(
+        codex_compact.contains("command_tokio_without_git_env(bin)")
+            && codex_compact.contains("command_tokio_without_git_env(bin_path)")
+            && !codex_compact.contains(raw_cmd_bin)
+            && !codex_compact.contains(raw_cmd_bin_path),
+        "providers/codex.rs must strip all 7 GIT_* vars via git_env helper"
+    );
+
+    let agy_rs = manifest_dir.join("src/providers/agy.rs");
+    let agy_compact = strip_whitespace(&fs::read_to_string(&agy_rs).expect("read agy.rs"));
+    assert!(
+        agy_compact.contains("command_tokio_without_git_env(bin)")
+            && agy_compact.contains("strip_git_env_tokio(&mutcmd)")
+            && agy_compact.contains("GIT_ENV_STRIP_KEYS")
+            && !agy_compact.contains(raw_cmd_bin)
+            && !agy_compact.contains(raw_cmd_bin_path),
+        "providers/agy.rs must strip all 7 GIT_* vars via git_env helper"
+    );
+
+    let model_discovery_rs = manifest_dir.join("src/model_discovery.rs");
+    let discovery_compact = strip_whitespace(
+        &fs::read_to_string(&model_discovery_rs).expect("read model_discovery.rs"),
+    );
+    assert!(
+        discovery_compact.contains("strip_git_env_tokio(cmd)"),
+        "model_discovery.rs apply_child_discovery_env must strip all 7 GIT_* vars via git_env helper"
+    );
+
+    let sealed_rs = manifest_dir.join("../af-desk-tools/src/skill_eval/sealed.rs");
+    let sealed_text = fs::read_to_string(&sealed_rs).expect("read sealed.rs");
+    for required_key in GIT_ENV_STRIP_KEYS {
+        let quoted = format!("\"{required_key}\"");
+        assert!(
+            sealed_text.contains(&quoted),
+            "af-desk-tools/src/skill_eval/sealed.rs must scrub {required_key}"
+        );
+    }
+    assert!(
+        strip_whitespace(&sealed_text).contains("strip_git_env(&mutcmd)"),
+        "af-desk-tools/src/skill_eval/sealed.rs default_git_probe must use strip_git_env helper"
+    );
+
+    let poisoned_parent_env: Vec<(String, String)> = GIT_ENV_STRIP_KEYS
+        .iter()
+        .map(|k| ((*k).to_string(), format!("/poisoned/{k}")))
+        .collect();
+    let sanitized = af_desk_server::providers::agy::build_agy_probe_child_env(
+        &poisoned_parent_env,
+        "/usr/bin",
+        Path::new("/tmp/home"),
+        &std::collections::BTreeMap::new(),
+    );
+    for key in GIT_ENV_STRIP_KEYS {
+        assert!(
+            !sanitized.contains_key(key),
+            "build_agy_probe_child_env leaked {key}"
+        );
+    }
     assert!(
         violations.is_empty(),
         "raw git Command::new calls must go through af_desk_server::git_env:\n{}",

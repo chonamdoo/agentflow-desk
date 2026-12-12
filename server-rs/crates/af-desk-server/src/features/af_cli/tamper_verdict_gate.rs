@@ -11,7 +11,6 @@ use af_tamper_verdict::{
     require_test_tamper_pass,
 };
 use serde_json::{Value, json};
-use tokio::process::Command;
 
 const GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_PATCH_BYTES: usize = 16 * 1024 * 1024;
@@ -173,7 +172,7 @@ pub fn worktree_root(path: &Path) -> PathBuf {
 }
 
 async fn run_git(repo: &Path, args: &[&str], cap: usize) -> Result<Vec<u8>, GitDiffError> {
-    let mut command = Command::new(git_program());
+    let mut command = crate::git_env::command_tokio_without_git_env(git_program());
     let safe_directory = format!("safe.directory={}", worktree_root(repo).display());
     command
         .arg("-C")

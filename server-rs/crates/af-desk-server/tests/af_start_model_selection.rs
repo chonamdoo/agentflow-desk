@@ -94,11 +94,19 @@ struct StartHarness {
     data_dir: PathBuf,
     repo_dir: PathBuf,
     af_log_path: PathBuf,
+    claude_bin: PathBuf,
     server: RunningServer,
 }
 
 impl StartHarness {
     async fn start(label: &str) -> Self {
+        Self::start_with_cached_claude_models(label, None).await
+    }
+
+    async fn start_with_cached_claude_models(
+        label: &str,
+        cached_models: Option<Vec<Value>>,
+    ) -> Self {
         let guard = unique_temp_dir(label);
         let root = guard.0.clone();
         let data_dir = root.join("data");
@@ -118,11 +126,41 @@ impl StartHarness {
         }
         fs::create_dir_all(repo_dir.join(".git")).expect("repo dir");
 
-        write_executable(
+        let claude_bin = write_executable(
             &bin_dir,
             "claude",
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo '2.1.300 (Claude Code)'\n  exit 0\nfi\necho '{\"loggedIn\":true,\"authMethod\":\"oauth\"}'\n",
         );
+        if let Some(models) = cached_models {
+            let meta = fs::metadata(&claude_bin).expect("claude bin metadata");
+            let mtime_unix_secs = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let cache_payload = json!({
+                "version": 2,
+                "providers": {
+                    "claude": {
+                        "provider": "claude",
+                        "fingerprint": {
+                            "binaryPath": claude_bin.display().to_string(),
+                            "fileSizeBytes": meta.len(),
+                            "mtimeUnixSecs": mtime_unix_secs
+                        },
+                        "status": "live",
+                        "fetchedAt": "2026-12-12T00:00:00Z",
+                        "models": models
+                    }
+                }
+            });
+            fs::write(
+                data_dir.join("provider-models-cache.json"),
+                serde_json::to_vec(&cache_payload).expect("serialize model cache"),
+            )
+            .expect("write provider-models-cache.json");
+        }
         write_executable(
             &bin_dir,
             "codex",
@@ -179,6 +217,7 @@ impl StartHarness {
             data_dir,
             repo_dir,
             af_log_path,
+            claude_bin,
             server,
         }
     }
@@ -417,4 +456,64 @@ async fn policy_denial_precedes_codex_managed_cost_unobserved_on_af_start() {
     assert_eq!(st, StatusCode::FORBIDDEN, "{res}");
     assert_eq!(res["error"]["code"], "estop_active", "{res}");
     assert!(h.start_lines().is_empty());
+}
+
+#[tokio::test]
+async fn cached_resolved_model_id_substitutes_alias_over_http_and_invalidates_on_cli_change() {
+    let h = StartHarness::start_with_cached_claude_models(
+        "cached-resolved-http",
+        Some(vec![json!({
+            "id": "opus",
+            "resolvedId": "claude-opus-4-6"
+        })]),
+    )
+    .await;
+    let pid = h.project().await;
+
+    let (st, res) = h
+        .post_start(json!({
+            "project": pid,
+            "title": "Cached alias pick",
+            "task": "t1",
+            "provider": "claude",
+            "model": "opus"
+        }))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{res}");
+    let lines = h.start_lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("--provider claude --model worker=claude:claude-opus-4-6 --managed"),
+        "expected cached_resolved_model_id substitution over HTTP, got: {}",
+        lines[0]
+    );
+    assert!(
+        !lines[0].contains("worker=claude:opus"),
+        "unsubstituted alias must not reach af start: {}",
+        lines[0]
+    );
+
+    fs::write(
+        &h.claude_bin,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo '2.1.301 (Claude Code upgraded)'\n  exit 0\nfi\necho '{\"loggedIn\":true,\"authMethod\":\"oauth\"}'\n",
+    )
+    .expect("mutate claude binary to invalidate fingerprint");
+    fs::set_permissions(&h.claude_bin, fs::Permissions::from_mode(0o755))
+        .expect("chmod mutated claude binary");
+
+    let (st_after, res_after) = h
+        .post_start(json!({
+            "project": pid,
+            "title": "Stale alias pick",
+            "task": "t2",
+            "provider": "claude",
+            "model": "opus"
+        }))
+        .await;
+    assert_eq!(st_after, StatusCode::BAD_REQUEST, "{res_after}");
+    assert_eq!(res_after["error"]["code"], "invalid_request", "{res_after}");
+    assert!(
+        h.start_lines().is_empty(),
+        "stale cached alias must not reach af start after CLI fingerprint change"
+    );
 }

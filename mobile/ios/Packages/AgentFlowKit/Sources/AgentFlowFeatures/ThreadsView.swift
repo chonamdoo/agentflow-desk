@@ -323,6 +323,15 @@ public struct ReadOnlyMcpRowPresentation: Identifiable, Sendable, Equatable {
 public struct BotLiveRunView: View {
     public static let mcpReadOnlyNoticeText = "MCP 연결은 데스크톱에서 바꿀 수 있습니다."
 
+    public static func mcpErrorBannerTitle(source: McpFailureSource?) -> String {
+        switch source {
+        case .toggle:
+            return "MCP 연결 변경 실패"
+        case .load, .none:
+            return "MCP 연결 목록 불러오기 실패"
+        }
+    }
+
     public static func readOnlyMcpRows(
         installs: [McpInstallSummary],
         botId: String
@@ -351,6 +360,7 @@ public struct BotLiveRunView: View {
     private let canToggleMcp: Bool
     private let mcpBusyInstallIds: Set<String>
     private let mcpError: String?
+    private let mcpErrorSource: McpFailureSource?
     private let mcpToggleAvailable: Bool
     private let mcpPreviewServers: [McpPreviewServer]
     private let mcpPreviewError: String?
@@ -451,6 +461,7 @@ public struct BotLiveRunView: View {
         canToggleMcp: Bool = false,
         mcpBusyInstallIds: Set<String> = [],
         mcpError: String? = nil,
+        mcpErrorSource: McpFailureSource? = nil,
         mcpToggleAvailable: Bool = false,
         mcpPreviewServers: [McpPreviewServer] = [],
         mcpPreviewError: String? = nil,
@@ -527,6 +538,7 @@ public struct BotLiveRunView: View {
         self.canToggleMcp = canToggleMcp
         self.mcpBusyInstallIds = mcpBusyInstallIds
         self.mcpError = mcpError
+        self.mcpErrorSource = mcpErrorSource
         self.mcpToggleAvailable = mcpToggleAvailable
         self.mcpPreviewServers = mcpPreviewServers
         self.mcpPreviewError = mcpPreviewError
@@ -825,7 +837,7 @@ public struct BotLiveRunView: View {
                 if !mcpInstalls.isEmpty || mcpError != nil {
                     SectionHeading(text: "연결된 MCP 도구")
                     if let mcpError {
-                        RefusalNoticeBanner(title: "MCP 목록 불러오기 실패", detail: mcpError)
+                        RefusalNoticeBanner(title: Self.mcpErrorBannerTitle(source: mcpErrorSource), detail: mcpError)
                     }
                     let showMcpToggle = mcpToggleAvailable && canToggleMcp
                     let mcpRows = Self.readOnlyMcpRows(installs: mcpInstalls, botId: botId)

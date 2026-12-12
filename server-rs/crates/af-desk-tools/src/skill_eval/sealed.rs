@@ -14,14 +14,24 @@ use serde_json::{Value, json};
 use super::constants::RECEIPT_SCHEMA_VERSION;
 use super::skill_bundle::{load_skill_bundle, sha256_hex_bytes};
 
-pub const GIT_ENV_SCRUB_KEYS: [&str; 6] = [
+pub const GIT_ENV_SCRUB_KEYS: [&str; 9] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
-    "GIT_COMMON_DIR",
     "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
     "GIT_CEILING_DIRECTORIES",
     "GIT_DISCOVERY_ACROSS_FILESYSTEM",
 ];
+
+fn strip_git_env(cmd: &mut Command) -> &mut Command {
+    for key in GIT_ENV_SCRUB_KEYS {
+        cmd.env_remove(key);
+    }
+    cmd
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BenchmarkTamperedError {
@@ -482,9 +492,7 @@ fn default_git_probe(probe_dir: &Path) -> Result<GitProbeOutput, String> {
         .arg("--show-toplevel")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for key in GIT_ENV_SCRUB_KEYS {
-        cmd.env_remove(key);
-    }
+    strip_git_env(&mut cmd);
     cmd.env("LC_ALL", "C");
 
     let mut child = cmd.spawn().map_err(|err| err.to_string())?;
@@ -706,4 +714,33 @@ pub fn build_layer2_pass_receipt(
         "passedChecks": eval_report.get("passedChecks").cloned().unwrap_or(json!(0)),
         "passedAt": passed_at,
     }))
+}
+
+#[cfg(test)]
+mod git_env_tests {
+    use super::*;
+
+    #[test]
+    fn strip_git_env_removes_all_seven_git_isolation_vars() {
+        let mut cmd = Command::new("git");
+        strip_git_env(&mut cmd);
+        let removed: Vec<&str> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| v.is_none().then_some(k.to_str()).flatten())
+            .collect();
+        for key in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_COMMON_DIR",
+            "GIT_PREFIX",
+        ] {
+            assert!(
+                removed.contains(&key),
+                "expected strip_git_env to remove {key}, got {removed:?}"
+            );
+        }
+    }
 }
