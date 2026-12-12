@@ -38,6 +38,7 @@ enum Variant {
     AnyBackup,
     SwitchOnFailure,
     SwitchOnUnknown,
+    LoseBackupAfterRenewal,
 }
 
 struct Config {
@@ -61,7 +62,7 @@ fn transitions(s: &State, cfg: &Config) -> Vec<Step<State>> {
         let violation = if next[BACKUP] != s[BACKUP] && !cfg.backup {
             Some("R4 승인하지 않은 계정으로 전환했다")
         } else if next[BACKUP] != s[BACKUP]
-            && (s[ACCESS] == UNKNOWN || (s[ACCESS] != REVOKED && s[LIMITS] == 0))
+            && (s[ACCESS] == UNKNOWN || (s[ACCESS] != REVOKED && s[LIMITS] == 0 && s[LOST] == 0))
         {
             Some("R10 소진이나 이용권 상실을 확인하지 않고 대체했다")
         } else if next[LATE] != 0 {
@@ -134,7 +135,10 @@ fn transitions(s: &State, cfg: &Config) -> Vec<Step<State>> {
             &[(VERDICT, FAILED)],
         );
     }
-    let confirmed = s[ACCESS] != UNKNOWN && (s[ACCESS] == REVOKED || s[LIMITS] != 0);
+    let confirmed = s[ACCESS] != UNKNOWN
+        && (s[ACCESS] == REVOKED
+            || s[LIMITS] != 0
+            || (s[LOST] != 0 && v != Variant::LoseBackupAfterRenewal));
     if s[BACKUP] == 0
         && s[VERDICT] != CHANGES
         && (cfg.backup || v == Variant::AnyBackup)
@@ -165,6 +169,22 @@ fn transitions(s: &State, cfg: &Config) -> Vec<Step<State>> {
     }
     if s[PRIOR] == APPROVE && s[VERDICT] == FAILED && v == Variant::ReuseApproval {
         push(StepKind::Prog, "이전 승인 재사용", &[(VERDICT, APPROVE)]);
+    }
+    if cfg.backup
+        && s[BACKUP] == 0
+        && s[LOST] != 0
+        && s[VERDICT] != CHANGES
+        && matches!(s[ACCESS], ACTIVE | ENDING)
+        && !out.iter().any(|step| {
+            matches!(&step.target, Outcome::State(next)
+                if next[BACKUP] == 1 && next[VERDICT] == READY && next[ACCESS] == UNKNOWN)
+        })
+    {
+        out.push(Step {
+            label: "이용권 복구 뒤 지정 대체 경로 확인".into(),
+            kind: StepKind::Prog,
+            target: Outcome::Viol("R11 복구가 이전 시도의 무효화 근거를 지웠다"),
+        });
     }
     out
 }
@@ -210,7 +230,7 @@ enum Join {
     Design,
     InitialProviders,
     IgnoreHead,
-    SkipFailure,
+    SkipIncomplete(i32),
     IgnoreChanges,
     IgnoreSecondAccess,
 }
@@ -227,9 +247,8 @@ fn join_violations(states: &[State], variant: Join) -> BTreeSet<&'static str> {
                 for current in [false, true] {
                     let passes = |r: &Receipt| match r.verdict {
                         APPROVE => true,
-                        FAILED => variant == Join::SkipFailure,
                         CHANGES => variant == Join::IgnoreChanges,
-                        _ => false,
+                        other => variant == Join::SkipIncomplete(other),
                     };
                     let distinct = if variant == Join::InitialProviders {
                         primary_b != 0
@@ -266,11 +285,16 @@ fn join_violations(states: &[State], variant: Join) -> BTreeSet<&'static str> {
                     if !left.valid || !right.valid {
                         violations.insert("R2");
                     }
-                    if [left, right].iter().any(|r| r.verdict == FAILED) {
-                        violations.insert("R7");
-                    }
-                    if [left, right].iter().any(|r| r.verdict == CHANGES) {
-                        violations.insert("R8");
+                    for receipt in [left, right] {
+                        match receipt.verdict {
+                            APPROVE => {}
+                            CHANGES => {
+                                violations.insert("R8");
+                            }
+                            _ => {
+                                violations.insert("R7");
+                            }
+                        }
                     }
                 }
             }
@@ -291,7 +315,7 @@ struct Policy {
     parallel: u8,
 }
 
-fn policy_roundtrip() -> bool {
+fn policy_projection_collisions() -> bool {
     let policy = Policy {
         slot: ("codex", "model", "high"),
         account: 1,
@@ -328,7 +352,7 @@ fn policy_roundtrip() -> bool {
 
 pub(super) fn check(show: bool) -> bool {
     println!("== 병렬 리뷰: 구독·중첩 한도·시도별 증거 ==");
-    let mut ok = policy_roundtrip();
+    let mut ok = policy_projection_collisions();
     for backup in [false, true] {
         let result = run(
             &Config {
@@ -356,7 +380,9 @@ pub(super) fn check(show: bool) -> bool {
                 (Join::Design, None),
                 (Join::InitialProviders, Some("R6")),
                 (Join::IgnoreHead, Some("R5")),
-                (Join::SkipFailure, Some("R7")),
+                (Join::SkipIncomplete(READY), Some("R7")),
+                (Join::SkipIncomplete(RUNNING), Some("R7")),
+                (Join::SkipIncomplete(FAILED), Some("R7")),
                 (Join::IgnoreChanges, Some("R8")),
                 (Join::IgnoreSecondAccess, Some("R2")),
             ];
@@ -376,6 +402,7 @@ pub(super) fn check(show: bool) -> bool {
         (Variant::ReuseApproval, "R9"),
         (Variant::SwitchOnFailure, "R10"),
         (Variant::SwitchOnUnknown, "R10"),
+        (Variant::LoseBackupAfterRenewal, "R11"),
     ];
     let mut detected = 0;
     for (variant, expected) in mutants {
