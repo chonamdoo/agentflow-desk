@@ -9,6 +9,24 @@ final class WorkspaceNavigationTests: XCTestCase {
         ProjectSummary(id: "p\(index)", name: name ?? "workspace-\(index)", path: "/project/\(index)", activeSessions: 0, needsYouCount: 0, cardState: .idle)
     }
 
+    @MainActor
+    func testDelayedWorkspaceReplyCannotExpireSameHostAfterPairingAgain() throws {
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:4317"))
+        let host = RemoteHostProfile(id: url.absoluteString, label: "Desk", baseURL: url)
+        let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { _, _ in }
+        connection.send(.pairingSucceeded(host, attemptId: 0))
+        let old = WorkspaceRequest(connection.state)
+        connection.send(.sessionUnauthorized)
+        connection.send(.pairingSucceeded(host, attemptId: connection.state.pairingAttemptId))
+        XCTAssertFalse(old.accepts(connection))
+        XCTAssertFalse(old.accepts(connection, error: DomainError.unauthorized))
+        XCTAssertFalse(connection.state.requiresRepair)
+        let current = WorkspaceRequest(connection.state)
+        XCTAssertTrue(current.accepts(connection))
+        XCTAssertTrue(current.accepts(connection, error: DomainError.unauthorized))
+        XCTAssertTrue(connection.state.requiresRepair)
+    }
+
     func testLastProjectAndLongKoreanNamesRemainDistinctAfterSearchAndClear() {
         let common = "atlas-commerce-결제시스템-모바일-프로덕션-작업공간"
         var projects = (1...98).map { project($0) }

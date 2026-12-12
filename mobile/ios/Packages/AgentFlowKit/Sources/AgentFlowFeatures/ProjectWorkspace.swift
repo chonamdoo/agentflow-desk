@@ -117,18 +117,17 @@ struct ProjectWorkspace: View {
     private func resolvePM() {
         guard !resolving, connection.state.canEditWorkspace, let client = connection.state.workspace else { return }
         resolving = true
-        let host = connection.state.activeProfile?.id
+        let request = WorkspaceRequest(connection.state)
         action.failure = nil
         Task {
             defer { resolving = false }
             do {
                 let result = try await client.ensurePM(project.id)
-                guard connection.state.activeProfile?.id == host else { return }
+                guard request.accepts(connection) else { return }
                 pm = result
                 store.send(.load)
             } catch {
-                guard connection.state.activeProfile?.id == host else { return }
-                if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+                guard request.accepts(connection, error: error) else { return }
                 action.failure = (error as? DomainError)?.userFacingMessageKo ?? "PM 대화를 준비할 수 없습니다."
             }
         }
@@ -204,16 +203,16 @@ private struct ArchivedSessions: View {
                 }
             } else { ProgressView("보관함 불러오는 중") }
         }
-        .task(id: revision) {
+        .task(id: WorkspaceRequest(connection.state, revision: revision)) {
+            let request = WorkspaceRequest(connection.state)
             failure = nil
             sessions = nil
             do {
                 guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
                 let rows = try await client.archivedSessions(projectId: project.id)
-                if !Task.isCancelled { sessions = rows }
+                if request.accepts(connection) { sessions = rows }
             } catch {
-                guard !Task.isCancelled else { return }
-                if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+                guard request.accepts(connection, error: error) else { return }
                 failure = (error as? DomainError)?.userFacingMessageKo ?? "연결 상태를 확인하세요."
             }
         }
@@ -251,17 +250,17 @@ private struct ProjectVision: View {
             } else if action.failure == nil { ProgressView() }
             if action.failure != nil { Button("다시 불러오기") { revision += 1 } }
         }
-        .task(id: revision) {
+        .task(id: WorkspaceRequest(connection.state, revision: revision)) {
+            let request = WorkspaceRequest(connection.state)
             action.failure = nil
             do {
                 guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
                 let value = try await client.vision(project.id)
-                guard !Task.isCancelled else { return }
+                guard request.accepts(connection) else { return }
                 text = value
                 original = value
             } catch {
-                guard !Task.isCancelled else { return }
-                if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+                guard request.accepts(connection, error: error) else { return }
                 action.failure = (error as? DomainError)?.userFacingMessageKo ?? "연결 상태를 확인하세요."
             }
         }
@@ -323,17 +322,17 @@ private struct EnvironmentEditor: View {
                 }
             }
             .interactiveDismissDisabled(action.busy)
-            .task {
-                defer { loading = false }
+            .task(id: WorkspaceRequest(connection.state)) {
+                let request = WorkspaceRequest(connection.state)
+                defer { if request.accepts(connection) { loading = false } }
                 guard let session = project.sessions.first, let client = connection.state.workspace else { return }
                 do {
                     let available = try await client.models(session.id)
-                    guard !Task.isCancelled else { return }
+                    guard request.accepts(connection) else { return }
                     var seen = Set<[String]>()
                     models = available.filter { seen.insert([$0.provider, $0.model]).inserted }
                 } catch {
-                    guard !Task.isCancelled else { return }
-                    if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+                    guard request.accepts(connection, error: error) else { return }
                     action.failure = (error as? DomainError)?.userFacingMessageKo ?? "모델을 불러올 수 없습니다."
                 }
             }

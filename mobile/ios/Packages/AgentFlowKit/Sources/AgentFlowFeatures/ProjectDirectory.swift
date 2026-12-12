@@ -36,6 +36,25 @@ struct ProjectDirectory {
     }
 }
 
+struct WorkspaceRequest: Equatable {
+    private let profileId: String?
+    private let pairingAttemptId: UInt64
+    private let revision: Int
+
+    init(_ state: ConnectionState, revision: Int = 0) {
+        profileId = state.activeProfile?.id
+        pairingAttemptId = state.pairingAttemptId
+        self.revision = revision
+    }
+
+    @MainActor
+    func accepts(_ connection: ConnectionStore, error: Error? = nil) -> Bool {
+        guard !Task.isCancelled, self == WorkspaceRequest(connection.state, revision: revision) else { return false }
+        if let error, case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+        return true
+    }
+}
+
 extension ConnectionState {
     @MainActor var workspace: WorkspaceClient? {
         guard let activeProfile, !requiresRepair else { return nil }
@@ -55,18 +74,17 @@ final class WorkspaceAction {
 
     func run(_ connection: ConnectionStore, operation: @escaping @Sendable (WorkspaceClient) async throws -> Void, success: @escaping @MainActor () -> Void) {
         guard !busy, connection.state.canEditWorkspace, let client = connection.state.workspace else { return }
-        let host = connection.state.activeProfile?.id
+        let request = WorkspaceRequest(connection.state)
         busy = true
         failure = nil
         Task {
             defer { busy = false }
             do {
                 try await operation(client)
-                guard connection.state.activeProfile?.id == host else { return }
+                guard request.accepts(connection) else { return }
                 success()
             } catch {
-                guard connection.state.activeProfile?.id == host else { return }
-                if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+                guard request.accepts(connection, error: error) else { return }
                 failure = (error as? DomainError)?.userFacingMessageKo ?? "변경 결과를 확인하지 못했습니다. 새로고침 후 다시 확인하세요."
             }
         }
@@ -278,15 +296,15 @@ private struct AddProjectForm: View {
     private func register() {
         guard !busy, let workspace = connection.state.workspace, connection.state.canEditWorkspace else { return }
         let value = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        let host = connection.state.activeProfile?.id
+        let request = WorkspaceRequest(connection.state)
         busy = true
         Task {
             defer { busy = false }
             do {
                 let id = try await workspace.register(path: value)
-                if connection.state.activeProfile?.id == host { added(id) }
+                if request.accepts(connection) { added(id) }
             } catch {
-                if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+                guard request.accepts(connection, error: error) else { return }
                 failure = (error as? DomainError)?.userFacingMessageKo ?? "연결 상태와 프로젝트 목록을 확인하세요."
             }
         }

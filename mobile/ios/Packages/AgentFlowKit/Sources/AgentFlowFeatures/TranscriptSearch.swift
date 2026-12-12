@@ -5,6 +5,7 @@ import SwiftUI
 
 struct TranscriptSearch: View {
     private struct Request: Equatable {
+        let session: WorkspaceRequest
         let query: String
         let project: String?
         let cursor: String?
@@ -27,7 +28,7 @@ struct TranscriptSearch: View {
     @State private var chooser = false
 
     private var request: Request {
-        Request(query: text.trimmingCharacters(in: .whitespacesAndNewlines), project: projectId, cursor: cursor, generation: generation)
+        Request(session: WorkspaceRequest(connection.state), query: text.trimmingCharacters(in: .whitespacesAndNewlines), project: projectId, cursor: cursor, generation: generation)
     }
 
     var body: some View {
@@ -92,7 +93,7 @@ struct TranscriptSearch: View {
                 if let projectId, !rows.contains(where: { $0.id == projectId }) { self.projectId = nil }
                 restart()
             }
-            .onChange(of: connection.state.activeProfile?.id) { _, _ in dismiss() }
+            .onChange(of: request.session) { _, _ in dismiss() }
             .task(id: request) { await load(request) }
         }
     }
@@ -118,8 +119,7 @@ struct TranscriptSearch: View {
             hits.append(contentsOf: page.hits.filter { seen.insert($0.id).inserted })
             next = page.nextCursor == key.cursor ? nil : page.nextCursor
         } catch {
-            guard key == request, !Task.isCancelled else { return }
-            if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+            guard key == request, key.session.accepts(connection, error: error) else { return }
             failure = (error as? DomainError)?.userFacingMessageKo ?? "Desk 연결을 확인하세요."
         }
     }

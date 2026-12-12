@@ -77,6 +77,7 @@ struct SettingsHub: View {
     @Environment(\.scenePhase) private var scenePhase
 
     private struct ModelRequest: Equatable {
+        let session: WorkspaceRequest
         let profile: RemoteHostProfile?
         let instanceId: String?
         let healthy: Bool?
@@ -87,6 +88,7 @@ struct SettingsHub: View {
         let connection = settings.connection
         let state = connection.state
         let request = ModelRequest(
+            session: WorkspaceRequest(state),
             profile: state.requiresRepair || scenePhase == .background ? nil : state.activeProfile,
             instanceId: state.health?.instanceId, healthy: state.health?.ok, retry: retry
         )
@@ -146,11 +148,10 @@ struct SettingsHub: View {
             do {
                 guard request.profile != nil, let client = state.workspace else { throw DomainError.noActiveProfile }
                 let result = try await client.modelSettings()
-                guard !Task.isCancelled else { return }
+                guard request.session.accepts(connection) else { return }
                 models = result
             } catch {
-                guard !Task.isCancelled else { return }
-                if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+                guard request.session.accepts(connection, error: error) else { return }
                 failure = (error as? DomainError)?.userFacingMessageKo ?? "Desk 연결을 확인하세요."
             }
         }
