@@ -247,6 +247,7 @@ fn p05_room_queue_rollback() {
     let finite = (0..2).flat_map(|steer| (0..4).map(move |step| [step, 0, steer]));
     runner::check("P-05", finite, [4, 4, 2], 8, |[step, prefix, steer]| {
         let db = fresh_db();
+        af_desk_db::test_support::seed_room_bots(&db, &["member"]);
         db.create_or_upsert_p4_room(
             &json!({"roomId":"room","name":"Room","mode":"coordinator","memberBotIds":["member"]}),
         )

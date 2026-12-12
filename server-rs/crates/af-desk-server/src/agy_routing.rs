@@ -2688,6 +2688,7 @@ mod tests {
                 .expect("db"),
         );
         let room_id = "room-r3-12";
+        af_desk_db::test_support::seed_room_bots(&db, &["bot-a"]);
         db.create_or_upsert_p4_room(&json!({
             "roomId": room_id,
             "name": room_id,

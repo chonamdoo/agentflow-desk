@@ -93,23 +93,45 @@ pub fn is_room_eligible_bot_fields(
         && !is_schedule_only_bot_fields(slug, kind, role, origin_template_id)
 }
 
-fn validate_room_members_tx(tx: &Connection, members: &[String]) -> Result<(), DbError> {
+fn validate_room_members_tx(
+    tx: &Connection,
+    members: &[String],
+    coordinator: Option<&str>,
+    require_all: bool,
+) -> Result<(), DbError> {
+    if let Some(id) = coordinator
+        && !members.iter().any(|member| member == id)
+    {
+        return Err(DbError::InvalidInput {
+            code: "room_coordinator_not_member",
+            message: format!("Select a coordinator from the room members instead of {id}"),
+        });
+    }
+    let mut lookup = tx.prepare_cached(
+        "SELECT slug, kind, role, state, origin_template_id FROM bots WHERE bot_id = ?1",
+    )?;
     for bot_id in members {
-        let row: Option<(String, String, String, String, Option<String>)> = tx
-            .query_row(
-                "SELECT slug, kind, role, state, origin_template_id FROM bots WHERE bot_id = ?1 LIMIT 1",
-                [bot_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
+        let row: Option<(String, String, String, String, Option<String>)> = lookup
+            .query_row([bot_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
             .optional()?;
-        if let Some((slug, kind, role, state, origin_template_id)) = row
-            && !is_room_eligible_bot_fields(
-                &slug,
-                &kind,
-                &role,
-                &state,
-                origin_template_id.as_deref(),
-            )
+        let Some((slug, kind, role, state, origin_template_id)) = row else {
+            return Err(DbError::InvalidInput {
+                code: "room_member_not_found",
+                message: format!("Unknown room member {bot_id}; replace the room roster"),
+            });
+        };
+        if require_all || coordinator == Some(bot_id.as_str()) {
+            if state == "paused" {
+                return Err(DbError::Conflict {
+                    code: "scope_paused",
+                    message: format!("Resume {bot_id} or select an active member"),
+                });
+            }
+            crate::read_bots::ensure_bot_exec_host_local_ready_on_conn(tx, bot_id)?;
+        }
+        if !is_room_eligible_bot_fields(&slug, &kind, &role, &state, origin_template_id.as_deref())
         {
             let reason = if matches!(state.trim(), "archived" | "estopped") {
                 format!("Bot {bot_id} ({slug}) cannot join a group room while {state}")
@@ -954,22 +976,120 @@ fn ensure_room_mutable(state: &str) -> Result<(), DbError> {
     Ok(())
 }
 
-fn parse_members_array(arr: &[Value]) -> Vec<String> {
+fn room_coordinator(body: &Value) -> Result<Option<&str>, DbError> {
+    match body.get("coordinatorBotId") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(id)) if !id.trim().is_empty() => Ok(Some(id.trim())),
+        _ => Err(DbError::InvalidInput {
+            code: "invalid_request",
+            message: "coordinatorBotId must be a nonempty bot ID or null".to_string(),
+        }),
+    }
+}
+
+fn parse_room_members(body: &Value) -> Result<Option<Vec<String>>, DbError> {
+    let mut parsed = None;
+    for raw in ["memberBotIds", "botIds", "members"]
+        .into_iter()
+        .filter_map(|key| body.get(key))
+    {
+        let members = parse_member_ids(raw)?;
+        if parsed.as_ref().is_some_and(|prior| prior != &members) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_request",
+                message: "Conflicting room member lists".to_string(),
+            });
+        }
+        parsed = Some(members);
+    }
+    Ok(parsed)
+}
+
+fn parse_member_ids(raw: &Value) -> Result<Vec<String>, DbError> {
+    let invalid = || DbError::InvalidInput {
+        code: "invalid_request",
+        message: "Provide an ordered list of nonempty room member IDs".to_string(),
+    };
     let mut members = Vec::new();
     let mut seen = HashSet::new();
-    for item in arr {
-        let bot_opt = item
+    for item in raw.as_array().ok_or_else(invalid)? {
+        let bot_id = item
             .as_str()
             .or_else(|| item.get("botId").and_then(Value::as_str))
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(bot_id) = bot_opt
-            && seen.insert(bot_id.to_string())
-        {
-            members.push(bot_id.to_string());
+            .filter(|s| !s.is_empty())
+            .ok_or_else(invalid)?;
+        if seen.insert(bot_id) {
+            members.push(bot_id.to_owned());
         }
     }
-    members
+    Ok(members)
+}
+
+fn save_room_members_tx(
+    tx: &Connection,
+    room: &RoomRow,
+    replacement: Option<Vec<String>>,
+    coordinator: Option<&str>,
+) -> Result<Vec<String>, DbError> {
+    if coordinator.is_none() && room.coordinator_bot_id.is_some() {
+        return Err(DbError::InvalidInput {
+            code: "room_coordinator_not_member",
+            message: "Select a replacement before removing the room coordinator".to_string(),
+        });
+    }
+    let changed = replacement.is_some();
+    let members = match replacement {
+        Some(ids) => ids,
+        None => load_room_members(tx, &room.room_id)?,
+    };
+    validate_room_members_tx(tx, &members, coordinator, false)?;
+    if !changed {
+        return Ok(members);
+    }
+    if room.state == "TURN_ACTIVE"
+        && let Some(owner) = &room.turn_owner
+        && !members.contains(owner)
+    {
+        return Err(DbError::Conflict {
+            code: "room_turn_active",
+            message: "Stop the active turn before removing its owner".to_string(),
+        });
+    }
+    tx.execute(
+        "DELETE FROM p4_room_members WHERE room_id = ?1",
+        [&room.room_id],
+    )?;
+    for (ordinal, bot_id) in members.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO p4_room_members (room_id, bot_id, ordinal) VALUES (?1, ?2, ?3)",
+            params![room.room_id, bot_id, ordinal as i64],
+        )?;
+    }
+    Ok(members)
+}
+
+fn load_run_members(
+    tx: &Connection,
+    room: &RoomRow,
+    require_all: bool,
+) -> Result<Vec<String>, DbError> {
+    let members = load_room_members(tx, &room.room_id)?;
+    validate_room_members_tx(
+        tx,
+        &members,
+        room.coordinator_bot_id.as_deref(),
+        require_all,
+    )?;
+    Ok(members)
+}
+
+fn initial_turn_owner(room: &RoomRow, members: &[String]) -> Option<String> {
+    if room.mode == "coordinator" && room.coordinator_bot_id.is_some() {
+        room.coordinator_bot_id.clone()
+    } else {
+        members.first().cloned()
+    }
 }
 
 pub(crate) fn open_fresh_chain_tx(
@@ -1595,12 +1715,7 @@ impl DeskDb {
             Some(raw) => validate_room_mode(raw)?,
         }
         .to_string();
-        let coordinator_bot_id = body
-            .get("coordinatorBotId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+        let coordinator_bot_id = room_coordinator(body)?;
         let preset_id = body
             .get("presetId")
             .and_then(Value::as_str)
@@ -1631,14 +1746,7 @@ impl DeskDb {
             })
             .transpose()?;
 
-        let raw_members = body
-            .get("memberBotIds")
-            .or_else(|| body.get("botIds"))
-            .or_else(|| body.get("members"))
-            .and_then(Value::as_array);
-        let members = raw_members
-            .map(|arr| parse_members_array(arr))
-            .unwrap_or_default();
+        let members = parse_room_members(body)?;
 
         let now = now_millis();
         self.with_conn(|conn| {
@@ -1673,15 +1781,16 @@ impl DeskDb {
                         preset_id,
                     ],
                 )?;
-                if raw_members.is_some() {
-                    validate_room_members_tx(tx, &members)?;
-                    tx.execute("DELETE FROM p4_room_members WHERE room_id = ?1", [&room_id])?;
-                    for (ordinal, bot_id) in members.iter().enumerate() {
-                        tx.execute(
-                            "INSERT INTO p4_room_members (room_id, bot_id, ordinal) VALUES (?1, ?2, ?3)",
-                            params![room_id, bot_id, ordinal as i64],
-                        )?;
-                    }
+                let mut room = load_room_row(tx, &room_id)?;
+                let coordinator = if body.get("coordinatorBotId").is_some() {
+                    coordinator_bot_id
+                } else {
+                    room.coordinator_bot_id.as_deref()
+                };
+                let current_members = save_room_members_tx(tx, &room, members, coordinator)?;
+                if room.turn_owner.as_ref().is_some_and(|owner| !current_members.contains(owner)) {
+                    tx.execute("UPDATE p4_rooms SET turn_owner = NULL WHERE room_id = ?1", [&room_id])?;
+                    room.turn_owner = None;
                 }
                 if let Some(prompt_text) = starter_prompt.as_deref() {
                     set_room_meta_tx(tx, &room_id, "starter_prompt", Some(prompt_text))?;
@@ -1691,10 +1800,8 @@ impl DeskDb {
                         |r| r.get(0),
                     )?;
                     if existing_msg_count == 0 {
-                        let mut room = load_room_row(tx, &room_id)?;
-                        let current_members = load_room_members(tx, &room_id)?;
                         let chain_id = open_fresh_chain_tx(tx, &mut room, now)?;
-                        let next_owner = current_members.first().cloned();
+                        let next_owner = initial_turn_owner(&room, &current_members);
                         let next_state = if next_owner.is_some() {
                             "TURN_ACTIVE"
                         } else {
@@ -1753,19 +1860,8 @@ impl DeskDb {
             None => None,
         };
         let max_hops_update = body.get("maxHops").and_then(Value::as_i64);
-        let has_coordinator_key = body.get("coordinatorBotId").is_some();
-        let coordinator_update = body
-            .get("coordinatorBotId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let raw_members = body
-            .get("botIds")
-            .or_else(|| body.get("memberBotIds"))
-            .or_else(|| body.get("members"))
-            .and_then(Value::as_array);
-        let updated_members = raw_members.map(|arr| parse_members_array(arr));
+        let coordinator_update = room_coordinator(body)?;
+        let updated_members = parse_room_members(body)?;
         let now = now_millis();
 
         self.with_conn(|conn| {
@@ -1783,32 +1879,13 @@ impl DeskDb {
                 let next_mode = mode_update.unwrap_or_else(|| room.mode.clone());
                 let next_max_hops =
                     clamp_max_hops(&next_mode, max_hops_update.unwrap_or(room.max_hops));
-                let next_coordinator = if has_coordinator_key {
-                    coordinator_update.clone()
+                let next_coordinator = if body.get("coordinatorBotId").is_some() {
+                    coordinator_update
                 } else {
-                    room.coordinator_bot_id.clone()
+                    room.coordinator_bot_id.as_deref()
                 };
-
-                let mut next_turn_owner = room.turn_owner.clone();
-                if let Some(ref members) = updated_members {
-                    validate_room_members_tx(tx, members)?;
-                    tx.execute("DELETE FROM p4_room_members WHERE room_id = ?1", [room_id])?;
-                    for (ordinal, bot_id) in members.iter().enumerate() {
-                        tx.execute(
-                            "INSERT INTO p4_room_members (room_id, bot_id, ordinal) VALUES (?1, ?2, ?3)",
-                            params![room_id, bot_id, ordinal as i64],
-                        )?;
-                    }
-                    if let Some(ref owner) = next_turn_owner
-                        && !members.contains(owner)
-                    {
-                        next_turn_owner = if room.state == "TURN_ACTIVE" {
-                            members.first().cloned()
-                        } else {
-                            None
-                        };
-                    }
-                }
+                let members = save_room_members_tx(tx, &room, updated_members, next_coordinator)?;
+                let next_turn_owner = room.turn_owner.as_ref().filter(|id| members.contains(id));
 
                 let changed = tx.execute(
                     "UPDATE p4_rooms
@@ -3211,8 +3288,11 @@ impl DeskDb {
                 let mut room = load_room_row(tx, room_id)?;
                 let was_awaiting_owner = room.state == "AWAITING_OWNER";
                 let in_flight = matches!(room.state.as_str(), "TURN_ACTIVE" | "ROUTING");
+                let require_all = body.pointer("/replyTarget/mode").and_then(Value::as_str)
+                    .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("all"));
                 if origin_class == "owner" && send_mode == RoomSendMode::Queue && in_flight {
                     verify_turn_seq_cas(body, room.turn_seq)?;
+                    load_run_members(tx, &room, require_all)?;
                     let content = raw_content.as_deref().ok_or_else(|| DbError::InvalidInput {
                         code: "invalid_request",
                         message: "content is required".to_string(),
@@ -3260,7 +3340,7 @@ impl DeskDb {
                 if !steer_in_flight {
                     verify_turn_seq_cas(body, room.turn_seq)?;
                 }
-                let members = load_room_members(tx, room_id)?;
+                let members = load_run_members(tx, &room, require_all)?;
                 let chain_id = if start_new_round
                     || (origin_class == "owner" && room.state == "IDLE" && !handoff_flag)
                 {
@@ -3444,11 +3524,9 @@ impl DeskDb {
                     return Ok((msg.unwrap_or(Value::Null), true, None));
                 } else {
                     let next_owner = if start_new_round {
-                        members.first().cloned()
+                        initial_turn_owner(&room, &members)
                     } else {
-                        room.turn_owner
-                            .clone()
-                            .or_else(|| members.first().cloned())
+                        room.turn_owner.clone().or_else(|| initial_turn_owner(&room, &members))
                     };
                     let next_state = if next_owner.is_some()
                         && (start_new_round
@@ -3543,7 +3621,7 @@ impl DeskDb {
                         message: format!("Room {room_id} moved to a newer chain"),
                     });
                 }
-                let members = load_room_members(tx, room_id)?;
+                let members = load_run_members(tx, &room, false)?;
                 if members.is_empty() {
                     return Err(DbError::InvalidInput {
                         code: "room_has_no_members",
@@ -3551,7 +3629,7 @@ impl DeskDb {
                     });
                 }
                 open_fresh_chain_tx(tx, &mut room, now)?;
-                let next_owner = members.first().cloned();
+                let next_owner = initial_turn_owner(&room, &members);
                 let changed = tx.execute(
                     "UPDATE p4_rooms
                      SET state = 'TURN_ACTIVE', turn_owner = ?1, turn_seq = turn_seq + 1, updated_at = ?2
@@ -3603,7 +3681,7 @@ impl DeskDb {
                 let mut room = load_room_row(tx, room_id)?;
                 ensure_room_mutable(&room.state)?;
                 verify_turn_seq_cas(body, room.turn_seq)?;
-                let members = load_room_members(tx, room_id)?;
+                let members = load_run_members(tx, &room, false)?;
                 if members.is_empty() {
                     return Err(DbError::InvalidInput {
                         code: "room_has_no_members",
@@ -4149,7 +4227,113 @@ mod tests {
 
     fn test_db() -> DeskDb {
         let migrations = crate::test_support::migrations_dir();
-        DeskDb::open_in_memory(Some(&migrations)).expect("open in-memory db")
+        let db = DeskDb::open_in_memory(Some(&migrations)).expect("open in-memory db");
+        crate::test_support::seed_room_bots(
+            &db,
+            &[
+                "bot-a",
+                "bot-b",
+                "bot-c",
+                "bot-claude",
+                "bot-codex",
+                "bot-agy",
+                "bot-coord",
+                "bot-worker",
+            ],
+        );
+        db
+    }
+
+    #[test]
+    fn room_roster_rejects_invalid_ids_and_preserves_previous_members_on_error() {
+        let db = test_db();
+        let room = db
+            .create_or_upsert_p4_room(&json!({
+                "roomId": "roster", "members": ["bot-a", "bot-b"], "coordinatorBotId": "bot-a"
+            }))
+            .unwrap();
+        for bad in [
+            json!({"members": ["bot-b"]}),
+            json!({"coordinatorBotId": null}),
+            json!({"members": ["bot-b"], "coordinatorBotId": null}),
+            json!({"members": ["bot-a", {"botId": "ghost"}]}),
+            json!({"memberBotIds": ["bot-a", {}]}),
+            json!({"botIds": ["bot-a", " "]}),
+            json!({"members": null}),
+            json!({"members": [], "botIds": ["bot-a"]}),
+            json!({"coordinatorBotId": "bot-c"}),
+            json!({"coordinatorBotId": 1}),
+        ] {
+            let mut body = bad;
+            body["roomId"] = json!("roster");
+            assert!(
+                matches!(
+                    db.update_p4_room("roster", &body),
+                    Err(DbError::InvalidInput { .. })
+                ),
+                "{body}"
+            );
+            assert!(
+                matches!(
+                    db.create_or_upsert_p4_room(&body),
+                    Err(DbError::InvalidInput { .. })
+                ),
+                "{body}"
+            );
+            let stored = db.get_p4_room("roster").unwrap();
+            for key in ["members", "coordinatorBotId", "turnSeq", "updatedAt"] {
+                assert_eq!(stored[key], room[key], "{key}: {body}");
+            }
+        }
+        let updated = db
+            .create_or_upsert_p4_room(&json!({
+                "roomId": "roster", "memberBotIds": ["bot-a", {"botId":"bot-b"}],
+                "members": ["bot-a","bot-b"], "coordinatorBotId":"bot-b", "starterPrompt":"begin"
+            }))
+            .unwrap();
+        assert_eq!(updated["turnOwner"], "bot-b");
+        assert_eq!(updated["coordinatorBotId"], "bot-b");
+    }
+
+    #[test]
+    fn room_reply_all_rejects_unavailable_members_before_queueing_or_recording() {
+        let db = test_db();
+        db.create_or_upsert_p4_room(&json!({"roomId":"all","members":["bot-a","bot-b"]}))
+            .unwrap();
+        db.upsert_exec_host(
+            &json!({"hostId":"remote","kind":"ssh","label":"Remote","address":"192.0.2.1"}),
+        )
+        .unwrap();
+        let all = json!({"content":"no partial delivery","sendMode":"queue","replyTarget":{"mode":" ALL "}});
+        db.update_bot("bot-b", &json!({"execHostId":"remote"}))
+            .unwrap();
+        assert!(matches!(
+            db.send_p4_room_message("all", &all),
+            Err(DbError::InvalidInput {
+                code: "host_unavailable",
+                ..
+            })
+        ));
+        let idle = db.get_p4_room("all").unwrap();
+        assert_eq!(idle["messages"], json!([]));
+        assert_eq!(idle["state"], "IDLE");
+        db.update_bot("bot-b", &json!({"execHostId":"local","state":"paused"}))
+            .unwrap();
+        db.send_p4_room_message(
+            "all",
+            &json!({"content":"solo","replyTarget":{"mode":"bot","botId":"bot-a"}}),
+        )
+        .unwrap();
+        assert!(matches!(
+            db.send_p4_room_message("all", &all),
+            Err(DbError::Conflict {
+                code: "scope_paused",
+                ..
+            })
+        ));
+        let active = db.get_p4_room("all").unwrap();
+        assert_eq!(active["queuedCount"], 0);
+        assert_eq!(active["messages"].as_array().unwrap().len(), 1);
     }
 
     #[test]
@@ -4996,7 +5180,7 @@ mod tests {
             let seeded = DeskDb::open(&legacy_db_path, Some(&legacy_migs)).expect("seed legacy db");
             seeded
                 .create_bot(
-                    &json!({ "id": "bot-leg", "slug": "bot-leg", "displayName": "Legacy Bot" }),
+                    &json!({ "botId": "bot-leg", "slug": "bot-leg", "displayName": "Legacy Bot" }),
                 )
                 .expect("seed bot");
             let _ = seeded
@@ -5042,7 +5226,7 @@ mod tests {
         let _ = reopened.close();
         let _ = std::fs::remove_dir_all(&legacy_dir);
 
-        db.create_bot(&json!({ "id": "bot-ev", "slug": "bot-ev", "displayName": "Bot EV" }))
+        db.create_bot(&json!({ "botId": "bot-ev", "slug": "bot-ev", "displayName": "Bot EV" }))
             .expect("create bot");
         let _ = db
             .create_or_upsert_p4_room(&json!({
@@ -5120,7 +5304,7 @@ mod tests {
     #[test]
     fn merge_owner_card_triangulation_updates_only_pending_cards_and_emits_card_updated() {
         let db = test_db();
-        db.create_bot(&json!({ "id": "b1", "slug": "b1", "displayName": "B1" }))
+        db.create_bot(&json!({ "botId": "b1", "slug": "b1", "displayName": "B1" }))
             .expect("bot");
         let rm = json!({ "roomId": "r1", "name": "R1", "mode": "coordinator", "members": ["b1"] });
         db.create_or_upsert_p4_room(&rm).expect("room");

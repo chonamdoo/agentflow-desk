@@ -762,6 +762,7 @@ const ROOM_STEER_KEY: &str = "test_room_steer:r1";
 fn room_grant_active_room_db() -> DeskDb {
     let migrations = migrations_dir();
     let db = DeskDb::open_in_memory(Some(&migrations)).expect("open in-memory db");
+    af_desk_db::test_support::seed_room_bots(&db, &["bot-a"]);
     db.create_or_upsert_p4_room(&json!({
         "roomId": "r1",
         "name": "Grant Room",
@@ -926,6 +927,7 @@ fn steer_records_and_narrows_the_room_grant_but_a_plain_message_records_nothing(
     );
 
     let idle_db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open idle db");
+    af_desk_db::test_support::seed_room_bots(&idle_db, &["bot-a"]);
     idle_db
         .create_or_upsert_p4_room(&json!({
             "roomId": "r1",
