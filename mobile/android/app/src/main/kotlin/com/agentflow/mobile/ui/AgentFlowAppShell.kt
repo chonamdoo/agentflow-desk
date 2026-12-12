@@ -63,6 +63,7 @@ import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaResumeAnchor
 import com.agentflow.mobile.domain.mvi.ConnectionUiEffect
 import com.agentflow.mobile.domain.mvi.ConnectionUiIntent
+import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.TopLevelTab
@@ -123,6 +124,12 @@ private val tabIcons = mapOf(
     TopLevelTab.PROJECTS to DsIcons.TabProjects,
     TopLevelTab.BOTS to DsIcons.TabBots,
 )
+
+internal fun HomeUiState.actionScope(reported: String): String = when {
+    activeHost == null || authExpired || errorMessage != null -> MobileScope.MOBILE_READONLY.wire
+    MobileScope.isMobileOwner(reported) && !MobileScope.isMobileOwner(activeHost?.scope) -> MobileScope.MOBILE_READONLY.wire
+    else -> reported
+}
 
 @Composable
 fun AgentFlowAppShell(
@@ -380,8 +387,8 @@ fun AgentFlowAppShell(
     val activeHost = homeState.activeHost
     val connected = activeHost != null
     val realtimeConnected = connected && !homeState.authExpired
-    val allowEdit = realtimeConnected && homeState.errorMessage == null &&
-        MobileScope.isMobileOwner(activeHost?.scope) && MobileScope.isMobileOwner(qaState.activeScope)
+    val actionScope = homeState.actionScope(qaState.activeScope)
+    val allowEdit = MobileScope.isMobileOwner(actionScope)
     val rail = currentTab != null && LocalConfiguration.current.screenWidthDp >= 600
     val openSession: (String, String) -> Unit = { id, title -> push(AppDestination.ProjectSession(id, title)) }
     var lastHost by remember { mutableStateOf(activeHost) }
@@ -508,7 +515,7 @@ fun AgentFlowAppShell(
                         onOpenPairing = { push(AppDestination.Pairing) },
                         onOpenApprovals = { selectTab(TopLevelTab.APPROVALS) },
                         hostStatus = effectiveHostStatus,
-                        activeScope = qaState.activeScope,
+                        activeScope = actionScope,
                         isResumingHost = qaState.isResumingHost,
                         pendingQaCount = qaState.pendingApprovalCount,
                         onResumeHost = qaViewModel::resumeHost,
@@ -556,7 +563,7 @@ fun AgentFlowAppShell(
                         onRetry = homeViewModel::refresh,
                         onOpenPairing = { push(AppDestination.Pairing) },
                         hostStatus = effectiveHostStatus,
-                        activeScope = qaState.activeScope,
+                        activeScope = actionScope,
                         isResumingHost = qaState.isResumingHost,
                         pendingQaCount = qaState.pendingApprovalCount,
                         onResumeHost = qaViewModel::resumeHost,
@@ -615,7 +622,7 @@ fun AgentFlowAppShell(
                             host = activeHost,
                             snapshot = snapshot,
                             online = homeState.errorMessage == null,
-                            scope = qaState.activeScope,
+                            scope = actionScope,
                             workspace = workspace,
                             onRefresh = homeViewModel::refresh,
                             onSearch = { push(AppDestination.Search) },
@@ -659,7 +666,7 @@ fun AgentFlowAppShell(
                     }
                     ProjectSessionScreen(
                         state = projectSessionState,
-                        scope = if (allowEdit && projectSessionState.sessionId == key.sessionId) qaState.activeScope else MobileScope.MOBILE_READONLY.wire,
+                        scope = if (allowEdit && projectSessionState.sessionId == key.sessionId) actionScope else MobileScope.MOBILE_READONLY.wire,
                         estopActive = snapshot?.estop?.active == true,
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                         onEditInput = projectSessionViewModel::editInput,
@@ -687,7 +694,7 @@ fun AgentFlowAppShell(
                         ).toImmutableList()
                     }
                     val rooms = remember(snapshot?.rooms) { snapshot?.rooms.orEmpty().toImmutableList() }
-                    val canCreateRoom = MobileScope.isMobileOwner(qaState.activeScope) &&
+                    val canCreateRoom = allowEdit &&
                         snapshot?.estop?.active != true &&
                         (snapshot?.bots?.size ?: 0) >= 2
                     ThreadsScreen(
@@ -718,7 +725,7 @@ fun AgentFlowAppShell(
                         canCreateRoom = canCreateRoom,
                         resumableSessions = recoveryState.sessions,
                         resumingSessionIds = recoveryState.resumingIds,
-                        canResumeSessions = MobileScope.isMobileOwner(qaState.activeScope),
+                        canResumeSessions = allowEdit,
                         onResumeSession = sessionRecoveryViewModel::resume,
                     )
                 }
@@ -735,7 +742,7 @@ fun AgentFlowAppShell(
                     RoomThreadScreen(
                         state = roomThreadState,
                         installedBots = installedBots,
-                        scope = qaState.activeScope,
+                        scope = actionScope,
                         estopActive = snapshot?.estop?.active == true,
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                         nowMs = nowMs,
@@ -775,7 +782,7 @@ fun AgentFlowAppShell(
                     BotCatalogScreen(
                         state = botCatalogState,
                         installedBots = installedBots,
-                        scope = qaState.activeScope,
+                        scope = actionScope,
                         estopActive = snapshot?.estop?.active == true,
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                         onSelectCategory = botCatalogViewModel::selectCategory,
@@ -798,7 +805,7 @@ fun AgentFlowAppShell(
                     SchedulesScreen(
                         state = schedulesState,
                         bots = installedBots,
-                        scope = qaState.activeScope,
+                        scope = actionScope,
                         estopActive = snapshot?.estop?.active == true,
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                         nowMs = nowMs,
@@ -880,7 +887,7 @@ fun AgentFlowAppShell(
                         nowMs = nowMs,
                         dispatch = inboxViewModel::dispatch,
                         onBack = ::pop,
-                        scope = qaState.activeScope,
+                        scope = actionScope,
                         estopActive = snapshot?.estop?.active == true,
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                     )
@@ -953,7 +960,6 @@ fun AgentFlowAppShell(
                     val onOpenApproval = remember(backStack) {
                         { approvalId: String -> push(AppDestination.Approval(approvalId)) }
                     }
-                    val canToggleMcp = homeState.activeHost?.scope == "mobile:standard"
                     val onToggleMcp = remember(botLiveViewModel, key.botId) {
                         { installId: String, enabled: Boolean ->
                             botLiveViewModel.toggleBotMcpInstall(installId, key.botId, enabled)
@@ -1029,11 +1035,11 @@ fun AgentFlowAppShell(
                         onToggleDeepDrill = botLiveViewModel::toggleDeepDrill,
                         onLoadModels = botLiveViewModel::loadChatModels,
                         onSelectModel = botLiveViewModel::selectChatModel,
-                        canToggleMcp = canToggleMcp,
+                        canToggleMcp = allowEdit,
                         onToggleMcpInstall = onToggleMcp,
                         onOpenApproval = onOpenApproval,
                         onBack = ::pop,
-                        scope = qaState.activeScope,
+                        scope = actionScope,
                         estopActive = snapshot?.estop?.active == true,
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                         browserScreenshotsFlow = botLiveViewModel.browserScreenshots,
@@ -1182,7 +1188,7 @@ fun AgentFlowAppShell(
                     HostModeDetailScreen(
                         hostName = homeState.activeHost?.displayName.orEmpty(),
                         status = effectiveHostStatus,
-                        scope = qaState.activeScope,
+                        scope = actionScope,
                         isResuming = qaState.isResumingHost,
                         onResume = qaViewModel::resumeHost,
                         onBack = ::pop,

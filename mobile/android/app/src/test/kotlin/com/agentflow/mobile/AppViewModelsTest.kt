@@ -17,6 +17,7 @@ import com.agentflow.mobile.domain.mvi.HomeChatRole
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HomeInstructionReceipt
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
+import com.agentflow.mobile.ui.actionScope
 import com.agentflow.mobile.ui.components.ChatFollowState
 import com.agentflow.mobile.viewmodel.BriefingViewModel
 import kotlinx.collections.immutable.toImmutableList
@@ -36,6 +37,7 @@ import com.agentflow.mobile.core.model.GenUiSubmission
 import com.agentflow.mobile.core.model.HostPreview
 import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.VpnTransportState
@@ -375,6 +377,11 @@ class AppViewModelsTest {
             home.refresh()
             runCurrent()
             assertTrue(HomeContentState.from(home.state.value) is HomeContentState.Loaded)
+            val owner = MobileScope.MOBILE_STANDARD.wire
+            val readOnly = MobileScope.MOBILE_READONLY.wire
+            assertEquals(owner, home.state.value.actionScope(owner))
+            assertEquals(readOnly, home.state.value.actionScope(readOnly))
+            assertEquals(readOnly, home.state.value.copy(activeHost = host.copy(scope = readOnly)).actionScope(owner))
             val denied = workspace.search(host, "term", "p", null)
             assertTrue(denied.isFailure && denied.exceptionOrNull() !is UnauthorizedSessionException)
             assertFalse(home.state.value.authExpired)
@@ -390,6 +397,7 @@ class AppViewModelsTest {
             assertEquals("/api/search/transcripts?q=term&projectId=p&cursor=next", server.takeRequest().path)
             runCurrent()
             assertTrue(HomeContentState.from(home.state.value) is HomeContentState.AuthExpired)
+            assertEquals(readOnly, home.state.value.actionScope(owner))
             pending.complete(emptySnapshot())
             home.setForeground(true)
             home.refresh()
@@ -397,6 +405,7 @@ class AppViewModelsTest {
             runCurrent()
             assertEquals(2, fetches)
             assertTrue(home.state.value.authExpired)
+            assertEquals(readOnly, home.state.value.actionScope(owner))
 
             val repaired = host.copy(pairedAtEpochMs = host.pairedAtEpochMs + 1)
             registry.update(repaired.baseUrl, null)
@@ -406,6 +415,7 @@ class AppViewModelsTest {
             assertTrue(HomeContentState.from(home.state.value) is HomeContentState.Loaded)
             home.setForeground(false)
             runCurrent()
+            assertEquals(owner, home.state.value.actionScope(owner))
             assertEquals("p", workspace.edit(repaired, edit).getOrThrow())
             assertEquals("/api/projects/p/vision", server.takeRequest().path)
             assertEquals(3, server.requestCount)
