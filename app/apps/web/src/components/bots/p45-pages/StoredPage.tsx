@@ -47,16 +47,21 @@ const tags: Record<string, true> = {
 function inertContent(html: string) {
   const template = document.createElement("template");
   template.innerHTML = html;
+  let hasText = false;
   function project(node: Node, index: number): ReactNode {
-    if (node.nodeType === Node.TEXT_NODE) return node.textContent;
+    if (node.nodeType === Node.TEXT_NODE) {
+      if (node.textContent?.trim()) hasText = true;
+      return node.textContent;
+    }
     if (node.nodeType !== Node.ELEMENT_NODE) return null;
     const tag = (node as Element).localName;
-    if (tag === "a") return node.textContent;
+    if (tag === "a") return Array.from(node.childNodes, project);
     if (!Object.hasOwn(tags, tag)) return null;
     if (tag === "br" || tag === "hr") return createElement(tag, { key: index });
     return createElement(tag, { key: index }, Array.from(node.childNodes, project));
   }
-  return Array.from(template.content.childNodes, project);
+  const nodes = Array.from(template.content.childNodes, project);
+  return hasText ? nodes : null;
 }
 
 function siblingKeys() {
@@ -139,7 +144,9 @@ export function StoredPage({ page }: { page: Extract<PagePreview, { blocks: Page
   const blockKey = siblingKeys();
   const content = useMemo(
     () =>
-      page.sourceKind === "html_subset" && page.content ? inertContent(page.content) : page.content,
+      page.sourceKind === "html_subset" && page.content
+        ? inertContent(page.content)
+        : page.content?.trim(),
     [page.content, page.sourceKind],
   );
   return (
@@ -148,7 +155,7 @@ export function StoredPage({ page }: { page: Extract<PagePreview, { blocks: Page
       {page.blocks.map((block) => (
         <Block key={blockKey(block.kind)} block={block} />
       ))}
-      {!page.content?.trim() && !page.blocks.length && !page.dataSnapshot.columns.length && (
+      {!content && !page.blocks.length && !page.dataSnapshot.columns.length && (
         <p>아직 표시할 내용이 없습니다.</p>
       )}
     </div>

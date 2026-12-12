@@ -20,7 +20,13 @@ const stored = z.strictObject({
 });
 const envelope = z.object({ page: PageRecordSchema, bundle: z.unknown() });
 
-export function readPagePreview(value: unknown, botId: string, pageId: string) {
+export function readPagePreview(
+  value: unknown,
+  botId: string,
+  pageId: string,
+  serverTime: number,
+  requestedAt: number,
+) {
   const parsed = envelope.safeParse(value);
   if (!parsed.success) return null;
   const { page, bundle } = parsed.data;
@@ -28,9 +34,11 @@ export function readPagePreview(value: unknown, botId: string, pageId: string) {
     page.botId !== botId ||
     page.pageId !== pageId ||
     page.revokedAt !== null ||
-    (page.expiresAt !== null && page.expiresAt <= Date.now())
+    (page.expiresAt !== null && (!Number.isFinite(serverTime) || page.expiresAt <= serverTime))
   )
     return null;
+  const displayDeadline =
+    page.expiresAt === null ? null : requestedAt + (page.expiresAt - serverTime) - 999;
   const decoded =
     page.compilerVersion === "v1"
       ? stored.safeParse(bundle)
@@ -51,14 +59,14 @@ export function readPagePreview(value: unknown, botId: string, pageId: string) {
       body.assetsSha256 !== page.assetsSha256
     )
       return null;
-    return { ...body, expiresAt: page.expiresAt };
+    return { ...body, displayDeadline };
   }
   if (body.sourceKind === "html_subset" && body.blocks.length) return null;
   return {
     ...body,
     botId,
     version: page.currentVersion,
-    expiresAt: page.expiresAt,
+    displayDeadline,
     assets: [],
     dataSnapshot: body.dataSnapshot ?? { columns: [], rows: [], declaredKpis: [] },
   };

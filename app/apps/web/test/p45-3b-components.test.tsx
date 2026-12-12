@@ -36,7 +36,10 @@ it("rejects expired, revoked, mismatched and incomplete previews before renderin
       { page: { ...page, ...overrides }, bundle: { ...bundle, ...patch } },
       bundle.botId,
       bundle.pageId,
+      123000,
+      50,
     );
+  expect(preview({ expiresAt: 133000 })?.displayDeadline).toBe(9051);
   expect(preview({})?.dataSnapshot.columns.map((x) => x.key)).toEqual(["date", "item", "amount"]);
   expect(preview({}, { dataSnapshot: {} })?.dataSnapshot.columns).toEqual([]);
   for (const override of [

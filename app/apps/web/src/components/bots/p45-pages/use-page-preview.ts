@@ -11,7 +11,7 @@ function useExpired(expiresAt: number | null) {
       if (expiresAt === null) return () => {};
       let timer: number;
       const check = () => {
-        const remaining = expiresAt - Date.now();
+        const remaining = expiresAt - performance.now();
         if (remaining <= 0) notify();
         else timer = window.setTimeout(check, Math.min(remaining, 2147483647));
       };
@@ -20,16 +20,15 @@ function useExpired(expiresAt: number | null) {
     },
     [expiresAt],
   );
-  return useSyncExternalStore(subscribe, () => expiresAt !== null && Date.now() >= expiresAt);
+  return useSyncExternalStore(
+    subscribe,
+    () => expiresAt !== null && performance.now() >= expiresAt,
+  );
 }
 
 export function usePagePreview(scope: string) {
   const [selection, select] = useState<Selection | null>(null);
   const close = useCallback(() => select(null), []);
-  const open = useCallback(
-    (botId: string, pageId: string) => select({ botId, pageId, scope }),
-    [scope],
-  );
   const active = selection?.scope === scope ? selection : null;
   if (selection && !active) select(null);
   const { data, error, isFetchedAfterMount, refetch } = useQuery({
@@ -47,6 +46,13 @@ export function usePagePreview(scope: string) {
     retry: false,
     gcTime: 0,
   });
+  const open = useCallback(
+    (botId: string, pageId: string) => {
+      if (active?.botId === botId && active.pageId === pageId) void refetch();
+      else select({ botId, pageId, scope });
+    },
+    [active, refetch, scope],
+  );
   const changed = useCallback(
     ({ botId, pageId }: Target, revoked: boolean) => {
       if (active?.botId !== botId || active.pageId !== pageId) return;
@@ -55,7 +61,7 @@ export function usePagePreview(scope: string) {
     },
     [active, close, refetch],
   );
-  const expired = useExpired(data?.expiresAt ?? null);
+  const expired = useExpired(data?.displayDeadline ?? null);
   if (active && expired) select(null);
   return {
     bundle: active && !expired && !error && isFetchedAfterMount ? data : null,

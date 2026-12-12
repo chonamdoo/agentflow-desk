@@ -58,6 +58,12 @@ for (const width of [390, 1440]) {
         },
         { sourceKind: "page_blocks_v1", title: "No blocks", blocks: [], expected: empty },
         { sourceKind: "html_subset", title: "No HTML", content: "", expected: empty },
+        {
+          sourceKind: "html_subset",
+          title: "Hidden content",
+          content: "<section> </section><a><script>hidden()</script></a>",
+          expected: empty,
+        },
       ];
       const records = [];
       for (const { expected, ...body } of samples) {
@@ -66,7 +72,7 @@ for (const width of [390, 1440]) {
       }
       const errors: string[] = [];
       page.on("pageerror", (err) => errors.push(err.message));
-      page.on("request", (req) => {
+      page.context().on("request", (req) => {
         if (
           req.url().includes("/unwanted") ||
           (req.url().includes("/api/bots/") && req.method() !== "GET")
@@ -78,16 +84,37 @@ for (const width of [390, 1440]) {
       await page.goto(`${server.url}/bots`);
       const viewer = page.getByTestId("bot-pages-viewer");
       const close = page.getByTestId("close-page-viewer-btn");
+      const first = records[0];
+      if (!first) throw new Error("No stored page available for the offline retry");
+      const openFirst = () =>
+        page.getByTestId(`library-row-${first.pageId}`).getByText(first.title).click();
+      await expect(page.getByTestId(`library-row-${first.pageId}`)).toBeVisible();
+      await page.context().setOffline(true);
+      try {
+        await openFirst();
+        await expect(
+          page.getByText("Failed to reach AgentFlow server", { exact: true }).first(),
+        ).toBeVisible();
+        await expect(viewer).toHaveCount(0);
+      } finally {
+        await page.context().setOffline(false);
+      }
       for (const pass of [0, 1]) {
-        if (pass) await page.reload();
+        if (pass) {
+          await page.goto("about:blank");
+          await server.restart();
+          await page.goto(server.launchUrl);
+          await page.goto(`${server.url}/bots`);
+        }
         for (const item of records) {
           await page.getByTestId(`library-row-${item.pageId}`).getByText(item.title).click();
           await expect(viewer).toContainText(item.expected);
           if (item.blocks?.length) await expect(viewer).toContainText("Total orders");
-          if (item.content) {
+          if (item.content && item.expected !== empty) {
             await expect(viewer).toContainText("Reference");
             await expect(viewer.locator("script,a,img,iframe")).toHaveCount(0);
           }
+          await expect(viewer).not.toContainText("hidden()");
           if (!pass && item.expected !== empty)
             await viewer.screenshot({
               path: testInfo.outputPath(`${item.sourceKind}.png`),
@@ -97,6 +124,30 @@ for (const width of [390, 1440]) {
           await expect(viewer).toHaveCount(0);
         }
       }
+      const { code } = await api("network/mobile-pair", {
+        scope: "mobile:readonly",
+        allowLoopback: true,
+      });
+      const { boundHost, sessionToken } = await api("auth/pair/exchange", {
+        code,
+        deviceName: "Reader",
+        scope: "mobile:readonly",
+      });
+      expect(boundHost).toBe(`127.0.0.1:${new URL(server.url).port}`);
+      const base = `http://${boundHost}/api/${pages}/${first.pageId}`;
+      const headers = { authorization: `Bearer ${sessionToken}` };
+      expect((await fetch(`${base}/bundle`, { headers })).status).toBe(200);
+      expect((await fetch(`${base}/revoke`, { method: "POST", headers })).status).toBe(403);
+      const other = await page.context().newPage();
+      await other.goto(`${server.url}/bots`);
+      await Promise.all([
+        openFirst(),
+        other.getByTestId(`library-row-${first.pageId}`).getByText(first.title).click(),
+      ]);
+      await expect(other.getByTestId("bot-pages-viewer")).toContainText(first.expected);
+      await expect(viewer).toContainText(first.expected);
+      await other.close();
+      await close.click();
       for (const item of records.slice(0, 2)) {
         const row = page.getByTestId(`library-row-${item.pageId}`);
         await row.getByText(item.title).click();
@@ -108,6 +159,12 @@ for (const width of [390, 1440]) {
           { headers: { authorization: `Bearer ${server.token}` } },
         );
         expect(response.status()).toBe(410);
+        if (await row.isVisible()) {
+          const denied = page.waitForResponse((r) => r.url() === response.url());
+          await row.getByText(item.title).click();
+          expect((await denied).status()).toBe(410);
+        }
+        await expect(viewer).toHaveCount(0);
       }
       expect(errors).toEqual([]);
     } finally {

@@ -142,8 +142,8 @@ function makeSampleBundle(): CompiledPageBundle {
   };
 }
 
-function pageResponse(bundle: CompiledPageBundle) {
-  return jsonResponse({
+function pageResponse(bundle: CompiledPageBundle, expiresAt: number | null = null) {
+  const response = jsonResponse({
     page: {
       ...bundle,
       currentVersion: bundle.version,
@@ -154,13 +154,15 @@ function pageResponse(bundle: CompiledPageBundle) {
       shareApprovalId: null,
       shareApprovalDigest: null,
       bundlePath: `pages/${bundle.pageId}`,
-      expiresAt: null,
+      expiresAt,
       revokedAt: null,
       createdAt: 1,
       updatedAt: 1,
     },
     bundle,
   });
+  response.headers.set("date", new Date(123000).toUTCString());
+  return response;
 }
 
 function makeSampleCards(): BotCardItem[] {
@@ -466,7 +468,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
         return jsonResponse({ worktrees: [] });
       }
       if (method === "GET" && path === "/api/bots/bot-chief/pages/page-daily-1/bundle") {
-        return pageResponse(sampleBundle);
+        return pageResponse(sampleBundle, 133000);
       }
       if (method === "POST" && path === "/api/bots/tickets/issue") {
         const body = parsedBody as {
@@ -728,11 +730,18 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
 
     expect(screen.queryByTestId("walkthrough-svg")).toBeNull();
     expect(calls.some((c) => c.path.endsWith("/walkthrough"))).toBe(false);
-    fireEvent.click(screen.getByText("Daily Ops Report"));
-    await waitFor(() => {
-      expect(screen.getByTestId("bot-pages-viewer")).toBeTruthy();
+    vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+    try {
+      await act(async () => {
+        fireEvent.click(screen.getByText("Daily Ops Report"));
+        await vi.advanceTimersByTimeAsync(100);
+      });
       expect(screen.getByTestId("sandboxed-page-iframe").getAttribute("sandbox")).toBe("");
-    });
+      await act(async () => vi.advanceTimersByTimeAsync(9001));
+      expect(screen.queryByTestId("bot-pages-viewer")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
 
     fireEvent.click(screen.getByTestId("estop-toggle-btn"));
     await waitFor(() => {

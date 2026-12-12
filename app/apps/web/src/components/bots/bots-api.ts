@@ -747,6 +747,7 @@ export async function fetchBotPageBundle(
   signal?: AbortSignal,
 ): Promise<{ ok: true; bundle: PagePreview } | { ok: false; error: string }> {
   try {
+    const requestedAt = performance.now();
     const res = await fetch(
       `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/pages/${encodeURIComponent(pageId)}/bundle`,
       { credentials: "include", signal, cache: "no-store" },
@@ -754,7 +755,13 @@ export async function fetchBotPageBundle(
     if (!res.ok) {
       return { ok: false, error: await readApiErrorMessage(res, "Failed to load page bundle") };
     }
-    const bundle = readPagePreview(await res.json(), botId, pageId);
+    const bundle = readPagePreview(
+      await res.json(),
+      botId,
+      pageId,
+      Date.parse(res.headers.get("date") ?? ""),
+      requestedAt,
+    );
     if (!bundle) return { ok: false, error: "페이지 내용이나 접근 권한을 확인할 수 없습니다." };
     return { ok: true, bundle };
   } catch {
