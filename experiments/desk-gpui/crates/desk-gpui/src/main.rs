@@ -2201,6 +2201,507 @@ impl DeskApp {
         self.start_remote_attach_retry(cx);
     }
 
+    fn reload_cloud_hosts_registry(&mut self) {
+        if let Some(path) = &self.cloud_registry_path {
+            self.cloud_hosts_registry = load_registry(path);
+        }
+    }
+
+    fn persist_cloud_hosts_registry(&self) {
+        if let Some(path) = &self.cloud_registry_path {
+            let _ = save_registry_atomic(path, &self.cloud_hosts_registry);
+        }
+    }
+
+    fn is_cloud_target_selected(&self) -> bool {
+        self.connection_mode.is_remote()
+            || self.remote_attach_progress.is_some()
+            || self.args.is_remote_mode()
+    }
+
+    fn current_target_pill_label(&self) -> String {
+        if !self.is_cloud_target_selected() {
+            return "로컬".to_string();
+        }
+        let dest = self
+            .connection_mode
+            .remote_destination()
+            .or(self.args.remote_ssh.as_deref())
+            .unwrap_or_default()
+            .trim();
+        if let Some(profile) = self.cloud_hosts_registry.profile_for_destination(dest) {
+            return format!("클라우드 · {}", profile.label);
+        }
+        if let Some(profile) = self.cloud_hosts_registry.active_cloud_profile() {
+            return format!("클라우드 · {}", profile.label);
+        }
+        if dest.is_empty() {
+            "클라우드".to_string()
+        } else {
+            format!("클라우드 · {dest}")
+        }
+    }
+
+    pub fn switch_to_local_target(&mut self, cx: &mut Context<Self>) {
+        self.show_target_switcher_menu = false;
+        let mut candidate_args = self.args.clone();
+        candidate_args.remote_ssh = None;
+        candidate_args.remote_ssh_key = None;
+        candidate_args.remote_attach_port = DEFAULT_REMOTE_ATTACH_PORT;
+        match check_current_process_worktree_guard(&candidate_args) {
+            Ok(decision) => {
+                candidate_args.apply_worktree_decision(&decision);
+            }
+            Err(err) => {
+                self.action_notice = Some((format!("로컬 모드 전환 거부: {err}"), true));
+                cx.notify();
+                return;
+            }
+        }
+        self.remote_attach_attempt_gen
+            .fetch_add(1, Ordering::AcqRel);
+        self.remote_attach_progress = None;
+        self.args = candidate_args.clone();
+        self.cloud_hosts_registry.set_active_local();
+        self.persist_cloud_hosts_registry();
+        self.connection_mode = ConnectionMode::Local {
+            is_standalone: false,
+            identity: None,
+        };
+        self.surface_state.host_mode.headless_host = false;
+        self.action_notice = None;
+        self.backend.switch_to_local(candidate_args);
+        cx.notify();
+    }
+
+    pub fn switch_to_cloud_profile(&mut self, profile: CloudHostProfile, cx: &mut Context<Self>) {
+        self.show_target_switcher_menu = false;
+        let dest = profile.destination.trim().to_string();
+        if dest.is_empty() {
+            self.action_notice =
+                Some(("클라우드 호스트 목적지가 비어 있습니다.".to_string(), true));
+            cx.notify();
+            return;
+        }
+        let mut candidate_args = self.args.clone();
+        candidate_args.remote_ssh = Some(dest);
+        candidate_args.remote_ssh_key = profile.ssh_key.clone();
+        candidate_args.remote_attach_port = if profile.attach_port == 0 {
+            DEFAULT_REMOTE_ATTACH_PORT
+        } else {
+            profile.attach_port
+        };
+        if let Err(err) = candidate_args.validate_mode() {
+            self.action_notice = Some((format!("클라우드 모드 전환 거부: {err}"), true));
+            cx.notify();
+            return;
+        }
+        self.args = candidate_args;
+        self.cloud_hosts_registry.set_active_cloud(&profile.id);
+        self.persist_cloud_hosts_registry();
+        self.action_notice = None;
+        let backend = self.backend.clone();
+        self.backend.runtime.spawn_blocking(move || {
+            backend.shutdown_managed_server();
+        });
+        self.start_remote_attach_retry(cx);
+    }
+
+    fn render_target_switcher_overlay(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let is_cloud = self.is_cloud_target_selected();
+        let active_dest = self
+            .connection_mode
+            .remote_destination()
+            .or(self.args.remote_ssh.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let unregistered_active_dest = active_dest.as_deref().filter(|dest| {
+            self.cloud_hosts_registry
+                .profile_for_destination(dest)
+                .is_none()
+        });
+
+        let mut menu = div()
+            .id("header-target-switcher-menu")
+            .absolute()
+            .top(px(target_switcher::MENU_TOP_OFFSET_PX))
+            .left(px(target_switcher::MENU_LEFT_OFFSET_PX))
+            .w(px(target_switcher::MENU_WIDTH_PX))
+            .p(px(space::S2U))
+            .rounded(px(radius::LG))
+            .bg(rgb(palette.surface_popover))
+            .border_1()
+            .border_color(rgba(palette.border_strong))
+            .shadow(palette.lift_2())
+            .flex()
+            .flex_col()
+            .gap(px(space::S1U))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            });
+
+        menu = menu.child(
+            div()
+                .px(px(space::S2U))
+                .py(px(space::S1U))
+                .text_size(px(type_scale::XS3))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.text_tertiary))
+                .child("실행 환경 선택"),
+        );
+
+        let local_selected = !is_cloud;
+        menu = menu.child(
+            div()
+                .id("header-target-option-local")
+                .w_full()
+                .px(px(space::S2_5U))
+                .py(px(space::S2U))
+                .rounded(px(radius::MD))
+                .bg(if local_selected {
+                    rgb(palette.surface_elevated)
+                } else {
+                    transparent()
+                })
+                .hover(|s| s.bg(rgb(palette.surface_elevated)))
+                .border_1()
+                .border_color(if local_selected {
+                    palette.active_border()
+                } else {
+                    transparent()
+                })
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if !this.is_cloud_target_selected() {
+                        this.show_target_switcher_menu = false;
+                        cx.notify();
+                    } else {
+                        this.switch_to_local_target(cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S2U))
+                        .child(icon_svg(
+                            IconName::Home,
+                            target_switcher::HEADER_ICON_PX,
+                            Hsla::from(rgb(if local_selected {
+                                palette.text_primary
+                            } else {
+                                palette.text_secondary
+                            })),
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(space::S0_5U))
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::legacy::T12))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.text_primary))
+                                        .child("이 Mac (로컬)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::XS3))
+                                        .text_color(rgb(palette.text_tertiary))
+                                        .child("로컬 Desk 서버 및 저장소에서 실행"),
+                                ),
+                        ),
+                )
+                .when(local_selected, |row| {
+                    row.child(icon_svg(
+                        IconName::Check,
+                        target_switcher::CHECK_ICON_PX,
+                        Hsla::from(rgb(palette.done)),
+                    ))
+                }),
+        );
+
+        for profile in self.cloud_hosts_registry.hosts.clone() {
+            let selected = is_cloud
+                && (active_dest
+                    .as_deref()
+                    .is_some_and(|d| d == profile.destination.trim())
+                    || self
+                        .cloud_hosts_registry
+                        .active_cloud_profile()
+                        .is_some_and(|p| p.id == profile.id));
+            let subtitle = profile.subtitle();
+            let row_id =
+                gpui::SharedString::from(format!("header-target-option-cloud-{}", profile.id));
+            let profile_for_click = profile.clone();
+            menu = menu.child(
+                div()
+                    .id(row_id)
+                    .w_full()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S2U))
+                    .rounded(px(radius::MD))
+                    .bg(if selected {
+                        palette.tint_bg(palette.running)
+                    } else {
+                        transparent()
+                    })
+                    .hover(|s| s.bg(rgb(palette.surface_elevated)))
+                    .border_1()
+                    .border_color(if selected {
+                        palette.active_border()
+                    } else {
+                        transparent()
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2U))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.switch_to_cloud_profile(profile_for_click.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S2U))
+                            .child(icon_svg(
+                                IconName::BotCloud,
+                                target_switcher::HEADER_ICON_PX,
+                                Hsla::from(rgb(if selected {
+                                    palette.running
+                                } else {
+                                    palette.text_secondary
+                                })),
+                            ))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(space::S0_5U))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(type_scale::legacy::T12))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.text_primary))
+                                            .child(profile.label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_family(crate::theme::MONO_FONT_FAMILY)
+                                            .text_size(px(type_scale::XS3))
+                                            .text_color(rgb(palette.text_tertiary))
+                                            .child(subtitle),
+                                    ),
+                            ),
+                    )
+                    .when(selected, |row| {
+                        row.child(icon_svg(
+                            IconName::Check,
+                            target_switcher::CHECK_ICON_PX,
+                            Hsla::from(rgb(palette.running)),
+                        ))
+                    }),
+            );
+        }
+
+        if let Some(unreg_dest) = unregistered_active_dest.map(str::to_string) {
+            let key_clone = self.args.remote_ssh_key.clone();
+            let port_val = if self.args.remote_attach_port == 0 {
+                DEFAULT_REMOTE_ATTACH_PORT
+            } else {
+                self.args.remote_attach_port
+            };
+            menu = menu.child(
+                div()
+                    .id("header-target-save-current-cloud-btn")
+                    .w_full()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.sunk))
+                    .hover(|s| s.bg(rgb(palette.surface_elevated)))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2U))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let profile = CloudHostProfile {
+                            id: "cloud-default".to_string(),
+                            label: "클라우드 호스트".to_string(),
+                            destination: unreg_dest.clone(),
+                            ssh_key: key_clone.clone(),
+                            attach_port: port_val,
+                            provider: None,
+                            region: None,
+                            gcp_project: None,
+                            instance_name: None,
+                        };
+                        this.cloud_hosts_registry.upsert_profile(profile);
+                        this.cloud_hosts_registry.set_active_cloud("cloud-default");
+                        this.persist_cloud_hosts_registry();
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.text_secondary))
+                            .child("현재 원격 호스트를 목록에 저장"),
+                    )
+                    .child(icon_svg(
+                        IconName::Plus,
+                        target_switcher::CHECK_ICON_PX,
+                        Hsla::from(rgb(palette.text_secondary)),
+                    )),
+            );
+        }
+
+        if self.cloud_hosts_registry.hosts.is_empty() {
+            menu = menu.child(
+                div()
+                    .w_full()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S2U))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S1_5U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.text_secondary))
+                            .child("등록된 클라우드 서버가 없습니다. 아래 명령으로 GCP 서울 서버를 생성·등록하세요."),
+                    )
+                    .child(
+                        div()
+                            .id("header-target-copy-provision-cmd-btn")
+                            .w_full()
+                            .px(px(space::S2U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::XS))
+                            .bg(rgb(palette.surface_elevated))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.border_subtle))
+                            .font_family(crate::theme::MONO_FONT_FAMILY)
+                            .text_size(px(type_scale::XS3))
+                            .text_color(rgb(palette.text_primary))
+                            .truncate()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    CLOUD_PROVISION_COMMAND_HINT.to_string(),
+                                ));
+                                this.show_target_switcher_menu = false;
+                                this.action_notice = Some((
+                                    "클라우드 서버 구축 명령을 클립보드에 복사했습니다.".to_string(),
+                                    false,
+                                ));
+                                cx.notify();
+                            }))
+                            .child(CLOUD_PROVISION_COMMAND_HINT),
+                    ),
+            );
+        }
+
+        menu = menu.child(
+            div()
+                .w_full()
+                .pt(px(space::S1U))
+                .border_t_1()
+                .border_color(rgba(palette.border_subtle))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .id("header-target-refresh-btn")
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::XS))
+                        .hover(|s| s.bg(rgb(palette.surface_elevated)))
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S1U))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reload_cloud_hosts_registry();
+                            cx.notify();
+                        }))
+                        .child(icon_svg(
+                            IconName::Refresh,
+                            target_switcher::CHEVRON_ICON_PX,
+                            Hsla::from(rgb(palette.text_tertiary)),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS3))
+                                .text_color(rgb(palette.text_tertiary))
+                                .child("호스트 목록 새로고침"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("header-target-close-btn")
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::XS))
+                        .hover(|s| s.bg(rgb(palette.surface_elevated)))
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.text_tertiary))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_target_switcher_menu = false;
+                            cx.notify();
+                        }))
+                        .child("닫기"),
+                ),
+        );
+
+        div()
+            .id("header-target-switcher-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.show_target_switcher_menu = false;
+                    cx.notify();
+                }),
+            )
+            .child(menu)
+    }
+
     fn start_remote_attach_retry(&mut self, cx: &mut Context<Self>) {
         let attempt_gen = self
             .remote_attach_attempt_gen
