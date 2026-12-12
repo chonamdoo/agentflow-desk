@@ -5680,7 +5680,6 @@ impl DeskApp {
                 .lock()
                 .expect("draft_models_by_project")
                 .get(pid)
-                .filter(|saved| !self.is_provider_disabled(&saved.provider))
                 .cloned();
             if let Some(saved) = saved_project_draft {
                 Some(saved)
@@ -5717,13 +5716,7 @@ impl DeskApp {
             }
         } else {
             *self.draft_project_slot.lock().expect("draft_project") = None;
-            let saved_home_draft = self
-                .draft_model_slot
-                .lock()
-                .expect("draft_model")
-                .as_ref()
-                .filter(|saved| !self.is_provider_disabled(&saved.provider))
-                .cloned();
+            let saved_home_draft = self.draft_model_slot.lock().expect("draft_model").clone();
             saved_home_draft.or_else(|| self.resolve_role_default("orchestrator"))
         };
 

@@ -295,17 +295,18 @@ pub fn effort_label_ko(effort: &str) -> String {
     }
 }
 
+pub(crate) const RESELECT_MODEL_KO: &str =
+    "선택한 프로바이더나 모델을 사용할 수 없습니다. 다시 선택해 주세요.";
+
 pub fn resolve_selected_model<'a>(
     provider: &'a PickerProvider,
     model_id: Option<&str>,
 ) -> Option<&'a PickerModelOption> {
-    if let Some(target) = model_id.map(str::trim).filter(|s| !s.is_empty())
-        && let Some(matched) = provider
+    if let Some(target) = model_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return provider
             .models
             .iter()
-            .find(|opt| opt.id == target || opt.resolved_id.as_deref() == Some(target))
-    {
-        return Some(matched);
+            .find(|opt| opt.id == target || opt.resolved_id.as_deref() == Some(target));
     }
     provider
         .models
@@ -357,6 +358,14 @@ pub fn normalize_selection(
             .or_else(|| providers.first())?
     };
     let model_opt = resolve_selected_model(provider, selection.model.as_deref());
+    if model_opt.is_none()
+        && selection
+            .model
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+    {
+        return None;
+    }
     let model = model_opt
         .map(|m| m.id.clone())
         .or_else(|| selection.model.clone());
@@ -1289,9 +1298,13 @@ mod tests {
             effort: Some("high".to_string()),
         };
         assert_eq!(normalize_selection(&providers, &missing, true, true), None);
-        let unlocked = normalize_selection(&providers, &missing, true, false)
-            .expect("unlocked should fall back to first provider");
-        assert_eq!(unlocked.provider, "claude");
+        assert_eq!(normalize_selection(&providers, &missing, true, false), None);
+        let provider = &providers[0];
+        assert_eq!(resolve_selected_model(provider, Some("removed")), None);
+        assert_eq!(
+            resolve_selected_model(provider, Some("claude-opus-5-5")),
+            resolve_selected_model(provider, None)
+        );
     }
 
     #[test]

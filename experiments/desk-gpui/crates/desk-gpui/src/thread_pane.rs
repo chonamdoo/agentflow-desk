@@ -1447,6 +1447,17 @@ struct ThreadModelPickerController {
 }
 
 impl ThreadModelPickerController {
+    fn selection_available(&self) -> bool {
+        self.model_selection.as_ref().is_none_or(|sel| {
+            self.picker_providers.iter().any(|p| {
+                p.id == sel.provider
+                    && (sel.model.is_none()
+                        || crate::model_picker::resolve_selected_model(p, sel.model.as_deref())
+                            .is_some())
+            })
+        })
+    }
+
     fn selected_provider_supports_read_only(&self) -> bool {
         self.model_selection
             .as_ref()
@@ -1459,9 +1470,8 @@ impl ThreadModelPickerController {
         selection: Option<ModelSelection>,
         lock_provider_for_session: bool,
     ) -> bool {
-        let normalized = selection.and_then(|sel| {
-            normalize_selection(&providers, &sel, true, lock_provider_for_session).or(Some(sel))
-        });
+        let normalized = selection
+            .and_then(|sel| normalize_selection(&providers, &sel, true, true).or(Some(sel)));
         let selection_changed = self.model_selection != normalized;
         let tab_valid = self
             .model_picker_tab_provider
@@ -1536,13 +1546,8 @@ impl ThreadModelPickerController {
     }
 
     fn select_option(&mut self, session_id: Option<String>, next: ModelSelection) {
-        let Some(normalized) = normalize_selection(
-            &self.picker_providers,
-            &next,
-            true,
-            self.lock_provider_for_session,
-        )
-        .or_else(|| (!self.lock_provider_for_session).then_some(next)) else {
+        let Some(normalized) = normalize_selection(&self.picker_providers, &next, true, true)
+        else {
             self.model_picker_open = false;
             return;
         };
@@ -3621,7 +3626,9 @@ impl ThreadPane {
     }
 
     pub fn can_send(&self) -> bool {
-        self.send_ready && (self.controls_ready() || self.new_task_draft)
+        self.send_ready
+            && (self.controls_ready() || self.new_task_draft)
+            && self.model_picker.selection_available()
     }
 
     fn apply_a2ui_send_outcome(&mut self, failed: bool, sent_text: &str) {
@@ -4351,7 +4358,10 @@ impl ThreadPane {
         prompt: String,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.send_connection() != Some(connection) {
+        if self.send_connection() != Some(connection)
+            || (self.session_id.as_deref() == Some(session)
+                && !self.model_picker.selection_available())
+        {
             return false;
         }
         let Some(server) = self.send_server.clone() else {
@@ -6226,6 +6236,12 @@ impl Render for ThreadPane {
                             move |cx| {
                                 let sid = resume_sid.clone();
                                 pane_resume.update(cx, |this, cx| {
+                                    if !this.model_picker.selection_available() {
+                                        this.error_message =
+                                            Some(crate::model_picker::RESELECT_MODEL_KO.into());
+                                        cx.notify();
+                                        return;
+                                    }
                                     this.set_resuming_recovery(true, cx);
                                     if let Some(handler) = this.on_resume_recovery.clone() {
                                         handler(sid);
@@ -6826,6 +6842,9 @@ impl Render for ThreadPane {
                                         map.insert("thread-send-btn", b);
                                     }
                                 })
+                            })
+                            .when(!self.model_picker.selection_available(), |d| {
+                                d.child(crate::model_picker::RESELECT_MODEL_KO)
                             })
                             .when(
                                 !self.model_picker.selected_provider_supports_read_only(),
@@ -10691,6 +10710,37 @@ mod tests {
             ..Default::default()
         };
         (controller, recorded)
+    }
+
+    #[test]
+    fn removed_choices_block_send_and_stale_menu_callbacks() {
+        let (mut controller, recorded) = controller_with_recorder();
+        let mut providers = sample_picker_providers_for_thread();
+        let choice = ModelSelection {
+            provider: "claude".into(),
+            model: Some("opus".into()),
+            effort: Some("medium".into()),
+        };
+        controller.set_state(providers.clone(), Some(choice.clone()), false);
+        assert!(controller.selection_available());
+        providers[0].models.retain(|m| m.id != "opus");
+        controller.set_state(providers.clone(), Some(choice.clone()), false);
+        controller.select_option(Some("s1".into()), choice.clone());
+        assert!(!controller.selection_available());
+        assert!(recorded.lock().unwrap().is_empty());
+        providers.remove(0);
+        controller.set_state(providers, Some(choice), false);
+        assert!(!controller.selection_available());
+        controller.select_option(
+            Some("s1".into()),
+            ModelSelection {
+                provider: "codex".into(),
+                model: Some("gpt-5.4".into()),
+                effort: Some("high".into()),
+            },
+        );
+        assert!(controller.selection_available());
+        assert_eq!(recorded.lock().unwrap().len(), 1);
     }
 
     #[test]

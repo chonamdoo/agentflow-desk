@@ -384,13 +384,13 @@ impl AfStartModalState {
     }
 
     fn reconcile_selected_model(&mut self) {
-        self.selected_model = self
-            .selected_model
-            .as_deref()
-            .and_then(|id| self.listed_model_id(id));
-        if self.selected_model.is_none() {
-            self.selected_effort = None;
+        if let Some(id) = self.selected_model.as_deref() {
+            if let Some(listed) = self.listed_model_id(id) {
+                self.selected_model = Some(listed);
+                return;
+            }
         }
+        self.selected_effort = None;
     }
 
     fn workflow_badge(&self, selector: &str) -> Option<String> {
@@ -438,9 +438,8 @@ impl AfStartModalState {
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
             .map(str::to_string);
-        self.selected_model = normalized
-            .as_deref()
-            .and_then(|id| self.listed_model_id(id));
+        self.selected_model = normalized;
+        self.reconcile_selected_model();
         self.model_source = AfStartModelSource::ManualOverride;
         if self.selected_model.is_none() {
             self.selected_effort = None;
@@ -583,7 +582,11 @@ impl AfStartModalState {
         let model = self
             .selected_model
             .as_deref()
-            .and_then(|id| self.listed_model_id(id));
+            .map(|id| {
+                self.listed_model_id(id)
+                    .ok_or(crate::model_picker::RESELECT_MODEL_KO)
+            })
+            .transpose()?;
         let effort = model
             .as_ref()
             .and(
@@ -2773,6 +2776,8 @@ mod tests {
             state.available_models().into_iter().map(|m| m.id).collect();
         assert!(codex_models.is_empty());
         state.select_model(Some("gpt-6.1-sol".into()));
+        assert!(state.build_request().is_err());
+        state.select_model(None);
         let host = state.build_request().expect("host start");
         assert_eq!((host.model, host.effort, host.managed), (None, None, None));
 
@@ -2815,7 +2820,7 @@ mod tests {
     }
 
     #[test]
-    fn discovered_claude_default_survives_capability_changes_and_removed_models_clear() {
+    fn discovered_model_survives_capability_changes_but_removal_requires_a_choice() {
         use desk_protocol::{
             CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState,
             CapabilityUnavailableReason,
@@ -2918,7 +2923,9 @@ mod tests {
         assert_eq!(req.model.as_deref(), Some("haiku"));
         assert_eq!(req.managed, Some(true));
         state.set_picker_providers(Vec::new());
-        let req = state.build_request().expect("empty list uses host worker");
+        assert!(state.build_request().is_err());
+        state.select_model(None);
+        let req = state.build_request().expect("explicit host worker");
         assert_eq!((req.model, req.managed, req.effort), (None, None, None));
         assert_eq!(state.workflow_defaults["core-stage1"], saved_default);
     }
