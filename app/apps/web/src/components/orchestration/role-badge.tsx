@@ -1,12 +1,16 @@
-import type { Role } from "@codeden/contracts";
+import type { Session } from "@codeden/contracts";
 import { Bot, Lock } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
-const roleTextKey: Record<Exclude<Role, "agent">, { label: MessageKey; short: MessageKey }> = {
+const roleTextKey: Record<
+  Exclude<Session["role"], "agent">,
+  { label: MessageKey; short: MessageKey }
+> = {
   orchestrator: { label: "role.orchestrator", short: "role.orchestrator" },
   pm: { label: "role.pm", short: "role.pmShort" },
+  worker: { label: "role.worker", short: "role.worker" },
 };
 
 /** The pill a role badge is drawn in (also used for the other message senders). */
@@ -18,7 +22,7 @@ export function RoleBadge({
   short,
   className,
 }: {
-  role: Role;
+  role: Session["role"];
   short?: boolean;
   className?: string;
 }) {

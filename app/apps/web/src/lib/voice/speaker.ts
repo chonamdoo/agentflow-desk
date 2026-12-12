@@ -1,4 +1,4 @@
-import type { Role } from "@codeden/contracts";
+import type { Session } from "@codeden/contracts";
 
 /** Longest session title spoken in a prefix; longer ones are cut at a word. */
 export const SPEAKER_TITLE_MAX_CHARS = 40;
@@ -20,7 +20,7 @@ function shortTitle(title: string): string {
  * always right: "Orchestrator", "codeden project manager", "codeden-website, Improve FAQ".
  */
 export function speakerName(
-  session: { role: Role; title: string | null },
+  session: Pick<Session, "role" | "title">,
   projectName: string | null,
 ): string {
   const project = projectName?.trim() || null;
@@ -30,6 +30,8 @@ export function speakerName(
       return "Orchestrator";
     case "pm":
       return project ? `${project} project manager` : "Project manager";
+    case "worker":
+      return project ? `${project}, ${title ?? "Worker"}` : (title ?? "Worker");
     default:
       if (project && title) return `${project}, ${title}`;
       return project ? `${project} agent` : (title ?? "Agent");

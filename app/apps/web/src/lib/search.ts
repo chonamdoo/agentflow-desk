@@ -164,5 +164,6 @@ const TOOL_LABELS: Record<string, string> = {
 export function roleBadge(role: Session["role"]): string | null {
   if (role === "pm") return "PM";
   if (role === "orchestrator") return "Orchestrator";
+  if (role === "worker") return "Worker";
   return null;
 }

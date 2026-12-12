@@ -26,6 +26,7 @@ export const enPages = {
   "role.orchestrator": "Home",
   "role.pm": "Project chat",
   "role.pmShort": "Project",
+  "role.worker": "Worker",
   "role.readonly": "Read-only",
   "role.readonlyTip":
     "Reads the repo and runs read-only commands. Code changes happen in isolated coding tasks.",

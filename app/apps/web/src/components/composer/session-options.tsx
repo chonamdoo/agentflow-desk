@@ -67,6 +67,8 @@ export function SessionOptions({ session, running }: { session: Session; running
   const liveAutonomy = providerInfo?.capabilities.liveAutonomy ?? false;
   const setHandoff = useUiStore((s) => s.setHandoff);
   const handoffBlocked = useHandoffBlocked(session);
+  const role = session.role;
+  const roleChat = role === "orchestrator" || role === "pm";
   const update = useMutation({
     mutationFn: (patch: UpdateSessionRequest) => client.updateSession(session.id, patch),
     onSuccess: (updated, patch) => {
@@ -102,9 +104,9 @@ export function SessionOptions({ session, running }: { session: Session; running
             : undefined
         }
         // The orchestrator and PMs can't be handed off: their provider is the role's setting.
-        switchHint={session.role === "agent" ? undefined : roleSwitchHint(session.role)}
+        switchHint={roleChat ? roleSwitchHint(role) : undefined}
         footer={
-          session.role === "agent" || providers.length < 2
+          !roleChat || providers.length < 2
             ? undefined
             : (close) => (
                 <PickerFooterAction

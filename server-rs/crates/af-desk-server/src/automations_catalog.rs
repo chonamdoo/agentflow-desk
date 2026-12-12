@@ -379,10 +379,24 @@ pub fn list_upcoming_runs(
     project_id_filter: Option<&str>,
     limit: usize,
 ) -> Result<Value, DbError> {
-    let clamped_limit = limit.clamp(1, 100);
     if !read_automations_enabled(&read_settings_json(data_dir)) {
         return Ok(json!([]));
     }
+    upcoming_for_automations(db, &db.list_automations()?, project_id_filter, limit)
+}
+
+pub(crate) fn upcoming_for_automations(
+    db: &DeskDb,
+    automations: &[AutomationRecord],
+    project_id_filter: Option<&str>,
+    limit: usize,
+) -> Result<Value, DbError> {
+    if !automations.iter().any(|auto| {
+        jstr(&auto.trigger, "type").is_some_and(|t| t.eq_ignore_ascii_case("cron"))
+    }) {
+        return Ok(json!([]));
+    }
+    let clamped_limit = limit.clamp(1, 100);
     let all_projects = db.list_projects(true)?;
     let mut archived_ids = HashSet::new();
     let mut active_project_ids = Vec::new();
@@ -396,7 +410,6 @@ pub fn list_upcoming_runs(
         }
     }
 
-    let automations = db.list_automations()?;
     let snap = db.load_automation_schedule_snapshot()?;
     let now_ms = chrono::Utc::now().timestamp_millis();
     let start_ms = now_ms.saturating_add(1);
@@ -438,7 +451,7 @@ pub fn list_upcoming_runs(
         let global_row = snap
             .schedules
             .get(&(auto.id.clone(), "_global".to_string()));
-        let wk = scheduled_work_key(&auto);
+        let wk = scheduled_work_key(auto);
 
         for scope_pid in scopes {
             if let Some(pid) = scope_pid.as_deref()

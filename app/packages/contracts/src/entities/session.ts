@@ -144,7 +144,7 @@ export const Session = z.object({
   id: Id,
   /** Null for the orchestrator. */
   projectId: Id.nullable(),
-  role: Role,
+  role: z.enum([...Role.options, "worker"]),
   sessionMode: SessionMode.optional(),
   lens: EverydayLens.nullable().optional(),
   /** The session that started this one (PM for agents, orchestrator for PMs). */

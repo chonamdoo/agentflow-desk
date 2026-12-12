@@ -32,6 +32,7 @@ import {
   Snapshot,
   SOURCE_VERSION,
   sortProjects,
+  StartSessionRequest,
   Turn,
 } from "../src";
 import {
@@ -592,6 +593,46 @@ describe("ui websocket", () => {
     roundTrip(ServerToClientMessage, { type: "resync", reason: "gap", seq: 10 });
     roundTrip(ServerToClientMessage, { type: "inbox", items: [sampleInboxItem] });
     roundTrip(ServerToClientMessage, { type: "inbox", items: [], afInboxVersion });
+  });
+
+  it("keeps automation workers alongside agent sessions and rejects unknown roles", () => {
+    const worker = { ...sampleSession, id: "auto-worker", role: "worker" };
+    const snapshot = {
+      seq: 3,
+      serverVersion: CODEDEN_VERSION,
+      generatedAt: ts,
+      settings: defaultSettings(),
+      projects: [sampleProject],
+      sessions: [sampleSession, worker],
+      inbox: [],
+      automations: [],
+      runner: {
+        state: "connected",
+        runnerId: "r",
+        version: "0.0.0",
+        providers: [],
+        lastError: null,
+      },
+    };
+    const parsed = roundTrip(Snapshot, snapshot);
+    expect(parsed.sessions.map(({ role }) => role)).toEqual(["agent", "worker"]);
+    const start = { projectId: sampleProject.id, role: sampleSession.role };
+    expect(StartSessionRequest.safeParse(start).success).toBe(true);
+    expect(StartSessionRequest.safeParse({ ...start, role: "worker" }).success).toBe(false);
+    const unknown = { ...worker, role: "unknown" };
+    const rejected = Snapshot.safeParse({ ...snapshot, sessions: [sampleSession, unknown] });
+    expect(rejected.error?.issues).toContainEqual(
+      expect.objectContaining({ path: ["sessions", 1, "role"] }),
+    );
+    for (const type of ["session.created", "session.updated"]) {
+      const event = { seq: 4, ts, type, sessionId: worker.id, payload: { session: worker } };
+      expect(roundTrip(EventEnvelope, event)).toMatchObject({
+        payload: { session: { role: "worker" } },
+      });
+      expect(EventEnvelope.safeParse({ ...event, payload: { session: unknown } }).success).toBe(
+        false,
+      );
+    }
   });
 
   it.each([true, false, null])("round-trips a snapshot with kit difference %s", (differs) => {

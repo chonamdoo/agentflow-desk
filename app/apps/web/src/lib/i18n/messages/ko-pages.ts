@@ -28,6 +28,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "role.orchestrator": "홈",
   "role.pm": "프로젝트 대화",
   "role.pmShort": "프로젝트",
+  "role.worker": "워커",
   "role.readonly": "읽기 전용",
   "role.readonlyTip":
     "저장소를 읽고 읽기 전용 명령만 실행합니다. 실제 코드 변경은 격리된 코딩 작업에서 이루어집니다.",
