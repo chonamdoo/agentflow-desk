@@ -305,7 +305,6 @@ async fn handle_summarize_new_chain(
                         explicit_target_bot_id: None,
                         reply_target: RoomReplyTarget::Auto,
                         deep_drill: false,
-                        attachments: Vec::new(),
                         owner_initiated: crate::triangulation::is_triangulation_owner_actor(
                             ctx.actor,
                         ),

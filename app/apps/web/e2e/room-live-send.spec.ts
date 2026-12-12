@@ -125,14 +125,12 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
         await page.getByTestId("room-reply-target-pill").click();
         await page.getByTestId("room-reply-option-bot-beta-bot").click();
         await input.fill("두 번째 요청");
-        if (mode === "queue") {
-          await page.getByTestId("room-file-input").setInputFiles({
-            name: "queued.txt",
-            mimeType: "text/plain",
-            buffer: Buffer.from("queued bytes"),
-          });
-          await expect(page.getByText("queued.txt", { exact: true })).toBeVisible();
-        }
+        await page.getByTestId("room-file-input").setInputFiles({
+          name: "second.txt",
+          mimeType: "text/plain",
+          buffer: Buffer.from("second bytes"),
+        });
+        await expect(page.getByText("second.txt", { exact: true })).toBeVisible();
         const replace = page.getByRole("button", { name: "답변 중단 후 보내기" });
         await expect(replace).toBeEnabled();
         await replace.scrollIntoViewIfNeeded();
@@ -182,7 +180,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
         const messages = (await api(room)).messages as { content: string; senderRole: string }[];
         expect(messages.filter((m) => m.senderRole === "user").map((m) => m.content)).toEqual([
           "첫 번째 요청",
-          mode === "queue" ? "두 번째 요청\n\n[첨부: queued.txt]" : "두 번째 요청",
+          "두 번째 요청\n\n[첨부: second.txt]",
         ]);
         expect(readFileSync(marker, "utf8")).toBe("AB");
         expect(existsSync(`${marker}.finished`)).toBe(mode !== "stop_and_send");
