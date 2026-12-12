@@ -5360,6 +5360,16 @@ async fn handle_bot_subroute(
                     }
                     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
                 }
+                Err(af_desk_db::DbError::Conflict { code, message })
+                    if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
+                {
+                    crate::providers::agy_read_only_unavailable_response_with_message(
+                        Some(ctx.data_dir),
+                        &message,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
