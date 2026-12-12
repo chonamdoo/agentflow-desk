@@ -1386,6 +1386,106 @@ fn require_settings_object<'a>(
         .ok_or_else(|| invalid_settings_patch(format!("{name} must be an object")))
 }
 
+pub(crate) fn is_valid_provider_id(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    !b.is_empty()
+        && b.len() <= 40
+        && b[0].is_ascii_lowercase()
+        && b[1..]
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+fn model_text(value: &Value, limit: usize) -> Option<&str> {
+    let text = value
+        .as_str()?
+        .trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'));
+    (!text.is_empty() && text.encode_utf16().count() <= limit).then_some(text)
+}
+
+fn validate_custom_models(models: &Value) -> Result<(), DbError> {
+    let Some(custom) = require_settings_object(models, "models")?.get("custom") else {
+        return Ok(());
+    };
+    for (provider, entries) in require_settings_object(custom, "models.custom")? {
+        if !is_valid_provider_id(provider) {
+            return Err(invalid_settings_patch("Invalid models.custom provider"));
+        }
+        let entries = entries
+            .as_array()
+            .ok_or_else(|| invalid_settings_patch("Expected a custom model list"))?;
+        let mut ids = std::collections::HashSet::with_capacity(entries.len());
+        for entry in entries {
+            let id = entry
+                .get("id")
+                .and_then(|v| model_text(v, 200))
+                .ok_or_else(|| invalid_settings_patch("Invalid custom model id"))?;
+            if !ids.insert(id) {
+                return Err(invalid_settings_patch("Duplicate custom model id"));
+            }
+            if entry
+                .get("label")
+                .is_some_and(|v| model_text(v, 100).is_none())
+            {
+                return Err(invalid_settings_patch("Invalid custom model label"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn recover_custom_models(settings: &mut Value) {
+    let Some(root) = settings.as_object_mut() else {
+        return;
+    };
+    let Some(models) = root.get_mut("models") else {
+        return;
+    };
+    if validate_custom_models(models).is_ok() {
+        return;
+    }
+    let Some(models) = models.as_object_mut() else {
+        root.remove("models");
+        return;
+    };
+    let Some(custom) = models.get_mut("custom") else {
+        return;
+    };
+    let Some(custom) = custom.as_object_mut() else {
+        models.remove("custom");
+        return;
+    };
+    custom.retain(|provider, entries| {
+        let Some(entries) = entries.as_array_mut() else {
+            return false;
+        };
+        if !is_valid_provider_id(provider) {
+            return false;
+        }
+        let mut ids = std::collections::HashSet::with_capacity(entries.len());
+        entries.retain_mut(|entry| {
+            if entry.is_string() {
+                *entry = json!({ "id": entry.take() });
+            }
+            let Some(id) = entry.get("id").and_then(|v| model_text(v, 200)) else {
+                return false;
+            };
+            if !ids.insert(id.to_owned()) {
+                return false;
+            }
+            if let Some(fields) = entry.as_object_mut()
+                && fields
+                    .get("label")
+                    .is_some_and(|v| model_text(v, 100).is_none())
+            {
+                fields.remove("label");
+            }
+            true
+        });
+        true
+    });
+}
+
 fn validate_runtime_settings_sections(patch: &Value) -> Result<(), DbError> {
     if let Some(ts) = patch.get("tokenSaver") {
         let obj = require_settings_object(ts, "tokenSaver")?;
@@ -1608,6 +1708,9 @@ pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
     validate_af_attach_patch(patch)?;
     validate_account_failover_patch(patch)?;
     validate_provider_policy_patch(patch)?;
+    if let Some(models) = patch.get("models") {
+        validate_custom_models(models)?;
+    }
     validate_runtime_settings_sections(patch)?;
     let Some(providers) = patch.get("providers") else {
         return Ok(());
@@ -2296,6 +2399,7 @@ pub fn try_read_settings_json(data_dir: &Path) -> Result<Value, DbError> {
         .into());
     }
     deep_merge_in_place(&mut base, parsed);
+    recover_custom_models(&mut base);
     normalize_response_style_in_place(&mut base);
     normalize_af_attach_in_place(&mut base);
     normalize_account_failover_in_place(&mut base);
@@ -2391,6 +2495,79 @@ mod tests {
 
     fn migrations_dir() -> PathBuf {
         crate::test_support::migrations_dir()
+    }
+
+    #[test]
+    fn custom_models_reject_invalid_patches_without_changing_other_settings() {
+        let dir = temp_dir("custom-models");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        let models = json!({"custom": {
+            "local-1": [{"id": "x", "label": "Local"}],
+            "codex": [{"id": "x"}]
+        }});
+        db.patch_settings_json(&dir, &json!({"models": models, "theme": "dark"}))
+            .expect("independent providers may share a model id");
+        let saved = fs::read(dir.join("settings.json")).unwrap();
+        for invalid in [
+            json!(false),
+            json!({"custom": []}),
+            json!({"custom": {"Not valid": []}}),
+            json!({"custom": {"codex": null}}),
+            json!({"custom": {"codex": ["x"]}}),
+            json!({"custom": {"codex": [{"id":"\u{feff} "}]}}),
+            json!({"custom": {"codex": [{"id":"x"}, {"id":" x "}]}}),
+            json!({"custom": {"codex": [{"id":"x", "label":""}]}}),
+            json!({"custom": {"codex": [{"id":"x", "label":"가".repeat(101)}]}}),
+            json!({"custom": {"codex": [{"id":"\u{20000}".repeat(101)}]}}),
+        ] {
+            let result = db.patch_settings_json(&dir, &json!({"models": invalid, "theme":"light"}));
+            assert!(matches!(
+                result,
+                Err(DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    ..
+                })
+            ));
+            assert_eq!(fs::read(dir.join("settings.json")).unwrap(), saved);
+        }
+        let updated = db
+            .patch_settings_json(&dir, &json!({"models":{"custom":{"codex":[]}}}))
+            .expect("clear one provider");
+        assert_eq!(updated["models"]["custom"]["codex"], json!([]));
+        assert_eq!(
+            updated["models"]["custom"]["local-1"],
+            models["custom"]["local-1"]
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn custom_models_recover_legacy_ids_without_losing_valid_siblings() {
+        let dir = temp_dir("legacy-models");
+        let file = dir.join("settings.json");
+        let legacy = json!({"models":{"hidden":{"agy":["old"]},"custom":{
+            "agy":["legacy",{"id":" legacy "},null,{"id":"kept","label":false}],
+            "bad key":[], "codex":false, "claude":[{"id":"x","label":"X"}]
+        }}});
+        fs::write(&file, legacy.to_string()).unwrap();
+        let recovered = try_read_settings_json(&dir).unwrap();
+        assert_eq!(
+            recovered["models"],
+            json!({"hidden":{"agy":["old"]},"custom":{
+                "agy":[{"id":"legacy"},{"id":"kept"}],"claude":[{"id":"x","label":"X"}]
+            }})
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), legacy.to_string());
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        db.patch_settings_json(&dir, &json!({"models":{"custom":{"agy":[{"id":"fixed"}]}}}))
+            .expect("explicit repair");
+        let reloaded = try_read_settings_json(&dir).unwrap();
+        assert_eq!(reloaded["models"]["custom"]["agy"], json!([{"id":"fixed"}]));
+        assert_eq!(
+            reloaded["models"]["custom"]["claude"],
+            legacy["models"]["custom"]["claude"]
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

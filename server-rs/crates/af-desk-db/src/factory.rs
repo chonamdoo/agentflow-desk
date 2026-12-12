@@ -2571,16 +2571,6 @@ fn extract_item_merge_sha(parsed: &Value, core_state: Option<&ItemState>) -> Opt
         .filter(|s| !s.is_empty())
 }
 
-fn is_valid_provider_id(raw: &str) -> bool {
-    let b = raw.as_bytes();
-    !b.is_empty()
-        && b.len() <= 40
-        && b[0].is_ascii_lowercase()
-        && b[1..]
-            .iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
-}
-
 fn parse_scorecard_agent(
     parsed: &Value,
     p_keys: &[&str],
@@ -2597,7 +2587,7 @@ fn parse_scorecard_agent(
                 .and_then(Value::as_str)
         })?;
     let p = raw_p.trim().to_ascii_lowercase();
-    if p == "unassigned" || !is_valid_provider_id(&p) {
+    if p == "unassigned" || !crate::settings::is_valid_provider_id(&p) {
         return None;
     }
     let m = m_keys
