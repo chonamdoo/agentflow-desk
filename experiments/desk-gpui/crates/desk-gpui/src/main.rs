@@ -9117,6 +9117,13 @@ impl DeskApp {
                 result,
             } => {
                 if generation != issued {
+                    if result.is_some() {
+                        self.bots_pane
+                            .update(cx, |pane, _| pane.retire_room_send(&room_id, &scope));
+                        if self.bots_pane.read(cx).active_room_id() == Some(room_id.as_str()) {
+                            self.backend.load_room(room_id);
+                        }
+                    }
                     return;
                 }
                 self.bots_pane.update(cx, |pane, cx| {

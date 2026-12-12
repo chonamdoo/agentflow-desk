@@ -65,9 +65,7 @@ impl Session {
     }
 
     pub(crate) fn matches(&self, other: &Self) -> bool {
-        self.scope == other.scope
-            && self.binding.as_ref() == other.binding.as_ref()
-            && self.generation == other.generation
+        self.scope == other.scope && self.binding.as_ref() == other.binding.as_ref()
     }
 
     fn store(&self) -> Result<Store> {
@@ -313,6 +311,7 @@ pub(crate) async fn deliver(
             ))
     {
         tokio::task::spawn_blocking(move || fs::remove_file(store.file)).await??;
+        session.saved = first && sent.is_ok();
     }
     Ok(Some(sent?))
 }

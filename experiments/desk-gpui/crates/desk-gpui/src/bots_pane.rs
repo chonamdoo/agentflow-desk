@@ -2402,6 +2402,7 @@ type BotFileUploadHandler = Arc<dyn Fn(String, String, String) + Send + Sync>;
 #[derive(Default)]
 struct RoomDelivery {
     session: Option<crate::room_outbox::Session>,
+    suspended: bool,
     sending: bool,
     pending: Option<crate::room_outbox::Preview>,
     error: Option<String>,
@@ -2557,6 +2558,7 @@ pub struct BotsPane {
     bot_deep_drill_overrides: HashMap<String, bool>,
     room_deep_drill_by_room: HashMap<String, bool>,
     room_deliveries: HashMap<String, RoomDelivery>,
+    before_room_drafts: HashMap<String, (String, Vec<ComposerAttachment>)>,
     pub on_halt_room_bot: Option<RoomHaltBotHandler>,
     pub on_commit_room_card: Option<RoomActionProposalClickHandler>,
     pub on_load_bot_messages_page: Option<LoadBotMessagesPageHandler>,
@@ -2741,6 +2743,7 @@ impl BotsPane {
             bot_deep_drill_overrides: HashMap::new(),
             room_deep_drill_by_room: HashMap::new(),
             room_deliveries: HashMap::new(),
+            before_room_drafts: HashMap::new(),
             on_halt_room_bot: None,
             on_commit_room_card: None,
             on_load_bot_messages_page: None,
@@ -4063,8 +4066,8 @@ impl BotsPane {
         let prev_selected = self.selected_bot_id.clone();
         let changed = self.active_room_id.is_some()
             || self.selected_bot_id.as_deref() != Some(bot_id.as_str());
-        self.active_room_id = None;
         self.selected_bot_id = Some(bot_id.clone());
+        self.change_composer_room(None);
         self.computer_action_in_flight = false;
         self.selected_run_id = None;
         self.diagnostics_open = false;
@@ -4137,7 +4140,7 @@ impl BotsPane {
         if let Some(active) = &self.active_room_id
             && !self.rooms.iter().any(|r| &r.room_id == active)
         {
-            self.active_room_id = None;
+            self.change_composer_room(None);
             self.room_reply_picker_open = false;
             self.composer_drag.end_drag();
             self.reset_room_list_state();
@@ -4780,8 +4783,7 @@ impl BotsPane {
                 self.reset_bot_list_state();
             }
         }
-        self.active_room_id = room_id.clone();
-        self.restore_room_draft();
+        self.change_composer_room(room_id.clone());
         self.context_menu = None;
         self.model_picker_open = false;
         self.room_reply_picker_open = false;
@@ -5113,7 +5115,7 @@ impl BotsPane {
             self.room_progress_by_room.remove(&room_id);
             self.room_send_mode_by_room.remove(&room_id);
             if self.active_room_id.as_deref() == Some(room_id.as_str()) {
-                self.active_room_id = None;
+                self.change_composer_room(None);
                 self.reset_room_list_state();
                 self.reset_bot_list_state();
             }
@@ -5881,15 +5883,85 @@ impl BotsPane {
         }
     }
 
+    fn park_composer(&mut self) {
+        if self.composer.text().is_empty() && self.pending_attachments.is_empty() {
+            return;
+        }
+        let draft = (
+            self.composer.take_for_send().unwrap_or_default(),
+            std::mem::take(&mut self.pending_attachments),
+        );
+        self.composer.clear();
+        if let Some(id) = &self.active_room_id {
+            self.room_deliveries.entry(id.clone()).or_default().draft = Some(draft);
+        } else if let Some(id) = &self.selected_bot_id {
+            self.before_room_drafts.insert(id.clone(), draft);
+        }
+    }
+
+    fn change_composer_room(&mut self, room_id: Option<String>) {
+        if self.active_room_id == room_id {
+            return;
+        }
+        self.park_composer();
+        self.active_room_id = room_id;
+        if self.active_room_id.is_some() {
+            self.restore_room_draft();
+        } else if let Some(id) = &self.selected_bot_id
+            && let Some((text, files)) = self.before_room_drafts.remove(id)
+        {
+            self.composer.restore_if_empty(&text);
+            self.pending_attachments = files;
+        }
+    }
+
     pub(crate) fn reset_room_delivery(&mut self, cx: &mut Context<Self>) {
-        self.room_deliveries.clear();
+        if self.active_room_id.is_some() {
+            self.park_composer();
+        }
+        for (_, (_, files)) in self.before_room_drafts.drain() {
+            cleanup_unreferenced_clipboard_attachments(
+                &files,
+                &self.pending_attachments,
+                &self.last_working_attachments_by_bot,
+            );
+        }
+        self.room_deliveries.retain(|_, delivery| {
+            delivery.suspended = true;
+            delivery.pending = None;
+            delivery.error = None;
+            delivery.sending || delivery.draft.is_some()
+        });
         cx.notify();
+    }
+
+    pub(crate) fn retire_room_send(&mut self, id: &str, issued: &crate::room_outbox::Session) {
+        if let Some(delivery) = self.room_deliveries.get_mut(id)
+            && delivery.sending
+            && delivery
+                .session
+                .as_ref()
+                .is_some_and(|prior| prior.matches(issued) && prior.generation == issued.generation)
+        {
+            delivery.sending = false;
+            delivery.suspended = true;
+            if issued.saved
+                && let Some((_, files)) = delivery.draft.take()
+            {
+                cleanup_unreferenced_clipboard_attachments(
+                    &files,
+                    &self.pending_attachments,
+                    &self.last_working_attachments_by_bot,
+                );
+            }
+        }
     }
 
     fn restore_room_draft(&mut self) {
         if let Some(id) = self.active_room_id.as_ref()
             && let Some(delivery) = self.room_deliveries.get_mut(id)
             && !delivery.sending
+            && !delivery.suspended
             && delivery.pending.is_none()
             && self.composer.text().is_empty()
             && self.pending_attachments.is_empty()
@@ -5908,36 +5980,50 @@ impl BotsPane {
         outcome: Option<Option<String>>,
         cx: &mut Context<Self>,
     ) {
+        let active = self.active_room_id.as_ref() == Some(&room_id);
         let delivery = self.room_deliveries.entry(room_id).or_default();
-        if outcome.is_none()
-            && (delivery.sending
-                || delivery
-                    .session
-                    .as_ref()
-                    .is_some_and(|prior| prior.revision > scope.revision))
-        {
-            return;
-        }
-        if delivery
-            .session
-            .as_ref()
-            .is_some_and(|prior| !prior.matches(&scope))
-        {
-            if outcome.is_some() {
+        if let Some(prior) = delivery.session.as_ref() {
+            if scope.generation < prior.generation {
                 return;
             }
-            *delivery = RoomDelivery::default();
+            if !prior.matches(&scope) {
+                if outcome.is_some() {
+                    return;
+                }
+                if active {
+                    self.composer.clear();
+                    let files = std::mem::take(&mut self.pending_attachments);
+                    cleanup_unreferenced_clipboard_attachments(
+                        &files,
+                        &self.pending_attachments,
+                        &self.last_working_attachments_by_bot,
+                    );
+                }
+                if let Some((_, files)) = delivery.draft.take() {
+                    cleanup_unreferenced_clipboard_attachments(
+                        &files,
+                        &self.pending_attachments,
+                        &self.last_working_attachments_by_bot,
+                    );
+                }
+                *delivery = RoomDelivery::default();
+            } else if outcome.is_none()
+                && (delivery.sending
+                    || (prior.generation == scope.generation && prior.revision > scope.revision))
+            {
+                return;
+            }
         }
-        let consumed =
-            scope.saved && (matches!(outcome, Some(None)) || matches!(pending, Ok(Some(_))));
+        let consumed = scope.saved;
         delivery.session = Some(scope);
         delivery.sending = false;
+        delivery.suspended = false;
         delivery.error = outcome.flatten();
         match pending {
             Ok(preview) => delivery.pending = preview,
             Err(err) => {
                 delivery.error = Some(err);
-                delivery.session = None;
+                delivery.suspended = true;
                 delivery.pending = None;
             }
         }
@@ -5970,7 +6056,7 @@ impl BotsPane {
         let Some(mut session) = delivery.session.clone() else {
             return;
         };
-        if delivery.sending {
+        if delivery.sending || delivery.suspended {
             return;
         }
         session.online = self.connected;
@@ -6823,8 +6909,8 @@ impl BotsPane {
             || self.selected_bot_id.as_deref() != Some(target_bot_id.as_str());
         self.context_menu = None;
         self.search_focused = false;
-        self.active_room_id = None;
         self.selected_bot_id = Some(target_bot_id.clone());
+        self.change_composer_room(None);
         self.selected_run_id = None;
         self.pending_scroll_to_bottom = false;
         self.follow_submitted_scroll_bot_id = None;
@@ -6995,9 +7081,9 @@ impl BotsPane {
                     .get(&room.room_id)
                     .is_none_or(|delivery| {
                         delivery.sending
+                            || delivery.suspended
                             || delivery.pending.is_some()
                             || delivery.session.is_none()
-                            || delivery.draft.is_some()
                     })
                 || room_is_terminal(&room);
         }
