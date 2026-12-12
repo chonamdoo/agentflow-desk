@@ -1596,9 +1596,16 @@ impl DeskDb {
         let max_hops = clamp_max_hops(&mode, requested_max_hops);
         let chain_token_budget = body
             .get("chainTokenBudget")
-            .and_then(Value::as_i64)
-            .filter(|&v| v > 0)
-            .unwrap_or(50_000);
+            .map(|value| {
+                value
+                    .as_i64()
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| DbError::InvalidInput {
+                        code: "invalid_request",
+                        message: "chainTokenBudget must be a positive integer".to_string(),
+                    })
+            })
+            .transpose()?;
 
         let raw_members = body
             .get("memberBotIds")
@@ -1620,7 +1627,7 @@ impl DeskDb {
                         lease_retry_count, interrupt_requested, ingress_queue_json,
                         recent_route_timestamps_json, hops, created_at, updated_at, preset_id
                      ) VALUES (
-                        ?1, ?2, ?3, ?4, 'IDLE', 0, 1, ?5, ?6, 0, '[]', 0, 0, 0, 0, '[]', '[]',
+                        ?1, ?2, ?3, ?4, 'IDLE', 0, 1, ?5, COALESCE(?6, 50000), 0, '[]', 0, 0, 0, 0, '[]', '[]',
                         0, ?7, ?7, ?8
                      )
                      ON CONFLICT(room_id) DO UPDATE SET
@@ -1628,6 +1635,7 @@ impl DeskDb {
                         mode = excluded.mode,
                         coordinator_bot_id = COALESCE(excluded.coordinator_bot_id, p4_rooms.coordinator_bot_id),
                         max_hops = excluded.max_hops,
+                        chain_token_budget = COALESCE(?6, p4_rooms.chain_token_budget),
                         preset_id = COALESCE(excluded.preset_id, p4_rooms.preset_id),
                         updated_at = excluded.updated_at",
                     params![
@@ -4335,6 +4343,54 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn room_budget_upsert_only_changes_future_chains() {
+        let db = test_db();
+        let first = db
+            .create_or_upsert_p4_room(&json!({
+                "roomId": "budget-edit", "memberBotIds": ["bot-a"],
+                "starterPrompt": "first", "chainTokenBudget": 1500, "maxHops": 2
+            }))
+            .expect("start chain");
+        let lowered = db
+            .create_or_upsert_p4_room(&json!({
+                "roomId": "budget-edit", "chainTokenBudget": 12, "maxHops": 1
+            }))
+            .expect("lower next budget");
+        assert_eq!(lowered["chainTokenBudget"], 12);
+        assert_eq!(lowered["maxHops"], 1);
+        assert_eq!(lowered["activeChainId"], first["activeChainId"]);
+        assert_eq!(lowered["activeChainTokenBudget"], 1500);
+        let renamed = db
+            .create_or_upsert_p4_room(&json!({"roomId": "budget-edit", "name": "Renamed"}))
+            .expect("omit budget");
+        assert_eq!(renamed["chainTokenBudget"], 12);
+        for invalid in [json!(0), json!(-1), json!("12"), json!(1.5), Value::Null] {
+            assert!(matches!(
+                db.create_or_upsert_p4_room(&json!({
+                    "roomId": "budget-edit", "chainTokenBudget": invalid
+                })),
+                Err(DbError::InvalidInput { .. })
+            ));
+        }
+        for budget in [12, 2400] {
+            if budget == 2400 {
+                db.create_or_upsert_p4_room(&json!({
+                    "roomId": "budget-edit", "chainTokenBudget": budget
+                }))
+                .expect("raise next budget");
+            }
+            let next = db
+                .send_p4_room_message(
+                    "budget-edit",
+                    &json!({"content": "restart", "sendMode": "stop_and_send"}),
+                )
+                .expect("start another chain");
+            assert_ne!(next["activeChainId"], first["activeChainId"]);
+            assert_eq!(next["activeChainTokenBudget"], budget);
+        }
     }
 
     #[test]
