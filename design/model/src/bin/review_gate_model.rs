@@ -3,6 +3,9 @@ use std::process::ExitCode;
 
 use af_design_model::{ExploreResult, Outcome, Step, StepKind, explore, found, report};
 
+#[path = "review_gate_model/subscription.rs"]
+mod subscription;
+
 const ST_START: i32 = 0;
 const ST_REVIEWING: i32 = 1;
 const ST_REVISING: i32 = 2;
@@ -99,6 +102,7 @@ const INIT_GATE: GateState = [
 
 #[derive(Clone, Copy)]
 struct GateCfg {
+    max_rounds: i32,
     check_head_match: bool,
     reject_counts_as_round: bool,
     enforce_rejection_cap: bool,
@@ -118,6 +122,7 @@ struct GateCfg {
 impl Default for GateCfg {
     fn default() -> Self {
         Self {
+            max_rounds: MAX_REVIEW_ROUNDS,
             check_head_match: true,
             reject_counts_as_round: false,
             enforce_rejection_cap: true,
@@ -136,7 +141,7 @@ impl Default for GateCfg {
     }
 }
 
-fn gate_violations(s: &GateState) -> Vec<&'static str> {
+fn gate_violations(s: &GateState, max_rounds: i32) -> Vec<&'static str> {
     let stage = s[I_STAGE];
     let head = s[I_HEAD];
     let round = s[I_ROUND];
@@ -160,8 +165,8 @@ fn gate_violations(s: &GateState) -> Vec<&'static str> {
     let rev_cnt = s[I_REV_CNT];
 
     let mut viols = Vec::new();
-    if opened > MAX_REVIEW_ROUNDS {
-        viols.push("I1 사람 결정 없이 열린 리뷰가 3번을 넘었다");
+    if opened > max_rounds {
+        viols.push("I1 사람 결정 없이 열린 리뷰가 설정 상한을 넘었다");
     }
     if stage == ST_ACCEPTED && ahead != head {
         viols.push("I2 Accept된 Approve의 head와 병합 대상 head가 다르다");
@@ -172,10 +177,12 @@ fn gate_violations(s: &GateState) -> Vec<&'static str> {
     if rej > MAX_REJECTIONS_PER_ROUND {
         viols.push("I3 한 라운드의 반려 횟수가 상한을 넘었다");
     }
-    if (round >= MAX_REVIEW_ROUNDS && stage == ST_REVISING && human_dec == 0)
+    if (round >= max_rounds && stage == ST_REVISING && human_dec == 0)
         || (cap_nh == 1 && stage != ST_NEEDS_HUMAN && human_dec == 0)
     {
-        viols.push("I4 3라운드 미수렴이 NeedsHuman으로 끝나지 않았거나 사람 결정 없이 벗어났다");
+        viols.push(
+            "I4 마지막 라운드 미수렴이 NeedsHuman으로 끝나지 않았거나 사람 결정 없이 벗어났다",
+        );
     }
     if stage == ST_ACCEPTED && cov != COV_COMPLETE {
         viols.push("I5 커버리지가 complete가 아닌데 Accept된 Approve가 생겼다");
@@ -234,7 +241,7 @@ fn canonical_terminal(stage: i32, req: i32, tier: i32, cap_nh: i32, human_dec: i
 }
 
 fn trans_gate(s: &GateState, c: &GateCfg) -> Vec<Step<GateState>> {
-    let viols = gate_violations(s);
+    let viols = gate_violations(s, c.max_rounds);
     if !viols.is_empty() {
         return viols
             .into_iter()
@@ -407,7 +414,7 @@ fn trans_gate(s: &GateState, c: &GateCfg) -> Vec<Step<GateState>> {
                     nx[I_REJ] = 0;
                     nx[I_MHEAD] = -1;
                     nx[I_COV] = COV_FAILED;
-                    if round >= MAX_REVIEW_ROUNDS {
+                    if round >= c.max_rounds {
                         nx[I_CAP_NH] = 1;
                     }
                     push_prog(
@@ -478,7 +485,7 @@ fn trans_gate(s: &GateState, c: &GateCfg) -> Vec<Step<GateState>> {
             nx[I_REJ] = 0;
             nx[I_MHEAD] = -1;
             nx[I_COV] = COV_FAILED;
-            if round >= MAX_REVIEW_ROUNDS {
+            if round >= c.max_rounds {
                 nx[I_CAP_NH] = 1;
             }
             push_prog(
@@ -494,7 +501,7 @@ fn trans_gate(s: &GateState, c: &GateCfg) -> Vec<Step<GateState>> {
             nx[I_REJ] = 0;
             nx[I_MHEAD] = -1;
             nx[I_COV] = COV_PARTIAL;
-            if round >= MAX_REVIEW_ROUNDS {
+            if round >= c.max_rounds {
                 nx[I_CAP_NH] = 1;
             }
             push_prog(
@@ -577,7 +584,7 @@ fn trans_gate(s: &GateState, c: &GateCfg) -> Vec<Step<GateState>> {
                     nx_dup_nh[I_COV] = COV_FAILED;
                     nx_dup_nh[I_PROV] = PROV_NONE;
                     nx_dup_nh[I_REV_CNT] = 0;
-                    if round >= MAX_REVIEW_ROUNDS {
+                    if round >= c.max_rounds {
                         nx_dup_nh[I_CAP_NH] = 1;
                     }
                     push_prog(
@@ -612,7 +619,7 @@ fn trans_gate(s: &GateState, c: &GateCfg) -> Vec<Step<GateState>> {
             }
         }
 
-        if round < MAX_REVIEW_ROUNDS || !c.cap_round3_to_needs_human {
+        if round < c.max_rounds || !c.cap_round3_to_needs_human {
             let mut nx = *s;
             nx[I_STAGE] = ST_REVISING;
             nx[I_REJ] = 0;
@@ -620,7 +627,7 @@ fn trans_gate(s: &GateState, c: &GateCfg) -> Vec<Step<GateState>> {
             nx[I_FSTATE] = FS_OPEN;
             nx[I_FOUTCOME] = FO_NONE;
             nx[I_FCLOSER] = FC_NONE;
-            let label = if round >= MAX_REVIEW_ROUNDS {
+            let label = if round >= c.max_rounds {
                 format!(
                     "prog:[변이] 3라운드 미수렴(round={round})을 NeedsHuman 대신 수정 단계로 보냄"
                 )
@@ -639,7 +646,7 @@ fn trans_gate(s: &GateState, c: &GateCfg) -> Vec<Step<GateState>> {
             nx[I_CAP_NH] = 1;
             push_prog(
                 &mut out,
-                "prog:R11 3라운드 미수렴(RequestChanges) → NeedsHuman".to_string(),
+                format!("prog:R11 {round}라운드 미수렴(RequestChanges) → NeedsHuman"),
                 nx,
             );
         }
@@ -813,7 +820,7 @@ fn trans_gate(s: &GateState, c: &GateCfg) -> Vec<Step<GateState>> {
 
     if stage == ST_STALE {
         if c.auto_rereview_counts {
-            if round < MAX_REVIEW_ROUNDS {
+            if round < c.max_rounds {
                 let mut nx = *s;
                 nx[I_STAGE] = ST_REVIEWING;
                 nx[I_ROUND] = round + 1;
@@ -846,7 +853,7 @@ fn trans_gate(s: &GateState, c: &GateCfg) -> Vec<Step<GateState>> {
                 nx[I_CAP_NH] = 1;
                 push_prog(
                     &mut out,
-                    "prog:R11 3라운드 상한 도달로 자동 재리뷰 중단 → NeedsHuman".to_string(),
+                    format!("prog:R11 {round}라운드 상한 도달로 자동 재리뷰 중단 → NeedsHuman"),
                     nx,
                 );
             }
@@ -911,8 +918,8 @@ fn trans_gate(s: &GateState, c: &GateCfg) -> Vec<Step<GateState>> {
     out
 }
 
-fn sinks_gate(s: &GateState) -> Vec<&'static str> {
-    if !gate_violations(s).is_empty() {
+fn sinks_gate(s: &GateState, cfg: &GateCfg) -> Vec<&'static str> {
+    if !gate_violations(s, cfg.max_rounds).is_empty() {
         return Vec::new();
     }
     let stage = s[I_STAGE];
@@ -1133,7 +1140,7 @@ fn check_gate(name: &str, cfg: &GateCfg, must: &[&str], never: &[&str], show: bo
         cfg,
         show,
         trans_gate,
-        sinks_gate,
+        |s| sinks_gate(s, cfg),
         None::<fn(&GateState) -> &'static str>,
         None::<fn(&GateState) -> bool>,
     );
@@ -1292,13 +1299,19 @@ fn main() -> ExitCode {
     let mut ok = true;
 
     println!("== 모델 1: Rust Review Gate 상태 기계 (불변식 I1~I10, 변이 10개) ==");
-    ok &= check_gate(
-        "설계(모든 가드 켬, I1~I10)",
-        &GateCfg::default(),
-        &[],
-        &[],
-        show,
-    );
+    for max_rounds in 1..=MAX_REVIEW_ROUNDS {
+        let cfg = GateCfg {
+            max_rounds,
+            ..GateCfg::default()
+        };
+        ok &= check_gate(
+            &format!("설계(최대 {max_rounds}라운드, I1~I10)"),
+            &cfg,
+            &[],
+            &[],
+            show,
+        );
+    }
 
     println!("-- 변이 10개: 지정한 불변식의 반례가 나와야 한다");
     let muts = gate_mutations();
@@ -1311,6 +1324,7 @@ fn main() -> ExitCode {
         ok &= good;
     }
     println!("변이 검출: {detected} / {}", muts.len());
+    ok &= subscription::check(show);
 
     println!();
     println!(
@@ -1382,7 +1396,7 @@ mod tests {
             cfg,
             false,
             trans_gate,
-            sinks_gate,
+            |s| sinks_gate(s, cfg),
             None::<fn(&GateState) -> &'static str>,
             None::<fn(&GateState) -> bool>,
         )
@@ -1409,12 +1423,22 @@ mod tests {
 
     #[test]
     fn clean_gate_model_has_zero_counterexamples() {
-        let res = run_gate(&GateCfg::default());
-        assert!(
-            found(&res).is_empty(),
-            "expected 0 counterexamples on clean gate model, got {:?}",
-            found(&res)
-        );
+        for max_rounds in 1..=MAX_REVIEW_ROUNDS {
+            let cfg = GateCfg {
+                max_rounds,
+                ..GateCfg::default()
+            };
+            let res = run_gate(&cfg);
+            assert!(found(&res).is_empty(), "{max_rounds}: {:?}", found(&res));
+            assert!(res.state_table.iter().any(|s| s[I_STAGE] == ST_NEEDS_HUMAN
+                && s[I_CAP_NH] == 1
+                && s[I_OPENED] == max_rounds));
+            assert!(
+                res.state_table
+                    .iter()
+                    .any(|s| s[I_STAGE] == ST_ACCEPTED && s[I_OPENED] == max_rounds)
+            );
+        }
     }
 
     #[test]
