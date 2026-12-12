@@ -29,7 +29,12 @@ const connection: GithubConnection = {
 
 type OrchestrationParts = Pick<
   CodeDenClient,
-  "orchestration" | "github" | "updateSession" | "listConflicts" | "resolveConflict"
+  | "orchestration"
+  | "github"
+  | "updateSession"
+  | "setSessionAccount"
+  | "listConflicts"
+  | "resolveConflict"
 >;
 
 interface Deps {
@@ -134,6 +139,13 @@ export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationPa
   >();
 
   return {
+    async setSessionAccount(id, accountId) {
+      const session = world.snapshot.sessions.find((s) => s.id === id);
+      if (!session) throw new Error("Session not found");
+      const next = { ...session, accountId, updatedAt: now() };
+      world.emitDomain({ type: "session.updated", sessionId: id, payload: { session: next } });
+      return next;
+    },
     async updateSession(id, patch) {
       const session = world.snapshot.sessions.find((s) => s.id === id);
       if (!session) throw new Error("Session not found");

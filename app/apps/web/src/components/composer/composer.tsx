@@ -4,7 +4,7 @@ import {
   type Session,
   type UserInputInit,
 } from "@codeden/contracts";
-import { useMutation } from "@tanstack/react-query";
+import { useIsMutating, useMutation } from "@tanstack/react-query";
 import {
   Archive,
   ArrowUp,
@@ -328,6 +328,7 @@ export function SessionComposer({
   const capabilities = useSnapshotData((s) => s.capabilities, undefined);
   const sideChatAvailable = isCapabilityAvailable(capabilities, "sessions.side_chat");
   const archived = useProjectArchived(session.projectId);
+  const switchingAccount = useIsMutating({ mutationKey: ["session-account", session.id] }) > 0;
   const { setText, addAttachments, clear } = useComposerStore.getState();
   const openSideChat = useLayoutStore((s) => s.openSideChat);
   const hasCompletedReply = useTranscriptsStore((s) =>
@@ -428,7 +429,13 @@ export function SessionComposer({
       running={running}
       stoppable={checking}
       canSteer={provider?.capabilities.steer ?? false}
-      sending={send.isPending || sideChatPending || interceptedSend.isPending || interceptSending}
+      sending={
+        switchingAccount ||
+        send.isPending ||
+        sideChatPending ||
+        interceptedSend.isPending ||
+        interceptSending
+      }
       onSend={
         sideChatAvailable
           ? (input, sendMode) => {

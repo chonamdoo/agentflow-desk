@@ -265,6 +265,7 @@ export interface CodeDenClient extends AfCompositionsApi {
   unarchiveSession(sessionId: string): Promise<Session>;
   /** Change model, effort or title; model and effort apply from the next turn. */
   updateSession(sessionId: string, patch: UpdateSessionRequest): Promise<Session>;
+  setSessionAccount(sessionId: string, accountId: string): Promise<Session>;
   /** Messages waiting behind a running turn: list, edit, delete, send now. */
   readonly queue: QueueApi;
   /** Full-text search over every transcript, archived sessions included (§13). */

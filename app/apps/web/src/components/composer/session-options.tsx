@@ -6,7 +6,6 @@ import {
 } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { useRef } from "react";
 import { toast } from "sonner";
 import { AUTONOMY, supportsReadOnly } from "@/components/thread/autonomy";
 import { useClient } from "@/lib/api";
@@ -67,12 +66,29 @@ export function SessionOptions({ session, running }: { session: Session; running
   const liveAutonomy = providerInfo?.capabilities.liveAutonomy ?? false;
   const setHandoff = useUiStore((s) => s.setHandoff);
   const handoffBlocked = useHandoffBlocked(session);
+  const applySession = (updated: Session) =>
+    queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
+      s ? { ...s, sessions: s.sessions.map((x) => (x.id === updated.id ? updated : x)) } : s,
+    );
+  const scope = { id: `session-options-${session.id}` };
+  const account = useMutation({
+    scope,
+    mutationKey: ["session-account", session.id],
+    mutationFn: (id: string) => client.setSessionAccount(session.id, id),
+    onSuccess: (updated) => {
+      applySession(updated);
+      toast.success("이 세션의 계정을 변경했습니다.");
+    },
+    onError: async (e) => {
+      toast.error("계정을 변경하지 못했습니다.", { description: e.message });
+      await queryClient.invalidateQueries({ queryKey: snapshotKey });
+    },
+  });
   const update = useMutation({
+    scope,
     mutationFn: (patch: UpdateSessionRequest) => client.updateSession(session.id, patch),
     onSuccess: (updated, patch) => {
-      queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-        s ? { ...s, sessions: s.sessions.map((x) => (x.id === updated.id ? updated : x)) } : s,
-      );
+      applySession(updated);
       toast.success(changeSummary(patch), {
         id: `session-options-${session.id}`,
         description: appliesFrom(patch, running, liveAutonomy),
@@ -80,11 +96,7 @@ export function SessionOptions({ session, running }: { session: Session; running
     },
     onError: (e) => toast.error("Couldn't change the session", { description: e.message }),
   });
-  // Changes go out one at a time, so a model pick and an effort pick land in order.
-  const queue = useRef<Promise<unknown>>(Promise.resolve());
-  const save = (patch: UpdateSessionRequest) => {
-    queue.current = queue.current.then(() => update.mutateAsync(patch)).catch(() => {});
-  };
+  const save = (patch: UpdateSessionRequest) => update.mutate(patch);
 
   return (
     <>
@@ -117,7 +129,19 @@ export function SessionOptions({ session, running }: { session: Session; running
                 />
               )
         }
-        value={{ provider: session.provider, model: session.model, effort: session.effort }}
+        value={{
+          provider: session.provider,
+          accountId: session.accountId,
+          model: session.model,
+          effort: session.effort,
+        }}
+        sessionAccount={{
+          disabled: running || account.isPending,
+          select: (id) => {
+            if (!running && !account.isPending && id !== (session.accountId ?? null))
+              account.mutate(id);
+          },
+        }}
         shortcut
         onChange={(next) => {
           const patch: UpdateSessionRequest = {};
