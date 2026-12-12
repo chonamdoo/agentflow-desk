@@ -459,13 +459,14 @@ public struct RoomDetailView: View {
                     let hasActiveHaltedCard = room.ownerCards.contains {
                         ($0.kind == .haltedLoop || $0.kind == .haltedBudget) && $0.isActionable(at: now)
                     }
-                    if let haltReason = room.haltReason, !haltReason.isEmpty {
+                    if room.isHalted {
+                        let haltReason = room.haltReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                             InlineNotice(
                                 tone: .needs,
                                 icon: "exclamationmark.triangle",
                                 title: room.isHaltedBudget ? "토큰 예산 한도로 중단되었습니다" : "그룹 대화가 중단되었습니다",
-                                detail: haltReason
+                                detail: haltReason.isEmpty ? UserFacingCopy.roomStateLabelKo(room.state) : haltReason
                             )
                             .accessibilityIdentifier("room-halt-reason-banner")
 
@@ -478,8 +479,7 @@ public struct RoomDetailView: View {
                                         .frame(maxWidth: .infinity)
                                 }
                                 .buttonStyle(AchromaticPrimaryButtonStyle())
-                                .allowsHitTesting(!state.isSending)
-                                .opacity(state.isSending ? 0.55 : 1)
+                                .disabled(state.isSending || state.isLoading)
                                 .accessibilityIdentifier("room-resume-button")
                             }
                         }
@@ -1022,8 +1022,7 @@ public struct RoomDetailView: View {
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(AchromaticPrimaryButtonStyle())
-                        .allowsHitTesting(!store.state.isSending)
-                        .opacity(store.state.isSending ? 0.55 : 1)
+                        .disabled(store.state.isSending || store.state.isLoading)
                         .accessibilityIdentifier("room-owner-card-resume-\(card.cardId)")
                     } else {
                         Text(room.isEstopped ? "전체 정지가 해제된 뒤 다시 실행할 수 있습니다." : "현재 상태에서는 다시 실행할 수 없습니다.")
@@ -1243,10 +1242,11 @@ public struct RoomDetailView: View {
         let suggestionList = activeQuery.map {
             RoomMentionParser.matchingCandidates(for: $0, candidates: candidates)
         } ?? candidates
-        let canCompose = canMutate && (room?.canSendMessage ?? true)
+        let canCompose = canMutate && (room?.canSendMessage == true || room?.canResume == true)
         let hasPendingAskOwner = room?.pendingAskOwnerCard(at: Date()) != nil
         let isRoomRunning = room?.isActive == true
         let canSendNow = canCompose
+            && room?.canSendMessage == true
             && !store.state.isSending
             && (!store.state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.state.attachments.isEmpty)
 
@@ -1335,6 +1335,7 @@ public struct RoomDetailView: View {
                 sendButtonIdentifier: "room-composer-send",
                 voiceButtonIdentifier: "room-composer-voice-mic",
                 onSubmit: {
+                    guard canSendNow else { return }
                     store.send(.sendMessage(now: Date()))
                     composerFocused = false
                 }

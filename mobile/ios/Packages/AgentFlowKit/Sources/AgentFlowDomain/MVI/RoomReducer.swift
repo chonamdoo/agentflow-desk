@@ -141,7 +141,7 @@ public enum RoomDetailIntent: Sendable, Equatable {
     case sendMessage(now: Date)
     case resumeRoom(prompt: String?, now: Date)
     case messageSent(RoomSummary, roomId: String? = nil)
-    case sendFailed(String, roomId: String? = nil)
+    case sendFailed(String, roomId: String? = nil, code: String? = nil)
     case stopRoom
     case stopBot(botId: String)
     case roomStopped(RoomSummary, roomId: String? = nil)
@@ -463,94 +463,46 @@ public struct RoomDetailReducer: MviReducer {
             next.deepDrill.toggle()
             return ReduceResult(state: next)
 
-        case .sendMessage(let now):
-            guard let roomId = next.roomId, !next.isSending, !next.sendingRoomIds.contains(roomId) else {
+        case .sendMessage(let now), .resumeRoom(_, let now):
+            guard let roomId = next.roomId, let room = next.room, room.id == roomId,
+                  !next.isSending, !next.sendingRoomIds.contains(roomId) else {
                 return ReduceResult(state: next)
             }
-            if let room = next.room, !room.canSendMessage {
-                next.errorMessage = "보관되었거나 정지된 그룹 대화에는 메시지를 보낼 수 없습니다."
-                return ReduceResult(state: next)
+            let resume: Bool
+            let explicitPrompt: String
+            if case .resumeRoom(let prompt, _) = intent {
+                guard room.canResume, !next.isLoading else { return ReduceResult(state: next) }
+                resume = true
+                explicitPrompt = prompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            } else {
+                guard room.canSendMessage else { return ReduceResult(state: next) }
+                resume = false
+                explicitPrompt = ""
             }
-            let rawComposerText = next.composerText
-            let trimmed = rawComposerText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let pendingAttachments = next.attachments
-            guard !trimmed.isEmpty || !pendingAttachments.isEmpty else { return ReduceResult(state: next) }
-            if let room = next.room {
+            let useDraft = explicitPrompt.isEmpty
+            let text = useDraft ? next.composerText.trimmingCharacters(in: .whitespacesAndNewlines) : explicitPrompt
+            let attachments = useDraft ? next.attachments : []
+            guard resume || !text.isEmpty || !attachments.isEmpty else { return ReduceResult(state: next) }
+            if useDraft {
                 next.replyTarget = Self.reconcileReplyTarget(next.replyTarget, against: room)
-            }
-            let turnSeq = next.room?.turnSeq
-            let activeSendMode: RoomSendMode? = (next.room?.isActive == true) ? next.selectedSendMode : nil
-            let activeReplyTarget: RoomReplyTarget? = (next.replyTarget == .auto) ? nil : next.replyTarget
-            next.inFlightSendDraftsByRoomId[roomId] = RoomComposerDraft(
-                composerText: rawComposerText,
-                replyTarget: next.replyTarget,
-                attachments: pendingAttachments
-            )
-            next.sendingRoomIds.insert(roomId)
-            next.composerText = ""
-            next.attachments = []
-            Self.syncDraft(
-                for: roomId,
-                text: "",
-                replyTarget: next.replyTarget,
-                attachments: [],
-                in: &next.draftsByRoomId
-            )
-            next.isSending = true
-            next.sendingAttachmentCount = pendingAttachments.count
-            next.errorMessage = nil
-            next.progressStartedAt = now
-            next.lastProgressAt = now
-            return ReduceResult(
-                state: next,
-                effects: [
-                    .postMessage(
-                        roomId: roomId,
-                        content: trimmed,
-                        turnSeq: turnSeq,
-                        targetBotId: nil,
-                        attachments: pendingAttachments,
-                        sendMode: activeSendMode,
-                        resume: false,
-                        deepDrill: next.deepDrill ? true : nil,
-                        replyTarget: activeReplyTarget
-                    )
-                ]
-            )
-
-        case .resumeRoom(let prompt, let now):
-            guard let roomId = next.roomId, !next.isSending, !next.sendingRoomIds.contains(roomId) else {
-                return ReduceResult(state: next)
-            }
-            if let room = next.room, !room.canResume {
-                next.errorMessage = "현재 상태에서는 그룹 대화를 재개할 수 없습니다."
-                return ReduceResult(state: next)
-            }
-            let cleanPrompt = prompt?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let hasExplicitPrompt = cleanPrompt?.isEmpty == false
-            let rawComposerText = next.composerText
-            let composerPrompt = rawComposerText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let consumedComposer = !hasExplicitPrompt && !composerPrompt.isEmpty
-            let effectivePrompt = (hasExplicitPrompt ? cleanPrompt! : nil)
-                ?? (composerPrompt.isEmpty ? "계속 진행해 주세요." : composerPrompt)
-            if consumedComposer {
                 next.inFlightSendDraftsByRoomId[roomId] = RoomComposerDraft(
-                    composerText: rawComposerText,
+                    composerText: next.composerText,
                     replyTarget: next.replyTarget,
-                    attachments: []
+                    attachments: attachments
                 )
                 next.composerText = ""
+                next.attachments = []
                 Self.syncDraft(
                     for: roomId,
                     text: "",
                     replyTarget: next.replyTarget,
-                    attachments: next.attachments,
+                    attachments: [],
                     in: &next.draftsByRoomId
                 )
             }
             next.sendingRoomIds.insert(roomId)
             next.isSending = true
-            next.sendingAttachmentCount = 0
+            next.sendingAttachmentCount = attachments.count
             next.errorMessage = nil
             next.progressStartedAt = now
             next.lastProgressAt = now
@@ -559,12 +511,14 @@ public struct RoomDetailReducer: MviReducer {
                 effects: [
                     .postMessage(
                         roomId: roomId,
-                        content: effectivePrompt,
-                        turnSeq: nil,
+                        content: resume && text.isEmpty ? "계속 진행해 주세요." : text,
+                        turnSeq: room.turnSeq,
                         targetBotId: nil,
-                        attachments: [],
-                        sendMode: nil,
-                        resume: true
+                        attachments: attachments,
+                        sendMode: room.isActive ? next.selectedSendMode : nil,
+                        resume: resume,
+                        deepDrill: useDraft && next.deepDrill ? true : nil,
+                        replyTarget: useDraft && next.replyTarget != .auto ? next.replyTarget : nil
                     )
                 ]
             )
@@ -606,7 +560,7 @@ public struct RoomDetailReducer: MviReducer {
             }
             return ReduceResult(state: next)
 
-        case .sendFailed(let message, let explicitRoomId):
+        case .sendFailed(let message, let explicitRoomId, let code):
             let targetRoomId = explicitRoomId ?? next.roomId
             if let targetRoomId {
                 next.sendingRoomIds.remove(targetRoomId)
@@ -642,6 +596,10 @@ public struct RoomDetailReducer: MviReducer {
             next.sendingAttachmentCount = 0
             next.awaitingReplySince = nil
             next.errorMessage = message
+            if let targetRoomId, code == "room_not_active" || code == "turn_seq_conflict" {
+                next.isLoading = true
+                return ReduceResult(state: next, effects: [.fetchRoom(roomId: targetRoomId)])
+            }
             return ReduceResult(state: next)
 
         case .stopRoom:
@@ -904,6 +862,10 @@ public struct RoomDetailReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             applyRealtimeEvent(event, receivedAt: receivedAt, to: &next)
+            if case .roomHalted = event {
+                next.isLoading = true
+                return ReduceResult(state: next, effects: [.fetchRoom(roomId: currentRoomId)])
+            }
             return ReduceResult(state: next)
 
         case .awaitingReplyTimedOut(let since):

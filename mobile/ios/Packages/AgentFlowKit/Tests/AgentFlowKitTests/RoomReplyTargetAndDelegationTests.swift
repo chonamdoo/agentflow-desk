@@ -1050,14 +1050,56 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
             id: "room-a",
             name: "룸 A",
             mode: "coordinator",
-            state: "HALTED",
+            state: "HALTED_LOOP",
             memberCount: 2,
             maxHops: 6,
             members: ["bot-a", "bot-b"]
         )
-        var haltedState = RoomDetailState(roomId: "room-a", room: haltedRoom, composerText: "미전송 초안")
-        haltedState = reducer.reduce(state: haltedState, intent: .resumeRoom(prompt: "명시 재개 지시", now: now)).state
-        XCTAssertEqual(haltedState.composerText, "미전송 초안")
+        let haltedState = RoomDetailState(roomId: "room-a", room: haltedRoom, composerText: "미전송 초안", attachments: [attachment], replyTarget: .all)
+        let explicit = reducer.reduce(state: haltedState, intent: .resumeRoom(prompt: "명시 재개 지시", now: now))
+        XCTAssertEqual(explicit.effects, [
+            .postMessage(roomId: "room-a", content: "명시 재개 지시", turnSeq: 0, targetBotId: nil, attachments: [], sendMode: nil, resume: true)
+        ])
+        XCTAssertEqual(explicit.state.composerText, "미전송 초안")
+        XCTAssertEqual(explicit.state.attachments, [attachment])
+    }
+
+    func testHaltedDraftRequiresVersionedResumeAndSurvivesAnotherDeviceWinning() {
+        let reducer = RoomDetailReducer()
+        let now = Date(timeIntervalSince1970: 1_796_217_000)
+        let attachment = ChatAttachmentDraft(id: "a", name: "file.txt", mimeType: "text/plain", dataBase64: "YQ==", sizeBytes: 1)
+        let target = RoomReplyTarget.bot(botId: "b", displayName: "두 번째")
+        let resume = RoomDetailIntent.resumeRoom(prompt: nil, now: now)
+        for status in ["HALTED_BUDGET", "HALTED_LOOP", "ESTOPPED", "ARCHIVED", "CLOSED", "PAUSED", "STOPPED", "HALTED"] {
+            let room = RoomSummary(id: "r", name: "방", mode: "coordinator", state: status, memberCount: 2, maxHops: 6, turnSeq: 7, members: ["a", "b"])
+            let draft = RoomDetailState(roomId: "r", room: room, composerText: " 확인 ", attachments: [attachment], replyTarget: target)
+            let blocked = reducer.reduce(state: draft, intent: .sendMessage(now: now))
+            XCTAssertEqual(blocked.state, draft)
+            XCTAssertTrue(blocked.effects.isEmpty)
+            let first = reducer.reduce(state: draft, intent: resume)
+            guard status == "HALTED_BUDGET" || status == "HALTED_LOOP" else {
+                XCTAssertEqual(first.state, draft)
+                XCTAssertTrue(first.effects.isEmpty)
+                continue
+            }
+            XCTAssertEqual(first.effects, [
+                .postMessage(roomId: "r", content: "확인", turnSeq: 7, targetBotId: nil, attachments: [attachment], sendMode: nil, resume: true, replyTarget: target)
+            ])
+            XCTAssertTrue(reducer.reduce(state: first.state, intent: resume).effects.isEmpty)
+            let failed = reducer.reduce(state: first.state, intent: .sendFailed("다른 기기에서 재개했습니다.", roomId: "r", code: "turn_seq_conflict"))
+            XCTAssertEqual(failed.effects, [.fetchRoom(roomId: "r")])
+            XCTAssertEqual(failed.state.composerText, draft.composerText)
+            XCTAssertEqual(failed.state.attachments, draft.attachments)
+            XCTAssertEqual(failed.state.replyTarget, target)
+            XCTAssertTrue(reducer.reduce(state: failed.state, intent: resume).effects.isEmpty)
+            let active = room.applying(RoomSummaryPatch(roomId: "r", state: "TURN_ACTIVE", turnSeq: 8))
+            let refreshed = reducer.reduce(state: failed.state, intent: .loaded(active))
+            XCTAssertTrue(reducer.reduce(state: refreshed.state, intent: resume).effects.isEmpty)
+            let event = DeskRoomEvent.roomHalted(roomId: "r", state: status, chainId: nil, reason: nil)
+            let halt = reducer.reduce(state: refreshed.state, intent: .realtimeEvent(event, receivedAt: now))
+            XCTAssertEqual(halt.effects, [.fetchRoom(roomId: "r")])
+            XCTAssertTrue(reducer.reduce(state: halt.state, intent: resume).effects.isEmpty)
+        }
     }
 
     func testActiveMemberReplyTargetValidationAndReplyButtonGuard() {

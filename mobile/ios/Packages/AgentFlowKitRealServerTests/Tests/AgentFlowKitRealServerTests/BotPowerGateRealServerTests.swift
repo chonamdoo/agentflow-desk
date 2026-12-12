@@ -388,6 +388,99 @@ final class BotPowerGateRealServerTests: XCTestCase {
     }
 
     @MainActor
+    func testRoomMissedHaltAndStaleResumePreserveDraftUntilExplicitRetry() async throws {
+        let bin = try XCTUnwrap(ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"])
+        let server = try RealAfDeskServerHandle.start(
+            serverBinPath: bin,
+            migrationsDir: repoRootFromTestFile().appendingPathComponent("server-rs/crates/af-desk-db/migrations")
+        )
+        do {
+            try await verifyRoomResume(baseURL: server.baseURL, token: server.token)
+        } catch {
+            await server.stop()
+            throw error
+        }
+        await server.stop()
+    }
+
+    @MainActor
+    private func verifyRoomResume(baseURL: URL, token: String) async throws {
+        let profiles = RemoteProfileStore(tokenStore: RealServerTokenStore())
+        let profile = RemoteHostProfile(id: "room", label: "Room", baseURL: baseURL, scope: .standard)
+        try await profiles.saveProfile(profile, bearerToken: token)
+        _ = try await profiles.selectProfile(id: profile.id)
+        let repo = LiveAgentFlowRepository(apiClient: AgentFlowAPIClient(), profileStore: profiles, signer: RealServerStubSigner())
+        let id = "room-resume"
+        let reducer = RoomDetailReducer()
+        let now = Date()
+        func post(_ path: String, _ body: sending [String: Any]) async throws {
+            _ = try await Self.postJSON(url: baseURL.appendingPathComponent(path), token: token, body: body)
+        }
+        try await post("/api/setup/complete", [:])
+        for bot in ["writer", "editor"] {
+            try await post("/api/bots", ["botId": bot, "displayName": bot, "role": bot, "kind": "assistant", "autonomyLevel": 1])
+        }
+        try await post("/api/bots/rooms", [
+            "roomId": id, "name": id, "mode": "coordinator", "coordinatorBotId": "writer",
+            "members": ["writer", "editor"], "autoRun": false
+        ])
+        let target = RoomReplyTarget.bot(botId: "editor", displayName: "editor")
+        let room = try await repo.fetchRoomDetail(roomId: id)
+        var state = RoomDetailState(roomId: id, room: room, composerText: "draft", replyTarget: target)
+
+        func submit(_ intent: RoomDetailIntent, expecting conflict: String?) async throws {
+            let send = reducer.reduce(state: state, intent: intent)
+            guard case let .postMessage(roomId, content, seq, bot, attachments, mode, resume, drill, reply) = send.effects.first else {
+                return XCTFail("Missing room submission")
+            }
+            do {
+                let result = try await repo.sendRoomMessage(
+                    roomId: roomId, content: content, turnSeq: seq, targetBotId: bot,
+                    attachments: attachments, sendMode: mode, resume: resume, deepDrill: drill, replyTarget: reply
+                )
+                XCTAssertNil(conflict)
+                state = reducer.reduce(state: send.state, intent: .messageSent(result, roomId: id)).state
+            } catch DomainError.serverRefused(let code, let message) {
+                XCTAssertEqual(code, conflict)
+                let failure = AppStores.roomPostFailure(DomainError.serverRefused(code: code, message: message), roomId: id)
+                let failed = reducer.reduce(state: send.state, intent: failure)
+                XCTAssertEqual(failed.effects, [.fetchRoom(roomId: id)])
+                let updated = try await repo.fetchRoomDetail(roomId: id)
+                state = reducer.reduce(state: failed.state, intent: .loaded(updated)).state
+                XCTAssertEqual(state.composerText, "draft")
+                XCTAssertEqual(state.replyTarget, target)
+            }
+        }
+
+        try await post("/api/bots/rooms/\(id)/halt", ["state": "HALTED_BUDGET"])
+        try await submit(.sendMessage(now: now), expecting: "room_not_active")
+        XCTAssertEqual(state.room?.state, "HALTED_BUDGET")
+        XCTAssertTrue(state.room?.messages.isEmpty == true)
+        let staleSeq = try XCTUnwrap(state.room?.turnSeq)
+        XCTAssertGreaterThan(staleSeq, 0)
+        try await post("/api/bots/rooms/\(id)/messages", [
+            "content": "winner", "turnSeq": staleSeq, "resume": true, "replyTarget": ["mode": "bot", "botId": "writer"]
+        ])
+        try await waitUntil(description: "budget resume completed") {
+            try await repo.fetchRoomDetail(roomId: id).isCompleted
+        }
+        try await post("/api/bots/rooms/\(id)/halt", ["state": "HALTED_LOOP"])
+        let resume = RoomDetailIntent.resumeRoom(prompt: nil, now: now)
+        try await submit(resume, expecting: "turn_seq_conflict")
+        XCTAssertEqual(state.room?.state, "HALTED_LOOP")
+        XCTAssertGreaterThan(try XCTUnwrap(state.room?.turnSeq), staleSeq)
+        XCTAssertEqual(state.room?.messages.map(\.content), ["winner", "SEED_COMPLETED"])
+        try await submit(resume, expecting: nil)
+        try await waitUntil(description: "loop resume completed") {
+            try await repo.fetchRoomDetail(roomId: id).isCompleted
+        }
+        let saved = try await repo.fetchRoomDetail(roomId: id)
+        XCTAssertEqual(saved.messages.map(\.content), ["winner", "SEED_COMPLETED", "draft", "SEED_COMPLETED"])
+        XCTAssertEqual(saved.messages.compactMap(\.senderBotId), ["writer", "editor"])
+        XCTAssertTrue(state.composerText.isEmpty)
+    }
+
+    @MainActor
     func testReal410ServerWsRetractionTriggersProductionFetchAndPrunesOnlyPendingPair() async throws {
         guard let rawServerBin = ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
