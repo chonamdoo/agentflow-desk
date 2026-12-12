@@ -805,6 +805,106 @@ async fn room_queue_delivers_only_each_messages_own_files() {
 }
 
 #[tokio::test]
+async fn room_queue_holds_removed_recipients_until_explicit_resume_after_rejoin() {
+    for replace in [false, true] {
+        let fixture = Fixture::start().await;
+        fixture.create_two_bots().await;
+        let (status, room) = fixture
+            .request(
+                Method::POST,
+                "/api/rooms",
+                json!({
+                    "roomId":"hold", "memberBotIds":["bot-a","bot-b"]
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{room}");
+        let url = "/api/rooms/hold/messages";
+        let (status, first) = fixture
+            .request(
+                Method::POST,
+                url,
+                json!({
+                    "content":"QUEUE_FILES_GATE first","replyTarget":{"mode":"bot","botId":"bot-a"}
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        tokio::time::timeout(TIMEOUT, async {
+            while !fixture.root.join("queue.ready").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("A started");
+        let (status, waiting) = fixture.request(Method::POST, url, json!({
+            "content":"QUEUE_FILES_GATE private","sendMode":"queue",
+            "replyTarget":{"mode":"bot","botId":"bot-b"},
+            "attachments":[{"name":"wait.txt","mimeType":"text/plain","dataBase64":"c2Vjb25k"}]
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{waiting}");
+        let (method, path, expected) = if replace {
+            (Method::POST, "/api/rooms", StatusCode::CREATED)
+        } else {
+            (Method::PATCH, "/api/rooms/hold", StatusCode::OK)
+        };
+        let (status, changed) = fixture
+            .request(
+                method,
+                path,
+                json!({
+                    "roomId":"hold", "memberBotIds":["bot-a"],"turnSeq":waiting["turnSeq"]
+                }),
+            )
+            .await;
+        assert_eq!(status, expected, "{changed}");
+        fs::write(fixture.root.join("queue.release"), "").unwrap();
+        let room = fixture.wait_for_room_state("hold", "HALTED_LOOP").await;
+        assert_eq!(room["haltReason"], "room_target_unavailable");
+        assert_eq!(room["queuedCount"], 1);
+        assert_eq!(
+            room["queuedMessages"][0]["queueId"],
+            waiting["queueItem"]["queueId"]
+        );
+        assert!(!room["messages"].to_string().contains("private"));
+        assert_eq!(fixture.call_count(), 1);
+        fixture.server.shutdown().await;
+        let fixture = Fixture::start_at(fixture.root).await;
+        let room = fixture.wait_for_room_state("hold", "HALTED_LOOP").await;
+        assert_eq!(room["queuedCount"], 1);
+        let (status, joined) = fixture
+            .request(
+                Method::PATCH,
+                "/api/rooms/hold",
+                json!({
+                    "memberBotIds":["bot-a","bot-b"],"turnSeq":room["turnSeq"]
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{joined}");
+        assert_eq!(fixture.call_count(), 1);
+        let (status, resume) = fixture.request(Method::POST,url,json!({
+            "content":"QUEUE_FILES_GATE resume","resume":true,"replyTarget":{"mode":"bot","botId":"bot-a"}
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{resume}");
+        tokio::time::timeout(TIMEOUT, async {
+            while fixture.call_count() < 3 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("B resumed");
+        let room = fixture.wait_for_room_state("hold", "COMPLETED").await;
+        assert_eq!(room["queuedCount"], 0);
+        assert_eq!(fixture.call_count(), 3);
+        assert!(!fixture.invocation(2, "prompt").contains("private"));
+        assert_eq!(fixture.invocation(3, "provider"), "claude");
+        assert_eq!(fixture.invocation(3, "bytes"), "second\n");
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn room_queue_restores_only_the_waiting_file_after_halt_and_restart() {
     let fixture = Fixture::start().await;
     fixture.create_two_bots().await;

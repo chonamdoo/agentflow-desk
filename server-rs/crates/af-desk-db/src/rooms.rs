@@ -436,6 +436,45 @@ pub(crate) fn load_room_members(conn: &Connection, room_id: &str) -> Result<Vec<
     Ok(rows)
 }
 
+pub(crate) fn active_room_member_on_conn(
+    conn: &Connection,
+    room_id: &str,
+    bot_id: &str,
+) -> Result<Option<Value>, DbError> {
+    if !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM p4_room_members WHERE room_id = ?1 AND bot_id = ?2)",
+        params![room_id, bot_id],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(None);
+    }
+    let bot = match crate::read_bots::get_bot_on_conn(conn, bot_id) {
+        Ok(bot) => bot,
+        Err(DbError::NotFound { .. }) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if bot["botId"] != bot_id
+        || bot["state"] != "active"
+        || !is_room_eligible_bot_fields(
+            bot["slug"].as_str().unwrap_or_default(),
+            bot["kind"].as_str().unwrap_or_default(),
+            bot["role"].as_str().unwrap_or_default(),
+            "active",
+            bot["originTemplateId"].as_str(),
+        )
+    {
+        return Ok(None);
+    }
+    match crate::read_bots::ensure_bot_exec_host_local_ready_on_conn(conn, bot_id) {
+        Ok(_) => Ok(Some(bot)),
+        Err(DbError::InvalidInput {
+            code: "host_unavailable",
+            ..
+        }) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 fn canonical_sender_role(origin_class: &str) -> &str {
     match origin_class {
         "owner" => "user",
@@ -1286,7 +1325,7 @@ fn halt_room_budget_tx(
     Ok(())
 }
 
-fn halt_room_loop_tx(
+pub(crate) fn halt_room_loop_tx(
     tx: &Connection,
     room: &RoomRow,
     chain_id: &str,
@@ -2513,6 +2552,14 @@ impl DeskDb {
                 }
             }
         })
+    }
+
+    pub fn active_p4_room_member(
+        &self,
+        room_id: &str,
+        bot_id: &str,
+    ) -> Result<Option<Value>, DbError> {
+        self.with_conn(|conn| active_room_member_on_conn(conn, room_id, bot_id))
     }
 
     /// Updates the room's active speaking bot and broadcasts a `room.updated` event.

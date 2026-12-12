@@ -267,7 +267,33 @@ impl DeskDb {
                 if items.is_empty() {
                     return Ok(None);
                 }
-                let next_item = items.remove(0);
+                let mut next_item = items.remove(0);
+                let chain_id = open_fresh_chain_tx(tx, &mut room, now)?;
+                let target = &next_item["replyTarget"];
+                let explicit = match target["mode"].as_str().map(str::trim) {
+                    Some(mode) if mode.eq_ignore_ascii_case("bot") => {
+                        Some(target["botId"].as_str().unwrap_or_default().trim())
+                    }
+                    Some(mode) if mode.eq_ignore_ascii_case("all") => None,
+                    _ if target.is_null() => next_item["targetBotId"].as_str(),
+                    _ => Some(""),
+                };
+                if let Some(id) = explicit {
+                    if crate::rooms::active_room_member_on_conn(tx, room_id, id)?.is_none() {
+                        crate::rooms::halt_room_loop_tx(
+                            tx,
+                            &room,
+                            &chain_id,
+                            "room_target_unavailable",
+                            Some(id),
+                            now,
+                        )?;
+                        return Ok(None);
+                    }
+                    next_item["replyTarget"] = json!({"mode":"bot", "botId":id});
+                } else if !target.is_null() {
+                    next_item["replyTarget"] = json!({"mode":"all"});
+                }
                 save_room_queue_tx(tx, room_id, &items)?;
                 let content = next_item
                     .get("content")
@@ -282,7 +308,6 @@ impl DeskDb {
                     .map(ToString::to_string);
                 let reply_target = next_item.get("replyTarget").cloned();
                 let members = load_room_members(tx, room_id)?;
-                let chain_id = open_fresh_chain_tx(tx, &mut room, now)?;
                 let next_turn_seq = room.turn_seq + 1;
                 let msg_meta = RoomMessageMeta {
                     turn_seq: Some(next_turn_seq),

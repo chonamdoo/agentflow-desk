@@ -1995,6 +1995,33 @@ async fn run_room_cli_pass(
             });
         }
     };
+    let room_id = params.snapshot.room_id.clone();
+    let bot_id = params.bot_id.to_string();
+    let current = run_db(&params.runtime.db, move |db| {
+        db.active_p4_room_member(&room_id, &bot_id)
+    })
+    .await;
+    if !matches!(current, Ok(Some(ref bot))
+        if (params.write_mode == BotWriteMode::ReadOnly || BotWriteMode::from_bot(bot) == params.write_mode)
+        && (params.tool_profile == ToolProfile::NoTools || tool_profile_for_bot(bot) == params.tool_profile))
+    {
+        if let Some(mcp_session) = readonly_mcp_session {
+            mcp_session.server.close();
+        }
+        halt_room_with_guard(
+            params.runtime,
+            &params.snapshot.room_id,
+            json!({
+                "reason":"room_target_unavailable",
+                "expectedChainId":params.snapshot.active_chain_id,
+            }),
+        )
+        .await;
+        return TurnExecutionResult::Stopped {
+            trigger: StopTrigger::RoomInactive,
+            unsettled_tokens: 0,
+        };
+    }
     let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
     let mut acp_cancel_tx = Some(acp_cancel_tx);
     let pass_outcome = {
@@ -3159,7 +3186,7 @@ async fn execute_room_chain(
     let mut loaded_message_id: Option<String> = None;
     let mut attachments = Vec::new();
 
-    let (active_members, active_bots, bots_by_id) =
+    let (mut active_members, mut active_bots, mut bots_by_id) =
         load_active_member_bots(runtime, &initial_snapshot.members).await;
     if active_members.is_empty() {
         return;
@@ -4091,15 +4118,26 @@ async fn execute_room_chain(
                                 .and_then(Value::as_str)
                                 .unwrap_or("Continue the discussion.")
                                 .to_string();
-                            let q_target = queued_item
-                                .get("targetBotId")
-                                .and_then(Value::as_str)
-                                .map(ToString::to_string);
+                            let members: Vec<_> = reopened["room"]["members"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect();
+                            (active_members, active_bots, bots_by_id) =
+                                load_active_member_bots(runtime, &members).await;
                             let q_rt = parse_persisted_reply_target(queued_item.get("replyTarget"));
+                            if active_members.is_empty()
+                                || matches!(&q_rt, RoomReplyTarget::Bot(id) if !bots_by_id.contains_key(id))
+                            {
+                                halt_room_with_guard(runtime, &req.room_id, json!({
+                                    "reason":"room_target_unavailable", "expectedChainId":expected_chain_id
+                                })).await;
+                                return;
+                            }
                             match q_rt {
-                                RoomReplyTarget::Bot(target_id)
-                                    if active_members.iter().any(|id| id == &target_id) =>
-                                {
+                                RoomReplyTarget::Bot(target_id) => {
                                     targeted_single = true;
                                     sequential_targets = None;
                                     current_bot_id = target_id;
@@ -4145,19 +4183,16 @@ async fn execute_room_chain(
                                     } else {
                                         targeted_single = false;
                                         sequential_targets = None;
-                                        current_bot_id = q_target
-                                            .filter(|id| active_members.iter().any(|m| m == id))
-                                            .unwrap_or_else(|| {
-                                                if snapshot.mode == "coordinator"
-                                                    && let Some(coord) =
-                                                        snapshot.coordinator_bot_id.as_deref()
-                                                    && active_members.iter().any(|id| id == coord)
-                                                {
-                                                    coord.to_string()
-                                                } else {
-                                                    active_members[0].clone()
-                                                }
-                                            });
+                                        current_bot_id = if reopened["room"]["mode"]
+                                            == "coordinator"
+                                            && let Some(coord) =
+                                                reopened["room"]["coordinatorBotId"].as_str()
+                                            && bots_by_id.contains_key(coord)
+                                        {
+                                            coord.to_string()
+                                        } else {
+                                            active_members[0].clone()
+                                        };
                                         initial_task_prompt = q_content;
                                         effective_max_hops =
                                             usize::try_from(initial_snapshot.max_hops)
@@ -4170,6 +4205,7 @@ async fn execute_room_chain(
                             local_visits.clear();
                             continue;
                         }
+                        sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
                         return;
                     }
                 }
