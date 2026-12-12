@@ -307,6 +307,7 @@ mod tests {
             seed_bot_conversations(&db);
         }
         if kind == "room" {
+            af_desk_db::test_support::seed_room_bots(&db, &["bot-a"]);
             db.create_or_upsert_p4_room(&json!({
                 "roomId": "r1", "name": "r1", "mode": "coordinator",
                 "memberBotIds": ["bot-a"], "starterPrompt": "go"

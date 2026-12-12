@@ -33,6 +33,7 @@ fn open_mem() -> DeskDb {
 fn idempotent_migrations_upgrade_existing_db_and_reopen_cleanly() {
     let path = temp_db_path("migrate-idempotent");
     let db1 = DeskDb::open(&path, Some(&migrations_dir())).expect("first open");
+    af_desk_db::test_support::seed_room_bots(&db1, &["b1"]);
     let room = db1
         .create_or_upsert_p4_room(&json!({
             "roomId": "r-mig",
@@ -470,6 +471,10 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
 #[test]
 fn qa_grouping_mismatch_discard_and_bounded_rooms_work_end_to_end() {
     let db = open_mem();
+    af_desk_db::test_support::seed_room_bots(
+        &db,
+        &["bot-chief", "bot-coder", "bot-qa", "bot-a", "bot-b"],
+    );
 
     let room = db
         .create_or_upsert_p4_room(&json!({

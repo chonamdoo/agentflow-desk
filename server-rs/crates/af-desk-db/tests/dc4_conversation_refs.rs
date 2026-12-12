@@ -16,7 +16,10 @@ const TOMBSTONE: &str = "[삭제된 인용]";
 const SECRET_QUOTE: &str = "배포 전에 롤백 계획을 꼭 확인해 주세요";
 
 fn open_db() -> DeskDb {
-    DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("open db")
+    let db =
+        DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("open db");
+    seed_bot(&db, "bot-a");
+    db
 }
 
 fn new_session(db: &DeskDb) -> String {

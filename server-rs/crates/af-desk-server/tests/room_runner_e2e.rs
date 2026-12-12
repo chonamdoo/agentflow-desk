@@ -919,6 +919,82 @@ async fn room_message_rejection_discards_only_the_failed_upload() {
 }
 
 #[tokio::test]
+async fn room_roster_rejects_phantom_members_and_requires_a_replacement_coordinator() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    for body in [
+        json!({"roomId":"roster","members":["missing"]}),
+        json!({"roomId":"roster","members":["bot-a","missing"],"starterPrompt":"must not run"}),
+        json!({"roomId":"roster","members":["bot-codex"]}),
+    ] {
+        let (st, err) = fixture.request(Method::POST, "/api/rooms", body).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+        assert_eq!(err["error"]["code"], "room_member_not_found");
+        let (st, _) = fixture
+            .request(Method::GET, "/api/rooms/roster", Value::Null)
+            .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+    let (st, created) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms",
+            json!({
+                "roomId":"roster", "members":["bot-a","bot-b"], "coordinatorBotId":"bot-a"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    for (method, path) in [
+        (Method::POST, "/api/rooms"),
+        (Method::PATCH, "/api/rooms/roster"),
+    ] {
+        let (st, error) = fixture
+            .request(
+                method,
+                path,
+                json!({
+                    "roomId":"roster", "members":["bot-b"]
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(error["error"]["code"], "room_coordinator_not_member");
+    }
+    let (_, saved) = fixture
+        .request(Method::GET, "/api/rooms/roster", Value::Null)
+        .await;
+    assert_eq!(saved["members"], created["members"]);
+    assert_eq!(saved["coordinatorBotId"], "bot-a");
+    assert_eq!(saved["turnSeq"], created["turnSeq"]);
+    assert_eq!(fixture.call_count(), 0);
+    let (st, updated) = fixture
+        .request(
+            Method::PATCH,
+            "/api/rooms/roster",
+            json!({
+                "members":["bot-b"], "coordinatorBotId":"bot-b", "turnSeq":saved["turnSeq"]
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{updated}");
+    let (st, sent) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms/roster/messages",
+            json!({"content":"Review."}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    assert_eq!(sent["turnOwner"], "bot-b");
+    let room = fixture.wait_for_room_state("roster", "COMPLETED").await;
+    assert_eq!(room["messages"][1]["senderBotId"], "bot-b");
+    assert_eq!(fixture.call_count(), 1);
+    assert_eq!(fixture.invocation(1, "provider"), "claude");
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn mention_routing_followup_after_completed_and_patch_room() {
     let fixture = Fixture::start().await;
     fixture.create_two_bots().await;

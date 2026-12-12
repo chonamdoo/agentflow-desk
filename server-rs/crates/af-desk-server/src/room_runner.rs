@@ -2674,8 +2674,14 @@ async fn load_active_member_bots(
         let mut active_bots = Vec::new();
         let mut by_id = HashMap::new();
         for id in member_ids {
-            if let Ok(bot) = db.get_bot(&id)
-                && bot["state"].as_str() == Some("active")
+            let bot = db.get_bot(&id)?;
+            if bot["botId"].as_str() != Some(id.as_str()) {
+                return Err(af_desk_db::DbError::InvalidInput {
+                    code: "room_member_not_found",
+                    message: format!("Unresolved room member {id}"),
+                });
+            }
+            if bot["state"].as_str() == Some("active")
                 && db.ensure_bot_exec_host_local_ready(&id).is_ok()
             {
                 active_ids.push(id.clone());
@@ -2709,9 +2715,11 @@ fn pick_initial_bot(
     }
     if snapshot.mode == "coordinator"
         && let Some(coord) = snapshot.coordinator_bot_id.as_deref()
-        && active_members.iter().any(|id| id == coord)
     {
-        return Some(coord.to_string());
+        return active_members
+            .iter()
+            .find(|id| id.as_str() == coord)
+            .cloned();
     }
     if let Some(owner) = snapshot.turn_owner.as_deref()
         && active_members.iter().any(|id| id == owner)
@@ -5682,6 +5690,7 @@ mod tests {
     async fn chain_pass_guard_settle_now_falls_back_when_pass_unsettled() {
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
+        af_desk_db::test_support::seed_room_bots(&db, &["bot-a"]);
         let room = db
             .create_or_upsert_p4_room(&json!({
                 "roomId": "room-guard-settle",
@@ -6466,6 +6475,7 @@ mod tests {
             af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
                 .expect("db"),
         );
+        af_desk_db::test_support::seed_room_bots(&db, &["bot-a"]);
         db.create_or_upsert_p4_room(&json!({
             "roomId": "room-conv",
             "name": "room-conv",

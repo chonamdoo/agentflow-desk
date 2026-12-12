@@ -381,6 +381,20 @@ async fn qa_grouping_discard_and_bounded_rooms_http_e2e() {
     assert_eq!(st, StatusCode::OK);
     let ro_token = exch["sessionToken"].as_str().expect("ro token").to_string();
 
+    for n in 1..=8 {
+        let id = format!("bot-{n}");
+        let (st, bot) = send_json(
+            port,
+            "POST",
+            "/api/bots",
+            Some(&json!({
+                "botId":id, "slug":id, "displayName":id
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{bot}");
+    }
+
     let (st, pipe_room) = send_json(
         port,
         "POST",

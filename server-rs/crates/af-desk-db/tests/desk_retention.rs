@@ -229,6 +229,7 @@ fn events_pruning_enforces_watermarks_and_preserves_session_ack_head() {
 #[test]
 fn history_purge_temp_blob_ttl_estop_and_tier1_ledger_isolation() {
     let (root, _, db) = open_temp_db("purge-ttl");
+    af_desk_db::test_support::seed_room_bots(&db, &["bot-a"]);
 
     let ledger_dir = root.join("agent-flow").join("runs").join("run-1");
     fs::create_dir_all(&ledger_dir).expect("create fake tier1 dir");
@@ -333,6 +334,7 @@ fn history_purge_temp_blob_ttl_estop_and_tier1_ledger_isolation() {
 #[test]
 fn chain_pass_prevents_double_charge_and_tool_blobs_and_paging_work() {
     let (root, _, db) = open_temp_db("chain-pass-paging");
+    af_desk_db::test_support::seed_room_bots(&db, &["bot-a"]);
 
     let created = db
         .create_or_upsert_p4_room(&json!({
