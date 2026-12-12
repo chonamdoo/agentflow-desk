@@ -148,10 +148,44 @@ pub async fn has_blocking_active_room_run(
 
 /// Cancels any currently running multi-bot execution task for `room_id`.
 pub fn cancel_active_room_run(state: &Batch3State, room_id: &str) -> bool {
+    cancel_matching_room_run(state, room_id, None)
+}
+
+pub(crate) fn halt_active_room_run(
+    db: &DeskDb,
+    state: &Batch3State,
+    room_id: &str,
+    body: &Value,
+) -> Result<Value, af_desk_db::DbError> {
+    let run_id = state
+        .active_room_runs
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(room_id)
+        .map(|handle| handle.run_id.clone());
+    let halted = db.halt_p4_room(room_id, body)?;
+    if let Some(id) = run_id {
+        cancel_matching_room_run(state, room_id, Some(&id));
+    }
+    Ok(halted)
+}
+
+fn cancel_matching_room_run(
+    state: &Batch3State,
+    room_id: &str,
+    expected_run_id: Option<&str>,
+) -> bool {
     let mut guard = state
         .active_room_runs
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(expected) = expected_run_id
+        && !guard
+            .get(room_id)
+            .is_some_and(|handle| handle.run_id == expected)
+    {
+        return false;
+    }
     if let Some(handle) = guard.remove(room_id) {
         let _ = handle.cancel_tx.send(());
         return true;
@@ -6238,6 +6272,29 @@ mod tests {
         assert_eq!(unknown_blocked.handoff_brief, None);
         assert_eq!(unknown_blocked.control, None);
         assert!(unknown_blocked.action_proposal.is_none());
+    }
+
+    #[test]
+    fn accepted_stop_cannot_cancel_a_replacement_runner() {
+        let state = Batch3State::default();
+        let (_activity, activity_rx) = tokio::sync::watch::channel(0u64);
+        let (cancel_tx, mut cancelled) = oneshot::channel();
+        state.active_room_runs.lock().unwrap().insert(
+            "room".to_string(),
+            ActiveRoomRunHandle {
+                run_id: "new".to_string(),
+                cancel_tx,
+                activity_rx,
+            },
+        );
+        assert!(!cancel_matching_room_run(&state, "room", Some("old")));
+        assert!(matches!(
+            cancelled.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(cancel_matching_room_run(&state, "room", Some("new")));
+        assert_eq!(cancelled.try_recv(), Ok(()));
+        assert!(!has_active_room_run(&state, "room"));
     }
 
     #[tokio::test]

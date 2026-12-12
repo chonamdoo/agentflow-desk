@@ -1472,6 +1472,21 @@ async fn steer_vs_stop_and_send_per_bot_halt_and_budget_resume_work_end_to_end()
     .await
     .expect("bot-a started delayed turn");
 
+    for (request, code) in [
+        (json!({"turnSeq": 0}), "turn_seq_conflict"),
+        (
+            json!({"expectedChainId": "obsolete"}),
+            "room_chain_superseded",
+        ),
+        (json!({"botId": "bot-a", "turnSeq": 0}), "turn_seq_conflict"),
+    ] {
+        let (st, rejected) = fixture
+            .request(Method::POST, "/api/bots/rooms/room-steer-1/stop", request)
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{rejected}");
+        assert_eq!(rejected["error"]["code"], code);
+    }
+
     let (st, wrong_halt) = fixture
         .request(
             Method::POST,

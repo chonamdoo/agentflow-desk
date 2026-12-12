@@ -46,7 +46,7 @@ use crate::features::af_cli::delegation::{
 };
 use crate::room_runner::{
     RoomReplyTarget, RoomRunRequest, RoomRunnerRuntime, cancel_active_room_run,
-    has_active_room_run, spawn_room_run,
+    halt_active_room_run, has_active_room_run, spawn_room_run,
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch3::Batch3Context;
@@ -2902,21 +2902,13 @@ async fn handle_rooms_route(
             }
         }
         "halt" | "stop" => {
-            let has_target_bot = body
-                .get("botId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
-            if !has_target_bot {
-                cancel_active_room_run(ctx.state, &room_id);
-            }
-            let rid_for_halt = room_id.clone();
-            let res = run_db(ctx.db, move |db| db.halt_p4_room(&rid_for_halt, &body)).await;
+            let state = Arc::clone(ctx.state);
+            let res = run_db(ctx.db, move |db| {
+                halt_active_room_run(db, &state, &room_id, &body)
+            })
+            .await;
             Some(match res {
                 Ok(v) => {
-                    if has_target_bot {
-                        cancel_active_room_run(ctx.state, &room_id);
-                    }
                     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
                 }
