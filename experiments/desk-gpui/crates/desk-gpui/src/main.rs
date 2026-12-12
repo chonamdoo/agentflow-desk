@@ -8415,6 +8415,9 @@ impl DeskApp {
                             pane.session_title = clean_title;
                             pane.session_status = payload.status;
                             pane.session_archived = effective_archived;
+                            if !effective_archived {
+                                pane.archive_project_id = None;
+                            }
                             pane.set_item_thread_ids(payload.item_thread_ids);
                             pane.set_items(session_id.clone(), payload.items);
                             pane.sync_last_user_prompt(payload.last_user_prompt);
@@ -12342,8 +12345,19 @@ impl DeskApp {
                     &self.archived_project_ids,
                 );
                 self.thread_pane.update(cx, |pane, cx| {
-                    if pane.session_archived != effective_archived {
+                    if pane.session_id.as_deref() != Some(active_sid) {
+                        return;
+                    }
+                    if pane.session_archived != effective_archived
+                        || (!effective_archived && pane.is_session_archived())
+                    {
                         pane.session_archived = effective_archived;
+                        if !effective_archived {
+                            pane.archive_project_id = None;
+                            if pane.session_status.eq_ignore_ascii_case("archived") {
+                                pane.session_status = status;
+                            }
+                        }
                         cx.notify();
                     }
                 });

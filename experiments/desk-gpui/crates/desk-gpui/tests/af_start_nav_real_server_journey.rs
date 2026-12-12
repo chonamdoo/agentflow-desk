@@ -1,6 +1,6 @@
 use crate::{factory_incidents_pane, ui_components};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -446,6 +446,24 @@ async fn seed_project_archive(client: &DeskClient) -> String {
     let snapshot = client.get_snapshot().await.unwrap();
     assert!(!snapshot.sessions.iter().any(|s| s.id == first));
     first
+}
+
+fn restore_from_other_client(base_url: &str, token: &str, sid: &str) {
+    let addr = base_url
+        .strip_prefix("http://")
+        .unwrap()
+        .trim_end_matches('/');
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        stream,
+        "POST /api/sessions/{sid}/unarchive HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    )
+    .unwrap();
+    let response = BufReader::new(stream).lines().next().unwrap().unwrap();
+    assert!(response.contains(" 200 "), "{response}");
 }
 
 async fn verify_project_archive(
@@ -1167,6 +1185,13 @@ pub fn run() {
 
                 verify_start_modes(cx, &app_entity, &ui_tx_flow, any_win, &probe, &click_probe, &marker_path).await;
                 verify_project_archive(cx, &app_entity, any_win, &runtime, &client, &oldest_archive).await;
+                restore_from_other_client(&base_url, token, &oldest_archive);
+                wait_for_ui(cx, "remote restore re-enables the displayed conversation", |cx| {
+                    app_entity.read_with(cx, |app, cx| {
+                        let pane = app.thread_pane.read(cx);
+                        pane.session_id.as_ref() == Some(&oldest_archive) && pane.controls_ready()
+                    }).unwrap()
+                }).await;
                 verify_factory_readouts(cx, runtime, client, bounds).await;
                 backend.shutdown();
                 if let Ok(mut guard) = server_guard_exit.lock() {
