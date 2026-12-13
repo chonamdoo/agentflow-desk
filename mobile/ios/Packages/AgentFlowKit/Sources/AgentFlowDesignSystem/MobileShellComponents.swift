@@ -57,7 +57,7 @@ public struct AgentFlowMobileHeader<Leading: View, Trailing: View>: View {
             leading
                 .frame(minWidth: 44, alignment: .leading)
             Spacer(minLength: 0)
-            VStack(spacing: 2) {
+            VStack(spacing: 4) {
                 Text(title)
                     .font(AgentFlowFont.title.weight(.bold))
                     .foregroundStyle(palette.fg)
