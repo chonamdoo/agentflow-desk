@@ -3473,7 +3473,7 @@ html[data-theme="dark"] {
   .request-guide {
     --example-stroke: 1px;
     --example-inset: calc(var(--s4u) + var(--example-stroke));
-    width: min(100%, 740px);
+    width: min(100%, 780px);
     margin: auto;
     text-align: center;
     container-type: inline-size;
@@ -3503,7 +3503,7 @@ html[data-theme="dark"] {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: var(--s3u);
-    margin-top: var(--s7u);
+    margin-top: var(--s8u);
   }
 
   .request-example {

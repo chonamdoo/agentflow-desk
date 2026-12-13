@@ -32,6 +32,7 @@ import {
   offlineActionErrorMessage,
 } from "@/lib/offline-guard";
 import { useProject, useSnapshot, useSnapshotData } from "@/lib/queries";
+import { useViewport } from "@/lib/viewport";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import {
   formatHomeProjectRequestError,
@@ -377,6 +378,7 @@ export function RoleChat({
   projectId,
   empty,
   hideHeader = false,
+  hideDesktopHeader = false,
 }: {
   /** Which role chat: the orchestrator or a project's PM. */
   kind: OrchestrationRole;
@@ -384,12 +386,15 @@ export function RoleChat({
   /** Empty-state content; gets the composer draft key suggestions should write to. */
   empty: (draftKey: string) => ReactNode;
   hideHeader?: boolean;
+  hideDesktopHeader?: boolean;
 }) {
   const session = useRoleSession(role, projectId);
   const project = useProject(projectId);
+  const { drawerNav } = useViewport();
   const { t } = useI18n();
   const homeController = useHomeProjectRequestController();
   const isHome = role === "orchestrator";
+  const showHeader = !hideHeader && (!hideDesktopHeader || drawerNav);
   if (session) {
     return (
       <ThreadView
@@ -425,7 +430,7 @@ export function RoleChat({
   }
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="role-chat-start">
-      {!hideHeader && (
+      {showHeader && (
         <header className="flex h-12 shrink-0 items-center gap-2.5 border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/70 px-4">
           <MobileNavButton />
           <RoleBadge role={role} />

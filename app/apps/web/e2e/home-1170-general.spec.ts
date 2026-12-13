@@ -92,11 +92,23 @@ test("Home 1280-dark/light-general canonical geometry, draft protection, and tou
       await expect(textarea).toHaveAttribute("placeholder", "홈 에이전트에게 요청하세요");
 
       const domCheck = await page.evaluate(() => {
+        const rectOf = (el: Element | null) => {
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return {
+            x: Math.round(r.x),
+            y: Math.round(r.y),
+            w: Math.round(r.width),
+            h: Math.round(r.height),
+          };
+        };
         const guide = document.querySelector(".request-guide");
         const grid = document.querySelector(".request-grid");
         const cards = [...document.querySelectorAll(".request-example")];
         const logo = document.querySelector(".request-heading > span");
         const icon = document.querySelector(".request-example > span:first-child");
+        const composer = document.querySelector('[data-testid="role-chat-start"] fieldset');
+        const startHeaders = document.querySelectorAll('[data-testid="role-chat-start"] > header');
         const rootCs = getComputedStyle(document.documentElement);
         const bodyCs = getComputedStyle(document.body);
         const gridCs = grid ? getComputedStyle(grid) : null;
@@ -105,7 +117,11 @@ test("Home 1280-dark/light-general canonical geometry, draft protection, and tou
           bodyBg: bodyCs.backgroundColor,
           bodyColor: bodyCs.color,
           paperToken: rootCs.getPropertyValue("--paper").trim(),
+          startHeaderCount: startHeaders.length,
+          guideRect: rectOf(guide),
           guideWidth: guide ? Math.round(guide.getBoundingClientRect().width) : 0,
+          gridRect: rectOf(grid),
+          composerRect: rectOf(composer),
           logoSize: logo
             ? [
                 Math.round(logo.getBoundingClientRect().width),
@@ -128,6 +144,16 @@ test("Home 1280-dark/light-general canonical geometry, draft protection, and tou
               h: Math.round(r.height),
             };
           }),
+          canonicalReference: {
+            grid: { x: 365, y: 297, w: 780, h: 130 },
+            cardWidth: 252,
+            composer: { x: 365, y: 583, w: 780, h: 163 },
+            residualDeltaNotes: [
+              "sidebar lists 1 demo-repo project vs canonical 24 projects",
+              "composer dock width (828px/780px) is owned by #1089 .message-dock",
+              "initial #draft focus and home warning card vertical offset are tracked separately",
+            ],
+          },
         };
       });
 
@@ -136,11 +162,17 @@ test("Home 1280-dark/light-general canonical geometry, draft protection, and tou
       } else {
         expect(domCheck.htmlClass).not.toContain("dark");
       }
-      expect(domCheck.guideWidth).toBeLessThanOrEqual(740);
+      expect(domCheck.startHeaderCount).toBe(0);
+      expect(domCheck.guideWidth).toBe(780);
       expect(domCheck.logoSize).toEqual([44, 44]);
       expect(domCheck.iconSize).toEqual([34, 34]);
       expect(domCheck.gridGap).toBe("12px");
       expect(domCheck.cardRects).toHaveLength(3);
+      expect(domCheck.cardRects.map((c) => c.w)).toEqual([252, 252, 252]);
+      expect(domCheck.cardRects[0]?.x).toBe(domCheck.guideRect?.x);
+      expect((domCheck.cardRects[2]?.x ?? 0) + (domCheck.cardRects[2]?.w ?? 0)).toBe(
+        (domCheck.guideRect?.x ?? 0) + 780,
+      );
       expect(domCheck.cardRects[0]?.y).toBe(domCheck.cardRects[1]?.y);
       expect(domCheck.cardRects[1]?.y).toBe(domCheck.cardRects[2]?.y);
 

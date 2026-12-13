@@ -5,7 +5,6 @@ import {
   Clock,
   Compass,
   FolderPlus,
-  Lock,
   RotateCcw,
   ShieldCheck,
   Sparkles,
@@ -15,7 +14,6 @@ import { RoleChat } from "@/components/orchestration/role-chat";
 import { RequestExample, RequestHeading } from "@/components/request-example";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Button } from "@/components/ui/button";
-import { Kbd } from "@/components/ui/design-system";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import {
   applySuggestionDraftText,
@@ -25,7 +23,6 @@ import {
   sameAttachmentIds,
 } from "@/lib/new-session-starters";
 import { useSnapshot } from "@/lib/queries";
-import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import { useUiStore } from "@/stores/ui";
 
@@ -286,23 +283,9 @@ function OrchestratorEmpty({ draftKey }: { draftKey: string }) {
             )}
           </>
         )}
-        <div className="mt-4 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-xs text-[var(--fg3)]">
-          <span
-            data-testid="orchestrator-readonly-badge"
-            className="inline-flex items-center gap-1.5"
-          >
-            <Lock className="size-3" />
-            <span>{t("home.readonlyBadge")}</span>
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <Kbd>{formatCombo(shortcut("palette").combo)}</Kbd>
-            <span>{t("home.kbdPalette")}</span>
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <Kbd>/</Kbd>
-            <span>{t("home.kbdSkills")}</span>
-          </span>
-        </div>
+        <span data-testid="orchestrator-readonly-badge" className="sr-only">
+          {t("home.readonlyBadge")}
+        </span>
       </div>
     </div>
   );
@@ -313,6 +296,7 @@ export function HomePage() {
     <RoleChat
       kind="orchestrator"
       projectId={null}
+      hideDesktopHeader
       empty={(draftKey) => <OrchestratorEmpty draftKey={draftKey} />}
     />
   );
