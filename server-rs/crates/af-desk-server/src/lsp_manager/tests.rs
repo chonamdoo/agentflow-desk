@@ -14,7 +14,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::install::{
-    ApprovalOrigin, BinaryOrigin, InstallApprovalRequest, InstallArtifactSource,
+    ApprovalOrigin, BinaryOrigin, InstallApprovalRequest, InstallArtifactSource, InstallBinding,
     InstallLifecycleState, InstallPreviewInput, InstallSourceSpec, LspLanguage,
     StrictOfflineRejectSource, discover_installed_binary, verify_managed_binary_integrity,
     write_bytes_cancellable,
@@ -161,6 +161,14 @@ while True:
         uri = (params.get("textDocument") or {}).get("uri", "")
         pos = params.get("position") or {}
         ver, text = docs.get(uri, (1, ""))
+        if "HUGE_HEADER_DOS" in text:
+            sys.stdout.buffer.write(b"X-Oversized: " + (b"A" * 16384) + b"\r\n\r\n")
+            sys.stdout.buffer.flush()
+            time.sleep(0.5)
+            continue
+        if "WEDGE_STDIN" in text:
+            time.sleep(30.0)
+            continue
         if "SLOW_600" in text:
             time.sleep(0.60)
         if "SLOW_300" in text:
@@ -175,6 +183,14 @@ while True:
                 "params": {"edit": {}},
             })
             _ = read_msg()
+            send({
+                "jsonrpc": "2.0",
+                "id": 9500 + request_count,
+                "method": "client/registerCapability",
+                "params": {"registrations": []},
+            })
+            reg_reply = read_msg()
+            assert reg_reply and (reg_reply.get("error") or {}).get("code") == -32601
         line = int(pos.get("line", 0))
         ch = int(pos.get("character", 0))
         send({
@@ -416,12 +432,17 @@ fn config_with_fake_rust(wrapper: PathBuf) -> LspManagerConfig {
     }
 }
 
+fn owner_binding(manager: &LspManager) -> InstallBinding {
+    manager.install_binding_for("desktop_owner:local-human")
+}
+
 #[test]
 fn class_b_constants_and_position_encoding_conversions() {
     assert!(!UNSHIP_TRIGGER.trim().is_empty());
     assert!(parse_off_flag(Some("1")));
     assert!(!parse_off_flag(Some("0")));
     assert!(!parse_off_flag(None));
+    assert!(!EnforcementGrade::detect().supports_hard_memory_cap());
 
     let line = "let 가🦀x = 1;";
     let x_utf8_col = line.find('x').unwrap() as u32;
@@ -449,6 +470,7 @@ async fn singleflight_concurrent_same_key_spawns_once() {
     let (_tx, rx) = watch::channel(false);
     let manager = LspManager::start_with_options(
         data_dir,
+        "test-host".to_string(),
         config_with_fake_rust(wrapper),
         Arc::new(SystemRssSampler),
         Arc::new(StrictOfflineRejectSource),
@@ -515,6 +537,7 @@ async fn worktree_and_buffer_isolation_never_shared() {
     let (_tx, rx) = watch::channel(false);
     let manager = LspManager::start_with_options(
         data_dir,
+        "test-host".to_string(),
         config_with_fake_rust(wrapper),
         Arc::new(SystemRssSampler),
         Arc::new(StrictOfflineRejectSource),
@@ -588,7 +611,7 @@ async fn worktree_and_buffer_isolation_never_shared() {
 }
 
 #[tokio::test]
-async fn readonly_bridge_utf16_server_edit_block_and_path_guards() {
+async fn readonly_bridge_utf16_buffer_normalization_server_reject_and_path_guards() {
     let tmp = TempTestDir::new("bridge-guards");
     let data_dir = tmp.path().join("data");
     fs::create_dir_all(&data_dir).unwrap();
@@ -597,10 +620,7 @@ async fn readonly_bridge_utf16_server_edit_block_and_path_guards() {
     let wt = tmp.create_worktree(
         "wt-a",
         &[
-            (
-                "src/lib.rs",
-                "let 가🦀target = 1; TRY_SERVER_EDIT PULL_DIAG\n",
-            ),
+            ("src/lib.rs", "short\n"),
             (".git/config", "[core]\n"),
             (".agent-flow/state.json", "{}\n"),
             (".env", "SECRET=1\n"),
@@ -614,6 +634,7 @@ async fn readonly_bridge_utf16_server_edit_block_and_path_guards() {
     let (_tx, rx) = watch::channel(false);
     let manager = LspManager::start_with_options(
         data_dir,
+        "test-host".to_string(),
         config_with_fake_rust(wrapper),
         Arc::new(SystemRssSampler),
         Arc::new(StrictOfflineRejectSource),
@@ -621,8 +642,9 @@ async fn readonly_bridge_utf16_server_edit_block_and_path_guards() {
         None,
     );
 
-    let line = "let 가🦀target = 1; TRY_SERVER_EDIT PULL_DIAG";
-    let target_utf8_col = line.find("target").unwrap() as u32;
+    let unsaved_buf = "fn disk_differs() {}\nlet 가🦀target = 1; TRY_SERVER_EDIT PULL_DIAG\n";
+    let line1 = "let 가🦀target = 1; TRY_SERVER_EDIT PULL_DIAG";
+    let target_utf8_col = line1.find("target").unwrap() as u32;
     let def = manager
         .query(LspReadRequest {
             language: LspLanguage::Rust,
@@ -630,17 +652,18 @@ async fn readonly_bridge_utf16_server_edit_block_and_path_guards() {
             operation: ReadQueryKind::Definition,
             raw_method: None,
             path: Some("src/lib.rs".to_string()),
-            line: Some(0),
+            line: Some(1),
             character: Some(target_utf8_col),
             include_declaration: None,
             query: None,
-            buffer_text: None,
+            buffer_text: Some(unsaved_buf.to_string()),
             timeout_ms: Some(5_000),
         })
         .await
-        .expect("definition succeeds");
+        .expect("definition against unsaved unicode buffer succeeds");
     assert_eq!(def.position_encoding, PositionEncoding::Utf16);
     assert_eq!(def.locations.len(), 1);
+    assert_eq!(def.locations[0].range.start_line, 1);
     assert_eq!(def.locations[0].range.start_character, target_utf8_col);
     assert_eq!(def.locations[0].range.encoding, "utf-8");
 
@@ -651,16 +674,17 @@ async fn readonly_bridge_utf16_server_edit_block_and_path_guards() {
             operation: ReadQueryKind::References,
             raw_method: None,
             path: Some("src/lib.rs".to_string()),
-            line: Some(0),
+            line: Some(1),
             character: Some(target_utf8_col),
             include_declaration: Some(true),
             query: None,
-            buffer_text: None,
+            buffer_text: Some(unsaved_buf.to_string()),
             timeout_ms: Some(5_000),
         })
         .await
         .expect("references succeed");
     assert_eq!(refs.locations.len(), 1);
+    assert_eq!(refs.locations[0].range.start_character, target_utf8_col);
 
     let diag = manager
         .query(LspReadRequest {
@@ -673,7 +697,7 @@ async fn readonly_bridge_utf16_server_edit_block_and_path_guards() {
             character: None,
             include_declaration: None,
             query: None,
-            buffer_text: None,
+            buffer_text: Some(unsaved_buf.to_string()),
             timeout_ms: Some(5_000),
         })
         .await
@@ -683,12 +707,13 @@ async fn readonly_bridge_utf16_server_edit_block_and_path_guards() {
     assert!(diag.diagnostics_generation.unwrap_or(0) >= 1);
 
     let status = manager.status().await;
-    assert!(status.blocked_server_edits >= 1);
+    assert!(status.blocked_server_edits >= 2);
 
     for bad_method in [
         "workspace/applyEdit",
         "textDocument/rename",
         "workspace/executeCommand",
+        "custom/unknownMethod",
     ] {
         let err = manager
             .query(LspReadRequest {
@@ -705,7 +730,7 @@ async fn readonly_bridge_utf16_server_edit_block_and_path_guards() {
                 timeout_ms: Some(5_000),
             })
             .await
-            .expect_err("write method must be rejected");
+            .expect_err("non-allowlisted method must be rejected");
         assert_eq!(err.status, StatusCode::FORBIDDEN);
         assert_eq!(err.code, "lsp_write_forbidden");
     }
@@ -755,6 +780,7 @@ async fn timeout_cancels_request_and_discards_late_response() {
     let (_tx, rx) = watch::channel(false);
     let manager = LspManager::start_with_options(
         data_dir,
+        "test-host".to_string(),
         config_with_fake_rust(wrapper),
         Arc::new(SystemRssSampler),
         Arc::new(StrictOfflineRejectSource),
@@ -807,6 +833,72 @@ async fn timeout_cancels_request_and_discards_late_response() {
 }
 
 #[tokio::test]
+async fn oversized_header_dos_and_wedged_server_shutdown_do_not_stall() {
+    let tmp = TempTestDir::new("dos-wedge");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let wt_dos = tmp.create_worktree("wt-dos", &[("src/lib.rs", "HUGE_HEADER_DOS\n")]);
+    let wt_wedge = tmp.create_worktree("wt-wedge", &[("src/lib.rs", "WEDGE_STDIN\n")]);
+    let spawn_log = tmp.path().join("spawns.log");
+    let wrapper = tmp.write_fake_lsp_wrapper(&spawn_log, "utf-16");
+
+    let (_tx, rx) = watch::channel(false);
+    let manager = LspManager::start_with_options(
+        data_dir,
+        "test-host".to_string(),
+        config_with_fake_rust(wrapper),
+        Arc::new(SystemRssSampler),
+        Arc::new(StrictOfflineRejectSource),
+        rx,
+        None,
+    );
+
+    let dos_err = manager
+        .query(LspReadRequest {
+            language: LspLanguage::Rust,
+            worktree_root: wt_dos.display().to_string(),
+            operation: ReadQueryKind::Definition,
+            raw_method: None,
+            path: Some("src/lib.rs".to_string()),
+            line: Some(0),
+            character: Some(0),
+            include_declaration: None,
+            query: None,
+            buffer_text: None,
+            timeout_ms: Some(3_000),
+        })
+        .await
+        .expect_err("oversized header must close connection fail-closed");
+    assert_eq!(dos_err.code, "lsp_connection_closed");
+    assert_eq!(manager.status().await.active_instances, 0);
+
+    let wedge_err = manager
+        .query(LspReadRequest {
+            language: LspLanguage::Rust,
+            worktree_root: wt_wedge.display().to_string(),
+            operation: ReadQueryKind::Definition,
+            raw_method: None,
+            path: Some("src/lib.rs".to_string()),
+            line: Some(0),
+            character: Some(0),
+            include_declaration: None,
+            query: None,
+            buffer_text: None,
+            timeout_ms: Some(80),
+        })
+        .await
+        .expect_err("wedged server must time out cleanly");
+    assert_eq!(wedge_err.code, "lsp_request_timeout");
+
+    let stop_start = Instant::now();
+    manager.shutdown().await;
+    assert!(
+        stop_start.elapsed() < Duration::from_secs(4),
+        "shutdown stalled on wedged LSP server"
+    );
+}
+
+#[tokio::test]
 async fn diagnostics_generation_discards_stale_version() {
     let tmp = TempTestDir::new("stale-diag");
     let data_dir = tmp.path().join("data");
@@ -818,6 +910,7 @@ async fn diagnostics_generation_discards_stale_version() {
     let (_tx, rx) = watch::channel(false);
     let manager = LspManager::start_with_options(
         data_dir,
+        "test-host".to_string(),
         config_with_fake_rust(wrapper),
         Arc::new(SystemRssSampler),
         Arc::new(StrictOfflineRejectSource),
@@ -905,6 +998,7 @@ async fn inflight_kept_alive_and_idle_reaped_with_real_rss_measurement() {
     let (_tx, rx) = watch::channel(false);
     let manager = LspManager::start_with_options(
         data_dir,
+        "test-host".to_string(),
         cfg,
         Arc::new(SystemRssSampler),
         Arc::new(StrictOfflineRejectSource),
@@ -1004,7 +1098,7 @@ async fn inflight_kept_alive_and_idle_reaped_with_real_rss_measurement() {
 }
 
 #[tokio::test]
-async fn memory_rss_soft_lru_hard_oom_and_circuit_breaker() {
+async fn memory_rss_soft_lru_hard_global_busy_eviction_and_circuit_breaker() {
     let tmp = TempTestDir::new("rss-limits");
     let data_dir = tmp.path().join("data");
     fs::create_dir_all(&data_dir).unwrap();
@@ -1016,13 +1110,14 @@ async fn memory_rss_soft_lru_hard_oom_and_circuit_breaker() {
     let sampler = Arc::new(MockRssSampler::new(50 * 1024 * 1024));
     let mut cfg = config_with_fake_rust(wrapper);
     cfg.per_instance_rss_limit_bytes = 100 * 1024 * 1024;
-    cfg.global_rss_limit_bytes = 100 * 1024 * 1024;
+    cfg.global_rss_limit_bytes = 120 * 1024 * 1024;
     cfg.soft_eviction_ratio_pct = 80;
     cfg.circuit_breaker_threshold = 2;
 
     let (_tx, rx) = watch::channel(false);
     let manager = LspManager::start_with_options(
         data_dir,
+        "test-host".to_string(),
         cfg,
         sampler.clone(),
         Arc::new(StrictOfflineRejectSource),
@@ -1030,7 +1125,7 @@ async fn memory_rss_soft_lru_hard_oom_and_circuit_breaker() {
         None,
     );
 
-    let r_a = manager
+    let _ = manager
         .query(LspReadRequest {
             language: LspLanguage::Rust,
             worktree_root: wt_a.display().to_string(),
@@ -1046,9 +1141,7 @@ async fn memory_rss_soft_lru_hard_oom_and_circuit_breaker() {
         })
         .await
         .expect("wt_a spawns");
-    sampler.set_pid_rss(r_a.pid, 90 * 1024 * 1024);
-
-    let _r_b = manager
+    let _ = manager
         .query(LspReadRequest {
             language: LspLanguage::Rust,
             worktree_root: wt_b.display().to_string(),
@@ -1063,10 +1156,83 @@ async fn memory_rss_soft_lru_hard_oom_and_circuit_breaker() {
             timeout_ms: Some(5_000),
         })
         .await
-        .expect("wt_b evicts soft-LRU wt_a and spawns");
-    let st1 = manager.status().await;
-    assert_eq!(st1.active_instances, 1);
-    assert!(st1.memory_evictions >= 1);
+        .expect("wt_b spawns");
+
+    let mgr_a = Arc::clone(&manager);
+    let root_a = wt_a.display().to_string();
+    let busy_a = tokio::spawn(async move {
+        mgr_a
+            .query(LspReadRequest {
+                language: LspLanguage::Rust,
+                worktree_root: root_a,
+                operation: ReadQueryKind::Definition,
+                raw_method: None,
+                path: Some("src/lib.rs".to_string()),
+                line: Some(0),
+                character: Some(0),
+                include_declaration: None,
+                query: None,
+                buffer_text: Some("SLOW_600\n".to_string()),
+                timeout_ms: Some(5_000),
+            })
+            .await
+    });
+    let mgr_b = Arc::clone(&manager);
+    let root_b = wt_b.display().to_string();
+    let busy_b = tokio::spawn(async move {
+        mgr_b
+            .query(LspReadRequest {
+                language: LspLanguage::Rust,
+                worktree_root: root_b,
+                operation: ReadQueryKind::Definition,
+                raw_method: None,
+                path: Some("src/lib.rs".to_string()),
+                line: Some(0),
+                character: Some(0),
+                include_declaration: None,
+                query: None,
+                buffer_text: Some("SLOW_600\n".to_string()),
+                timeout_ms: Some(5_000),
+            })
+            .await
+    });
+
+    let wait_both = Instant::now() + Duration::from_secs(3);
+    let both_st = loop {
+        let st = manager.status().await;
+        if st.active_instances == 2 && st.instances.iter().all(|i| i.active_requests == 1) {
+            break st;
+        }
+        assert!(
+            Instant::now() < wait_both,
+            "both busy instances did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    let canon_a = fs::canonicalize(&wt_a).unwrap().display().to_string();
+    let canon_b = fs::canonicalize(&wt_b).unwrap().display().to_string();
+    let pid_a = both_st
+        .instances
+        .iter()
+        .find(|i| i.worktree_root == canon_a)
+        .expect("wt_a active instance")
+        .pid;
+    let pid_b = both_st
+        .instances
+        .iter()
+        .find(|i| i.worktree_root == canon_b)
+        .expect("wt_b active instance")
+        .pid;
+    sampler.set_pid_rss(pid_a, 80 * 1024 * 1024);
+    sampler.set_pid_rss(pid_b, 70 * 1024 * 1024);
+    manager.enforce_rss_limits().await;
+    let after_global_hard = manager.status().await;
+    assert_eq!(after_global_hard.active_instances, 1);
+    assert!(after_global_hard.memory_evictions >= 1);
+
+    let _ = busy_a.await;
+    let _ = busy_b.await;
 
     let r_a2 = manager
         .query(LspReadRequest {
@@ -1079,31 +1245,12 @@ async fn memory_rss_soft_lru_hard_oom_and_circuit_breaker() {
             character: Some(0),
             include_declaration: None,
             query: None,
-            buffer_text: None,
+            buffer_text: Some("fn a2() {}\n".to_string()),
             timeout_ms: Some(5_000),
         })
         .await
         .unwrap();
     sampler.set_pid_rss(r_a2.pid, 150 * 1024 * 1024);
-    manager.enforce_rss_limits().await;
-
-    let r_a3 = manager
-        .query(LspReadRequest {
-            language: LspLanguage::Rust,
-            worktree_root: wt_a.display().to_string(),
-            operation: ReadQueryKind::Definition,
-            raw_method: None,
-            path: Some("src/lib.rs".to_string()),
-            line: Some(0),
-            character: Some(0),
-            include_declaration: None,
-            query: None,
-            buffer_text: None,
-            timeout_ms: Some(5_000),
-        })
-        .await
-        .unwrap();
-    sampler.set_pid_rss(r_a3.pid, 160 * 1024 * 1024);
     manager.enforce_rss_limits().await;
 
     let degraded = manager
@@ -1148,6 +1295,7 @@ async fn concurrency_limit_evicts_idle_and_rejects_when_all_busy() {
     let (_tx, rx) = watch::channel(false);
     let manager = LspManager::start_with_options(
         data_dir,
+        "test-host".to_string(),
         cfg,
         Arc::new(MockRssSampler::new(10 * 1024 * 1024)),
         Arc::new(StrictOfflineRejectSource),
@@ -1242,50 +1390,57 @@ async fn policy_disable_when_hard_cap_unavailable_and_class_b_off() {
     let spawn_log = tmp.path().join("spawns.log");
     let wrapper = tmp.write_fake_lsp_wrapper(&spawn_log, "utf-16");
 
-    let mut cfg = config_with_fake_rust(wrapper.clone());
-    cfg.memory_policy = MemoryEnforcementPolicy::RequireHardCap;
-    cfg.enforcement_grade_override = Some(EnforcementGrade::MacOsBestEffortPgid);
+    for grade in [
+        EnforcementGrade::MacOsBestEffortPgid,
+        EnforcementGrade::LinuxProcBestEffort,
+    ] {
+        let mut cfg = config_with_fake_rust(wrapper.clone());
+        cfg.memory_policy = MemoryEnforcementPolicy::RequireHardCap;
+        cfg.enforcement_grade_override = Some(grade);
 
-    let (_tx1, rx1) = watch::channel(false);
-    let strict_mgr = LspManager::start_with_options(
-        data_dir.clone(),
-        cfg,
-        Arc::new(SystemRssSampler),
-        Arc::new(StrictOfflineRejectSource),
-        rx1,
-        None,
-    );
+        let (_tx1, rx1) = watch::channel(false);
+        let strict_mgr = LspManager::start_with_options(
+            data_dir.clone(),
+            "test-host".to_string(),
+            cfg,
+            Arc::new(SystemRssSampler),
+            Arc::new(StrictOfflineRejectSource),
+            rx1,
+            None,
+        );
 
-    let st = strict_mgr.status().await;
-    assert!(st.policy_disabled);
-    assert!(!st.enabled);
+        let st = strict_mgr.status().await;
+        assert!(st.policy_disabled);
+        assert!(!st.enabled);
 
-    let err = strict_mgr
-        .query(LspReadRequest {
-            language: LspLanguage::Rust,
-            worktree_root: wt.display().to_string(),
-            operation: ReadQueryKind::Definition,
-            raw_method: None,
-            path: Some("src/lib.rs".to_string()),
-            line: Some(0),
-            character: Some(0),
-            include_declaration: None,
-            query: None,
-            buffer_text: None,
-            timeout_ms: Some(5_000),
-        })
-        .await
-        .expect_err("RequireHardCap without cgroup hard cap must disable policy");
-    assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(err.code, "lsp_policy_disabled");
-    assert_eq!(err.fallback, Some("Read/Grep/Glob"));
-    assert_eq!(strict_mgr.status().await.total_spawns, 0);
+        let err = strict_mgr
+            .query(LspReadRequest {
+                language: LspLanguage::Rust,
+                worktree_root: wt.display().to_string(),
+                operation: ReadQueryKind::Definition,
+                raw_method: None,
+                path: Some("src/lib.rs".to_string()),
+                line: Some(0),
+                character: Some(0),
+                include_declaration: None,
+                query: None,
+                buffer_text: None,
+                timeout_ms: Some(5_000),
+            })
+            .await
+            .expect_err("RequireHardCap without cgroup hard cap must disable policy");
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.code, "lsp_policy_disabled");
+        assert_eq!(err.fallback, Some("Read/Grep/Glob"));
+        assert_eq!(strict_mgr.status().await.total_spawns, 0);
+    }
 
     let mut off_cfg = config_with_fake_rust(wrapper);
     off_cfg.disabled_override = Some(true);
     let (_tx2, rx2) = watch::channel(false);
     let off_mgr = LspManager::start_with_options(
         data_dir,
+        "test-host".to_string(),
         off_cfg,
         Arc::new(SystemRssSampler),
         Arc::new(StrictOfflineRejectSource),
@@ -1313,7 +1468,7 @@ async fn policy_disable_when_hard_cap_unavailable_and_class_b_off() {
 }
 
 #[tokio::test]
-async fn preinstalled_path_priority_and_zero_unattended_auto_install() {
+async fn preinstalled_path_priority_numeric_version_and_zero_unattended_auto_install() {
     let tmp = TempTestDir::new("path-discovery");
     let data_dir = tmp.path().join("data");
     fs::create_dir_all(&data_dir).unwrap();
@@ -1346,6 +1501,7 @@ async fn preinstalled_path_priority_and_zero_unattended_auto_install() {
     let (_tx, rx) = watch::channel(false);
     let manager = LspManager::start_with_options(
         data_dir.clone(),
+        "test-host".to_string(),
         cfg,
         Arc::new(SystemRssSampler),
         artifact_source.clone(),
@@ -1373,6 +1529,26 @@ async fn preinstalled_path_priority_and_zero_unattended_auto_install() {
     assert_eq!(artifact_source.fetches(), 0);
     assert!(!data_dir.join("tools").exists());
 
+    for ver in ["1.9.0", "1.10.0"] {
+        let dir = data_dir
+            .join("tools")
+            .join("lsp")
+            .join("rust-analyzer")
+            .join(ver);
+        fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("rust-analyzer");
+        fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let managed =
+        discover_installed_binary(&data_dir, LspLanguage::Rust, Some(&OsString::new())).unwrap();
+    assert_eq!(managed.origin, BinaryOrigin::ManagedToolDir);
+    assert!(managed.path.display().to_string().contains("1.10.0"));
+
     let _ = fs::remove_file(fake_bin_dir.join("rust-analyzer"));
     let real_bin = fake_bin_dir.join("rust-analyzer");
     fs::write(&real_bin, b"#!/bin/sh\nexit 0\n").unwrap();
@@ -1390,10 +1566,11 @@ async fn preinstalled_path_priority_and_zero_unattended_auto_install() {
 }
 
 #[tokio::test]
-async fn install_verification_hash_mismatch_model_reject_cancel_and_recovery() {
+async fn install_db_cas_url_prefix_hash_mismatch_model_reject_cancel_and_recovery() {
     let tmp = TempTestDir::new("install-flow");
     let data_dir = tmp.path().join("data");
     fs::create_dir_all(&data_dir).unwrap();
+    let db = Arc::new(DeskDb::open(&data_dir.join("desk.sqlite"), None).expect("open db"));
     let fake_binary_bytes = b"#!/bin/sh\necho fake-rust-analyzer\n".to_vec();
     let valid_sha = sha256_hex_bytes(&fake_binary_bytes);
     let wrong_sha = "0".repeat(64);
@@ -1415,6 +1592,7 @@ async fn install_verification_hash_mismatch_model_reject_cancel_and_recovery() {
     let (_tx, rx) = watch::channel(false);
     let manager = LspManager::start_with_options(
         data_dir.clone(),
+        "test-host".to_string(),
         LspManagerConfig {
             disabled_override: Some(false),
             ..LspManagerConfig::default()
@@ -1422,14 +1600,18 @@ async fn install_verification_hash_mismatch_model_reject_cancel_and_recovery() {
         Arc::new(SystemRssSampler),
         source_transport.clone(),
         rx,
-        None,
+        Some(Arc::clone(&db)),
     );
+    let binding = owner_binding(&manager);
 
-    let bad_ver = manager.installs().preview_install(InstallPreviewInput {
-        language: LspLanguage::Rust,
-        version: "latest".to_string(),
-        source: valid_source.clone(),
-    });
+    let bad_ver = manager.installs().preview_install(
+        &binding,
+        InstallPreviewInput {
+            language: LspLanguage::Rust,
+            version: "latest".to_string(),
+            source: valid_source.clone(),
+        },
+    );
     assert_eq!(bad_ver.unwrap_err().code, "unpinned_version_forbidden");
 
     let mut non_https = valid_source.clone();
@@ -1437,11 +1619,14 @@ async fn install_verification_hash_mismatch_model_reject_cancel_and_recovery() {
     assert_eq!(
         manager
             .installs()
-            .preview_install(InstallPreviewInput {
-                language: LspLanguage::Rust,
-                version: "2026-03-01".to_string(),
-                source: non_https,
-            })
+            .preview_install(
+                &binding,
+                InstallPreviewInput {
+                    language: LspLanguage::Rust,
+                    version: "2026-03-01".to_string(),
+                    source: non_https,
+                },
+            )
             .unwrap_err()
             .code,
         "non_https_source_forbidden"
@@ -1452,38 +1637,52 @@ async fn install_verification_hash_mismatch_model_reject_cancel_and_recovery() {
     assert_eq!(
         manager
             .installs()
-            .preview_install(InstallPreviewInput {
-                language: LspLanguage::Rust,
-                version: "2026-03-01".to_string(),
-                source: ssrf_url,
-            })
+            .preview_install(
+                &binding,
+                InstallPreviewInput {
+                    language: LspLanguage::Rust,
+                    version: "2026-03-01".to_string(),
+                    source: ssrf_url,
+                },
+            )
             .unwrap_err()
             .code,
         "ssrf_source_blocked"
     );
 
-    let mut untrusted_host = valid_source.clone();
-    untrusted_host.https_url = "https://evil.example.com/rust-analyzer".to_string();
-    assert_eq!(
-        manager
-            .installs()
-            .preview_install(InstallPreviewInput {
-                language: LspLanguage::Rust,
-                version: "2026-03-01".to_string(),
-                source: untrusted_host,
-            })
-            .unwrap_err()
-            .code,
-        "untrusted_source_host"
-    );
+    for untrusted in [
+        "https://evil.example.com/rust-analyzer",
+        "https://github.com/attacker/evil/releases/download/v1/rust-analyzer",
+    ] {
+        let mut bad_src = valid_source.clone();
+        bad_src.https_url = untrusted.to_string();
+        assert_eq!(
+            manager
+                .installs()
+                .preview_install(
+                    &binding,
+                    InstallPreviewInput {
+                        language: LspLanguage::Rust,
+                        version: "2026-03-01".to_string(),
+                        source: bad_src,
+                    },
+                )
+                .unwrap_err()
+                .code,
+            "untrusted_source_host"
+        );
+    }
 
     let proposal = manager
         .installs()
-        .preview_install(InstallPreviewInput {
-            language: LspLanguage::Rust,
-            version: "2026-03-01".to_string(),
-            source: valid_source.clone(),
-        })
+        .preview_install(
+            &binding,
+            InstallPreviewInput {
+                language: LspLanguage::Rust,
+                version: "2026-03-01".to_string(),
+                source: valid_source.clone(),
+            },
+        )
         .expect("valid preview succeeds");
     assert_eq!(source_transport.fetches(), 0);
     assert!(!proposal.target_path.exists());
@@ -1498,7 +1697,7 @@ async fn install_verification_hash_mismatch_model_reject_cancel_and_recovery() {
         let err = manager
             .installs()
             .approve_and_install(
-                "desktop_owner:local-human",
+                &binding,
                 InstallApprovalRequest {
                     approval_id: proposal.approval_id.clone(),
                     intent_hash: proposal.intent_hash.clone(),
@@ -1516,11 +1715,16 @@ async fn install_verification_hash_mismatch_model_reject_cancel_and_recovery() {
         "mobile:standard",
         "qa:node",
         "model:opus",
+        "ssh_attach:sess-1",
     ] {
+        let bad_binding = InstallBinding {
+            owner: bad_actor.to_string(),
+            ..binding.clone()
+        };
         let err = manager
             .installs()
             .approve_and_install(
-                bad_actor,
+                &bad_binding,
                 InstallApprovalRequest {
                     approval_id: proposal.approval_id.clone(),
                     intent_hash: proposal.intent_hash.clone(),
@@ -1532,22 +1736,44 @@ async fn install_verification_hash_mismatch_model_reject_cancel_and_recovery() {
         assert_eq!(err.status, StatusCode::FORBIDDEN);
         assert_eq!(err.code, "owner_approval_required");
     }
+
+    let stale_gen_binding = InstallBinding {
+        policy_generation: binding.policy_generation + 1,
+        ..binding.clone()
+    };
+    let binding_err = manager
+        .installs()
+        .approve_and_install(
+            &stale_gen_binding,
+            InstallApprovalRequest {
+                approval_id: proposal.approval_id.clone(),
+                intent_hash: proposal.intent_hash.clone(),
+                origin: ApprovalOrigin::Owner,
+            },
+        )
+        .await
+        .expect_err("policy generation drift must reject via DB CAS");
+    assert_eq!(binding_err.status, StatusCode::CONFLICT);
+    assert_eq!(binding_err.code, "install_binding_mismatch");
     assert_eq!(source_transport.fetches(), 0);
 
     let mut mismatch_source = valid_source.clone();
     mismatch_source.sha256 = wrong_sha;
     let bad_hash_prop = manager
         .installs()
-        .preview_install(InstallPreviewInput {
-            language: LspLanguage::Rust,
-            version: "2026-03-01".to_string(),
-            source: mismatch_source,
-        })
+        .preview_install(
+            &binding,
+            InstallPreviewInput {
+                language: LspLanguage::Rust,
+                version: "2026-03-01".to_string(),
+                source: mismatch_source,
+            },
+        )
         .unwrap();
     let hash_err = manager
         .installs()
         .approve_and_install(
-            "desktop_owner:local-human",
+            &binding,
             InstallApprovalRequest {
                 approval_id: bad_hash_prop.approval_id.clone(),
                 intent_hash: bad_hash_prop.intent_hash.clone(),
@@ -1560,17 +1786,22 @@ async fn install_verification_hash_mismatch_model_reject_cancel_and_recovery() {
     assert_eq!(hash_err.code, "checksum_mismatch");
     assert!(!bad_hash_prop.target_path.exists());
     assert!(!PathBuf::from(format!("{}.partial", bad_hash_prop.target_path.display())).exists());
+    assert!(!PathBuf::from(format!("{}.sha256", bad_hash_prop.target_path.display())).exists());
     assert_eq!(manager.installs().active_install_count(), 0);
 
     let cancel_prop = manager
         .installs()
-        .preview_install(InstallPreviewInput {
-            language: LspLanguage::Rust,
-            version: "2026-03-01".to_string(),
-            source: valid_source.clone(),
-        })
+        .preview_install(
+            &binding,
+            InstallPreviewInput {
+                language: LspLanguage::Rust,
+                version: "2026-03-01".to_string(),
+                source: valid_source.clone(),
+            },
+        )
         .unwrap();
     let installs_for_task = Arc::clone(manager.installs());
+    let binding_for_task = binding.clone();
     let cancel_req = InstallApprovalRequest {
         approval_id: cancel_prop.approval_id.clone(),
         intent_hash: cancel_prop.intent_hash.clone(),
@@ -1578,7 +1809,7 @@ async fn install_verification_hash_mismatch_model_reject_cancel_and_recovery() {
     };
     let install_handle = tokio::spawn(async move {
         installs_for_task
-            .approve_and_install("desktop_owner:local-human", cancel_req)
+            .approve_and_install(&binding_for_task, cancel_req)
             .await
     });
     tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1595,19 +1826,26 @@ async fn install_verification_hash_mismatch_model_reject_cancel_and_recovery() {
     assert!(!cancel_prop.target_path.exists());
     assert!(!PathBuf::from(format!("{}.partial", cancel_prop.target_path.display())).exists());
     assert_eq!(manager.installs().active_install_count(), 0);
+    assert_eq!(
+        manager.installs().state_for(LspLanguage::Rust),
+        InstallLifecycleState::Cancelled
+    );
 
     let recovery_prop = manager
         .installs()
-        .preview_install(InstallPreviewInput {
-            language: LspLanguage::Rust,
-            version: "2026-03-01".to_string(),
-            source: valid_source,
-        })
+        .preview_install(
+            &binding,
+            InstallPreviewInput {
+                language: LspLanguage::Rust,
+                version: "2026-03-01".to_string(),
+                source: valid_source,
+            },
+        )
         .unwrap();
     let installed = manager
         .installs()
         .approve_and_install(
-            "desktop_owner:local-human",
+            &binding,
             InstallApprovalRequest {
                 approval_id: recovery_prop.approval_id.clone(),
                 intent_hash: recovery_prop.intent_hash.clone(),
@@ -1624,7 +1862,7 @@ async fn install_verification_hash_mismatch_model_reject_cancel_and_recovery() {
     let reuse_err = manager
         .installs()
         .approve_and_install(
-            "desktop_owner:local-human",
+            &binding,
             InstallApprovalRequest {
                 approval_id: recovery_prop.approval_id,
                 intent_hash: recovery_prop.intent_hash,
@@ -1632,7 +1870,7 @@ async fn install_verification_hash_mismatch_model_reject_cancel_and_recovery() {
             },
         )
         .await
-        .expect_err("single-use intent cannot be replayed");
+        .expect_err("single-use DB CAS intent cannot be replayed");
     assert_eq!(reuse_err.status, StatusCode::CONFLICT);
     assert_eq!(reuse_err.code, "install_intent_expired_or_used");
 
@@ -1645,7 +1883,7 @@ async fn install_verification_hash_mismatch_model_reject_cancel_and_recovery() {
 }
 
 #[tokio::test]
-async fn routes_block_mobile_readonly_boot_hold_and_estop() {
+async fn routes_block_mobile_readonly_boot_hold_estop_and_non_lsp_prefix() {
     let tmp = TempTestDir::new("routes-auth");
     let data_dir = tmp.path().join("data");
     fs::create_dir_all(&data_dir).unwrap();
@@ -1657,11 +1895,29 @@ async fn routes_block_mobile_readonly_boot_hold_and_estop() {
     let (_tx, rx) = watch::channel(false);
     let manager = LspManager::start_with_options(
         data_dir,
+        "test-host".to_string(),
         config_with_fake_rust(wrapper),
         Arc::new(SystemRssSampler),
         Arc::new(StrictOfflineRejectSource),
         rx,
         Some(Arc::clone(&db)),
+    );
+
+    assert!(
+        try_handle_lsp(
+            &Method::GET,
+            "/api/lsp-other",
+            &LspRouteContext {
+                manager: &manager,
+                host_mode: HostMode::Normal,
+                actor: "mobile:readonly",
+                body: &[],
+                csp_host: None,
+                skip_csp: true,
+            },
+        )
+        .await
+        .is_none()
     );
 
     let mobile_resp = try_handle_lsp(
@@ -1818,7 +2074,20 @@ async fn negative_rejection_codes_ssh_attach_and_binary_tamper_guards() {
         &[("src/lib.rs", "fn a() {}\n"), (".git/config", "[core]\n")],
     );
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside, wt.join("src/esc.rs")).unwrap();
+    {
+        std::os::unix::fs::symlink(&outside, wt.join("src/esc.rs")).unwrap();
+        let alias_dir = tmp.path().join("wt-alias");
+        std::os::unix::fs::symlink(&wt, &alias_dir).unwrap();
+        let root_check = CanonicalWorktreeRoot::parse(&wt.display().to_string()).unwrap();
+        let non_canon_symlink = alias_dir.join("src/esc.rs");
+        assert_eq!(
+            root_check
+                .resolve_document(&non_canon_symlink.display().to_string())
+                .unwrap_err()
+                .code,
+            "symlink_escape_blocked"
+        );
+    }
 
     assert!(crate::auth::is_ssh_attach_denied_path(
         &Method::GET,
@@ -1880,12 +2149,14 @@ async fn negative_rejection_codes_ssh_attach_and_binary_tamper_guards() {
     let (_tx, rx) = watch::channel(false);
     let manager = LspManager::start_with_options(
         data_dir.clone(),
+        "test-host".to_string(),
         config_with_fake_rust(wrapper),
         Arc::new(SystemRssSampler),
         slow_src,
         rx,
         None,
     );
+    let binding = owner_binding(&manager);
 
     let ssh_resp = try_handle_lsp(
         &Method::GET,
@@ -1962,16 +2233,21 @@ async fn negative_rejection_codes_ssh_attach_and_binary_tamper_guards() {
         "install_intent_not_found"
     );
 
-    let bad_prop = manager.installs().preview_install(InstallPreviewInput {
-        language: LspLanguage::Rust,
-        version: "".to_string(),
-        source: InstallSourceSpec {
-            official_provider: "rust-lang".to_string(),
-            https_url: "https://github.com/rust-lang/rust-analyzer/bin".to_string(),
-            sha256: valid_sha.clone(),
-            size_bytes: fake_bytes.len() as u64,
+    let bad_prop = manager.installs().preview_install(
+        &binding,
+        InstallPreviewInput {
+            language: LspLanguage::Rust,
+            version: "".to_string(),
+            source: InstallSourceSpec {
+                official_provider: "rust-lang".to_string(),
+                https_url:
+                    "https://github.com/rust-lang/rust-analyzer/releases/download/v1/rust-analyzer"
+                        .to_string(),
+                sha256: valid_sha.clone(),
+                size_bytes: fake_bytes.len() as u64,
+            },
         },
-    });
+    );
     assert_eq!(bad_prop.unwrap_err().code, "invalid_install_proposal");
 
     let valid_source = InstallSourceSpec {
@@ -1984,17 +2260,20 @@ async fn negative_rejection_codes_ssh_attach_and_binary_tamper_guards() {
     };
     let p_mismatch = manager
         .installs()
-        .preview_install(InstallPreviewInput {
-            language: LspLanguage::Rust,
-            version: "2026-03-01".to_string(),
-            source: valid_source.clone(),
-        })
+        .preview_install(
+            &binding,
+            InstallPreviewInput {
+                language: LspLanguage::Rust,
+                version: "2026-03-01".to_string(),
+                source: valid_source.clone(),
+            },
+        )
         .unwrap();
     assert_eq!(
         manager
             .installs()
             .approve_and_install(
-                "desktop_owner:local-human",
+                &binding,
                 InstallApprovalRequest {
                     approval_id: p_mismatch.approval_id.clone(),
                     intent_hash: "wrong-hash".to_string(),
@@ -2011,17 +2290,20 @@ async fn negative_rejection_codes_ssh_attach_and_binary_tamper_guards() {
     wrong_size_source.size_bytes = fake_bytes.len() as u64 + 10;
     let p_size = manager
         .installs()
-        .preview_install(InstallPreviewInput {
-            language: LspLanguage::Rust,
-            version: "2026-03-01".to_string(),
-            source: wrong_size_source,
-        })
+        .preview_install(
+            &binding,
+            InstallPreviewInput {
+                language: LspLanguage::Rust,
+                version: "2026-03-01".to_string(),
+                source: wrong_size_source,
+            },
+        )
         .unwrap();
     assert_eq!(
         manager
             .installs()
             .approve_and_install(
-                "desktop_owner:local-human",
+                &binding,
                 InstallApprovalRequest {
                     approval_id: p_size.approval_id,
                     intent_hash: p_size.intent_hash,
@@ -2036,25 +2318,32 @@ async fn negative_rejection_codes_ssh_attach_and_binary_tamper_guards() {
 
     let p_a = manager
         .installs()
-        .preview_install(InstallPreviewInput {
-            language: LspLanguage::Rust,
-            version: "2026-03-01".to_string(),
-            source: valid_source.clone(),
-        })
+        .preview_install(
+            &binding,
+            InstallPreviewInput {
+                language: LspLanguage::Rust,
+                version: "2026-03-01".to_string(),
+                source: valid_source.clone(),
+            },
+        )
         .unwrap();
     let p_b = manager
         .installs()
-        .preview_install(InstallPreviewInput {
-            language: LspLanguage::Rust,
-            version: "2026-03-01".to_string(),
-            source: valid_source.clone(),
-        })
+        .preview_install(
+            &binding,
+            InstallPreviewInput {
+                language: LspLanguage::Rust,
+                version: "2026-03-01".to_string(),
+                source: valid_source.clone(),
+            },
+        )
         .unwrap();
     let inst_clone = Arc::clone(manager.installs());
+    let binding_clone = binding.clone();
     let first_task = tokio::spawn(async move {
         inst_clone
             .approve_and_install(
-                "desktop_owner:local-human",
+                &binding_clone,
                 InstallApprovalRequest {
                     approval_id: p_a.approval_id,
                     intent_hash: p_a.intent_hash,
@@ -2067,7 +2356,7 @@ async fn negative_rejection_codes_ssh_attach_and_binary_tamper_guards() {
     let dup_err = manager
         .installs()
         .approve_and_install(
-            "desktop_owner:local-human",
+            &binding,
             InstallApprovalRequest {
                 approval_id: p_b.approval_id,
                 intent_hash: p_b.intent_hash,
@@ -2095,16 +2384,19 @@ async fn negative_rejection_codes_ssh_attach_and_binary_tamper_guards() {
         std::os::unix::fs::symlink(&outside, &installed.installed_path).unwrap();
         let p_sym = manager
             .installs()
-            .preview_install(InstallPreviewInput {
-                language: LspLanguage::Rust,
-                version: "2026-03-01".to_string(),
-                source: valid_source,
-            })
+            .preview_install(
+                &binding,
+                InstallPreviewInput {
+                    language: LspLanguage::Rust,
+                    version: "2026-03-01".to_string(),
+                    source: valid_source,
+                },
+            )
             .unwrap();
         let sym_err = manager
             .installs()
             .approve_and_install(
-                "desktop_owner:local-human",
+                &binding,
                 InstallApprovalRequest {
                     approval_id: p_sym.approval_id,
                     intent_hash: p_sym.intent_hash,

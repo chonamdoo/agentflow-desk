@@ -4,19 +4,9 @@ use http::StatusCode;
 use url::Url;
 
 use super::LspError;
+use crate::swarm_scope_core::PROTECTED_ROOT_DIRS;
 
-const PROTECTED_SEGMENTS: &[&str] = &[
-    ".git",
-    ".agent-flow",
-    ".ssh",
-    ".gnupg",
-    ".aws",
-    ".kube",
-    ".claude",
-    ".codex",
-    ".npmrc",
-    ".netrc",
-];
+const EXTRA_PROTECTED_SEGMENTS: &[&str] = &[".ssh", ".gnupg", ".aws", ".kube", ".npmrc", ".netrc"];
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CanonicalWorktreeRoot(PathBuf);
@@ -121,27 +111,7 @@ impl CanonicalWorktreeRoot {
         } else {
             self.0.join(input)
         };
-        let rel = if let Ok(r) = joined.strip_prefix(&self.0) {
-            r.to_path_buf()
-        } else {
-            let canon_joined = std::fs::canonicalize(&joined).map_err(|_| {
-                LspError::new(
-                    StatusCode::FORBIDDEN,
-                    "path_escape_blocked",
-                    "Document path is outside the worktree root",
-                )
-            })?;
-            canon_joined
-                .strip_prefix(&self.0)
-                .map_err(|_| {
-                    LspError::new(
-                        StatusCode::FORBIDDEN,
-                        "path_escape_blocked",
-                        "Document path escapes the canonical worktree root",
-                    )
-                })?
-                .to_path_buf()
-        };
+        let rel = self.extract_relative_without_following_child_symlinks(&joined)?;
         if rel.as_os_str().is_empty() {
             return Err(LspError::new(
                 StatusCode::BAD_REQUEST,
@@ -217,6 +187,34 @@ impl CanonicalWorktreeRoot {
         Ok(canonical_doc)
     }
 
+    fn extract_relative_without_following_child_symlinks(
+        &self,
+        joined: &Path,
+    ) -> Result<PathBuf, LspError> {
+        if let Ok(rel) = joined.strip_prefix(&self.0) {
+            return Ok(rel.to_path_buf());
+        }
+        let mut prefix = PathBuf::new();
+        let components: Vec<Component<'_>> = joined.components().collect();
+        for (idx, comp) in components.iter().enumerate() {
+            prefix.push(comp.as_os_str());
+            if let Ok(canon_prefix) = std::fs::canonicalize(&prefix)
+                && canon_prefix == self.0
+            {
+                let mut rel = PathBuf::new();
+                for tail in &components[idx + 1..] {
+                    rel.push(tail.as_os_str());
+                }
+                return Ok(rel);
+            }
+        }
+        Err(LspError::new(
+            StatusCode::FORBIDDEN,
+            "path_escape_blocked",
+            "Document path is outside the worktree root",
+        ))
+    }
+
     pub fn normalize_returned_uri(&self, uri: &str) -> Option<String> {
         let path = file_uri_to_path(uri)?;
         let canonical = std::fs::canonicalize(&path).ok()?;
@@ -260,7 +258,10 @@ fn is_protected_segment_os(seg: &std::ffi::OsStr) -> bool {
         return false;
     };
     let lower = text.to_ascii_lowercase();
-    PROTECTED_SEGMENTS.iter().any(|s| *s == lower) || lower == ".env" || lower.starts_with(".env.")
+    PROTECTED_ROOT_DIRS.iter().any(|s| *s == lower)
+        || EXTRA_PROTECTED_SEGMENTS.iter().any(|s| *s == lower)
+        || lower == ".env"
+        || lower.starts_with(".env.")
 }
 
 fn has_protected_segment(path: &Path) -> bool {

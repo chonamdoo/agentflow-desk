@@ -29,16 +29,6 @@ impl EnforcementGrade {
     pub fn detect() -> Self {
         #[cfg(target_os = "linux")]
         {
-            if Path::new("/sys/fs/cgroup/cgroup.controllers").is_file() {
-                if let Ok(controllers) = fs::read_to_string("/sys/fs/cgroup/cgroup.controllers")
-                    && controllers.split_whitespace().any(|c| c == "memory")
-                    && fs::metadata("/sys/fs/cgroup")
-                        .map(|m| !m.permissions().readonly())
-                        .unwrap_or(false)
-                {
-                    return Self::LinuxCgroupHardCap;
-                }
-            }
             Self::LinuxProcBestEffort
         }
         #[cfg(target_os = "macos")]
@@ -65,31 +55,95 @@ pub enum MemoryEnforcementPolicy {
 
 pub trait RssSampler: Send + Sync {
     fn sample_rss_bytes(&self, pid: u32, pgid: Option<u32>) -> Option<u64>;
+
+    fn sample_rss_bytes_async<'a>(
+        &'a self,
+        pid: u32,
+        pgid: Option<u32>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<u64>> + Send + 'a>> {
+        let sampled = self.sample_rss_bytes(pid, pgid);
+        Box::pin(async move { sampled })
+    }
 }
 
 pub struct SystemRssSampler;
 
 impl RssSampler for SystemRssSampler {
     fn sample_rss_bytes(&self, pid: u32, pgid: Option<u32>) -> Option<u64> {
-        #[cfg(target_os = "linux")]
-        {
-            let _ = pgid;
-            sample_linux_proc_rss_bytes(pid)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            sample_macos_ps_rss_bytes(pid, pgid)
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            let _ = (pid, pgid);
-            None
-        }
+        sample_system_rss_blocking(pid, pgid)
+    }
+
+    fn sample_rss_bytes_async<'a>(
+        &'a self,
+        pid: u32,
+        pgid: Option<u32>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<u64>> + Send + 'a>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || sample_system_rss_blocking(pid, pgid))
+                .await
+                .ok()
+                .flatten()
+        })
+    }
+}
+
+fn sample_system_rss_blocking(pid: u32, pgid: Option<u32>) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        sample_linux_proc_rss_bytes(pid, pgid)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        sample_macos_ps_rss_bytes(pid, pgid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (pid, pgid);
+        None
     }
 }
 
 #[cfg(target_os = "linux")]
-fn sample_linux_proc_rss_bytes(pid: u32) -> Option<u64> {
+fn sample_linux_proc_rss_bytes(pid: u32, pgid: Option<u32>) -> Option<u64> {
+    if let Some(target_pgid) = pgid
+        && is_safe_child_pgid(target_pgid)
+        && let Ok(entries) = fs::read_dir("/proc")
+    {
+        let mut total = 0u64;
+        let mut found = false;
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+                continue;
+            };
+            let Ok(candidate_pid) = name.parse::<u32>() else {
+                continue;
+            };
+            if read_linux_pgrp(candidate_pid) == Some(target_pgid)
+                && let Some(rss) = read_linux_single_pid_rss(candidate_pid)
+            {
+                total = total.saturating_add(rss);
+                found = true;
+            }
+        }
+        if found {
+            return Some(total);
+        }
+    }
+    read_linux_single_pid_rss(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_pgrp(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    let mut fields = after_comm.split_whitespace();
+    let _state = fields.next()?;
+    let _ppid = fields.next()?;
+    fields.next()?.parse::<u32>().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_single_pid_rss(pid: u32) -> Option<u64> {
     let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {

@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, OnceCell, RwLock, watch};
 
 use install::{
-    BinaryOrigin, DiscoveredBinary, InstallArtifactSource, InstallLifecycleState,
+    BinaryOrigin, DiscoveredBinary, InstallArtifactSource, InstallBinding, InstallLifecycleState,
     LspInstallCoordinator, LspLanguage, StrictOfflineRejectSource, discover_installed_binary,
     verify_managed_binary_integrity,
 };
@@ -36,7 +36,7 @@ use process::{
 
 pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
 pub const LSP_OFF_ENV: &str = "AFDESK_LSP_OFF";
-pub const UNSHIP_TRIGGER: &str = "Remove server-rs/crates/af-desk-server/src/lsp_manager/ and its wiring in lib.rs, auth.rs, and server.rs once all three providers expose host-bounded read-only LSP inside Class A isolation or 3-6 month / 200-turn measurements show negligible utility. Behavior after removal must equal AFDESK_B_OFF=1 or AFDESK_LSP_OFF=1.";
+pub const UNSHIP_TRIGGER: &str = "Remove server-rs/crates/af-desk-server/src/lsp_manager/ and its wiring in lib.rs, auth.rs, server.rs, and af-desk-db/src/lsp_install_intents.rs once all three providers expose host-bounded read-only LSP inside Class A isolation or 3-6 month / 200-turn measurements show negligible utility. Behavior after removal must equal AFDESK_B_OFF=1 or AFDESK_LSP_OFF=1.";
 
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_REAPER_INTERVAL: Duration = Duration::from_secs(15);
@@ -251,11 +251,16 @@ impl ManagedInstance {
     }
 
     async fn close_gracefully(&self) {
-        self.connection
+        let graceful_ok = self
+            .connection
             .shutdown_gracefully(DEFAULT_SHUTDOWN_TIMEOUT)
             .await;
         if let Some(child) = self.process.lock().await.take() {
-            child.wait_or_reap().await;
+            if graceful_ok {
+                child.wait_or_reap().await;
+            } else {
+                child.force_reap().await;
+            }
         }
     }
 
@@ -266,6 +271,9 @@ impl ManagedInstance {
     }
 
     async fn is_exited(&self) -> bool {
+        if self.connection.is_unhealthy() {
+            return true;
+        }
         let mut guard = self.process.lock().await;
         match guard.as_mut() {
             Some(child) => child.is_exited(),
@@ -289,6 +297,8 @@ type InFlightSpawnCell = Arc<OnceCell<Result<Arc<ManagedInstance>, LspError>>>;
 
 pub struct LspManager {
     data_dir: PathBuf,
+    host_id: String,
+    policy_generation: AtomicU64,
     config: LspManagerConfig,
     enforcement_grade: EnforcementGrade,
     rss_sampler: Arc<dyn RssSampler>,
@@ -312,11 +322,13 @@ pub struct LspManager {
 impl LspManager {
     pub fn start(
         data_dir: PathBuf,
+        host_id: String,
         shutdown: watch::Receiver<bool>,
         db: Option<Arc<DeskDb>>,
     ) -> Arc<Self> {
         Self::start_with_options(
             data_dir,
+            host_id,
             LspManagerConfig::default(),
             Arc::new(SystemRssSampler),
             Arc::new(StrictOfflineRejectSource),
@@ -327,6 +339,7 @@ impl LspManager {
 
     pub fn start_with_options(
         data_dir: PathBuf,
+        host_id: String,
         config: LspManagerConfig,
         rss_sampler: Arc<dyn RssSampler>,
         artifact_source: Arc<dyn InstallArtifactSource>,
@@ -338,10 +351,14 @@ impl LspManager {
             .unwrap_or_else(EnforcementGrade::detect);
         let installs = Arc::new(LspInstallCoordinator::new(
             data_dir.clone(),
+            db.clone(),
+            config.path_override.clone(),
             artifact_source,
         ));
         let manager = Arc::new(Self {
             data_dir,
+            host_id,
+            policy_generation: AtomicU64::new(1),
             config,
             enforcement_grade,
             rss_sampler,
@@ -367,6 +384,23 @@ impl LspManager {
 
     pub fn installs(&self) -> &Arc<LspInstallCoordinator> {
         &self.installs
+    }
+
+    pub fn policy_generation(&self) -> u64 {
+        self.policy_generation.load(Ordering::Acquire)
+    }
+
+    pub fn install_binding_for(&self, owner: &str) -> InstallBinding {
+        let canonical_root = std::fs::canonicalize(&self.data_dir)
+            .unwrap_or_else(|_| self.data_dir.clone())
+            .display()
+            .to_string();
+        InstallBinding {
+            owner: owner.to_string(),
+            host: self.host_id.clone(),
+            root: canonical_root,
+            policy_generation: self.policy_generation(),
+        }
     }
 
     pub fn is_disabled(&self) -> bool {
@@ -398,7 +432,8 @@ impl LspManager {
         for inst in instances_list {
             let sampled = self
                 .rss_sampler
-                .sample_rss_bytes(inst.pid, inst.pgid)
+                .sample_rss_bytes_async(inst.pid, inst.pgid)
+                .await
                 .or_else(|| {
                     let cached = inst.last_rss_bytes.load(Ordering::Relaxed);
                     (cached > 0).then_some(cached)
@@ -511,150 +546,175 @@ impl LspManager {
         let (instance, _guard) = self.get_or_spawn_with_guard(&key, &root).await?;
         let lang_id = req.language.as_str();
 
-        let result = match req.operation {
-            ReadQueryKind::Definition => {
-                let raw_path = req.path.as_deref().ok_or_else(|| {
-                    LspError::new(
-                        StatusCode::BAD_REQUEST,
-                        "missing_document_path",
-                        "Document path is required for definition query",
-                    )
-                })?;
-                let doc = root.resolve_document(raw_path)?;
-                let locations = instance
-                    .connection
-                    .definition(DocumentPositionQuery {
-                        canonical_doc: &doc,
-                        language_id: lang_id,
-                        line: req.line.unwrap_or(0),
-                        utf8_character: req.character.unwrap_or(0),
-                        override_text: req.buffer_text.as_deref(),
-                        timeout,
-                    })
-                    .await?;
-                Ok(LspReadResponse {
-                    language: req.language,
-                    worktree_root: root.path().display().to_string(),
-                    operation: req.operation,
-                    position_encoding: instance.connection.position_encoding(),
-                    pid: instance.pid,
-                    locations,
-                    symbols: Vec::new(),
-                    diagnostics: Vec::new(),
-                    diagnostics_generation: None,
-                    document_version: None,
-                })
-            }
-            ReadQueryKind::References => {
-                let raw_path = req.path.as_deref().ok_or_else(|| {
-                    LspError::new(
-                        StatusCode::BAD_REQUEST,
-                        "missing_document_path",
-                        "Document path is required for references query",
-                    )
-                })?;
-                let doc = root.resolve_document(raw_path)?;
-                let locations = instance
-                    .connection
-                    .references(
-                        DocumentPositionQuery {
+        let result: Result<LspReadResponse, LspError> = async {
+            match req.operation {
+                ReadQueryKind::Definition => {
+                    let raw_path = req.path.as_deref().ok_or_else(|| {
+                        LspError::new(
+                            StatusCode::BAD_REQUEST,
+                            "missing_document_path",
+                            "Document path is required for definition query",
+                        )
+                    })?;
+                    let doc = root.resolve_document(raw_path)?;
+                    let locations = instance
+                        .connection
+                        .definition(DocumentPositionQuery {
                             canonical_doc: &doc,
                             language_id: lang_id,
                             line: req.line.unwrap_or(0),
                             utf8_character: req.character.unwrap_or(0),
                             override_text: req.buffer_text.as_deref(),
                             timeout,
-                        },
-                        req.include_declaration.unwrap_or(true),
-                    )
-                    .await?;
-                Ok(LspReadResponse {
-                    language: req.language,
-                    worktree_root: root.path().display().to_string(),
-                    operation: req.operation,
-                    position_encoding: instance.connection.position_encoding(),
-                    pid: instance.pid,
-                    locations,
-                    symbols: Vec::new(),
-                    diagnostics: Vec::new(),
-                    diagnostics_generation: None,
-                    document_version: None,
-                })
+                        })
+                        .await?;
+                    Ok(LspReadResponse {
+                        language: req.language,
+                        worktree_root: root.path().display().to_string(),
+                        operation: req.operation,
+                        position_encoding: instance.connection.position_encoding(),
+                        pid: instance.pid,
+                        locations,
+                        symbols: Vec::new(),
+                        diagnostics: Vec::new(),
+                        diagnostics_generation: None,
+                        document_version: None,
+                    })
+                }
+                ReadQueryKind::References => {
+                    let raw_path = req.path.as_deref().ok_or_else(|| {
+                        LspError::new(
+                            StatusCode::BAD_REQUEST,
+                            "missing_document_path",
+                            "Document path is required for references query",
+                        )
+                    })?;
+                    let doc = root.resolve_document(raw_path)?;
+                    let locations = instance
+                        .connection
+                        .references(
+                            DocumentPositionQuery {
+                                canonical_doc: &doc,
+                                language_id: lang_id,
+                                line: req.line.unwrap_or(0),
+                                utf8_character: req.character.unwrap_or(0),
+                                override_text: req.buffer_text.as_deref(),
+                                timeout,
+                            },
+                            req.include_declaration.unwrap_or(true),
+                        )
+                        .await?;
+                    Ok(LspReadResponse {
+                        language: req.language,
+                        worktree_root: root.path().display().to_string(),
+                        operation: req.operation,
+                        position_encoding: instance.connection.position_encoding(),
+                        pid: instance.pid,
+                        locations,
+                        symbols: Vec::new(),
+                        diagnostics: Vec::new(),
+                        diagnostics_generation: None,
+                        document_version: None,
+                    })
+                }
+                ReadQueryKind::DocumentSymbols => {
+                    let raw_path = req.path.as_deref().ok_or_else(|| {
+                        LspError::new(
+                            StatusCode::BAD_REQUEST,
+                            "missing_document_path",
+                            "Document path is required for document_symbols query",
+                        )
+                    })?;
+                    let doc = root.resolve_document(raw_path)?;
+                    let symbols = instance
+                        .connection
+                        .document_symbols(&doc, lang_id, req.buffer_text.as_deref(), timeout)
+                        .await?;
+                    Ok(LspReadResponse {
+                        language: req.language,
+                        worktree_root: root.path().display().to_string(),
+                        operation: req.operation,
+                        position_encoding: instance.connection.position_encoding(),
+                        pid: instance.pid,
+                        locations: Vec::new(),
+                        symbols,
+                        diagnostics: Vec::new(),
+                        diagnostics_generation: None,
+                        document_version: None,
+                    })
+                }
+                ReadQueryKind::WorkspaceSymbols => {
+                    let query = req.query.as_deref().unwrap_or("");
+                    let symbols = instance
+                        .connection
+                        .workspace_symbols(query, timeout)
+                        .await?;
+                    Ok(LspReadResponse {
+                        language: req.language,
+                        worktree_root: root.path().display().to_string(),
+                        operation: req.operation,
+                        position_encoding: instance.connection.position_encoding(),
+                        pid: instance.pid,
+                        locations: Vec::new(),
+                        symbols,
+                        diagnostics: Vec::new(),
+                        diagnostics_generation: None,
+                        document_version: None,
+                    })
+                }
+                ReadQueryKind::Diagnostics => {
+                    let raw_path = req.path.as_deref().ok_or_else(|| {
+                        LspError::new(
+                            StatusCode::BAD_REQUEST,
+                            "missing_document_path",
+                            "Document path is required for diagnostics query",
+                        )
+                    })?;
+                    let doc = root.resolve_document(raw_path)?;
+                    let (generation, doc_version, diagnostics) = instance
+                        .connection
+                        .diagnostics_for_document(
+                            &doc,
+                            lang_id,
+                            req.buffer_text.as_deref(),
+                            timeout,
+                        )
+                        .await?;
+                    Ok(LspReadResponse {
+                        language: req.language,
+                        worktree_root: root.path().display().to_string(),
+                        operation: req.operation,
+                        position_encoding: instance.connection.position_encoding(),
+                        pid: instance.pid,
+                        locations: Vec::new(),
+                        symbols: Vec::new(),
+                        diagnostics,
+                        diagnostics_generation: Some(generation),
+                        document_version: doc_version,
+                    })
+                }
             }
-            ReadQueryKind::DocumentSymbols => {
-                let raw_path = req.path.as_deref().ok_or_else(|| {
-                    LspError::new(
-                        StatusCode::BAD_REQUEST,
-                        "missing_document_path",
-                        "Document path is required for document_symbols query",
-                    )
-                })?;
-                let doc = root.resolve_document(raw_path)?;
-                let symbols = instance
-                    .connection
-                    .document_symbols(&doc, lang_id, req.buffer_text.as_deref(), timeout)
-                    .await?;
-                Ok(LspReadResponse {
-                    language: req.language,
-                    worktree_root: root.path().display().to_string(),
-                    operation: req.operation,
-                    position_encoding: instance.connection.position_encoding(),
-                    pid: instance.pid,
-                    locations: Vec::new(),
-                    symbols,
-                    diagnostics: Vec::new(),
-                    diagnostics_generation: None,
-                    document_version: None,
-                })
-            }
-            ReadQueryKind::WorkspaceSymbols => {
-                let query = req.query.as_deref().unwrap_or("");
-                let symbols = instance
-                    .connection
-                    .workspace_symbols(query, timeout)
-                    .await?;
-                Ok(LspReadResponse {
-                    language: req.language,
-                    worktree_root: root.path().display().to_string(),
-                    operation: req.operation,
-                    position_encoding: instance.connection.position_encoding(),
-                    pid: instance.pid,
-                    locations: Vec::new(),
-                    symbols,
-                    diagnostics: Vec::new(),
-                    diagnostics_generation: None,
-                    document_version: None,
-                })
-            }
-            ReadQueryKind::Diagnostics => {
-                let raw_path = req.path.as_deref().ok_or_else(|| {
-                    LspError::new(
-                        StatusCode::BAD_REQUEST,
-                        "missing_document_path",
-                        "Document path is required for diagnostics query",
-                    )
-                })?;
-                let doc = root.resolve_document(raw_path)?;
-                let (generation, doc_version, diagnostics) = instance
-                    .connection
-                    .diagnostics_for_document(&doc, lang_id, req.buffer_text.as_deref(), timeout)
-                    .await?;
-                Ok(LspReadResponse {
-                    language: req.language,
-                    worktree_root: root.path().display().to_string(),
-                    operation: req.operation,
-                    position_encoding: instance.connection.position_encoding(),
-                    pid: instance.pid,
-                    locations: Vec::new(),
-                    symbols: Vec::new(),
-                    diagnostics,
-                    diagnostics_generation: Some(generation),
-                    document_version: doc_version,
-                })
-            }
-        };
+        }
+        .await;
 
         drop(_guard);
+        if instance.connection.is_unhealthy() {
+            let removed = {
+                let mut guard = self.instances.lock().await;
+                if guard
+                    .get(&key)
+                    .is_some_and(|current| Arc::ptr_eq(current, &instance))
+                {
+                    guard.remove(&key)
+                } else {
+                    None
+                }
+            };
+            if let Some(dead) = removed {
+                self.record_retired_metrics(&dead);
+                dead.close_forcefully().await;
+            }
+        }
         self.enforce_rss_limits().await;
         result
     }
@@ -693,12 +753,7 @@ impl LspManager {
     pub async fn reap_once(&self) {
         let _lifecycle = self.lifecycle.read().await;
         if self.check_estop_active() {
-            let all = std::mem::take(&mut *self.instances.lock().await);
-            futures_util::future::join_all(all.into_values().map(|inst| async move {
-                self.record_retired_metrics(&inst);
-                inst.close_forcefully().await;
-            }))
-            .await;
+            self.shutdown_all_for_estop().await;
             return;
         }
         self.enforce_rss_limits().await;
@@ -710,7 +765,9 @@ impl LspManager {
                 let Some(inst) = guard.get(&key).cloned() else {
                     continue;
                 };
-                if inst.active_requests.load(Ordering::Acquire) > 0 {
+                if inst.active_requests.load(Ordering::Acquire) > 0
+                    && !inst.connection.is_unhealthy()
+                {
                     continue;
                 }
                 if (inst.idle_duration() >= self.config.idle_timeout || inst.is_exited().await)
@@ -767,7 +824,10 @@ impl LspManager {
     }
 
     async fn shutdown_all_for_estop(&self) {
+        let _budget_guard = self.spawn_budget_lock.lock().await;
+        self.installs.cancel_all_active();
         let all = std::mem::take(&mut *self.instances.lock().await);
+        self.in_flight_spawns.lock().await.clear();
         futures_util::future::join_all(all.into_values().map(|inst| async move {
             self.record_retired_metrics(&inst);
             inst.close_forcefully().await;
@@ -830,6 +890,20 @@ impl LspManager {
         root: &CanonicalWorktreeRoot,
     ) -> Result<Arc<ManagedInstance>, LspError> {
         let _budget_guard = self.spawn_budget_lock.lock().await;
+        if self.check_estop_active() {
+            return Err(LspError::new(
+                StatusCode::FORBIDDEN,
+                "estop_active",
+                "Emergency stop is active; LSP spawn is blocked",
+            ));
+        }
+        if *self.shutdown.borrow() {
+            return Err(LspError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "shutting_down",
+                "Desk server is shutting down",
+            ));
+        }
         if let Some(existing) = self.instances.lock().await.get(key).cloned()
             && !existing.is_exited().await
         {
@@ -868,23 +942,75 @@ impl LspManager {
             last_rss_bytes: AtomicU64::new(0),
         });
 
-        if let Some(rss) = self.rss_sampler.sample_rss_bytes(pid, pgid) {
+        if let Some(rss) = self.rss_sampler.sample_rss_bytes_async(pid, pgid).await {
             instance.last_rss_bytes.store(rss, Ordering::Relaxed);
         }
 
+        let mut map = self.instances.lock().await;
+        if self.check_estop_active() {
+            drop(map);
+            instance.close_forcefully().await;
+            return Err(LspError::new(
+                StatusCode::FORBIDDEN,
+                "estop_active",
+                "Emergency stop engaged during LSP spawn; child reaped",
+            ));
+        }
+        if *self.shutdown.borrow() {
+            drop(map);
+            instance.close_forcefully().await;
+            return Err(LspError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "shutting_down",
+                "Desk server shutting down during LSP spawn; child reaped",
+            ));
+        }
+
         self.total_spawns.fetch_add(1, Ordering::Relaxed);
-        self.instances
-            .lock()
-            .await
-            .insert(key.clone(), Arc::clone(&instance));
+        map.insert(key.clone(), Arc::clone(&instance));
         Ok(instance)
+    }
+
+    async fn sample_all_rss_unlocked(&self) -> HashMap<InstanceKey, u64> {
+        let targets: Vec<(InstanceKey, u32, Option<u32>, u64)> = {
+            let guard = self.instances.lock().await;
+            guard
+                .iter()
+                .map(|(k, inst)| {
+                    (
+                        k.clone(),
+                        inst.pid,
+                        inst.pgid,
+                        inst.last_rss_bytes.load(Ordering::Relaxed),
+                    )
+                })
+                .collect()
+        };
+        let mut samples = HashMap::with_capacity(targets.len());
+        for (key, pid, pgid, fallback) in targets {
+            let rss = self
+                .rss_sampler
+                .sample_rss_bytes_async(pid, pgid)
+                .await
+                .unwrap_or(fallback);
+            samples.insert(key, rss);
+        }
+        samples
     }
 
     async fn prepare_budget_for_new_instance(&self) -> Result<(), LspError> {
         self.enforce_rss_limits().await;
+        let samples = self.sample_all_rss_unlocked().await;
         let mut to_evict = Vec::new();
+        let remaining_rss;
+        let remaining_count;
         {
             let mut guard = self.instances.lock().await;
+            for (k, inst) in guard.iter() {
+                if let Some(&rss) = samples.get(k) {
+                    inst.last_rss_bytes.store(rss, Ordering::Relaxed);
+                }
+            }
             let soft_limit = self
                 .config
                 .global_rss_limit_bytes
@@ -892,7 +1018,7 @@ impl LspManager {
                 / 100;
 
             loop {
-                let total_rss = self.sample_total_rss_locked(&guard);
+                let total_rss = sum_cached_rss_locked(&guard);
                 let over_concurrency = guard.len() >= self.config.max_concurrent_instances;
                 let over_soft_rss = total_rss > soft_limit && !guard.is_empty();
                 if !over_concurrency && !over_soft_rss {
@@ -911,43 +1037,43 @@ impl LspManager {
                 }
             }
 
-            let remaining_rss = self.sample_total_rss_locked(&guard);
-            let remaining_count = guard.len();
-            drop(guard);
+            remaining_rss = sum_cached_rss_locked(&guard);
+            remaining_count = guard.len();
+        }
 
-            if !to_evict.is_empty() {
-                let evicted_count = to_evict.len() as u64;
-                futures_util::future::join_all(to_evict.into_iter().map(|inst| async move {
-                    self.record_retired_metrics(&inst);
-                    inst.close_gracefully().await;
-                }))
-                .await;
-                self.memory_evictions
-                    .fetch_add(evicted_count, Ordering::Relaxed);
-            }
+        if !to_evict.is_empty() {
+            let evicted_count = to_evict.len() as u64;
+            futures_util::future::join_all(to_evict.into_iter().map(|inst| async move {
+                self.record_retired_metrics(&inst);
+                inst.close_gracefully().await;
+            }))
+            .await;
+            self.memory_evictions
+                .fetch_add(evicted_count, Ordering::Relaxed);
+        }
 
-            if remaining_rss >= self.config.global_rss_limit_bytes {
-                return Err(LspError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "lsp_memory_limit_exceeded",
-                    "Global LSP memory budget exceeded; falling back to direct file tools",
-                )
-                .with_fallback("Read/Grep/Glob"));
-            }
-            if remaining_count >= self.config.max_concurrent_instances {
-                self.concurrency_rejections.fetch_add(1, Ordering::Relaxed);
-                return Err(LspError::new(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "lsp_concurrency_limit_reached",
-                    "Maximum concurrent active LSP instances reached",
-                )
-                .with_fallback("Read/Grep/Glob"));
-            }
+        if remaining_rss >= self.config.global_rss_limit_bytes {
+            return Err(LspError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "lsp_memory_limit_exceeded",
+                "Global LSP memory budget exceeded; falling back to direct file tools",
+            )
+            .with_fallback("Read/Grep/Glob"));
+        }
+        if remaining_count >= self.config.max_concurrent_instances {
+            self.concurrency_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err(LspError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "lsp_concurrency_limit_reached",
+                "Maximum concurrent active LSP instances reached",
+            )
+            .with_fallback("Read/Grep/Glob"));
         }
         Ok(())
     }
 
     pub async fn enforce_rss_limits(&self) {
+        let samples = self.sample_all_rss_unlocked().await;
         let mut hard_evicted = Vec::new();
         let mut soft_evicted = Vec::new();
         {
@@ -957,7 +1083,7 @@ impl LspManager {
                 let Some(inst) = guard.get(&key).cloned() else {
                     continue;
                 };
-                if let Some(rss) = self.rss_sampler.sample_rss_bytes(inst.pid, inst.pgid) {
+                if let Some(&rss) = samples.get(&key) {
                     inst.last_rss_bytes.store(rss, Ordering::Relaxed);
                     if rss > self.config.per_instance_rss_limit_bytes
                         && let Some(removed) = guard.remove(&key)
@@ -967,12 +1093,13 @@ impl LspManager {
                     }
                 }
             }
+
             let soft_limit = self
                 .config
                 .global_rss_limit_bytes
                 .saturating_mul(u64::from(self.config.soft_eviction_ratio_pct))
                 / 100;
-            while self.sample_total_rss_locked(&guard) > soft_limit {
+            while sum_cached_rss_locked(&guard) > soft_limit {
                 let lru_idle_key = guard
                     .iter()
                     .filter(|(_, inst)| inst.active_requests.load(Ordering::Acquire) == 0)
@@ -983,6 +1110,25 @@ impl LspManager {
                 };
                 if let Some(removed) = guard.remove(&evict_key) {
                     soft_evicted.push(removed);
+                }
+            }
+
+            while sum_cached_rss_locked(&guard) > self.config.global_rss_limit_bytes {
+                let heaviest_key = guard
+                    .iter()
+                    .max_by_key(|(_, inst)| {
+                        (
+                            inst.last_rss_bytes.load(Ordering::Relaxed),
+                            inst.idle_duration(),
+                        )
+                    })
+                    .map(|(k, _)| k.clone());
+                let Some(evict_key) = heaviest_key else {
+                    break;
+                };
+                if let Some(removed) = guard.remove(&evict_key) {
+                    self.record_oom_trip(&evict_key);
+                    hard_evicted.push(removed);
                 }
             }
         }
@@ -1001,19 +1147,6 @@ impl LspManager {
             self.memory_evictions
                 .fetch_add(total_evicted as u64, Ordering::Relaxed);
         }
-    }
-
-    fn sample_total_rss_locked(&self, guard: &BTreeMap<InstanceKey, Arc<ManagedInstance>>) -> u64 {
-        let mut total = 0u64;
-        for inst in guard.values() {
-            let rss = self
-                .rss_sampler
-                .sample_rss_bytes(inst.pid, inst.pgid)
-                .unwrap_or_else(|| inst.last_rss_bytes.load(Ordering::Relaxed));
-            inst.last_rss_bytes.store(rss, Ordering::Relaxed);
-            total = total.saturating_add(rss);
-        }
-        total
     }
 
     fn record_oom_trip(&self, key: &InstanceKey) {
@@ -1058,7 +1191,7 @@ impl LspManager {
         if let Some(spec) = self.config.binary_overrides.get(&language) {
             return Some(DiscoveredBinary {
                 path: spec.binary.clone(),
-                origin: install::BinaryOrigin::ConfiguredOverride,
+                origin: BinaryOrigin::ConfiguredOverride,
             });
         }
         discover_installed_binary(&self.data_dir, language, self.config.path_override.as_ref())
@@ -1107,4 +1240,12 @@ impl LspManager {
             }
         });
     }
+}
+
+fn sum_cached_rss_locked(guard: &BTreeMap<InstanceKey, Arc<ManagedInstance>>) -> u64 {
+    let mut total = 0u64;
+    for inst in guard.values() {
+        total = total.saturating_add(inst.last_rss_bytes.load(Ordering::Relaxed));
+    }
+    total
 }

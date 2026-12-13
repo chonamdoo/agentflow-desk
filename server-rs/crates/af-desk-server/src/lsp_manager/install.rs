@@ -1,16 +1,20 @@
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use af_desk_db::{ConsumeLspInstallCasInput, DeskDb, LspInstallCasOutcome, StoredLspInstallIntent};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+#[cfg(any(test, feature = "test-support"))]
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 use url::{Host, Url};
@@ -21,6 +25,7 @@ use super::LspError;
 const INTENT_TTL_MS: u64 = 15 * 60 * 1000;
 const MAX_PENDING_INTENTS: usize = 64;
 const MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+const HASH_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -73,20 +78,24 @@ impl LspLanguage {
         }
     }
 
-    pub fn allowed_official_hosts(self) -> &'static [&'static str] {
+    pub fn allowed_official_url_prefixes(self) -> &'static [&'static str] {
         match self {
             Self::Rust => &[
-                "github.com",
-                "objects.githubusercontent.com",
-                "static.rust-lang.org",
+                "https://github.com/rust-lang/rust-analyzer/releases/download/",
+                "https://static.rust-lang.org/",
             ],
-            Self::TypeScript => &["registry.npmjs.org"],
+            Self::TypeScript => &[
+                "https://registry.npmjs.org/typescript-language-server/-/",
+                "https://registry.npmjs.org/typescript/-/",
+            ],
             Self::Kotlin => &[
-                "github.com",
-                "objects.githubusercontent.com",
-                "download.jetbrains.com",
+                "https://github.com/Kotlin/kotlin-lsp/releases/download/",
+                "https://download.jetbrains.com/kotlin/",
             ],
-            Self::Swift => &["download.swift.org", "github.com"],
+            Self::Swift => &[
+                "https://download.swift.org/",
+                "https://github.com/swiftlang/sourcekit-lsp/releases/download/",
+            ],
         }
     }
 
@@ -115,27 +124,25 @@ pub fn discover_installed_binary(
     language: LspLanguage,
     path_override: Option<&OsString>,
 ) -> Option<DiscoveredBinary> {
-    if let Some(managed) = find_managed_binary(data_dir, language) {
-        return Some(DiscoveredBinary {
-            path: managed,
-            origin: BinaryOrigin::ManagedToolDir,
-        });
-    }
-    let path_var = path_override.cloned().or_else(|| env::var_os("PATH"))?;
-    let bin_name = language.server_name();
-    for dir in env::split_paths(&path_var) {
-        if !dir.is_absolute() {
-            continue;
-        }
-        let candidate = dir.join(bin_name);
-        if is_valid_executable_binary(&candidate) {
-            return Some(DiscoveredBinary {
-                path: candidate,
-                origin: BinaryOrigin::HostPath,
-            });
+    if let Some(path_var) = path_override.cloned().or_else(|| env::var_os("PATH")) {
+        let bin_name = language.server_name();
+        for dir in env::split_paths(&path_var) {
+            if !dir.is_absolute() {
+                continue;
+            }
+            let candidate = dir.join(bin_name);
+            if is_valid_executable_binary(&candidate) {
+                return Some(DiscoveredBinary {
+                    path: candidate,
+                    origin: BinaryOrigin::HostPath,
+                });
+            }
         }
     }
-    None
+    find_managed_binary(data_dir, language).map(|managed| DiscoveredBinary {
+        path: managed,
+        origin: BinaryOrigin::ManagedToolDir,
+    })
 }
 
 fn find_managed_binary(data_dir: &Path, language: LspLanguage) -> Option<PathBuf> {
@@ -144,24 +151,50 @@ fn find_managed_binary(data_dir: &Path, language: LspLanguage) -> Option<PathBuf
         .join("lsp")
         .join(language.server_name());
     let entries = fs::read_dir(&server_root).ok()?;
-    let mut versions: Vec<PathBuf> = entries
+    let mut versions: Vec<(String, PathBuf)> = entries
         .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            fs::symlink_metadata(path)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let valid_dir = fs::symlink_metadata(&path)
                 .map(|m| !m.file_type().is_symlink() && m.is_dir())
-                .unwrap_or(false)
+                .unwrap_or(false);
+            let name = entry.file_name().to_str()?.to_string();
+            valid_dir.then_some((name, path))
         })
         .collect();
-    versions.sort();
-    versions.reverse();
-    for version_dir in versions {
+    versions.sort_by(|a, b| compare_version_desc(&a.0, &b.0));
+    for (_, version_dir) in versions {
         let candidate = version_dir.join(language.server_name());
         if is_valid_executable_binary(&candidate) {
             return Some(candidate);
         }
     }
     None
+}
+
+fn compare_version_desc(a: &str, b: &str) -> CmpOrdering {
+    compare_version_asc(b, a)
+}
+
+fn compare_version_asc(a: &str, b: &str) -> CmpOrdering {
+    let mut a_parts = a.split(['.', '-', '_']);
+    let mut b_parts = b.split(['.', '-', '_']);
+    loop {
+        match (a_parts.next(), b_parts.next()) {
+            (Some(x), Some(y)) => {
+                let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+                    (Ok(nx), Ok(ny)) => nx.cmp(&ny),
+                    _ => x.cmp(y),
+                };
+                if ord != CmpOrdering::Equal {
+                    return ord;
+                }
+            }
+            (Some(_), None) => return CmpOrdering::Greater,
+            (None, Some(_)) => return CmpOrdering::Less,
+            (None, None) => return a.cmp(b),
+        }
+    }
 }
 
 pub fn is_valid_executable_binary(path: &Path) -> bool {
@@ -211,6 +244,15 @@ pub struct RequiredPermissions {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct InstallBinding {
+    pub owner: String,
+    pub host: String,
+    pub root: String,
+    pub policy_generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InstallPreviewInput {
     pub language: LspLanguage,
     pub version: String,
@@ -222,6 +264,10 @@ pub struct InstallPreviewInput {
 pub struct PendingInstallIntent {
     pub approval_id: String,
     pub intent_hash: String,
+    pub owner: String,
+    pub host: String,
+    pub root: String,
+    pub policy_generation: u64,
     pub language: LspLanguage,
     pub server_name: String,
     pub version: String,
@@ -304,6 +350,8 @@ impl InstallArtifactSource for StrictOfflineRejectSource {
 
 pub struct LspInstallCoordinator {
     data_dir: PathBuf,
+    db: Option<Arc<DeskDb>>,
+    path_override: Option<OsString>,
     intents: Mutex<HashMap<String, PendingInstallIntent>>,
     active_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
     in_progress_servers: Mutex<HashSet<LspLanguage>>,
@@ -312,9 +360,16 @@ pub struct LspInstallCoordinator {
 }
 
 impl LspInstallCoordinator {
-    pub fn new(data_dir: PathBuf, source: Arc<dyn InstallArtifactSource>) -> Self {
+    pub fn new(
+        data_dir: PathBuf,
+        db: Option<Arc<DeskDb>>,
+        path_override: Option<OsString>,
+        source: Arc<dyn InstallArtifactSource>,
+    ) -> Self {
         Self {
             data_dir,
+            db,
+            path_override,
             intents: Mutex::new(HashMap::new()),
             active_cancels: Mutex::new(HashMap::new()),
             in_progress_servers: Mutex::new(HashSet::new()),
@@ -324,17 +379,24 @@ impl LspInstallCoordinator {
     }
 
     pub fn state_for(&self, language: LspLanguage) -> InstallLifecycleState {
-        if discover_installed_binary(&self.data_dir, language, None).is_some() {
-            return InstallLifecycleState::Installed;
-        }
-        self.states
+        if let Some(explicit) = self
+            .states
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&language)
             .copied()
-            .unwrap_or(InstallLifecycleState::NotInstalled)
+        {
+            return explicit;
+        }
+        if discover_installed_binary(&self.data_dir, language, self.path_override.as_ref())
+            .is_some()
+        {
+            return InstallLifecycleState::Installed;
+        }
+        InstallLifecycleState::NotInstalled
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn active_install_count(&self) -> usize {
         self.in_progress_servers
             .lock()
@@ -344,8 +406,16 @@ impl LspInstallCoordinator {
 
     pub fn preview_install(
         &self,
+        binding: &InstallBinding,
         input: InstallPreviewInput,
     ) -> Result<PendingInstallIntent, LspError> {
+        if !is_local_desktop_owner_actor(&binding.owner) {
+            return Err(LspError::new(
+                StatusCode::FORBIDDEN,
+                "owner_approval_required",
+                "Only the local desktop owner may create LSP install proposals",
+            ));
+        }
         if input.language == LspLanguage::Swift && cfg!(not(target_os = "macos")) {
             return Err(LspError::new(
                 StatusCode::NOT_IMPLEMENTED,
@@ -372,6 +442,7 @@ impl LspInstallCoordinator {
             read_scope: "worktree_readonly_bridge".to_string(),
         };
         let intent_hash = compute_intent_hash(
+            binding,
             input.language,
             &input.version,
             &input.source,
@@ -382,6 +453,10 @@ impl LspInstallCoordinator {
         let intent = PendingInstallIntent {
             approval_id: format!("lsp-apr-{}", Uuid::new_v4()),
             intent_hash,
+            owner: binding.owner.clone(),
+            host: binding.host.clone(),
+            root: binding.root.clone(),
+            policy_generation: binding.policy_generation,
             language: input.language,
             server_name: input.language.server_name().to_string(),
             version: input.version,
@@ -390,26 +465,58 @@ impl LspInstallCoordinator {
             required_permissions,
             expires_at_ms: now.saturating_add(INTENT_TTL_MS),
         };
-        let mut guard = self.intents.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, existing| existing.expires_at_ms > now);
-        while guard.len() >= MAX_PENDING_INTENTS {
-            let Some(oldest) = guard
-                .iter()
-                .min_by_key(|(_, item)| item.expires_at_ms)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
+
+        if let Some(db) = &self.db {
+            let payload_json = serde_json::to_string(&intent).map_err(|_| {
+                LspError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "install_intent_store_failed",
+                    "Could not serialize LSP install intent",
+                )
+            })?;
+            let stored = StoredLspInstallIntent {
+                approval_id: intent.approval_id.clone(),
+                intent_hash: intent.intent_hash.clone(),
+                owner: intent.owner.clone(),
+                host: intent.host.clone(),
+                root: intent.root.clone(),
+                policy_generation: intent.policy_generation,
+                expires_at_ms: intent.expires_at_ms,
+                payload_json,
             };
-            guard.remove(&oldest);
+            db.store_lsp_install_intent(&stored, now).map_err(|_| {
+                LspError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "install_intent_store_failed",
+                    "Could not persist LSP install intent to database",
+                )
+            })?;
+        } else {
+            let mut guard = self.intents.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, existing| existing.expires_at_ms > now);
+            while guard.len() >= MAX_PENDING_INTENTS {
+                let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, item)| item.expires_at_ms)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                guard.remove(&oldest);
+            }
+            guard.insert(intent.approval_id.clone(), intent.clone());
         }
-        guard.insert(intent.approval_id.clone(), intent.clone());
-        drop(guard);
         self.set_state(input.language, InstallLifecycleState::PendingApproval);
         Ok(intent)
     }
 
     pub fn cancel_install(&self, approval_id: &str) -> Result<InstallLifecycleState, LspError> {
-        let removed_intent = self
+        let removed_db = self
+            .db
+            .as_deref()
+            .and_then(|db| db.delete_lsp_install_intent(approval_id).ok())
+            .flatten();
+        let removed_mem = self
             .intents
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -424,9 +531,15 @@ impl LspInstallCoordinator {
             let _ = tx.send(true);
             return Ok(InstallLifecycleState::Cancelled);
         }
-        if let Some(intent) = removed_intent {
-            self.set_state(intent.language, InstallLifecycleState::NotInstalled);
-            return Ok(InstallLifecycleState::NotInstalled);
+        if let Some(intent) = removed_mem {
+            self.set_state(intent.language, InstallLifecycleState::Cancelled);
+            return Ok(InstallLifecycleState::Cancelled);
+        }
+        if let Some(stored) = removed_db {
+            if let Ok(intent) = serde_json::from_str::<PendingInstallIntent>(&stored.payload_json) {
+                self.set_state(intent.language, InstallLifecycleState::Cancelled);
+            }
+            return Ok(InstallLifecycleState::Cancelled);
         }
         Err(LspError::new(
             StatusCode::NOT_FOUND,
@@ -450,11 +563,12 @@ impl LspInstallCoordinator {
 
     pub async fn approve_and_install(
         &self,
-        actor: &str,
+        binding: &InstallBinding,
         request: InstallApprovalRequest,
     ) -> Result<InstallExecutionResult, LspError> {
-        validate_owner_approval(actor, request.origin)?;
-        let intent = self.consume_intent_cas(&request.approval_id, &request.intent_hash)?;
+        validate_owner_approval(&binding.owner, request.origin)?;
+        let intent =
+            self.consume_intent_cas(binding, &request.approval_id, &request.intent_hash)?;
         {
             let mut active = self
                 .in_progress_servers
@@ -488,6 +602,9 @@ impl LspInstallCoordinator {
 
         match &result {
             Ok(_) => self.set_state(intent.language, InstallLifecycleState::Installed),
+            Err(err) if err.code == "install_cancelled" => {
+                self.set_state(intent.language, InstallLifecycleState::Cancelled)
+            }
             Err(_) => self.set_state(intent.language, InstallLifecycleState::NotInstalled),
         }
         result
@@ -495,10 +612,58 @@ impl LspInstallCoordinator {
 
     fn consume_intent_cas(
         &self,
+        binding: &InstallBinding,
         approval_id: &str,
         expected_hash: &str,
     ) -> Result<PendingInstallIntent, LspError> {
         let now = now_ms();
+        if let Some(db) = &self.db {
+            let outcome = db
+                .consume_lsp_install_intent_cas(&ConsumeLspInstallCasInput {
+                    approval_id,
+                    expected_intent_hash: expected_hash,
+                    expected_owner: &binding.owner,
+                    expected_host: &binding.host,
+                    expected_root: &binding.root,
+                    expected_policy_generation: binding.policy_generation,
+                    now_ms: now,
+                })
+                .map_err(|_| {
+                    LspError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "install_intent_store_failed",
+                        "Could not verify LSP install intent in database",
+                    )
+                })?;
+            return match outcome {
+                LspInstallCasOutcome::Consumed(stored) => serde_json::from_str::<
+                    PendingInstallIntent,
+                >(&stored.payload_json)
+                .map_err(|_| {
+                    LspError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "install_intent_store_failed",
+                        "Corrupted LSP install intent payload",
+                    )
+                }),
+                LspInstallCasOutcome::NotFoundOrExpired => Err(LspError::new(
+                    StatusCode::CONFLICT,
+                    "install_intent_expired_or_used",
+                    "Install approval intent was not found, already consumed, or expired",
+                )),
+                LspInstallCasOutcome::IntentHashMismatch => Err(LspError::new(
+                    StatusCode::CONFLICT,
+                    "install_intent_hash_mismatch",
+                    "Install approval intent hash does not match previewed proposal",
+                )),
+                LspInstallCasOutcome::BindingMismatch => Err(LspError::new(
+                    StatusCode::CONFLICT,
+                    "install_binding_mismatch",
+                    "Install approval owner, host, root, or policy generation changed since preview",
+                )),
+            };
+        }
+
         let mut guard = self.intents.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|_, item| item.expires_at_ms > now);
         let Some(existing) = guard.get(approval_id) else {
@@ -518,6 +683,17 @@ impl LspInstallCoordinator {
                 StatusCode::CONFLICT,
                 "install_intent_hash_mismatch",
                 "Install approval intent hash does not match previewed proposal",
+            ));
+        }
+        if existing.owner != binding.owner
+            || existing.host != binding.host
+            || existing.root != binding.root
+            || existing.policy_generation != binding.policy_generation
+        {
+            return Err(LspError::new(
+                StatusCode::CONFLICT,
+                "install_binding_mismatch",
+                "Install approval owner, host, root, or policy generation changed since preview",
             ));
         }
         guard.remove(approval_id).ok_or_else(|| {
@@ -556,18 +732,21 @@ impl LspInstallCoordinator {
         }
 
         let partial = partial_path(&intent.target_path);
+        let pin = sha256_pin_path(&intent.target_path);
+        let pin_partial = partial_path(&pin);
         let _ = fs::remove_file(&partial);
+        let _ = fs::remove_file(&pin_partial);
 
         let fetch_res = self
             .source
             .fetch_to_partial(&intent.source, &partial, cancel_rx)
             .await;
         if let Err(err) = fetch_res {
-            cleanup_failed_install(&partial, parent);
+            cleanup_failed_install(&partial, &pin, &pin_partial, parent);
             return Err(err);
         }
         if *cancel_rx.borrow() {
-            cleanup_failed_install(&partial, parent);
+            cleanup_failed_install(&partial, &pin, &pin_partial, parent);
             return Err(LspError::new(
                 StatusCode::CONFLICT,
                 "install_cancelled",
@@ -579,7 +758,7 @@ impl LspInstallCoordinator {
             match verify_partial_file(&partial, &intent.source.sha256, intent.source.size_bytes) {
                 Ok(verified) => verified,
                 Err(err) => {
-                    cleanup_failed_install(&partial, parent);
+                    cleanup_failed_install(&partial, &pin, &pin_partial, parent);
                     return Err(err);
                 }
             };
@@ -587,7 +766,7 @@ impl LspInstallCoordinator {
         if let Ok(existing_meta) = fs::symlink_metadata(&intent.target_path)
             && existing_meta.file_type().is_symlink()
         {
-            cleanup_failed_install(&partial, parent);
+            cleanup_failed_install(&partial, &pin, &pin_partial, parent);
             return Err(LspError::new(
                 StatusCode::FORBIDDEN,
                 "symlink_target_forbidden",
@@ -595,11 +774,20 @@ impl LspInstallCoordinator {
             ));
         }
 
+        if write_sha256_pin_sidecar_atomic(&pin, &pin_partial, &actual_sha).is_err() {
+            cleanup_failed_install(&partial, &pin, &pin_partial, parent);
+            return Err(LspError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "install_pin_write_failed",
+                "Could not persist SHA-256 verification pin for installed LSP binary",
+            ));
+        }
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&partial, fs::Permissions::from_mode(0o755)).map_err(|_| {
-                cleanup_failed_install(&partial, parent);
+                cleanup_failed_install(&partial, &pin, &pin_partial, parent);
                 LspError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "install_chmod_failed",
@@ -609,20 +797,11 @@ impl LspInstallCoordinator {
         }
 
         fs::rename(&partial, &intent.target_path).map_err(|_| {
-            cleanup_failed_install(&partial, parent);
+            cleanup_failed_install(&partial, &pin, &pin_partial, parent);
             LspError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "install_rename_failed",
                 "Could not atomically promote verified LSP binary",
-            )
-        })?;
-
-        write_sha256_pin_sidecar(&intent.target_path, &actual_sha).map_err(|_| {
-            let _ = fs::remove_file(&intent.target_path);
-            LspError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "install_pin_write_failed",
-                "Could not persist SHA-256 verification pin for installed LSP binary",
             )
         })?;
 
@@ -668,11 +847,33 @@ pub fn validate_owner_approval(actor: &str, origin: ApprovalOrigin) -> Result<()
 
 pub fn verify_managed_binary_integrity(binary_path: &Path) -> Result<(), LspError> {
     let pin_path = sha256_pin_path(binary_path);
-    let expected = fs::read_to_string(&pin_path).map_err(|_| {
+    let mut pin_file = open_readonly_nofollow(&pin_path).map_err(|_| {
         LspError::new(
             StatusCode::FORBIDDEN,
             "lsp_binary_integrity_failed",
             "Managed LSP binary is missing its SHA-256 verification pin",
+        )
+    })?;
+    let pin_meta = pin_file.metadata().map_err(|_| {
+        LspError::new(
+            StatusCode::FORBIDDEN,
+            "lsp_binary_integrity_failed",
+            "Managed LSP binary SHA-256 verification pin could not be inspected",
+        )
+    })?;
+    if !pin_meta.is_file() || pin_meta.len() > 256 {
+        return Err(LspError::new(
+            StatusCode::FORBIDDEN,
+            "lsp_binary_integrity_failed",
+            "Managed LSP binary SHA-256 verification pin is invalid",
+        ));
+    }
+    let mut expected = String::new();
+    pin_file.read_to_string(&mut expected).map_err(|_| {
+        LspError::new(
+            StatusCode::FORBIDDEN,
+            "lsp_binary_integrity_failed",
+            "Managed LSP binary SHA-256 verification pin could not be read",
         )
     })?;
     let expected_trimmed = expected.trim();
@@ -683,34 +884,22 @@ pub fn verify_managed_binary_integrity(binary_path: &Path) -> Result<(), LspErro
             "Managed LSP binary SHA-256 verification pin is malformed",
         ));
     }
-    let meta = fs::symlink_metadata(binary_path).map_err(|_| {
+
+    let mut bin_file = open_readonly_nofollow(binary_path).map_err(|_| {
         LspError::new(
             StatusCode::FORBIDDEN,
             "lsp_binary_integrity_failed",
-            "Managed LSP binary could not be inspected before execution",
+            "Managed LSP binary could not be opened safely before execution",
         )
     })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(LspError::new(
-            StatusCode::FORBIDDEN,
-            "lsp_binary_integrity_failed",
-            "Managed LSP binary cannot be a symlink",
-        ));
-    }
-    let bytes = fs::read(binary_path).map_err(|_| {
-        LspError::new(
-            StatusCode::FORBIDDEN,
-            "lsp_binary_integrity_failed",
-            "Managed LSP binary could not be read before execution",
-        )
-    })?;
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    let digest = hasher.finalize();
-    let mut actual_sha = String::with_capacity(64);
-    for b in digest {
-        actual_sha.push_str(&format!("{b:02x}"));
-    }
+    let (actual_sha, _) =
+        stream_sha256_bounded(&mut bin_file, MAX_ARTIFACT_BYTES, None).map_err(|_| {
+            LspError::new(
+                StatusCode::FORBIDDEN,
+                "lsp_binary_integrity_failed",
+                "Managed LSP binary failed streaming integrity read",
+            )
+        })?;
     let matches: bool = actual_sha
         .as_bytes()
         .ct_eq(expected_trimmed.as_bytes())
@@ -725,21 +914,127 @@ pub fn verify_managed_binary_integrity(binary_path: &Path) -> Result<(), LspErro
     Ok(())
 }
 
+fn open_readonly_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+fn stream_sha256_bounded(
+    file: &mut fs::File,
+    max_bytes: u64,
+    expected_bytes: Option<u64>,
+) -> Result<(String, u64), LspError> {
+    let meta = file.metadata().map_err(|_| {
+        LspError::new(
+            StatusCode::BAD_GATEWAY,
+            "install_read_failed",
+            "Could not inspect artifact metadata",
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(LspError::new(
+            StatusCode::FORBIDDEN,
+            "symlink_target_forbidden",
+            "Artifact must be a regular file",
+        ));
+    }
+    let meta_len = meta.len();
+    if meta_len > max_bytes {
+        return Err(LspError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "artifact_size_mismatch",
+            "Artifact exceeds maximum allowed byte size",
+        ));
+    }
+    if let Some(expected) = expected_bytes
+        && meta_len != expected
+    {
+        return Err(LspError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "artifact_size_mismatch",
+            format!("Artifact size mismatch: expected {expected} bytes, got {meta_len} bytes"),
+        ));
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; HASH_STREAM_CHUNK_BYTES];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf).map_err(|_| {
+            LspError::new(
+                StatusCode::BAD_GATEWAY,
+                "install_read_failed",
+                "Could not stream artifact bytes",
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(LspError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "artifact_size_mismatch",
+                "Artifact exceeded maximum allowed byte size during streaming verification",
+            ));
+        }
+        hasher.update(&buf[..n]);
+    }
+    if let Some(expected) = expected_bytes
+        && total != expected
+    {
+        return Err(LspError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "artifact_size_mismatch",
+            format!("Artifact size mismatch: expected {expected} bytes, got {total} bytes"),
+        ));
+    }
+    let digest = hasher.finalize();
+    let mut actual_sha = String::with_capacity(64);
+    for b in digest {
+        actual_sha.push_str(&format!("{b:02x}"));
+    }
+    Ok((actual_sha, total))
+}
+
 fn sha256_pin_path(target: &Path) -> PathBuf {
     let mut name = target.as_os_str().to_os_string();
     name.push(".sha256");
     PathBuf::from(name)
 }
 
-fn write_sha256_pin_sidecar(target: &Path, sha256_hex: &str) -> std::io::Result<()> {
-    let pin = sha256_pin_path(target);
-    fs::write(&pin, format!("{sha256_hex}\n"))?;
+fn write_sha256_pin_sidecar_atomic(
+    pin: &Path,
+    pin_partial: &Path,
+    sha256_hex: &str,
+) -> std::io::Result<()> {
+    let _ = fs::remove_file(pin_partial);
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&pin, fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    Ok(())
+    let mut file = opts.open(pin_partial)?;
+    file.write_all(format!("{sha256_hex}\n").as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    if let Ok(meta) = fs::symlink_metadata(pin)
+        && meta.file_type().is_symlink()
+    {
+        let _ = fs::remove_file(pin_partial);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "pin destination is a symlink",
+        ));
+    }
+    fs::rename(pin_partial, pin)
 }
 
 pub fn validate_pinned_version(version: &str) -> Result<(), LspError> {
@@ -816,11 +1111,11 @@ pub fn validate_official_source(
             "Only HTTPS official release URLs are allowed",
         ));
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
         return Err(LspError::new(
             StatusCode::BAD_REQUEST,
             "invalid_install_proposal",
-            "Embedded credentials in source URL are forbidden",
+            "Embedded credentials or non-default ports in source URL are forbidden",
         ));
     }
     let host_str = match parsed.host() {
@@ -854,15 +1149,23 @@ pub fn validate_official_source(
             "Localhost or internal domain is forbidden",
         ));
     }
-    if !language
-        .allowed_official_hosts()
-        .iter()
-        .any(|allowed| *allowed == host_str)
-    {
+    let normalized_url = parsed.as_str();
+    if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(LspError::new(
             StatusCode::FORBIDDEN,
             "untrusted_source_host",
-            format!("Host `{host_str}` is not in the trusted official release allowlist"),
+            "Official release artifact URLs cannot contain query strings or fragments",
+        ));
+    }
+    let prefix_ok = language
+        .allowed_official_url_prefixes()
+        .iter()
+        .any(|prefix| normalized_url.starts_with(prefix) && normalized_url.len() > prefix.len());
+    if !prefix_ok {
+        return Err(LspError::new(
+            StatusCode::FORBIDDEN,
+            "untrusted_source_host",
+            format!("URL `{normalized_url}` is outside the official repository prefix allowlist"),
         ));
     }
     Ok(host_str)
@@ -892,44 +1195,23 @@ fn verify_partial_file(
     expected_sha256: &str,
     expected_bytes: u64,
 ) -> Result<(String, u64), LspError> {
-    let meta = fs::symlink_metadata(partial).map_err(|_| {
-        LspError::new(
-            StatusCode::BAD_GATEWAY,
-            "install_artifact_missing",
-            "Downloaded partial artifact is missing",
-        )
+    let mut file = open_readonly_nofollow(partial).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            LspError::new(
+                StatusCode::BAD_GATEWAY,
+                "install_artifact_missing",
+                "Downloaded partial artifact is missing",
+            )
+        } else {
+            LspError::new(
+                StatusCode::FORBIDDEN,
+                "symlink_target_forbidden",
+                "Downloaded artifact cannot be a symlink or unreadable file",
+            )
+        }
     })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(LspError::new(
-            StatusCode::FORBIDDEN,
-            "symlink_target_forbidden",
-            "Downloaded artifact cannot be a symlink",
-        ));
-    }
-    let bytes = fs::read(partial).map_err(|_| {
-        LspError::new(
-            StatusCode::BAD_GATEWAY,
-            "install_read_failed",
-            "Could not read downloaded partial artifact",
-        )
-    })?;
-    let actual_len = bytes.len() as u64;
-    if actual_len != expected_bytes {
-        return Err(LspError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "artifact_size_mismatch",
-            format!(
-                "Artifact size mismatch: expected {expected_bytes} bytes, got {actual_len} bytes"
-            ),
-        ));
-    }
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    let digest = hasher.finalize();
-    let mut actual_sha = String::with_capacity(64);
-    for b in digest {
-        actual_sha.push_str(&format!("{b:02x}"));
-    }
+    let (actual_sha, actual_len) =
+        stream_sha256_bounded(&mut file, MAX_ARTIFACT_BYTES, Some(expected_bytes))?;
     let equal: bool = actual_sha
         .as_bytes()
         .ct_eq(expected_sha256.as_bytes())
@@ -944,8 +1226,10 @@ fn verify_partial_file(
     Ok((actual_sha, actual_len))
 }
 
-fn cleanup_failed_install(partial: &Path, parent_dir: &Path) {
+fn cleanup_failed_install(partial: &Path, pin: &Path, pin_partial: &Path, parent_dir: &Path) {
     let _ = fs::remove_file(partial);
+    let _ = fs::remove_file(pin_partial);
+    let _ = fs::remove_file(pin);
     if let Ok(mut entries) = fs::read_dir(parent_dir)
         && entries.next().is_none()
     {
@@ -983,6 +1267,7 @@ fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
 }
 
 fn compute_intent_hash(
+    binding: &InstallBinding,
     language: LspLanguage,
     version: &str,
     source: &InstallSourceSpec,
@@ -990,6 +1275,10 @@ fn compute_intent_hash(
     perms: &RequiredPermissions,
 ) -> String {
     let payload = serde_json::json!({
+        "owner": binding.owner,
+        "host": binding.host,
+        "root": binding.root,
+        "policyGeneration": binding.policy_generation,
         "language": language.as_str(),
         "serverName": language.server_name(),
         "version": version,
@@ -1007,6 +1296,7 @@ fn compute_intent_hash(
     out
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn write_bytes_cancellable(
     data: &[u8],
     chunk_size: usize,

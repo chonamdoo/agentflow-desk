@@ -42,8 +42,11 @@ pub async fn try_handle_lsp(
     decoded_path: &str,
     ctx: &LspRouteContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
-    let rest = decoded_path.strip_prefix("/api/lsp")?;
-    let sub = rest.trim_start_matches('/');
+    let sub = if decoded_path == "/api/lsp" {
+        ""
+    } else {
+        decoded_path.strip_prefix("/api/lsp/")?
+    };
 
     if !is_local_desktop_owner_actor(ctx.actor) {
         return Some(json_error_opts(
@@ -115,7 +118,8 @@ pub async fn try_handle_lsp(
                     ));
                 }
             };
-            match ctx.manager.installs().preview_install(input) {
+            let binding = ctx.manager.install_binding_for(ctx.actor);
+            match ctx.manager.installs().preview_install(&binding, input) {
                 Ok(intent) => Some(json_response_opts(
                     StatusCode::OK,
                     &json!({ "proposal": intent }),
@@ -161,10 +165,11 @@ pub async fn try_handle_lsp(
                     ));
                 }
             };
+            let binding = ctx.manager.install_binding_for(ctx.actor);
             match ctx
                 .manager
                 .installs()
-                .approve_and_install(ctx.actor, req)
+                .approve_and_install(&binding, req)
                 .await
             {
                 Ok(outcome) => Some(json_response_opts(

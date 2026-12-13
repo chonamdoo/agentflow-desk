@@ -610,6 +610,7 @@ impl ServerState {
                 .as_deref()
                 .unwrap_or(&config.lock_home)
                 .to_path_buf(),
+            config.instance_id.clone(),
             shutdown_tx.subscribe(),
             db.clone(),
         );

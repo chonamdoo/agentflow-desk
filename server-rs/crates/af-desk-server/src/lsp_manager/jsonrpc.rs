@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use http::StatusCode;
@@ -12,6 +12,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use super::LspError;
 use super::path_guard::{CanonicalWorktreeRoot, path_to_file_uri};
@@ -19,23 +20,23 @@ use super::path_guard::{CanonicalWorktreeRoot, path_to_file_uri};
 const MAX_LSP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LSP_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_LSP_HEADERS: usize = 32;
+const CANCEL_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+const SERVER_REPLY_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 
-const FORBIDDEN_WRITE_METHODS: &[&str] = &[
-    "workspace/applyEdit",
-    "textDocument/rename",
-    "textDocument/prepareRename",
-    "textDocument/formatting",
-    "textDocument/rangeFormatting",
-    "textDocument/onTypeFormatting",
-    "textDocument/codeAction",
-    "codeAction/resolve",
-    "workspace/executeCommand",
-    "workspace/willCreateFiles",
-    "workspace/willRenameFiles",
-    "workspace/willDeleteFiles",
-    "workspace/didCreateFiles",
-    "workspace/didRenameFiles",
-    "workspace/didDeleteFiles",
+const ALLOWED_CLIENT_METHODS: &[&str] = &[
+    "initialize",
+    "initialized",
+    "shutdown",
+    "exit",
+    "$/cancelRequest",
+    "textDocument/didOpen",
+    "textDocument/didChange",
+    "textDocument/didClose",
+    "textDocument/definition",
+    "textDocument/references",
+    "textDocument/documentSymbol",
+    "workspace/symbol",
+    "textDocument/diagnostic",
 ];
 
 type PendingResponseMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, LspError>>>>>;
@@ -78,17 +79,14 @@ pub enum ReadQueryKind {
 
 pub fn validate_readonly_method(method: &str) -> Result<(), LspError> {
     let trimmed = method.trim();
-    if FORBIDDEN_WRITE_METHODS
-        .iter()
-        .any(|forbidden| forbidden.eq_ignore_ascii_case(trimmed))
-    {
-        return Err(LspError::new(
-            StatusCode::FORBIDDEN,
-            "lsp_write_forbidden",
-            format!("LSP bridge is strictly read-only; method `{trimmed}` is forbidden"),
-        ));
+    if ALLOWED_CLIENT_METHODS.contains(&trimmed) {
+        return Ok(());
     }
-    Ok(())
+    Err(LspError::new(
+        StatusCode::FORBIDDEN,
+        "lsp_write_forbidden",
+        format!("LSP bridge is strictly read-only; method `{trimmed}` is not allowlisted"),
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +227,7 @@ pub struct LspConnection {
     discarded_late_responses: Arc<AtomicU64>,
     discarded_stale_diagnostics: Arc<AtomicU64>,
     blocked_server_edits: Arc<AtomicU64>,
+    unhealthy: Arc<AtomicBool>,
     position_encoding: PositionEncoding,
     reader_task: JoinHandle<()>,
 }
@@ -259,6 +258,7 @@ impl LspConnection {
         let discarded_late_responses = Arc::new(AtomicU64::new(0));
         let discarded_stale_diagnostics = Arc::new(AtomicU64::new(0));
         let blocked_server_edits = Arc::new(AtomicU64::new(0));
+        let unhealthy = Arc::new(AtomicBool::new(false));
         let encoding_slot = Arc::new(Mutex::new(PositionEncoding::Utf16));
 
         let reader_task = spawn_reader_loop(
@@ -273,6 +273,7 @@ impl LspConnection {
                 discarded_late_responses: Arc::clone(&discarded_late_responses),
                 discarded_stale_diagnostics: Arc::clone(&discarded_stale_diagnostics),
                 blocked_server_edits: Arc::clone(&blocked_server_edits),
+                unhealthy: Arc::clone(&unhealthy),
                 encoding_slot: Arc::clone(&encoding_slot),
             },
         );
@@ -288,6 +289,7 @@ impl LspConnection {
             discarded_late_responses,
             discarded_stale_diagnostics,
             blocked_server_edits,
+            unhealthy,
             position_encoding: PositionEncoding::Utf16,
             reader_task,
         };
@@ -333,12 +335,17 @@ impl LspConnection {
             .unwrap_or(PositionEncoding::Utf16);
         conn.position_encoding = negotiated;
         *encoding_slot.lock().await = negotiated;
-        conn.send_notification("initialized", json!({})).await?;
+        conn.send_notification("initialized", json!({}), init_timeout)
+            .await?;
         Ok(conn)
     }
 
     pub fn position_encoding(&self) -> PositionEncoding {
         self.position_encoding
+    }
+
+    pub fn is_unhealthy(&self) -> bool {
+        self.unhealthy.load(Ordering::Acquire)
     }
 
     pub fn discarded_late_responses(&self) -> u64 {
@@ -362,6 +369,7 @@ impl LspConnection {
         canonical_doc: &PathBuf,
         language_id: &str,
         override_text: Option<&str>,
+        write_timeout: Duration,
     ) -> Result<(String, String, i64), LspError> {
         let text = match override_text {
             Some(buf) => buf.to_string(),
@@ -377,31 +385,19 @@ impl LspConnection {
         };
         let uri = path_to_file_uri(canonical_doc)?;
         let digest = sha256_hex(text.as_bytes());
-        let action = {
-            let mut docs = self.open_documents.lock().await;
-            if let Some(existing) = docs.get_mut(canonical_doc) {
+        let planned = {
+            let docs = self.open_documents.lock().await;
+            if let Some(existing) = docs.get(canonical_doc) {
                 if existing.content_sha256 == digest {
                     None
                 } else {
-                    existing.version = existing.version.saturating_add(1);
-                    existing.content_sha256 = digest;
-                    existing.text = text.clone();
-                    Some((false, existing.version))
+                    Some((false, existing.version.saturating_add(1)))
                 }
             } else {
-                docs.insert(
-                    canonical_doc.clone(),
-                    OpenDocument {
-                        uri: uri.clone(),
-                        version: 1,
-                        content_sha256: digest,
-                        text: text.clone(),
-                    },
-                );
                 Some((true, 1))
             }
         };
-        let current_version = match action {
+        let current_version = match planned {
             Some((true, version)) => {
                 self.send_notification(
                     "textDocument/didOpen",
@@ -413,8 +409,18 @@ impl LspConnection {
                             "text": text,
                         }
                     }),
+                    write_timeout,
                 )
                 .await?;
+                self.open_documents.lock().await.insert(
+                    canonical_doc.clone(),
+                    OpenDocument {
+                        uri: uri.clone(),
+                        version,
+                        content_sha256: digest,
+                        text: text.clone(),
+                    },
+                );
                 version
             }
             Some((false, version)) => {
@@ -427,8 +433,18 @@ impl LspConnection {
                         },
                         "contentChanges": [{ "text": text }],
                     }),
+                    write_timeout,
                 )
                 .await?;
+                self.open_documents.lock().await.insert(
+                    canonical_doc.clone(),
+                    OpenDocument {
+                        uri: uri.clone(),
+                        version,
+                        content_sha256: digest,
+                        text: text.clone(),
+                    },
+                );
                 version
             }
             None => {
@@ -443,8 +459,14 @@ impl LspConnection {
         &self,
         query: DocumentPositionQuery<'_>,
     ) -> Result<Vec<NormalizedLocation>, LspError> {
+        let deadline = Instant::now() + query.timeout;
         let (uri, text, _) = self
-            .sync_document(query.canonical_doc, query.language_id, query.override_text)
+            .sync_document(
+                query.canonical_doc,
+                query.language_id,
+                query.override_text,
+                remaining_from(deadline),
+            )
             .await?;
         let encoded_col = convert_utf8_col_to_encoding(
             line_at(&text, query.line),
@@ -458,10 +480,10 @@ impl LspConnection {
                     "textDocument": { "uri": uri },
                     "position": { "line": query.line, "character": encoded_col }
                 }),
-                query.timeout,
+                remaining_from(deadline),
             )
             .await?;
-        Ok(self.normalize_locations(&raw))
+        Ok(self.normalize_locations(&raw).await)
     }
 
     pub async fn references(
@@ -469,8 +491,14 @@ impl LspConnection {
         query: DocumentPositionQuery<'_>,
         include_declaration: bool,
     ) -> Result<Vec<NormalizedLocation>, LspError> {
+        let deadline = Instant::now() + query.timeout;
         let (uri, text, _) = self
-            .sync_document(query.canonical_doc, query.language_id, query.override_text)
+            .sync_document(
+                query.canonical_doc,
+                query.language_id,
+                query.override_text,
+                remaining_from(deadline),
+            )
             .await?;
         let encoded_col = convert_utf8_col_to_encoding(
             line_at(&text, query.line),
@@ -485,10 +513,10 @@ impl LspConnection {
                     "position": { "line": query.line, "character": encoded_col },
                     "context": { "includeDeclaration": include_declaration }
                 }),
-                query.timeout,
+                remaining_from(deadline),
             )
             .await?;
-        Ok(self.normalize_locations(&raw))
+        Ok(self.normalize_locations(&raw).await)
     }
 
     pub async fn document_symbols(
@@ -498,8 +526,14 @@ impl LspConnection {
         override_text: Option<&str>,
         timeout: Duration,
     ) -> Result<Vec<NormalizedSymbol>, LspError> {
+        let deadline = Instant::now() + timeout;
         let (uri, text, _) = self
-            .sync_document(canonical_doc, language_id, override_text)
+            .sync_document(
+                canonical_doc,
+                language_id,
+                override_text,
+                remaining_from(deadline),
+            )
             .await?;
         let rel_path = self
             .worktree_root
@@ -511,10 +545,11 @@ impl LspConnection {
                 json!({
                     "textDocument": { "uri": uri }
                 }),
-                timeout,
+                remaining_from(deadline),
             )
             .await?;
-        Ok(self.normalize_document_symbols(&raw, &rel_path, &text))
+        let open_texts = self.snapshot_open_texts_by_rel_path().await;
+        Ok(self.normalize_document_symbols(&raw, &rel_path, &text, &open_texts))
     }
 
     pub async fn workspace_symbols(
@@ -525,7 +560,8 @@ impl LspConnection {
         let raw = self
             .send_request("workspace/symbol", json!({ "query": query }), timeout)
             .await?;
-        Ok(self.normalize_workspace_symbols(&raw))
+        let open_texts = self.snapshot_open_texts_by_rel_path().await;
+        Ok(self.normalize_workspace_symbols(&raw, &open_texts))
     }
 
     pub async fn diagnostics_for_document(
@@ -535,8 +571,14 @@ impl LspConnection {
         override_text: Option<&str>,
         pull_timeout: Duration,
     ) -> Result<(u64, Option<i64>, Vec<NormalizedDiagnostic>), LspError> {
+        let deadline = Instant::now() + pull_timeout;
         let (uri, text, version) = self
-            .sync_document(canonical_doc, language_id, override_text)
+            .sync_document(
+                canonical_doc,
+                language_id,
+                override_text,
+                remaining_from(deadline),
+            )
             .await?;
         if let Some(stored) = self.diagnostics.lock().await.get(&uri).cloned()
             && stored.document_version.is_none_or(|v| v == version)
@@ -547,7 +589,7 @@ impl LspConnection {
             .send_request(
                 "textDocument/diagnostic",
                 json!({ "textDocument": { "uri": uri } }),
-                pull_timeout,
+                remaining_from(deadline),
             )
             .await
             && let Some(items) = pulled.get("items").and_then(Value::as_array)
@@ -595,6 +637,7 @@ impl LspConnection {
         timeout: Duration,
     ) -> Result<Value, LspError> {
         validate_readonly_method(method)?;
+        let deadline = Instant::now() + timeout;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
@@ -604,22 +647,32 @@ impl LspConnection {
             "method": method,
             "params": params,
         });
-        if let Err(err) = write_lsp_message(&self.stdin, &payload).await {
+        if let Err(err) =
+            write_lsp_message_with_timeout(&self.stdin, &payload, remaining_from(deadline)).await
+        {
             self.pending.lock().await.remove(&id);
+            self.unhealthy.store(true, Ordering::Release);
             return Err(err);
         }
-        match tokio::time::timeout(timeout, rx).await {
+        match tokio::time::timeout(remaining_from(deadline), rx).await {
             Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(LspError::new(
-                StatusCode::BAD_GATEWAY,
-                "lsp_connection_closed",
-                "LSP server closed before replying",
-            )),
+            Ok(Err(_)) => {
+                self.unhealthy.store(true, Ordering::Release);
+                Err(LspError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "lsp_connection_closed",
+                    "LSP server closed before replying",
+                ))
+            }
             Err(_) => {
                 self.pending.lock().await.remove(&id);
-                let _ = self
-                    .send_notification("$/cancelRequest", json!({ "id": id }))
-                    .await;
+                if self
+                    .send_notification("$/cancelRequest", json!({ "id": id }), CANCEL_WRITE_TIMEOUT)
+                    .await
+                    .is_err()
+                {
+                    self.unhealthy.store(true, Ordering::Release);
+                }
                 Err(LspError::new(
                     StatusCode::GATEWAY_TIMEOUT,
                     "lsp_request_timeout",
@@ -629,33 +682,70 @@ impl LspConnection {
         }
     }
 
-    pub async fn send_notification(&self, method: &str, params: Value) -> Result<(), LspError> {
+    pub async fn send_notification(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<(), LspError> {
         validate_readonly_method(method)?;
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
-        write_lsp_message(&self.stdin, &payload).await
+        let res = write_lsp_message_with_timeout(
+            &self.stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": method,
+                "params": params,
+            }),
+            timeout,
+        )
+        .await;
+        if res.is_err() {
+            self.unhealthy.store(true, Ordering::Release);
+        }
+        res
     }
 
-    pub async fn shutdown_gracefully(&self, timeout: Duration) {
-        let _ = self.send_request("shutdown", Value::Null, timeout).await;
-        let _ = self.send_notification("exit", Value::Null).await;
+    pub async fn shutdown_gracefully(&self, timeout: Duration) -> bool {
+        if self.is_unhealthy() {
+            return false;
+        }
+        let deadline = Instant::now() + timeout;
+        if self
+            .send_request("shutdown", Value::Null, remaining_from(deadline))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        self.send_notification("exit", Value::Null, remaining_from(deadline))
+            .await
+            .is_ok()
     }
 
-    fn normalize_locations(&self, raw: &Value) -> Vec<NormalizedLocation> {
+    async fn snapshot_open_texts_by_rel_path(&self) -> HashMap<String, String> {
+        let docs = self.open_documents.lock().await;
+        let mut out = HashMap::with_capacity(docs.len());
+        for (path, doc) in docs.iter() {
+            if let Ok(rel) = path.strip_prefix(self.worktree_root.path()) {
+                out.insert(rel.to_string_lossy().replace('\\', "/"), doc.text.clone());
+            }
+        }
+        out
+    }
+
+    async fn normalize_locations(&self, raw: &Value) -> Vec<NormalizedLocation> {
+        let open_texts = self.snapshot_open_texts_by_rel_path().await;
         let mut out = Vec::new();
         match raw {
             Value::Array(items) => {
                 for item in items {
-                    if let Some(loc) = self.normalize_single_location(item) {
+                    if let Some(loc) = self.normalize_single_location(item, &open_texts) {
                         out.push(loc);
                     }
                 }
             }
             Value::Object(_) => {
-                if let Some(loc) = self.normalize_single_location(raw) {
+                if let Some(loc) = self.normalize_single_location(raw, &open_texts) {
                     out.push(loc);
                 }
             }
@@ -664,7 +754,11 @@ impl LspConnection {
         out
     }
 
-    fn normalize_single_location(&self, item: &Value) -> Option<NormalizedLocation> {
+    fn normalize_single_location(
+        &self,
+        item: &Value,
+        open_texts: &HashMap<String, String>,
+    ) -> Option<NormalizedLocation> {
         let (uri, range_val) =
             if let Some(target_uri) = item.get("targetUri").and_then(Value::as_str) {
                 (
@@ -676,8 +770,12 @@ impl LspConnection {
                 (item.get("uri").and_then(Value::as_str)?, item.get("range")?)
             };
         let rel_path = self.worktree_root.normalize_returned_uri(uri)?;
-        let doc_path = self.worktree_root.path().join(&rel_path);
-        let text = std::fs::read_to_string(&doc_path).unwrap_or_default();
+        let text = if let Some(buf) = open_texts.get(&rel_path) {
+            buf.clone()
+        } else {
+            let doc_path = self.worktree_root.path().join(&rel_path);
+            std::fs::read_to_string(&doc_path).unwrap_or_default()
+        };
         let range = normalize_range(range_val, &text, self.position_encoding)?;
         Some(NormalizedLocation {
             path: rel_path,
@@ -690,13 +788,14 @@ impl LspConnection {
         raw: &Value,
         rel_path: &str,
         text: &str,
+        open_texts: &HashMap<String, String>,
     ) -> Vec<NormalizedSymbol> {
         let Some(arr) = raw.as_array() else {
             return Vec::new();
         };
         let mut out = Vec::new();
         for item in arr {
-            self.collect_symbol_recursive(item, rel_path, text, None, &mut out);
+            self.collect_symbol_recursive(item, rel_path, text, None, open_texts, &mut out);
         }
         out
     }
@@ -707,6 +806,7 @@ impl LspConnection {
         default_rel_path: &str,
         text: &str,
         parent_name: Option<&str>,
+        open_texts: &HashMap<String, String>,
         out: &mut Vec<NormalizedSymbol>,
     ) {
         let Some(name) = item.get("name").and_then(Value::as_str) else {
@@ -720,7 +820,7 @@ impl LspConnection {
             .or_else(|| parent_name.map(ToOwned::to_owned));
 
         if let Some(location) = item.get("location") {
-            if let Some(loc) = self.normalize_single_location(location) {
+            if let Some(loc) = self.normalize_single_location(location, open_texts) {
                 out.push(NormalizedSymbol {
                     name: name.to_string(),
                     kind,
@@ -744,12 +844,23 @@ impl LspConnection {
         }
         if let Some(children) = item.get("children").and_then(Value::as_array) {
             for child in children {
-                self.collect_symbol_recursive(child, default_rel_path, text, Some(name), out);
+                self.collect_symbol_recursive(
+                    child,
+                    default_rel_path,
+                    text,
+                    Some(name),
+                    open_texts,
+                    out,
+                );
             }
         }
     }
 
-    fn normalize_workspace_symbols(&self, raw: &Value) -> Vec<NormalizedSymbol> {
+    fn normalize_workspace_symbols(
+        &self,
+        raw: &Value,
+        open_texts: &HashMap<String, String>,
+    ) -> Vec<NormalizedSymbol> {
         let Some(arr) = raw.as_array() else {
             return Vec::new();
         };
@@ -766,7 +877,7 @@ impl LspConnection {
             let Some(location) = item.get("location") else {
                 continue;
             };
-            if let Some(loc) = self.normalize_single_location(location) {
+            if let Some(loc) = self.normalize_single_location(location, open_texts) {
                 out.push(NormalizedSymbol {
                     name: name.to_string(),
                     kind,
@@ -784,6 +895,10 @@ impl Drop for LspConnection {
     fn drop(&mut self) {
         self.reader_task.abort();
     }
+}
+
+fn remaining_from(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
 }
 
 fn normalize_range(val: &Value, text: &str, encoding: PositionEncoding) -> Option<NormalizedRange> {
@@ -850,10 +965,18 @@ fn normalize_diagnostic_items(
     out
 }
 
-async fn write_lsp_message(
+async fn write_lsp_message_with_timeout(
     stdin: &Arc<Mutex<ChildStdin>>,
     payload: &Value,
+    timeout: Duration,
 ) -> Result<(), LspError> {
+    if timeout.is_zero() {
+        return Err(LspError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "lsp_request_timeout",
+            "LSP write deadline exceeded before acquiring stdin",
+        ));
+    }
     let body = serde_json::to_vec(payload).map_err(|_| {
         LspError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -862,29 +985,40 @@ async fn write_lsp_message(
         )
     })?;
     let header = format!("Content-Length: {}\r\n\r\n", body.len());
-    let mut guard = stdin.lock().await;
-    guard.write_all(header.as_bytes()).await.map_err(|_| {
-        LspError::new(
-            StatusCode::BAD_GATEWAY,
-            "lsp_write_failed",
-            "Failed to write LSP message header",
-        )
-    })?;
-    guard.write_all(&body).await.map_err(|_| {
-        LspError::new(
-            StatusCode::BAD_GATEWAY,
-            "lsp_write_failed",
-            "Failed to write LSP message body",
-        )
-    })?;
-    guard.flush().await.map_err(|_| {
-        LspError::new(
-            StatusCode::BAD_GATEWAY,
-            "lsp_write_failed",
-            "Failed to flush LSP message",
-        )
-    })?;
-    Ok(())
+    let write_future = async move {
+        let mut guard = stdin.lock().await;
+        guard.write_all(header.as_bytes()).await.map_err(|_| {
+            LspError::new(
+                StatusCode::BAD_GATEWAY,
+                "lsp_write_failed",
+                "Failed to write LSP message header",
+            )
+        })?;
+        guard.write_all(&body).await.map_err(|_| {
+            LspError::new(
+                StatusCode::BAD_GATEWAY,
+                "lsp_write_failed",
+                "Failed to write LSP message body",
+            )
+        })?;
+        guard.flush().await.map_err(|_| {
+            LspError::new(
+                StatusCode::BAD_GATEWAY,
+                "lsp_write_failed",
+                "Failed to flush LSP message",
+            )
+        })?;
+        Ok(())
+    };
+    tokio::time::timeout(timeout, write_future)
+        .await
+        .map_err(|_| {
+            LspError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "lsp_request_timeout",
+                "Timed out writing JSON-RPC frame to LSP stdin",
+            )
+        })?
 }
 
 async fn read_lsp_message(reader: &mut BufReader<ChildStdout>) -> Option<Value> {
@@ -892,11 +1026,15 @@ async fn read_lsp_message(reader: &mut BufReader<ChildStdout>) -> Option<Value> 
     let mut header_count = 0usize;
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line).await.ok()?;
+        let n = (&mut *reader)
+            .take((MAX_LSP_HEADER_LINE_BYTES + 1) as u64)
+            .read_line(&mut line)
+            .await
+            .ok()?;
         if n == 0 {
             return None;
         }
-        if line.len() > MAX_LSP_HEADER_LINE_BYTES {
+        if line.len() > MAX_LSP_HEADER_LINE_BYTES || !line.ends_with('\n') {
             return None;
         }
         let trimmed = line.trim();
@@ -933,6 +1071,7 @@ struct ReaderLoopContext {
     discarded_late_responses: Arc<AtomicU64>,
     discarded_stale_diagnostics: Arc<AtomicU64>,
     blocked_server_edits: Arc<AtomicU64>,
+    unhealthy: Arc<AtomicBool>,
     encoding_slot: Arc<Mutex<PositionEncoding>>,
 }
 
@@ -942,6 +1081,7 @@ fn spawn_reader_loop(stdout: ChildStdout, ctx: ReaderLoopContext) -> JoinHandle<
         while let Some(msg) = read_lsp_message(&mut reader).await {
             handle_incoming_message(&ctx, msg).await;
         }
+        ctx.unhealthy.store(true, Ordering::Release);
         let mut pending_guard = ctx.pending.lock().await;
         for (_, tx) in pending_guard.drain() {
             let _ = tx.send(Err(LspError::new(
@@ -985,24 +1125,21 @@ async fn handle_incoming_message(ctx: &ReaderLoopContext, msg: Value) {
     }
 
     if let (Some(id), Some(method_name)) = (msg.get("id"), method) {
-        let reply = if method_name.eq_ignore_ascii_case("workspace/applyEdit") {
-            ctx.blocked_server_edits.fetch_add(1, Ordering::Relaxed);
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {
-                    "code": -32601,
-                    "message": "Read-only LSP bridge forbids workspace/applyEdit"
-                }
-            })
-        } else {
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": Value::Null
-            })
-        };
-        let _ = write_lsp_message(&ctx.stdin, &reply).await;
+        ctx.blocked_server_edits.fetch_add(1, Ordering::Relaxed);
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": format!("Read-only LSP bridge rejects server request `{method_name}`")
+            }
+        });
+        if write_lsp_message_with_timeout(&ctx.stdin, &reply, SERVER_REPLY_WRITE_TIMEOUT)
+            .await
+            .is_err()
+        {
+            ctx.unhealthy.store(true, Ordering::Release);
+        }
         return;
     }
 
