@@ -7,6 +7,8 @@ import com.agentflow.mobile.core.model.RoomMessage
 import com.agentflow.mobile.core.model.RoomProgressState
 import com.agentflow.mobile.core.model.TailscaleHostValidator
 import com.agentflow.mobile.core.network.dto.BotToolEventListSerializer
+import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.core.network.interceptor.HostBinding
 import java.time.Instant
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -411,6 +413,8 @@ class DeskRealtimeClient(
     fun observeEvents(
         baseUrl: String,
         bearerToken: String?,
+        binding: HostBinding? = null,
+        onUnauthorized: () -> Unit = {},
     ): Flow<DeskRealtimeEvent> = channelFlow {
         val wsUrl = buildWebSocketUrl(baseUrl) ?: return@channelFlow
         if (!bearerToken.isNullOrBlank() && !TailscaleHostValidator.isSecureForBearer(baseUrl)) {
@@ -425,12 +429,16 @@ class DeskRealtimeClient(
         val attempt = AtomicInteger(0)
         val lastSeenSeq = AtomicReference<Long?>(null)
         val hasCompletedHandshake = AtomicBoolean(false)
-        while (currentCoroutineContext().isActive) {
+        val stopReconnect = AtomicBoolean(false)
+        while (currentCoroutineContext().isActive && !stopReconnect.get()) {
             val closedSignal = Channel<Unit>(Channel.CONFLATED)
             val socketClosed = AtomicBoolean(false)
             val requestBuilder = Request.Builder().url(wsUrl)
             if (!bearerToken.isNullOrBlank()) {
                 requestBuilder.header("Authorization", "Bearer $bearerToken")
+            }
+            if (binding != null) {
+                requestBuilder.tag(HostBinding::class.java, binding)
             }
 
             val socket = wsClient.newWebSocket(
@@ -488,18 +496,32 @@ class DeskRealtimeClient(
                     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                         webSocket.close(code, reason)
                         if (socketClosed.compareAndSet(false, true)) {
+                            if (isAuthRevokedCloseCode(code)) {
+                                stopReconnect.set(true)
+                                onUnauthorized()
+                            }
                             closedSignal.trySend(Unit)
                         }
                     }
 
                     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                         if (socketClosed.compareAndSet(false, true)) {
+                            if (isAuthRevokedCloseCode(code)) {
+                                stopReconnect.set(true)
+                                onUnauthorized()
+                            }
                             closedSignal.trySend(Unit)
                         }
                     }
 
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                         if (socketClosed.compareAndSet(false, true)) {
+                            if (response?.code == 401) {
+                                stopReconnect.set(true)
+                                onUnauthorized()
+                            } else if (t.message == DynamicHostInterceptor.HOST_BINDING_CHANGED_MESSAGE) {
+                                stopReconnect.set(true)
+                            }
                             closedSignal.trySend(Unit)
                         }
                     }
@@ -513,11 +535,18 @@ class DeskRealtimeClient(
                 socket.cancel()
             }
 
+            if (stopReconnect.get()) {
+                break
+            }
+
             val currentAttempt = attempt.getAndIncrement()
             val backoffMs = (initialReconnectDelayMs shl currentAttempt.coerceAtMost(4)).coerceAtMost(maxReconnectDelayMs)
             delay(backoffMs)
         }
     }
+
+    internal fun isAuthRevokedCloseCode(code: Int): Boolean =
+        code == 4401 || code == 4001 || code == 1008
 
     internal fun buildWebSocketUrl(baseUrl: String): String? {
         val parsed = baseUrl.trim().toHttpUrlOrNull() ?: return null
