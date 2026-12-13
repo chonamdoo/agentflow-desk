@@ -1,4 +1,4 @@
-import type { UiServerMessage } from "@codeden/contracts";
+import { type UiServerMessage, UiServerMessage as UiServerMessageSchema } from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -7,6 +7,7 @@ import {
   recordBotChatProgress,
   recordBotChatTerminal,
   resetBotChatProgressStore,
+  resolveActiveBotChatProgress,
 } from "@/components/bots/bot-chat-progress";
 import {
   applyLatestBotMessagesPage,
@@ -85,7 +86,7 @@ afterEach(() => {
 });
 
 describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separation", () => {
-  it("edits per-bot role, bot-only instructions, and tone separately from global user instructions and surfaces 403/offline errors without faking success", async () => {
+  it("edits and clears bot-only instructions using empty string, blocks mismatched 200 responses, surfaces tone GET/PUT errors, and refreshes cache without stale drafts", async () => {
     const requests: Array<{ method: string; path: string; body: unknown }> = [];
     let currentTone: {
       fileName: string;
@@ -94,7 +95,8 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
       bytes: number;
       updatedAt: number;
     } | null = null;
-    let rejectNextTone = false;
+    let rejectNextTonePut = false;
+    let returnStaleInstructions = false;
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -107,7 +109,7 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
         return jsonResponse({ botId: "bot-alpha", tone: currentTone });
       }
       if (path === "/api/bots/bot-alpha/tone" && method === "PUT") {
-        if (rejectNextTone) {
+        if (rejectNextTonePut) {
           return jsonResponse(
             { error: { message: "Readonly session cannot modify bot tone" } },
             403,
@@ -128,13 +130,22 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
         return jsonResponse({ ok: true, botId: "bot-alpha", removed: true });
       }
       if (path === "/api/bots/bot-alpha" && method === "PATCH") {
-        const p = body as { role?: string; instructionsMd?: string | null };
+        const p = body as { role?: string; instructionsMd?: string };
+        if (returnStaleInstructions) {
+          return jsonResponse({
+            bot: {
+              botId: "bot-alpha",
+              role: p.role,
+              instructionsMd: "서버가 삭제하지 않은 구 지침",
+            },
+          });
+        }
         return jsonResponse({
-          ok: true,
           bot: {
             botId: "bot-alpha",
             role: p.role,
-            instructionsMd: p.instructionsMd ?? null,
+            instructionsMd:
+              p.instructionsMd && p.instructionsMd.trim().length > 0 ? p.instructionsMd : null,
           },
         });
       }
@@ -153,13 +164,18 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
         onDispatchTicket={() => {}}
         onRefreshWorkspace={onRefreshWorkspace}
       />,
+      undefined,
+      { withRouter: true },
     );
 
-    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
+    fireEvent.click(await screen.findByTestId("toggle-inspector-btn"));
 
     const scopeNotice = await screen.findByTestId("bot-c10-user-instructions-scope");
     expect(scopeNotice.textContent).toContain("INSTRUCTIONS.md");
     expect(scopeNotice.textContent).toContain("이 봇 전용");
+    expect(screen.getByTestId("bot-c10-global-settings-link").getAttribute("href")).toBe(
+      "/settings",
+    );
 
     fireEvent.change(screen.getByTestId("bot-c10-role-input"), {
       target: { value: "릴리스 검수관" },
@@ -180,6 +196,34 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
       instructionsMd: "변경 근거와 위험만 3줄로 정리하세요.",
     });
 
+    returnStaleInstructions = true;
+    fireEvent.change(screen.getByTestId("bot-c10-instructions-input"), {
+      target: { value: "" },
+    });
+    fireEvent.click(screen.getByTestId("bot-c10-persona-save-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("bot-c10-persona-error").textContent).toContain(
+        "일치하지 않습니다",
+      );
+    });
+    expect(screen.queryByTestId("bot-c10-persona-saved")).toBeNull();
+
+    returnStaleInstructions = false;
+    fireEvent.click(screen.getByTestId("bot-c10-persona-save-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("bot-c10-persona-saved").textContent).toContain("비우기를 완료");
+    });
+    const lastPatch = requests
+      .filter((r) => r.method === "PATCH" && r.path === "/api/bots/bot-alpha")
+      .at(-1);
+    expect(lastPatch?.body).toEqual({
+      role: "릴리스 검수관",
+      instructionsMd: "",
+    });
+    expect((screen.getByTestId("bot-c10-instructions-input") as HTMLTextAreaElement).value).toBe(
+      "",
+    );
+
     fireEvent.change(screen.getByTestId("bot-c10-tone-filename"), {
       target: { value: "concise.md" },
     });
@@ -193,7 +237,7 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
       expect(screen.getByTestId("bot-c10-tone-status").textContent).toContain("concise.md");
     });
 
-    rejectNextTone = true;
+    rejectNextTonePut = true;
     fireEvent.change(screen.getByTestId("bot-c10-tone-content"), {
       target: { value: "권한 없는 변경 시도" },
     });
@@ -209,7 +253,9 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     fireEvent.click(screen.getByTestId("bot-c10-tone-delete-btn"));
     await waitFor(() => {
       expect(screen.getByTestId("bot-c10-tone-saved").textContent).toContain("제거했습니다");
+      expect(screen.getByTestId("bot-c10-tone-status").textContent).toBe("미설정");
     });
+    expect((screen.getByTestId("bot-c10-tone-content") as HTMLTextAreaElement).value).toBe("");
     expect(onRefreshWorkspace).toHaveBeenCalled();
 
     cleanup();
@@ -223,18 +269,67 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
       />,
     );
     expect((screen.getByTestId("bot-c10-role-input") as HTMLInputElement).value).toBe("단독 역할");
+    standalone.rerender(
+      <BotC10PersonaPanel
+        botId="bot-alpha"
+        initialRole="서버 갱신 역할"
+        initialInstructionsMd="서버 갱신 지침"
+        estopActive={false}
+        bootHold={false}
+      />,
+    );
+    expect((screen.getByTestId("bot-c10-role-input") as HTMLInputElement).value).toBe(
+      "서버 갱신 역할",
+    );
+    expect((screen.getByTestId("bot-c10-instructions-input") as HTMLTextAreaElement).value).toBe(
+      "서버 갱신 지침",
+    );
     standalone.unmount();
   });
 
-  it("preserves live bot.chat.progress across unmount/remount before first reply, never advances seq on ephemeral progress, and drops late heartbeats after terminal phase", async () => {
+  it("surfaces tone GET 403/500/offline errors instead of silently showing unset", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      jsonResponse({ error: { message: "Tone endpoint forbidden" } }, 403),
+    );
+
+    const view = render(
+      <BotC10PersonaPanel
+        botId="bot-ro"
+        initialRole="관찰자"
+        initialInstructionsMd={null}
+        estopActive={false}
+        bootHold={false}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bot-c10-tone-status").textContent).toBe("불러오기 실패");
+      expect(screen.getByTestId("bot-c10-tone-error").textContent).toContain(
+        "Tone endpoint forbidden",
+      );
+    });
+    expect(screen.getByTestId("bot-c10-tone-status").textContent).not.toBe("미설정");
+    view.unmount();
+  });
+
+  it("accepts ephemeral seq 0 progress, isolates conversations, resets on reconnect/resync, clears derived turn_id on base terminal, and unifies isFinal/statusCode termination", async () => {
     const client = createMockClient();
     let wsListener: ((msg: UiServerMessage) => void) | null = null;
+    let connStateListener: ((state: "connecting" | "open" | "closed") => void) | null = null;
     vi.spyOn(client, "subscribe").mockImplementation((_fromSeq, listener) => {
       wsListener = listener;
       return () => {
         wsListener = null;
       };
     });
+    vi.spyOn(client, "onConnectionChange").mockImplementation((listener) => {
+      connStateListener = listener;
+      listener("open");
+      return () => {
+        connStateListener = null;
+      };
+    });
+
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const stopRealtime = startRealtime(client, queryClient);
 
@@ -244,62 +339,48 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
       });
       const initialSeq = useConnectionStore.getState().seq;
 
-      const view = renderWithClient(
-        <BotWorkspace
-          bots={[makeBot("bot-alpha", "Alpha Bot")]}
-          selectedBotId="bot-alpha"
-          rooms={[]}
-          needsYouCards={[]}
-          studios={[]}
-          afProjects={[]}
-          onDispatchTicket={() => {}}
-          botMessages={[]}
-        />,
-      );
-
-      view.unmount();
-
-      act(() => {
-        wsListener?.({
-          type: "events",
-          events: [
-            {
-              seq: initialSeq + 50,
-              sessionId: null,
-              type: "bot.chat.progress",
-              payload: {
-                botId: "bot-alpha",
-                conversationId: "conv-1",
-                messageId: "msg-first",
-                phase: "pass1",
-                label: "Alpha Bot · 1단계: 4항목 분석 및 프롬프트 심화 중…",
-                heartbeat: false,
-                hasOutput: false,
-              },
-              ts: "2026-12-13T09:10:00.000Z",
+      const ephemeralSeqZeroFrame = UiServerMessageSchema.parse({
+        type: "events",
+        events: [
+          {
+            seq: 0,
+            sessionId: null,
+            type: "bot.chat.progress",
+            payload: {
+              botId: "bot-alpha",
+              conversationId: "conv-A",
+              messageId: "msg-1:pass1",
+              phase: "waiting_workspace",
+              label: "작업 폴더 대기 중…",
+              heartbeat: false,
+              hasOutput: false,
             },
-            {
-              seq: initialSeq + 50,
-              sessionId: null,
-              type: "bot.chat.progress",
-              payload: {
-                botId: "bot-alpha",
-                conversationId: "conv-1",
-                messageId: "msg-first",
-                phase: "pass2",
-                label: "Alpha Bot · 2단계: 재작성된 프롬프트 자동 실행 중…",
-                heartbeat: true,
-                hasOutput: true,
-              },
-              ts: "2026-12-13T09:10:08.000Z",
+            ts: "2026-12-13T09:10:00.000Z",
+          },
+          {
+            seq: 0,
+            sessionId: null,
+            type: "bot.chat.progress",
+            payload: {
+              botId: "bot-alpha",
+              conversationId: "conv-B",
+              messageId: "msg-other",
+              phase: "pass2",
+              label: "다른 대화 진행 중…",
+              heartbeat: false,
+              hasOutput: true,
             },
-          ],
-        });
+            ts: "2026-12-13T09:10:02.000Z",
+          },
+        ],
       });
 
+      act(() => {
+        wsListener?.(ephemeralSeqZeroFrame);
+      });
       expect(useConnectionStore.getState().seq).toBe(initialSeq);
 
-      const returned = renderWithClient(
+      const convAView = renderWithClient(
         <BotWorkspace
           bots={[makeBot("bot-alpha", "Alpha Bot")]}
           selectedBotId="bot-alpha"
@@ -308,13 +389,21 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
           studios={[]}
           afProjects={[]}
           onDispatchTicket={() => {}}
-          botMessages={[]}
+          botMessages={[
+            makeMessage({
+              messageId: "user-a",
+              conversationId: "conv-A",
+              role: "user",
+              content: "대화 A 질문",
+            }),
+          ]}
         />,
       );
 
-      const progressEl = screen.getByTestId("bot-chat-progress");
-      expect(progressEl.getAttribute("data-progress-phase")).toBe("pass2");
-      expect(progressEl.textContent).toContain("2단계: 재작성된 프롬프트 자동 실행 중…");
+      const progressA = screen.getByTestId("bot-chat-progress");
+      expect(progressA.getAttribute("data-progress-phase")).toBe("waiting_workspace");
+      expect(progressA.textContent).toContain("작업 폴더 대기 중…");
+      expect(progressA.textContent).not.toContain("다른 대화 진행 중…");
 
       act(() => {
         wsListener?.({
@@ -323,21 +412,19 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
             {
               seq: initialSeq + 1,
               sessionId: null,
-              type: "bot.chat.message",
+              type: "bot.chat.done",
               payload: {
                 botId: "bot-alpha",
-                conversationId: "conv-1",
-                messageId: "msg-first",
-                phase: "done",
-                isFinal: true,
-                contentRevision: 2,
+                conversationId: "conv-A",
+                messageId: "msg-1",
+                seq: 1,
+                content: "완료",
               },
-              ts: "2026-12-13T09:10:15.000Z",
+              ts: "2026-12-13T09:10:05.000Z",
             },
           ],
         });
       });
-
       expect(screen.queryByTestId("bot-chat-progress")).toBeNull();
 
       act(() => {
@@ -345,18 +432,158 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
           type: "bot.chat.progress",
           payload: {
             botId: "bot-alpha",
-            conversationId: "conv-1",
-            messageId: "msg-first",
+            conversationId: "conv-A",
+            messageId: "msg-1:pass2",
             phase: "pass2",
-            label: "늦게 도착한 하트비트",
+            label: "종결 후 늦은 파생 하트비트",
             heartbeat: true,
             hasOutput: false,
+            invocationId: null,
+            parentInvocationId: null,
           },
-          ts: "2026-12-13T09:10:20.000Z",
+          ts: "2026-12-13T09:10:08.000Z",
         });
       });
       expect(screen.queryByTestId("bot-chat-progress")).toBeNull();
-      returned.unmount();
+
+      act(() => {
+        wsListener?.({
+          type: "events",
+          events: [
+            {
+              seq: 0,
+              sessionId: null,
+              type: "bot.chat.progress",
+              payload: {
+                botId: "bot-alpha",
+                conversationId: "conv-A",
+                messageId: "msg-2",
+                phase: "pass1",
+                label: "isFinal 종결 테스트",
+                heartbeat: false,
+                hasOutput: false,
+              },
+              ts: "2026-12-13T09:11:00.000Z",
+            },
+          ],
+        });
+      });
+      expect(screen.getByTestId("bot-chat-progress").textContent).toContain("isFinal 종결 테스트");
+
+      act(() => {
+        wsListener?.({
+          type: "events",
+          events: [
+            {
+              seq: initialSeq + 2,
+              sessionId: null,
+              type: "bot.chat.message",
+              payload: {
+                botId: "bot-alpha",
+                conversationId: "conv-A",
+                messageId: "msg-2",
+                phase: "pending",
+                isFinal: true,
+                statusCode: "cancelled",
+              },
+              ts: "2026-12-13T09:11:03.000Z",
+            },
+          ],
+        });
+      });
+      expect(screen.queryByTestId("bot-chat-progress")).toBeNull();
+
+      expect(
+        resolveActiveBotChatProgress(
+          "bot-alpha",
+          "conv-A",
+          [
+            makeMessage({
+              messageId: "msg-3",
+              conversationId: "conv-A",
+              phase: "pending",
+              isFinal: true,
+              statusCode: "failed",
+            }),
+          ],
+          {
+            botId: "bot-alpha",
+            conversationId: "conv-A",
+            messageId: "msg-3:synthesis",
+            phase: "synthesis",
+            label: "종합 중",
+            heartbeat: false,
+            hasOutput: false,
+            startedAt: 1,
+            updatedAt: 2,
+          },
+        ),
+      ).toBeNull();
+
+      act(() => {
+        wsListener?.({
+          type: "events",
+          events: [
+            {
+              seq: 0,
+              sessionId: null,
+              type: "bot.chat.progress",
+              payload: {
+                botId: "bot-alpha",
+                conversationId: "conv-A",
+                messageId: "msg-reconnect",
+                phase: "pass1",
+                label: "재연결 전 진행 상태",
+                heartbeat: false,
+                hasOutput: false,
+              },
+              ts: "2026-12-13T09:12:00.000Z",
+            },
+          ],
+        });
+      });
+      expect(screen.getByTestId("bot-chat-progress").textContent).toContain("재연결 전 진행 상태");
+
+      act(() => {
+        connStateListener?.("closed");
+        connStateListener?.("open");
+      });
+      expect(screen.queryByTestId("bot-chat-progress")).toBeNull();
+
+      act(() => {
+        wsListener?.({
+          type: "events",
+          events: [
+            {
+              seq: 0,
+              sessionId: null,
+              type: "bot.chat.progress",
+              payload: {
+                botId: "bot-alpha",
+                conversationId: "conv-A",
+                messageId: "msg-resync",
+                phase: "pass1",
+                label: "resync 전 진행 상태",
+                heartbeat: false,
+                hasOutput: false,
+              },
+              ts: "2026-12-13T09:13:00.000Z",
+            },
+          ],
+        });
+      });
+      expect(screen.getByTestId("bot-chat-progress").textContent).toContain("resync 전 진행 상태");
+
+      act(() => {
+        wsListener?.({
+          type: "resync",
+          reason: "gap",
+          seq: initialSeq + 10,
+        });
+      });
+      expect(screen.queryByTestId("bot-chat-progress")).toBeNull();
+
+      convAView.unmount();
     } finally {
       stopRealtime();
     }
@@ -508,6 +735,6 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     expect(merged.applied).toBe(true);
     expect(merged.state.rows.map((row) => row.messageId)).toEqual(["m-alpha"]);
 
-    recordBotChatTerminal("bot-alpha", "msg-first");
+    recordBotChatTerminal("bot-alpha", "msg-first", "conv-1");
   });
 });

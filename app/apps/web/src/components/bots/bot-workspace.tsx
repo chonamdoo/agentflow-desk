@@ -1528,7 +1528,13 @@ export function BotWorkspace({
     return [...botMessages].sort(compareBotChatMessages);
   }, [botMessages]);
 
-  const liveBotProgress = useBotChatProgress(activeBot?.botId ?? null, chronologicalMessages);
+  const activeBotConversationId = chronologicalMessages.at(-1)?.conversationId || null;
+
+  const liveBotProgress = useBotChatProgress(
+    activeBot?.botId ?? null,
+    activeBotConversationId,
+    chronologicalMessages,
+  );
 
   const normalizedGenUiBlocks = useMemo(() => {
     return genUiBlocks

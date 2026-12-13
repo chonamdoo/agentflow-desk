@@ -1,4 +1,5 @@
 import { QueryClient, QueryClientContext, useQuery } from "@tanstack/react-query";
+import { Link, useRouter } from "@tanstack/react-router";
 import { useContext, useState } from "react";
 import {
   deleteBotToneFile,
@@ -22,6 +23,13 @@ export interface BotC10PersonaPanelProps {
   readonly onRefreshWorkspace?: () => void;
 }
 
+interface CommittedPersona {
+  readonly role: string;
+  readonly instructionsMd: string;
+  readonly baseRole: string;
+  readonly baseInstructionsMd: string;
+}
+
 export function BotC10PersonaPanel({
   botId,
   initialRole,
@@ -30,6 +38,7 @@ export function BotC10PersonaPanel({
   bootHold,
   onRefreshWorkspace,
 }: BotC10PersonaPanelProps) {
+  const router = useRouter({ warn: false });
   const contextClient = useContext(QueryClientContext);
   const [fallbackClient] = useState(
     () => new QueryClient({ defaultOptions: { queries: { retry: false } } }),
@@ -50,6 +59,7 @@ export function BotC10PersonaPanel({
 
   const [roleDraft, setRoleDraft] = useState<string | null>(null);
   const [instructionsDraft, setInstructionsDraft] = useState<string | null>(null);
+  const [committedPersona, setCommittedPersona] = useState<CommittedPersona | null>(null);
   const [toneFileNameDraft, setToneFileNameDraft] = useState<string | null>(null);
   const [toneContentDraft, setToneContentDraft] = useState<string | null>(null);
   const [personaBusy, setPersonaBusy] = useState(false);
@@ -59,11 +69,34 @@ export function BotC10PersonaPanel({
   const [toneError, setToneError] = useState<string | null>(null);
   const [toneSaved, setToneSaved] = useState<string | null>(null);
 
-  const roleValue = roleDraft ?? initialRole;
-  const instructionsValue = instructionsDraft ?? initialInstructionsMd ?? "";
-  const activeTone = toneQuery.data ?? null;
+  const serverInstructions = initialInstructionsMd ?? "";
+  const effectiveCommitted =
+    committedPersona &&
+    committedPersona.baseRole === initialRole &&
+    committedPersona.baseInstructionsMd === serverInstructions
+      ? committedPersona
+      : null;
+
+  const roleValue = roleDraft ?? effectiveCommitted?.role ?? initialRole;
+  const instructionsValue =
+    instructionsDraft ?? effectiveCommitted?.instructionsMd ?? serverInstructions;
+  const activeTone = toneQuery.isError ? null : (toneQuery.data ?? null);
   const toneFileName = toneFileNameDraft ?? activeTone?.fileName ?? "tone.md";
   const toneContent = toneContentDraft ?? activeTone?.content ?? "";
+  const toneLoadError =
+    toneQuery.isError && toneQuery.error instanceof Error
+      ? toneQuery.error.message
+      : toneQuery.isError
+        ? "봇 말투를 불러오지 못했습니다."
+        : null;
+  const visibleToneError = toneError ?? toneLoadError;
+  const toneStatusLabel = toneQuery.isPending
+    ? "불러오는 중..."
+    : toneQuery.isError
+      ? "불러오기 실패"
+      : activeTone
+        ? `${activeTone.fileName} · ${activeTone.sha256.slice(0, 8)}`
+        : "미설정";
   const locked = estopActive || bootHold;
 
   const handleSavePersona = async () => {
@@ -79,20 +112,32 @@ export function BotC10PersonaPanel({
     const trimmedInstructions = instructionsValue.trim();
     const result = await patchBotPersona(botId, {
       role: trimmedRole,
-      instructionsMd: trimmedInstructions.length > 0 ? trimmedInstructions : null,
+      instructionsMd: trimmedInstructions,
     });
     setPersonaBusy(false);
     if (!result.ok) {
       setPersonaError(result.error);
       return;
     }
-    setRoleDraft(result.bot?.role ?? trimmedRole);
-    setInstructionsDraft(
-      result.bot?.instructionsMd !== undefined
-        ? (result.bot.instructionsMd ?? "")
-        : trimmedInstructions,
+    const confirmedRole = (result.bot.role ?? "").trim();
+    const confirmedInstructions = (result.bot.instructionsMd ?? "").trim();
+    if (confirmedRole !== trimmedRole || confirmedInstructions !== trimmedInstructions) {
+      setPersonaError("서버 응답이 요청한 역할·전용 지침과 일치하지 않습니다.");
+      return;
+    }
+    setCommittedPersona({
+      role: confirmedRole,
+      instructionsMd: confirmedInstructions,
+      baseRole: initialRole,
+      baseInstructionsMd: serverInstructions,
+    });
+    setRoleDraft(null);
+    setInstructionsDraft(null);
+    setPersonaSaved(
+      confirmedInstructions.length > 0
+        ? "봇 역할과 전용 지침을 저장했습니다. 다음 턴부터 적용됩니다."
+        : "봇 역할 저장과 전용 지침 비우기를 완료했습니다. 다음 턴부터 적용됩니다.",
     );
-    setPersonaSaved("봇 역할과 전용 지침을 저장했습니다. 다음 턴부터 적용됩니다.");
     onRefreshWorkspace?.();
   };
 
@@ -114,8 +159,9 @@ export function BotC10PersonaPanel({
       setToneError(result.error);
       return;
     }
-    setToneFileNameDraft(result.tone.fileName);
-    setToneContentDraft(result.tone.content);
+    activeClient.setQueryData(["bot-tone-file", botId], result.tone);
+    setToneFileNameDraft(null);
+    setToneContentDraft(null);
     setToneSaved(`봇 말투(${result.tone.fileName})를 저장했습니다. 다음 턴부터 적용됩니다.`);
     await activeClient.invalidateQueries({ queryKey: ["bot-tone-file", botId] });
     onRefreshWorkspace?.();
@@ -131,12 +177,16 @@ export function BotC10PersonaPanel({
       setToneError(result.error);
       return;
     }
-    setToneFileNameDraft("tone.md");
-    setToneContentDraft("");
+    activeClient.setQueryData(["bot-tone-file", botId], null);
+    setToneFileNameDraft(null);
+    setToneContentDraft(null);
     setToneSaved("봇 전용 말투를 제거했습니다.");
     await activeClient.invalidateQueries({ queryKey: ["bot-tone-file", botId] });
     onRefreshWorkspace?.();
   };
+
+  const settingsLinkClass =
+    "shrink-0 text-[10.5px] font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline";
 
   return (
     <div
@@ -154,12 +204,23 @@ export function BotC10PersonaPanel({
             전용으로만 적용됩니다.
           </p>
         </div>
-        <a
-          href="/settings"
-          className="shrink-0 text-[10.5px] font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
-        >
-          공통 설정 →
-        </a>
+        {router ? (
+          <Link
+            to="/settings"
+            data-testid="bot-c10-global-settings-link"
+            className={settingsLinkClass}
+          >
+            공통 설정 →
+          </Link>
+        ) : (
+          <a
+            href="/settings"
+            data-testid="bot-c10-global-settings-link"
+            className={settingsLinkClass}
+          >
+            공통 설정 →
+          </a>
+        )}
       </div>
 
       <div className="flex flex-col gap-1.5">
@@ -244,7 +305,7 @@ export function BotC10PersonaPanel({
             data-testid="bot-c10-tone-status"
             className="font-mono text-[10px] text-muted-foreground"
           >
-            {activeTone ? `${activeTone.fileName} · ${activeTone.sha256.slice(0, 8)}` : "미설정"}
+            {toneStatusLabel}
           </span>
         </div>
         <input
@@ -295,13 +356,13 @@ export function BotC10PersonaPanel({
             {toneBusy ? "저장 중..." : "말투 저장"}
           </button>
         </div>
-        {toneError ? (
+        {visibleToneError ? (
           <p
             role="alert"
             data-testid="bot-c10-tone-error"
             className="text-[10.5px] text-[var(--failed,var(--status-failed))]"
           >
-            {toneError}
+            {visibleToneError}
           </p>
         ) : null}
         {toneSaved ? (

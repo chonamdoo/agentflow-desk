@@ -1,28 +1,17 @@
+import {
+  type BotChatProgressEvent,
+  BotChatProgressEvent as BotChatProgressEventSchema,
+  type BotChatProgressPayload,
+} from "@codeden/contracts";
 import { useCallback, useSyncExternalStore } from "react";
 import {
-  isBotMessageFinal,
-  isBotMessageInProgress,
+  isBotChatRowTerminal,
+  resolveBotChatPhaseMeta,
   resolveBotMessagePhase,
 } from "./bot-chat-state";
 import type { BotChatMessageRow } from "./bots-api";
 
-export interface BotChatProgressPayload {
-  readonly botId: string;
-  readonly conversationId: string;
-  readonly messageId: string;
-  readonly phase: string;
-  readonly label: string;
-  readonly heartbeat: boolean;
-  readonly hasOutput: boolean;
-  readonly invocationId?: string | null;
-  readonly parentInvocationId?: string | null;
-}
-
-export interface BotChatProgressEvent {
-  readonly type: "bot.chat.progress";
-  readonly payload: BotChatProgressPayload;
-  readonly ts: string;
-}
+export type { BotChatProgressEvent, BotChatProgressPayload };
 
 export interface BotChatProgressSnapshot {
   readonly botId: string;
@@ -36,10 +25,33 @@ export interface BotChatProgressSnapshot {
   readonly updatedAt: number;
 }
 
+interface TerminalEntry {
+  readonly botId: string;
+  readonly conversationId: string;
+  readonly messageId: string;
+}
+
 const MAX_TERMINAL_IDS = 256;
-const activeByBotId = new Map<string, BotChatProgressSnapshot>();
-const terminalMessageIds = new Set<string>();
+const activeByScope = new Map<string, BotChatProgressSnapshot>();
+const terminalEntries: TerminalEntry[] = [];
 const storeListeners = new Set<() => void>();
+
+function scopeKey(botId: string, conversationId: string): string {
+  return `${botId}\0${conversationId.trim()}`;
+}
+
+function conversationsMatch(a: string, b: string): boolean {
+  const left = a.trim();
+  const right = b.trim();
+  return !left || !right || left === right;
+}
+
+export function isSameBotTurnMessageId(a: string, b: string): boolean {
+  const left = a.trim();
+  const right = b.trim();
+  if (!left || !right) return false;
+  return left === right || left.startsWith(`${right}:`) || right.startsWith(`${left}:`);
+}
 
 function emitChange(): void {
   for (const listener of storeListeners) listener();
@@ -50,13 +62,36 @@ function parseEventEpoch(ts: string): number {
   return Number.isFinite(parsed) ? parsed : Date.now();
 }
 
-function rememberTerminal(messageId: string): void {
-  if (!messageId) return;
-  terminalMessageIds.add(messageId);
-  while (terminalMessageIds.size > MAX_TERMINAL_IDS) {
-    const oldest = terminalMessageIds.values().next().value;
-    if (oldest === undefined) break;
-    terminalMessageIds.delete(oldest);
+function isRememberedTerminal(botId: string, conversationId: string, messageId: string): boolean {
+  return terminalEntries.some(
+    (entry) =>
+      entry.botId === botId &&
+      conversationsMatch(entry.conversationId, conversationId) &&
+      isSameBotTurnMessageId(entry.messageId, messageId),
+  );
+}
+
+function rememberTerminal(botId: string, conversationId: string, messageId: string): void {
+  const trimmedBotId = botId.trim();
+  const trimmedMessageId = messageId.trim();
+  const trimmedConversationId = conversationId.trim();
+  if (!trimmedBotId || !trimmedMessageId) return;
+  const duplicateIndex = terminalEntries.findIndex(
+    (entry) =>
+      entry.botId === trimmedBotId &&
+      entry.conversationId === trimmedConversationId &&
+      entry.messageId === trimmedMessageId,
+  );
+  if (duplicateIndex >= 0) {
+    terminalEntries.splice(duplicateIndex, 1);
+  }
+  terminalEntries.push({
+    botId: trimmedBotId,
+    conversationId: trimmedConversationId,
+    messageId: trimmedMessageId,
+  });
+  while (terminalEntries.length > MAX_TERMINAL_IDS) {
+    terminalEntries.shift();
   }
 }
 
@@ -78,16 +113,19 @@ export function formatBotProgressStageLabel(phase: string): string {
 }
 
 export function recordBotChatProgress(event: BotChatProgressEvent): void {
-  const p = event.payload;
-  if (!p.botId || !p.messageId) return;
-  if (terminalMessageIds.has(p.messageId)) return;
-  const eventAt = parseEventEpoch(event.ts);
-  const existing = activeByBotId.get(p.botId);
-  const sameTurn = existing && existing.messageId === p.messageId;
-  const startedAt = sameTurn ? existing.startedAt : eventAt;
+  const parsed = BotChatProgressEventSchema.safeParse(event);
+  if (!parsed.success) return;
+  const p = parsed.data.payload;
+  const conversationId = p.conversationId.trim();
+  if (isRememberedTerminal(p.botId, conversationId, p.messageId)) return;
+  const eventAt = parseEventEpoch(parsed.data.ts);
+  const key = scopeKey(p.botId, conversationId);
+  const existing = activeByScope.get(key);
+  const sameTurn = existing ? isSameBotTurnMessageId(existing.messageId, p.messageId) : false;
+  const startedAt = sameTurn && existing ? existing.startedAt : eventAt;
   const next: BotChatProgressSnapshot = {
     botId: p.botId,
-    conversationId: p.conversationId,
+    conversationId,
     messageId: p.messageId,
     phase: p.phase || "working",
     label: p.label.trim() || formatBotProgressStageLabel(p.phase),
@@ -96,43 +134,93 @@ export function recordBotChatProgress(event: BotChatProgressEvent): void {
     startedAt,
     updatedAt: Math.max(startedAt, eventAt),
   };
-  activeByBotId.set(p.botId, next);
+  activeByScope.set(key, next);
   emitChange();
 }
 
-export function recordBotChatTerminal(botId: string, messageId: string): void {
-  if (!messageId) return;
-  rememberTerminal(messageId);
-  const existing = activeByBotId.get(botId);
-  if (existing && existing.messageId === messageId) {
-    activeByBotId.delete(botId);
+export function recordBotChatTerminal(botId: string, messageId: string, conversationId = ""): void {
+  const trimmedBotId = botId.trim();
+  const trimmedMessageId = messageId.trim();
+  if (!trimmedBotId || !trimmedMessageId) return;
+  const trimmedConversationId = conversationId.trim();
+  rememberTerminal(trimmedBotId, trimmedConversationId, trimmedMessageId);
+  let removed = false;
+  for (const [key, entry] of activeByScope.entries()) {
+    if (
+      entry.botId === trimmedBotId &&
+      conversationsMatch(entry.conversationId, trimmedConversationId) &&
+      isSameBotTurnMessageId(entry.messageId, trimmedMessageId)
+    ) {
+      activeByScope.delete(key);
+      removed = true;
+    }
+  }
+  if (removed) {
     emitChange();
   }
 }
 
 export function resetBotChatProgressStore(): void {
-  activeByBotId.clear();
-  terminalMessageIds.clear();
-  emitChange();
+  const hadEntries = activeByScope.size > 0 || terminalEntries.length > 0;
+  activeByScope.clear();
+  terminalEntries.length = 0;
+  if (hadEntries) {
+    emitChange();
+  }
+}
+
+function selectActiveProgressSnapshot(
+  botId: string | null,
+  conversationId: string | null,
+): BotChatProgressSnapshot | null {
+  if (!botId) return null;
+  const trimmedConversationId = conversationId?.trim() ?? "";
+  if (trimmedConversationId) {
+    return activeByScope.get(scopeKey(botId, trimmedConversationId)) ?? null;
+  }
+  let latest: BotChatProgressSnapshot | null = null;
+  for (const entry of activeByScope.values()) {
+    if (entry.botId !== botId) continue;
+    if (!latest || entry.updatedAt >= latest.updatedAt) {
+      latest = entry;
+    }
+  }
+  return latest;
 }
 
 export function resolveActiveBotChatProgress(
   botId: string | null,
+  conversationId: string | null,
   messages: readonly BotChatMessageRow[],
   liveSnapshot: BotChatProgressSnapshot | null,
 ): BotChatProgressSnapshot | null {
   if (!botId) return null;
+  const targetConversationId = conversationId?.trim() ?? "";
   if (liveSnapshot && liveSnapshot.botId === botId) {
-    const matched = messages.find((row) => row.messageId === liveSnapshot.messageId);
-    if (matched && isBotMessageFinal(matched)) {
-      return null;
+    const scopeMatches =
+      !targetConversationId ||
+      !liveSnapshot.conversationId ||
+      liveSnapshot.conversationId === targetConversationId;
+    if (scopeMatches) {
+      const matched = messages.find(
+        (row) =>
+          row.botId === botId &&
+          conversationsMatch(row.conversationId, liveSnapshot.conversationId) &&
+          isSameBotTurnMessageId(liveSnapshot.messageId, row.messageId),
+      );
+      if (matched && isBotChatRowTerminal(matched)) {
+        return null;
+      }
+      return liveSnapshot;
     }
-    return liveSnapshot;
   }
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const row = messages[i];
     if (row?.role !== "assistant" || row.botId !== botId) continue;
-    if (isBotMessageInProgress(row)) {
+    if (targetConversationId && row.conversationId !== targetConversationId) continue;
+    if (isBotChatRowTerminal(row)) continue;
+    const phaseMeta = resolveBotChatPhaseMeta(row);
+    if (phaseMeta.isInProgress) {
       const phase = resolveBotMessagePhase(row);
       return {
         botId,
@@ -152,6 +240,7 @@ export function resolveActiveBotChatProgress(
 
 export function useBotChatProgress(
   botId: string | null,
+  conversationId: string | null,
   messages: readonly BotChatMessageRow[],
 ): BotChatProgressSnapshot | null {
   const subscribe = useCallback((notify: () => void) => {
@@ -161,7 +250,7 @@ export function useBotChatProgress(
     };
   }, []);
   const liveSnapshot = useSyncExternalStore(subscribe, () =>
-    botId ? (activeByBotId.get(botId) ?? null) : null,
+    selectActiveProgressSnapshot(botId, conversationId),
   );
-  return resolveActiveBotChatProgress(botId, messages, liveSnapshot);
+  return resolveActiveBotChatProgress(botId, conversationId, messages, liveSnapshot);
 }

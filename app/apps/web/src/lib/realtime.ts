@@ -2,23 +2,25 @@ import {
   BotChatMessageEnvelope as BotChatMessageEnvelopeSchema,
   type BotChatMessageEvent,
   BotChatMessageEvent as BotChatMessageEventSchema,
+  BotChatProgressEnvelope as BotChatProgressEnvelopeSchema,
+  type BotChatProgressEvent,
+  BotChatProgressEvent as BotChatProgressEventSchema,
   type BotRealtimeEvent,
   BotRealtimeEvent as BotRealtimeEventSchema,
   type EventEnvelope,
   EventEnvelope as EventEnvelopeSchema,
   GITHUB_EVENT_TYPES,
   isAgentEnvelope,
-  isFinalBotMessagePhase,
-  parseBotMessagePhase,
   type RawEventEnvelope,
   type Snapshot,
 } from "@codeden/contracts";
 import type { QueryClient } from "@tanstack/react-query";
 import {
-  type BotChatProgressEvent,
   recordBotChatProgress,
   recordBotChatTerminal,
+  resetBotChatProgressStore,
 } from "@/components/bots/bot-chat-progress";
+import { isBotChatRowTerminal } from "@/components/bots/bot-chat-state";
 import { usageKeys } from "@/components/usage/api";
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -52,31 +54,6 @@ const botListeners = new Set<BotEventListener>();
 const botChatMessageListeners = new Set<BotChatMessageListener>();
 const botChatProgressListeners = new Set<BotChatProgressListener>();
 
-function parseBotChatProgressEvent(raw: RawEventEnvelope): BotChatProgressEvent | null {
-  if (raw.type !== "bot.chat.progress" || !raw.payload || typeof raw.payload !== "object") {
-    return null;
-  }
-  const p = raw.payload as Record<string, unknown>;
-  if (typeof p.botId !== "string" || !p.botId || typeof p.messageId !== "string" || !p.messageId) {
-    return null;
-  }
-  return {
-    type: "bot.chat.progress",
-    payload: {
-      botId: p.botId,
-      conversationId: typeof p.conversationId === "string" ? p.conversationId : "",
-      messageId: p.messageId,
-      phase: typeof p.phase === "string" ? p.phase : "working",
-      label: typeof p.label === "string" ? p.label : "",
-      heartbeat: p.heartbeat === true,
-      hasOutput: p.hasOutput === true,
-      invocationId: typeof p.invocationId === "string" ? p.invocationId : null,
-      parentInvocationId: typeof p.parentInvocationId === "string" ? p.parentInvocationId : null,
-    },
-    ts: raw.ts,
-  };
-}
-
 /** Subscribe to every parsed live event (toasts, notifications, cache invalidation). */
 export function onLiveEvent(listener: EnvelopeListener): () => void {
   listeners.add(listener);
@@ -102,7 +79,11 @@ export function dispatchBotEvent(event: BotRealtimeEvent): void {
   const parsed = BotRealtimeEventSchema.safeParse(event);
   if (!parsed.success) return;
   if (parsed.data.type === "bot.chat.done") {
-    recordBotChatTerminal(parsed.data.payload.botId, parsed.data.payload.messageId);
+    recordBotChatTerminal(
+      parsed.data.payload.botId,
+      parsed.data.payload.messageId,
+      parsed.data.payload.conversationId ?? "",
+    );
   }
   for (const listener of botListeners) listener(parsed.data);
 }
@@ -110,15 +91,27 @@ export function dispatchBotEvent(event: BotRealtimeEvent): void {
 export function dispatchBotChatMessageEvent(event: BotChatMessageEvent): void {
   const parsed = BotChatMessageEventSchema.safeParse(event);
   if (!parsed.success) return;
-  if (isFinalBotMessagePhase(parseBotMessagePhase(parsed.data.payload.phase))) {
-    recordBotChatTerminal(parsed.data.payload.botId, parsed.data.payload.messageId);
+  if (
+    isBotChatRowTerminal({
+      phase: parsed.data.payload.phase,
+      statusCode: parsed.data.payload.statusCode,
+      isFinal: parsed.data.payload.isFinal,
+    })
+  ) {
+    recordBotChatTerminal(
+      parsed.data.payload.botId,
+      parsed.data.payload.messageId,
+      parsed.data.payload.conversationId,
+    );
   }
   for (const listener of botChatMessageListeners) listener(parsed.data);
 }
 
 export function dispatchBotChatProgressEvent(event: BotChatProgressEvent): void {
-  recordBotChatProgress(event);
-  for (const listener of botChatProgressListeners) listener(event);
+  const parsed = BotChatProgressEventSchema.safeParse(event);
+  if (!parsed.success) return;
+  recordBotChatProgress(parsed.data);
+  for (const listener of botChatProgressListeners) listener(parsed.data);
 }
 
 /** Queries that depend on a session's working tree, refreshed when it changes. */
@@ -178,6 +171,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     previousSocketState = state;
     conn().setSocket(state);
     if (reconnected && !stopped) {
+      resetBotChatProgressStore();
       invalidateOtherQueries();
     }
   });
@@ -191,10 +185,15 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       }
       return;
     }
-    const botChatProgress = parseBotChatProgressEvent(raw);
-    if (botChatProgress) {
-      recordBotChatProgress(botChatProgress);
-      for (const listener of botChatProgressListeners) listener(botChatProgress);
+    const botChatProgress = BotChatProgressEnvelopeSchema.safeParse(raw);
+    if (botChatProgress.success) {
+      const event: BotChatProgressEvent = {
+        type: botChatProgress.data.type,
+        payload: botChatProgress.data.payload,
+        ts: botChatProgress.data.ts,
+      };
+      recordBotChatProgress(event);
+      for (const listener of botChatProgressListeners) listener(event);
       return;
     }
     const botChatMessage = BotChatMessageEnvelopeSchema.safeParse(raw);
@@ -206,8 +205,18 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         payload: env.payload,
         ts: env.ts,
       };
-      if (isFinalBotMessagePhase(parseBotMessagePhase(event.payload.phase))) {
-        recordBotChatTerminal(event.payload.botId, event.payload.messageId);
+      if (
+        isBotChatRowTerminal({
+          phase: event.payload.phase,
+          statusCode: event.payload.statusCode,
+          isFinal: event.payload.isFinal,
+        })
+      ) {
+        recordBotChatTerminal(
+          event.payload.botId,
+          event.payload.messageId,
+          event.payload.conversationId,
+        );
       }
       for (const listener of botChatMessageListeners) listener(event);
       return;
@@ -216,7 +225,11 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     if (!parsed.success) return;
     const env = parsed.data;
     if (env.type === "bot.chat.done") {
-      recordBotChatTerminal(env.payload.botId, env.payload.messageId);
+      recordBotChatTerminal(
+        env.payload.botId,
+        env.payload.messageId,
+        env.payload.conversationId ?? "",
+      );
     }
     if (isAgentEnvelope(env)) {
       useTranscriptsStore.getState().apply(env.sessionId, env.payload, env.seq, env.ts);
@@ -410,7 +423,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           if (!restartInProgress) for (const e of msg.events) apply(e);
           break;
         case "resync":
-          // The server can't replay the gap: reload everything and resubscribe.
+          resetBotChatProgressStore();
           if (msg.reason === "server_restarted") {
             if (!restartInProgress) {
               restartInProgress = true;
@@ -457,5 +470,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     stopHeartbeat();
     offState();
     unsubscribe?.();
+    resetBotChatProgressStore();
   };
 }

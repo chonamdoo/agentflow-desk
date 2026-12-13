@@ -516,7 +516,7 @@ export interface BotChatPhaseMeta {
 }
 
 export function resolveBotChatPhaseMeta(
-  row: Pick<BotChatMessageRow, "phase" | "statusCode">,
+  row: Pick<BotChatMessageRow, "phase" | "statusCode" | "isFinal">,
 ): BotChatPhaseMeta {
   const normalizedStatus = (row.statusCode ?? "").toLowerCase();
   const phase = resolveBotMessagePhase(row);
@@ -531,6 +531,17 @@ export function resolveBotChatPhaseMeta(
       label: "실패",
       tone: "failed",
       glyph: "alert",
+      isFinal: true,
+      isInProgress: false,
+      promotesCodingCompletion: false,
+    };
+  }
+  if (row.isFinal === true) {
+    return {
+      phase: phase === "done" ? "done" : phase,
+      label: phase === "done" ? "응답 완료" : "응답 기록",
+      tone: phase === "done" ? "done" : "idle",
+      glyph: "done",
       isFinal: true,
       isInProgress: false,
       promotesCodingCompletion: false,
@@ -589,6 +600,12 @@ export function resolveBotChatPhaseMeta(
     isInProgress: false,
     promotesCodingCompletion: false,
   };
+}
+
+export function isBotChatRowTerminal(
+  row: Pick<BotChatMessageRow, "phase" | "statusCode" | "isFinal">,
+): boolean {
+  return row.isFinal === true || resolveBotChatPhaseMeta(row).isFinal;
 }
 
 export interface BotChatSpeaker {
