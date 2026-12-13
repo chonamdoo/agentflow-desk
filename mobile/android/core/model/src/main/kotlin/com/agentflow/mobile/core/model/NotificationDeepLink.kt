@@ -91,6 +91,7 @@ data class NotificationHostContext(
     val sessionEpoch: Long = 0L,
     val authExpired: Boolean = false,
     val reachable: Boolean = true,
+    val hostHydrated: Boolean = true,
 ) {
     val isConnected: Boolean
         get() = !activeHostId.isNullOrBlank()
@@ -110,10 +111,17 @@ sealed interface NotificationDeepLinkGateState {
     data object Idle : NotificationDeepLinkGateState
 
     @Immutable
+    data class AwaitingHostHydration(
+        val request: NotificationDeepLinkRequest,
+    ) : NotificationDeepLinkGateState
+
+    @Immutable
     data class LockedPendingAuth(
         val request: NotificationDeepLinkRequest,
         val promptTitle: String,
         val promptSubtitle: String,
+        val initiatedHostId: String? = null,
+        val initiatedSessionEpoch: Long = 0L,
     ) : NotificationDeepLinkGateState
 
     @Immutable
@@ -121,6 +129,8 @@ sealed interface NotificationDeepLinkGateState {
         val request: NotificationDeepLinkRequest,
         val reason: NotificationDeepLinkBlockReason,
         val canRetryAuth: Boolean,
+        val initiatedHostId: String? = null,
+        val initiatedSessionEpoch: Long = 0L,
     ) : NotificationDeepLinkGateState
 
     @Immutable
@@ -130,6 +140,7 @@ sealed interface NotificationDeepLinkGateState {
         val readOnlyMode: Boolean,
         val hostSessionEpoch: Long,
         val requiresOnlineVerification: Boolean,
+        val verifiedHostId: String? = null,
     ) : NotificationDeepLinkGateState
 }
 
@@ -245,9 +256,9 @@ object NotificationDeepLinkParser {
         if (!uri.scheme.equals("agentflow", ignoreCase = true)) return null
         val host = uri.host?.lowercase() ?: return null
         val params = parseQuery(uri.rawQuery.orEmpty())
-        val expectedHostId = sanitizeOptionalId(params[EXTRA_HOST_ID])
-        val expectedEnvId = sanitizeOptionalId(params[EXTRA_ENVIRONMENT_ID])
-        val expectedDeviceId = sanitizeOptionalId(params[EXTRA_DEVICE_ID])
+        val expectedHostId = parseStrictOptionalId(params, EXTRA_HOST_ID) ?: return null
+        val expectedEnvId = parseStrictOptionalId(params, EXTRA_ENVIRONMENT_ID) ?: return null
+        val expectedDeviceId = parseStrictOptionalId(params, EXTRA_DEVICE_ID) ?: return null
         val fromLockScreen = parseBoolean(params[EXTRA_FROM_LOCK_SCREEN], defaultValue = false)
 
         return when (host) {
@@ -266,9 +277,9 @@ object NotificationDeepLinkParser {
                         sessionId = sanitizeOptionalId(params[EXTRA_SESSION_ID]),
                     ),
                     deliveryId = deliveryId,
-                    expectedHostId = expectedHostId,
-                    expectedEnvironmentId = expectedEnvId,
-                    expectedDeviceId = expectedDeviceId,
+                    expectedHostId = expectedHostId.value,
+                    expectedEnvironmentId = expectedEnvId.value,
+                    expectedDeviceId = expectedDeviceId.value,
                     requiresBiometricUnlock = requiresBiometric || fromLockScreen,
                     fromLockScreen = fromLockScreen,
                     receivedAtEpochMs = receivedAtEpochMs,
@@ -278,13 +289,13 @@ object NotificationDeepLinkParser {
                 val botId = sanitizeRequiredId(params[EXTRA_BOT_ID]) ?: return null
                 val sessionId = sanitizeOptionalId(params[EXTRA_SESSION_ID])
                 val deliveryId = sanitizeOptionalId(params[EXTRA_DELIVERY_ID]) ?: "bot:$botId:${sessionId.orEmpty()}"
-                val requiresBiometric = parseBoolean(params[EXTRA_REQUIRES_BIOMETRIC], defaultValue = fromLockScreen)
+                val requiresBiometric = parseBoolean(params[EXTRA_REQUIRES_BIOMETRIC], defaultValue = true)
                 NotificationDeepLinkRequest(
                     target = NotificationDeepLinkTarget.BotThread(botId = botId, sessionId = sessionId),
                     deliveryId = deliveryId,
-                    expectedHostId = expectedHostId,
-                    expectedEnvironmentId = expectedEnvId,
-                    expectedDeviceId = expectedDeviceId,
+                    expectedHostId = expectedHostId.value,
+                    expectedEnvironmentId = expectedEnvId.value,
+                    expectedDeviceId = expectedDeviceId.value,
                     requiresBiometricUnlock = requiresBiometric || fromLockScreen,
                     fromLockScreen = fromLockScreen,
                     receivedAtEpochMs = receivedAtEpochMs,
@@ -294,13 +305,13 @@ object NotificationDeepLinkParser {
                 val sessionId = sanitizeRequiredId(params[EXTRA_SESSION_ID]) ?: return null
                 val projectName = sanitizeDisplayLabel(params[EXTRA_PROJECT_NAME])
                 val deliveryId = sanitizeOptionalId(params[EXTRA_DELIVERY_ID]) ?: "session:$sessionId"
-                val requiresBiometric = parseBoolean(params[EXTRA_REQUIRES_BIOMETRIC], defaultValue = fromLockScreen)
+                val requiresBiometric = parseBoolean(params[EXTRA_REQUIRES_BIOMETRIC], defaultValue = true)
                 NotificationDeepLinkRequest(
                     target = NotificationDeepLinkTarget.ProjectSession(sessionId = sessionId, projectName = projectName),
                     deliveryId = deliveryId,
-                    expectedHostId = expectedHostId,
-                    expectedEnvironmentId = expectedEnvId,
-                    expectedDeviceId = expectedDeviceId,
+                    expectedHostId = expectedHostId.value,
+                    expectedEnvironmentId = expectedEnvId.value,
+                    expectedDeviceId = expectedDeviceId.value,
                     requiresBiometricUnlock = requiresBiometric || fromLockScreen,
                     fromLockScreen = fromLockScreen,
                     receivedAtEpochMs = receivedAtEpochMs,
@@ -309,29 +320,32 @@ object NotificationDeepLinkParser {
             "room" -> {
                 val roomId = sanitizeRequiredId(params[EXTRA_ROOM_ID]) ?: return null
                 val deliveryId = sanitizeOptionalId(params[EXTRA_DELIVERY_ID]) ?: "room:$roomId"
-                val requiresBiometric = parseBoolean(params[EXTRA_REQUIRES_BIOMETRIC], defaultValue = fromLockScreen)
+                val requiresBiometric = parseBoolean(params[EXTRA_REQUIRES_BIOMETRIC], defaultValue = true)
                 NotificationDeepLinkRequest(
                     target = NotificationDeepLinkTarget.RoomThread(roomId = roomId),
                     deliveryId = deliveryId,
-                    expectedHostId = expectedHostId,
-                    expectedEnvironmentId = expectedEnvId,
-                    expectedDeviceId = expectedDeviceId,
+                    expectedHostId = expectedHostId.value,
+                    expectedEnvironmentId = expectedEnvId.value,
+                    expectedDeviceId = expectedDeviceId.value,
                     requiresBiometricUnlock = requiresBiometric || fromLockScreen,
                     fromLockScreen = fromLockScreen,
                     receivedAtEpochMs = receivedAtEpochMs,
                 )
             }
             "qa" -> {
-                val anchor = QaDeepLinkParser.parse(trimmed) ?: return null
+                val parsedAnchor = QaDeepLinkParser.parse(trimmed) ?: return null
+                val safeAfRun = sanitizeRequiredId(parsedAnchor.afRun) ?: return null
+                val safeRequestId = sanitizeRequiredId(parsedAnchor.requestId) ?: return null
+                val anchor = parsedAnchor.copy(afRun = safeAfRun, requestId = safeRequestId)
                 val deliveryId = sanitizeOptionalId(params[EXTRA_DELIVERY_ID])
                     ?: "qa:${anchor.afRun}:${anchor.requestId}:${anchor.attempt ?: 0}"
-                val requiresBiometric = parseBoolean(params[EXTRA_REQUIRES_BIOMETRIC], defaultValue = fromLockScreen)
+                val requiresBiometric = parseBoolean(params[EXTRA_REQUIRES_BIOMETRIC], defaultValue = true)
                 NotificationDeepLinkRequest(
                     target = NotificationDeepLinkTarget.QaDetail(anchor),
                     deliveryId = deliveryId,
-                    expectedHostId = expectedHostId,
-                    expectedEnvironmentId = expectedEnvId,
-                    expectedDeviceId = expectedDeviceId,
+                    expectedHostId = expectedHostId.value,
+                    expectedEnvironmentId = expectedEnvId.value,
+                    expectedDeviceId = expectedDeviceId.value,
                     requiresBiometricUnlock = requiresBiometric || fromLockScreen,
                     fromLockScreen = fromLockScreen,
                     receivedAtEpochMs = receivedAtEpochMs,
@@ -339,13 +353,13 @@ object NotificationDeepLinkParser {
             }
             "notifications" -> {
                 val deliveryId = sanitizeOptionalId(params[EXTRA_DELIVERY_ID]) ?: "notifications:$receivedAtEpochMs"
-                val requiresBiometric = parseBoolean(params[EXTRA_REQUIRES_BIOMETRIC], defaultValue = fromLockScreen)
+                val requiresBiometric = parseBoolean(params[EXTRA_REQUIRES_BIOMETRIC], defaultValue = true)
                 NotificationDeepLinkRequest(
                     target = NotificationDeepLinkTarget.NotificationsInbox,
                     deliveryId = deliveryId,
-                    expectedHostId = expectedHostId,
-                    expectedEnvironmentId = expectedEnvId,
-                    expectedDeviceId = expectedDeviceId,
+                    expectedHostId = expectedHostId.value,
+                    expectedEnvironmentId = expectedEnvId.value,
+                    expectedDeviceId = expectedDeviceId.value,
                     requiresBiometricUnlock = requiresBiometric || fromLockScreen,
                     fromLockScreen = fromLockScreen,
                     receivedAtEpochMs = receivedAtEpochMs,
@@ -360,10 +374,36 @@ object NotificationDeepLinkParser {
         receivedAtEpochMs: Long = 0L,
     ): NotificationDeepLinkRequest? {
         if (extras.isEmpty()) return null
-        val expectedHostId = sanitizeOptionalId(extras[EXTRA_HOST_ID])
-        val expectedEnvId = sanitizeOptionalId(extras[EXTRA_ENVIRONMENT_ID])
-        val expectedDeviceId = sanitizeOptionalId(extras[EXTRA_DEVICE_ID])
+        val expectedHostId = parseStrictOptionalId(extras, EXTRA_HOST_ID) ?: return null
+        val expectedEnvId = parseStrictOptionalId(extras, EXTRA_ENVIRONMENT_ID) ?: return null
+        val expectedDeviceId = parseStrictOptionalId(extras, EXTRA_DEVICE_ID) ?: return null
         val fromLockScreen = parseBoolean(extras[EXTRA_FROM_LOCK_SCREEN], defaultValue = false)
+
+        if (extras[EXTRA_TARGET_KIND].equals("qa", ignoreCase = true)) {
+            val afRun = sanitizeRequiredId(extras[EXTRA_QA_AF_RUN]) ?: return null
+            val requestId = sanitizeRequiredId(extras[EXTRA_QA_REQUEST_ID]) ?: return null
+            val attempt = extras[EXTRA_QA_ATTEMPT]?.toIntOrNull()
+            val platform = QaPlatform.fromWire(extras[EXTRA_QA_PLATFORM])
+            val anchor = QaResumeAnchor(
+                afRun = afRun,
+                requestId = requestId,
+                attempt = attempt,
+                platform = platform,
+            )
+            val deliveryId = sanitizeOptionalId(extras[EXTRA_DELIVERY_ID])
+                ?: "qa:${anchor.afRun}:${anchor.requestId}:${anchor.attempt ?: 0}"
+            val requiresBiometric = parseBoolean(extras[EXTRA_REQUIRES_BIOMETRIC], defaultValue = true)
+            return NotificationDeepLinkRequest(
+                target = NotificationDeepLinkTarget.QaDetail(anchor),
+                deliveryId = deliveryId,
+                expectedHostId = expectedHostId.value,
+                expectedEnvironmentId = expectedEnvId.value,
+                expectedDeviceId = expectedDeviceId.value,
+                requiresBiometricUnlock = requiresBiometric || fromLockScreen,
+                fromLockScreen = fromLockScreen,
+                receivedAtEpochMs = receivedAtEpochMs,
+            )
+        }
 
         val approvalId = sanitizeRequiredId(
             extras[EXTRA_APPROVAL_ID] ?: extractApprovalIdFromCardId(extras[EXTRA_CARD_ID]),
@@ -380,9 +420,9 @@ object NotificationDeepLinkParser {
                     sessionId = sanitizeOptionalId(extras[EXTRA_SESSION_ID]),
                 ),
                 deliveryId = deliveryId,
-                expectedHostId = expectedHostId,
-                expectedEnvironmentId = expectedEnvId,
-                expectedDeviceId = expectedDeviceId,
+                expectedHostId = expectedHostId.value,
+                expectedEnvironmentId = expectedEnvId.value,
+                expectedDeviceId = expectedDeviceId.value,
                 requiresBiometricUnlock = requiresBiometric || fromLockScreen,
                 fromLockScreen = fromLockScreen,
                 receivedAtEpochMs = receivedAtEpochMs,
@@ -391,16 +431,19 @@ object NotificationDeepLinkParser {
 
         val qaPayload = QaPushPayloadParser.parseFromMap(extras)
         if (qaPayload != null) {
-            val anchor = qaPayload.toResumeAnchor()
+            val parsedAnchor = qaPayload.toResumeAnchor()
+            val safeAfRun = sanitizeRequiredId(parsedAnchor.afRun) ?: return null
+            val safeRequestId = sanitizeRequiredId(parsedAnchor.requestId) ?: return null
+            val anchor = parsedAnchor.copy(afRun = safeAfRun, requestId = safeRequestId)
             val deliveryId = sanitizeOptionalId(extras[EXTRA_DELIVERY_ID])
                 ?: "qa:${anchor.afRun}:${anchor.requestId}:${anchor.attempt ?: 0}"
-            val requiresBiometric = parseBoolean(extras[EXTRA_REQUIRES_BIOMETRIC], defaultValue = fromLockScreen)
+            val requiresBiometric = parseBoolean(extras[EXTRA_REQUIRES_BIOMETRIC], defaultValue = true)
             return NotificationDeepLinkRequest(
                 target = NotificationDeepLinkTarget.QaDetail(anchor),
                 deliveryId = deliveryId,
-                expectedHostId = expectedHostId,
-                expectedEnvironmentId = expectedEnvId,
-                expectedDeviceId = expectedDeviceId,
+                expectedHostId = expectedHostId.value,
+                expectedEnvironmentId = expectedEnvId.value,
+                expectedDeviceId = expectedDeviceId.value,
                 requiresBiometricUnlock = requiresBiometric || fromLockScreen,
                 fromLockScreen = fromLockScreen,
                 receivedAtEpochMs = receivedAtEpochMs,
@@ -410,13 +453,13 @@ object NotificationDeepLinkParser {
         val roomId = sanitizeRequiredId(extras[EXTRA_ROOM_ID])
         if (roomId != null) {
             val deliveryId = sanitizeOptionalId(extras[EXTRA_DELIVERY_ID]) ?: "room:$roomId"
-            val requiresBiometric = parseBoolean(extras[EXTRA_REQUIRES_BIOMETRIC], defaultValue = fromLockScreen)
+            val requiresBiometric = parseBoolean(extras[EXTRA_REQUIRES_BIOMETRIC], defaultValue = true)
             return NotificationDeepLinkRequest(
                 target = NotificationDeepLinkTarget.RoomThread(roomId = roomId),
                 deliveryId = deliveryId,
-                expectedHostId = expectedHostId,
-                expectedEnvironmentId = expectedEnvId,
-                expectedDeviceId = expectedDeviceId,
+                expectedHostId = expectedHostId.value,
+                expectedEnvironmentId = expectedEnvId.value,
+                expectedDeviceId = expectedDeviceId.value,
                 requiresBiometricUnlock = requiresBiometric || fromLockScreen,
                 fromLockScreen = fromLockScreen,
                 receivedAtEpochMs = receivedAtEpochMs,
@@ -427,13 +470,13 @@ object NotificationDeepLinkParser {
         if (botId != null) {
             val sessionId = sanitizeOptionalId(extras[EXTRA_SESSION_ID])
             val deliveryId = sanitizeOptionalId(extras[EXTRA_DELIVERY_ID]) ?: "bot:$botId:${sessionId.orEmpty()}"
-            val requiresBiometric = parseBoolean(extras[EXTRA_REQUIRES_BIOMETRIC], defaultValue = fromLockScreen)
+            val requiresBiometric = parseBoolean(extras[EXTRA_REQUIRES_BIOMETRIC], defaultValue = true)
             return NotificationDeepLinkRequest(
                 target = NotificationDeepLinkTarget.BotThread(botId = botId, sessionId = sessionId),
                 deliveryId = deliveryId,
-                expectedHostId = expectedHostId,
-                expectedEnvironmentId = expectedEnvId,
-                expectedDeviceId = expectedDeviceId,
+                expectedHostId = expectedHostId.value,
+                expectedEnvironmentId = expectedEnvId.value,
+                expectedDeviceId = expectedDeviceId.value,
                 requiresBiometricUnlock = requiresBiometric || fromLockScreen,
                 fromLockScreen = fromLockScreen,
                 receivedAtEpochMs = receivedAtEpochMs,
@@ -444,13 +487,13 @@ object NotificationDeepLinkParser {
         if (sessionId != null) {
             val projectName = sanitizeDisplayLabel(extras[EXTRA_PROJECT_NAME])
             val deliveryId = sanitizeOptionalId(extras[EXTRA_DELIVERY_ID]) ?: "session:$sessionId"
-            val requiresBiometric = parseBoolean(extras[EXTRA_REQUIRES_BIOMETRIC], defaultValue = fromLockScreen)
+            val requiresBiometric = parseBoolean(extras[EXTRA_REQUIRES_BIOMETRIC], defaultValue = true)
             return NotificationDeepLinkRequest(
                 target = NotificationDeepLinkTarget.ProjectSession(sessionId = sessionId, projectName = projectName),
                 deliveryId = deliveryId,
-                expectedHostId = expectedHostId,
-                expectedEnvironmentId = expectedEnvId,
-                expectedDeviceId = expectedDeviceId,
+                expectedHostId = expectedHostId.value,
+                expectedEnvironmentId = expectedEnvId.value,
+                expectedDeviceId = expectedDeviceId.value,
                 requiresBiometricUnlock = requiresBiometric || fromLockScreen,
                 fromLockScreen = fromLockScreen,
                 receivedAtEpochMs = receivedAtEpochMs,
@@ -459,13 +502,13 @@ object NotificationDeepLinkParser {
 
         if (extras[EXTRA_TARGET_KIND].equals("notifications", ignoreCase = true)) {
             val deliveryId = sanitizeOptionalId(extras[EXTRA_DELIVERY_ID]) ?: "notifications:$receivedAtEpochMs"
-            val requiresBiometric = parseBoolean(extras[EXTRA_REQUIRES_BIOMETRIC], defaultValue = fromLockScreen)
+            val requiresBiometric = parseBoolean(extras[EXTRA_REQUIRES_BIOMETRIC], defaultValue = true)
             return NotificationDeepLinkRequest(
                 target = NotificationDeepLinkTarget.NotificationsInbox,
                 deliveryId = deliveryId,
-                expectedHostId = expectedHostId,
-                expectedEnvironmentId = expectedEnvId,
-                expectedDeviceId = expectedDeviceId,
+                expectedHostId = expectedHostId.value,
+                expectedEnvironmentId = expectedEnvId.value,
+                expectedDeviceId = expectedDeviceId.value,
                 requiresBiometricUnlock = requiresBiometric || fromLockScreen,
                 fromLockScreen = fromLockScreen,
                 receivedAtEpochMs = receivedAtEpochMs,
@@ -521,6 +564,17 @@ object NotificationDeepLinkParser {
         map: Map<String, String>,
         receivedAtEpochMs: Long = 0L,
     ): NotificationDeepLinkRequest? = parseExtras(map, receivedAtEpochMs)
+
+    private data class OptionalIdValue(val value: String?)
+
+    private fun parseStrictOptionalId(
+        map: Map<String, String>,
+        key: String,
+    ): OptionalIdValue? {
+        if (!map.containsKey(key)) return OptionalIdValue(null)
+        val valid = sanitizeRequiredId(map[key]) ?: return null
+        return OptionalIdValue(valid)
+    }
 
     private fun extractApprovalIdFromCardId(cardId: String?): String? {
         val raw = cardId?.trim() ?: return null
@@ -610,6 +664,12 @@ object NotificationDeepLinkGateReducer {
                 activeGrant = null,
             )
         }
+        if (!hostContext.hostHydrated && !hostContext.isConnected) {
+            return current.copy(
+                gate = NotificationDeepLinkGateState.AwaitingHostHydration(request = request),
+                activeGrant = null,
+            )
+        }
         val block = validateHostAndSession(request, hostContext)
         if (block != null) {
             return current.copy(
@@ -633,6 +693,8 @@ object NotificationDeepLinkGateReducer {
                         request = request,
                         promptTitle = "지문 인증",
                         promptSubtitle = promptSubtitleFor(request.target),
+                        initiatedHostId = hostContext.activeHostId,
+                        initiatedSessionEpoch = hostContext.sessionEpoch,
                     ),
                     activeGrant = null,
                 )
@@ -645,6 +707,7 @@ object NotificationDeepLinkGateReducer {
                 readOnlyMode = hostContext.isReadOnly,
                 hostSessionEpoch = hostContext.sessionEpoch,
                 requiresOnlineVerification = !hostContext.reachable,
+                verifiedHostId = hostContext.activeHostId,
             ),
         )
     }
@@ -655,9 +718,11 @@ object NotificationDeepLinkGateReducer {
         biometricAvailable: Boolean,
         hostContext: NotificationHostContext,
     ): NotificationDeepLinkMachineState {
-        val request = when (val gate = current.gate) {
-            is NotificationDeepLinkGateState.LockedPendingAuth -> gate.request
-            is NotificationDeepLinkGateState.Blocked -> if (gate.canRetryAuth) gate.request else return current
+        val (request, initiatedHostId, initiatedSessionEpoch) = when (val gate = current.gate) {
+            is NotificationDeepLinkGateState.LockedPendingAuth ->
+                Triple(gate.request, gate.initiatedHostId, gate.initiatedSessionEpoch)
+            is NotificationDeepLinkGateState.Blocked ->
+                if (gate.canRetryAuth) Triple(gate.request, gate.initiatedHostId, gate.initiatedSessionEpoch) else return current
             else -> return current
         }
         if (request.deliveryId in current.consumedDeliveryIds) {
@@ -665,6 +730,16 @@ object NotificationDeepLinkGateReducer {
                 gate = NotificationDeepLinkGateState.Blocked(
                     request = request,
                     reason = NotificationDeepLinkBlockReason.DUPLICATE_DELIVERY,
+                    canRetryAuth = false,
+                ),
+                activeGrant = null,
+            )
+        }
+        if (hasHostSessionSwitched(initiatedHostId, initiatedSessionEpoch, hostContext)) {
+            return current.copy(
+                gate = NotificationDeepLinkGateState.Blocked(
+                    request = request,
+                    reason = NotificationDeepLinkBlockReason.CREDENTIAL_MISMATCH,
                     canRetryAuth = false,
                 ),
                 activeGrant = null,
@@ -697,6 +772,8 @@ object NotificationDeepLinkGateReducer {
                     request = request,
                     reason = NotificationDeepLinkBlockReason.BIOMETRIC_CANCELLED,
                     canRetryAuth = true,
+                    initiatedHostId = initiatedHostId,
+                    initiatedSessionEpoch = initiatedSessionEpoch,
                 ),
                 activeGrant = null,
             )
@@ -716,6 +793,7 @@ object NotificationDeepLinkGateReducer {
                 readOnlyMode = hostContext.isReadOnly,
                 hostSessionEpoch = hostContext.sessionEpoch,
                 requiresOnlineVerification = !hostContext.reachable,
+                verifiedHostId = activeHostId,
             ),
             activeGrant = BiometricUnlockGrant(
                 hostId = activeHostId,
@@ -731,6 +809,16 @@ object NotificationDeepLinkGateReducer {
     ): NotificationDeepLinkMachineState {
         val gate = current.gate as? NotificationDeepLinkGateState.Blocked ?: return current
         if (!gate.canRetryAuth) return current
+        if (hasHostSessionSwitched(gate.initiatedHostId, gate.initiatedSessionEpoch, hostContext)) {
+            return current.copy(
+                gate = NotificationDeepLinkGateState.Blocked(
+                    request = gate.request,
+                    reason = NotificationDeepLinkBlockReason.CREDENTIAL_MISMATCH,
+                    canRetryAuth = false,
+                ),
+                activeGrant = null,
+            )
+        }
         val block = validateHostAndSession(gate.request, hostContext)
         if (block != null) {
             return current.copy(
@@ -747,6 +835,8 @@ object NotificationDeepLinkGateReducer {
                 request = gate.request,
                 promptTitle = "지문 인증",
                 promptSubtitle = promptSubtitleFor(gate.request.target),
+                initiatedHostId = gate.initiatedHostId ?: hostContext.activeHostId,
+                initiatedSessionEpoch = if (gate.initiatedHostId != null) gate.initiatedSessionEpoch else hostContext.sessionEpoch,
             ),
             activeGrant = null,
         )
@@ -782,6 +872,8 @@ object NotificationDeepLinkGateReducer {
                         request = gate.request,
                         promptTitle = "지문 인증",
                         promptSubtitle = promptSubtitleFor(gate.request.target),
+                        initiatedHostId = gate.verifiedHostId,
+                        initiatedSessionEpoch = gate.hostSessionEpoch,
                     )
                 } else {
                     gate
@@ -799,11 +891,40 @@ object NotificationDeepLinkGateReducer {
         current: NotificationDeepLinkMachineState,
         hostContext: NotificationHostContext,
     ): NotificationDeepLinkMachineState {
-        val request = when (val gate = current.gate) {
-            NotificationDeepLinkGateState.Idle -> return current.copy(activeGrant = null)
-            is NotificationDeepLinkGateState.LockedPendingAuth -> gate.request
-            is NotificationDeepLinkGateState.Blocked -> gate.request
-            is NotificationDeepLinkGateState.ReadyToRoute -> gate.request
+        val gate = current.gate
+        if (gate is NotificationDeepLinkGateState.Idle) {
+            return current.copy(activeGrant = null)
+        }
+        if (gate is NotificationDeepLinkGateState.AwaitingHostHydration) {
+            if (!hostContext.hostHydrated && !hostContext.isConnected) {
+                return current
+            }
+            return receive(
+                current = current.copy(gate = NotificationDeepLinkGateState.Idle, activeGrant = null),
+                request = gate.request,
+                hostContext = hostContext,
+            )
+        }
+        val (request, initiatedHostId, initiatedSessionEpoch) = when (gate) {
+            is NotificationDeepLinkGateState.LockedPendingAuth ->
+                Triple(gate.request, gate.initiatedHostId, gate.initiatedSessionEpoch)
+            is NotificationDeepLinkGateState.Blocked ->
+                Triple(gate.request, gate.initiatedHostId, gate.initiatedSessionEpoch)
+            is NotificationDeepLinkGateState.ReadyToRoute ->
+                Triple(gate.request, gate.verifiedHostId, gate.hostSessionEpoch)
+            else -> return current
+        }
+        if (gate !is NotificationDeepLinkGateState.Blocked || gate.canRetryAuth) {
+            if (hasHostSessionSwitched(initiatedHostId, initiatedSessionEpoch, hostContext)) {
+                return current.copy(
+                    gate = NotificationDeepLinkGateState.Blocked(
+                        request = request,
+                        reason = NotificationDeepLinkBlockReason.CREDENTIAL_MISMATCH,
+                        canRetryAuth = false,
+                    ),
+                    activeGrant = null,
+                )
+            }
         }
         val block = validateHostAndSession(request, hostContext)
         if (block != null) {
@@ -820,13 +941,15 @@ object NotificationDeepLinkGateReducer {
             current.activeGrant.hostId == hostContext.activeHostId &&
             current.activeGrant.sessionEpoch == hostContext.sessionEpoch &&
             current.activeGrant.deliveryId == request.deliveryId
-        val nextGate = when (val gate = current.gate) {
+        val nextGate = when (gate) {
             is NotificationDeepLinkGateState.ReadyToRoute -> {
                 if (requiresBiometric(request) && !grantStillValid) {
                     NotificationDeepLinkGateState.LockedPendingAuth(
                         request = request,
                         promptTitle = "지문 인증",
                         promptSubtitle = promptSubtitleFor(request.target),
+                        initiatedHostId = hostContext.activeHostId,
+                        initiatedSessionEpoch = hostContext.sessionEpoch,
                     )
                 } else {
                     gate.copy(
@@ -834,6 +957,7 @@ object NotificationDeepLinkGateReducer {
                         readOnlyMode = hostContext.isReadOnly,
                         hostSessionEpoch = hostContext.sessionEpoch,
                         requiresOnlineVerification = !hostContext.reachable,
+                        verifiedHostId = hostContext.activeHostId,
                     )
                 }
             }
@@ -843,6 +967,17 @@ object NotificationDeepLinkGateReducer {
             gate = nextGate,
             activeGrant = if (grantStillValid) current.activeGrant else null,
         )
+    }
+
+    private fun hasHostSessionSwitched(
+        initiatedHostId: String?,
+        initiatedSessionEpoch: Long,
+        hostContext: NotificationHostContext,
+    ): Boolean {
+        if (initiatedHostId.isNullOrBlank()) return false
+        if (!hostContext.isConnected) return false
+        return hostContext.activeHostId != initiatedHostId ||
+            hostContext.sessionEpoch != initiatedSessionEpoch
     }
 
     private fun requiresBiometric(request: NotificationDeepLinkRequest): Boolean =
@@ -897,13 +1032,12 @@ object NotificationEntryRouteResolver {
         snapshot: DeskSnapshot?,
     ): NotificationEntryRoute? {
         if (snapshot == null) return null
-        val matchedApproval = snapshot.approvals.firstOrNull { approval ->
+        val exactApproval = snapshot.approvals.firstOrNull { approval ->
             approval.approvalId == entry.id ||
-                approval.cardId == entry.id ||
-                (!entry.sessionId.isNullOrBlank() && approval.runId == entry.sessionId)
+                (approval.cardId.isNotBlank() && approval.cardId == entry.id)
         }
-        if (matchedApproval != null) {
-            return NotificationEntryRoute.Approval(matchedApproval.approvalId)
+        if (exactApproval != null) {
+            return NotificationEntryRoute.Approval(exactApproval.approvalId)
         }
         val sessionId = entry.sessionId?.takeIf { it.isNotBlank() }
         if (sessionId != null) {

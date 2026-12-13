@@ -138,7 +138,7 @@ fun AgentFlowAppShell(
     onPairingUriConsumed: () -> Unit,
     incomingQaAnchor: QaResumeAnchor? = null,
     onQaAnchorConsumed: () -> Unit = {},
-    incomingNotificationTarget: com.agentflow.mobile.core.model.NotificationDeepLinkTarget? = null,
+    incomingNotificationRoute: com.agentflow.mobile.core.model.NotificationDeepLinkGateState.ReadyToRoute? = null,
     onNotificationTargetConsumed: () -> Unit = {},
     onRequestBiometric: (title: String, subtitle: String, onResult: (Boolean) -> Unit) -> Unit,
 ) {
@@ -278,8 +278,9 @@ fun AgentFlowAppShell(
         onQaAnchorConsumed()
     }
 
-    LaunchedEffect(incomingNotificationTarget) {
-        val target = incomingNotificationTarget ?: return@LaunchedEffect
+    LaunchedEffect(incomingNotificationRoute) {
+        val route = incomingNotificationRoute ?: return@LaunchedEffect
+        val target = route.request.target
         backStack.clear()
         backStack.add(AppDestination.Home)
         when (target) {
@@ -322,6 +323,17 @@ fun AgentFlowAppShell(
             }
         }
         onNotificationTargetConsumed()
+        if (route.requiresOnlineVerification) {
+            snackbarHostState.showAgentFlowSnackbar(
+                message = "오프라인 상태입니다 · 연결 복구 뒤 최신 상태를 확인하세요",
+                tone = SnackbarTone.ERROR,
+            )
+        } else if (route.readOnlyMode) {
+            snackbarHostState.showAgentFlowSnackbar(
+                message = "보기만 권한으로 열었습니다 · 승인·실행은 잠겨 있습니다",
+                tone = SnackbarTone.INFO,
+            )
+        }
     }
 
     LaunchedEffect(inboxViewModel) {

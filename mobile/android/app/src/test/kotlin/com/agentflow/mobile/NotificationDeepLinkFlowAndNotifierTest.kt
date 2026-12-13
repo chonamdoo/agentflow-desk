@@ -4,16 +4,19 @@ import android.Manifest
 import android.app.NotificationManager
 import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationCompat
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ActionClass
 import com.agentflow.mobile.core.model.ActionDescriptor
 import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.DeviceOverview
 import com.agentflow.mobile.core.model.HostPreview
 import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostProfile
@@ -22,18 +25,24 @@ import com.agentflow.mobile.core.model.NotificationDeepLinkGateState
 import com.agentflow.mobile.core.model.NotificationDeepLinkParser
 import com.agentflow.mobile.core.model.NotificationDeepLinkRequest
 import com.agentflow.mobile.core.model.NotificationDeepLinkTarget
+import com.agentflow.mobile.core.model.PairedDevice
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.VpnTransportState
+import com.agentflow.mobile.domain.repository.DeviceRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.notification.ActiveDeviceIdentityStore
 import com.agentflow.mobile.notification.ApprovalNotifier
+import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.components.NotificationDeepLinkGateOverlay
+import com.agentflow.mobile.viewmodel.HomeViewModel
 import com.agentflow.mobile.viewmodel.NotificationDeepLinkViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -56,7 +65,7 @@ import org.robolectric.annotation.GraphicsMode
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [34], qualifiers = "w360dp-h800dp-xhdpi")
+@Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
 class NotificationDeepLinkFlowAndNotifierTest {
 
     @get:Rule
@@ -86,6 +95,31 @@ class NotificationDeepLinkFlowAndNotifierTest {
         override suspend fun activeBearerToken() = "tok"
         override suspend fun signOutActiveDevice() = Result.success(Unit)
         override suspend fun previewHost(baseUrl: String) = HostPreview()
+    }
+
+    private class FakeDeviceRepo(var currentDeviceId: String = "dev-A") : DeviceRepository {
+        var loadCalls = 0
+        override suspend fun load(): Result<DeviceOverview> {
+            loadCalls += 1
+            return Result.success(
+                DeviceOverview(
+                    devices = listOf(
+                        PairedDevice(
+                            id = currentDeviceId,
+                            label = "Android",
+                            scope = "mobile:standard",
+                            lastSeenEpochMs = 1_000L,
+                            isCurrent = true,
+                            biometricKeyRegistered = true,
+                        ),
+                    ),
+                    apnsEnabled = false,
+                    fcmEnabled = false,
+                ),
+            )
+        }
+
+        override suspend fun revokeCurrent(): Result<Unit> = Result.success(Unit)
     }
 
     private fun hostProfile(
@@ -126,62 +160,119 @@ class NotificationDeepLinkFlowAndNotifierTest {
     )
 
     @Test
-    fun approvalNotifierHandlesPermissionRevokeRegrantPrivateVisibilityAndExactDeepLinkIntent() {
+    fun homeAlertNewApprovalsDoesNotRecordDeniedPostAndDeliversBoundNotificationOnPermissionRegrant() {
         val app = RuntimeEnvironment.getApplication()
         val shadowApp = Shadows.shadowOf(app)
         val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val shadowNm = Shadows.shadowOf(nm)
         val notifier = ApprovalNotifier(app)
+        val prefs = DevicePrefs(app)
+        prefs.setNotifiedApprovalIds(emptySet())
         val item = sampleApproval("apr_55")
 
-        val intent = ApprovalNotifier.buildApprovalIntent(
-            context = app,
-            item = item,
+        shadowApp.denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        HomeViewModel.alertNewApprovals(
+            approvals = listOf(item),
+            allowAlerts = true,
+            devicePrefs = prefs,
+            approvalNotifier = notifier,
             hostId = "host-1",
             environmentId = "env-1",
             deviceId = "dev-1",
         )
-        val parsed = NotificationDeepLinkParser.parseUri(requireNotNull(intent.dataString))
-        assertNotNull(parsed)
+        assertEquals(0, shadowNm.allNotifications.size)
+        assertTrue(prefs.notifiedApprovalIds().isEmpty())
+        assertTrue("apr_55" in notifier.deferredIds())
+
+        shadowApp.grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        HomeViewModel.alertNewApprovals(
+            approvals = listOf(item),
+            allowAlerts = true,
+            devicePrefs = prefs,
+            approvalNotifier = notifier,
+            hostId = "host-1",
+            environmentId = "env-1",
+            deviceId = "dev-1",
+        )
+        assertTrue("apr_55" in prefs.notifiedApprovalIds())
+        assertTrue(notifier.deferredIds().isEmpty())
+        assertEquals(1, shadowNm.allNotifications.size)
+
+        val posted = shadowNm.allNotifications.first()
+        assertEquals(NotificationCompat.VISIBILITY_PRIVATE, posted.visibility)
+        assertNotNull(posted.publicVersion)
+        assertEquals(
+            "AgentFlow · 확인 필요",
+            posted.publicVersion.extras.getCharSequence(NotificationCompat.EXTRA_TITLE)?.toString(),
+        )
+        val pendingIntent = Shadows.shadowOf(posted.contentIntent).savedIntent
+        val parsed = NotificationDeepLinkParser.parseUri(requireNotNull(pendingIntent.dataString))
         assertEquals("apr_55", (parsed?.target as? NotificationDeepLinkTarget.Approval)?.approvalId)
         assertEquals("host-1", parsed?.expectedHostId)
         assertEquals("env-1", parsed?.expectedEnvironmentId)
         assertEquals("dev-1", parsed?.expectedDeviceId)
-        assertTrue(parsed?.requiresBiometricUnlock == true)
+    }
 
-        shadowApp.denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
-        val postedWhileRevoked = notifier.post(item, hostId = "host-1", environmentId = "env-1", deviceId = "dev-1")
-        assertFalse(postedWhileRevoked)
-        assertEquals(0, shadowNm.allNotifications.size)
-        assertTrue("apr_55" in notifier.deferredIds())
-
-        shadowApp.grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
-        val delivered = notifier.reconcileAfterPermissionGrant(
-            pendingApprovals = listOf(item),
-            hostId = "host-1",
-            environmentId = "env-1",
-            deviceId = "dev-1",
+    @Test
+    fun coldStartAsyncHostHydrationTransitionsFromAwaitingToLockedAndResolvesDeviceId() = runTest {
+        val hostA = hostProfile(id = "host-A", envId = "env-A", scope = "mobile:standard", pairedAt = 100L)
+        val hostRepo = FakeHostRepo(initial = null)
+        val sessionExpiry = SessionExpiry()
+        val identityStore = ActiveDeviceIdentityStore()
+        val deviceRepo = FakeDeviceRepo(currentDeviceId = "dev-A")
+        val vm = NotificationDeepLinkViewModel(
+            hostRepository = hostRepo,
+            sessionExpiry = sessionExpiry,
+            deviceIdentityStore = identityStore,
+            deviceRepository = deviceRepo,
+            hydrationTimeoutMs = 1_500L,
         )
-        assertEquals(listOf("apr_55"), delivered)
-        assertTrue(notifier.deferredIds().isEmpty())
-        assertEquals(1, shadowNm.allNotifications.size)
-        val postedNotification = shadowNm.allNotifications.first()
-        assertEquals(NotificationCompat.VISIBILITY_PRIVATE, postedNotification.visibility)
-        assertNotNull(postedNotification.publicVersion)
+
+        val request = NotificationDeepLinkRequest(
+            target = NotificationDeepLinkTarget.Approval(approvalId = "apr_cold"),
+            deliveryId = "deliv-cold",
+            expectedHostId = "host-A",
+            expectedEnvironmentId = "env-A",
+            expectedDeviceId = "dev-A",
+            requiresBiometricUnlock = true,
+            fromLockScreen = true,
+        )
+        vm.receiveRequest(request)
+        assertTrue(vm.machineState.value.gate is NotificationDeepLinkGateState.AwaitingHostHydration)
+
+        hostRepo.activeProfile.value = hostA
+        advanceUntilIdle()
+
+        assertTrue(deviceRepo.loadCalls >= 1)
+        assertTrue(vm.machineState.value.gate is NotificationDeepLinkGateState.LockedPendingAuth)
+
+        val unpairedRepo = FakeHostRepo(initial = null)
+        val unpairedVm = NotificationDeepLinkViewModel(
+            hostRepository = unpairedRepo,
+            sessionExpiry = SessionExpiry(),
+            deviceIdentityStore = ActiveDeviceIdentityStore(),
+            deviceRepository = null,
+            hydrationTimeoutMs = 500L,
+        )
+        unpairedVm.receiveRequest(request)
+        assertTrue(unpairedVm.machineState.value.gate is NotificationDeepLinkGateState.AwaitingHostHydration)
+        advanceTimeBy(600L)
+        advanceUntilIdle()
         assertEquals(
-            "AgentFlow · 확인 필요",
-            postedNotification.publicVersion.extras.getCharSequence(NotificationCompat.EXTRA_TITLE)?.toString(),
+            NotificationDeepLinkBlockReason.HOST_NOT_CONNECTED,
+            (unpairedVm.machineState.value.gate as? NotificationDeepLinkGateState.Blocked)?.reason,
         )
     }
 
     @Test
-    fun viewModelEnforcesBiometricCancelZeroApprovalHostSwitchRelockAndDedupAcrossRestart() = runTest {
+    fun viewModelEnforcesBiometricCancelHostSwitchRelockAndDedupAcrossRestart() = runTest {
         val hostA = hostProfile(id = "host-A", envId = "env-A", scope = "mobile:standard", pairedAt = 100L)
         val hostB = hostProfile(id = "host-B", envId = "env-B", scope = "mobile:standard", pairedAt = 200L)
         val hostRepo = FakeHostRepo(hostA)
         val sessionExpiry = SessionExpiry()
-        val vm = NotificationDeepLinkViewModel(hostRepo, sessionExpiry)
-        vm.updateRuntimeBinding(deviceId = "dev-A", reachable = true)
+        val identityStore = ActiveDeviceIdentityStore()
+        val deviceRepo = FakeDeviceRepo(currentDeviceId = "dev-A")
+        val vm = NotificationDeepLinkViewModel(hostRepo, sessionExpiry, identityStore, deviceRepo)
         advanceUntilIdle()
 
         val request = NotificationDeepLinkRequest(
@@ -214,8 +305,7 @@ class NotificationDeepLinkFlowAndNotifierTest {
         vm.onRouteConsumed("deliv-77")
         assertEquals(NotificationDeepLinkGateState.Idle, vm.machineState.value.gate)
 
-        val restoredVm = NotificationDeepLinkViewModel(hostRepo, sessionExpiry)
-        restoredVm.updateRuntimeBinding(deviceId = "dev-A", reachable = true)
+        val restoredVm = NotificationDeepLinkViewModel(hostRepo, sessionExpiry, identityStore, deviceRepo)
         restoredVm.restoreConsumedDeliveries(vm.consumedDeliveryIds())
         restoredVm.receiveRequest(request)
         assertEquals(
@@ -223,8 +313,14 @@ class NotificationDeepLinkFlowAndNotifierTest {
             (restoredVm.machineState.value.gate as? NotificationDeepLinkGateState.Blocked)?.reason,
         )
 
-        val req2 = request.copy(deliveryId = "deliv-78")
-        restoredVm.receiveRequest(req2)
+        val unboundReq = NotificationDeepLinkRequest(
+            target = NotificationDeepLinkTarget.Approval(approvalId = "apr_78"),
+            deliveryId = "deliv-78",
+            expectedHostId = null,
+            requiresBiometricUnlock = true,
+            fromLockScreen = true,
+        )
+        restoredVm.receiveRequest(unboundReq)
         assertTrue(restoredVm.machineState.value.gate is NotificationDeepLinkGateState.LockedPendingAuth)
         hostRepo.activeProfile.value = hostB
         advanceUntilIdle()
@@ -233,13 +329,17 @@ class NotificationDeepLinkFlowAndNotifierTest {
             (restoredVm.machineState.value.gate as? NotificationDeepLinkGateState.Blocked)?.reason,
         )
 
-        val reqB = req2.copy(
+        val reqB = NotificationDeepLinkRequest(
+            target = NotificationDeepLinkTarget.Approval(approvalId = "apr_79"),
             deliveryId = "deliv-79",
             expectedHostId = "host-B",
             expectedEnvironmentId = "env-B",
             expectedDeviceId = "dev-A",
+            requiresBiometricUnlock = true,
+            fromLockScreen = true,
         )
         restoredVm.receiveRequest(reqB)
+        advanceUntilIdle()
         assertTrue(restoredVm.machineState.value.gate is NotificationDeepLinkGateState.LockedPendingAuth)
         sessionExpiry.expire(hostB)
         advanceUntilIdle()
@@ -250,7 +350,7 @@ class NotificationDeepLinkFlowAndNotifierTest {
     }
 
     @Test
-    fun gateOverlayHidesTargetContentBeforeAuthAndSeparatesCancelRetryFromCredentialMismatch() {
+    fun gateOverlayMeets360x740LightAndDarkLayoutBoundsAndMinimumTapTargets() {
         var authClicks = 0
         var retryClicks = 0
         var dismissClicks = 0
@@ -260,12 +360,13 @@ class NotificationDeepLinkFlowAndNotifierTest {
             requiresBiometricUnlock = true,
             fromLockScreen = true,
         )
+        val darkThemeState = androidx.compose.runtime.mutableStateOf(true)
         val gateState = androidx.compose.runtime.mutableStateOf<NotificationDeepLinkGateState>(
             NotificationDeepLinkGateState.LockedPendingAuth(req, "지문 인증", "알림의 승인 요청 열기"),
         )
 
         composeRule.setContent {
-            AgentFlowTheme(darkTheme = true) {
+            AgentFlowTheme(darkTheme = darkThemeState.value) {
                 NotificationDeepLinkGateOverlay(
                     gate = gateState.value,
                     onAuthenticate = { authClicks += 1 },
@@ -275,10 +376,26 @@ class NotificationDeepLinkFlowAndNotifierTest {
             }
         }
 
-        composeRule.onNodeWithTag("notif-deeplink-lock-overlay").assertIsDisplayed()
-        composeRule.onNodeWithText("알림 대상 열기 전 본인 확인").assertIsDisplayed()
+        listOf(true, false).forEach { isDark ->
+            darkThemeState.value = isDark
+            gateState.value = NotificationDeepLinkGateState.LockedPendingAuth(req, "지문 인증", "알림의 승인 요청 열기")
+            composeRule.waitForIdle()
+            val overlayBounds = composeRule.onNodeWithTag("notif-deeplink-lock-overlay").getUnclippedBoundsInRoot()
+            val cardBounds = composeRule.onNodeWithTag("notif-deeplink-locked-card").getUnclippedBoundsInRoot()
+            val authBounds = composeRule.onNodeWithTag("notif-deeplink-auth-btn").getUnclippedBoundsInRoot()
+            val dismissBounds = composeRule.onNodeWithTag("notif-deeplink-dismiss-btn").getUnclippedBoundsInRoot()
+            assertTrue(cardBounds.left >= 0.dp && cardBounds.right <= overlayBounds.right)
+            assertTrue(cardBounds.bottom <= overlayBounds.bottom)
+            assertTrue((authBounds.bottom - authBounds.top) >= 48.dp)
+            assertTrue((dismissBounds.bottom - dismissBounds.top) >= 48.dp)
+        }
+
         composeRule.onNodeWithTag("notif-deeplink-auth-btn").performClick()
         assertEquals(1, authClicks)
+
+        gateState.value = NotificationDeepLinkGateState.AwaitingHostHydration(req)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("notif-deeplink-hydrating-card").assertIsDisplayed()
 
         gateState.value = NotificationDeepLinkGateState.Blocked(
             request = req,

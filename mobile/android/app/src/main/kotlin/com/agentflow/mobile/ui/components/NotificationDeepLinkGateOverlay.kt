@@ -1,21 +1,23 @@
 package com.agentflow.mobile.ui.components
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.DsCard
@@ -35,29 +37,64 @@ fun NotificationDeepLinkGateOverlay(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    if (gate !is NotificationDeepLinkGateState.LockedPendingAuth &&
+    if (gate !is NotificationDeepLinkGateState.AwaitingHostHydration &&
+        gate !is NotificationDeepLinkGateState.LockedPendingAuth &&
         gate !is NotificationDeepLinkGateState.Blocked
     ) {
         return
     }
+    BackHandler(enabled = true) {
+        onDismiss()
+    }
     val tokens = AgentFlowTokens.colors
-    val interactionSource = remember { MutableInteractionSource() }
 
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(tokens.bg)
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                onClick = {},
-            )
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        event.changes.forEach { it.consume() }
+                    }
+                }
+            }
             .safeDrawingPadding()
             .padding(20.dp)
+            .verticalScroll(rememberScrollState())
             .testTag("notif-deeplink-lock-overlay"),
         contentAlignment = Alignment.Center,
     ) {
         when (gate) {
+            is NotificationDeepLinkGateState.AwaitingHostHydration -> {
+                DsCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("notif-deeplink-hydrating-card"),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(
+                            text = "연결된 호스트 자격 확인 중",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = tokens.fg,
+                        )
+                        Text(
+                            text = "호스트와 기기 자격을 확인하기 전에는 알림 대상 대화와 승인 버튼을 열지 않습니다.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg2,
+                        )
+                        SecondaryActionButton(
+                            label = "취소",
+                            onClick = onDismiss,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("notif-deeplink-dismiss-btn"),
+                        )
+                    }
+                }
+            }
             is NotificationDeepLinkGateState.LockedPendingAuth -> {
                 DsCard(
                     modifier = Modifier
@@ -81,6 +118,7 @@ fun NotificationDeepLinkGateOverlay(
                             icon = DsIcons.Fingerprint,
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
                                 .testTag("notif-deeplink-auth-btn"),
                         )
                         SecondaryActionButton(
@@ -88,6 +126,7 @@ fun NotificationDeepLinkGateOverlay(
                             onClick = onDismiss,
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
                                 .testTag("notif-deeplink-dismiss-btn"),
                         )
                     }
@@ -114,6 +153,7 @@ fun NotificationDeepLinkGateOverlay(
                                 icon = DsIcons.Fingerprint,
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 48.dp)
                                     .testTag("notif-deeplink-retry-auth-btn"),
                             )
                         }
@@ -122,6 +162,7 @@ fun NotificationDeepLinkGateOverlay(
                             onClick = onDismiss,
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
                                 .testTag("notif-deeplink-dismiss-btn"),
                         )
                     }

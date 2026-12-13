@@ -20,7 +20,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.core.view.WindowCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -28,8 +32,6 @@ import com.agentflow.mobile.biometric.ActivityBiometricSigner
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.NotificationDeepLinkGateState
 import com.agentflow.mobile.core.model.NotificationDeepLinkParser
-import com.agentflow.mobile.core.model.NotificationDeepLinkTarget
-import com.agentflow.mobile.core.model.QaResumeAnchor
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.DisplayMode
 import com.agentflow.mobile.ui.AgentFlowAppShell
@@ -102,33 +104,40 @@ class MainActivity : FragmentActivity() {
             }
 
             val readyRoute = gate as? NotificationDeepLinkGateState.ReadyToRoute
-            val readyQaAnchor: QaResumeAnchor? =
-                (readyRoute?.request?.target as? NotificationDeepLinkTarget.QaDetail)?.anchor
-            val readyNotificationTarget: NotificationDeepLinkTarget? =
-                readyRoute?.request?.target?.takeUnless { it is NotificationDeepLinkTarget.QaDetail }
+            val isGateBlocking = gate is NotificationDeepLinkGateState.AwaitingHostHydration ||
+                gate is NotificationDeepLinkGateState.LockedPendingAuth ||
+                gate is NotificationDeepLinkGateState.Blocked
+
+            val shellModifier = if (isGateBlocking) {
+                Modifier
+                    .fillMaxSize()
+                    .focusProperties { canFocus = false }
+                    .onPreviewKeyEvent { true }
+                    .clearAndSetSemantics { hideFromAccessibility() }
+            } else {
+                Modifier.fillMaxSize()
+            }
 
             AgentFlowTheme(darkTheme = darkTheme) {
                 Box(modifier = Modifier.fillMaxSize()) {
-                    AgentFlowAppShell(
-                        incomingPairingUri = pendingPairingUri,
-                        onPairingUriConsumed = { pendingPairingUri = null },
-                        incomingQaAnchor = readyQaAnchor,
-                        onQaAnchorConsumed = {
-                            readyRoute?.let { notificationDeepLinkViewModel.onRouteConsumed(it.request.deliveryId) }
-                        },
-                        incomingNotificationTarget = readyNotificationTarget,
-                        onNotificationTargetConsumed = {
-                            readyRoute?.let { notificationDeepLinkViewModel.onRouteConsumed(it.request.deliveryId) }
-                        },
-                        onRequestBiometric = { title, subtitle, onResult ->
-                            BiometricAuthGate.authenticate(
-                                activity = this@MainActivity,
-                                title = title,
-                                subtitle = subtitle,
-                                onResult = onResult,
-                            )
-                        },
-                    )
+                    Box(modifier = shellModifier) {
+                        AgentFlowAppShell(
+                            incomingPairingUri = pendingPairingUri,
+                            onPairingUriConsumed = { pendingPairingUri = null },
+                            incomingNotificationRoute = readyRoute,
+                            onNotificationTargetConsumed = {
+                                readyRoute?.let { notificationDeepLinkViewModel.onRouteConsumed(it.request.deliveryId) }
+                            },
+                            onRequestBiometric = { title, subtitle, onResult ->
+                                BiometricAuthGate.authenticate(
+                                    activity = this@MainActivity,
+                                    title = title,
+                                    subtitle = subtitle,
+                                    onResult = onResult,
+                                )
+                            },
+                        )
+                    }
                     NotificationDeepLinkGateOverlay(
                         gate = gate,
                         onAuthenticate = {
@@ -215,6 +224,9 @@ class MainActivity : FragmentActivity() {
         if (consumed != null) {
             notificationDeepLinkViewModel.restoreConsumedDeliveries(consumed)
         }
+        if (notificationDeepLinkViewModel.machineState.value.gate !is NotificationDeepLinkGateState.Idle) {
+            return
+        }
         val pendingBundle = savedInstanceState.getBundle(STATE_PENDING_DEEP_LINK)
         if (pendingBundle != null) {
             val map = buildMap {
@@ -240,8 +252,10 @@ class MainActivity : FragmentActivity() {
                 pendingPairingUri = data.toString()
                 return
             }
-            NotificationDeepLinkParser.parseUri(data.toString(), nowMs)?.let { request ->
-                notificationDeepLinkViewModel.receiveRequest(request)
+            if (scheme == "agentflow") {
+                NotificationDeepLinkParser.parseUri(data.toString(), nowMs)?.let { request ->
+                    notificationDeepLinkViewModel.receiveRequest(request)
+                }
                 return
             }
         }

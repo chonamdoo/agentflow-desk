@@ -168,6 +168,9 @@ class HomeViewModel internal constructor(
     private val onClearAlerts: () -> Unit,
     private val onSyncPush: suspend () -> Unit,
     private val pollIntervalMs: Long = POLL_INTERVAL_MS,
+    private val onSyncHostDevice: suspend (HostProfile) -> Unit = {},
+    private val onReachabilityChanged: (HostProfile?, Boolean) -> Unit = { _, _ -> },
+    private val onReconcileForegroundAlerts: (DeskSnapshot) -> Unit = {},
 ) : ViewModel() {
 
     @Inject
@@ -179,6 +182,8 @@ class HomeViewModel internal constructor(
         approvalNotifier: ApprovalNotifier,
         devicePrefs: DevicePrefs,
         pushRegistrar: PushRegistrar,
+        deviceRepository: com.agentflow.mobile.domain.repository.DeviceRepository,
+        deviceIdentityStore: com.agentflow.mobile.notification.ActiveDeviceIdentityStore,
     ) : this(
         loadHomeDashboard = loadHomeDashboard,
         hostRepository = hostRepository,
@@ -187,14 +192,60 @@ class HomeViewModel internal constructor(
             val prefs = devicePrefs.state.value
             val quiet = prefs.isQuietNow(LocalTime.now())
             val allowAlerts = prefs.notificationsEnabled && !quiet
+            val activeHost = hostRepository.activeProfile.value
+            if (activeHost != null) {
+                deviceIdentityStore.updateReachability(activeHost.id, true)
+            }
             if (allowAlerts) notifier.update(snapshot.boardCards) else notifier.clear()
             if (snapshot.isApprovalFeedAuthoritative) {
-                alertNewApprovals(snapshot.approvals, allowAlerts, devicePrefs, approvalNotifier)
+                alertNewApprovals(
+                    approvals = snapshot.approvals,
+                    allowAlerts = allowAlerts,
+                    devicePrefs = devicePrefs,
+                    approvalNotifier = approvalNotifier,
+                    hostId = activeHost?.id,
+                    environmentId = activeHost?.environmentId,
+                    deviceId = deviceIdentityStore.deviceIdFor(activeHost?.id),
+                )
             }
         },
-        onClearAlerts = notifier::clear,
+        onClearAlerts = {
+            notifier.clear()
+            deviceIdentityStore.clear()
+        },
         onSyncPush = { pushRegistrar.sync() },
         pollIntervalMs = POLL_INTERVAL_MS,
+        onSyncHostDevice = { host ->
+            deviceRepository.load().onSuccess { overview ->
+                val currentDeviceId = overview.devices.firstOrNull { it.isCurrent }?.id
+                deviceIdentityStore.updateDeviceId(host.id, currentDeviceId)
+                deviceIdentityStore.updateReachability(host.id, true)
+            }
+        },
+        onReachabilityChanged = { host, reachable ->
+            if (host != null) {
+                deviceIdentityStore.updateReachability(host.id, reachable)
+            } else {
+                deviceIdentityStore.clear()
+            }
+        },
+        onReconcileForegroundAlerts = { snapshot ->
+            val prefs = devicePrefs.state.value
+            val quiet = prefs.isQuietNow(LocalTime.now())
+            val allowAlerts = prefs.notificationsEnabled && !quiet
+            val activeHost = hostRepository.activeProfile.value
+            if (allowAlerts && snapshot.isApprovalFeedAuthoritative) {
+                alertNewApprovals(
+                    approvals = snapshot.approvals,
+                    allowAlerts = true,
+                    devicePrefs = devicePrefs,
+                    approvalNotifier = approvalNotifier,
+                    hostId = activeHost?.id,
+                    environmentId = activeHost?.environmentId,
+                    deviceId = deviceIdentityStore.deviceIdFor(activeHost?.id),
+                )
+            }
+        },
     )
 
     private val mutableState = MutableStateFlow(HomeUiState())
@@ -242,6 +293,7 @@ class HomeViewModel internal constructor(
                 }
                 if (hostChanged) {
                     viewModelScope.launch { onSyncPush() }
+                    viewModelScope.launch { onSyncHostDevice(host) }
                 }
                 if (!foreground) return@collect
                 pollJob = viewModelScope.launch {
@@ -257,6 +309,9 @@ class HomeViewModel internal constructor(
 
     fun setForeground(inForeground: Boolean) {
         isForeground.value = inForeground
+        if (inForeground) {
+            mutableState.value.snapshot?.let(onReconcileForegroundAlerts)
+        }
     }
 
     fun dispatch(intent: HomeUiIntent) {
@@ -302,6 +357,7 @@ class HomeViewModel internal constructor(
                 onSnapshotAlerts(snapshot)
             }
             .onFailure { error ->
+                onReachabilityChanged(host, false)
                 dispatch(HomeUiIntent.LoadFailed(error.message ?: "상태를 불러오지 못했습니다"))
             }
     }
@@ -313,15 +369,17 @@ class HomeViewModel internal constructor(
         val halted: Boolean,
     )
 
-    private companion object {
+    internal companion object {
         const val POLL_INTERVAL_MS = 15_000L
 
-        /** Alerts once per approval that starts waiting; ids that are no longer pending are forgotten and their alert removed. */
-        fun alertNewApprovals(
+        internal fun alertNewApprovals(
             approvals: List<BotApprovalItem>,
             allowAlerts: Boolean,
             devicePrefs: DevicePrefs,
             approvalNotifier: ApprovalNotifier,
+            hostId: String? = null,
+            environmentId: String? = null,
+            deviceId: String? = null,
         ) {
             val notified = devicePrefs.notifiedApprovalIds()
             val stillPending = ApprovalAlertPolicy.retain(approvals, notified)
@@ -330,9 +388,21 @@ class HomeViewModel internal constructor(
                 devicePrefs.setNotifiedApprovalIds(stillPending)
                 return
             }
-            val fresh = ApprovalAlertPolicy.newApprovals(approvals, stillPending)
-            fresh.forEach(approvalNotifier::post)
-            devicePrefs.setNotifiedApprovalIds(stillPending + fresh.map { it.approvalId })
+            val reconciled = approvalNotifier.reconcileAfterPermissionGrant(
+                pendingApprovals = approvals,
+                hostId = hostId,
+                environmentId = environmentId,
+                deviceId = deviceId,
+            )
+            val fresh = ApprovalAlertPolicy.newApprovals(approvals, stillPending + reconciled)
+            val postedFresh = fresh.mapNotNull { item ->
+                if (approvalNotifier.post(item = item, hostId = hostId, environmentId = environmentId, deviceId = deviceId)) {
+                    item.approvalId
+                } else {
+                    null
+                }
+            }
+            devicePrefs.setNotifiedApprovalIds(stillPending + reconciled + postedFresh)
         }
     }
 }

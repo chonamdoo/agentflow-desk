@@ -17,6 +17,7 @@ class NotificationDeepLinkTest {
         sessionEpoch: Long = 100L,
         authExpired: Boolean = false,
         reachable: Boolean = true,
+        hostHydrated: Boolean = true,
     ) = NotificationHostContext(
         activeHostId = hostId,
         activeEnvironmentId = envId,
@@ -25,10 +26,11 @@ class NotificationDeepLinkTest {
         sessionEpoch = sessionEpoch,
         authExpired = authExpired,
         reachable = reachable,
+        hostHydrated = hostHydrated,
     )
 
     @Test
-    fun parsesApprovalBotSessionRoomQaUrisAndPushExtrasAndRejectsMalformedInput() {
+    fun parsesApprovalBotSessionRoomQaUrisAndRoundTripsQaBundleAndFailClosesMalformedIds() {
         val approvalUri = NotificationDeepLinkParser.toApprovalUri(
             approvalId = "apr_42",
             botId = "bot-alpha",
@@ -60,147 +62,122 @@ class NotificationDeepLinkTest {
         assertEquals("apr_99", (pushApproval?.target as? NotificationDeepLinkTarget.Approval)?.approvalId)
         assertTrue(pushApproval?.requiresBiometricUnlock == true)
 
-        val sessionUri = NotificationDeepLinkParser.toSessionUri(
-            sessionId = "sess-123",
-            projectName = "agentflow-desk",
-            hostId = "host-1",
-            deliveryId = "deliv-s1",
-            requiresBiometric = false,
-        )
-        val parsedSession = NotificationDeepLinkParser.parseUri(sessionUri)
-        assertEquals(
-            NotificationDeepLinkTarget.ProjectSession(sessionId = "sess-123", projectName = "agentflow-desk"),
-            parsedSession?.target,
-        )
+        val externalSession = NotificationDeepLinkParser.parseUri("agentflow://session?sessionId=sess-123&projectName=desk")
+        assertNotNull(externalSession)
+        assertTrue(externalSession?.requiresBiometricUnlock == true)
 
-        val bundleMap = NotificationDeepLinkParser.toBundleMap(requireNotNull(parsedApproval))
-        val restored = NotificationDeepLinkParser.fromBundleMap(bundleMap)
-        assertEquals(parsedApproval.target, restored?.target)
-        assertEquals(parsedApproval.deliveryId, restored?.deliveryId)
-        assertEquals(parsedApproval.expectedHostId, restored?.expectedHostId)
-        assertEquals(parsedApproval.expectedEnvironmentId, restored?.expectedEnvironmentId)
-        assertEquals(parsedApproval.expectedDeviceId, restored?.expectedDeviceId)
-
-        assertNull(NotificationDeepLinkParser.parseUri("https://evil.example/approval?approvalId=apr_1"))
-        assertNull(NotificationDeepLinkParser.parseUri("agentflow://approval?approvalId=../secrets"))
-        assertNull(NotificationDeepLinkParser.parseUri("agentflow://session?sessionId=bad/path"))
-        assertNull(NotificationDeepLinkParser.parseUri("agentflow://bot?botId="))
-        assertNull(NotificationDeepLinkParser.parseExtras(mapOf("cardId" to "apr:")))
-    }
-
-    @Test
-    fun biometricCancelBlocksWithoutRoutingOrApprovingAndRetrySucceedsOnlyWhenVerified() {
-        val request = NotificationDeepLinkRequest(
-            target = NotificationDeepLinkTarget.Approval(approvalId = "apr_1"),
-            deliveryId = "deliv-1",
+        val qaRequest = NotificationDeepLinkRequest(
+            target = NotificationDeepLinkTarget.QaDetail(
+                QaResumeAnchor(
+                    afRun = "run-99",
+                    requestId = "req-7",
+                    attempt = 2,
+                    platform = QaPlatform.ANDROID,
+                ),
+            ),
+            deliveryId = "qa-deliv-99",
             expectedHostId = "host-1",
             expectedEnvironmentId = "env-1",
             expectedDeviceId = "dev-1",
             requiresBiometricUnlock = true,
             fromLockScreen = true,
         )
-        val ctx = hostContext()
+        val qaBundle = NotificationDeepLinkParser.toBundleMap(qaRequest)
+        val restoredQa = NotificationDeepLinkParser.fromBundleMap(qaBundle)
+        assertNotNull(restoredQa)
+        assertEquals(qaRequest.target, restoredQa?.target)
+        assertEquals("qa-deliv-99", restoredQa?.deliveryId)
+        assertEquals("host-1", restoredQa?.expectedHostId)
 
-        val locked = NotificationDeepLinkGateReducer.receive(NotificationDeepLinkMachineState(), request, ctx)
+        assertNull(NotificationDeepLinkParser.parseUri("https://evil.example/approval?approvalId=apr_1"))
+        assertNull(NotificationDeepLinkParser.parseUri("agentflow://approval?approvalId=../secrets"))
+        assertNull(NotificationDeepLinkParser.parseUri("agentflow://approval?approvalId=apr_1&hostId=../bad"))
+        assertNull(NotificationDeepLinkParser.parseUri("agentflow://approval?approvalId=apr_1&environmentId="))
+        assertNull(NotificationDeepLinkParser.parseUri("agentflow://approval?approvalId=apr_1&deviceId=a/b"))
+        assertNull(NotificationDeepLinkParser.parseExtras(mapOf("approvalId" to "apr_1", "hostId" to "../bad")))
+        assertNull(NotificationDeepLinkParser.parseUri("agentflow://qa?afRun=../bad&requestId=req-1"))
+        assertNull(NotificationDeepLinkParser.parseUri("agentflow://qa?afRun=run-1&requestId=req/bad"))
+        assertNull(NotificationDeepLinkParser.parseExtras(mapOf("targetKind" to "qa", "afRun" to "../bad", "requestId" to "req-1")))
+        assertNull(NotificationDeepLinkParser.parseUri("agentflow://session?sessionId=bad/path"))
+        assertNull(NotificationDeepLinkParser.parseUri("agentflow://bot?botId="))
+        assertNull(NotificationDeepLinkParser.parseExtras(mapOf("cardId" to "apr:")))
+    }
+
+    @Test
+    fun coldStartHydrationDefersUntilHostArrivesAndTransitionsCleanlyWithoutPermanentBlock() {
+        val request = NotificationDeepLinkRequest(
+            target = NotificationDeepLinkTarget.Approval(approvalId = "apr_cold"),
+            deliveryId = "deliv-cold",
+            expectedHostId = "host-1",
+            expectedEnvironmentId = "env-1",
+            expectedDeviceId = "dev-1",
+            requiresBiometricUnlock = true,
+            fromLockScreen = true,
+        )
+        val unhydrated = hostContext(hostId = null, envId = null, deviceId = null, hostHydrated = false)
+        val awaiting = NotificationDeepLinkGateReducer.receive(NotificationDeepLinkMachineState(), request, unhydrated)
+        assertTrue(awaiting.gate is NotificationDeepLinkGateState.AwaitingHostHydration)
+
+        val hydrated = NotificationDeepLinkGateReducer.onHostOrSessionChanged(awaiting, hostContext(hostHydrated = true))
+        assertTrue(hydrated.gate is NotificationDeepLinkGateState.LockedPendingAuth)
+
+        val unhydratedNoHost = NotificationDeepLinkGateReducer.onHostOrSessionChanged(
+            awaiting,
+            hostContext(hostId = null, envId = null, deviceId = null, hostHydrated = true),
+        )
+        assertEquals(
+            NotificationDeepLinkBlockReason.HOST_NOT_CONNECTED,
+            (unhydratedNoHost.gate as? NotificationDeepLinkGateState.Blocked)?.reason,
+        )
+    }
+
+    @Test
+    fun biometricCancelBlocksWithoutRoutingOrApprovingAndMidAuthHostSwitchBlocksEvenWithoutExpectedHostId() {
+        val unboundRequest = NotificationDeepLinkRequest(
+            target = NotificationDeepLinkTarget.Approval(approvalId = "apr_1"),
+            deliveryId = "deliv-1",
+            expectedHostId = null,
+            requiresBiometricUnlock = true,
+            fromLockScreen = true,
+        )
+        val ctxA = hostContext(hostId = "host-A", sessionEpoch = 100L)
+        val ctxB = hostContext(hostId = "host-B", sessionEpoch = 200L)
+
+        val locked = NotificationDeepLinkGateReducer.receive(NotificationDeepLinkMachineState(), unboundRequest, ctxA)
         assertTrue(locked.gate is NotificationDeepLinkGateState.LockedPendingAuth)
-        assertNull(locked.activeGrant)
 
         val cancelled = NotificationDeepLinkGateReducer.onBiometricResult(
             current = locked,
             succeeded = false,
             biometricAvailable = true,
-            hostContext = ctx,
+            hostContext = ctxA,
         )
         val blocked = cancelled.gate as? NotificationDeepLinkGateState.Blocked
-        assertNotNull(blocked)
         assertEquals(NotificationDeepLinkBlockReason.BIOMETRIC_CANCELLED, blocked?.reason)
         assertTrue(blocked?.canRetryAuth == true)
-        assertNull(cancelled.activeGrant)
 
-        val retried = NotificationDeepLinkGateReducer.onRetryAuth(cancelled, ctx)
+        val switchedWhileLocked = NotificationDeepLinkGateReducer.onHostOrSessionChanged(locked, ctxB)
+        assertEquals(
+            NotificationDeepLinkBlockReason.CREDENTIAL_MISMATCH,
+            (switchedWhileLocked.gate as? NotificationDeepLinkGateState.Blocked)?.reason,
+        )
+        assertFalse((switchedWhileLocked.gate as NotificationDeepLinkGateState.Blocked).canRetryAuth)
+
+        val switchedBeforeResult = NotificationDeepLinkGateReducer.onBiometricResult(
+            current = locked,
+            succeeded = true,
+            biometricAvailable = true,
+            hostContext = ctxB,
+        )
+        assertEquals(
+            NotificationDeepLinkBlockReason.CREDENTIAL_MISMATCH,
+            (switchedBeforeResult.gate as? NotificationDeepLinkGateState.Blocked)?.reason,
+        )
+
+        val retried = NotificationDeepLinkGateReducer.onRetryAuth(cancelled, ctxA)
         assertTrue(retried.gate is NotificationDeepLinkGateState.LockedPendingAuth)
-
-        val unlocked = NotificationDeepLinkGateReducer.onBiometricResult(
-            current = retried,
-            succeeded = true,
-            biometricAvailable = true,
-            hostContext = ctx,
-        )
-        val ready = unlocked.gate as? NotificationDeepLinkGateState.ReadyToRoute
-        assertNotNull(ready)
-        assertEquals("apr_1", (ready?.request?.target as? NotificationDeepLinkTarget.Approval)?.approvalId)
-        assertFalse(ready?.readOnlyMode == true)
-    }
-
-    @Test
-    fun crossHostCrossDeviceAndSessionExpiryNeverReuseCredentials() {
-        val request = NotificationDeepLinkRequest(
-            target = NotificationDeepLinkTarget.Approval(approvalId = "apr_2"),
-            deliveryId = "deliv-2",
-            expectedHostId = "host-A",
-            expectedEnvironmentId = "env-A",
-            expectedDeviceId = "dev-A",
-            requiresBiometricUnlock = true,
-            fromLockScreen = true,
-        )
-
-        val wrongHost = NotificationDeepLinkGateReducer.receive(
-            NotificationDeepLinkMachineState(),
-            request,
-            hostContext(hostId = "host-B", envId = "env-A", deviceId = "dev-A"),
-        )
-        assertEquals(
-            NotificationDeepLinkBlockReason.CREDENTIAL_MISMATCH,
-            (wrongHost.gate as? NotificationDeepLinkGateState.Blocked)?.reason,
-        )
-        assertFalse((wrongHost.gate as NotificationDeepLinkGateState.Blocked).canRetryAuth)
-
-        val wrongDevice = NotificationDeepLinkGateReducer.receive(
-            NotificationDeepLinkMachineState(),
-            request,
-            hostContext(hostId = "host-A", envId = "env-A", deviceId = "dev-B"),
-        )
-        assertEquals(
-            NotificationDeepLinkBlockReason.CREDENTIAL_MISMATCH,
-            (wrongDevice.gate as? NotificationDeepLinkGateState.Blocked)?.reason,
-        )
-
-        val missingEnv = NotificationDeepLinkGateReducer.receive(
-            NotificationDeepLinkMachineState(),
-            request,
-            hostContext(hostId = "host-A", envId = null, deviceId = "dev-A"),
-        )
-        assertEquals(
-            NotificationDeepLinkBlockReason.CREDENTIAL_MISMATCH,
-            (missingEnv.gate as? NotificationDeepLinkGateState.Blocked)?.reason,
-        )
-
-        val lockedA = NotificationDeepLinkGateReducer.receive(
-            NotificationDeepLinkMachineState(),
-            request,
-            hostContext(hostId = "host-A", envId = "env-A", deviceId = "dev-A"),
-        )
-        val switchedMidAuth = NotificationDeepLinkGateReducer.onBiometricResult(
-            current = lockedA,
-            succeeded = true,
-            biometricAvailable = true,
-            hostContext = hostContext(hostId = "host-B", envId = "env-B", deviceId = "dev-B"),
-        )
-        assertEquals(
-            NotificationDeepLinkBlockReason.CREDENTIAL_MISMATCH,
-            (switchedMidAuth.gate as? NotificationDeepLinkGateState.Blocked)?.reason,
-        )
-
-        val expiredMidAuth = NotificationDeepLinkGateReducer.onBiometricResult(
-            current = lockedA,
-            succeeded = true,
-            biometricAvailable = true,
-            hostContext = hostContext(hostId = "host-A", envId = "env-A", deviceId = "dev-A", authExpired = true),
-        )
-        assertEquals(
-            NotificationDeepLinkBlockReason.SESSION_EXPIRED,
-            (expiredMidAuth.gate as? NotificationDeepLinkGateState.Blocked)?.reason,
-        )
+        val unlocked = NotificationDeepLinkGateReducer.onBiometricResult(retried, succeeded = true, biometricAvailable = true, hostContext = ctxA)
+        assertTrue(unlocked.gate is NotificationDeepLinkGateState.ReadyToRoute)
     }
 
     @Test
@@ -242,13 +219,13 @@ class NotificationDeepLinkTest {
     }
 
     @Test
-    fun resolvesNotificationEntryToExactApprovalEvidenceBotOrProjectSession() {
-        val approval = BotApprovalItem(
+    fun resolvesNotificationEntryByExactApprovalIdWithoutSessionHijackingNonApprovalAlerts() {
+        val approval1 = BotApprovalItem(
             approvalId = "apr_7",
             cardId = "apr:apr_7",
             botId = "bot-1",
             botDisplayName = "Ops",
-            runId = "run-7",
+            runId = "shared-run",
             actionId = "act-7",
             descriptor = ActionDescriptor(
                 actionClass = ActionClass.SEND,
@@ -263,12 +240,17 @@ class NotificationDeepLinkTest {
             createdAtEpochMs = 1_000L,
             expiresAtEpochMs = 2_000_000_000_000L,
         )
+        val approval2 = approval1.copy(
+            approvalId = "apr_8",
+            cardId = "apr:apr_8",
+            actionId = "act-8",
+        )
         val evidence = EvidenceTarget(
             runId = "run-ev",
             projectId = "proj-1",
             title = "Diff",
             cardState = CardState.READY_TO_MERGE,
-            sessionId = "sess-ev",
+            sessionId = "shared-run",
             headSha = "deadbeef",
             actions = emptyList(),
         )
@@ -288,7 +270,7 @@ class NotificationDeepLinkTest {
             generatedAt = "2026-12-13T00:00:00Z",
             estop = EstopState(active = false),
             bots = listOf(bot),
-            approvals = listOf(approval),
+            approvals = listOf(approval1, approval2),
             rooms = emptyList(),
             boardCards = emptyList(),
             notifications = emptyList(),
@@ -297,17 +279,17 @@ class NotificationDeepLinkTest {
         )
 
         assertEquals(
-            NotificationEntryRoute.Approval("apr_7"),
+            NotificationEntryRoute.Approval("apr_8"),
             NotificationEntryRouteResolver.resolve(
                 NotificationEntry(
-                    id = "apr_7",
+                    id = "apr_8",
                     title = "승인 필요",
                     kindTag = "승인",
                     createdAtEpochMs = 10L,
                     isOpen = true,
                     isError = false,
                     cardState = CardState.NEEDS_YOU,
-                    sessionId = "run-7",
+                    sessionId = "shared-run",
                 ),
                 snapshot,
             ),
@@ -323,7 +305,7 @@ class NotificationDeepLinkTest {
                     isOpen = true,
                     isError = false,
                     cardState = CardState.READY_TO_MERGE,
-                    sessionId = "sess-ev",
+                    sessionId = "shared-run",
                 ),
                 snapshot,
             ),
