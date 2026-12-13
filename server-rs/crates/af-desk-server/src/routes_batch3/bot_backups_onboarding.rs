@@ -293,35 +293,6 @@ fn resolve_verified_backup_file(
     Ok((canon_file, meta.len()))
 }
 
-fn clear_projected_bot_memory_files(data_dir: &Path) {
-    let bots_root = data_dir.join("bots");
-    let Ok(root_meta) = fs::symlink_metadata(&bots_root) else {
-        return;
-    };
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(&bots_root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let bot_dir = entry.path();
-        let Ok(dir_meta) = fs::symlink_metadata(&bot_dir) else {
-            continue;
-        };
-        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-            continue;
-        }
-        let memory_file = bot_dir.join("MEMORY.md");
-        if let Ok(file_meta) = fs::symlink_metadata(&memory_file)
-            && !file_meta.file_type().is_symlink()
-            && file_meta.is_file()
-        {
-            let _ = fs::remove_file(&memory_file);
-        }
-    }
-}
-
 pub(crate) async fn handle_restore_bot_backup(
     ctx: &Batch3Context<'_>,
     b1: &Batch1Context<'_>,
@@ -408,7 +379,6 @@ pub(crate) async fn handle_restore_bot_backup(
 
     match restore_res {
         Ok((report, memory_report, estop_active, estop_epoch)) => {
-            clear_projected_bot_memory_files(ctx.data_dir);
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             json_response_opts(
                 StatusCode::OK,
@@ -827,6 +797,7 @@ pub(crate) async fn handle_register_bot_mcp_connector(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1078,6 +1049,17 @@ mod tests {
             .expect("fileName")
             .to_string();
 
+        let (st, preview_list) = req_json(h.port(), "GET", "/api/bots/backups", None).await;
+        assert_eq!(st, StatusCode::OK, "{preview_list}");
+        let preview_entry = preview_list["backups"]
+            .as_array()
+            .expect("backups preview array")
+            .iter()
+            .find(|b| b["fileName"].as_str() == Some(&file_name))
+            .expect("backup preview entry");
+        assert_eq!(preview_entry["integrityOk"], true);
+        assert_eq!(preview_entry["foreignKeysOk"], true);
+
         let (st, forget_resp) = req_json(
             h.port(),
             "DELETE",
@@ -1122,6 +1104,54 @@ mod tests {
         assert_eq!(scoped_restore["error"]["code"], "invalid_restore_request");
         assert!(projected_memory.exists());
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let (st, live_note_resp) = req_json(
+                h.port(),
+                "POST",
+                &format!("/api/bots/{bot_id}/memory"),
+                Some(json!({
+                    "noteId": "qax-live-before-ro-fail",
+                    "title": "Live Before Readonly Fail",
+                    "body": "MUST_STAY_WHEN_MEMORY_MD_LOCKED"
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{live_note_resp}");
+
+            fs::set_permissions(&projected_dir, fs::Permissions::from_mode(0o555))
+                .expect("chmod readonly projected dir");
+            let (st, ro_err) = req_json(
+                h.port(),
+                "POST",
+                "/api/bots/backups/restore",
+                Some(json!({ "fileName": file_name })),
+            )
+            .await;
+            fs::set_permissions(&projected_dir, fs::Permissions::from_mode(0o755))
+                .expect("restore projected dir permissions");
+            assert_eq!(st, StatusCode::CONFLICT, "{ro_err}");
+            assert_eq!(ro_err["error"]["code"], "projected_memory_cleanup_failed");
+            assert!(projected_memory.exists());
+
+            let (st, list_after_ro_fail) = req_json(
+                h.port(),
+                "GET",
+                &format!("/api/bots/{bot_id}/memory?includeInactive=true"),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{list_after_ro_fail}");
+            assert!(
+                list_after_ro_fail["notes"]
+                    .as_array()
+                    .expect("notes")
+                    .iter()
+                    .any(|n| n["noteId"] == "qax-live-before-ro-fail")
+            );
+        }
+
         let (st, restore_resp) = req_json(
             h.port(),
             "POST",
@@ -1138,6 +1168,10 @@ mod tests {
         );
         assert_eq!(
             restore_resp["memoryTombstoneSanitization"]["purgedMemoryNotes"],
+            1
+        );
+        assert_eq!(
+            restore_resp["memoryTombstoneSanitization"]["clearedProjectedMemoryFiles"],
             1
         );
         assert!(!projected_memory.exists());
@@ -1208,6 +1242,63 @@ mod tests {
         assert_eq!(st, StatusCode::CONFLICT, "{readd_err}");
         assert_eq!(readd_err["error"]["code"], "note_forgotten");
 
+        let (st, search_resp) = req_json(
+            h.port(),
+            "GET",
+            "/api/search/transcripts?q=QAXREVOKED",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{search_resp}");
+        assert!(
+            search_resp["items"]
+                .as_array()
+                .map(|a| a.is_empty())
+                .unwrap_or(true)
+        );
+
+        let (st, owner_new_note) = req_json(
+            h.port(),
+            "POST",
+            &format!("/api/bots/{bot_id}/memory"),
+            Some(json!({
+                "noteId": "qax-owner-explicit-after-restore",
+                "title": "Owner Explicit Post-Restore",
+                "body": "QAXOWNER_EXPLICIT_DECISION"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{owner_new_note}");
+
+        {
+            let export_db =
+                af_desk_db::DeskDb::open(&h.data_dir.join("agentflow.db"), Some(&migrations_dir()))
+                    .expect("open db for projection export");
+            let session_dir = h.root.join("session-export");
+            fs::create_dir_all(&session_dir).expect("mkdir session export");
+            let mat = export_db
+                .materialize_bot_home_views(
+                    &bot_id,
+                    &h.data_dir.join("bots"),
+                    Some(&session_dir),
+                    &BTreeMap::new(),
+                )
+                .expect("materialize bot home and session views");
+            let mem_export =
+                fs::read_to_string(mat["memoryPath"].as_str().expect("memoryPath")).expect("read");
+            assert!(!mem_export.contains("QAXREVOKED"));
+            assert!(mem_export.contains("QAXNORMAL"));
+            assert!(mem_export.contains("QAXOWNER_EXPLICIT_DECISION"));
+            let agents_export = fs::read_to_string(
+                mat["sessionProjection"]["agentsMdPath"]
+                    .as_str()
+                    .expect("agentsMdPath"),
+            )
+            .expect("read AGENTS.md");
+            assert!(!agents_export.contains("QAXREVOKED"));
+            assert!(agents_export.contains("QAXNORMAL"));
+        }
+
         h.shutdown().await;
 
         let h2 = Harness::start_at(root).await;
@@ -1221,8 +1312,22 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK, "{list_restarted}");
         let notes_restarted = list_restarted["notes"].as_array().expect("notes");
-        assert_eq!(notes_restarted.len(), 1);
-        assert_eq!(notes_restarted[0]["noteId"], "qax-normal-note");
+        assert_eq!(notes_restarted.len(), 2);
+        assert!(
+            !notes_restarted
+                .iter()
+                .any(|n| n["noteId"] == "qax-revoked-note")
+        );
+        assert!(
+            notes_restarted
+                .iter()
+                .any(|n| n["noteId"] == "qax-normal-note")
+        );
+        assert!(
+            notes_restarted
+                .iter()
+                .any(|n| n["noteId"] == "qax-owner-explicit-after-restore")
+        );
 
         let (st, pack_restarted) = req_json(
             h2.port(),
@@ -1235,6 +1340,7 @@ mod tests {
         let restarted_pack = pack_restarted["renderedText"].as_str().unwrap_or("");
         assert!(!restarted_pack.contains("QAXREVOKED"));
         assert!(restarted_pack.contains("QAXNORMAL"));
+        assert!(restarted_pack.contains("QAXOWNER_EXPLICIT_DECISION"));
 
         let (st, prep_restarted) = req_json(
             h2.port(),
@@ -1251,7 +1357,12 @@ mod tests {
         let restarted_prompt = prep_restarted["memoryRenderedText"].as_str().unwrap_or("");
         assert!(!restarted_prompt.contains("QAXREVOKED"));
         assert!(restarted_prompt.contains("QAXNORMAL"));
-        assert_eq!(prep_restarted["memoryNoteIds"], json!(["qax-normal-note"]));
+        assert!(restarted_prompt.contains("QAXOWNER_EXPLICIT_DECISION"));
+        let restarted_ids = prep_restarted["memoryNoteIds"]
+            .as_array()
+            .expect("memoryNoteIds");
+        assert!(!restarted_ids.iter().any(|id| id == "qax-revoked-note"));
+        assert!(restarted_ids.iter().any(|id| id == "qax-normal-note"));
 
         h2.shutdown_and_cleanup().await;
     }

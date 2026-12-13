@@ -5,6 +5,10 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use af_desk_db::rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use af_desk_db::storage_maintenance::{
+    MemoryRestoreSnapshot, StagedMemoryProjectionCleanup, read_live_memory_restore_snapshot,
+    reconcile_staged_memory_tombstones_if_present,
+};
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -412,6 +416,16 @@ pub fn adopt_restored_host(
     } else {
         DbSafetySnapshot::default()
     };
+    let pre_memory_snapshot = if db_path.is_file() {
+        read_live_memory_restore_snapshot(&db_path).map_err(|err| {
+            HostAdoptError::new(
+                HostAdoptErrorCode::AdoptStagingFailed,
+                format!("Failed to read live memory tombstone snapshot: {err}"),
+            )
+        })?
+    } else {
+        MemoryRestoreSnapshot::default()
+    };
 
     let merged_epochs = merge_epoch_maps(&pre_state.epochs, &opts.min_policy_epochs)?;
     let merged_estop_active = pre_state.estop_active || opts.min_estop_active;
@@ -459,6 +473,14 @@ pub fn adopt_restored_host(
             merged_estop_epoch,
             now_ms,
         )?);
+        reconcile_staged_memory_tombstones_if_present(&staged_path, &pre_memory_snapshot).map_err(
+            |err| {
+                HostAdoptError::new(
+                    HostAdoptErrorCode::AdoptVerificationFailed,
+                    format!("Failed to reconcile memory tombstones during adopt: {err}"),
+                )
+            },
+        )?;
         qa_sanitization = sanitize_and_verify_qa_tables(&staged_path, &now_iso)?;
         fsync_file(&staged_path)?;
         Some(staged_path)
@@ -474,17 +496,38 @@ pub fn adopt_restored_host(
             .map_err(|msg| HostAdoptError::new(HostAdoptErrorCode::AdoptStagingFailed, msg))?;
     }
 
+    let mut staged_memory_projections =
+        StagedMemoryProjectionCleanup::stage(&abs_home, &Uuid::new_v4().to_string()).map_err(
+            |err| {
+                HostAdoptError::new(
+                    HostAdoptErrorCode::AdoptStagingFailed,
+                    format!("Failed to stage projected MEMORY.md cleanup: {err}"),
+                )
+            },
+        )?;
+
     if let Some(staged_path) = staged_db_path {
-        checkpoint_and_clear_source_db_sidecars(&db_path)?;
-        fs::rename(&staged_path, &db_path).map_err(|err| {
-            HostAdoptError::new(
+        if let Err(err) = checkpoint_and_clear_source_db_sidecars(&db_path) {
+            staged_memory_projections.rollback();
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&staged_path, &db_path) {
+            staged_memory_projections.rollback();
+            return Err(HostAdoptError::new(
                 HostAdoptErrorCode::AdoptStagingFailed,
                 format!("Failed to commit staged database: {err}"),
-            )
-        })?;
-        remove_sqlite_sidecars_strict(&db_path)?;
-        fsync_directory(&abs_home)?;
+            ));
+        }
+        if let Err(err) = remove_sqlite_sidecars_strict(&db_path) {
+            staged_memory_projections.rollback();
+            return Err(err);
+        }
+        if let Err(err) = fsync_directory(&abs_home) {
+            staged_memory_projections.rollback();
+            return Err(err);
+        }
     }
+    staged_memory_projections.commit();
 
     if let Some(staged_runtime) = staged_runtime_state_path {
         fs::rename(&staged_runtime, &runtime_state_path).map_err(|err| {
@@ -2427,4 +2470,145 @@ fn sqlite_stage_err(err: af_desk_db::rusqlite::Error) -> HostAdoptError {
 
 fn sqlite_verify_err(err: af_desk_db::rusqlite::Error) -> HostAdoptError {
     HostAdoptError::new(HostAdoptErrorCode::AdoptVerificationFailed, err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use af_desk_db::DeskDb;
+    use af_desk_db::rusqlite::params;
+    use af_desk_db::write_bots::AppendMemoryNoteInput;
+    use serde_json::json;
+
+    use super::{
+        AdoptGlobalHold, AdoptRestoredHostOptions, HostAdoptErrorCode, adopt_restored_host,
+    };
+
+    fn migrations_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../af-desk-db/migrations")
+    }
+
+    fn temp_home(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "af-817-adopt-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir temp home");
+        dir
+    }
+
+    #[test]
+    fn adopt_restored_host_purges_tombstoned_notes_and_fails_closed_on_readonly_memory_md() {
+        let home = temp_home("memory-tombstone");
+        let db_path = home.join("agentflow.db");
+        {
+            let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+            db.upsert_provider_binding(
+                "bind-adopt",
+                &json!({
+                    "harness": "codex",
+                    "model": "gpt-5",
+                    "authMode": "host_cli_login"
+                }),
+            )
+            .expect("upsert binding");
+            db.create_bot(&json!({
+                "botId": "bot-adopt",
+                "slug": "bot-adopt",
+                "displayName": "Adopt Bot",
+                "kind": "assistant",
+                "role": "Helper",
+                "bindingId": "bind-adopt"
+            }))
+            .expect("create bot");
+            db.append_bot_memory_note(AppendMemoryNoteInput {
+                bot_id: "bot-adopt",
+                note_id: "adopt-revoked",
+                title: "Adopt Revoked",
+                body: "QAXREVOKED_ADOPT",
+                pinned: false,
+                priority: 5,
+                expires_at: None,
+                scope_ref: None,
+            })
+            .expect("append revoked");
+            db.append_bot_memory_note(AppendMemoryNoteInput {
+                bot_id: "bot-adopt",
+                note_id: "adopt-normal",
+                title: "Adopt Normal",
+                body: "QAXNORMAL_ADOPT",
+                pinned: false,
+                priority: 1,
+                expires_at: None,
+                scope_ref: None,
+            })
+            .expect("append normal");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO bot_memory_tombstones (bot_id, note_id, rev, forgotten_at) \
+                     VALUES ('bot-adopt', 'adopt-revoked', 2, 1000)",
+                    params![],
+                )?;
+                Ok(())
+            })
+            .expect("seed tombstone overlapping note");
+            db.close().expect("close db");
+        }
+
+        let bot_dir = home.join("bots").join("bot-adopt");
+        fs::create_dir_all(&bot_dir).expect("mkdir bot dir");
+        let memory_md = bot_dir.join("MEMORY.md");
+        fs::write(&memory_md, "QAXREVOKED_ADOPT stale file").expect("write MEMORY.md");
+
+        let hold = Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(true),
+        });
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bot_dir, fs::Permissions::from_mode(0o555))
+                .expect("chmod readonly");
+            let err =
+                adopt_restored_host(AdoptRestoredHostOptions::new(home.clone(), hold.clone()))
+                    .expect_err("readonly MEMORY.md dir must fail closed");
+            assert_eq!(err.code, HostAdoptErrorCode::AdoptStagingFailed);
+            fs::set_permissions(&bot_dir, fs::Permissions::from_mode(0o755))
+                .expect("restore permissions");
+            assert!(memory_md.exists());
+        }
+
+        let res = adopt_restored_host(AdoptRestoredHostOptions::new(home.clone(), hold))
+            .expect("adopt succeeds when writable");
+        assert!(res.ok);
+        assert!(!memory_md.exists());
+
+        let reopened = DeskDb::open(&db_path, Some(&migrations_dir())).expect("reopen after adopt");
+        let notes = reopened
+            .list_bot_memory_notes("bot-adopt", true)
+            .expect("list after adopt");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["noteId"], "adopt-normal");
+        reopened
+            .with_conn(|conn| {
+                let raw_revoked: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM p4_bot_memory_notes WHERE note_id = 'adopt-revoked'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(raw_revoked, 0);
+                Ok(())
+            })
+            .expect("verify physical removal");
+
+        let _ = fs::remove_dir_all(&home);
+    }
 }

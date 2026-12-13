@@ -234,6 +234,7 @@ pub struct MemoryTombstoneRecord {
 pub struct MemoryRestoreSnapshot {
     pub tombstones: Vec<MemoryTombstoneRecord>,
     pub memory_generations: BTreeMap<String, i64>,
+    pub resume_epochs: BTreeMap<String, i64>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
@@ -242,7 +243,129 @@ pub struct MemoryTombstoneSanitizationReport {
     pub preserved_tombstones: usize,
     pub purged_memory_notes: usize,
     pub cleared_resume_tokens: usize,
+    pub bumped_resume_epochs: usize,
     pub bumped_memory_generations: usize,
+    pub cleared_projected_memory_files: usize,
+}
+
+pub struct StagedMemoryProjectionCleanup {
+    entries: Vec<(PathBuf, PathBuf)>,
+}
+
+impl StagedMemoryProjectionCleanup {
+    pub fn stage(data_dir: &Path, nonce: &str) -> Result<Self, DbError> {
+        let bots_root = data_dir.join("bots");
+        let root_meta = match fs::symlink_metadata(&bots_root) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    entries: Vec::new(),
+                });
+            }
+            Err(err) => {
+                return Err(DbError::Conflict {
+                    code: "projected_memory_cleanup_failed",
+                    message: format!("Failed to inspect projected bot memory directory: {err}"),
+                });
+            }
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return Err(DbError::Conflict {
+                code: "projected_memory_cleanup_failed",
+                message: "Projected bot memory root must be a regular non-symlink directory"
+                    .to_string(),
+            });
+        }
+        let read_dir = fs::read_dir(&bots_root).map_err(|err| DbError::Conflict {
+            code: "projected_memory_cleanup_failed",
+            message: format!("Failed to read projected bot memory directory: {err}"),
+        })?;
+
+        let mut staged = Self {
+            entries: Vec::new(),
+        };
+        for entry_res in read_dir {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    staged.rollback();
+                    return Err(DbError::Conflict {
+                        code: "projected_memory_cleanup_failed",
+                        message: format!("Failed to enumerate projected bot directory: {err}"),
+                    });
+                }
+            };
+            let bot_dir = entry.path();
+            let dir_meta = match fs::symlink_metadata(&bot_dir) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    staged.rollback();
+                    return Err(DbError::Conflict {
+                        code: "projected_memory_cleanup_failed",
+                        message: format!("Failed to inspect projected bot directory: {err}"),
+                    });
+                }
+            };
+            if dir_meta.file_type().is_symlink() {
+                staged.rollback();
+                return Err(DbError::Conflict {
+                    code: "projected_memory_cleanup_failed",
+                    message: "Projected bot directory must not be a symlink".to_string(),
+                });
+            }
+            if !dir_meta.is_dir() {
+                continue;
+            }
+            let memory_file = bot_dir.join("MEMORY.md");
+            let file_meta = match fs::symlink_metadata(&memory_file) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    staged.rollback();
+                    return Err(DbError::Conflict {
+                        code: "projected_memory_cleanup_failed",
+                        message: format!("Failed to inspect projected MEMORY.md: {err}"),
+                    });
+                }
+            };
+            if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+                staged.rollback();
+                return Err(DbError::Conflict {
+                    code: "projected_memory_cleanup_failed",
+                    message: "Projected MEMORY.md must be a regular non-symlink file".to_string(),
+                });
+            }
+            let backup_file = bot_dir.join(format!("MEMORY.md.restore-{nonce}.bak"));
+            if let Err(err) = fs::rename(&memory_file, &backup_file) {
+                staged.rollback();
+                return Err(DbError::Conflict {
+                    code: "projected_memory_cleanup_failed",
+                    message: format!("Failed to stage projected MEMORY.md removal: {err}"),
+                });
+            }
+            staged.entries.push((memory_file, backup_file));
+        }
+        Ok(staged)
+    }
+
+    pub fn staged_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn rollback(&mut self) {
+        for (orig, bak) in self.entries.drain(..).rev() {
+            let _ = fs::rename(&bak, &orig);
+        }
+    }
+
+    pub fn commit(mut self) {
+        for (orig, bak) in self.entries.drain(..) {
+            let _ = fs::remove_file(&bak);
+            if let Some(dir) = orig.parent() {
+                let _ = fsync_dir(dir);
+            }
+        }
+    }
 }
 
 fn resolve_allowed_temp_path(data_dir: &Path, relpath: &str) -> Option<PathBuf> {
@@ -378,7 +501,82 @@ pub fn read_live_memory_restore_snapshot(
                     message: format!("Invalid live bots.memory_generation for {bot_id}"),
                 });
             }
-            snapshot.memory_generations.insert(bot_id, generation);
+            let entry = snapshot.memory_generations.entry(bot_id).or_insert(0);
+            *entry = (*entry).max(generation);
+        }
+    }
+
+    if table_exists(&conn, "bot_memory_generation_floors")? {
+        let mut stmt =
+            conn.prepare("SELECT bot_id, min_generation FROM bot_memory_generation_floors")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (bot_id, generation) = row?;
+            if generation < 1 {
+                return Err(DbError::Conflict {
+                    code: "backup_verification_failed",
+                    message: format!(
+                        "Invalid live bot_memory_generation_floors.min_generation for {bot_id}"
+                    ),
+                });
+            }
+            let entry = snapshot.memory_generations.entry(bot_id).or_insert(0);
+            *entry = (*entry).max(generation);
+        }
+    }
+
+    if table_exists(&conn, "bot_turn_contexts")?
+        && table_has_column(&conn, "bot_turn_contexts", "memory_generation")?
+    {
+        let mut stmt = conn.prepare(
+            "SELECT bot_id, MAX(memory_generation) FROM bot_turn_contexts GROUP BY bot_id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (bot_id, generation) = row?;
+            if generation >= 1 {
+                let entry = snapshot.memory_generations.entry(bot_id).or_insert(0);
+                *entry = (*entry).max(generation);
+            }
+        }
+    }
+
+    if table_exists(&conn, "bot_conversations")?
+        && table_has_column(&conn, "bot_conversations", "resume_epoch")?
+    {
+        let mut stmt =
+            conn.prepare("SELECT conversation_id, resume_epoch FROM bot_conversations")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (conv_id, epoch) = row?;
+            if epoch < 0 {
+                return Err(DbError::Conflict {
+                    code: "backup_verification_failed",
+                    message: format!("Invalid live bot_conversations.resume_epoch for {conv_id}"),
+                });
+            }
+            let entry = snapshot.resume_epochs.entry(conv_id).or_insert(0);
+            *entry = (*entry).max(epoch);
+        }
+    }
+
+    if table_exists(&conn, "bot_conversation_resume_floors")? {
+        let mut stmt = conn.prepare(
+            "SELECT conversation_id, min_resume_epoch FROM bot_conversation_resume_floors",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (conv_id, epoch) = row?;
+            if epoch < 0 {
+                return Err(DbError::Conflict {
+                    code: "backup_verification_failed",
+                    message: format!(
+                        "Invalid live bot_conversation_resume_floors.min_resume_epoch for {conv_id}"
+                    ),
+                });
+            }
+            let entry = snapshot.resume_epochs.entry(conv_id).or_insert(0);
+            *entry = (*entry).max(epoch);
         }
     }
 
@@ -391,6 +589,7 @@ pub fn reconcile_staged_memory_tombstones(
 ) -> Result<MemoryTombstoneSanitizationReport, DbError> {
     let now = now_millis();
     let mut expected_generations: BTreeMap<String, i64> = BTreeMap::new();
+    let mut expected_resume_epochs: BTreeMap<String, i64> = BTreeMap::new();
     let report = {
         let conn = Connection::open(staged_db_path)?;
         conn.execute_batch(
@@ -398,11 +597,17 @@ pub fn reconcile_staged_memory_tombstones(
              PRAGMA busy_timeout = 5000;
              PRAGMA journal_mode = DELETE;",
         )?;
-        if !table_exists(&conn, "bot_memory_tombstones")? {
-            return Err(DbError::Conflict {
-                code: "backup_verification_failed",
-                message: "Restored database is missing bot_memory_tombstones table".to_string(),
-            });
+        for required_table in [
+            "bot_memory_tombstones",
+            "bot_memory_generation_floors",
+            "bot_conversation_resume_floors",
+        ] {
+            if !table_exists(&conn, required_table)? {
+                return Err(DbError::Conflict {
+                    code: "backup_verification_failed",
+                    message: format!("Restored database is missing {required_table} table"),
+                });
+            }
         }
         let report = with_write_tx(&conn, |tx| {
             {
@@ -432,6 +637,47 @@ pub fn reconcile_staged_memory_tombstones(
                 0
             };
 
+            let mut merged_gen_floors: BTreeMap<String, i64> = BTreeMap::new();
+            {
+                let mut stmt =
+                    tx.prepare("SELECT bot_id, min_generation FROM bot_memory_generation_floors")?;
+                let rows =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+                for row in rows {
+                    let (bot_id, generation) = row?;
+                    if generation < 1 {
+                        return Err(DbError::Conflict {
+                            code: "backup_verification_failed",
+                            message: format!(
+                                "Invalid backup bot_memory_generation_floors.min_generation for {bot_id}"
+                            ),
+                        });
+                    }
+                    let entry = merged_gen_floors.entry(bot_id).or_insert(0);
+                    *entry = (*entry).max(generation);
+                }
+            }
+            if table_exists(tx, "bot_turn_contexts")?
+                && table_has_column(tx, "bot_turn_contexts", "memory_generation")?
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT bot_id, MAX(memory_generation) FROM bot_turn_contexts GROUP BY bot_id",
+                )?;
+                let rows =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+                for row in rows {
+                    let (bot_id, generation) = row?;
+                    if generation >= 1 {
+                        let entry = merged_gen_floors.entry(bot_id).or_insert(0);
+                        *entry = (*entry).max(generation);
+                    }
+                }
+            }
+            for (bot_id, &live_gen) in &live_snapshot.memory_generations {
+                let entry = merged_gen_floors.entry(bot_id.clone()).or_insert(0);
+                *entry = (*entry).max(live_gen);
+            }
+
             let mut bumped_memory_generations = 0usize;
             if table_exists(tx, "bots")? && table_has_column(tx, "bots", "memory_generation")? {
                 let bots: Vec<(String, i64)> = {
@@ -448,12 +694,8 @@ pub fn reconcile_staged_memory_tombstones(
                             message: format!("Invalid backup bots.memory_generation for {bot_id}"),
                         });
                     }
-                    let live_gen = live_snapshot
-                        .memory_generations
-                        .get(&bot_id)
-                        .copied()
-                        .unwrap_or(0);
-                    let next_gen = backup_gen.max(live_gen) + 1;
+                    let floor_gen = merged_gen_floors.get(&bot_id).copied().unwrap_or(0);
+                    let next_gen = backup_gen.max(floor_gen) + 1;
                     if has_updated_at {
                         tx.execute(
                             "UPDATE bots SET memory_generation = ?1, updated_at = ?2 WHERE bot_id = ?3",
@@ -465,39 +707,130 @@ pub fn reconcile_staged_memory_tombstones(
                             params![next_gen, bot_id],
                         )?;
                     }
+                    merged_gen_floors.insert(bot_id.clone(), next_gen);
                     expected_generations.insert(bot_id, next_gen);
                     bumped_memory_generations += 1;
                 }
             }
 
-            let cleared_resume_tokens = if table_exists(tx, "bot_conversations")?
+            {
+                let mut upsert_gen = tx.prepare(
+                    "INSERT INTO bot_memory_generation_floors (bot_id, min_generation, updated_at) \
+                     VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(bot_id) DO UPDATE SET \
+                     min_generation = MAX(bot_memory_generation_floors.min_generation, excluded.min_generation), \
+                     updated_at = MAX(bot_memory_generation_floors.updated_at, excluded.updated_at)",
+                )?;
+                for (bot_id, &min_gen) in &merged_gen_floors {
+                    if min_gen >= 1 {
+                        upsert_gen.execute(params![bot_id, min_gen, now])?;
+                    }
+                }
+            }
+
+            let mut merged_resume_floors: BTreeMap<String, i64> = BTreeMap::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT conversation_id, min_resume_epoch FROM bot_conversation_resume_floors",
+                )?;
+                let rows =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+                for row in rows {
+                    let (conv_id, epoch) = row?;
+                    if epoch < 0 {
+                        return Err(DbError::Conflict {
+                            code: "backup_verification_failed",
+                            message: format!(
+                                "Invalid backup bot_conversation_resume_floors.min_resume_epoch for {conv_id}"
+                            ),
+                        });
+                    }
+                    let entry = merged_resume_floors.entry(conv_id).or_insert(0);
+                    *entry = (*entry).max(epoch);
+                }
+            }
+            for (conv_id, &live_epoch) in &live_snapshot.resume_epochs {
+                let entry = merged_resume_floors.entry(conv_id.clone()).or_insert(0);
+                *entry = (*entry).max(live_epoch);
+            }
+
+            let mut cleared_resume_tokens = 0usize;
+            let mut bumped_resume_epochs = 0usize;
+            if table_exists(tx, "bot_conversations")?
                 && table_has_column(tx, "bot_conversations", "resume_token")?
                 && table_has_column(tx, "bot_conversations", "resume_binding_hash")?
                 && table_has_column(tx, "bot_conversations", "resume_epoch")?
             {
-                if table_has_column(tx, "bot_conversations", "updated_at")? {
-                    tx.execute(
-                        "UPDATE bot_conversations \
-                         SET resume_token = NULL, \
-                             resume_binding_hash = NULL, \
-                             resume_epoch = resume_epoch + 1, \
-                             updated_at = ?1 \
-                         WHERE resume_token IS NOT NULL OR resume_binding_hash IS NOT NULL",
-                        params![now],
-                    )?
-                } else {
-                    tx.execute(
-                        "UPDATE bot_conversations \
-                         SET resume_token = NULL, \
-                             resume_binding_hash = NULL, \
-                             resume_epoch = resume_epoch + 1 \
-                         WHERE resume_token IS NOT NULL OR resume_binding_hash IS NOT NULL",
-                        [],
-                    )?
+                let conversations: Vec<(String, i64, bool)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT conversation_id, resume_epoch, \
+                         (resume_token IS NOT NULL OR resume_binding_hash IS NOT NULL) \
+                         FROM bot_conversations",
+                    )?;
+                    let rows = stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)? != 0,
+                        ))
+                    })?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                let has_updated_at = table_has_column(tx, "bot_conversations", "updated_at")?;
+                for (conv_id, backup_epoch, had_token) in conversations {
+                    if backup_epoch < 0 {
+                        return Err(DbError::Conflict {
+                            code: "backup_verification_failed",
+                            message: format!(
+                                "Invalid backup bot_conversations.resume_epoch for {conv_id}"
+                            ),
+                        });
+                    }
+                    let floor_epoch = merged_resume_floors.get(&conv_id).copied().unwrap_or(0);
+                    let next_epoch = backup_epoch.max(floor_epoch) + 1;
+                    if has_updated_at {
+                        tx.execute(
+                            "UPDATE bot_conversations \
+                             SET resume_token = NULL, \
+                                 resume_binding_hash = NULL, \
+                                 resume_epoch = ?1, \
+                                 updated_at = ?2 \
+                             WHERE conversation_id = ?3",
+                            params![next_epoch, now, conv_id],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "UPDATE bot_conversations \
+                             SET resume_token = NULL, \
+                                 resume_binding_hash = NULL, \
+                                 resume_epoch = ?1 \
+                             WHERE conversation_id = ?2",
+                            params![next_epoch, conv_id],
+                        )?;
+                    }
+                    if had_token {
+                        cleared_resume_tokens += 1;
+                    }
+                    bumped_resume_epochs += 1;
+                    merged_resume_floors.insert(conv_id.clone(), next_epoch);
+                    expected_resume_epochs.insert(conv_id, next_epoch);
                 }
-            } else {
-                0
-            };
+            }
+
+            {
+                let mut upsert_resume = tx.prepare(
+                    "INSERT INTO bot_conversation_resume_floors (conversation_id, min_resume_epoch, updated_at) \
+                     VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(conversation_id) DO UPDATE SET \
+                     min_resume_epoch = MAX(bot_conversation_resume_floors.min_resume_epoch, excluded.min_resume_epoch), \
+                     updated_at = MAX(bot_conversation_resume_floors.updated_at, excluded.updated_at)",
+                )?;
+                for (conv_id, &min_epoch) in &merged_resume_floors {
+                    if min_epoch >= 0 {
+                        upsert_resume.execute(params![conv_id, min_epoch, now])?;
+                    }
+                }
+            }
 
             let preserved_count: i64 =
                 tx.query_row("SELECT COUNT(*) FROM bot_memory_tombstones", [], |r| {
@@ -508,7 +841,9 @@ pub fn reconcile_staged_memory_tombstones(
                 preserved_tombstones: usize::try_from(preserved_count).unwrap_or(0),
                 purged_memory_notes,
                 cleared_resume_tokens,
+                bumped_resume_epochs,
                 bumped_memory_generations,
+                cleared_projected_memory_files: 0,
             })
         })?;
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
@@ -565,6 +900,24 @@ pub fn reconcile_staged_memory_tombstones(
         }
     }
 
+    for (bot_id, &live_gen) in &live_snapshot.memory_generations {
+        let stored_floor: Option<i64> = ro
+            .query_row(
+                "SELECT min_generation FROM bot_memory_generation_floors WHERE bot_id = ?1 LIMIT 1",
+                [bot_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if stored_floor.is_none_or(|g| g < live_gen) {
+            return Err(DbError::Conflict {
+                code: "backup_verification_failed",
+                message: format!(
+                    "Post-restore verification failed: missing memory generation floor for {bot_id}"
+                ),
+            });
+        }
+    }
+
     if !expected_generations.is_empty() {
         let mut stmt = ro.prepare("SELECT bot_id, memory_generation FROM bots")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
@@ -580,6 +933,25 @@ pub fn reconcile_staged_memory_tombstones(
                     ),
                 });
             }
+        }
+    }
+
+    for (conv_id, &live_epoch) in &live_snapshot.resume_epochs {
+        let stored_floor: Option<i64> = ro
+            .query_row(
+                "SELECT min_resume_epoch FROM bot_conversation_resume_floors \
+                 WHERE conversation_id = ?1 LIMIT 1",
+                [conv_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if stored_floor.is_none_or(|e| e < live_epoch) {
+            return Err(DbError::Conflict {
+                code: "backup_verification_failed",
+                message: format!(
+                    "Post-restore verification failed: missing resume epoch floor for {conv_id}"
+                ),
+            });
         }
     }
 
@@ -601,6 +973,24 @@ pub fn reconcile_staged_memory_tombstones(
                 ),
             });
         }
+        if !expected_resume_epochs.is_empty() {
+            let mut stmt =
+                ro.prepare("SELECT conversation_id, resume_epoch FROM bot_conversations")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            for row in rows {
+                let (conv_id, actual_epoch) = row?;
+                if let Some(&expected_epoch) = expected_resume_epochs.get(&conv_id)
+                    && actual_epoch != expected_epoch
+                {
+                    return Err(DbError::Conflict {
+                        code: "backup_verification_failed",
+                        message: format!(
+                            "Post-restore verification failed: bot_conversations.resume_epoch mismatch for {conv_id}"
+                        ),
+                    });
+                }
+            }
+        }
     }
 
     let mut fk_stmt = ro.prepare("PRAGMA foreign_key_check;")?;
@@ -611,6 +1001,254 @@ pub fn reconcile_staged_memory_tombstones(
     }
 
     Ok(report)
+}
+
+pub fn reconcile_staged_memory_tombstones_if_present(
+    staged_db_path: &Path,
+    live_snapshot: &MemoryRestoreSnapshot,
+) -> Result<Option<MemoryTombstoneSanitizationReport>, DbError> {
+    let has_tombstones = {
+        let conn = Connection::open(staged_db_path)?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        if !table_exists(&conn, "bot_memory_tombstones")? {
+            false
+        } else {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS bot_memory_generation_floors (
+                     bot_id text PRIMARY KEY NOT NULL,
+                     min_generation integer NOT NULL,
+                     updated_at integer NOT NULL,
+                     CHECK(min_generation >= 1),
+                     CHECK(updated_at >= 0)
+                 );
+                 CREATE TABLE IF NOT EXISTS bot_conversation_resume_floors (
+                     conversation_id text PRIMARY KEY NOT NULL,
+                     min_resume_epoch integer NOT NULL,
+                     updated_at integer NOT NULL,
+                     CHECK(min_resume_epoch >= 0),
+                     CHECK(updated_at >= 0)
+                 );",
+            )?;
+            true
+        }
+    };
+    if !has_tombstones {
+        return Ok(None);
+    }
+    reconcile_staged_memory_tombstones(staged_db_path, live_snapshot).map(Some)
+}
+
+fn cleanup_sqlite_staging_files(path: &Path) {
+    let _ = fs::remove_file(path);
+    let wal = PathBuf::from(format!("{}-wal", path.display()));
+    let shm = PathBuf::from(format!("{}-shm", path.display()));
+    let _ = fs::remove_file(wal);
+    let _ = fs::remove_file(shm);
+}
+
+fn prepare_staged_backup_file<T>(
+    db_path: &Path,
+    backup_path: &Path,
+    backup_byte_len: u64,
+    migrations_dir: Option<&Path>,
+    staged_path: &Path,
+    live_memory_snapshot: &MemoryRestoreSnapshot,
+    sanitize_staged: impl FnOnce(&Path, &Path) -> Result<T, DbError>,
+) -> Result<(T, MemoryTombstoneSanitizationReport), DbError> {
+    cleanup_sqlite_staging_files(staged_path);
+    fs::copy(backup_path, staged_path)?;
+
+    let prep_result = (|| -> Result<(T, MemoryTombstoneSanitizationReport), DbError> {
+        {
+            use std::io::Read as _;
+            let mut hdr = [0u8; 16];
+            let mut f = fs::File::open(staged_path)?;
+            if backup_byte_len < 16
+                || f.read_exact(&mut hdr).is_err()
+                || &hdr != b"SQLite format 3\0"
+            {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_backup_file",
+                    message: "Backup file is not a valid SQLite database".to_string(),
+                });
+            }
+        }
+        verify_sqlite_snapshot_readonly(staged_path, false).map_err(|err| match err {
+            DbError::Sqlite(sq) => DbError::Conflict {
+                code: "backup_verification_failed",
+                message: format!("Backup SQLite verification failed: {sq}"),
+            },
+            other => other,
+        })?;
+        {
+            let ro = Connection::open_with_flags(staged_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let has_bots: Option<i64> = ro
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bots' LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let has_flags: Option<i64> = ro
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'desk_flags' LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if has_bots.is_none() || has_flags.is_none() {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_backup_schema",
+                    message: "Backup database is missing required Desk tables".to_string(),
+                });
+            }
+        }
+        {
+            let stage_conn = Connection::open(staged_path)?;
+            crate::migrate::apply_migrations_to_staging_conn(&stage_conn, migrations_dir)?;
+        }
+        let outcome = sanitize_staged(db_path, staged_path)?;
+        let memory_report = reconcile_staged_memory_tombstones(staged_path, live_memory_snapshot)?;
+        verify_sqlite_snapshot_readonly(staged_path, false)?;
+        fsync_file(staged_path)?;
+        Ok((outcome, memory_report))
+    })();
+
+    if prep_result.is_err() {
+        cleanup_sqlite_staging_files(staged_path);
+    }
+    prep_result
+}
+
+pub fn restore_offline_verified_backup_staged<T>(
+    db_path: &Path,
+    backup_path: &Path,
+    migrations_dir: Option<&Path>,
+    sanitize_staged: impl FnOnce(&Path, &Path) -> Result<T, DbError>,
+) -> Result<(T, MemoryTombstoneSanitizationReport), DbError> {
+    let meta = fs::symlink_metadata(backup_path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            DbError::NotFound {
+                code: "backup_not_found",
+                message: "Backup file not found".to_string(),
+            }
+        } else {
+            DbError::Io(err)
+        }
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(DbError::InvalidInput {
+            code: "invalid_backup_file",
+            message: "Backup path must be a regular non-symlink file".to_string(),
+        });
+    }
+
+    let live_memory_snapshot = if db_path.is_file() {
+        {
+            let live_conn = Connection::open(db_path)?;
+            live_conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+            let (busy, log_frames, checkpointed_frames): (i64, i64, i64) =
+                live_conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+            if busy != 0 || log_frames != checkpointed_frames {
+                return Err(DbError::Conflict {
+                    code: "wal_checkpoint_incomplete",
+                    message: format!(
+                        "Incomplete WAL checkpoint before offline backup restore (busy={busy}, log={log_frames}, checkpointed={checkpointed_frames})"
+                    ),
+                });
+            }
+        }
+        read_live_memory_restore_snapshot(db_path)?
+    } else {
+        MemoryRestoreSnapshot::default()
+    };
+
+    let file_name = db_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("agentflow.db");
+    let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let nonce = crate::write::new_uuid();
+    let staged_path = parent.join(format!("{file_name}.restore-{nonce}.staging"));
+    let fallback_path = parent.join(format!("{file_name}.restore-{nonce}.bak"));
+
+    let (outcome, mut memory_report) = prepare_staged_backup_file(
+        db_path,
+        backup_path,
+        meta.len(),
+        migrations_dir,
+        &staged_path,
+        &live_memory_snapshot,
+        sanitize_staged,
+    )?;
+
+    let mut staged_projections = match StagedMemoryProjectionCleanup::stage(parent, &nonce) {
+        Ok(s) => s,
+        Err(err) => {
+            cleanup_sqlite_staging_files(&staged_path);
+            return Err(err);
+        }
+    };
+    memory_report.cleared_projected_memory_files = staged_projections.staged_count();
+
+    let had_live_db = db_path.is_file();
+    if had_live_db
+        && let Err(err) = fs::copy(db_path, &fallback_path).and_then(|_| {
+            fsync_file(&fallback_path).map_err(|e| match e {
+                DbError::Io(io) => io,
+                other => std::io::Error::other(other.to_string()),
+            })
+        })
+    {
+        staged_projections.rollback();
+        cleanup_sqlite_staging_files(&staged_path);
+        let _ = fs::remove_file(&fallback_path);
+        return Err(DbError::Io(err));
+    }
+
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = parent.join(format!("{file_name}{suffix}"));
+        if sidecar.exists() {
+            let _ = fs::remove_file(sidecar);
+        }
+    }
+
+    if let Err(err) = fs::rename(&staged_path, db_path) {
+        staged_projections.rollback();
+        cleanup_sqlite_staging_files(&staged_path);
+        let _ = fs::remove_file(&fallback_path);
+        return Err(DbError::Io(err));
+    }
+    if let Err(err) = fsync_dir(parent) {
+        if had_live_db {
+            let _ = fs::rename(&fallback_path, db_path);
+        } else {
+            let _ = fs::remove_file(db_path);
+        }
+        staged_projections.rollback();
+        return Err(err);
+    }
+
+    if let Err(err) = verify_sqlite_snapshot_readonly(db_path, false) {
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = parent.join(format!("{file_name}{suffix}"));
+            let _ = fs::remove_file(sidecar);
+        }
+        if had_live_db {
+            let _ = fs::rename(&fallback_path, db_path);
+        } else {
+            let _ = fs::remove_file(db_path);
+        }
+        let _ = fsync_dir(parent);
+        staged_projections.rollback();
+        return Err(err);
+    }
+
+    staged_projections.commit();
+    let _ = fs::remove_file(&fallback_path);
+    Ok((outcome, memory_report))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1518,7 +2156,15 @@ impl DeskDb {
             });
         }
 
-        let live_memory_snapshot = read_live_memory_restore_snapshot(&db_path)?;
+        guard.execute_batch("BEGIN EXCLUSIVE;")?;
+
+        let live_memory_snapshot = match read_live_memory_restore_snapshot(&db_path) {
+            Ok(snap) => snap,
+            Err(err) => {
+                let _ = guard.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
+        };
 
         let file_name = db_path
             .file_name()
@@ -1528,84 +2174,50 @@ impl DeskDb {
         let nonce = crate::write::new_uuid();
         let staged_path = parent.join(format!("{file_name}.restore-{nonce}.staging"));
         let fallback_path = parent.join(format!("{file_name}.restore-{nonce}.bak"));
-        let cleanup_staged = |path: &Path| {
-            let _ = fs::remove_file(path);
-            let wal = PathBuf::from(format!("{}-wal", path.display()));
-            let shm = PathBuf::from(format!("{}-shm", path.display()));
-            let _ = fs::remove_file(wal);
-            let _ = fs::remove_file(shm);
-        };
-        cleanup_staged(&staged_path);
-        fs::copy(backup_path, &staged_path)?;
 
-        let prep_result = (|| -> Result<(T, MemoryTombstoneSanitizationReport), DbError> {
-            {
-                use std::io::Read as _;
-                let mut hdr = [0u8; 16];
-                let mut f = fs::File::open(&staged_path)?;
-                if meta.len() < 16
-                    || f.read_exact(&mut hdr).is_err()
-                    || &hdr != b"SQLite format 3\0"
-                {
-                    return Err(DbError::InvalidInput {
-                        code: "invalid_backup_file",
-                        message: "Backup file is not a valid SQLite database".to_string(),
-                    });
-                }
-            }
-            verify_sqlite_snapshot_readonly(&staged_path, false).map_err(|err| match err {
-                DbError::Sqlite(sq) => DbError::Conflict {
-                    code: "backup_verification_failed",
-                    message: format!("Backup SQLite verification failed: {sq}"),
-                },
-                other => other,
-            })?;
-            {
-                let ro =
-                    Connection::open_with_flags(&staged_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-                let has_bots: Option<i64> = ro
-                    .query_row(
-                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bots' LIMIT 1",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let has_flags: Option<i64> = ro
-                    .query_row(
-                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'desk_flags' LIMIT 1",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if has_bots.is_none() || has_flags.is_none() {
-                    return Err(DbError::InvalidInput {
-                        code: "invalid_backup_schema",
-                        message: "Backup database is missing required Desk tables".to_string(),
-                    });
-                }
-            }
-            {
-                let stage_conn = Connection::open(&staged_path)?;
-                crate::migrate::apply_migrations_to_staging_conn(
-                    &stage_conn,
-                    self.migrations_dir.as_deref(),
-                )?;
-            }
-            let outcome = sanitize_staged(&db_path, &staged_path)?;
-            let memory_report =
-                reconcile_staged_memory_tombstones(&staged_path, &live_memory_snapshot)?;
-            verify_sqlite_snapshot_readonly(&staged_path, false)?;
-            fsync_file(&staged_path)?;
-            Ok((outcome, memory_report))
-        })();
-
-        let outcome = match prep_result {
-            Ok(v) => v,
+        let (outcome, mut memory_report) = match prepare_staged_backup_file(
+            &db_path,
+            backup_path,
+            meta.len(),
+            self.migrations_dir.as_deref(),
+            &staged_path,
+            &live_memory_snapshot,
+            sanitize_staged,
+        ) {
+            Ok(pair) => pair,
             Err(err) => {
-                cleanup_staged(&staged_path);
+                let _ = guard.execute_batch("ROLLBACK;");
                 return Err(err);
             }
         };
+
+        let live_snapshot_after = match read_live_memory_restore_snapshot(&db_path) {
+            Ok(snap) => snap,
+            Err(err) => {
+                let _ = guard.execute_batch("ROLLBACK;");
+                cleanup_sqlite_staging_files(&staged_path);
+                return Err(err);
+            }
+        };
+        if live_snapshot_after != live_memory_snapshot {
+            let _ = guard.execute_batch("ROLLBACK;");
+            cleanup_sqlite_staging_files(&staged_path);
+            return Err(DbError::Conflict {
+                code: "restore_concurrent_mutation",
+                message: "Live memory tombstones or generations changed during backup restore"
+                    .to_string(),
+            });
+        }
+
+        let mut staged_projections = match StagedMemoryProjectionCleanup::stage(parent, &nonce) {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = guard.execute_batch("ROLLBACK;");
+                cleanup_sqlite_staging_files(&staged_path);
+                return Err(err);
+            }
+        };
+        memory_report.cleared_projected_memory_files = staged_projections.staged_count();
 
         if let Err(err) = fs::copy(&db_path, &fallback_path).and_then(|_| {
             fsync_file(&fallback_path).map_err(|e| match e {
@@ -1613,11 +2225,14 @@ impl DeskDb {
                 other => std::io::Error::other(other.to_string()),
             })
         }) {
-            cleanup_staged(&staged_path);
+            let _ = guard.execute_batch("ROLLBACK;");
+            staged_projections.rollback();
+            cleanup_sqlite_staging_files(&staged_path);
             let _ = fs::remove_file(&fallback_path);
             return Err(DbError::Io(err));
         }
 
+        let _ = guard.execute_batch("ROLLBACK;");
         let placeholder = Connection::open_in_memory()?;
         *guard = placeholder;
 
@@ -1637,7 +2252,8 @@ impl DeskDb {
             Ok(conn)
         };
         if let Err(err) = fs::rename(&staged_path, &db_path) {
-            cleanup_staged(&staged_path);
+            staged_projections.rollback();
+            cleanup_sqlite_staging_files(&staged_path);
             let _ = fs::remove_file(&fallback_path);
             if let Ok(reopened) = open_and_init(&db_path) {
                 *guard = reopened;
@@ -1646,6 +2262,7 @@ impl DeskDb {
         }
         if let Err(err) = fsync_dir(parent) {
             let _ = fs::rename(&fallback_path, &db_path);
+            staged_projections.rollback();
             if let Ok(reopened) = open_and_init(&db_path) {
                 *guard = reopened;
             }
@@ -1655,9 +2272,10 @@ impl DeskDb {
         match open_and_init(&db_path) {
             Ok(new_conn) => {
                 *guard = new_conn;
+                staged_projections.commit();
                 let _ = fs::remove_file(&fallback_path);
                 self.touch_access_time();
-                Ok(outcome)
+                Ok((outcome, memory_report))
             }
             Err(err) => {
                 for suffix in ["-wal", "-shm"] {
@@ -1666,6 +2284,7 @@ impl DeskDb {
                 }
                 let _ = fs::rename(&fallback_path, &db_path);
                 let _ = fsync_dir(parent);
+                staged_projections.rollback();
                 if let Ok(reopened) = open_and_init(&db_path) {
                     *guard = reopened;
                 }
@@ -1685,7 +2304,10 @@ mod tests {
     use rusqlite::{Connection, params};
     use serde_json::json;
 
-    use super::{MemoryRestoreSnapshot, MemoryTombstoneRecord, reconcile_staged_memory_tombstones};
+    use super::{
+        MemoryRestoreSnapshot, MemoryTombstoneRecord, reconcile_staged_memory_tombstones,
+        restore_offline_verified_backup_staged,
+    };
     use crate::write_bots::AppendMemoryNoteInput;
     use crate::{DbError, DeskDb};
 
@@ -1979,11 +2601,59 @@ mod tests {
         })
         .expect("append beta normal");
 
+        db.upsert_bot_chat_turn(
+            "bot-beta",
+            &json!({
+                "conversationId": "conv-beta-null-resume",
+                "clientMessageId": "cm-beta-1",
+                "content": "hello beta"
+            }),
+        )
+        .expect("create beta conversation with null resume fields");
+
+        let turn_before_forget = db
+            .prepare_bot_turn_context(
+                "bot-beta",
+                &json!({
+                    "conversationId": "conv-beta-null-resume",
+                    "turnKey": "beta-turn-before",
+                    "userText": "remember beta"
+                }),
+            )
+            .expect("prepare before forget");
+        let cached_key_before_forget = turn_before_forget["cacheKey"].clone();
+        let gen_before_forget = turn_before_forget["memoryGeneration"].as_i64().unwrap();
+
         db.vacuum_into_verified(&backup_with_bot2)
             .expect("create backup 1 with bot-beta");
 
         db.forget_bot_memory_note("bot-beta", "beta-revoked", 1)
             .expect("forget beta-revoked");
+
+        let turn_after_forget = db
+            .prepare_bot_turn_context(
+                "bot-beta",
+                &json!({
+                    "conversationId": "conv-beta-null-resume",
+                    "turnKey": "beta-turn-after-forget",
+                    "userText": "remember beta after forget"
+                }),
+            )
+            .expect("prepare after forget");
+        let cached_key_after_forget = turn_after_forget["cacheKey"].clone();
+        let gen_after_forget = turn_after_forget["memoryGeneration"].as_i64().unwrap();
+        assert!(gen_after_forget > gen_before_forget);
+
+        let epoch_after_forget: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT resume_epoch FROM bot_conversations WHERE conversation_id = 'conv-beta-null-resume'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("read epoch after forget");
+        assert!(epoch_after_forget >= 1);
 
         let ((), report_hop1) = db
             .restore_from_verified_backup_staged_with_memory_report(&backup_before_bot2, |_, _| {
@@ -2000,9 +2670,21 @@ mod tests {
                 |r| r.get(0),
             )?;
             assert_eq!(count, 1);
+            let gen_floor: i64 = conn.query_row(
+                "SELECT min_generation FROM bot_memory_generation_floors WHERE bot_id = 'bot-beta'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert!(gen_floor >= gen_after_forget);
+            let resume_floor: i64 = conn.query_row(
+                "SELECT min_resume_epoch FROM bot_conversation_resume_floors WHERE conversation_id = 'conv-beta-null-resume'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert!(resume_floor >= epoch_after_forget);
             Ok(())
         })
-        .expect("orphan tombstone preserved after hop 1");
+        .expect("orphan tombstone and monotonic floors preserved after hop 1");
 
         let ((), report_hop2) =
             db.restore_from_verified_backup_staged_with_memory_report(&backup_with_bot2, |_, _| {
@@ -2011,6 +2693,7 @@ mod tests {
             .expect("restore backup 1 with bot-beta must purge forgotten note");
         assert_eq!(report_hop2.preserved_tombstones, 1);
         assert_eq!(report_hop2.purged_memory_notes, 1);
+        assert!(report_hop2.bumped_resume_epochs >= 1);
 
         let beta_notes = db
             .list_bot_memory_notes("bot-beta", true)
@@ -2024,6 +2707,53 @@ mod tests {
         let rendered = beta_pack["renderedText"].as_str().unwrap_or("");
         assert!(!rendered.contains("QAXREVOKED_BETA_TWO_HOP"));
         assert!(rendered.contains("BETA_NORMAL_TEXT"));
+
+        let turn_vs_before = db
+            .prepare_bot_turn_context(
+                "bot-beta",
+                &json!({
+                    "conversationId": "conv-beta-null-resume",
+                    "turnKey": "beta-turn-hop2-vs-before",
+                    "userText": "check cache before",
+                    "cachedKey": cached_key_before_forget
+                }),
+            )
+            .expect("prepare vs before forget");
+        assert_eq!(turn_vs_before["cacheHit"], false);
+        assert_eq!(
+            turn_vs_before["cacheMissReason"],
+            "memory_generation_changed"
+        );
+
+        let turn_vs_after = db
+            .prepare_bot_turn_context(
+                "bot-beta",
+                &json!({
+                    "conversationId": "conv-beta-null-resume",
+                    "turnKey": "beta-turn-hop2-vs-after",
+                    "userText": "check cache after",
+                    "cachedKey": cached_key_after_forget
+                }),
+            )
+            .expect("prepare vs after forget");
+        assert_eq!(turn_vs_after["cacheHit"], false);
+        assert_eq!(
+            turn_vs_after["cacheMissReason"],
+            "memory_generation_changed"
+        );
+        let gen_after_hop2 = turn_vs_after["memoryGeneration"].as_i64().unwrap();
+        assert!(gen_after_hop2 > gen_after_forget);
+
+        let epoch_after_hop2: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT resume_epoch FROM bot_conversations WHERE conversation_id = 'conv-beta-null-resume'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("read epoch after hop 2");
+        assert!(epoch_after_hop2 > epoch_after_forget);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2093,6 +2823,8 @@ mod tests {
                  INSERT INTO __legacy_bot_memory_tombstones SELECT bot_id, note_id, rev, forgotten_at FROM bot_memory_tombstones;
                  DROP TABLE bot_memory_tombstones;
                  ALTER TABLE __legacy_bot_memory_tombstones RENAME TO bot_memory_tombstones;
+                 DROP TABLE IF EXISTS bot_memory_generation_floors;
+                 DROP TABLE IF EXISTS bot_conversation_resume_floors;
                  DELETE FROM __drizzle_migrations WHERE name = '20261213010000_bot_memory_tombstones_detached';
                  PRAGMA foreign_keys = ON;",
             )
@@ -2168,6 +2900,7 @@ mod tests {
                 forgotten_at: 1000,
             }],
             memory_generations: Default::default(),
+            resume_epochs: Default::default(),
         };
         let err = reconcile_staged_memory_tombstones(&staged_path, &snapshot)
             .expect_err("missing bot_memory_tombstones table must fail closed");
@@ -2178,6 +2911,225 @@ mod tests {
                 ..
             }
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_restore_fails_closed_on_readonly_memory_md_and_preserves_original_until_writable() {
+        let dir = unique_temp_dir("offline-readonly-memory-md");
+        let db_path = dir.join("agentflow.db");
+        let backup_path = dir.join("backup-offline.db");
+
+        {
+            let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+            create_test_bot(&db, "bot-off", "bot-off");
+            db.append_bot_memory_note(AppendMemoryNoteInput {
+                bot_id: "bot-off",
+                note_id: "off-revoked",
+                title: "Offline Revoked",
+                body: "QAXREVOKED_OFFLINE",
+                pinned: true,
+                priority: 5,
+                expires_at: None,
+                scope_ref: None,
+            })
+            .expect("append revoked");
+            db.append_bot_memory_note(AppendMemoryNoteInput {
+                bot_id: "bot-off",
+                note_id: "off-normal",
+                title: "Offline Normal",
+                body: "QAXNORMAL_OFFLINE",
+                pinned: false,
+                priority: 1,
+                expires_at: None,
+                scope_ref: None,
+            })
+            .expect("append normal");
+            db.vacuum_into_verified(&backup_path)
+                .expect("create backup");
+            db.forget_bot_memory_note("bot-off", "off-revoked", 1)
+                .expect("forget revoked");
+            db.append_bot_memory_note(AppendMemoryNoteInput {
+                bot_id: "bot-off",
+                note_id: "off-live-only",
+                title: "Live Only",
+                body: "LIVE_ONLY_MARKER",
+                pinned: false,
+                priority: 1,
+                expires_at: None,
+                scope_ref: None,
+            })
+            .expect("append live-only note");
+            db.close().expect("close live db");
+        }
+
+        let bot_dir = dir.join("bots").join("bot-off");
+        fs::create_dir_all(&bot_dir).expect("mkdir bot dir");
+        let memory_md = bot_dir.join("MEMORY.md");
+        fs::write(&memory_md, "QAXREVOKED_OFFLINE stale file").expect("write stale MEMORY.md");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bot_dir, fs::Permissions::from_mode(0o555))
+                .expect("chmod readonly");
+
+            let err = restore_offline_verified_backup_staged(
+                &db_path,
+                &backup_path,
+                Some(&migrations_dir()),
+                |_, _| Ok(()),
+            )
+            .expect_err("readonly bot dir must fail closed");
+            assert!(matches!(
+                err,
+                DbError::Conflict {
+                    code: "projected_memory_cleanup_failed",
+                    ..
+                }
+            ));
+
+            fs::set_permissions(&bot_dir, fs::Permissions::from_mode(0o755))
+                .expect("restore permissions");
+            assert_eq!(
+                fs::read_to_string(&memory_md).expect("read preserved MEMORY.md"),
+                "QAXREVOKED_OFFLINE stale file"
+            );
+            let check_db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("reopen live db");
+            let notes = check_db
+                .list_bot_memory_notes("bot-off", true)
+                .expect("list preserved live notes");
+            assert!(notes.iter().any(|n| n["noteId"] == "off-live-only"));
+            check_db.close().expect("close check db");
+        }
+
+        let ((), report) = restore_offline_verified_backup_staged(
+            &db_path,
+            &backup_path,
+            Some(&migrations_dir()),
+            |_, _| Ok(()),
+        )
+        .expect("offline restore succeeds when writable");
+        assert_eq!(report.preserved_tombstones, 1);
+        assert_eq!(report.purged_memory_notes, 1);
+        assert_eq!(report.cleared_projected_memory_files, 1);
+        assert!(!memory_md.exists());
+
+        let reopened =
+            DeskDb::open(&db_path, Some(&migrations_dir())).expect("reopen after restore");
+        let notes = reopened
+            .list_bot_memory_notes("bot-off", true)
+            .expect("list after offline restore");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["noteId"], "off-normal");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_failure_preserves_original_live_db_and_projected_memory_md() {
+        let dir = unique_temp_dir("failure-preserves-original");
+        let db_path = dir.join("agentflow.db");
+        let backup_path = dir.join("backup-orig.db");
+
+        let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+        create_test_bot(&db, "bot-keep", "bot-keep");
+        db.append_bot_memory_note(AppendMemoryNoteInput {
+            bot_id: "bot-keep",
+            note_id: "keep-note",
+            title: "Keep",
+            body: "KEEP_BEFORE_FAIL",
+            pinned: false,
+            priority: 1,
+            expires_at: None,
+            scope_ref: None,
+        })
+        .expect("append keep note");
+        db.vacuum_into_verified(&backup_path)
+            .expect("create backup");
+        db.append_bot_memory_note(AppendMemoryNoteInput {
+            bot_id: "bot-keep",
+            note_id: "live-post-backup",
+            title: "Live Post Backup",
+            body: "MUST_SURVIVE_FAILED_RESTORE",
+            pinned: false,
+            priority: 1,
+            expires_at: None,
+            scope_ref: None,
+        })
+        .expect("append live-only note");
+
+        let bot_dir = dir.join("bots").join("bot-keep");
+        fs::create_dir_all(&bot_dir).expect("mkdir bot dir");
+        let memory_md = bot_dir.join("MEMORY.md");
+        fs::write(&memory_md, "ORIGINAL_MEMORY_MD").expect("write MEMORY.md");
+
+        let err = db
+            .restore_from_verified_backup_staged_with_memory_report(&backup_path, |_, _| {
+                Err::<(), _>(DbError::Conflict {
+                    code: "backup_verification_failed",
+                    message: "simulated sanitization failure".to_string(),
+                })
+            })
+            .expect_err("failed sanitize must reject restore");
+        assert!(matches!(
+            err,
+            DbError::Conflict {
+                code: "backup_verification_failed",
+                ..
+            }
+        ));
+
+        assert_eq!(
+            fs::read_to_string(&memory_md).expect("read MEMORY.md"),
+            "ORIGINAL_MEMORY_MD"
+        );
+        let notes = db
+            .list_bot_memory_notes("bot-keep", true)
+            .expect("list live notes");
+        assert!(notes.iter().any(|n| n["noteId"] == "live-post-backup"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_blocks_concurrent_external_forget_while_staging_under_exclusive_write_lock() {
+        let dir = unique_temp_dir("concurrent-forget-race");
+        let db_path = dir.join("agentflow.db");
+        let backup_path = dir.join("backup-race.db");
+
+        let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+        create_test_bot(&db, "bot-race", "bot-race");
+        db.append_bot_memory_note(AppendMemoryNoteInput {
+            bot_id: "bot-race",
+            note_id: "race-note",
+            title: "Race Note",
+            body: "QAXREVOKED_RACE",
+            pinned: false,
+            priority: 1,
+            expires_at: None,
+            scope_ref: None,
+        })
+        .expect("append race note");
+        db.vacuum_into_verified(&backup_path)
+            .expect("create backup");
+
+        let db_path_for_ext = db_path.clone();
+        let (external_blocked, _report) = db
+            .restore_from_verified_backup_staged_with_memory_report(&backup_path, |_, _| {
+                let ext = Connection::open(&db_path_for_ext).expect("open external conn");
+                ext.execute_batch("PRAGMA busy_timeout = 50;")
+                    .expect("set short busy_timeout");
+                let ext_write_err = ext.execute_batch("BEGIN IMMEDIATE;");
+                assert!(
+                    ext_write_err.is_err(),
+                    "external writer must be blocked while restore holds exclusive write lock"
+                );
+                Ok(true)
+            })
+            .expect("restore succeeds while blocking concurrent external writer");
+        assert!(external_blocked);
 
         let _ = fs::remove_dir_all(&dir);
     }

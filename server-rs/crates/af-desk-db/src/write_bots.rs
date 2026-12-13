@@ -529,6 +529,14 @@ fn bump_memory_generation_on_conn(tx: &Connection, bot_id: &str, now: i64) -> Re
         [bot_id],
         |r| r.get(0),
     )?;
+    tx.execute(
+        "INSERT INTO bot_memory_generation_floors (bot_id, min_generation, updated_at) \
+         VALUES (?1, ?2, ?3) \
+         ON CONFLICT(bot_id) DO UPDATE SET \
+         min_generation = MAX(bot_memory_generation_floors.min_generation, excluded.min_generation), \
+         updated_at = MAX(bot_memory_generation_floors.updated_at, excluded.updated_at)",
+        params![bot_id, next_gen, now],
+    )?;
     Ok(next_gen)
 }
 
@@ -6865,8 +6873,17 @@ impl DeskDb {
                          resume_binding_hash = NULL, \
                          resume_epoch = resume_epoch + 1, \
                          updated_at = ?2 \
+                     WHERE bot_id = ?1",
+                    params![resolved_bid, now],
+                )?;
+                tx.execute(
+                    "INSERT INTO bot_conversation_resume_floors (conversation_id, min_resume_epoch, updated_at) \
+                     SELECT conversation_id, resume_epoch, ?2 \
+                     FROM bot_conversations \
                      WHERE bot_id = ?1 \
-                       AND (resume_token IS NOT NULL OR resume_binding_hash IS NOT NULL)",
+                     ON CONFLICT(conversation_id) DO UPDATE SET \
+                     min_resume_epoch = MAX(bot_conversation_resume_floors.min_resume_epoch, excluded.min_resume_epoch), \
+                     updated_at = MAX(bot_conversation_resume_floors.updated_at, excluded.updated_at)",
                     params![resolved_bid, now],
                 )?;
                 let mem_gen = bump_memory_generation_on_conn(tx, &resolved_bid, now)?;
