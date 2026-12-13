@@ -161,6 +161,7 @@ SERVER_TEST_TARGETS=(
   "c51_todo_subagent_lifecycle"
   "fork_started_by_contract_e2e"
   "starter_issues_e2e"
+  "c48_project_agents_hooks_compaction_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(
