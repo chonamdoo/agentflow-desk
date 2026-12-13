@@ -1505,7 +1505,33 @@ async fn c09_preview_zero_side_effects_rerequest_cancel_retry_duplicate_and_rein
                 && *level == 0)
     );
     assert!(
-        desktop_sig
+        !desktop_sig.iter().any(|(id, _, _, _, _)| id == &bot_1_id),
+        "default GET /api/bots must exclude archived bot_1_id across all surfaces"
+    );
+
+    let (st, desktop_bots_all) = req_json(p, "GET", "/api/bots?includeArchived=1", None).await;
+    assert_eq!(st, StatusCode::OK, "{desktop_bots_all}");
+    let (st, mobile_std_bots_all) =
+        req_json_with_token(p, &mobile_std, "GET", "/api/bots?includeArchived=1", None).await;
+    assert_eq!(st, StatusCode::OK, "{mobile_std_bots_all}");
+    let (st, mobile_ro_bots_all) =
+        req_json_with_token(p, &mobile_ro, "GET", "/api/bots?includeArchived=1", None).await;
+    assert_eq!(st, StatusCode::OK, "{mobile_ro_bots_all}");
+
+    let desktop_all_sig = bot_roster_signature(&desktop_bots_all);
+    assert_eq!(desktop_all_sig, bot_roster_signature(&mobile_std_bots_all));
+    assert_eq!(desktop_all_sig, bot_roster_signature(&mobile_ro_bots_all));
+    assert!(
+        desktop_all_sig
+            .iter()
+            .any(|(id, name, state, wm, level)| id == bot_2_id
+                && name == "PR 리뷰"
+                && state == "active"
+                && wm == "read_only"
+                && *level == 0)
+    );
+    assert!(
+        desktop_all_sig
             .iter()
             .any(|(id, _, state, _, _)| id == &bot_1_id && state == "archived")
     );
