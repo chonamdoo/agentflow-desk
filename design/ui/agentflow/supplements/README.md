@@ -6,6 +6,7 @@
 - 원본 CSS: [a2ui-and-composer.css](a2ui-and-composer.css)
 - Chromium 실측 데이터: [measurements.json](measurements.json)
 - 관련 이슈: `#1042` · `#1026` · `#1029` · `#797`
+- Batch 2 (StoredPage · SkillSync · 업데이트 진입/숨김복원 · 모바일 승인 오류/빈 목록/권한 거절 28장): [BATCH2-README.md](BATCH2-README.md) · [viewers-and-states.html](viewers-and-states.html) · [batch2-manifest.json](batch2-manifest.json)
 
 ## 1. 계승한 `e810204d4` 디자인 토큰
 
