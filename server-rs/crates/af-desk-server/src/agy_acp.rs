@@ -1662,6 +1662,14 @@ fn json_i64_field(obj: &Value, key: &str) -> i64 {
         .max(0)
 }
 
+fn json_i64_field_opt(obj: &Value, keys: &[&str]) -> Option<i64> {
+    keys.iter().find_map(|key| {
+        obj.get(*key)
+            .and_then(|value| value.as_i64().or_else(|| value.as_f64().map(|f| f as i64)))
+            .map(|n| n.max(0))
+    })
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct AgentCapabilities {
     can_load: bool,
@@ -2514,11 +2522,24 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         let Some(usage) = result.get("usage").filter(|usage| usage.is_object()) else {
             return;
         };
-        self.usage.input_tokens = json_i64_field(usage, "inputTokens");
-        self.usage.output_tokens = json_i64_field(usage, "outputTokens");
-        self.usage.reasoning_tokens = json_i64_field(usage, "thoughtTokens");
-        self.usage.cache_read_tokens = json_i64_field(usage, "cachedReadTokens");
-        self.usage.cache_write_tokens = json_i64_field(usage, "cachedWriteTokens");
+        let inp_opt = json_i64_field_opt(usage, &["inputTokens", "input_tokens"]);
+        let out_opt = json_i64_field_opt(usage, &["outputTokens", "output_tokens"]);
+        let reas_opt = json_i64_field_opt(usage, &["thoughtTokens", "reasoning_tokens"]);
+        let cr_opt = json_i64_field_opt(usage, &["cachedReadTokens", "cache_read_tokens"]);
+        let cw_opt = json_i64_field_opt(usage, &["cachedWriteTokens", "cache_write_tokens"]);
+        if inp_opt.is_some()
+            || out_opt.is_some()
+            || reas_opt.is_some()
+            || cr_opt.is_some()
+            || cw_opt.is_some()
+        {
+            self.usage.usage_observed = true;
+        }
+        self.usage.input_tokens = inp_opt.unwrap_or(0);
+        self.usage.output_tokens = out_opt.unwrap_or(0);
+        self.usage.reasoning_tokens = reas_opt.unwrap_or(0);
+        self.usage.cache_read_tokens = cr_opt.unwrap_or(0);
+        self.usage.cache_write_tokens = cw_opt.unwrap_or(0);
         self.usage.acp_session_id = self.session_id.clone();
         self.usage.acp_is_resumed = self.resumed_session;
         self.record_evidence(|ev| ev.absorb_usage(&self.usage));

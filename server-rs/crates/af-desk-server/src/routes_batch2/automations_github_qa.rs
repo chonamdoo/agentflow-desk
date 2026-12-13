@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use af_desk_db::CreateQaRequestOutcome;
 use af_desk_db::write::{QaArtifactInput, new_uuid, sha256_lower_hex, write_json_atomic};
+use af_redact::{is_sensitive_json_key, redact_sensitive_text_untruncated};
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{Method, StatusCode};
@@ -667,6 +668,37 @@ pub async fn handle(
         return Some(handle_remote_image_fetch(id, ctx).await);
     }
     None
+}
+
+fn sanitize_export_secrets_json(value: &Value, install_token: &str) -> Value {
+    match value {
+        Value::String(s) => {
+            let scrubbed = if !install_token.is_empty() && s.contains(install_token) {
+                s.replace(install_token, "[REDACTED]")
+            } else {
+                s.clone()
+            };
+            Value::String(redact_sensitive_text_untruncated(&scrubbed))
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| sanitize_export_secrets_json(item, install_token))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if is_sensitive_json_key(k) {
+                    out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+                } else {
+                    out.insert(k.clone(), sanitize_export_secrets_json(v, install_token));
+                }
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
 }
 
 fn require_non_empty_str<'a>(
@@ -1388,12 +1420,11 @@ async fn handle_automations(
     if path == "/automations/export" && *method == Method::GET {
         let res = run_db(ctx.db, |db| db.list_automations()).await;
         return Some(match res {
-            Ok(list) => json_response_opts(
-                StatusCode::OK,
-                &json!({ "automations": list }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ),
+            Ok(list) => {
+                let raw = json!({ "automations": list });
+                let sanitized = sanitize_export_secrets_json(&raw, ctx.install_token);
+                json_response_opts(StatusCode::OK, &sanitized, ctx.csp_host, ctx.skip_csp)
+            }
             Err(err) => db_error_response(err, &b1),
         });
     }

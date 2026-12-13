@@ -161,6 +161,7 @@ SERVER_TEST_TARGETS=(
   "c51_todo_subagent_lifecycle"
   "fork_started_by_contract_e2e"
   "starter_issues_e2e"
+  "c37_usage_unknown_vs_zero_e2e"
   "routine_boundaries_n03_e2e"
 )
 
