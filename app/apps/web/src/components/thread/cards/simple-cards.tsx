@@ -1,4 +1,4 @@
-import { type ItemOf, LoginToolId, type SetupStatus } from "@codeden/contracts";
+import { type ItemOf, LoginToolId, type SetupStatus, splitSender } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -10,7 +10,6 @@ import {
   Loader2,
   OctagonX,
   RotateCcw,
-  ShieldAlert,
 } from "lucide-react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
@@ -23,9 +22,9 @@ import {
   isClientDisconnected,
   offlineActionErrorMessage,
 } from "@/lib/offline-guard";
-import { useSession, useSetupStatus } from "@/lib/queries";
-import { byStart } from "@/lib/transcript/reducer";
+import { useProjectArchived, useSession, useSetupStatus } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import { useConnectionStore } from "@/stores/connection";
 import { useSetupFixStore } from "@/stores/setup-fix";
 import { Markdown } from "../markdown";
 
@@ -146,53 +145,92 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
   const { t, lang } = useI18n();
   const session = useSession(sessionId);
   const tool = LoginToolId.safeParse(session?.provider);
-  const [verifiedTool, setVerifiedTool] = useState<LoginToolId>();
+  const accountId = session?.accountId;
+  const archived = useProjectArchived(session?.projectId);
+  const offline = useConnectionStore((state) => state.disconnected);
   const { data } = useSetupStatus();
   const openFix = useSetupFixStore((s) => s.open);
   const check = tool.success ? data?.checks.find((c) => c.id === tool.data) : undefined;
-  const onRechecked = (status: SetupStatus) => {
-    if (!tool.success) return;
-    const result = status.checks.find((entry) => entry.id === tool.data);
-    setVerifiedTool(result?.state === "ok" && result.loggedIn ? tool.data : undefined);
-  };
-  const loginCommand = useMutation({
-    mutationFn: (id: LoginToolId) => client.loginCommand(id),
-    onSuccess: (res) =>
-      openFix(
-        { label: check?.label ?? res.tool, fix: { kind: "login", command: res.command } },
-        onRechecked,
-      ),
-    onError: (e) =>
-      toast.error(t("setup.loginCommandError"), { description: (e as Error).message }),
-  });
+  const [verifiedSession, setVerifiedSession] = useState<typeof session>();
+  const attempt = useRef(0);
+  const active = Boolean(session && retryTurnId && !archived && !session.archivedAt);
   const verified =
-    tool.success && verifiedTool === tool.data && check?.state === "ok" && check.loggedIn === true;
+    verifiedSession &&
+    verifiedSession.provider === session?.provider &&
+    verifiedSession.accountId === accountId &&
+    verifiedSession.projectId === session.projectId &&
+    verifiedSession.role === session.role &&
+    (accountId != null || (check?.state === "ok" && check.loggedIn === true));
+  const loginCommand = useMutation({
+    networkMode: "always",
+    retry: false,
+    mutationFn: (id: LoginToolId) => client.loginCommand(id),
+    onError: (e) => toast.error(t("setup.loginCommandError"), { description: e.message }),
+  });
   const signIn = () => {
-    if (!tool.success) return;
-    setVerifiedTool(undefined);
+    if (!tool.success || accountId != null || isClientDisconnected()) return;
+    const token = ++attempt.current;
+    setVerifiedSession(undefined);
+    const onRechecked = (status: SetupStatus) => {
+      if (token !== attempt.current) return;
+      const result = status.checks.find((entry) => entry.id === tool.data);
+      if (result?.state === "ok" && result.loggedIn) setVerifiedSession(session);
+    };
     if (check?.fix?.kind === "login") openFix(check, onRechecked);
-    else loginCommand.mutate(tool.data);
+    else
+      loginCommand.mutate(tool.data, {
+        onSuccess: (res) => {
+          if (token === attempt.current && res.tool === tool.data)
+            openFix(
+              { label: check?.label ?? res.tool, fix: { kind: "login", command: res.command } },
+              onRechecked,
+            );
+        },
+      });
   };
+  const accountCheck = useMutation({
+    networkMode: "always",
+    retry: false,
+    mutationFn: async (id: string) => {
+      if (isClientDisconnected()) throw createOfflineApiError(lang);
+      const { account, status } = await client.providerAccounts.probe(id, { refresh: "manual" });
+      if (
+        account.id !== id ||
+        status.accountId !== id ||
+        account.providerKind !== session?.provider ||
+        !account.enabled ||
+        account.archivedAt ||
+        status.authState !== "ready"
+      )
+        throw new Error(t("authRetry.account"));
+    },
+    onError: (e) => toast.error(t("setup.recheckError"), { description: e.message }),
+  });
   const sending = useRef(false);
   const retry = useMutation({
     networkMode: "always",
     retry: false,
     mutationFn: async () => {
       if (isClientDisconnected()) throw createOfflineApiError(lang);
-      const snapshot = await client.getSessionSnapshot(sessionId);
+      if (!verifiedSession) throw new Error(t("authRetry.changed"));
+      const [snapshot, workspace] = await Promise.all([
+        client.getSessionSnapshot(sessionId, { turns: 1, countEarlier: false }),
+        verifiedSession.projectId ? client.getSnapshot() : undefined,
+      ]);
       const target = snapshot.session;
-      const turn = snapshot.turns.find((entry) => entry.id === retryTurnId);
+      const turn = snapshot.turns.findLast((entry) => entry.threadId === target.rootThreadId);
       if (
         turn?.status !== "failed" ||
+        turn.id !== retryTurnId ||
         turn.error?.code !== "auth_required" ||
         target.archivedAt ||
         target.id !== sessionId ||
-        target.provider !== session?.provider ||
-        turn.threadId !== target.rootThreadId ||
-        snapshot.turns.some(
-          (other) =>
-            other.threadId === turn.threadId && other.id !== turn.id && byStart(other, turn) >= 0,
-        )
+        target.provider !== verifiedSession.provider ||
+        target.projectId !== verifiedSession.projectId ||
+        target.role !== verifiedSession.role ||
+        (target.accountId ?? null) !== (verifiedSession.accountId ?? null) ||
+        (target.projectId &&
+          !workspace?.projects.some((p) => p.id === target.projectId && !p.archivedAt))
       )
         throw new Error(t("authRetry.changed"));
       const inputs = snapshot.items.filter(
@@ -202,7 +240,7 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
       if (inputs.length !== 1 || message?.kind !== "user_message")
         throw new Error(t("authRetry.changed"));
       const { text, attachments, from, relayedForUser, checksRound } = message.input;
-      if ((from && from !== "user") || relayedForUser || checksRound !== undefined)
+      if (splitSender(text, from).from !== "user" || relayedForUser || checksRound !== undefined)
         throw new Error(t("authRetry.changed"));
       if (isClientDisconnected()) throw createOfflineApiError(lang);
       await client.sendMessage(sessionId, { text, attachments }, "send");
@@ -217,14 +255,35 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
     sending.current = true;
     retry.mutate();
   };
-  const provider = check?.label ?? session?.provider ?? t("authRetry.provider");
-  const Icon = verified ? CheckCircle2 : ShieldAlert;
+  const provider =
+    session?.provider === "claude"
+      ? "Claude"
+      : (check?.label ?? session?.provider ?? t("authRetry.provider"));
+  const scopedLogin = active && accountId != null && !verified;
   return (
     <div role="status" className="auth-recovery">
-      <Icon aria-hidden className="size-5 shrink-0" />
+      <span>
+        <svg
+          aria-hidden="true"
+          width={verified ? 18 : 17}
+          height={verified ? 18 : 17}
+          viewBox="0 0 24 24"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          fill="none"
+        >
+          <path
+            d={
+              verified ? "M5 12l5 5 9-11" : "M12 2l8 3v6c0 5-4 9-8 11-4-2-8-6-8-11V5Z M8 12l3 3 5-6"
+            }
+          />
+        </svg>
+      </span>
       <div className="min-w-0">
         <strong>{verified ? t("authRetry.ready") : t("authRetry.expired", { provider })}</strong>
-        {retryTurnId !== null && (
+        {active && (
           <p>
             {retry.isSuccess
               ? t("authRetry.sent")
@@ -242,11 +301,29 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
             )}
           </details>
         )}
-        {retryTurnId !== null && tool.success && !retry.isSuccess && (
+        {scopedLogin && (
+          <div className="flex flex-wrap gap-2">
+            <Button asChild>
+              <a href="/settings/providers" target="_blank" rel="noreferrer">
+                {t("authRetry.login")}
+              </a>
+            </Button>
+            <Button
+              variant="outline"
+              disabled={offline || accountCheck.isPending}
+              onClick={() =>
+                accountCheck.mutate(accountId, { onSuccess: () => setVerifiedSession(session) })
+              }
+            >
+              {t("setup.recheck")}
+            </Button>
+          </div>
+        )}
+        {active && !scopedLogin && (tool.success || verified) && !retry.isSuccess && (
           <Button
             type="button"
-            className="h-auto min-h-10 rounded-[11px] px-4 py-2.5 text-sm font-[650] pointer-coarse:min-h-11"
-            disabled={loginCommand.isPending || retry.isPending || (verified && !retryTurnId)}
+            className="h-auto min-h-10 rounded-[11px] px-4 py-2.5 text-sm leading-[1.6] font-[650] tracking-normal pointer-coarse:min-h-11"
+            disabled={offline || loginCommand.isPending || retry.isPending}
             onClick={verified ? resend : signIn}
           >
             {verified ? t("authRetry.retry") : t("authRetry.login")}
@@ -286,7 +363,14 @@ export function ErrorCard({ item, sessionId, retryTurnId }: ErrorCardProps) {
     retry.mutate();
   };
   if (item.error.code === "auth_required") {
-    return <AuthenticationCard item={item} sessionId={sessionId} retryTurnId={retryTurnId} />;
+    return (
+      <AuthenticationCard
+        key={`${sessionId}:${retryTurnId}`}
+        item={item}
+        sessionId={sessionId}
+        retryTurnId={retryTurnId}
+      />
+    );
   }
   return (
     <div className="rounded-xl border border-status-failed/30 bg-status-failed/[0.06] px-3.5 py-3">

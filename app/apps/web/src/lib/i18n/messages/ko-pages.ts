@@ -369,6 +369,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "setup.fix.install": "설치",
   "setup.fix.login": "로그인",
   "authRetry.provider": "도구",
+  "authRetry.account": "이 대화에 연결된 계정의 로그인 상태를 확인해 주세요.",
   "authRetry.expired": "{provider} 로그인이 만료됐어요",
   "authRetry.hint": "작업을 계속하려면 다시 로그인해 주세요. 작성 중인 답장은 그대로 남아요.",
   "authRetry.details": "오류 정보",

@@ -443,12 +443,22 @@
     line-height: 1.6;
     background: color-mix(in srgb, var(--s1) 78%, var(--background));
     border: var(--recovery-stroke) solid var(--line);
-    border-radius: calc(var(--r-xl) + var(--recovery-stroke));
+    border-radius: calc(var(--s4u) + var(--recovery-stroke));
   }
 
-  .auth-recovery > svg {
+  .auth-recovery > span {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 34px;
+    height: 34px;
+    border-radius: 11px;
     color: var(--needs);
-    margin-top: var(--s1u);
+    background: color-mix(in srgb, currentColor 12%, transparent);
+  }
+
+  .auth-recovery p {
+    line-height: 1.7;
   }
 
   .auth-recovery p,

@@ -364,6 +364,7 @@ export const enPages = {
   "setup.fix.install": "Install",
   "setup.fix.login": "Sign in",
   "authRetry.provider": "Provider",
+  "authRetry.account": "Check the sign-in status of the account linked to this conversation.",
   "authRetry.expired": "Your {provider} sign-in expired",
   "authRetry.hint": "Sign in again to continue. Your draft will stay here.",
   "authRetry.details": "Error details",

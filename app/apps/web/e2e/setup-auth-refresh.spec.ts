@@ -38,6 +38,7 @@ function writeFakeProviderClis(
       "fi",
       `read -r state < '${stateFile}'`,
       'if [ "$state" = "in" ]; then',
+      `  echo '{"type":"assistant","message":{"id":"msg-1","role":"assistant","content":[{"type":"text","text":"resumed"}]},"session_id":"cl-auth-refresh-1"}'`,
       `  echo '{"type":"result","subtype":"success","is_error":false,"result":"resumed","session_id":"cl-auth-refresh-1"}'`,
       "  exit 0",
       "fi",
@@ -261,6 +262,13 @@ test.describe("provider login status refresh after auth_required turn", () => {
           .map(({ item }) => item.input?.text);
       })
       .toEqual(["hello", "hello"]);
+    await expect
+      .poll(async () => {
+        const snap = await api<{ turns: { status: string }[] }>(page, "GET", path);
+        return snap.turns.map((turn) => turn.status);
+      })
+      .toEqual(["failed", "completed"]);
+    await expect(page.getByText("resumed", { exact: true })).toBeVisible();
     expect(sends).toEqual([`/api/sessions/${created.sessionId}/messages`]);
     await expect(draft).toHaveValue("다음 요청은 초안으로 보존");
     await expect(retry).toHaveCount(0);
