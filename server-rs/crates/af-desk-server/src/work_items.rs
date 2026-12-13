@@ -1003,7 +1003,18 @@ pub fn parse_upsert_work_items_payload(body: &Value) -> Result<UpsertWorkItemsPa
                 });
             }
             let mut inputs = Vec::with_capacity(arr.len());
-            for entry in arr {
+            for (idx, entry) in arr.iter().enumerate() {
+                if let Some(obj) = entry.as_object()
+                    && (obj.get("idempotencyKey").is_some_and(|v| !v.is_null())
+                        || obj.get("idempotency_key").is_some_and(|v| !v.is_null()))
+                {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_work_items_batch",
+                        message: format!(
+                            "items[{idx}] cannot declare per-item idempotencyKey; specify top-level idempotencyKey for batch requests"
+                        ),
+                    });
+                }
                 inputs.push(parse_upsert_work_item_input(entry)?);
             }
             Ok(UpsertWorkItemsPayload::Batch(inputs))
@@ -1307,13 +1318,14 @@ pub async fn handle_session_work_items_route(
     }
 
     if let Some(rest) = action.strip_prefix("work-items/")
-        && let Some(item_id) = rest.strip_suffix("/history")
-        && !item_id.is_empty()
-        && !item_id.contains('/')
+        && let Some(raw_item_id) = rest.strip_suffix("/history")
+        && !raw_item_id.is_empty()
+        && !raw_item_id.contains('/')
         && *method == Method::GET
     {
+        let decoded_item_id = crate::auth::try_decode_uri_component(raw_item_id);
         let sid_read = sid.clone();
-        let iid = item_id.to_string();
+        let iid = decoded_item_id.clone();
         let res = run_db(ctx.db, move |db| {
             let item = db.get_session_work_item(&sid_read, &iid)?;
             let history = db.list_session_work_item_history(&sid_read, Some(&iid))?;
@@ -1325,7 +1337,7 @@ pub async fn handle_session_work_items_route(
                 StatusCode::OK,
                 &json!({
                     "sessionId": sid,
-                    "workItemId": item_id,
+                    "workItemId": decoded_item_id,
                     "workItem": item,
                     "history": history,
                     "completionAuthority": WORK_ITEM_COMPLETION_AUTHORITY,
@@ -1338,9 +1350,9 @@ pub async fn handle_session_work_items_route(
         });
     }
 
-    if let Some(item_id) = action.strip_prefix("work-items/")
-        && !item_id.is_empty()
-        && !item_id.contains('/')
+    if let Some(raw_item_id) = action.strip_prefix("work-items/")
+        && !raw_item_id.is_empty()
+        && !raw_item_id.contains('/')
         && *method == Method::PATCH
     {
         let body = match ctx.parse_json() {
@@ -1352,7 +1364,7 @@ pub async fn handle_session_work_items_route(
             Err(err) => return Some(db_error_response(err, &b1)),
         };
         let sid_write = sid.clone();
-        let iid = item_id.to_string();
+        let iid = crate::auth::try_decode_uri_component(raw_item_id);
         let res = run_db(ctx.db, move |db| {
             let outcome = db.transition_session_work_item_with_outcome(&sid_write, &iid, input)?;
             let work_items = db.list_session_work_items(&sid_write)?;
@@ -2836,9 +2848,12 @@ mod tests {
             json!({ "items": [{ "title": "A" }], "assignee": "alice" }),
             json!({ "items": [{ "title": "A" }], "dependsOn": ["wi-0"] }),
             json!({ "items": [{ "title": "A" }], "expectedRevision": 1 }),
+            json!({ "items": [{ "title": "A", "idempotencyKey": "item-key-1" }] }),
+            json!({ "items": [{ "title": "A", "idempotency_key": "item-key-2" }] }),
         ] {
-            let err = super::parse_upsert_work_items_payload(&conflict_payload)
-                .expect_err("mixed batch + c52 top-level single field must fail fast");
+            let err = super::parse_upsert_work_items_payload(&conflict_payload).expect_err(
+                "mixed batch + c52 top-level or per-item idempotencyKey must fail fast",
+            );
             assert!(matches!(
                 err,
                 DbError::InvalidInput {

@@ -2412,6 +2412,76 @@ async fn c52_compaction_restart_device_switch_concurrency_idempotency_and_zero_s
     assert_eq!(st_ro_write, StatusCode::CONFLICT);
     assert_eq!(ro_write["error"]["code"].as_str(), Some("session_archived"));
 
+    let (st_enc_sess, enc_sess) = http_req(
+        srv2.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "role": "worker",
+            "cwd": cwd.to_str().unwrap(),
+            "title": "C52 URI decode and batch key check"
+        })),
+    )
+    .await
+    .expect("create encoded id test session");
+    assert_eq!(st_enc_sess, StatusCode::CREATED);
+    let enc_sid = enc_sess["sessionId"].as_str().unwrap().to_string();
+
+    let (st_bad_batch_idem, bad_batch_idem) = http_req(
+        srv2.port,
+        Method::POST,
+        &format!("/api/sessions/{enc_sid}/work-items"),
+        Some(json!({
+            "items": [{ "id": "wi:batch-bad", "title": "Bad per-item key", "idempotencyKey": "k-1" }]
+        })),
+    )
+    .await
+    .expect("reject per-item idempotencyKey in REST batch");
+    assert_eq!(
+        st_bad_batch_idem,
+        StatusCode::BAD_REQUEST,
+        "resp={bad_batch_idem}"
+    );
+    assert_eq!(
+        bad_batch_idem["error"]["code"].as_str(),
+        Some("invalid_work_items_batch")
+    );
+
+    let (st_colon_create, colon_create) = http_req(
+        srv2.port,
+        Method::POST,
+        &format!("/api/sessions/{enc_sid}/work-items"),
+        Some(json!({ "id": "wi:encoded-1", "title": "Colon ID item" })),
+    )
+    .await
+    .expect("create colon id item");
+    assert_eq!(st_colon_create, StatusCode::CREATED, "resp={colon_create}");
+
+    let (st_colon_patch, colon_patch) = http_req(
+        srv2.port,
+        Method::PATCH,
+        &format!("/api/sessions/{enc_sid}/work-items/wi%3Aencoded-1"),
+        Some(json!({ "status": "in_progress", "expectedRevision": 1 })),
+    )
+    .await
+    .expect("patch percent-encoded item id");
+    assert_eq!(st_colon_patch, StatusCode::OK, "resp={colon_patch}");
+    assert_eq!(colon_patch["workItem"]["id"], json!("wi:encoded-1"));
+    assert_eq!(colon_patch["workItem"]["status"], json!("in_progress"));
+
+    let (st_colon_hist, colon_hist) = http_req(
+        srv2.port,
+        Method::GET,
+        &format!("/api/sessions/{enc_sid}/work-items/wi%3Aencoded-1/history"),
+        None,
+    )
+    .await
+    .expect("get history for percent-encoded item id");
+    assert_eq!(st_colon_hist, StatusCode::OK, "resp={colon_hist}");
+    assert_eq!(colon_hist["workItemId"], json!("wi:encoded-1"));
+    assert_eq!(colon_hist["history"].as_array().map(Vec::len), Some(2));
+
     drop(srv2);
     let _ = fs::remove_dir_all(&root);
 }

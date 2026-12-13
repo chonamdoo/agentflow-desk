@@ -23,6 +23,8 @@ pub const WORK_ITEM_STATUS_DROPPED_BY_USER: &str = "dropped_by_user";
 pub const WORK_ITEM_USER_CONFIRMED_EVIDENCE: &str = "user_confirmed";
 /// Maximum number of work items allowed per session to prevent unbounded ledger growth.
 pub const MAX_WORK_ITEMS_PER_SESSION: usize = 200;
+/// Maximum number of idempotency mutation receipts retained per session.
+pub const MAX_WORK_ITEM_MUTATION_RECEIPTS_PER_SESSION: usize = 512;
 /// Deterministic error code returned when attempting `verified_done` without evidence.
 pub const ERR_EVIDENCE_REQUIRED_FOR_COMPLETION: &str = "evidence_required_for_completion";
 /// Deterministic error code returned when creating a work item past the per-session cap.
@@ -339,7 +341,7 @@ pub(crate) fn ensure_work_items_schema(conn: &Connection) -> Result<(), DbError>
     }
     if !existing_cols.contains("revision") {
         conn.execute_batch(
-            "ALTER TABLE session_work_items ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;",
+            "ALTER TABLE session_work_items ADD COLUMN revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1);",
         )?;
     }
     conn.execute_batch(
@@ -381,7 +383,9 @@ pub(crate) fn ensure_work_items_schema(conn: &Connection) -> Result<(), DbError>
             seq INTEGER NOT NULL,
             created_at TEXT NOT NULL,
             PRIMARY KEY (session_id, idempotency_key)
-        );",
+        );
+        CREATE INDEX IF NOT EXISTS idx_session_work_item_mutations_session_order
+            ON session_work_item_mutations (session_id, created_at ASC, idempotency_key ASC);",
     )?;
     Ok(())
 }
@@ -864,7 +868,38 @@ fn store_mutation_receipt_on_tx<T: Serialize>(
             created_at,
         ],
     )?;
+    tx.execute(
+        "DELETE FROM session_work_item_mutations
+         WHERE rowid IN (
+             SELECT rowid
+             FROM session_work_item_mutations
+             WHERE session_id = ?1
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT -1 OFFSET ?2
+         )",
+        params![
+            session_id,
+            MAX_WORK_ITEM_MUTATION_RECEIPTS_PER_SESSION as i64
+        ],
+    )?;
     Ok(())
+}
+
+fn encode_optional_nullable_for_fingerprint<T: Serialize>(
+    field: &Option<Option<T>>,
+) -> serde_json::Value {
+    match field {
+        None => json!({ "present": false }),
+        Some(inner) => json!({ "present": true, "value": inner }),
+    }
+}
+
+fn encode_presence_for_fingerprint<T: Serialize>(present: bool, value: &T) -> serde_json::Value {
+    if present {
+        json!({ "present": true, "value": value })
+    } else {
+        json!({ "present": false })
+    }
 }
 
 fn dfs_has_cycle<'a>(
@@ -1040,19 +1075,17 @@ impl ValidatedUpsertInput {
             "projectId": self.project_id,
             "originTurnSeq": self.origin_turn_seq,
             "title": self.title,
-            "assignee": self.provided_assignee,
+            "assignee": encode_optional_nullable_for_fingerprint(&self.provided_assignee),
             "dependsOn": self.provided_depends_on,
-            "verbatimConstraint": if self.has_constraint_field {
-                json!(self.requested_constraint)
-            } else {
-                serde_json::Value::String("__omitted__".to_string())
-            },
+            "verbatimConstraint": encode_presence_for_fingerprint(
+                self.has_constraint_field,
+                &self.requested_constraint,
+            ),
             "status": self.requested_status,
-            "evidenceRef": if self.has_evidence_field {
-                json!(self.requested_evidence)
-            } else {
-                serde_json::Value::String("__omitted__".to_string())
-            },
+            "evidenceRef": encode_presence_for_fingerprint(
+                self.has_evidence_field,
+                &self.requested_evidence,
+            ),
             "expectedRevision": self.expected_revision,
             "actor": self.actor.as_str(),
         })
@@ -1697,10 +1730,10 @@ impl DeskDb {
                 "itemId": item_id,
                 "status": requested_status,
                 "title": requested_title,
-                "assignee": provided_assignee,
+                "assignee": encode_optional_nullable_for_fingerprint(&provided_assignee),
                 "dependsOn": provided_depends_on,
-                "evidenceRef": provided_evidence,
-                "verbatimConstraint": provided_constraint,
+                "evidenceRef": encode_optional_nullable_for_fingerprint(&provided_evidence),
+                "verbatimConstraint": encode_optional_nullable_for_fingerprint(&provided_constraint),
                 "expectedRevision": expected_revision,
                 "allowReopen": input.allow_reopen,
                 "actor": input.actor.as_str(),
@@ -3493,5 +3526,273 @@ mod tests {
         assert_eq!(item.assignee, None);
         assert!(item.depends_on.is_empty());
         assert_eq!(item.revision, 1);
+
+        let rev_zero_err = db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE session_work_items SET revision = 0 WHERE session_id = ?1 AND id = 'wi-old'",
+                [&session.id],
+            )
+            .map_err(DbError::from)
+        });
+        assert!(
+            rev_zero_err.is_err(),
+            "upgraded revision column must enforce CHECK (revision >= 1)"
+        );
+    }
+
+    #[test]
+    fn idempotency_fingerprint_distinguishes_omitted_from_explicit_null_and_sentinel_literals() {
+        use super::ERR_WORK_ITEM_IDEMPOTENCY_CONFLICT;
+
+        let db = open_test_db();
+        let (session, _) = db
+            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .expect("create session");
+
+        db.upsert_session_work_item(
+            &session.id,
+            UpsertSessionWorkItemInput {
+                id: Some("wi-fp".to_string()),
+                title: "Fingerprint check".to_string(),
+                assignee: Some(Some("alice".to_string())),
+                verbatim_constraint: Some("Keep strict".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("seed item");
+
+        db.transition_session_work_item_with_outcome(
+            &session.id,
+            "wi-fp",
+            TransitionSessionWorkItemInput {
+                status: Some(WORK_ITEM_STATUS_IN_PROGRESS.to_string()),
+                assignee: None,
+                idempotency_key: Some("fp-trans-assignee".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("transition omitting assignee");
+
+        let clear_assignee_conflict = db
+            .transition_session_work_item_with_outcome(
+                &session.id,
+                "wi-fp",
+                TransitionSessionWorkItemInput {
+                    status: Some(WORK_ITEM_STATUS_IN_PROGRESS.to_string()),
+                    assignee: Some(None),
+                    idempotency_key: Some("fp-trans-assignee".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect_err("explicit null assignee must not collide with omitted assignee");
+        assert!(matches!(
+            clear_assignee_conflict,
+            DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_IDEMPOTENCY_CONFLICT
+        ));
+        assert_eq!(
+            db.get_session_work_item(&session.id, "wi-fp")
+                .expect("read item")
+                .assignee
+                .as_deref(),
+            Some("alice")
+        );
+
+        db.transition_session_work_item_with_outcome(
+            &session.id,
+            "wi-fp",
+            TransitionSessionWorkItemInput {
+                status: Some(WORK_ITEM_STATUS_BLOCKED.to_string()),
+                verbatim_constraint: None,
+                evidence_ref: None,
+                idempotency_key: Some("fp-trans-nullable".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("transition omitting constraint and evidence");
+
+        let clear_constraint_conflict = db
+            .transition_session_work_item_with_outcome(
+                &session.id,
+                "wi-fp",
+                TransitionSessionWorkItemInput {
+                    status: Some(WORK_ITEM_STATUS_BLOCKED.to_string()),
+                    verbatim_constraint: Some(None),
+                    evidence_ref: None,
+                    idempotency_key: Some("fp-trans-nullable".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect_err("explicit null verbatimConstraint must conflict with omitted");
+        assert!(matches!(
+            clear_constraint_conflict,
+            DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_IDEMPOTENCY_CONFLICT
+        ));
+
+        let clear_evidence_conflict = db
+            .transition_session_work_item_with_outcome(
+                &session.id,
+                "wi-fp",
+                TransitionSessionWorkItemInput {
+                    status: Some(WORK_ITEM_STATUS_BLOCKED.to_string()),
+                    verbatim_constraint: None,
+                    evidence_ref: Some(None),
+                    idempotency_key: Some("fp-trans-nullable".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect_err("explicit null evidenceRef must conflict with omitted");
+        assert!(matches!(
+            clear_evidence_conflict,
+            DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_IDEMPOTENCY_CONFLICT
+        ));
+
+        db.upsert_session_work_item(
+            &session.id,
+            UpsertSessionWorkItemInput {
+                id: Some("wi-fp".to_string()),
+                title: "Fingerprint check".to_string(),
+                assignee: None,
+                verbatim_constraint: None,
+                idempotency_key: Some("fp-upsert-presence".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("upsert omitting assignee and constraint");
+
+        let upsert_null_assignee_conflict = db
+            .upsert_session_work_item(
+                &session.id,
+                UpsertSessionWorkItemInput {
+                    id: Some("wi-fp".to_string()),
+                    title: "Fingerprint check".to_string(),
+                    assignee: Some(None),
+                    verbatim_constraint: None,
+                    idempotency_key: Some("fp-upsert-presence".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect_err("upsert explicit null assignee must conflict with omitted");
+        assert!(matches!(
+            upsert_null_assignee_conflict,
+            DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_IDEMPOTENCY_CONFLICT
+        ));
+
+        let upsert_sentinel_conflict = db
+            .upsert_session_work_item(
+                &session.id,
+                UpsertSessionWorkItemInput {
+                    id: Some("wi-fp".to_string()),
+                    title: "Fingerprint check".to_string(),
+                    assignee: None,
+                    verbatim_constraint: Some("__omitted__".to_string()),
+                    idempotency_key: Some("fp-upsert-presence".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect_err("literal __omitted__ constraint must conflict with omitted field");
+        assert!(matches!(
+            upsert_sentinel_conflict,
+            DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_IDEMPOTENCY_CONFLICT
+        ));
+    }
+
+    #[test]
+    fn mutation_receipt_store_enforces_per_session_cap_and_preserves_newest() {
+        use super::MAX_WORK_ITEM_MUTATION_RECEIPTS_PER_SESSION;
+
+        let db = open_test_db();
+        let (session, _) = db
+            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .expect("create session");
+        let (other_session, _) = db
+            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .expect("create other session");
+
+        db.upsert_session_work_item(
+            &session.id,
+            UpsertSessionWorkItemInput {
+                id: Some("wi-cap-receipt".to_string()),
+                title: "Receipt cap item".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("seed item");
+        db.upsert_session_work_item(
+            &other_session.id,
+            UpsertSessionWorkItemInput {
+                id: Some("wi-other-receipt".to_string()),
+                title: "Other session item".to_string(),
+                idempotency_key: Some("other-keep-1".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("seed other session receipt");
+
+        let total_keys = MAX_WORK_ITEM_MUTATION_RECEIPTS_PER_SESSION + 5;
+        for idx in 0..total_keys {
+            db.transition_session_work_item_with_outcome(
+                &session.id,
+                "wi-cap-receipt",
+                TransitionSessionWorkItemInput {
+                    status: Some(WORK_ITEM_STATUS_OPEN.to_string()),
+                    idempotency_key: Some(format!("cap-key-{idx:04}")),
+                    ..Default::default()
+                },
+            )
+            .expect("store receipt");
+        }
+
+        let stored_count: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM session_work_item_mutations WHERE session_id = ?1",
+                    [&session.id],
+                    |r| r.get(0),
+                )
+                .map_err(DbError::from)
+            })
+            .expect("count receipts");
+        assert_eq!(
+            stored_count,
+            MAX_WORK_ITEM_MUTATION_RECEIPTS_PER_SESSION as i64
+        );
+
+        let oldest_exists: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM session_work_item_mutations WHERE session_id = ?1 AND idempotency_key = 'cap-key-0000'",
+                    [&session.id],
+                    |r| r.get(0),
+                )
+                .map_err(DbError::from)
+            })
+            .expect("check oldest pruned");
+        assert_eq!(oldest_exists, 0);
+
+        let newest_key = format!("cap-key-{:04}", total_keys - 1);
+        let newest_replay = db
+            .transition_session_work_item_with_outcome(
+                &session.id,
+                "wi-cap-receipt",
+                TransitionSessionWorkItemInput {
+                    status: Some(WORK_ITEM_STATUS_OPEN.to_string()),
+                    idempotency_key: Some(newest_key),
+                    ..Default::default()
+                },
+            )
+            .expect("newest receipt must still deduplicate");
+        assert!(newest_replay.deduplicated);
+
+        let other_count: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM session_work_item_mutations WHERE session_id = ?1",
+                    [&other_session.id],
+                    |r| r.get(0),
+                )
+                .map_err(DbError::from)
+            })
+            .expect("other session receipts untouched");
+        assert_eq!(other_count, 1);
     }
 }
