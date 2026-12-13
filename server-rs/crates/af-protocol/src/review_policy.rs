@@ -1,6 +1,6 @@
 pub use af_policy::review_policy::*;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -11,6 +11,13 @@ pub struct StackReviewPolicySnapshot {
     pub policy: ReviewPolicy,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewShowPolicyState<'a> {
+    Absent,
+    Present(&'a ReviewPolicy),
+    Invalid(&'a str),
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParsedReviewShowPolicy {
@@ -18,19 +25,67 @@ pub struct ParsedReviewShowPolicy {
     pub revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<ReviewPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_error: Option<String>,
+    #[serde(default)]
+    pub has_extended_policy: bool,
     #[serde(default)]
     pub stack_policies: Vec<StackReviewPolicySnapshot>,
     pub stack_conflict: bool,
 }
 
-fn parse_policy_value(value: &Value, fallback_revision: Option<&str>) -> Option<ReviewPolicy> {
-    let mut parsed = serde_json::from_value::<ReviewPolicy>(value.clone()).ok()?;
+impl ParsedReviewShowPolicy {
+    pub fn state(&self) -> ReviewShowPolicyState<'_> {
+        if let Some(ref err) = self.policy_error {
+            ReviewShowPolicyState::Invalid(err.as_str())
+        } else if let Some(ref policy) = self.policy {
+            ReviewShowPolicyState::Present(policy)
+        } else {
+            ReviewShowPolicyState::Absent
+        }
+    }
+}
+
+fn parse_policy_value(
+    value: &Value,
+    fallback_revision: Option<&str>,
+) -> Result<ReviewPolicy, String> {
+    let mut parsed = serde_json::from_value::<ReviewPolicy>(value.clone())
+        .map_err(|err| format!("invalid review policy JSON: {err}"))?;
     if parsed.revision.is_none()
         && let Some(rev) = fallback_revision
     {
         parsed.revision = Some(rev.to_string());
     }
-    Some(parsed)
+    Ok(parsed)
+}
+
+fn extract_flat_policy_object(root: &Map<String, Value>) -> Option<Value> {
+    let has_extended_slots = root
+        .get("slots")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|item| {
+                item.get("primary").is_some()
+                    || item.get("id").is_some()
+                    || item.get("backups").is_some()
+            })
+        });
+    let has_flat_policy_keys = root.contains_key("slots")
+        && (has_extended_slots
+            || root.contains_key("parallel")
+            || root.contains_key("max_rounds")
+            || root.contains_key("maxRounds"));
+    if !has_flat_policy_keys {
+        return None;
+    }
+    let mut projected = Map::new();
+    for key in ["revision", "parallel", "max_rounds", "maxRounds", "slots"] {
+        if let Some(val) = root.get(key) {
+            projected.insert(key.to_string(), val.clone());
+        }
+    }
+    Some(Value::Object(projected))
 }
 
 fn non_empty_str(val: Option<&Value>) -> Option<String> {
@@ -41,24 +96,34 @@ fn non_empty_str(val: Option<&Value>) -> Option<String> {
 }
 
 pub fn parse_review_show_policy(show_val: Option<&Value>) -> ParsedReviewShowPolicy {
-    let Some(root) = show_val else {
+    let Some(root_val) = show_val else {
+        return ParsedReviewShowPolicy::default();
+    };
+    let Some(root) = root_val.as_object() else {
         return ParsedReviewShowPolicy::default();
     };
     let top_revision = non_empty_str(root.get("revision"));
-    let policy = root
-        .get("policy")
-        .and_then(|v| parse_policy_value(v, top_revision.as_deref()))
-        .or_else(|| {
-            let has_extended_slots = root
-                .get("slots")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| arr.iter().any(|item| item.get("primary").is_some()));
-            if has_extended_slots {
-                parse_policy_value(root, top_revision.as_deref())
-            } else {
-                None
-            }
-        });
+
+    let mut policy: Option<ReviewPolicy> = None;
+    let mut policy_error: Option<String> = None;
+    let mut has_extended_policy = false;
+
+    if let Some(nested) = root.get("policy")
+        && !nested.is_null()
+    {
+        has_extended_policy = true;
+        match parse_policy_value(nested, top_revision.as_deref()) {
+            Ok(parsed) => policy = Some(parsed),
+            Err(err) => policy_error = Some(err),
+        }
+    } else if let Some(flat_obj) = extract_flat_policy_object(root) {
+        has_extended_policy = true;
+        match parse_policy_value(&flat_obj, top_revision.as_deref()) {
+            Ok(parsed) => policy = Some(parsed),
+            Err(err) => policy_error = Some(err),
+        }
+    }
+
     let revision = top_revision.or_else(|| policy.as_ref().and_then(|p| p.revision.clone()));
 
     let mut stack_policies = Vec::new();
@@ -74,17 +139,24 @@ pub fn parse_review_show_policy(show_val: Option<&Value>) -> ParsedReviewShowPol
                 continue;
             };
             let profile = non_empty_str(entry.get("profile"));
-            let Some(stack_policy) = entry
-                .get("policy")
-                .and_then(|v| parse_policy_value(v, revision.as_deref()))
-            else {
+            let Some(stack_policy_val) = entry.get("policy").filter(|v| !v.is_null()) else {
                 continue;
             };
-            stack_policies.push(StackReviewPolicySnapshot {
-                stack,
-                profile,
-                policy: stack_policy,
-            });
+            has_extended_policy = true;
+            match parse_policy_value(stack_policy_val, revision.as_deref()) {
+                Ok(stack_policy) => {
+                    stack_policies.push(StackReviewPolicySnapshot {
+                        stack,
+                        profile,
+                        policy: stack_policy,
+                    });
+                }
+                Err(err) => {
+                    if policy_error.is_none() {
+                        policy_error = Some(format!("stack '{stack}': {err}"));
+                    }
+                }
+            }
         }
     }
 
@@ -102,6 +174,8 @@ pub fn parse_review_show_policy(show_val: Option<&Value>) -> ParsedReviewShowPol
     ParsedReviewShowPolicy {
         revision,
         policy,
+        policy_error,
+        has_extended_policy,
         stack_policies,
         stack_conflict: explicit_conflict || inferred_conflict,
     }
@@ -173,6 +247,8 @@ mod tests {
 
         let parsed = parse_review_show_policy(Some(&show));
         assert_eq!(parsed.revision.as_deref(), Some("rev-7"));
+        assert!(parsed.has_extended_policy);
+        assert!(parsed.policy_error.is_none());
         assert!(parsed.stack_conflict);
         assert_eq!(parsed.stack_policies.len(), 2);
         let policy = parsed.policy.expect("policy");
@@ -184,6 +260,71 @@ mod tests {
         let encoded = serialize_review_policy_stdin(&policy).expect("serialize");
         let roundtrip: ReviewPolicy = serde_json::from_str(&encoded).expect("roundtrip");
         assert_eq!(roundtrip, policy);
+    }
+
+    #[test]
+    fn parses_flat_show_with_units_and_floor_and_distinguishes_invalid_from_absent() {
+        let flat_show = json!({
+            "units": [{ "provider": "claude", "pinned": true }],
+            "floor": "cross_provider",
+            "required": 2,
+            "backend": "sandbox",
+            "revision": "rev-flat-1",
+            "parallel": true,
+            "max_rounds": 2,
+            "slots": [
+                {
+                    "id": "slot-1",
+                    "primary": { "provider": "claude", "account_id": "acc-c1" },
+                    "backups": []
+                }
+            ]
+        });
+        let parsed_flat = parse_review_show_policy(Some(&flat_show));
+        assert!(parsed_flat.has_extended_policy);
+        assert!(parsed_flat.policy_error.is_none());
+        assert!(matches!(
+            parsed_flat.state(),
+            ReviewShowPolicyState::Present(_)
+        ));
+        let policy = parsed_flat.policy.expect("flat policy");
+        assert_eq!(policy.revision.as_deref(), Some("rev-flat-1"));
+        assert_eq!(policy.max_rounds, 2);
+        assert_eq!(policy.slots[0].id, "slot-1");
+
+        let corrupt_flat = json!({
+            "units": [{ "provider": "claude", "pinned": true }],
+            "floor": "cross_provider",
+            "revision": "rev-bad",
+            "parallel": true,
+            "max_rounds": 2,
+            "slots": [
+                {
+                    "id": "slot-1",
+                    "primary": { "provider": "claude", "unknown_extra": true },
+                    "backups": []
+                }
+            ]
+        });
+        let parsed_corrupt = parse_review_show_policy(Some(&corrupt_flat));
+        assert!(parsed_corrupt.has_extended_policy);
+        assert!(parsed_corrupt.policy.is_none());
+        assert!(matches!(
+            parsed_corrupt.state(),
+            ReviewShowPolicyState::Invalid(_)
+        ));
+
+        let legacy_only = json!({
+            "units": [{ "provider": "claude", "pinned": true }],
+            "floor": "cross_provider",
+            "declared": { "slots": [{ "provider": "claude" }], "max_parallel": 1 }
+        });
+        let parsed_legacy = parse_review_show_policy(Some(&legacy_only));
+        assert!(!parsed_legacy.has_extended_policy);
+        assert!(matches!(
+            parsed_legacy.state(),
+            ReviewShowPolicyState::Absent
+        ));
     }
 
     #[test]

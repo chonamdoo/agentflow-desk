@@ -1,11 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use af_protocol::policy::normalize_provider_key;
 use af_protocol::review_policy::{
     DEFAULT_ACCOUNT_ID, LegacyReviewConfig, LegacyReviewSlot, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS,
     ReviewModelSupport, ReviewPolicy, ReviewPolicyError, ReviewPolicyErrorCode,
-    ReviewProviderSupport, ReviewSupportCatalog, legacy_max_slot_cap, parse_af_review_refusal_code,
-    validate_review_max_rounds,
+    ReviewProviderSupport, ReviewSupportCatalog, is_safe_review_revision, legacy_max_slot_cap,
+    parse_af_review_refusal_code, validate_review_max_rounds,
 };
 use bytes::Bytes;
 use http::StatusCode;
@@ -18,6 +18,13 @@ use crate::routes_batch2::Batch2Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 use super::cli::AfInvokeResult;
+
+pub struct AuthorizedProviderAccounts {
+    pub count: usize,
+    pub labels: Vec<String>,
+    pub ids: Vec<String>,
+    pub allowed_accounts: Vec<String>,
+}
 
 pub fn is_extended_policy_request(body: &Value) -> bool {
     if body.get("policy").is_some()
@@ -41,9 +48,60 @@ pub fn is_extended_policy_request(body: &Value) -> bool {
         })
 }
 
+fn parse_optional_revision_field(raw: Option<&Value>) -> Result<Option<String>, ReviewPolicyError> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(s) = val.as_str() else {
+        return Err(ReviewPolicyError::new(
+            ReviewPolicyErrorCode::InvalidRevision,
+            "Field 'revision' must be a valid non-empty revision token",
+        ));
+    };
+    let trimmed = s.trim();
+    if !is_safe_review_revision(trimmed) {
+        return Err(ReviewPolicyError::new(
+            ReviewPolicyErrorCode::InvalidRevision,
+            "Field 'revision' must be a valid non-empty revision token",
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 pub fn parse_extended_policy_request(body: &Value) -> Result<ReviewPolicy, ReviewPolicyError> {
-    let candidate_val = match body.get("policy") {
-        Some(policy_val) => policy_val.clone(),
+    let mut candidate_obj = match body.get("policy") {
+        Some(policy_val) => {
+            let Some(policy_map) = policy_val.as_object() else {
+                return Err(ReviewPolicyError::new(
+                    ReviewPolicyErrorCode::InvalidRequest,
+                    "Field 'policy' must be a JSON object",
+                ));
+            };
+            let outer_revision = parse_optional_revision_field(body.get("revision"))?;
+            let inner_revision = parse_optional_revision_field(policy_map.get("revision"))?;
+            let mut merged = policy_map.clone();
+            match (outer_revision, inner_revision) {
+                (Some(outer), Some(inner)) if outer != inner => {
+                    return Err(ReviewPolicyError::new(
+                        ReviewPolicyErrorCode::ReviewRevisionConflict,
+                        format!(
+                            "Top-level revision '{outer}' conflicts with policy.revision '{inner}'"
+                        ),
+                    ));
+                }
+                (Some(outer), _) => {
+                    merged.insert("revision".to_string(), Value::String(outer));
+                }
+                (None, Some(inner)) => {
+                    merged.insert("revision".to_string(), Value::String(inner));
+                }
+                (None, None) => {}
+            }
+            merged
+        }
         None => {
             let Some(obj) = body.as_object() else {
                 return Err(ReviewPolicyError::new(
@@ -51,24 +109,24 @@ pub fn parse_extended_policy_request(body: &Value) -> Result<ReviewPolicy, Revie
                     "Review policy payload must be a JSON object",
                 ));
             };
+            let parsed_revision = parse_optional_revision_field(obj.get("revision"))?;
             let mut filtered = Map::new();
             for (k, v) in obj {
                 if k != "projectId" && k != "project" {
                     filtered.insert(k.clone(), v.clone());
                 }
             }
-            Value::Object(filtered)
+            if let Some(rev) = parsed_revision {
+                filtered.insert("revision".to_string(), Value::String(rev));
+            }
+            filtered
         }
     };
 
-    let Some(obj) = candidate_val.as_object() else {
-        return Err(ReviewPolicyError::new(
-            ReviewPolicyErrorCode::InvalidRequest,
-            "Field 'policy' must be a JSON object",
-        ));
-    };
-
-    if let Some(raw_rounds) = obj.get("max_rounds").or_else(|| obj.get("maxRounds")) {
+    if let Some(raw_rounds) = candidate_obj
+        .get("max_rounds")
+        .or_else(|| candidate_obj.get("maxRounds"))
+    {
         let Some(rounds_u64) = raw_rounds.as_u64() else {
             return Err(ReviewPolicyError::new(
                 ReviewPolicyErrorCode::InvalidMaxRounds,
@@ -88,7 +146,7 @@ pub fn parse_extended_policy_request(body: &Value) -> Result<ReviewPolicy, Revie
         validate_review_max_rounds(rounds_u8)?;
     }
 
-    match obj.get("slots") {
+    match candidate_obj.get("slots") {
         Some(Value::Array(arr)) if arr.is_empty() => {
             return Err(ReviewPolicyError::new(
                 ReviewPolicyErrorCode::EmptySlots,
@@ -110,7 +168,11 @@ pub fn parse_extended_policy_request(body: &Value) -> Result<ReviewPolicy, Revie
         }
     }
 
-    serde_json::from_value::<ReviewPolicy>(candidate_val).map_err(|err| {
+    if candidate_obj.get("revision").is_some_and(Value::is_null) {
+        candidate_obj.remove("revision");
+    }
+
+    serde_json::from_value::<ReviewPolicy>(Value::Object(candidate_obj)).map_err(|err| {
         ReviewPolicyError::new(
             ReviewPolicyErrorCode::InvalidRequest,
             format!("Invalid review policy payload: {err}"),
@@ -312,13 +374,12 @@ pub fn review_policy_error_response(
     )
 }
 
-pub fn summarize_provider_accounts(
+fn collect_db_accounts_for_provider(
     accounts: &[Value],
     provider: &str,
-) -> (usize, Vec<String>, Vec<String>) {
-    let mut count = 0usize;
-    let mut labels = Vec::new();
-    let mut ids = Vec::new();
+) -> (Vec<(String, Option<String>)>, BTreeSet<String>) {
+    let mut active = Vec::new();
+    let mut inactive_ids = BTreeSet::new();
     for acc in accounts {
         let acc_provider = acc
             .get("providerKind")
@@ -328,32 +389,101 @@ pub fn summarize_provider_accounts(
         if acc_provider.as_deref() != Some(provider) {
             continue;
         }
-        if acc.get("enabled").and_then(Value::as_bool) == Some(false) {
-            continue;
-        }
-        if acc.get("archivedAt").is_some_and(|v| !v.is_null()) {
-            continue;
-        }
-        count += 1;
-        if let Some(id) = acc
+        let id = acc
             .get("id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            ids.push(id.to_string());
+            .map(ToString::to_string);
+        let is_disabled = acc.get("enabled").and_then(Value::as_bool) == Some(false);
+        let is_archived = acc.get("archivedAt").is_some_and(|v| !v.is_null());
+        if is_disabled || is_archived {
+            if let Some(inactive_id) = id {
+                inactive_ids.insert(inactive_id);
+            }
+            continue;
         }
-        if let Some(label) = acc
+        let label = acc
             .get("label")
             .or_else(|| acc.get("name"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            labels.push(label.to_string());
+            .map(ToString::to_string);
+        if let Some(active_id) = id {
+            active.push((active_id, label));
+        } else if let Some(lbl) = label {
+            active.push((String::new(), Some(lbl)));
         }
     }
-    (count, labels, ids)
+    (active, inactive_ids)
+}
+
+pub fn resolve_authorized_provider_accounts(
+    raw_unit: Option<&Value>,
+    db_accounts: &[Value],
+    provider: &str,
+    usable: bool,
+) -> AuthorizedProviderAccounts {
+    let (active_db, inactive_db) = collect_db_accounts_for_provider(db_accounts, provider);
+    if let Some(show_entries) = raw_unit.and_then(extract_show_unit_accounts) {
+        let db_labels_by_id: BTreeMap<&str, &str> = active_db
+            .iter()
+            .filter_map(|(id, label)| {
+                if id.is_empty() {
+                    None
+                } else {
+                    label.as_deref().map(|lbl| (id.as_str(), lbl))
+                }
+            })
+            .collect();
+        let mut ids = Vec::new();
+        let mut labels = Vec::new();
+        for (id, show_label) in show_entries {
+            if inactive_db.contains(&id) {
+                continue;
+            }
+            if let Some(lbl) = db_labels_by_id
+                .get(id.as_str())
+                .copied()
+                .map(ToString::to_string)
+                .or(show_label)
+            {
+                labels.push(lbl);
+            }
+            ids.push(id);
+        }
+        let count = ids.len();
+        return AuthorizedProviderAccounts {
+            count,
+            labels,
+            allowed_accounts: ids.clone(),
+            ids,
+        };
+    }
+
+    let mut ids = Vec::new();
+    let mut labels = Vec::new();
+    let count = active_db.len();
+    for (id, label) in active_db {
+        if !id.is_empty() {
+            ids.push(id);
+        }
+        if let Some(lbl) = label {
+            labels.push(lbl);
+        }
+    }
+    let allowed_accounts = if ids.is_empty() && usable {
+        vec![DEFAULT_ACCOUNT_ID.to_string()]
+    } else {
+        ids.clone()
+    };
+    AuthorizedProviderAccounts {
+        count,
+        labels,
+        ids,
+        allowed_accounts,
+    }
 }
 
 fn extract_show_unit_models(unit: &Value) -> Option<Vec<ReviewModelSupport>> {
@@ -404,13 +534,13 @@ fn extract_show_unit_models(unit: &Value) -> Option<Vec<ReviewModelSupport>> {
     Some(models)
 }
 
-fn extract_show_unit_accounts(unit: &Value) -> Option<Vec<String>> {
+fn extract_show_unit_accounts(unit: &Value) -> Option<Vec<(String, Option<String>)>> {
     let arr = unit
         .get("accounts")
         .or_else(|| unit.get("allowed_accounts"))
         .or_else(|| unit.get("allowedAccounts"))
         .and_then(Value::as_array)?;
-    let mut ids = Vec::new();
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
     for item in arr {
         let candidate = item
             .as_str()
@@ -422,13 +552,20 @@ fn extract_show_unit_accounts(unit: &Value) -> Option<Vec<String>> {
             })
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let label = item
+            .get("label")
+            .or_else(|| item.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         if let Some(id) = candidate
-            && !ids.iter().any(|existing| existing == id)
+            && !out.iter().any(|(existing, _)| existing == id)
         {
-            ids.push(id.to_string());
+            out.push((id.to_string(), label));
         }
     }
-    Some(ids)
+    Some(out)
 }
 
 pub fn build_review_support_catalog(
@@ -531,29 +668,23 @@ pub fn build_review_support_catalog(
                     .unwrap_or_default()
             });
 
-        let allowed_accounts = show_unit
-            .and_then(extract_show_unit_accounts)
-            .unwrap_or_else(|| {
-                let (_, _, mut db_ids) = summarize_provider_accounts(accounts, &provider);
-                if db_ids.is_empty() && usable {
-                    db_ids.push(DEFAULT_ACCOUNT_ID.to_string());
-                }
-                db_ids
-            });
+        let resolved_accounts =
+            resolve_authorized_provider_accounts(show_unit, accounts, &provider, usable);
 
         providers.push(ReviewProviderSupport {
             provider,
             usable,
             unusable_reason,
             supports_effort,
-            allowed_accounts,
+            allowed_accounts: resolved_accounts.allowed_accounts,
             models,
             enforce_model_catalog,
         });
     }
 
     let runner_parallel_cap = status
-        .get("maxParallelCap")
+        .get("runnerMaxParallelCap")
+        .or_else(|| status.get("maxParallelCap"))
         .and_then(Value::as_u64)
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or_else(|| legacy_max_slot_cap(allow_agy_review));

@@ -486,9 +486,7 @@ impl ReviewSupportCatalog {
     }
 }
 
-fn validate_model_and_effort(
-    support: &ReviewProviderSupport,
-    provider: &str,
+fn parse_model_and_effort_tokens(
     model: Option<&str>,
     effort: Option<&str>,
     slot_id: Option<&str>,
@@ -527,6 +525,16 @@ fn validate_model_and_effort(
         None => None,
     };
 
+    Ok((normalized_model, normalized_effort))
+}
+
+fn validate_model_and_effort_support(
+    support: &ReviewProviderSupport,
+    provider: &str,
+    normalized_model: Option<&str>,
+    normalized_effort: Option<&str>,
+    slot_id: Option<&str>,
+) -> Result<(), ReviewPolicyError> {
     if normalized_effort.is_some() && !support.supports_effort {
         let mut err = ReviewPolicyError::new(
             ReviewPolicyErrorCode::InvalidEffort,
@@ -538,7 +546,7 @@ fn validate_model_and_effort(
         return Err(err);
     }
 
-    if let Some(model_id) = normalized_model.as_deref() {
+    if let Some(model_id) = normalized_model {
         let matched = support
             .models
             .iter()
@@ -553,7 +561,7 @@ fn validate_model_and_effort(
             }
             return Err(err);
         }
-        if let (Some(model_entry), Some(effort_val)) = (matched, normalized_effort.as_deref())
+        if let (Some(model_entry), Some(effort_val)) = (matched, normalized_effort)
             && let Some(efforts) = model_entry.efforts.as_deref()
         {
             let allowed =
@@ -573,6 +581,25 @@ fn validate_model_and_effort(
         }
     }
 
+    Ok(())
+}
+
+fn validate_model_and_effort(
+    support: &ReviewProviderSupport,
+    provider: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    slot_id: Option<&str>,
+) -> Result<(Option<String>, Option<String>), ReviewPolicyError> {
+    let (normalized_model, normalized_effort) =
+        parse_model_and_effort_tokens(model, effort, slot_id)?;
+    validate_model_and_effort_support(
+        support,
+        provider,
+        normalized_model.as_deref(),
+        normalized_effort.as_deref(),
+        slot_id,
+    )?;
     Ok((normalized_model, normalized_effort))
 }
 
@@ -606,11 +633,17 @@ fn validate_candidate(
         .with_slot_id(slot_id));
     }
 
-    if !support
+    let (model, effort) = parse_model_and_effort_tokens(
+        candidate.model.as_deref(),
+        candidate.effort.as_deref(),
+        Some(slot_id),
+    )?;
+
+    let account_allowed = support
         .allowed_accounts
         .iter()
-        .any(|allowed| allowed.trim() == account_id)
-    {
+        .any(|allowed| allowed.trim() == account_id);
+    if !support.allowed_accounts.is_empty() && !account_allowed {
         return Err(ReviewPolicyError::new(
             ReviewPolicyErrorCode::UnauthorizedAccount,
             format!("Account '{account_id}' is not authorized for provider '{provider}'"),
@@ -618,18 +651,26 @@ fn validate_candidate(
         .with_slot_id(slot_id));
     }
 
-    let (model, effort) = validate_model_and_effort(
-        support,
-        &provider,
-        candidate.model.as_deref(),
-        candidate.effort.as_deref(),
-        Some(slot_id),
-    )?;
-
     if !support.usable {
         let reason = support.unusable_reason.as_deref().unwrap_or("unknown");
         return Err(ReviewPolicyError::provider_unusable(provider, reason).with_slot_id(slot_id));
     }
+
+    if !account_allowed {
+        return Err(ReviewPolicyError::new(
+            ReviewPolicyErrorCode::UnauthorizedAccount,
+            format!("Account '{account_id}' is not authorized for provider '{provider}'"),
+        )
+        .with_slot_id(slot_id));
+    }
+
+    validate_model_and_effort_support(
+        support,
+        &provider,
+        model.as_deref(),
+        effort.as_deref(),
+        Some(slot_id),
+    )?;
 
     Ok(ReviewCandidate {
         provider,
@@ -849,19 +890,31 @@ pub struct ReviewQuorumSummary {
 pub fn evaluate_review_quorum(
     floor: ReviewFloor,
     min_approvals: u8,
-    expected_slots: usize,
+    expected_slot_ids: &[&str],
     receipts: &[SlotQuorumReceipt],
 ) -> ReviewQuorumSummary {
     let required_approvals = floor.required_approvals(min_approvals);
+    let mut expected_set = BTreeSet::new();
+    let mut has_incomplete_or_invalid = expected_slot_ids.is_empty();
+    for raw_id in expected_slot_ids {
+        let id = raw_id.trim();
+        if id.is_empty() || !expected_set.insert(id.to_string()) {
+            has_incomplete_or_invalid = true;
+        }
+    }
+
+    let expected_slots = expected_set.len();
     let mut seen_slots = BTreeSet::new();
     let mut approved_providers = BTreeSet::new();
     let mut completed_slots = 0usize;
     let mut has_request_changes = false;
-    let mut has_incomplete_or_invalid = expected_slots == 0 || receipts.len() < expected_slots;
 
     for receipt in receipts {
         let slot_id = receipt.slot_id.trim();
-        if slot_id.is_empty() || !seen_slots.insert(slot_id.to_string()) {
+        if slot_id.is_empty()
+            || !expected_set.contains(slot_id)
+            || !seen_slots.insert(slot_id.to_string())
+        {
             has_incomplete_or_invalid = true;
             continue;
         }
@@ -893,13 +946,14 @@ pub fn evaluate_review_quorum(
         }
     }
 
-    if seen_slots.len() < expected_slots {
+    if seen_slots != expected_set {
         has_incomplete_or_invalid = true;
     }
 
     let distinct_approved_providers = approved_providers.len();
     let approved = expected_slots > 0
-        && completed_slots >= expected_slots
+        && seen_slots == expected_set
+        && completed_slots == expected_slots
         && !has_request_changes
         && !has_incomplete_or_invalid
         && distinct_approved_providers >= usize::from(required_approvals);
@@ -913,6 +967,16 @@ pub fn evaluate_review_quorum(
         has_incomplete_or_invalid,
         approved,
     }
+}
+
+pub fn evaluate_review_quorum_for_policy(
+    floor: ReviewFloor,
+    min_approvals: u8,
+    policy: &ReviewPolicy,
+    receipts: &[SlotQuorumReceipt],
+) -> ReviewQuorumSummary {
+    let slot_ids: Vec<&str> = policy.slots.iter().map(|slot| slot.id.as_str()).collect();
+    evaluate_review_quorum(floor, min_approvals, &slot_ids, receipts)
 }
 
 #[cfg(test)]
@@ -1123,14 +1187,46 @@ mod tests {
         let cross = evaluate_review_quorum(
             ReviewFloor::CrossProvider,
             2,
-            2,
+            &["slot-a", "slot-b"],
             &same_provider_two_accounts,
         );
         assert_eq!(cross.distinct_approved_providers, 1);
         assert!(!cross.approved);
 
-        let single = evaluate_review_quorum(ReviewFloor::Single, 2, 2, &same_provider_two_accounts);
+        let single = evaluate_review_quorum(
+            ReviewFloor::Single,
+            2,
+            &["slot-a", "slot-b"],
+            &same_provider_two_accounts,
+        );
         assert!(single.approved);
+
+        let mismatched_slot_set = vec![
+            SlotQuorumReceipt {
+                slot_id: "slot-a".to_string(),
+                provider: "claude".to_string(),
+                outcome: SlotReviewOutcome::Approve,
+                current_head: true,
+                valid_entitlement: true,
+            },
+            SlotQuorumReceipt {
+                slot_id: "slot-c".to_string(),
+                provider: "codex".to_string(),
+                outcome: SlotReviewOutcome::Approve,
+                current_head: true,
+                valid_entitlement: true,
+            },
+        ];
+        let mismatch_summary = evaluate_review_quorum(
+            ReviewFloor::CrossProvider,
+            2,
+            &["slot-a", "slot-b"],
+            &mismatched_slot_set,
+        );
+        assert!(!mismatch_summary.approved);
+        assert!(mismatch_summary.has_incomplete_or_invalid);
+        assert_eq!(mismatch_summary.completed_slots, 1);
+        assert_eq!(mismatch_summary.distinct_approved_providers, 1);
 
         for bad_outcome in [
             SlotReviewOutcome::Pending,
@@ -1156,7 +1252,8 @@ mod tests {
                     valid_entitlement: true,
                 },
             ];
-            let summary = evaluate_review_quorum(ReviewFloor::Single, 2, 2, &receipts);
+            let summary =
+                evaluate_review_quorum(ReviewFloor::Single, 2, &["slot-a", "slot-b"], &receipts);
             assert!(
                 !summary.approved,
                 "outcome {bad_outcome:?} must never approve"
@@ -1179,7 +1276,10 @@ mod tests {
                 valid_entitlement: true,
             },
         ];
-        assert!(!evaluate_review_quorum(ReviewFloor::Single, 2, 2, &stale_head).approved);
+        assert!(
+            !evaluate_review_quorum(ReviewFloor::Single, 2, &["slot-a", "slot-b"], &stale_head)
+                .approved
+        );
 
         let revoked = vec![
             SlotQuorumReceipt {
@@ -1197,7 +1297,10 @@ mod tests {
                 valid_entitlement: true,
             },
         ];
-        assert!(!evaluate_review_quorum(ReviewFloor::Single, 2, 2, &revoked).approved);
+        assert!(
+            !evaluate_review_quorum(ReviewFloor::Single, 2, &["slot-a", "slot-b"], &revoked)
+                .approved
+        );
     }
 
     #[test]

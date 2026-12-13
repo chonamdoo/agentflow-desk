@@ -31,8 +31,8 @@ use super::cli::{
 };
 use super::review_policy_bridge::{
     build_review_support_catalog, is_extended_policy_request, map_af_write_failure,
-    parse_extended_policy_request, parse_legacy_config_request, review_policy_error_response,
-    summarize_provider_accounts,
+    parse_extended_policy_request, parse_legacy_config_request,
+    resolve_authorized_provider_accounts, review_policy_error_response,
 };
 
 pub use af_protocol::review_policy::{
@@ -323,6 +323,14 @@ async fn handle_update_config(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
     }
 
     if !has_afdesk6 {
+        if has_afdesk9 {
+            return review_error(
+                StatusCode::CONFLICT,
+                ReviewPolicyErrorCode::ReviewPolicyRequired.as_str(),
+                "Project kit supports afdesk/9 policy only; submit extended review policy instead of legacy slots.",
+                ctx,
+            );
+        }
         return review_error(
             StatusCode::CONFLICT,
             ReviewPolicyErrorCode::KitTooOld.as_str(),
@@ -352,7 +360,12 @@ async fn handle_update_config(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
         );
     }
 
-    if bundle.status.get("policy").is_some_and(Value::is_object) {
+    if bundle
+        .status
+        .get("hasExtendedPolicy")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
         return review_error(
             StatusCode::CONFLICT,
             ReviewPolicyErrorCode::ReviewPolicyRequired.as_str(),
@@ -694,8 +707,8 @@ async fn build_review_status_bundle(
             usable_count += 1;
         }
 
-        let (account_count, account_labels, account_ids) =
-            summarize_provider_accounts(&accounts, &provider);
+        let resolved_accounts =
+            resolve_authorized_provider_accounts(raw_unit, &accounts, &provider, usable);
         let provider_supports_effort = supports_effort
             .get(&provider)
             .and_then(Value::as_bool)
@@ -713,9 +726,9 @@ async fn build_review_status_bundle(
             "usable": usable,
             "reason": reason,
             "supportsEffort": provider_supports_effort,
-            "accountCount": account_count,
-            "accountLabels": account_labels,
-            "accountIds": account_ids,
+            "accountCount": resolved_accounts.count,
+            "accountLabels": resolved_accounts.labels,
+            "accountIds": resolved_accounts.ids,
         }));
     }
 
@@ -752,7 +765,9 @@ async fn build_review_status_bundle(
         "floor": floor.as_str(),
         "required": required,
         "usableCount": capped_usable,
-        "maxParallelCap": max_cap,
+        "legacyMaxSlotCap": max_cap,
+        "runnerMaxParallelCap": runner_parallel_cap,
+        "maxParallelCap": if has_afdesk9 { runner_parallel_cap } else { max_cap },
         "recommendedMaxParallel": recommended_max_parallel,
         "effectiveMaxParallel": effective_parallel,
         "independentProviderCount": independent_provider_count,
@@ -761,6 +776,8 @@ async fn build_review_status_bundle(
         "drift": drift,
         "revision": parsed_policy.revision,
         "policy": parsed_policy.policy,
+        "hasExtendedPolicy": parsed_policy.has_extended_policy,
+        "policyParseError": parsed_policy.policy_error,
         "stackPolicies": parsed_policy.stack_policies,
         "stackConflict": parsed_policy.stack_conflict,
         "declared": declared,

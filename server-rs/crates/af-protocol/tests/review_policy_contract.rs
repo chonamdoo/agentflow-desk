@@ -254,7 +254,7 @@ fn quorum_and_error_code_roundtrip_match_contract() {
     let cross_ok = evaluate_review_quorum(
         ReviewFloor::CrossProvider,
         2,
-        2,
+        &["slot-a", "slot-b"],
         &[
             SlotQuorumReceipt {
                 slot_id: "slot-a".to_string(),
@@ -275,10 +275,67 @@ fn quorum_and_error_code_roundtrip_match_contract() {
     assert!(cross_ok.approved);
     assert_eq!(cross_ok.distinct_approved_providers, 2);
 
+    let mismatched_slots = evaluate_review_quorum(
+        ReviewFloor::CrossProvider,
+        2,
+        &["slot-a", "slot-b"],
+        &[
+            SlotQuorumReceipt {
+                slot_id: "slot-a".to_string(),
+                provider: "claude".to_string(),
+                outcome: SlotReviewOutcome::Approve,
+                current_head: true,
+                valid_entitlement: true,
+            },
+            SlotQuorumReceipt {
+                slot_id: "slot-c".to_string(),
+                provider: "codex".to_string(),
+                outcome: SlotReviewOutcome::Approve,
+                current_head: true,
+                valid_entitlement: true,
+            },
+        ],
+    );
+    assert!(!mismatched_slots.approved);
+    assert!(mismatched_slots.has_incomplete_or_invalid);
+    assert_eq!(mismatched_slots.completed_slots, 1);
+    assert_eq!(mismatched_slots.distinct_approved_providers, 1);
+
+    let extra_undeclared_slot = evaluate_review_quorum(
+        ReviewFloor::CrossProvider,
+        2,
+        &["slot-a", "slot-b"],
+        &[
+            SlotQuorumReceipt {
+                slot_id: "slot-a".to_string(),
+                provider: "claude".to_string(),
+                outcome: SlotReviewOutcome::Approve,
+                current_head: true,
+                valid_entitlement: true,
+            },
+            SlotQuorumReceipt {
+                slot_id: "slot-b".to_string(),
+                provider: "codex".to_string(),
+                outcome: SlotReviewOutcome::Approve,
+                current_head: true,
+                valid_entitlement: true,
+            },
+            SlotQuorumReceipt {
+                slot_id: "slot-c".to_string(),
+                provider: "agy".to_string(),
+                outcome: SlotReviewOutcome::Approve,
+                current_head: true,
+                valid_entitlement: true,
+            },
+        ],
+    );
+    assert!(!extra_undeclared_slot.approved);
+    assert!(extra_undeclared_slot.has_incomplete_or_invalid);
+
     let missing_slot = evaluate_review_quorum(
         ReviewFloor::Single,
         1,
-        2,
+        &["slot-a", "slot-b"],
         &[SlotQuorumReceipt {
             slot_id: "slot-a".to_string(),
             provider: "claude".to_string(),
@@ -325,4 +382,42 @@ fn quorum_and_error_code_roundtrip_match_contract() {
             Some((code, "detail message".to_string()))
         );
     }
+
+    let empty_rev_and_bad_rounds = ReviewPolicy {
+        revision: Some("   ".to_string()),
+        parallel: false,
+        max_rounds: 4,
+        slots: vec![],
+    };
+    assert_eq!(
+        validate_review_policy(&empty_rev_and_bad_rounds, &full_catalog())
+            .unwrap_err()
+            .code,
+        ReviewPolicyErrorCode::InvalidRevision
+    );
+
+    let mut unusable_no_accounts = full_catalog();
+    unusable_no_accounts.providers[0].usable = false;
+    unusable_no_accounts.providers[0].unusable_reason = Some("logged_out".to_string());
+    unusable_no_accounts.providers[0].allowed_accounts.clear();
+    unusable_no_accounts.providers[0].models.clear();
+    let logged_out_policy = ReviewPolicy {
+        revision: Some("rev-1".to_string()),
+        parallel: false,
+        max_rounds: 2,
+        slots: vec![ReviewSlot {
+            id: "s1".to_string(),
+            primary: ReviewCandidate {
+                provider: "claude".to_string(),
+                account_id: "default".to_string(),
+                model: Some("claude-opus-5-5".to_string()),
+                effort: Some("high".to_string()),
+            },
+            backups: vec![],
+        }],
+    };
+    let unusable_err =
+        validate_review_policy(&logged_out_policy, &unusable_no_accounts).unwrap_err();
+    assert_eq!(unusable_err.code, ReviewPolicyErrorCode::ProviderUnusable);
+    assert_eq!(unusable_err.reason.as_deref(), Some("logged_out"));
 }

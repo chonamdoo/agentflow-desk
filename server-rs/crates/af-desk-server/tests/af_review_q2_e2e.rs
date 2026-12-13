@@ -1696,4 +1696,319 @@ mod policy_v9_e2e {
             "must not invoke af review set on old kit lacking afdesk/9"
         );
     }
+
+    #[tokio::test]
+    async fn r1_regression_revision_merge_flat_show_account_parity_and_caps() {
+        let h = PolicyHarness::start("r1-regressions").await;
+        let port = h.server.port();
+
+        let (st, created) = http_req(
+            port,
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "path": h.repo_dir.display().to_string(), "name": "R1Reg" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let pid = created["project"]["id"]
+            .as_str()
+            .expect("project id")
+            .to_string();
+
+        for (id, label, profile_dir) in [
+            ("acc-c1", "Claude Authorized", "profiles/claude-auth"),
+            ("acc-c2", "Claude Unauthorized", "profiles/claude-unauth"),
+        ] {
+            let (st_acc, _) = http_req(
+                port,
+                Method::POST,
+                "/api/provider-accounts",
+                Some(json!({
+                    "id": id,
+                    "providerKind": "claude",
+                    "label": label,
+                    "authMode": "subscription_cli",
+                    "profileDir": profile_dir,
+                    "enabled": true
+                })),
+            )
+            .await;
+            assert!(st_acc.is_success());
+        }
+
+        h.write_kit(&["afdesk/1", "afdesk/6", "afdesk/9"], &["claude", "codex"]);
+        h.write_show(&json!({
+            "units": [
+                {
+                    "provider": "claude",
+                    "pinned": true,
+                    "version": "2.1.300",
+                    "launcher": "/usr/local/bin/claude",
+                    "credential": "host_session",
+                    "accounts": ["acc-c1"],
+                    "models": [
+                        { "id": "claude-opus-5-5", "efforts": ["low", "medium", "high"] }
+                    ]
+                },
+                {
+                    "provider": "codex",
+                    "pinned": true,
+                    "version": "0.160.0",
+                    "launcher": "/usr/local/bin/codex",
+                    "credential": "none",
+                    "models": []
+                }
+            ],
+            "backend": "sandbox",
+            "floor": "cross_provider",
+            "required": 2,
+            "profile": "default",
+            "runner_max_parallel": 4,
+            "revision": "rev-flat-9",
+            "parallel": true,
+            "max_rounds": 2,
+            "slots": [
+                {
+                    "id": "slot-1",
+                    "primary": { "provider": "claude", "account_id": "acc-c1", "model": "claude-opus-5-5", "effort": "high" },
+                    "backups": []
+                },
+                {
+                    "id": "slot-2",
+                    "primary": { "provider": "claude", "account_id": "acc-c1", "model": "claude-opus-5-5", "effort": "medium" },
+                    "backups": []
+                },
+                {
+                    "id": "slot-3",
+                    "primary": { "provider": "claude", "account_id": "acc-c1", "model": "claude-opus-5-5", "effort": "low" },
+                    "backups": []
+                },
+                {
+                    "id": "slot-4",
+                    "primary": { "provider": "claude", "account_id": "acc-c1" },
+                    "backups": []
+                }
+            ]
+        }));
+
+        let (st, status) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/af/review/status?projectId={pid}&refresh=1"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(status["revision"], json!("rev-flat-9"));
+        assert_eq!(status["hasExtendedPolicy"], json!(true));
+        assert_eq!(status["policyParseError"], Value::Null);
+        assert_eq!(status["legacyMaxSlotCap"], json!(2));
+        assert_eq!(status["runnerMaxParallelCap"], json!(4));
+        assert_eq!(status["maxParallelCap"], json!(4));
+        assert_eq!(status["effectiveMaxParallel"], json!(4));
+
+        let claude_unit = status["units"]
+            .as_array()
+            .expect("units")
+            .iter()
+            .find(|u| u["provider"] == "claude")
+            .expect("claude unit");
+        assert_eq!(claude_unit["accountCount"], json!(1));
+        assert_eq!(claude_unit["accountIds"], json!(["acc-c1"]));
+        assert_eq!(claude_unit["accountLabels"], json!(["Claude Authorized"]));
+
+        h.clear_af_log();
+        let mut modified_policy = status["policy"].clone();
+        modified_policy.as_object_mut().unwrap().remove("revision");
+        modified_policy["max_rounds"] = json!(1);
+        let (st, ok_roundtrip) = http_req(
+            port,
+            Method::PUT,
+            "/api/af/review/config",
+            Some(json!({
+                "projectId": pid,
+                "revision": status["revision"],
+                "policy": modified_policy
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "roundtrip failed: {ok_roundtrip}");
+        let written = h.read_stdin_policy();
+        assert_eq!(written["revision"], json!("rev-flat-9"));
+        assert_eq!(written["max_rounds"], json!(1));
+
+        h.clear_af_log();
+        let (st, rev_conflict) = http_req(
+            port,
+            Method::PUT,
+            "/api/af/review/config",
+            Some(json!({
+                "projectId": pid,
+                "revision": "rev-flat-9",
+                "policy": {
+                    "revision": "rev-other",
+                    "parallel": false,
+                    "max_rounds": 2,
+                    "slots": [{
+                        "id": "slot-1",
+                        "primary": { "provider": "claude", "account_id": "acc-c1", "model": "claude-opus-5-5", "effort": "high" },
+                        "backups": []
+                    }]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(
+            rev_conflict["error"]["code"],
+            json!("review_revision_conflict")
+        );
+
+        let (st, rev_precedence) = http_req(
+            port,
+            Method::PUT,
+            "/api/af/review/config",
+            Some(json!({
+                "projectId": pid,
+                "revision": "   ",
+                "parallel": false,
+                "maxRounds": 4,
+                "slots": []
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(rev_precedence["error"]["code"], json!("invalid_revision"));
+
+        let (st, unauth_db_acc) = http_req(
+            port,
+            Method::PUT,
+            "/api/af/review/config",
+            Some(json!({
+                "projectId": pid,
+                "revision": "rev-flat-9",
+                "parallel": false,
+                "maxRounds": 2,
+                "slots": [{
+                    "id": "slot-1",
+                    "primary": { "provider": "claude", "accountId": "acc-c2", "model": "claude-opus-5-5", "effort": "high" },
+                    "backups": []
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(
+            unauth_db_acc["error"]["code"],
+            json!("unauthorized_account")
+        );
+
+        let (st, unusable_no_acct) = http_req(
+            port,
+            Method::PUT,
+            "/api/af/review/config",
+            Some(json!({
+                "projectId": pid,
+                "revision": "rev-flat-9",
+                "parallel": false,
+                "maxRounds": 2,
+                "slots": [{
+                    "id": "slot-codex",
+                    "primary": { "provider": "codex", "accountId": "default", "model": "gpt-6-3-astra", "effort": "high" },
+                    "backups": []
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(
+            unusable_no_acct["error"]["code"],
+            json!("provider_unusable")
+        );
+        assert_eq!(unusable_no_acct["error"]["reason"], json!("no_credential"));
+
+        h.write_show(&json!({
+            "units": [
+                { "provider": "claude", "pinned": true, "launcher": "/usr/local/bin/claude", "credential": "host_session" }
+            ],
+            "backend": "sandbox",
+            "floor": "cross_provider",
+            "required": 2,
+            "revision": "rev-corrupt",
+            "parallel": true,
+            "max_rounds": 2,
+            "slots": [
+                { "id": "slot-1", "primary": { "provider": "claude", "unknown_field": true }, "backups": [] }
+            ]
+        }));
+        let (st, corrupt_status) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/af/review/status?projectId={pid}&refresh=1"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(corrupt_status["hasExtendedPolicy"], json!(true));
+        assert_eq!(corrupt_status["policy"], Value::Null);
+        assert!(corrupt_status["policyParseError"].is_string());
+
+        let (st, blocked_legacy) = http_req(
+            port,
+            Method::PUT,
+            "/api/af/review/config",
+            Some(json!({
+                "projectId": pid,
+                "slots": [{ "provider": "claude" }],
+                "maxParallel": 1
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(
+            blocked_legacy["error"]["code"],
+            json!("review_policy_required")
+        );
+
+        h.write_kit(&["afdesk/1", "afdesk/9"], &["claude"]);
+        let (st, v9_only_legacy) = http_req(
+            port,
+            Method::PUT,
+            "/api/af/review/config",
+            Some(json!({
+                "projectId": pid,
+                "slots": [{ "provider": "claude" }],
+                "maxParallel": 1
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(
+            v9_only_legacy["error"]["code"],
+            json!("review_policy_required")
+        );
+
+        h.write_kit(&["afdesk/1", "afdesk/5"], &["claude"]);
+        let (st, pre6_legacy) = http_req(
+            port,
+            Method::PUT,
+            "/api/af/review/config",
+            Some(json!({
+                "projectId": pid,
+                "slots": [{ "provider": "claude" }],
+                "maxParallel": 1
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(pre6_legacy["error"]["code"], json!("kit_too_old"));
+
+        assert!(
+            h.read_af_log()
+                .iter()
+                .all(|line| !line.starts_with("review set")),
+            "no af review set writes allowed across all rejected cases: {:?}",
+            h.read_af_log()
+        );
+    }
 }
