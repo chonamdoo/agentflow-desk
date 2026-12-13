@@ -2851,3 +2851,385 @@ async fn c27_third_round_cap_same_pr_fourth_patch_block_model_switch_replay_and_
     let _ = fs::remove_dir_all(&lock_dir);
     let _ = fs::remove_dir_all(&repo_dir);
 }
+
+#[tokio::test]
+async fn r3_legacy_unknown_author_conflicting_pr_and_approval_refresh_e2e() {
+    let root = unique_temp_dir("r3-e2e");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let home_dir = root.join("home");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&lock_dir).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(repo_dir.join(".agent-flow")).unwrap();
+
+    fs::write(
+        data_dir.join("settings.json"),
+        serde_json::to_string(&json!({
+            "providers": { "disabled": ["claude", "codex", "cursor", "gemini"] },
+            "selfImprovement": {
+                "enabled": true,
+                "captureReviewLessons": true,
+                "proposalMode": "draft_only"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut retro_v1 = sample_retro_report();
+    retro_v1["recommendations"] = json!([
+        {
+            "code": "r3_budget_trim",
+            "severity": "low",
+            "category": "skills",
+            "targetSurface": "skills",
+            "evidence": "Run 1 duplicated skill reads",
+            "action": "Keep skill prompt concise"
+        }
+    ]);
+    let retro_path = root.join("retro-r3.json");
+    fs::write(&retro_path, serde_json::to_string(&retro_v1).unwrap()).unwrap();
+    let fake_af = root.join("fake-af-r3.sh");
+    fs::write(
+        &fake_af,
+        format!(
+            "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nexit 2\n",
+            retro_path.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let srv = spawn_isolated_server(&root, &data_dir, &lock_dir, &home_dir, Some(&fake_af)).await;
+    let port = srv.port;
+
+    let (st_proj, proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "R3 E2E", "path": repo_dir })),
+    )
+    .await;
+    assert_eq!(st_proj, StatusCode::CREATED, "{proj}");
+    let pid = proj["project"]["id"].as_str().unwrap().to_string();
+
+    let db_path = data_dir.join("agentflow.db");
+    let pid_leg = pid.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path, None).expect("open server sqlite db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO self_improvement_proposals (
+                    id, project_id, kind, device_class, status, cue, lesson, evidence_json,
+                    remove_when, model_observed, review_status, target_path,
+                    suggested_command, source_run_ids_json, payload_json, created_at, updated_at
+                 ) VALUES (
+                    'legacy-no-author', ?1, 'lx_experience_draft', 'B', 'proposed',
+                    'legacy cue', 'legacy lesson', '[\"ev-leg\"]',
+                    'legacy rw', 'model-v1', 'pending_human_review', '.agent-flow/lessons/lx-leg/EXPERIENCE.md',
+                    NULL, '[]',
+                    '{\"provenance\":\"ledger\",\"modelObserved\":\"model-v1\"}',
+                    '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'
+                 )",
+                [&pid_leg],
+            )?;
+            tx.execute(
+                "INSERT INTO self_improvement_proposals (
+                    id, project_id, kind, device_class, status, cue, lesson, evidence_json,
+                    remove_when, model_observed, review_status, target_path,
+                    suggested_command, source_run_ids_json, payload_json, created_at, updated_at
+                 ) VALUES (
+                    'spoofed-sys-client', ?1, 'lx_experience_draft', 'B', 'proposed',
+                    'client cue', 'client lesson', '[\"ev-cli\"]',
+                    'client rw', 'model-v1', 'pending_human_review', '.agent-flow/lessons/lx-cli/EXPERIENCE.md',
+                    NULL, '[]',
+                    '{\"provenance\":\"client\",\"authorId\":\"system:af_retro\",\"modelObserved\":\"model-v1\"}',
+                    '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'
+                 )",
+                [&pid_leg],
+            )?;
+            Ok(())
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    let (st_no_auth, err_no_auth) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{pid}/self-improvement/proposals/legacy-no-author/review"),
+        Some(json!({
+            "confirmedDeviceClass": "B",
+            "decision": "approve_draft"
+        })),
+    )
+    .await;
+    assert_eq!(st_no_auth, StatusCode::FORBIDDEN, "{err_no_auth}");
+    assert_eq!(
+        err_no_auth["error"]["code"],
+        "author_unknown_review_blocked"
+    );
+
+    let (st_spoof_sys, err_spoof_sys) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{pid}/self-improvement/proposals/spoofed-sys-client/review"),
+        Some(json!({
+            "confirmedDeviceClass": "B",
+            "decision": "approve_draft"
+        })),
+    )
+    .await;
+    assert_eq!(st_spoof_sys, StatusCode::FORBIDDEN, "{err_spoof_sys}");
+    assert_eq!(
+        err_spoof_sys["error"]["code"],
+        "unverified_system_author_blocked"
+    );
+
+    let (_, state_after_blocked) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{pid}/self-improvement"),
+        None,
+    )
+    .await;
+    let legacy_row = state_after_blocked["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "legacy-no-author")
+        .unwrap();
+    assert!(legacy_row["approvedBy"].is_null());
+    assert_eq!(legacy_row["reviewStatus"], "pending_human_review");
+    assert_eq!(legacy_row["lifecyclePhase"], "hypothesis");
+
+    let refresh_url = format!("/api/projects/{pid}/self-improvement/refresh");
+    let (st_ref1, ref1) = http_req(port, Method::POST, &refresh_url, Some(json!({}))).await;
+    assert_eq!(st_ref1, StatusCode::OK, "{ref1}");
+    let lx_prop = ref1["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| {
+            p["kind"] == "lx_experience_draft"
+                && p["payload"]["recommendationCode"] == "r3_budget_trim"
+        })
+        .unwrap();
+    let lx_id = lx_prop["id"].as_str().unwrap().to_string();
+    assert_eq!(lx_prop["payload"]["authorId"], "system:af_retro");
+    assert_eq!(lx_prop["lifecyclePhase"], "hypothesis");
+
+    let (st_rev, rev_ok) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{pid}/self-improvement/proposals/{lx_id}/review"),
+        Some(json!({
+            "confirmedDeviceClass": "B",
+            "decision": "approve_draft"
+        })),
+    )
+    .await;
+    assert_eq!(st_rev, StatusCode::OK, "{rev_ok}");
+    assert_eq!(
+        rev_ok["proposal"]["approvedBy"],
+        "desktop_owner:local-human"
+    );
+    assert_eq!(rev_ok["proposal"]["reviewStatus"], "reviewed");
+    assert_eq!(rev_ok["proposal"]["lifecyclePhase"], "verification");
+    assert_eq!(
+        rev_ok["proposal"]["payload"]["lifecyclePhase"],
+        "verification"
+    );
+
+    let mut retro_v2_same = retro_v1.clone();
+    retro_v2_same["recommendations"][0]["evidence"] =
+        json!("Run 2 confirmed same skill read duplication");
+    fs::write(&retro_path, serde_json::to_string(&retro_v2_same).unwrap()).unwrap();
+    let (st_ref2, ref2) = http_req(port, Method::POST, &refresh_url, Some(json!({}))).await;
+    assert_eq!(st_ref2, StatusCode::OK, "{ref2}");
+    assert_eq!(
+        ref2["projection"]["proposals"][0]["lifecyclePhase"],
+        "verification"
+    );
+    assert_eq!(
+        ref2["projection"]["proposals"][0]["reviewStatus"],
+        "reviewed"
+    );
+    let lx_after_same = ref2["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == lx_id)
+        .unwrap();
+    assert_eq!(lx_after_same["approvedBy"], "desktop_owner:local-human");
+    assert_eq!(lx_after_same["reviewStatus"], "reviewed");
+    assert_eq!(lx_after_same["lifecyclePhase"], "verification");
+    assert_eq!(lx_after_same["payload"]["lifecyclePhase"], "verification");
+
+    let mut retro_v3_diff_kind = retro_v1.clone();
+    retro_v3_diff_kind["recommendations"] = json!([
+        {
+            "code": "r3_budget_trim",
+            "severity": "medium",
+            "category": "skills",
+            "targetSurface": "verify",
+            "evidence": "Gate verifier signal with same code",
+            "action": "Prefer deterministic gate check"
+        }
+    ]);
+    fs::write(
+        &retro_path,
+        serde_json::to_string(&retro_v3_diff_kind).unwrap(),
+    )
+    .unwrap();
+    let (st_ref3, ref3) = http_req(port, Method::POST, &refresh_url, Some(json!({}))).await;
+    assert_eq!(st_ref3, StatusCode::OK, "{ref3}");
+    let gate_prop = ref3["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| {
+            p["kind"] == "gate_first_note" && p["payload"]["recommendationCode"] == "r3_budget_trim"
+        })
+        .unwrap();
+    assert_ne!(gate_prop["id"], lx_id);
+    assert!(gate_prop["approvedBy"].is_null());
+    assert_eq!(gate_prop["reviewStatus"], "pending_human_review");
+    assert_eq!(gate_prop["lifecyclePhase"], "hypothesis");
+    let lx_still_approved = ref3["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == lx_id)
+        .unwrap();
+    assert_eq!(lx_still_approved["approvedBy"], "desktop_owner:local-human");
+    assert_eq!(lx_still_approved["lifecyclePhase"], "verification");
+
+    let mut retro_v4_changed_lesson = retro_v1;
+    retro_v4_changed_lesson["recommendations"][0]["action"] =
+        json!("Completely changed guidance requiring fresh human approval");
+    retro_v4_changed_lesson["recommendations"][0]["evidence"] =
+        json!("Run 3 showed different failure mode");
+    fs::write(
+        &retro_path,
+        serde_json::to_string(&retro_v4_changed_lesson).unwrap(),
+    )
+    .unwrap();
+    let (st_ref4, ref4) = http_req(port, Method::POST, &refresh_url, Some(json!({}))).await;
+    assert_eq!(st_ref4, StatusCode::OK, "{ref4}");
+    assert_eq!(
+        ref4["projection"]["proposals"][0]["lifecyclePhase"],
+        "hypothesis"
+    );
+    let lx_after_change = ref4["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == lx_id)
+        .unwrap();
+    assert!(lx_after_change["approvedBy"].is_null());
+    assert_eq!(lx_after_change["reviewStatus"], "pending_human_review");
+    assert_eq!(lx_after_change["lifecyclePhase"], "hypothesis");
+    assert_eq!(lx_after_change["payload"]["lifecyclePhase"], "hypothesis");
+
+    let (st_imp, imp_created) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{pid}/self-improvement/impossible"),
+        Some(json!({
+            "asked": "Verify PR conflict and unified counter",
+            "wentWrong": "Two rounds already failed on pr-P",
+            "reasonCategory": "verification_gap",
+            "failedModel": "model-v1",
+            "sourcePrId": "pr-P",
+            "roundsAttempted": 2
+        })),
+    )
+    .await;
+    assert_eq!(st_imp, StatusCode::CREATED, "{imp_created}");
+    let imp_id = imp_created["proposal"]["id"].as_str().unwrap().to_string();
+    let replay_url = format!("/api/projects/{pid}/self-improvement/impossible/{imp_id}/replay");
+
+    let (st_conf, err_conf) = http_req(
+        port,
+        Method::POST,
+        &replay_url,
+        Some(json!({
+            "model": "model-v2",
+            "samePr": true,
+            "prId": "pr-Q",
+            "acceptanceCriteria": ["Must reject conflicting samePr and pr-Q"],
+            "verifyCommand": "cargo test r3"
+        })),
+    )
+    .await;
+    assert_eq!(st_conf, StatusCode::BAD_REQUEST, "{err_conf}");
+    assert_eq!(err_conf["error"]["code"], "conflicting_pr_reference");
+
+    let ((st_c1, body_c1), (st_c2, body_c2)) = tokio::join!(
+        http_req(
+            port,
+            Method::POST,
+            &replay_url,
+            Some(json!({
+                "model": "model-v2",
+                "prId": "pr-P",
+                "acceptanceCriteria": ["Concurrent attempt with pr-P"],
+                "verifyCommand": "cargo test r3"
+            })),
+        ),
+        http_req(
+            port,
+            Method::POST,
+            &replay_url,
+            Some(json!({
+                "model": "model-v2",
+                "samePr": true,
+                "acceptanceCriteria": ["Concurrent attempt with samePr flag"],
+                "verifyCommand": "cargo test r3"
+            })),
+        ),
+    );
+    let statuses = [st_c1, st_c2];
+    assert_eq!(
+        statuses.iter().filter(|s| **s == StatusCode::OK).count(),
+        1,
+        "{body_c1} / {body_c2}"
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|s| **s == StatusCode::CONFLICT)
+            .count(),
+        1,
+        "{body_c1} / {body_c2}"
+    );
+    let conflict_body = if st_c1 == StatusCode::CONFLICT {
+        &body_c1
+    } else {
+        &body_c2
+    };
+    assert_eq!(conflict_body["error"]["code"], "same_pr_round_cap_reached");
+
+    let (st_new_pr, ok_new_pr) = http_req(
+        port,
+        Method::POST,
+        &replay_url,
+        Some(json!({
+            "model": "model-v2",
+            "samePr": false,
+            "prId": "pr-Q",
+            "acceptanceCriteria": ["Fresh PR pr-Q succeeds independently"],
+            "verifyCommand": "cargo test r3"
+        })),
+    )
+    .await;
+    assert_eq!(st_new_pr, StatusCode::OK, "{ok_new_pr}");
+    assert_eq!(ok_new_pr["replaySpec"]["prAttemptTotal"], 1);
+
+    drop(srv);
+    let _ = fs::remove_dir_all(&root);
+}

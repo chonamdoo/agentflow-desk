@@ -1332,6 +1332,7 @@ fn map_arch_proposals_to_values(items: &[ArchRuleProposal]) -> Vec<Value> {
                     "pairedFixtures": p.paired_fixtures,
                     "proposedTomlPatch": p.proposed_toml_patch,
                     "provenance": p.provenance,
+                    "authorId": "system:arch_backtest",
                     "applyCandidate": false,
                 }
             })
@@ -1581,7 +1582,12 @@ async fn handle_project_refresh(
                 if !is_valid_code(code) {
                     continue;
                 }
-                let key = format!("{cat}:{code}");
+                let device_class = row
+                    .get("deviceClass")
+                    .and_then(Value::as_str)
+                    .and_then(crate::self_improvement::retro_proposals::normalize_device_class)
+                    .unwrap_or("unknown");
+                let key = format!("{kind}:{device_class}:{cat}:{code}");
                 if !seen_existing.insert(key) {
                     continue;
                 }
@@ -1607,6 +1613,28 @@ async fn handle_project_refresh(
                     proposal_id: prop_id.to_string(),
                     category: cat,
                     recommendation_code: code.to_string(),
+                    kind: Some(kind.to_string()),
+                    device_class: Some(device_class.to_string()),
+                    review_status: row
+                        .get("reviewStatus")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    target_path: row
+                        .get("targetPath")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    cue: row
+                        .get("cue")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    lesson: row
+                        .get("lesson")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    remove_when: row
+                        .get("removeWhen")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
                     prior_evidence,
                     recurrence_count,
                     report_count,
@@ -1857,14 +1885,41 @@ async fn handle_proposal_review(
         );
     }
 
-    let stored_author = existing
+    let provenance = existing
+        .get("provenance")
+        .and_then(Value::as_str)
+        .unwrap_or("client");
+    let raw_stored_author = existing
         .get("payload")
         .and_then(|p| p.get("authorId"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("system:ledger")
-        .to_string();
+        .filter(|s| {
+            !s.is_empty()
+                && !matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "unknown" | "anonymous" | "none" | "null"
+                )
+        });
+    let Some(stored_author_str) = raw_stored_author else {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "author_unknown_review_blocked",
+            "Proposal author is unknown or missing; approval and self-approval checks cannot proceed",
+        );
+    };
+    if stored_author_str
+        .to_ascii_lowercase()
+        .starts_with("system:")
+        && provenance != "ledger"
+    {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "unverified_system_author_blocked",
+            "System author requires verified ledger provenance",
+        );
+    }
+    let stored_author = stored_author_str.to_string();
 
     if let Some(body_reviewer) = field(&body, "reviewerId")
         && !body_reviewer.eq_ignore_ascii_case(authenticated_actor)
@@ -1900,10 +1955,6 @@ async fn handle_proposal_review(
     let target_stage = field(&body, "targetStage")
         .or_else(|| field(&body, "stage"))
         .map(ToString::to_string);
-    let provenance = existing
-        .get("provenance")
-        .and_then(Value::as_str)
-        .unwrap_or("client");
     let verified_model = if provenance == "ledger" {
         existing
             .get("modelObserved")

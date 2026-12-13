@@ -338,24 +338,41 @@ fn decode_proposal_row(row: &rusqlite::Row<'_>) -> Result<Value, rusqlite::Error
     let evidence: Value = serde_json::from_str(&evidence_raw).unwrap_or_else(|_| json!([]));
     let source_run_ids: Value =
         serde_json::from_str(&source_run_ids_raw).unwrap_or_else(|_| json!([]));
-    let payload: Value = serde_json::from_str(&payload_raw).unwrap_or_else(|_| json!({}));
+    let mut payload: Value = serde_json::from_str(&payload_raw).unwrap_or_else(|_| json!({}));
     let provenance = payload
         .get("provenance")
         .and_then(Value::as_str)
-        .unwrap_or("client");
+        .unwrap_or("client")
+        .to_string();
     let effective_review_status = resolve_review_status(
         model_observed.as_deref(),
         Some(&review_status),
-        Some(provenance),
+        Some(&provenance),
     );
     let lifecycle_phase = resolve_lifecycle_phase(&kind, &payload, &effective_review_status);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("lifecyclePhase".to_string(), json!(lifecycle_phase));
+        obj.insert("reviewStatus".to_string(), json!(effective_review_status));
+    }
     let report_count = payload
         .get("reportCount")
         .and_then(Value::as_u64)
         .unwrap_or(1);
-    let approved_by = payload.get("approvedBy").cloned().unwrap_or(Value::Null);
-    let reviewed_by = payload.get("reviewedBy").cloned().unwrap_or(Value::Null);
-    let reviewed_at = payload.get("reviewedAt").cloned().unwrap_or(Value::Null);
+    let approved_by = if effective_review_status == "reviewed" {
+        payload.get("approvedBy").cloned().unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let reviewed_by = if effective_review_status == "reviewed" {
+        payload.get("reviewedBy").cloned().unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let reviewed_at = if effective_review_status == "reviewed" {
+        payload.get("reviewedAt").cloned().unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
     let dismissed_by = payload.get("dismissedBy").cloned().unwrap_or(Value::Null);
     let dismissed_at = payload.get("dismissedAt").cloned().unwrap_or(Value::Null);
     let cancel_reason = payload.get("cancelReason").cloned().unwrap_or(Value::Null);
@@ -505,21 +522,137 @@ fn parse_string_vec_json(raw: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn preserve_audit_fields(existing: &Value, target: &mut Value) {
-    let Some(src_obj) = existing.as_object() else {
-        return;
-    };
+fn normalize_db_device_class(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.strip_prefix("class_").unwrap_or(&lower).to_string()
+}
+
+struct MergedUniqueVec {
+    items: Vec<String>,
+    existing_unique_count: u64,
+    newly_added_count: u64,
+}
+
+fn merge_unique_bounded_json_vec(
+    existing_raw: &str,
+    incoming: &[String],
+    limit: usize,
+) -> MergedUniqueVec {
+    let mut items: Vec<String> = Vec::new();
+    for existing in parse_string_vec_json(existing_raw) {
+        push_unique_bounded(&mut items, existing, limit);
+    }
+    let existing_unique_count = items.len() as u64;
+    let mut newly_added_count = 0u64;
+    for candidate in incoming {
+        let before = items.len();
+        push_unique_bounded(&mut items, candidate.clone(), limit);
+        if items.len() > before {
+            newly_added_count += 1;
+        }
+    }
+    MergedUniqueVec {
+        items,
+        existing_unique_count,
+        newly_added_count,
+    }
+}
+
+struct ExistingProposalSnapshot {
+    id: String,
+    kind: String,
+    device_class: String,
+    status: String,
+    review_status: String,
+    cue: String,
+    lesson: String,
+    remove_when: String,
+    target_path: Option<String>,
+    suggested_command: Option<String>,
+    evidence_raw: String,
+    source_run_ids_raw: String,
+    payload_raw: String,
+}
+
+fn decode_existing_proposal_snapshot(
+    r: &rusqlite::Row<'_>,
+) -> Result<ExistingProposalSnapshot, rusqlite::Error> {
+    Ok(ExistingProposalSnapshot {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        device_class: r.get(2)?,
+        status: r.get(3)?,
+        review_status: r.get(4)?,
+        cue: r.get(5)?,
+        lesson: r.get(6)?,
+        remove_when: r.get(7)?,
+        target_path: r.get(8)?,
+        suggested_command: r.get(9)?,
+        evidence_raw: r.get(10)?,
+        source_run_ids_raw: r.get(11)?,
+        payload_raw: r.get(12)?,
+    })
+}
+
+fn opt_trimmed_str<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
+    val.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+struct IncomingApprovalTarget<'a> {
+    kind: &'a str,
+    device_class: &'a str,
+    cue: &'a str,
+    lesson: &'a str,
+    remove_when: &'a str,
+    target_path: Option<&'a str>,
+    suggested_command: Option<&'a str>,
+    payload: &'a Value,
+}
+
+fn is_same_approval_target(
+    existing: &ExistingProposalSnapshot,
+    existing_payload: &Value,
+    incoming: &IncomingApprovalTarget<'_>,
+) -> bool {
+    existing.kind == incoming.kind
+        && normalize_db_device_class(&existing.device_class)
+            == normalize_db_device_class(incoming.device_class)
+        && existing.target_path.as_deref() == incoming.target_path
+        && existing.cue == incoming.cue
+        && existing.lesson == incoming.lesson
+        && existing.remove_when == incoming.remove_when
+        && existing.suggested_command.as_deref() == incoming.suggested_command
+        && opt_trimmed_str(existing_payload, "lessonId")
+            == opt_trimmed_str(incoming.payload, "lessonId")
+        && opt_trimmed_str(existing_payload, "targetSurface")
+            == opt_trimmed_str(incoming.payload, "targetSurface")
+}
+
+fn preserve_non_approval_audit_fields(existing: &Value, target: &mut Value) {
     let Some(dst_obj) = target.as_object_mut() else {
         return;
     };
+    let existing_author = existing
+        .as_object()
+        .and_then(|src| src.get("authorId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match existing_author {
+        Some(author) => {
+            dst_obj.insert("authorId".to_string(), json!(author));
+        }
+        None => {
+            dst_obj.remove("authorId");
+        }
+    }
+    let Some(src_obj) = existing.as_object() else {
+        return;
+    };
     for key in [
-        "authorId",
-        "approvedBy",
-        "approvedAt",
-        "reviewedBy",
-        "reviewedAt",
-        "reviewDecision",
-        "lastReview",
         "reviewHistory",
         "dismissedBy",
         "cancelledBy",
@@ -535,6 +668,93 @@ fn preserve_audit_fields(existing: &Value, target: &mut Value) {
             dst_obj.insert(key.to_string(), val.clone());
         }
     }
+}
+
+fn preserve_approval_audit_fields(existing: &Value, target: &mut Value) {
+    let Some(src_obj) = existing.as_object() else {
+        return;
+    };
+    let Some(dst_obj) = target.as_object_mut() else {
+        return;
+    };
+    for key in [
+        "approvedBy",
+        "approvedAt",
+        "reviewedBy",
+        "reviewedAt",
+        "reviewDecision",
+        "lastReview",
+    ] {
+        if let Some(val) = src_obj.get(key)
+            && !val.is_null()
+        {
+            dst_obj.insert(key.to_string(), val.clone());
+        }
+    }
+}
+
+fn clear_approval_audit_fields(target: &mut Value) {
+    let Some(dst_obj) = target.as_object_mut() else {
+        return;
+    };
+    for key in [
+        "approvedBy",
+        "approvedAt",
+        "reviewedBy",
+        "reviewedAt",
+        "reviewDecision",
+        "lastReview",
+    ] {
+        dst_obj.remove(key);
+    }
+}
+
+fn recover_legacy_occurrence_timestamps(
+    conn: &rusqlite::Connection,
+    lesson_id: &str,
+    obj: Option<&serde_json::Map<String, Value>>,
+    last_seen_at: &str,
+    occurrences: u64,
+) -> Result<(Vec<String>, u64), DbError> {
+    let target_count = occurrences.max(1);
+    let mut recovered: Vec<String> = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT ts FROM events
+         WHERE type IN ('self_improvement.lesson.created', 'self_improvement.rollback.recorded')
+           AND json_extract(payload, '$.lessonId') = ?1
+         ORDER BY seq ASC",
+    )?;
+    let event_timestamps = stmt
+        .query_map([lesson_id], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for ts in event_timestamps {
+        if DateTime::parse_from_rfc3339(&ts).is_ok() {
+            recovered.push(ts);
+        }
+    }
+    if recovered.len() as u64 > target_count {
+        recovered.truncate(target_count as usize);
+    }
+    if DateTime::parse_from_rfc3339(last_seen_at).is_ok()
+        && (recovered.is_empty()
+            || ((recovered.len() as u64) < target_count
+                && !recovered.iter().any(|ts| ts == last_seen_at)))
+    {
+        recovered.push(last_seen_at.to_string());
+    }
+    if let Some(created_at) = obj.and_then(|m| m.get("createdAt").and_then(Value::as_str))
+        && DateTime::parse_from_rfc3339(created_at).is_ok()
+        && created_at != last_seen_at
+        && (recovered.len() as u64) < target_count
+        && !recovered.iter().any(|ts| ts == created_at)
+    {
+        recovered.push(created_at.to_string());
+    }
+    if recovered.len() as u64 > target_count {
+        recovered.truncate(target_count as usize);
+    }
+    let unattributed = target_count.saturating_sub(recovered.len() as u64);
+    Ok((recovered, unattributed))
 }
 
 impl DeskDb {
@@ -630,6 +850,19 @@ impl DeskDb {
                         .get("kind")
                         .and_then(Value::as_str)
                         .unwrap_or("lx_experience_draft");
+                    let device_class = proposal
+                        .get("deviceClass")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    let normalized_device_class = normalize_db_device_class(device_class);
+                    let target_path = normalize_opt_nonempty(
+                        proposal
+                            .get("targetLessonPath")
+                            .or_else(|| proposal.get("targetPath"))
+                            .and_then(Value::as_str),
+                    )
+                    .map(|p| sanitize_bounded_text(&p, 260))
+                    .filter(|p| !p.is_empty());
                     let incoming_cat = proposal
                         .get("category")
                         .and_then(Value::as_str)
@@ -641,24 +874,16 @@ impl DeskDb {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(ToString::to_string);
-                    let existing_row: Option<(String, String, String, String, String, String, String)> =
-                        tx.query_row(
-                            "SELECT id, kind, status, review_status, evidence_json, source_run_ids_json, payload_json
+                    let existing_row: Option<ExistingProposalSnapshot> = tx
+                        .query_row(
+                            "SELECT id, kind, device_class, status, review_status, cue, lesson,
+                                    remove_when, target_path, suggested_command, evidence_json,
+                                    source_run_ids_json, payload_json
                              FROM self_improvement_proposals
                              WHERE project_id = ?1 AND id = ?2
                              LIMIT 1",
                             params![pid, id],
-                            |r| {
-                                Ok((
-                                    r.get(0)?,
-                                    r.get(1)?,
-                                    r.get(2)?,
-                                    r.get(3)?,
-                                    r.get(4)?,
-                                    r.get(5)?,
-                                    r.get(6)?,
-                                ))
-                            },
+                            decode_existing_proposal_snapshot,
                         )
                         .optional()?
                         .or_else(|| {
@@ -676,26 +901,27 @@ impl DeskDb {
                                 return None;
                             };
                             tx.query_row(
-                                "SELECT id, kind, status, review_status, evidence_json, source_run_ids_json, payload_json
+                                "SELECT id, kind, device_class, status, review_status, cue, lesson,
+                                        remove_when, target_path, suggested_command, evidence_json,
+                                        source_run_ids_json, payload_json
                                  FROM self_improvement_proposals
                                  WHERE project_id = ?1
-                                   AND kind IN ('defect_or_design_change', 'gate_first_note', 'lx_experience_draft')
-                                   AND lower(COALESCE(json_extract(payload_json, '$.category'), '')) = ?2
-                                   AND COALESCE(json_extract(payload_json, '$.recommendationCode'), '') = ?3
+                                   AND kind = ?2
+                                   AND replace(lower(device_class), 'class_', '') = ?3
+                                   AND lower(COALESCE(json_extract(payload_json, '$.category'), '')) = ?4
+                                   AND COALESCE(json_extract(payload_json, '$.recommendationCode'), '') = ?5
+                                   AND COALESCE(target_path, '') = COALESCE(?6, '')
                                  ORDER BY created_at ASC, id ASC
                                  LIMIT 1",
-                                params![pid, cat, code],
-                                |r| {
-                                    Ok((
-                                        r.get(0)?,
-                                        r.get(1)?,
-                                        r.get(2)?,
-                                        r.get(3)?,
-                                        r.get(4)?,
-                                        r.get(5)?,
-                                        r.get(6)?,
-                                    ))
-                                },
+                                params![
+                                    pid,
+                                    kind,
+                                    normalized_device_class,
+                                    cat,
+                                    code,
+                                    target_path,
+                                ],
+                                decode_existing_proposal_snapshot,
                             )
                             .optional()
                             .ok()
@@ -703,26 +929,22 @@ impl DeskDb {
                         });
                     if existing_row
                         .as_ref()
-                        .is_some_and(|(_, existing_kind, ..)| existing_kind == "impossible_task")
+                        .is_some_and(|existing| existing.kind == "impossible_task")
                     {
                         continue;
                     }
                     let effective_id = existing_row
                         .as_ref()
-                        .map(|(eid, ..)| eid.as_str())
+                        .map(|existing| existing.id.as_str())
                         .unwrap_or(id);
                     let effective_status = if existing_row
                         .as_ref()
-                        .is_some_and(|(_, _, st, ..)| st == "dismissed")
+                        .is_some_and(|existing| existing.status == "dismissed")
                     {
                         "dismissed"
                     } else {
                         validated_status
                     };
-                    let device_class = proposal
-                        .get("deviceClass")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown");
                     let cue = sanitize_bounded_text(
                         proposal
                             .get("cue")
@@ -766,24 +988,6 @@ impl DeskDb {
                     } else {
                         None
                     };
-                    let incoming_review_status = existing_row
-                        .as_ref()
-                        .map(|(_, _, _, existing_rs, ..)| existing_rs.as_str())
-                        .filter(|rs| *rs == "reviewed")
-                        .or_else(|| proposal.get("reviewStatus").and_then(Value::as_str));
-                    let review_status = resolve_review_status(
-                        model_observed.as_deref(),
-                        incoming_review_status,
-                        Some(provenance),
-                    );
-                    let target_path = normalize_opt_nonempty(
-                        proposal
-                            .get("targetLessonPath")
-                            .or_else(|| proposal.get("targetPath"))
-                            .and_then(Value::as_str),
-                    )
-                    .map(|p| sanitize_bounded_text(&p, 260))
-                    .filter(|p| !p.is_empty());
                     let suggested_command = normalize_opt_nonempty(
                         proposal
                             .get("suggestedHumanCommand")
@@ -813,37 +1017,61 @@ impl DeskDb {
                         sanitized_payload = json!({});
                     }
 
-                    let (merged_evidence, merged_runs) = if let Some((
-                        _,
-                        _,
-                        _,
-                        _,
-                        ref existing_ev_raw,
-                        ref existing_runs_raw,
-                        ref existing_payload_raw,
-                    )) = existing_row
+                    let (merged_evidence, merged_runs, review_status) = if let Some(ref existing) =
+                        existing_row
                     {
                         let existing_payload: Value =
-                            serde_json::from_str(existing_payload_raw)
+                            serde_json::from_str(&existing.payload_raw)
                                 .unwrap_or_else(|_| json!({}));
-                        let mut ev_list = parse_string_vec_json(existing_ev_raw);
-                        let mut new_ev_added = 0u64;
-                        for ev in incoming_evidence {
-                            let before = ev_list.len();
-                            push_unique_bounded(&mut ev_list, ev, MAX_PROPOSAL_EVIDENCE_ITEMS);
-                            if ev_list.len() > before {
-                                new_ev_added += 1;
-                            }
-                        }
-                        let mut runs_list = parse_string_vec_json(existing_runs_raw);
-                        for run_id in incoming_runs {
-                            push_unique_bounded(&mut runs_list, run_id, 64);
-                        }
+                        let ev_merged = merge_unique_bounded_json_vec(
+                            &existing.evidence_raw,
+                            &incoming_evidence,
+                            MAX_PROPOSAL_EVIDENCE_ITEMS,
+                        );
+                        let runs_merged = merge_unique_bounded_json_vec(
+                            &existing.source_run_ids_raw,
+                            &incoming_runs,
+                            64,
+                        );
+                        let same_target = is_same_approval_target(
+                            existing,
+                            &existing_payload,
+                            &IncomingApprovalTarget {
+                                kind,
+                                device_class,
+                                cue: &cue,
+                                lesson: &lesson,
+                                remove_when: &remove_when,
+                                target_path: target_path.as_deref(),
+                                suggested_command: suggested_command.as_deref(),
+                                payload: &sanitized_payload,
+                            },
+                        );
+                        let can_preserve_review = same_target
+                            && existing.review_status == "reviewed"
+                            && provenance == "ledger"
+                            && model_observed.is_some();
+                        let requested_rs = if can_preserve_review {
+                            Some("reviewed")
+                        } else {
+                            proposal
+                                .get("reviewStatus")
+                                .and_then(Value::as_str)
+                                .filter(|rs| !rs.eq_ignore_ascii_case("reviewed"))
+                        };
+                        let resolved_rs = resolve_review_status(
+                            model_observed.as_deref(),
+                            requested_rs,
+                            Some(provenance),
+                        );
                         let batch_reports = proposal
                             .get("batchReportCount")
                             .and_then(Value::as_u64)
                             .or_else(|| {
-                                if proposal.get("reinforcedFromProposalId").is_some_and(|v| !v.is_null()) {
+                                if proposal
+                                    .get("reinforcedFromProposalId")
+                                    .is_some_and(|v| !v.is_null())
+                                {
                                     None
                                 } else {
                                     proposal.get("reportCount").and_then(Value::as_u64)
@@ -860,12 +1088,13 @@ impl DeskDb {
                         let prev_recurrence = existing_payload
                             .get("recurrenceCount")
                             .and_then(Value::as_u64)
-                            .unwrap_or_else(|| (ev_list.len() as u64).max(1));
-                        let next_recurrence = prev_recurrence.saturating_add(new_ev_added);
+                            .unwrap_or_else(|| ev_merged.existing_unique_count.max(1));
+                        let next_recurrence =
+                            prev_recurrence.saturating_add(ev_merged.newly_added_count);
                         if let Some(obj) = sanitized_payload.as_object_mut() {
                             obj.insert("proposalId".to_string(), json!(effective_id));
-                            obj.insert("evidenceHistory".to_string(), json!(ev_list));
-                            obj.insert("sourceRunIds".to_string(), json!(runs_list));
+                            obj.insert("evidenceHistory".to_string(), json!(ev_merged.items));
+                            obj.insert("sourceRunIds".to_string(), json!(runs_merged.items));
                             obj.insert("reportCount".to_string(), json!(next_reports));
                             obj.insert(
                                 "duplicateReportCount".to_string(),
@@ -877,25 +1106,51 @@ impl DeskDb {
                                 json!(effective_id),
                             );
                         }
-                        preserve_audit_fields(&existing_payload, &mut sanitized_payload);
-                        (ev_list, runs_list)
+                        preserve_non_approval_audit_fields(&existing_payload, &mut sanitized_payload);
+                        if can_preserve_review && resolved_rs == "reviewed" {
+                            preserve_approval_audit_fields(
+                                &existing_payload,
+                                &mut sanitized_payload,
+                            );
+                        } else {
+                            clear_approval_audit_fields(&mut sanitized_payload);
+                        }
+                        (ev_merged.items, runs_merged.items, resolved_rs)
                     } else {
+                        let requested_rs = proposal
+                            .get("reviewStatus")
+                            .and_then(Value::as_str)
+                            .filter(|rs| !rs.eq_ignore_ascii_case("reviewed"));
+                        let resolved_rs = resolve_review_status(
+                            model_observed.as_deref(),
+                            requested_rs,
+                            Some(provenance),
+                        );
                         let initial_reports = proposal
                             .get("batchReportCount")
                             .and_then(Value::as_u64)
                             .or_else(|| proposal.get("reportCount").and_then(Value::as_u64))
                             .unwrap_or(1)
                             .max(1);
+                        let initial_recurrence = (incoming_evidence.len() as u64).max(1);
                         if let Some(obj) = sanitized_payload.as_object_mut() {
                             obj.entry("reportCount".to_string())
                                 .or_insert_with(|| json!(initial_reports));
                             obj.entry("duplicateReportCount".to_string())
                                 .or_insert_with(|| json!(initial_reports.saturating_sub(1)));
-                            obj.entry("authorId".to_string())
-                                .or_insert_with(|| json!("system:ledger"));
+                            obj.entry("recurrenceCount".to_string())
+                                .or_insert_with(|| json!(initial_recurrence));
                         }
-                        (incoming_evidence, incoming_runs)
+                        clear_approval_audit_fields(&mut sanitized_payload);
+                        (incoming_evidence, incoming_runs, resolved_rs)
                     };
+
+                    let next_lifecycle_phase =
+                        resolve_lifecycle_phase(kind, &sanitized_payload, &review_status);
+                    if let Some(obj) = sanitized_payload.as_object_mut() {
+                        obj.insert("lifecyclePhase".to_string(), json!(next_lifecycle_phase));
+                        obj.insert("reviewStatus".to_string(), json!(review_status));
+                    }
 
                     let evidence_json = serde_json::to_string(&merged_evidence)?;
                     let source_run_ids_json = serde_json::to_string(&merged_runs)?;
@@ -1057,12 +1312,14 @@ impl DeskDb {
             obj.insert("provenance".to_string(), json!(provenance));
             obj.insert("reportCount".to_string(), json!(1));
             obj.insert("duplicateReportCount".to_string(), json!(0));
+            obj.insert(
+                "recurrenceCount".to_string(),
+                json!((evidence_items.len() as u64).max(1)),
+            );
             obj.insert("firstReportedAt".to_string(), json!(now));
             obj.insert("lastReportedAt".to_string(), json!(now));
             obj.insert("lifecyclePhase".to_string(), json!("hypothesis"));
             obj.insert("autoDeployBlocked".to_string(), json!(true));
-            obj.entry("authorId".to_string())
-                .or_insert_with(|| json!("system:impossible"));
         }
 
         let (resolved_id, deduplicated) = self.with_conn(|conn| {
@@ -1081,18 +1338,13 @@ impl DeskDb {
                 if let Some((found_id, existing_ev_raw, existing_runs_raw, existing_payload_raw)) =
                     existing_row
                 {
-                    let mut merged_evidence = parse_string_vec_json(&existing_ev_raw);
-                    for ev in &evidence_items {
-                        push_unique_bounded(
-                            &mut merged_evidence,
-                            ev.clone(),
-                            MAX_PROPOSAL_EVIDENCE_ITEMS,
-                        );
-                    }
-                    let mut merged_runs = parse_string_vec_json(&existing_runs_raw);
-                    for run_id in &incoming_run_ids {
-                        push_unique_bounded(&mut merged_runs, run_id.clone(), 64);
-                    }
+                    let ev_merged = merge_unique_bounded_json_vec(
+                        &existing_ev_raw,
+                        &evidence_items,
+                        MAX_PROPOSAL_EVIDENCE_ITEMS,
+                    );
+                    let runs_merged =
+                        merge_unique_bounded_json_vec(&existing_runs_raw, &incoming_run_ids, 64);
                     let mut payload_val: Value =
                         serde_json::from_str(&existing_payload_raw).unwrap_or_else(|_| json!({}));
                     if !payload_val.is_object() {
@@ -1108,15 +1360,22 @@ impl DeskDb {
                         .and_then(Value::as_u64)
                         .unwrap_or(0)
                         + 1;
+                    let prev_recurrence = payload_val
+                        .get("recurrenceCount")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_else(|| ev_merged.existing_unique_count.max(1));
+                    let next_recurrence =
+                        prev_recurrence.saturating_add(ev_merged.newly_added_count);
                     if let Some(obj) = payload_val.as_object_mut() {
                         obj.insert("reportCount".to_string(), json!(next_report_count));
                         obj.insert("duplicateReportCount".to_string(), json!(next_dup_count));
+                        obj.insert("recurrenceCount".to_string(), json!(next_recurrence));
                         obj.insert("lastReportedAt".to_string(), json!(now));
-                        obj.insert("evidence".to_string(), json!(merged_evidence));
-                        obj.insert("sourceRunIds".to_string(), json!(merged_runs));
+                        obj.insert("evidence".to_string(), json!(ev_merged.items));
+                        obj.insert("sourceRunIds".to_string(), json!(runs_merged.items));
                     }
-                    let next_ev_json = serde_json::to_string(&merged_evidence)?;
-                    let next_runs_json = serde_json::to_string(&merged_runs)?;
+                    let next_ev_json = serde_json::to_string(&ev_merged.items)?;
+                    let next_runs_json = serde_json::to_string(&runs_merged.items)?;
                     let next_payload_json = serde_json::to_string(&payload_val)?;
                     tx.execute(
                         "UPDATE self_improvement_proposals
@@ -1370,16 +1629,16 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let existing: Option<(String, String)> = tx
+                let existing: Option<(String, String, String)> = tx
                     .query_row(
-                        "SELECT status, payload_json
+                        "SELECT kind, status, payload_json
                          FROM self_improvement_proposals
                          WHERE project_id = ?1 AND id = ?2",
                         params![pid, prop_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
-                let Some((cur_status, cur_payload_raw)) = existing else {
+                let Some((cur_kind, cur_status, cur_payload_raw)) = existing else {
                     return Err(DbError::NotFound {
                         code: "proposal_not_found",
                         message: format!("Self-improvement proposal '{prop_id}' not found"),
@@ -1464,6 +1723,12 @@ impl DeskDb {
                     }
                     history.push(entry);
                     obj.insert("reviewHistory".to_string(), Value::Array(history));
+                }
+                let next_phase =
+                    resolve_lifecycle_phase(&cur_kind, &payload_val, next_review_status);
+                if let Some(obj) = payload_val.as_object_mut() {
+                    obj.insert("lifecyclePhase".to_string(), json!(next_phase));
+                    obj.insert("reviewStatus".to_string(), json!(next_review_status));
                 }
                 let next_payload_json = serde_json::to_string(&payload_val)?;
                 tx.execute(
@@ -1581,24 +1846,51 @@ impl DeskDb {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            let effective_pr_key = attempt
+            let normalized_target_pr = attempt
                 .target_pr_id
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .or_else(|| {
-                    attempt
-                        .same_pr_flag
-                        .then(|| source_pr.clone().unwrap_or_else(|| "__same_pr__".to_string()))
-                });
+                .map(ToString::to_string);
+            if attempt.same_pr_flag
+                && let Some(ref target_pr) = normalized_target_pr
+            {
+                let matches_source = source_pr
+                    .as_deref()
+                    .is_some_and(|src| src.eq_ignore_ascii_case(target_pr));
+                if !matches_source {
+                    return Err(DbError::InvalidInput {
+                        code: "conflicting_pr_reference",
+                        message: "samePr cannot be combined with a different or unmatched prId"
+                            .into(),
+                    });
+                }
+            }
+            let (effective_pr_key, is_source_pr) = if attempt.same_pr_flag {
+                let key = source_pr
+                    .as_deref()
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_else(|| "__same_pr__".to_string());
+                (Some(key), true)
+            } else if let Some(ref target_pr) = normalized_target_pr {
+                let matches_source = source_pr
+                    .as_deref()
+                    .is_some_and(|src| src.eq_ignore_ascii_case(target_pr));
+                (Some(target_pr.to_ascii_lowercase()), matches_source)
+            } else {
+                (None, false)
+            };
 
             if let Some(ref pr_key) = effective_pr_key {
-                let is_source_pr = attempt.same_pr_flag || source_pr.as_deref() == Some(pr_key);
                 let base_attempts = if is_source_pr { rounds_attempted } else { 0 };
                 let prior_replays = payload_val
                     .get("samePrReplayCounts")
-                    .and_then(|m| m.get(pr_key))
-                    .and_then(Value::as_u64)
+                    .and_then(Value::as_object)
+                    .map(|m| {
+                        m.iter()
+                            .filter(|(k, _)| k.eq_ignore_ascii_case(pr_key))
+                            .filter_map(|(_, v)| v.as_u64())
+                            .fold(0u64, u64::saturating_add)
+                    })
                     .unwrap_or(0);
                 let total_attempts_before = base_attempts.saturating_add(prior_replays);
                 if total_attempts_before >= attempt.max_rounds {
@@ -1614,6 +1906,7 @@ impl DeskDb {
                         .and_then(Value::as_object)
                         .cloned()
                         .unwrap_or_default();
+                    pr_counts.retain(|k, _| !k.eq_ignore_ascii_case(pr_key));
                     pr_counts.insert(pr_key.clone(), json!(prior_replays + 1));
                     obj.insert("samePrReplayCounts".to_string(), Value::Object(pr_counts));
                 }
@@ -1671,7 +1964,8 @@ impl DeskDb {
             let cutoff = Utc::now() - Duration::days(7);
             let mut total_rollback_events = 0u64;
             let mut distinct_rollback_lessons = 0u64;
-            let mut recent_7d_rollback_events = 0u64;
+            let mut recent_7d_known_rollback_events = 0u64;
+            let mut unattributed_7d_rollback_events = 0u64;
             let mut rollback_incidents: Vec<Value> = Vec::new();
             for (lesson_id, raw_lesson, last_seen_at, is_recent) in rows {
                 let parsed = serde_json::from_str::<Value>(&raw_lesson).ok();
@@ -1692,24 +1986,53 @@ impl DeskDb {
                 let occurrences = obj
                     .get("occurrenceCount")
                     .and_then(Value::as_u64)
-                    .unwrap_or(1);
-                let recent_occurrences = if let Some(ts_arr) =
+                    .unwrap_or(1)
+                    .max(1);
+                let (known_recent_occurrences, unattributed_in_7d) = if let Some(ts_arr) =
                     obj.get("occurrenceTimestamps").and_then(Value::as_array)
                 {
-                    ts_arr
+                    let recent_known = ts_arr
                         .iter()
                         .filter_map(Value::as_str)
                         .filter_map(|s| DateTime::parse_from_rfc3339(s).ok())
                         .filter(|dt| dt.with_timezone(&Utc) >= cutoff)
-                        .count() as u64
-                } else if is_recent {
-                    1
+                        .count() as u64;
+                    let legacy_unattributed = obj
+                        .get("unattributedLegacyOccurrences")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let legacy_may_be_recent = obj
+                        .get("unattributedLegacyUpperBoundAt")
+                        .and_then(Value::as_str)
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| dt.with_timezone(&Utc) >= cutoff)
+                        .unwrap_or(is_recent);
+                    let unattr = if legacy_may_be_recent {
+                        legacy_unattributed
+                    } else {
+                        0
+                    };
+                    (recent_known, unattr)
                 } else {
-                    0
+                    let (recovered, unattributed_total) = recover_legacy_occurrence_timestamps(
+                        conn,
+                        &lesson_id,
+                        Some(obj),
+                        &last_seen_at,
+                        occurrences,
+                    )?;
+                    let recent_known = recovered
+                        .iter()
+                        .filter_map(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .filter(|dt| dt.with_timezone(&Utc) >= cutoff)
+                        .count() as u64;
+                    let unattr = if is_recent { unattributed_total } else { 0 };
+                    (recent_known, unattr)
                 };
                 distinct_rollback_lessons += 1;
                 total_rollback_events += occurrences;
-                recent_7d_rollback_events += recent_occurrences;
+                recent_7d_known_rollback_events += known_recent_occurrences;
+                unattributed_7d_rollback_events += unattributed_in_7d;
                 let rb = obj.get("rollback").and_then(Value::as_object);
                 let source_ref = obj
                     .get("sourceRef")
@@ -1742,13 +2065,21 @@ impl DeskDb {
                         Some(sr) => json!([sr]),
                         None => json!([]),
                     });
+                let incident_recent_exact = unattributed_in_7d == 0;
                 rollback_incidents.push(json!({
                     "lessonId": lesson_id,
                     "originSessionId": origin_session_id,
                     "checkpoint": checkpoint,
                     "cause": cause,
                     "occurrenceCount": occurrences,
-                    "recent7dOccurrenceCount": recent_occurrences,
+                    "recent7dOccurrenceCount": if incident_recent_exact {
+                        json!(known_recent_occurrences)
+                    } else {
+                        Value::Null
+                    },
+                    "recent7dKnownOccurrenceCount": known_recent_occurrences,
+                    "unattributedOccurrenceCount": unattributed_in_7d,
+                    "recent7dExact": incident_recent_exact,
                     "sourceRef": source_ref,
                     "sourceRefs": source_refs,
                     "affectedFiles": affected_files,
@@ -1756,6 +2087,7 @@ impl DeskDb {
                 }));
             }
             let threshold = 5;
+            let recent_7d_exact = unattributed_7d_rollback_events == 0;
             Ok(json!({
                 "activeLessonCount": active,
                 "recent7dLessonCount": recent,
@@ -1764,7 +2096,14 @@ impl DeskDb {
                 "rollbackFrequency": {
                     "totalRollbackEvents": total_rollback_events,
                     "distinctRollbackLessons": distinct_rollback_lessons,
-                    "recent7dRollbackEvents": recent_7d_rollback_events,
+                    "recent7dRollbackEvents": if recent_7d_exact {
+                        json!(recent_7d_known_rollback_events)
+                    } else {
+                        Value::Null
+                    },
+                    "recent7dKnownRollbackEvents": recent_7d_known_rollback_events,
+                    "unattributedLegacyRollbackEvents": unattributed_7d_rollback_events,
+                    "recent7dExact": recent_7d_exact,
                     "incidents": rollback_incidents,
                 }
             }))
@@ -1871,19 +2210,48 @@ impl DeskDb {
                         .and_then(|v| v.get("createdAt").and_then(Value::as_str))
                         .map(ToString::to_string)
                         .unwrap_or_else(|| now.clone());
-                    let next_occurrences = existing_obj
+                    let prev_occurrences = existing_obj
                         .and_then(|v| v.get("occurrenceCount").and_then(Value::as_u64))
                         .unwrap_or(1)
-                        + 1;
-                    let mut occurrence_timestamps: Vec<String> = existing_obj
-                        .and_then(|v| v.get("occurrenceTimestamps").and_then(Value::as_array))
-                        .map(|arr| {
-                            arr.iter()
+                        .max(1);
+                    let next_occurrences = prev_occurrences + 1;
+                    let (mut occurrence_timestamps, unattributed_legacy, unattributed_upper_bound) =
+                        if let Some(arr) = existing_obj
+                            .and_then(|v| v.get("occurrenceTimestamps").and_then(Value::as_array))
+                        {
+                            let list: Vec<String> = arr
+                                .iter()
                                 .filter_map(Value::as_str)
                                 .map(ToString::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_else(|| vec![existing_last_seen]);
+                                .collect();
+                            let unattr = existing_obj
+                                .and_then(|v| {
+                                    v.get("unattributedLegacyOccurrences")
+                                        .and_then(Value::as_u64)
+                                })
+                                .unwrap_or(0);
+                            let upper = existing_obj
+                                .and_then(|v| {
+                                    v.get("unattributedLegacyUpperBoundAt")
+                                        .and_then(Value::as_str)
+                                })
+                                .map(ToString::to_string);
+                            (list, unattr, upper)
+                        } else {
+                            let (recovered, unattr) = recover_legacy_occurrence_timestamps(
+                                tx,
+                                &existing_id,
+                                existing_obj,
+                                &existing_last_seen,
+                                prev_occurrences,
+                            )?;
+                            let upper = if unattr > 0 {
+                                Some(existing_last_seen)
+                            } else {
+                                None
+                            };
+                            (recovered, unattr, upper)
+                        };
                     occurrence_timestamps.push(now.clone());
                     if occurrence_timestamps.len() > 512 {
                         let prune_cutoff = Utc::now() - Duration::days(30);
@@ -1928,6 +2296,12 @@ impl DeskDb {
                         "occurrenceTimestamps": occurrence_timestamps,
                         "createdAt": existing_created,
                     });
+                    if unattributed_legacy > 0 {
+                        payload["unattributedLegacyOccurrences"] = json!(unattributed_legacy);
+                        if let Some(ref upper) = unattributed_upper_bound {
+                            payload["unattributedLegacyUpperBoundAt"] = json!(upper);
+                        }
+                    }
                     if let Some(k) = kind {
                         payload["kind"] = json!(k);
                     }
@@ -1940,6 +2314,14 @@ impl DeskDb {
                          WHERE id = ?1 AND project_id = ?2",
                         params![existing_id, pid, encoded, now],
                     )?;
+                    if kind == Some("rollback") {
+                        append_event_on_conn(
+                            tx,
+                            None,
+                            "self_improvement.rollback.recorded",
+                            &json!({ "projectId": pid, "lessonId": existing_id }),
+                        )?;
+                    }
                     return Ok(json!({
                         "id": existing_id,
                         "projectId": pid,
@@ -2800,5 +3182,616 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn r3_conflicting_pr_reference_rejected_and_unified_same_pr_key_enforced() {
+        let db =
+            std::sync::Arc::new(DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db"));
+        let payload = json!({
+            "asked": "Prevent counter split on same PR",
+            "wentWrong": "Two rounds already failed on pr-P",
+            "reasonCategory": "verification_gap",
+            "failedModel": "model-v1",
+            "sourcePrId": "pr-P",
+            "roundsAttempted": 2,
+        });
+        db.record_impossible_task("proj-r3-pr", "imp-pr-1", Some("r3-pr-1"), &payload)
+            .expect("seed");
+
+        let body_p = json!({
+            "model": "model-v2",
+            "prId": "pr-P",
+            "acceptanceCriteria": ["Round 3 on pr-P passes"],
+            "verifyCommand": "cargo test pr_p",
+        });
+        let (spec_p, _) = db
+            .record_impossible_replay(
+                "proj-r3-pr",
+                "imp-pr-1",
+                &ReplayAttemptInput {
+                    replay: &body_p,
+                    allow_same_model: false,
+                    same_pr_flag: false,
+                    target_pr_id: Some("pr-P"),
+                    requested_patch_round: None,
+                    max_rounds: 3,
+                },
+            )
+            .expect("3rd attempt on pr-P succeeds");
+        assert_eq!(spec_p["prAttemptTotal"], 3);
+
+        let body_conflict = json!({
+            "model": "model-v2",
+            "prId": "pr-Q",
+            "acceptanceCriteria": ["Contradictory samePr and pr-Q"],
+            "verifyCommand": "cargo test conflict",
+        });
+        let conflict_err = db
+            .record_impossible_replay(
+                "proj-r3-pr",
+                "imp-pr-1",
+                &ReplayAttemptInput {
+                    replay: &body_conflict,
+                    allow_same_model: false,
+                    same_pr_flag: true,
+                    target_pr_id: Some("pr-Q"),
+                    requested_patch_round: None,
+                    max_rounds: 3,
+                },
+            )
+            .expect_err("contradictory samePr + different prId must fail");
+        assert!(matches!(
+            conflict_err,
+            DbError::InvalidInput {
+                code: "conflicting_pr_reference",
+                ..
+            }
+        ));
+
+        let body_same_flag = json!({
+            "model": "model-v2",
+            "acceptanceCriteria": ["4th attempt via samePr flag only"],
+            "verifyCommand": "cargo test same_pr",
+        });
+        let cap_err = db
+            .record_impossible_replay(
+                "proj-r3-pr",
+                "imp-pr-1",
+                &ReplayAttemptInput {
+                    replay: &body_same_flag,
+                    allow_same_model: false,
+                    same_pr_flag: true,
+                    target_pr_id: None,
+                    requested_patch_round: None,
+                    max_rounds: 3,
+                },
+            )
+            .expect_err("samePr flag must share unified pr-P counter");
+        assert!(matches!(
+            cap_err,
+            DbError::Conflict {
+                code: "same_pr_round_cap_reached",
+                ..
+            }
+        ));
+
+        let body_case = json!({
+            "model": "model-v2",
+            "prId": "PR-P",
+            "acceptanceCriteria": ["Case variant PR-P must also cap"],
+            "verifyCommand": "cargo test case_p",
+        });
+        let case_err = db
+            .record_impossible_replay(
+                "proj-r3-pr",
+                "imp-pr-1",
+                &ReplayAttemptInput {
+                    replay: &body_case,
+                    allow_same_model: false,
+                    same_pr_flag: false,
+                    target_pr_id: Some("PR-P"),
+                    requested_patch_round: None,
+                    max_rounds: 3,
+                },
+            )
+            .expect_err("case variant of sourcePrId must share counter");
+        assert!(matches!(
+            case_err,
+            DbError::Conflict {
+                code: "same_pr_round_cap_reached",
+                ..
+            }
+        ));
+
+        let after_rejections = db
+            .get_self_improvement_proposal("proj-r3-pr", "imp-pr-1")
+            .expect("reload after rejections");
+        assert_eq!(after_rejections["payload"]["replayCount"], 1);
+        assert!(after_rejections["payload"]["samePrReplayCounts"]["pr-q"].is_null());
+
+        let body_q = json!({
+            "model": "model-v2",
+            "prId": "pr-Q",
+            "acceptanceCriteria": ["Fresh PR pr-Q starts independent count"],
+            "verifyCommand": "cargo test pr_q",
+        });
+        let (spec_q, _) = db
+            .record_impossible_replay(
+                "proj-r3-pr",
+                "imp-pr-1",
+                &ReplayAttemptInput {
+                    replay: &body_q,
+                    allow_same_model: false,
+                    same_pr_flag: false,
+                    target_pr_id: Some("pr-Q"),
+                    requested_patch_round: None,
+                    max_rounds: 3,
+                },
+            )
+            .expect("legitimate new PR must succeed");
+        assert_eq!(spec_q["prAttemptTotal"], 1);
+
+        let no_src_payload = json!({
+            "asked": "No sourcePrId recorded",
+            "wentWrong": "Failed without PR number",
+            "reasonCategory": "unclear_request",
+            "failedModel": "model-v1",
+            "roundsAttempted": 2,
+        });
+        db.record_impossible_task(
+            "proj-r3-pr",
+            "imp-no-src",
+            Some("r3-no-src"),
+            &no_src_payload,
+        )
+        .expect("seed no source pr");
+        let no_src_err = db
+            .record_impossible_replay(
+                "proj-r3-pr",
+                "imp-no-src",
+                &ReplayAttemptInput {
+                    replay: &body_conflict,
+                    allow_same_model: false,
+                    same_pr_flag: true,
+                    target_pr_id: Some("pr-Q"),
+                    requested_patch_round: None,
+                    max_rounds: 3,
+                },
+            )
+            .expect_err("samePr with named prId when sourcePrId absent must fail");
+        assert!(matches!(
+            no_src_err,
+            DbError::InvalidInput {
+                code: "conflicting_pr_reference",
+                ..
+            }
+        ));
+        let no_src_after = db
+            .get_self_improvement_proposal("proj-r3-pr", "imp-no-src")
+            .expect("reload no-src");
+        assert!(no_src_after["payload"]["replayCount"].is_null());
+
+        let race_payload = json!({
+            "asked": "Concurrent prId vs samePr flag race",
+            "wentWrong": "Round 2 failed on pr-P2",
+            "reasonCategory": "verification_gap",
+            "failedModel": "model-v1",
+            "sourcePrId": "pr-P2",
+            "roundsAttempted": 2,
+        });
+        db.record_impossible_task(
+            "proj-r3-pr",
+            "imp-pr-race",
+            Some("r3-pr-race"),
+            &race_payload,
+        )
+        .expect("seed race");
+        let db1 = std::sync::Arc::clone(&db);
+        let db2 = std::sync::Arc::clone(&db);
+        let h1 = std::thread::spawn(move || {
+            let body = json!({
+                "model": "model-v2",
+                "prId": "pr-P2",
+                "acceptanceCriteria": ["Named pr-P2 attempt"],
+                "verifyCommand": "cargo test p2",
+            });
+            db1.record_impossible_replay(
+                "proj-r3-pr",
+                "imp-pr-race",
+                &ReplayAttemptInput {
+                    replay: &body,
+                    allow_same_model: false,
+                    same_pr_flag: false,
+                    target_pr_id: Some("pr-P2"),
+                    requested_patch_round: None,
+                    max_rounds: 3,
+                },
+            )
+        });
+        let h2 = std::thread::spawn(move || {
+            let body = json!({
+                "model": "model-v2",
+                "acceptanceCriteria": ["samePr flag attempt"],
+                "verifyCommand": "cargo test p2",
+            });
+            db2.record_impossible_replay(
+                "proj-r3-pr",
+                "imp-pr-race",
+                &ReplayAttemptInput {
+                    replay: &body,
+                    allow_same_model: false,
+                    same_pr_flag: true,
+                    target_pr_id: None,
+                    requested_patch_round: None,
+                    max_rounds: 3,
+                },
+            )
+        });
+        let mut ok_n = 0usize;
+        let mut cap_n = 0usize;
+        for res in [h1.join().expect("join 1"), h2.join().expect("join 2")] {
+            match res {
+                Ok((spec, _)) => {
+                    assert_eq!(spec["prAttemptTotal"], 3);
+                    ok_n += 1;
+                }
+                Err(DbError::Conflict {
+                    code: "same_pr_round_cap_reached",
+                    ..
+                }) => {
+                    cap_n += 1;
+                }
+                Err(other) => panic!("unexpected error: {other}"),
+            }
+        }
+        assert_eq!(ok_n, 1);
+        assert_eq!(cap_n, 1);
+    }
+
+    #[test]
+    fn r3_approval_preservation_isolation_recurrence_and_shared_evidence_merge() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        let base_lx = json!({
+            "proposalId": "prop-lx-r3",
+            "kind": "lx_experience_draft",
+            "deviceClass": "B",
+            "category": "verify",
+            "recommendationCode": "r3_shared_code",
+            "targetLessonPath": ".agent-flow/lessons/lx-r3/EXPERIENCE.md",
+            "targetSurface": "skills",
+            "lessonId": "lx-r3",
+            "cue": "When verify fails on r3_shared_code",
+            "lesson": "Run targeted regression suite before done",
+            "removeWhen": "Retire after 5 clean runs",
+            "provenance": "ledger",
+            "modelObserved": "model-v1",
+            "authorId": "system:af_retro",
+            "evidence": ["ev-1"],
+            "sourceRunIds": ["run-1"],
+        });
+        db.upsert_self_improvement_proposals("proj-r3-ap", &[base_lx.clone()])
+            .expect("insert base lx");
+        let approved = db
+            .record_proposal_review(
+                "proj-r3-ap",
+                "prop-lx-r3",
+                &json!({
+                    "authorId": "system:af_retro",
+                    "authenticatedActor": "reviewer-1",
+                    "reviewerId": "reviewer-1",
+                    "decision": "approve_draft",
+                }),
+                "reviewed",
+                None,
+            )
+            .expect("approve base lx");
+        assert_eq!(approved["reviewStatus"], "reviewed");
+        assert_eq!(approved["approvedBy"], "reviewer-1");
+        assert_eq!(approved["lifecyclePhase"], "verification");
+        assert_eq!(approved["payload"]["lifecyclePhase"], "verification");
+
+        let mut same_target_refresh = base_lx.clone();
+        same_target_refresh["proposalId"] = json!("prop-lx-r3-new-id");
+        same_target_refresh["evidence"] = json!(["ev-2"]);
+        same_target_refresh["sourceRunIds"] = json!(["run-2"]);
+        same_target_refresh["lifecyclePhase"] = json!("hypothesis");
+        let rows_after_same = db
+            .upsert_self_improvement_proposals("proj-r3-ap", &[same_target_refresh])
+            .expect("refresh same target");
+        assert_eq!(rows_after_same.len(), 1);
+        let refreshed_same = &rows_after_same[0];
+        assert_eq!(refreshed_same["id"], "prop-lx-r3");
+        assert_eq!(refreshed_same["reviewStatus"], "reviewed");
+        assert_eq!(refreshed_same["approvedBy"], "reviewer-1");
+        assert_eq!(refreshed_same["lifecyclePhase"], "verification");
+        assert_eq!(refreshed_same["payload"]["lifecyclePhase"], "verification");
+        assert_eq!(refreshed_same["evidence"], json!(["ev-1", "ev-2"]));
+        assert_eq!(refreshed_same["payload"]["recurrenceCount"], 2);
+
+        let diff_kind = json!({
+            "proposalId": "prop-gate-r3",
+            "kind": "gate_first_note",
+            "deviceClass": "J",
+            "category": "verify",
+            "recommendationCode": "r3_shared_code",
+            "targetSurface": "verify",
+            "cue": "When verify fails on r3_shared_code",
+            "lesson": "Add deterministic gate before prompt note",
+            "removeWhen": "Retire after 5 clean runs",
+            "provenance": "ledger",
+            "modelObserved": "model-v1",
+            "authorId": "system:af_retro",
+            "evidence": ["ev-gate-1"],
+        });
+        let rows_after_diff_kind = db
+            .upsert_self_improvement_proposals("proj-r3-ap", &[diff_kind])
+            .expect("upsert different kind");
+        assert_eq!(rows_after_diff_kind.len(), 2);
+        let gate_row = rows_after_diff_kind
+            .iter()
+            .find(|r| r["id"] == "prop-gate-r3")
+            .expect("gate row exists separately");
+        assert_eq!(gate_row["reviewStatus"], "pending_human_review");
+        assert!(gate_row["approvedBy"].is_null());
+        assert_eq!(gate_row["lifecyclePhase"], "hypothesis");
+        assert_eq!(gate_row["payload"]["lifecyclePhase"], "hypothesis");
+        let lx_row_still = rows_after_diff_kind
+            .iter()
+            .find(|r| r["id"] == "prop-lx-r3")
+            .expect("original lx row intact");
+        assert_eq!(lx_row_still["reviewStatus"], "reviewed");
+        assert_eq!(lx_row_still["approvedBy"], "reviewer-1");
+
+        let mut modified_target = base_lx;
+        modified_target["lesson"] = json!("Changed lesson content requires re-approval");
+        modified_target["evidence"] = json!(["ev-3"]);
+        let rows_after_mod = db
+            .upsert_self_improvement_proposals("proj-r3-ap", &[modified_target])
+            .expect("refresh modified target");
+        let mod_row = rows_after_mod
+            .iter()
+            .find(|r| r["id"] == "prop-lx-r3")
+            .expect("modified lx row");
+        assert_eq!(mod_row["reviewStatus"], "pending_human_review");
+        assert!(mod_row["approvedBy"].is_null());
+        assert!(mod_row["payload"].get("approvedBy").is_none());
+        assert_eq!(mod_row["lifecyclePhase"], "hypothesis");
+        assert_eq!(mod_row["payload"]["lifecyclePhase"], "hypothesis");
+
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO self_improvement_proposals (
+                    id, project_id, kind, device_class, status, cue, lesson, evidence_json,
+                    remove_when, model_observed, review_status, target_path,
+                    suggested_command, source_run_ids_json, payload_json, created_at, updated_at
+                 ) VALUES (
+                    'prop-legacy-rec', 'proj-r3-rec', 'lx_experience_draft', 'B', 'proposed',
+                    'legacy cue', 'legacy lesson', '[\"ev-1\", \"ev-1\"]',
+                    'legacy rw', 'model-v1', 'pending_human_review', '.agent-flow/lessons/lx-leg/EXPERIENCE.md',
+                    NULL, '[\"run-1\", \"run-1\"]',
+                    '{\"category\":\"verify\",\"recommendationCode\":\"legacy_rec\",\"provenance\":\"ledger\"}',
+                    '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'
+                 )",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed legacy proposal");
+        let rec_rows = db
+            .upsert_self_improvement_proposals(
+                "proj-r3-rec",
+                &[json!({
+                    "proposalId": "prop-legacy-rec-2",
+                    "kind": "lx_experience_draft",
+                    "deviceClass": "B",
+                    "category": "verify",
+                    "recommendationCode": "legacy_rec",
+                    "targetLessonPath": ".agent-flow/lessons/lx-leg/EXPERIENCE.md",
+                    "cue": "legacy cue",
+                    "lesson": "legacy lesson",
+                    "removeWhen": "legacy rw",
+                    "provenance": "ledger",
+                    "modelObserved": "model-v1",
+                    "authorId": "system:af_retro",
+                    "evidence": ["ev-2"],
+                    "sourceRunIds": ["run-2"],
+                })],
+            )
+            .expect("merge into legacy proposal");
+        assert_eq!(rec_rows.len(), 1);
+        assert_eq!(rec_rows[0]["id"], "prop-legacy-rec");
+        assert_eq!(rec_rows[0]["evidence"], json!(["ev-1", "ev-2"]));
+        assert_eq!(rec_rows[0]["sourceRunIds"], json!(["run-1", "run-2"]));
+        assert_eq!(rec_rows[0]["payload"]["recurrenceCount"], 2);
+        assert!(rec_rows[0]["payload"].get("authorId").is_none());
+
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO self_improvement_proposals (
+                    id, project_id, kind, device_class, status, cue, lesson, evidence_json,
+                    remove_when, model_observed, review_status, target_path,
+                    suggested_command, source_run_ids_json, payload_json, created_at, updated_at
+                 ) VALUES (
+                    'imp-legacy-rec', 'proj-r3-rec', 'impossible_task', 'B', 'proposed',
+                    'asked', 'went wrong', '[\"imp-ev-1\", \"imp-ev-1\"]',
+                    '', NULL, 'inconclusive', NULL,
+                    NULL, '[\"run-a\", \"run-a\"]',
+                    '{\"dedupKey\":\"imp-leg-k\",\"reportCount\":1,\"duplicateReportCount\":0,\"provenance\":\"client\"}',
+                    '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'
+                 )",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed legacy impossible");
+        let (imp_merged, deduped) = db
+            .record_impossible_task(
+                "proj-r3-rec",
+                "imp-legacy-rec-new",
+                Some("imp-leg-k"),
+                &json!({
+                    "asked": "asked",
+                    "wentWrong": "imp-ev-2",
+                    "evidence": ["imp-ev-2"],
+                    "sourceRunIds": ["run-b"],
+                }),
+            )
+            .expect("merge legacy impossible");
+        assert!(deduped);
+        assert_eq!(imp_merged["id"], "imp-legacy-rec");
+        assert_eq!(imp_merged["evidence"], json!(["imp-ev-1", "imp-ev-2"]));
+        assert_eq!(imp_merged["sourceRunIds"], json!(["run-a", "run-b"]));
+        assert_eq!(imp_merged["payload"]["recurrenceCount"], 2);
+    }
+
+    #[test]
+    fn r3_legacy_rollback_timestamps_recovery_and_unattributed_handling() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        let now = Utc::now().to_rfc3339();
+        let two_days_ago = (Utc::now() - Duration::days(2)).to_rfc3339();
+        let ten_days_ago = (Utc::now() - Duration::days(10)).to_rfc3339();
+
+        let rec_lesson_json = json!({
+            "text": "[rollback] Recoverable two-event legacy rollback",
+            "kind": "rollback",
+            "occurrenceCount": 2,
+            "createdAt": two_days_ago,
+            "sourceRef": "sess-leg-rec:1",
+            "rollback": { "originSessionId": "sess-leg-rec", "checkpoint": 1, "cause": "recoverable" }
+        })
+        .to_string();
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO self_improvement_lessons (id, project_id, key, lesson, last_seen_at, removed_at)
+                 VALUES ('leg-rb-rec', 'proj-rb-rec', 'k-rec', ?1, ?2, NULL)",
+                params![rec_lesson_json, now],
+            )?;
+            Ok(())
+        })
+        .expect("seed recoverable legacy rollback");
+        let meter_rec = db
+            .self_improvement_slop_meter("proj-rb-rec")
+            .expect("meter recoverable");
+        assert_eq!(meter_rec["rollbackFrequency"]["totalRollbackEvents"], 2);
+        assert_eq!(meter_rec["rollbackFrequency"]["recent7dExact"], true);
+        assert_eq!(meter_rec["rollbackFrequency"]["recent7dRollbackEvents"], 2);
+        assert_eq!(
+            meter_rec["rollbackFrequency"]["recent7dKnownRollbackEvents"],
+            2
+        );
+        assert_eq!(
+            meter_rec["rollbackFrequency"]["unattributedLegacyRollbackEvents"],
+            0
+        );
+
+        let unattr_text = "[rollback] Unattributed multi-event legacy rollback";
+        let unattr_key = normalize_lesson_dedup_key(unattr_text);
+        let unattr_lesson_json = json!({
+            "text": unattr_text,
+            "kind": "rollback",
+            "occurrenceCount": 4,
+            "createdAt": ten_days_ago,
+            "sourceRef": "sess-leg-unattr:2",
+            "rollback": { "originSessionId": "sess-leg-unattr", "checkpoint": 2, "cause": "legacy gap" }
+        })
+        .to_string();
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO self_improvement_lessons (id, project_id, key, lesson, last_seen_at, removed_at)
+                 VALUES ('leg-rb-unattr', 'proj-rb-unattr', ?1, ?2, ?3, NULL)",
+                params![unattr_key, unattr_lesson_json, now],
+            )?;
+            Ok(())
+        })
+        .expect("seed unattributed legacy rollback");
+        let meter_unattr = db
+            .self_improvement_slop_meter("proj-rb-unattr")
+            .expect("meter unattributed");
+        assert_eq!(meter_unattr["rollbackFrequency"]["totalRollbackEvents"], 4);
+        assert_eq!(meter_unattr["rollbackFrequency"]["recent7dExact"], false);
+        assert!(meter_unattr["rollbackFrequency"]["recent7dRollbackEvents"].is_null());
+        assert_eq!(
+            meter_unattr["rollbackFrequency"]["recent7dKnownRollbackEvents"],
+            1
+        );
+        assert_eq!(
+            meter_unattr["rollbackFrequency"]["unattributedLegacyRollbackEvents"],
+            2
+        );
+        let inc_u = &meter_unattr["rollbackFrequency"]["incidents"][0];
+        assert!(inc_u["recent7dOccurrenceCount"].is_null());
+        assert_eq!(inc_u["recent7dKnownOccurrenceCount"], 1);
+        assert_eq!(inc_u["unattributedOccurrenceCount"], 2);
+        assert_eq!(inc_u["recent7dExact"], false);
+
+        let upgraded = db
+            .upsert_self_improvement_lesson_with_metadata(
+                "proj-rb-unattr",
+                unattr_text,
+                Some("sess-leg-unattr:3"),
+                Some(&json!({"originSessionId": "sess-leg-unattr", "checkpoint": 3, "cause": "legacy gap"})),
+            )
+            .expect("upgrade legacy rollback");
+        assert_eq!(upgraded["occurrenceCount"], 5);
+        let meter_after_upgrade = db
+            .self_improvement_slop_meter("proj-rb-unattr")
+            .expect("meter after upgrade");
+        assert_eq!(
+            meter_after_upgrade["rollbackFrequency"]["totalRollbackEvents"],
+            5
+        );
+        assert_eq!(
+            meter_after_upgrade["rollbackFrequency"]["recent7dExact"],
+            false
+        );
+        assert!(meter_after_upgrade["rollbackFrequency"]["recent7dRollbackEvents"].is_null());
+        assert_eq!(
+            meter_after_upgrade["rollbackFrequency"]["recent7dKnownRollbackEvents"],
+            2
+        );
+        assert_eq!(
+            meter_after_upgrade["rollbackFrequency"]["unattributedLegacyRollbackEvents"],
+            2
+        );
+
+        let old_text = "[rollback] Entirely old legacy rollback";
+        let old_key = normalize_lesson_dedup_key(old_text);
+        let fifteen_days_ago = (Utc::now() - Duration::days(15)).to_rfc3339();
+        let old_lesson_json = json!({
+            "text": old_text,
+            "kind": "rollback",
+            "occurrenceCount": 4,
+            "createdAt": fifteen_days_ago,
+            "sourceRef": "sess-leg-old:1",
+            "rollback": { "originSessionId": "sess-leg-old", "checkpoint": 1, "cause": "old only" }
+        })
+        .to_string();
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO self_improvement_lessons (id, project_id, key, lesson, last_seen_at, removed_at)
+                 VALUES ('leg-rb-old', 'proj-rb-old', ?1, ?2, ?3, NULL)",
+                params![old_key, old_lesson_json, ten_days_ago],
+            )?;
+            Ok(())
+        })
+        .expect("seed old legacy rollback");
+        db.upsert_self_improvement_lesson_with_metadata(
+            "proj-rb-old",
+            old_text,
+            Some("sess-leg-old:2"),
+            Some(&json!({"originSessionId": "sess-leg-old", "checkpoint": 2, "cause": "old only"})),
+        )
+        .expect("upgrade old legacy rollback");
+        let meter_old = db
+            .self_improvement_slop_meter("proj-rb-old")
+            .expect("meter old legacy");
+        assert_eq!(meter_old["rollbackFrequency"]["totalRollbackEvents"], 5);
+        assert_eq!(meter_old["rollbackFrequency"]["recent7dExact"], true);
+        assert_eq!(meter_old["rollbackFrequency"]["recent7dRollbackEvents"], 1);
+        assert_eq!(
+            meter_old["rollbackFrequency"]["unattributedLegacyRollbackEvents"],
+            0
+        );
     }
 }

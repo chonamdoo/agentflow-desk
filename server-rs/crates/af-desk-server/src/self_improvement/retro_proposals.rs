@@ -256,6 +256,20 @@ pub struct ExistingRetroProposalRef {
     pub category: String,
     pub recommendation_code: String,
     #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub device_class: Option<String>,
+    #[serde(default)]
+    pub review_status: Option<String>,
+    #[serde(default)]
+    pub target_path: Option<String>,
+    #[serde(default)]
+    pub cue: Option<String>,
+    #[serde(default)]
+    pub lesson: Option<String>,
+    #[serde(default)]
+    pub remove_when: Option<String>,
+    #[serde(default)]
     pub prior_evidence: Vec<String>,
     #[serde(default)]
     pub recurrence_count: Option<u64>,
@@ -775,9 +789,83 @@ struct MergedReinforcement {
     reinforced_from: Option<String>,
 }
 
-fn attach_proposal_lifecycle_fields(mut proposal: Value, merged: &MergedReinforcement) -> Value {
+fn existing_ref_preserves_approval(
+    existing: Option<&ExistingRetroProposalRef>,
+    proposal: &Value,
+    incoming_review_status: &str,
+) -> bool {
+    if incoming_review_status != "pending_human_review" {
+        return false;
+    }
+    let Some(existing_ref) = existing else {
+        return false;
+    };
+    if existing_ref.review_status.as_deref() != Some("reviewed") {
+        return false;
+    }
+    let prop_kind = proposal.get("kind").and_then(Value::as_str);
+    if existing_ref.kind.as_deref() != prop_kind {
+        return false;
+    }
+    let existing_class = existing_ref
+        .device_class
+        .as_deref()
+        .and_then(normalize_device_class);
+    let prop_class = proposal
+        .get("deviceClass")
+        .and_then(Value::as_str)
+        .and_then(normalize_device_class);
+    if existing_class != prop_class {
+        return false;
+    }
+    let prop_target_path = proposal
+        .get("targetLessonPath")
+        .or_else(|| proposal.get("targetPath"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if existing_ref.target_path.as_deref() != prop_target_path {
+        return false;
+    }
+    let prop_cue = proposal
+        .get("cue")
+        .or_else(|| proposal.get("triggerCondition"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if existing_ref.cue.as_deref() != Some(prop_cue) {
+        return false;
+    }
+    let prop_lesson = proposal
+        .get("lesson")
+        .or_else(|| proposal.get("summarySentence"))
+        .or_else(|| proposal.get("gateSuggestion"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if existing_ref.lesson.as_deref() != Some(prop_lesson) {
+        return false;
+    }
+    let prop_remove_when = proposal
+        .get("removeWhen")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    existing_ref.remove_when.as_deref() == Some(prop_remove_when)
+}
+
+fn attach_proposal_lifecycle_fields(
+    mut proposal: Value,
+    merged: &MergedReinforcement,
+    existing: Option<&ExistingRetroProposalRef>,
+    incoming_review_status: &str,
+) -> Value {
+    let preserves_approval =
+        existing_ref_preserves_approval(existing, &proposal, incoming_review_status);
     if let Some(obj) = proposal.as_object_mut() {
-        obj.insert("lifecyclePhase".to_string(), json!("hypothesis"));
+        if preserves_approval {
+            obj.insert("reviewStatus".to_string(), json!("reviewed"));
+            obj.insert("lifecyclePhase".to_string(), json!("verification"));
+        } else {
+            obj.insert("lifecyclePhase".to_string(), json!("hypothesis"));
+        }
         obj.insert("autoDeployBlocked".to_string(), json!(true));
         obj.insert("applyBlocked".to_string(), json!(true));
         obj.insert(
@@ -1108,7 +1196,21 @@ pub fn project_retro_proposals(
                 "Invalid existing proposal reference",
             ));
         }
-        let key = format!("{cat}:{code}");
+        let kind_opt = raw_ref
+            .kind
+            .as_deref()
+            .map(sanitize_line)
+            .filter(|s| !s.is_empty());
+        let class_opt = raw_ref
+            .device_class
+            .as_deref()
+            .and_then(normalize_device_class)
+            .map(ToString::to_string);
+        let key = match (kind_opt.as_deref(), class_opt.as_deref()) {
+            (Some(k), Some(dc)) => format!("{k}:{dc}:{cat}:{code}"),
+            (Some(k), None) => format!("{k}:{cat}:{code}"),
+            _ => format!("{cat}:{code}"),
+        };
         if existing_by_key.contains_key(&key) {
             return Err(RetroProposalError::new(
                 "duplicate_existing_proposal",
@@ -1121,6 +1223,13 @@ pub fn project_retro_proposals(
                 proposal_id: prop_id,
                 category: cat,
                 recommendation_code: code,
+                kind: kind_opt,
+                device_class: class_opt,
+                review_status: raw_ref.review_status.clone(),
+                target_path: raw_ref.target_path.clone(),
+                cue: raw_ref.cue.clone(),
+                lesson: raw_ref.lesson.clone(),
+                remove_when: raw_ref.remove_when.clone(),
                 prior_evidence: raw_ref.prior_evidence.clone(),
                 recurrence_count: raw_ref.recurrence_count,
                 report_count: raw_ref.report_count,
@@ -1292,6 +1401,9 @@ pub fn project_retro_proposals(
 
     struct GroupedRec<'a> {
         dedup_key: String,
+        legacy_key: String,
+        proposal_kind: &'static str,
+        device_class: &'static str,
         clean_cat: String,
         clean_code: String,
         clean_surface: Option<String>,
@@ -1313,7 +1425,15 @@ pub fn project_retro_proposals(
             .map(|s| s.to_ascii_lowercase())
             .filter(|s| !s.is_empty());
         let clean_evidence = sanitize_line(&rec.evidence);
-        let dedup_key = format!("{clean_cat}:{clean_code}");
+        let device_class =
+            classify_proposal_surface(clean_surface.as_deref(), &clean_cat, &clean_code);
+        let proposal_kind = match device_class {
+            "A" | "unknown" => "defect_or_design_change",
+            "J" => "gate_first_note",
+            _ => "lx_experience_draft",
+        };
+        let legacy_key = format!("{clean_cat}:{clean_code}");
+        let dedup_key = format!("{proposal_kind}:{device_class}:{clean_cat}:{clean_code}");
         if let Some(&idx) = group_indices.get(&dedup_key) {
             let group = &mut grouped_recs[idx];
             group.report_count += 1;
@@ -1329,6 +1449,9 @@ pub fn project_retro_proposals(
             }
             grouped_recs.push(GroupedRec {
                 dedup_key,
+                legacy_key,
+                proposal_kind,
+                device_class,
                 clean_cat,
                 clean_code,
                 clean_surface,
@@ -1347,9 +1470,12 @@ pub fn project_retro_proposals(
         let clean_cat = group.clean_cat;
         let clean_code = group.clean_code;
         let clean_surface = group.clean_surface;
-        let existing_ref = existing_by_key.get(&group.dedup_key);
-        let device_class =
-            classify_proposal_surface(clean_surface.as_deref(), &clean_cat, &clean_code);
+        let device_class = group.device_class;
+        let kind_only_key = format!("{}:{clean_cat}:{clean_code}", group.proposal_kind);
+        let existing_ref = existing_by_key
+            .get(&group.dedup_key)
+            .or_else(|| existing_by_key.get(&kind_only_key))
+            .or_else(|| existing_by_key.get(&group.legacy_key));
         let clean_evidence = group.clean_evidence;
         let clean_action = sanitize_line(&rec.action);
 
@@ -1416,6 +1542,8 @@ pub fn project_retro_proposals(
                         "provenance": provenance_label,
                     }),
                     &merged,
+                    existing_ref,
+                    review_status,
                 )
             }
             "J" => {
@@ -1476,6 +1604,8 @@ pub fn project_retro_proposals(
                         "provenance": provenance_label,
                     }),
                     &merged,
+                    existing_ref,
+                    review_status,
                 )
             }
             _ => {
@@ -1561,6 +1691,8 @@ pub fn project_retro_proposals(
                         "provenance": provenance_label,
                     }),
                     &merged,
+                    existing_ref,
+                    review_status,
                 )
             }
         };
