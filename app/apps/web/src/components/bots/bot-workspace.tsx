@@ -1219,7 +1219,12 @@ export function BotWorkspace({
   const runPromptInputDisabled = estopActive || runBusy;
 
   const prevFocusBotTriggerRef = useRef(focusBotTrigger);
-  const isComposingPromptRef = useRef(false);
+  const composingDraftRef = useRef<{
+    readonly botId: string;
+    readonly text: string;
+    readonly caret: number;
+  } | null>(null);
+  const blurRafRef = useRef<number | null>(null);
 
   useEffect(() => {
     const triggerChanged = focusBotTrigger !== prevFocusBotTriggerRef.current;
@@ -1238,11 +1243,12 @@ export function BotWorkspace({
       }
     }
     return () => {
-      if (isComposingPromptRef.current && runPromptRef.current) {
-        const domVal = runPromptRef.current.value;
-        const domCaret = runPromptRef.current.selectionStart ?? domVal.length;
-        useBotDraftStore.getState().setDraft(resolveBotDraftScope(activeBotId), domVal, domCaret);
-        isComposingPromptRef.current = false;
+      const pending = composingDraftRef.current;
+      if (pending && pending.botId === activeBotId) {
+        composingDraftRef.current = null;
+        useBotDraftStore
+          .getState()
+          .setDraft(resolveBotDraftScope(activeBotId), pending.text, pending.caret);
       }
     };
   }, [selectedView, activeBotId, focusBotTrigger, runPromptInputDisabled]);
@@ -2232,6 +2238,10 @@ export function BotWorkspace({
     return () => {
       if (selectionRafRef.current !== null) {
         cancelAnimationFrame(selectionRafRef.current);
+      }
+      if (blurRafRef.current !== null) {
+        cancelAnimationFrame(blurRafRef.current);
+        blurRafRef.current = null;
       }
     };
   }, []);
@@ -3436,27 +3446,59 @@ export function BotWorkspace({
                         setSlashDismissedAt(null);
                       }
                     }}
-                    onFocus={() =>
-                      useBotDraftStore.getState().setDraftFocus(activeBotDraftScope, true)
-                    }
+                    onFocus={() => {
+                      if (blurRafRef.current !== null) {
+                        cancelAnimationFrame(blurRafRef.current);
+                        blurRafRef.current = null;
+                      }
+                      if (!activeBotId) return;
+                      useBotDraftStore
+                        .getState()
+                        .setDraftFocus(resolveBotDraftScope(activeBotId), true);
+                    }}
                     onBlur={(event) => {
+                      if (blurRafRef.current !== null) {
+                        cancelAnimationFrame(blurRafRef.current);
+                        blurRafRef.current = null;
+                      }
+                      const blurredBotId = activeBotId;
+                      if (!blurredBotId) return;
                       const el = event.currentTarget;
-                      const scope = activeBotDraftScope;
                       if (event.relatedTarget !== null) {
-                        useBotDraftStore.getState().setDraftFocus(scope, false);
+                        useBotDraftStore
+                          .getState()
+                          .setDraftFocus(resolveBotDraftScope(blurredBotId), false);
                         return;
                       }
-                      requestAnimationFrame(() => {
+                      blurRafRef.current = requestAnimationFrame(() => {
+                        blurRafRef.current = null;
                         if (el.isConnected && document.activeElement !== el) {
-                          useBotDraftStore.getState().setDraftFocus(scope, false);
+                          useBotDraftStore
+                            .getState()
+                            .setDraftFocus(resolveBotDraftScope(blurredBotId), false);
                         }
                       });
                     }}
-                    onCompositionStart={() => {
-                      isComposingPromptRef.current = true;
+                    onCompositionStart={(event) => {
+                      if (!activeBotId) return;
+                      const target = event.currentTarget;
+                      composingDraftRef.current = {
+                        botId: activeBotId,
+                        text: target.value,
+                        caret: target.selectionStart ?? target.value.length,
+                      };
+                    }}
+                    onCompositionUpdate={(event) => {
+                      if (!activeBotId) return;
+                      const target = event.currentTarget;
+                      composingDraftRef.current = {
+                        botId: activeBotId,
+                        text: target.value,
+                        caret: target.selectionStart ?? target.value.length,
+                      };
                     }}
                     onCompositionEnd={(event) => {
-                      isComposingPromptRef.current = false;
+                      composingDraftRef.current = null;
                       const target = event.currentTarget;
                       setRunPrompt(target.value, target.selectionStart ?? target.value.length);
                     }}

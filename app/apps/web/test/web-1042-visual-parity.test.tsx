@@ -10,8 +10,13 @@ import {
   RouterProvider,
 } from "@tanstack/react-router";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { BotRoomSummary, BotRosterItem } from "@/components/bots/bot-workspace";
+import {
+  type BotRoomSummary,
+  type BotRosterItem,
+  BotWorkspace,
+} from "@/components/bots/bot-workspace";
 import { AmbientTopBar } from "@/components/shell/ambient-bar";
 import { Transcript } from "@/components/thread/transcript";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -19,7 +24,7 @@ import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { emptyTranscript } from "@/lib/transcript/reducer";
 import { BotsPage } from "@/routes/bots";
-import { useBotDraftStore } from "@/stores/bot-drafts";
+import { resolveBotDraftScope, useBotDraftStore } from "@/stores/bot-drafts";
 import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
@@ -111,6 +116,33 @@ const SAMPLE_ROOM: BotRoomSummary = {
   members: [],
   activeChainStatus: "idle",
 };
+
+function InPlaceBotSwitchHarness() {
+  const [selectedBotId, setSelectedBotId] = useState(SAMPLE_BOT.botId);
+  return (
+    <div>
+      <button
+        type="button"
+        data-testid="switch-inplace-bot-b"
+        onClick={() => setSelectedBotId(SECOND_BOT.botId)}
+      >
+        switch
+      </button>
+      <BotWorkspace
+        bots={[SAMPLE_BOT, SECOND_BOT]}
+        rooms={[]}
+        needsYouCards={[]}
+        studios={[]}
+        afProjects={[]}
+        onDispatchTicket={() => {}}
+        selectedBotId={selectedBotId}
+        onSelectBot={setSelectedBotId}
+        selectedRoomId={null}
+        onSelectRoom={() => {}}
+      />
+    </div>
+  );
+}
 
 function renderBotsWithRoutes(
   initialPath: string,
@@ -410,6 +442,7 @@ describe("web #1042 visual parity & auth-scoped 1:1 bot draft redesign", () => {
     fireEvent.change(detailInput, { target: { value: "새로 작성 중인 다음 초안" } });
     expect(detailInput.value).toBe("새로 작성 중인 다음 초안");
 
+    const restoreSpy = vi.spyOn(useBotDraftStore.getState(), "restoreFailedSubmit");
     await act(async () => {
       resolveStaleFailure?.(
         new Response(JSON.stringify({ error: { code: "internal", message: "stale failure" } }), {
@@ -419,6 +452,10 @@ describe("web #1042 visual parity & auth-scoped 1:1 bot draft redesign", () => {
       );
       await Promise.resolve();
     });
+    await waitFor(() => {
+      expect(restoreSpy).toHaveBeenCalled();
+    });
+    expect(restoreSpy).toHaveLastReturnedWith(false);
     expect(detailInput.value).toBe("새로 작성 중인 다음 초안");
 
     await act(async () => {
@@ -435,5 +472,98 @@ describe("web #1042 visual parity & auth-scoped 1:1 bot draft redesign", () => {
     expect(detailInput.value).toBe("");
     expect(Object.keys(useBotDraftStore.getState().entries)).toHaveLength(0);
     view.unmount();
+  });
+
+  it("flushes mid-composition IME ref cleanly across 768->767 unmount and in-place botA->botB switches, and resolves dynamic scope in blur rAF after cold-boot rekey", async () => {
+    useConnectionStore.setState({ auth: "ok", hostInstanceId: null, accountScope: null });
+    installViewportMock(768);
+    vi.spyOn(globalThis, "fetch").mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    );
+
+    const view = renderBotsWithRoutes("/bots");
+    const input = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
+    fireEvent.compositionStart(input);
+    Object.defineProperty(input, "value", {
+      configurable: true,
+      writable: true,
+      value: "한글조합중",
+    });
+    input.setSelectionRange(5, 5);
+    fireEvent.compositionUpdate(input, { data: "한글조합중" });
+
+    await act(async () => {
+      setViewportWidth(767);
+    });
+    expect(await screen.findByTestId("mobile-bots-list")).toBeTruthy();
+
+    await act(async () => {
+      setViewportWidth(768);
+    });
+    const restoredAfterUnmount = (await screen.findByTestId(
+      "bot-run-prompt-input",
+    )) as HTMLTextAreaElement;
+    expect(restoredAfterUnmount.value).toBe("한글조합중");
+    view.unmount();
+
+    useBotDraftStore.getState().purgeAll();
+    const botBScope = resolveBotDraftScope(SECOND_BOT.botId);
+    useBotDraftStore.getState().setDraft(botBScope, "봇B 기존 초안");
+
+    const rafState: { cb: FrameRequestCallback | null } = { cb: null };
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafState.cb = cb;
+      return 77;
+    });
+    const cancelRafSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+
+    const workspaceView = renderWithClient(<InPlaceBotSwitchHarness />, createMockClient(), {
+      withRouter: true,
+    });
+
+    const inputA = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
+    fireEvent.focus(inputA);
+    fireEvent.compositionStart(inputA);
+    Object.defineProperty(inputA, "value", {
+      configurable: true,
+      writable: true,
+      value: "봇A 조합초안",
+    });
+    fireEvent.compositionUpdate(inputA, { data: "봇A 조합초안" });
+
+    fireEvent.click(screen.getByTestId("switch-inplace-bot-b"));
+
+    const inputB = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
+    expect(inputB.value).toBe("봇B 기존 초안");
+    expect(useBotDraftStore.getState().getDraft(resolveBotDraftScope(SAMPLE_BOT.botId))?.text).toBe(
+      "봇A 조합초안",
+    );
+
+    fireEvent.focus(inputB);
+    fireEvent.blur(inputB, { relatedTarget: null });
+    expect(rafState.cb).not.toBeNull();
+    await act(async () => {
+      useConnectionStore.getState().setHostMode("normal", "host-cold-rekey");
+    });
+    Object.defineProperty(document, "activeElement", {
+      configurable: true,
+      value: document.body,
+    });
+    await act(async () => {
+      rafState.cb?.(16);
+    });
+    expect(
+      useBotDraftStore.getState().getDraft(resolveBotDraftScope(SECOND_BOT.botId))?.wasFocused,
+    ).toBe(false);
+
+    fireEvent.focus(inputB);
+    fireEvent.blur(inputB, { relatedTarget: null });
+    workspaceView.unmount();
+    expect(cancelRafSpy).toHaveBeenCalledWith(77);
   });
 });
