@@ -91,10 +91,15 @@ export function NewSessionStarters({
   const copy = useMemo(() => getStarterCopy(lang), [lang]);
   const lastFailure = useSnapshotData((snapshot) => {
     let latest: Session | undefined;
+    let latestTime = -Infinity;
     for (const session of snapshot.sessions) {
       if (session.projectId !== project.id || session.archivedAt || session.role !== "agent")
         continue;
-      if (!latest || session.updatedAt > latest.updatedAt) latest = session;
+      const updated = Date.parse(session.updatedAt);
+      if (updated > latestTime) {
+        latest = session;
+        latestTime = updated;
+      }
     }
     return latest?.status === "failed" ? latest : undefined;
   }, undefined);

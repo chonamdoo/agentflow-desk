@@ -3471,6 +3471,8 @@ html[data-theme="dark"] {
 
 @layer components {
   .request-guide {
+    --example-stroke: 1px;
+    --example-inset: calc(var(--s4u) + var(--example-stroke));
     width: min(100%, 780px);
     margin: auto;
     text-align: center;
@@ -3484,7 +3486,7 @@ html[data-theme="dark"] {
     text-align: center;
   }
   .request-heading > span {
-    margin: 0 auto 15px;
+    margin: 0 auto calc(var(--s4u) - var(--example-stroke));
     border-radius: var(--r-md);
   }
 
@@ -3499,7 +3501,8 @@ html[data-theme="dark"] {
 
   .request-grid {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    --example-width: calc((100cqi - 2 * var(--s3u)) / 3);
+    grid-template-columns: repeat(2, var(--example-width)) minmax(0, 1fr);
     gap: var(--s3u);
     margin-top: var(--s7u);
   }
@@ -3508,11 +3511,11 @@ html[data-theme="dark"] {
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    gap: 15px;
+    gap: calc(var(--s4u) - var(--example-stroke));
     min-height: 130px;
-    padding: 17px 18px;
+    padding: var(--example-inset) calc(var(--s9u) / 4);
     color: var(--fg);
-    border: 1px solid var(--line);
+    border: var(--example-stroke) solid var(--line);
     border-radius: var(--r-xl);
     background: var(--s1);
     font-size: 15px;
@@ -3558,22 +3561,28 @@ html[data-theme="dark"] {
   }
 
   .request-hint {
-    margin-top: 18px;
+    margin-top: calc(var(--s9u) / 4);
     text-align: center;
     font-size: 13px;
     line-height: 1.55;
     color: var(--fg3);
   }
 
+  @media (width < 40rem) {
+    .request-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
   @container (width < 570px) {
     .request-grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 9px;
+      gap: calc(var(--s2u) + var(--example-stroke));
       margin-top: var(--s4u);
     }
     .request-example {
-      padding: 14px;
-      gap: 11px;
+      padding: calc((var(--s3u) + var(--s4u)) / 2);
+      gap: calc(var(--s3u) - var(--example-stroke));
       min-height: 0;
       line-height: 1.45;
     }

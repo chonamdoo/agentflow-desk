@@ -380,6 +380,34 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     fireEvent.compositionEnd(box);
   });
 
+  it("links to the latest failure by instant and removes cached titles immediately on lock", async () => {
+    const { client } = createSpiedClient();
+    const snapshot = await client.getSnapshot();
+    const session = snapshot.sessions.find((s) => s.role === "agent");
+    if (!session) throw new Error("Expected an agent session");
+    const failed = {
+      ...session,
+      role: "agent" as const,
+      status: "failed" as const,
+      projectId: LOCAL_PROJECT,
+      archivedAt: null,
+    };
+    client.getSnapshot = async () => ({
+      ...snapshot,
+      sessions: [
+        { ...failed, id: "older", title: "이전 작업", updatedAt: "2026-12-13T08:00:00Z" },
+        { ...failed, id: "latest", title: "실패한 작업", updatedAt: "2026-12-13T08:00:00.500Z" },
+        { ...failed, id: "offset", title: "오래된 작업", updatedAt: "2026-12-13T16:59:59+09:00" },
+      ],
+    });
+    await openInRouter(client, LOCAL_PROJECT);
+    const link = await screen.findByRole("link", { name: /실패한 작업/ });
+    expect(link.getAttribute("href")).toBe("/sessions/latest");
+    act(() => useConnectionStore.setState({ auth: "unauthorized" }));
+    expect(screen.queryByText("실패한 작업")).toBeNull();
+    expect(screen.queryByRole("link", { name: /실패한 작업/ })).toBeNull();
+  });
+
   it("re-validates lock and pause state at overwrite confirmation time and cancels cleanly on revocation", async () => {
     const { client, startSession } = createSpiedClient();
     renderWithClient(<NewSessionPage projectId={LOCAL_PROJECT} />, client, { withRouter: true });

@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { startE2eServer } from "./support/server";
 
 const env = (name: string) => {
   const value = process.env[name];
@@ -112,13 +113,23 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
     await expectSymmetricPadding(page, "new-session-starters-panel");
     await expectSymmetricPadding(page, "starter-card-project_structure");
 
-    const gridCols = await page
-      .getByTestId("starter-examples-grid")
-      .evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(" ").length);
-    expect(gridCols).toBe(3);
-
     const grid = page.getByTestId("starter-examples-grid");
-    await expect(grid.getByRole("button")).toHaveCount(3);
+    const cards = grid.getByRole("button");
+    await expect(cards).toHaveCount(3);
+    const positions = await cards.evaluateAll((els) => {
+      const [first] = els;
+      if (!first) throw new Error("No visible starter cards");
+      const { x, y } = first.getBoundingClientRect();
+      return els.map((el) => {
+        const rect = el.getBoundingClientRect();
+        return [rect.x - x, rect.y - y];
+      });
+    });
+    expect(positions).toEqual([
+      [0, 0],
+      [264, 0],
+      [528, 0],
+    ]);
     await expect(grid).toHaveCSS("column-gap", "12px");
     await expect(grid).toHaveCSS("width", "780px");
     for (const id of ["project_structure", "recent_changes", "release_checks"]) {
@@ -343,6 +354,37 @@ test("github-kind project with an explicitly issue-linked session: zero unapprov
   }
 });
 
+test("project manager shows four suggestions in two columns on a phone", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const server = await startE2eServer({ useAfStub: true });
+  try {
+    const path = join(server.userHome, "empty-pm");
+    mkdirSync(path);
+    await page.goto(server.launchUrl);
+    const headers = { authorization: `Bearer ${server.token}` };
+    const setup = await page.request.post(`${server.url}/api/setup/complete`, { headers });
+    expect(setup.ok()).toBe(true);
+    const response = await page.request.post(`${server.url}/api/projects`, {
+      headers,
+      data: { source: { type: "local", path } },
+    });
+    expect(response.ok()).toBe(true);
+    const { project } = await response.json();
+    await page.goto(`${server.url}/projects/${project.id}/pm`);
+    const cards = page.locator(".request-grid").getByRole("button");
+    await expect(cards).toHaveCount(4);
+    const rects = await cards.evaluateAll((els) =>
+      els.map((el) => el.getBoundingClientRect().toJSON()),
+    );
+    expect(new Set(rects.map((r) => r.x)).size).toBe(2);
+    expect(new Set(rects.map((r) => r.y)).size).toBe(2);
+    await expectNoHorizontalScroll(page, "PM mobile");
+    await page.screenshot({ path: test.info().outputPath("pm-390.png") });
+  } finally {
+    await server.stop();
+  }
+});
+
 test("local project touch web (390x844, hasTouch: true): compact priority view, tap targets >= 44px, and zero side effects on tap", async ({
   browser,
 }) => {
@@ -372,6 +414,18 @@ test("local project touch web (390x844, hasTouch: true): compact priority view, 
       }
     });
 
+    const grid = page.getByTestId("starter-examples-grid");
+    for (const width of [602, 639, 640, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      const columns = width < 640 ? 2 : 3;
+      await expect(grid.locator("button:visible")).toHaveCount(columns);
+      const right = await grid.evaluate((el) => el.getBoundingClientRect().right);
+      const visible = await grid
+        .locator("button:visible")
+        .evaluateAll((els) => els.map((el) => el.getBoundingClientRect().toJSON()));
+      expect(new Set(visible.map((r) => r.y)).size).toBe(1);
+      expect(visible.at(-1)?.right).toBe(right);
+    }
     await expectNoHorizontalScroll(page, "touch 390x844 initial");
     await expectSymmetricPadding(page, "new-session-starters-panel");
 

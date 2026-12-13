@@ -52,7 +52,9 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
           <p className="mt-2.5 max-w-md text-center text-sm leading-relaxed text-[var(--fg3,var(--muted-foreground))]">
             {t("pm.subtitle", { name: project.name })}
           </p>
-          <SuggestionGrid draftKey={draftKey} items={suggestions} />
+          <div className="request-guide my-0">
+            <SuggestionGrid draftKey={draftKey} items={suggestions} />
+          </div>
         </div>
       )}
     />
