@@ -11,6 +11,8 @@ import {
   roomRequestId,
 } from "@/components/bots/room-outbox";
 
+import { RoomOutboxCoordinator } from "@/components/bots/room-outbox-coordinator";
+
 const SCOPE_A = "a".repeat(64);
 const SCOPE_B = "b".repeat(64);
 const TEST_CRYPTO = webcrypto as unknown as Crypto;
@@ -1093,3 +1095,57 @@ describe("room-outbox per-tab secret, exclusive lease ownership, cloned-tab isol
     reloaded.releaseTabLock();
   });
 });
+
+it.each(["unknown", "reserved"] as const)(
+  "retains %s POST guard without rewriting an existing storage pointer",
+  async (launchState) => {
+    const storage = createMemoryStorage();
+    const env = {
+      crypto: TEST_CRYPTO,
+      indexedDB: createFakeIdb().idb,
+      sessionStorage: storage,
+      locks: createMemoryLocks(),
+      windowName: createWindowName(),
+    };
+    const runtime = createRoomOutboxRuntime(env);
+    const coord = new RoomOutboxCoordinator({ openOutbox: (scope) => runtime.open(scope) });
+    await coord.ensureHydrated(SCOPE_A);
+    const payload = samplePayload(SCOPE_A, "test");
+    const ticket = coord.beginSend(SCOPE_A, payload.clientMessageId);
+    if (!ticket) throw Error("no ticket");
+    await coord.persistBeforeSend(ticket, payload, false);
+    const original = storage.setItem;
+    let denied = 0;
+    storage.setItem = (key, value) => {
+      if (value.includes(payload.clientMessageId)) {
+        denied++;
+        throw new Error("QuotaExceededError");
+      }
+      original(key, value);
+    };
+    await coord.failSend(ticket, payload, {
+      ok: false,
+      statusCode: 409,
+      code:
+        launchState === "unknown" ? "room_queue_launch_uncertain" : "room_queue_launch_reserved",
+      launchState,
+      error: launchState,
+    });
+    expect(denied).toBe(0);
+    expect(coord.getPending(SCOPE_A)?.deliveryState).toBe(launchState);
+    storage.setItem = original;
+    runtime.releaseTabLock();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const reloaded = createRoomOutboxRuntime(env);
+    const next = new RoomOutboxCoordinator({ openOutbox: (scope) => reloaded.open(scope) });
+    await next.ensureHydrated(SCOPE_A);
+    const restored = next.getPending(SCOPE_A)?.deliveryState;
+    expect(next.getPending(SCOPE_A)?.payload).toEqual(payload);
+    const ticket2 = next.beginSend(SCOPE_A, payload.clientMessageId);
+    reloaded.releaseTabLock();
+    expect({ restored, allowed: Boolean(ticket2) }).toEqual({
+      restored: launchState,
+      allowed: false,
+    });
+  },
+);

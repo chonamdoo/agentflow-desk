@@ -1143,7 +1143,14 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
         const session = await ensureOwnedTabSession();
         const previousPointer = readPointer(storage);
 
-        const recordId = randomHex(currentCrypto, 16);
+        const tracked = recordIdsByMessageId.get(validated.clientMessageId);
+        const updateInPlace =
+          deliveryState !== "retryable" &&
+          previousPointer?.tabId === session.tabId &&
+          previousPointer.clientMessageId === validated.clientMessageId &&
+          tracked?.tabId === session.tabId &&
+          tracked.recordId === previousPointer.recordId;
+        const recordId = updateInPlace ? previousPointer.recordId : randomHex(currentCrypto, 16);
         const key = await deriveKey(currentCrypto, session.secret, recordId, scope);
         const iv = currentCrypto.getRandomValues(new Uint8Array(12));
         const cipher = await currentCrypto.subtle.encrypt(
@@ -1165,6 +1172,7 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
             cipher,
             savedAt: now,
           });
+          if (updateInPlace) return;
           try {
             storage.setItem(
               pointerKey,
