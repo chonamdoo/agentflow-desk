@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 
 use crate::Violation;
 use crate::diff::FileDiff;
@@ -27,7 +29,23 @@ const IOS_SSOT_FILES: [&str; 2] = [
     "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/Theme.swift",
 ];
 
-const ALLOWED_SPACING_SCALE_PX: [u32; 14] = [0, 2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 32, 48, 72];
+static ALLOWED_SPACING_SCALE_PX: LazyLock<BTreeSet<u32>> = LazyLock::new(|| {
+    let spec: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../design/tokens/spacing.json"))
+            .expect("invalid design/tokens/spacing.json");
+    spec["tokens"]
+        .as_array()
+        .expect("missing spacing tokens")
+        .iter()
+        .map(|token| {
+            token["px"]
+                .as_u64()
+                .and_then(|px| u32::try_from(px).ok())
+                .expect("invalid spacing px")
+        })
+        .chain([0])
+        .collect()
+});
 
 const WEB_TAILWIND_SPACING_PREFIXES: [&str; 41] = [
     "scroll-px",
@@ -1248,6 +1266,34 @@ struct WebStyleScanTarget<'a> {
     consts: &'a LocalConstTable,
 }
 
+fn web_style_property_names(lexed: &LexedFile, start: usize, end: usize) -> Cow<'_, [u8]> {
+    let masked = &lexed.code_no_strings[start..end];
+    let mut keys = Cow::Borrowed(masked.as_bytes());
+    let first = lexed
+        .strings
+        .partition_point(|literal| literal.start_byte < start);
+    for literal in &lexed.strings[first..] {
+        if literal.start_byte >= end {
+            break;
+        }
+        if literal.end_byte > end || !WEB_INLINE_SPACING_PROPS.contains(&literal.value.as_str()) {
+            continue;
+        }
+        let left = literal.start_byte - start;
+        let right = literal.end_byte - start;
+        let prefix = masked[..left].trim_end();
+        if right - left == literal.value.len() + 2
+            && (prefix.is_empty() || prefix.ends_with(['{', ',']))
+            && masked[right..].trim_start().starts_with(':')
+        {
+            let key = &mut keys.to_mut()[left..right];
+            key[0] = b' ';
+            key[1..=literal.value.len()].copy_from_slice(literal.value.as_bytes());
+        }
+    }
+    keys
+}
+
 fn scan_web_style_slice(
     target: WebStyleScanTarget<'_>,
     span_start: usize,
@@ -1257,7 +1303,8 @@ fn scan_web_style_slice(
 ) {
     let slice_no_str = &target.lexed.code_no_strings[span_start..span_end];
     let slice_only = &target.lexed.code_only[span_start..span_end];
-    let bytes = slice_no_str.as_bytes();
+    let keys = web_style_property_names(target.lexed, span_start, span_end);
+    let bytes = keys.as_ref();
 
     for prop in WEB_INLINE_SPACING_PROPS {
         let pbytes = prop.as_bytes();

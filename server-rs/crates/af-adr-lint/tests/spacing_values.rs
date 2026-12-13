@@ -791,3 +791,40 @@ fn web_syntax_class_extraction_allows_unused_bindings_non_class_attrs_prose_toke
         "unexpected {WEB_SPACING_RULE_ID} on clean syntax-extracted web file: {violations:?}"
     );
 }
+
+fn web_spacing_violation(source: &str) -> bool {
+    let diff = make_added_file_diff("app/apps/web/src/components/token-card.tsx", source);
+    has_rule(&lint_diff_text(&diff, false), WEB_SPACING_RULE_ID)
+}
+
+#[test]
+fn web_spacing_scale_matches_the_token_source() {
+    let spec: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../design/tokens/spacing.json"))
+            .expect("spacing tokens");
+    let tokens = spec["tokens"].as_array().expect("token scale");
+    for units in 0..=24 {
+        let allowed = units == 0 || tokens.iter().any(|token| token["px"] == units * 4);
+        let source = format!(r#"export const Card = () => <div className="p-{units}" />;"#);
+        assert_eq!(web_spacing_violation(&source), !allowed, "{source}");
+    }
+}
+
+#[test]
+fn inline_spacing_checks_quoted_keys_and_ignores_string_values() {
+    for source in [
+        r#"export const Card = () => <div style={{ "padding": 17 }} />;"#,
+        r#"export const Card = () => <div style={{ color: "red", 'marginTop' : "17px" }} />;"#,
+        r#"export const Card = () => <div style={{ "gap": "11px" }} />;"#,
+    ] {
+        assert!(web_spacing_violation(source), "{source}");
+    }
+    for source in [
+        r#"export const Card = () => <div style={{ "padding": "var(--s1u)" }} />;"#,
+        r#"export const Card = () => <div style={{ "padding": 0 }} />;"#,
+        r#"export const Card = () => <div style={{ content: "'padding': 17" }} />;"#,
+        r#"export const Card = () => <div style={{ content: ok ? "padding" : 17 }} />;"#,
+    ] {
+        assert!(!web_spacing_violation(source), "{source}");
+    }
+}
