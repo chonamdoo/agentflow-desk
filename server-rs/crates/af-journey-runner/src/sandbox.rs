@@ -28,10 +28,11 @@ use crate::schema::{GitRepoFixture, StageSkillFixture};
 use crate::ws_db::CheckError;
 
 pub const SANDBOX_TOKEN: &str = "journey-l1-sandbox-token-0123456789abcdef";
+pub const UNSHIP_TRIGGER: &str = "Remove class_b_off AFDESK_B_OFF/AFDESK_QA_MCP_OFF forwarding in sandbox.rs once all Class B toggles are retired from af-desk-server.";
 pub const CLOSED_LOOPBACK_PROXY_URL: &str = "http://127.0.0.1:1";
 pub const FORBIDDEN_ENV_PREFIXES: &str =
     "ANTHROPIC_ OPENAI_ GEMINI_ GOOGLE_ CLAUDE_ CODEX_ AGY_ CURSOR_";
-pub const FORBIDDEN_EXACT_ENV_KEYS: [&str; 1] = ["AFDESK_VAULT_KEY"];
+pub const FORBIDDEN_EXACT_ENV_KEYS: [&str; 2] = ["AFDESK_VAULT_KEY", "AF_JOURNEY_SIGNING_KEY"];
 pub const ALLOWED_PASSTHROUGH_ENV_KEYS: [&str; 3] = ["TMPDIR", "LANG", "LC_ALL"];
 pub const POSIX_UTILITY_ALLOWLIST: &str =
     "sh cat sed sleep env mkdir rmdir rm dirname basename kill df";
@@ -86,6 +87,8 @@ pub struct SandboxLaunchConfig {
     pub stage_skills: Vec<StageSkillFixture>,
     pub extra_parent_env: Vec<(String, String)>,
     pub audit_child_env: bool,
+    pub class_b_off: bool,
+    pub web_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -482,7 +485,14 @@ async fn spawn_server_process(
 ) -> Result<(Child, u16, String), String> {
     let tok_file = root.join("install-token");
     let stderr_path = root.join("server.stderr");
-    let env = build_sanitized_server_env(std::env::vars(), &cfg.extra_parent_env, root);
+    let mut env = build_sanitized_server_env(std::env::vars(), &cfg.extra_parent_env, root);
+    if cfg.class_b_off {
+        env.insert("AFDESK_B_OFF".to_owned(), "1".to_owned());
+        env.insert("AFDESK_QA_MCP_OFF".to_owned(), "1".to_owned());
+    }
+    if let Some(web_dir) = &cfg.web_dir {
+        env.insert("AFDESK_WEB_DIR".to_owned(), web_dir.display().to_string());
+    }
     let mut cmd = Command::new(&cfg.paths.server_bin);
     let base_flags = "--host 127.0.0.1 --port 0 --version 0.2.0-journey-l1";
     cmd.env_clear()
@@ -803,7 +813,7 @@ impl OutOfProcessSandbox {
         })
     }
 
-    pub async fn restart_server(&mut self, host_mode: Option<&str>) -> Result<(), String> {
+    pub async fn stop_server(&mut self) {
         if let Some(mut c) = self.child.take() {
             if let Some(pid) = c.id().filter(|&pid| pid > 1) {
                 let _ = Command::new(self.path("bin/kill"))
@@ -816,6 +826,10 @@ impl OutOfProcessSandbox {
                 let _ = c.wait().await;
             }
         }
+    }
+
+    pub async fn restart_server(&mut self, host_mode: Option<&str>) -> Result<(), String> {
+        self.stop_server().await;
         let next_seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
         let (child, port, base_url) =
             spawn_server_process(&self.root, &self.cfg, next_seq, host_mode).await?;
@@ -1998,17 +2012,28 @@ mod tests {
     #[test]
     fn sanitized_env_and_child_allowlist_always_scrub_afdesk_vault_key() {
         let vault_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let signing_key = "c50-test-signing-key-never-in-child-env";
         assert!(!is_allowed_child_env_key("AFDESK_VAULT_KEY"));
         assert!(!is_allowed_child_env_key("afdesk_vault_key"));
+        assert!(is_forbidden_exact_env_key("AF_JOURNEY_SIGNING_KEY"));
+        assert!(!is_allowed_child_env_key("AF_JOURNEY_SIGNING_KEY"));
+        assert!(!is_allowed_child_env_key("af_journey_signing_key"));
         let parent_env = vec![
             ("AFDESK_VAULT_KEY".to_owned(), vault_key.to_owned()),
             ("afdesk_vault_key".to_owned(), vault_key.to_owned()),
+            ("AF_JOURNEY_SIGNING_KEY".to_owned(), signing_key.to_owned()),
+            ("af_journey_signing_key".to_owned(), signing_key.to_owned()),
             ("TMPDIR".to_owned(), "/tmp/sbox".to_owned()),
         ];
-        let extra = vec![("AFDESK_VAULT_KEY".to_owned(), vault_key.to_owned())];
+        let extra = vec![
+            ("AFDESK_VAULT_KEY".to_owned(), vault_key.to_owned()),
+            ("AF_JOURNEY_SIGNING_KEY".to_owned(), signing_key.to_owned()),
+        ];
         let map = build_sanitized_server_env(parent_env, &extra, Path::new("/tmp/sbox-root"));
         assert!(!map.contains_key("AFDESK_VAULT_KEY"));
         assert!(!map.contains_key("afdesk_vault_key"));
+        assert!(!map.contains_key("AF_JOURNEY_SIGNING_KEY"));
+        assert!(!map.contains_key("af_journey_signing_key"));
         assert_eq!(map.get("TMPDIR").map(String::as_str), Some("/tmp/sbox"));
     }
 
