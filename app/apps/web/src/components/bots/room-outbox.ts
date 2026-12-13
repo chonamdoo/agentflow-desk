@@ -1,0 +1,945 @@
+import { Attachment, MAX_ATTACHMENTS_PER_MESSAGE } from "@codeden/contracts";
+import { RoomReplyTargetSchema } from "@codeden/contracts/bots";
+import { z } from "zod";
+import type { ComposerAttachment } from "@/stores/composer";
+import type { PostBotRoomMessagePayload } from "./bots-api";
+
+const HEX_32_RE = /^[a-f0-9]{32}$/;
+const HEX_64_RE = /^[a-f0-9]{64}$/;
+
+const DB_NAME = "room-outbox";
+const DB_VERSION = 2;
+const STORE_NAME = "entries";
+const LEGACY_STORE_NAME = "pending";
+const TAB_STORAGE_KEY = "af-room-outbox:tab:v2";
+const PTR_PREFIX = "af-room-outbox:ptr:v2:";
+const LEGACY_PTR_PREFIX = "room-outbox:";
+const PROBE_PREFIX = "af-room-outbox:probe:";
+const WINDOW_NAME_PREFIX = "af-room-tab:";
+const LOCK_PREFIX = "af-room-outbox-tab:";
+const HKDF_DOMAIN = "af-room-outbox-v2";
+const MAX_RECORD_AGE_MS = 7 * 24 * 3600_000;
+const DEAD_TAB_GRACE_MS = 60_000;
+const RELOAD_LOCK_RETRY_MS = 50;
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+export type OutboxUnavailableReason =
+  | "webcrypto_unavailable"
+  | "indexeddb_unavailable"
+  | "session_storage_unavailable"
+  | "persist_write_failed";
+
+export class OutboxUnavailableError extends Error {
+  readonly reason: OutboxUnavailableReason;
+
+  constructor(reason: OutboxUnavailableReason, message?: string) {
+    super(message ?? reason);
+    this.name = "OutboxUnavailableError";
+    this.reason = reason;
+  }
+}
+
+const TabSessionRecordSchema = z.object({
+  v: z.literal(2),
+  tabId: z.string().regex(HEX_32_RE),
+  secret: z.string().regex(HEX_64_RE),
+});
+
+const PointerRecordSchema = z.object({
+  v: z.literal(2),
+  recordId: z.string().regex(HEX_32_RE),
+  clientMessageId: z.string().regex(HEX_32_RE),
+  tabId: z.string().regex(HEX_32_RE),
+});
+
+const PendingRoomRequestSchema = z.object({
+  clientMessageId: z.string().regex(HEX_32_RE),
+  roomSendScope: z.string().regex(HEX_64_RE),
+  content: z.string(),
+  sendMode: z.enum(["steer", "queue", "stop_and_send"]),
+  resume: z.literal(true).optional(),
+  turnSeq: z.number().int().nonnegative().optional(),
+  replyTarget: RoomReplyTargetSchema.optional(),
+  attachments: z.array(Attachment).max(MAX_ATTACHMENTS_PER_MESSAGE).optional(),
+});
+
+interface StoredCipherRecord {
+  readonly v: 2;
+  readonly tabId: string;
+  readonly iv: Uint8Array;
+  readonly cipher: ArrayBuffer;
+  readonly savedAt: number;
+}
+
+export interface RoomOutboxLockHandle {
+  readonly name: string;
+}
+
+export interface RoomOutboxLocksLike {
+  request(
+    name: string,
+    options: { ifAvailable: true },
+    callback: (lock: RoomOutboxLockHandle | null) => Promise<void> | void,
+  ): Promise<void>;
+  query?: () => Promise<{
+    readonly held?: ReadonlyArray<{ readonly name?: string }>;
+  }>;
+}
+
+export interface RoomOutboxWindowNameLike {
+  get(): string;
+  set(value: string): void;
+}
+
+export interface RoomOutboxStorageLike {
+  readonly length: number;
+  key(index: number): string | null;
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+export interface RoomOutboxEnv {
+  readonly crypto?: Crypto;
+  readonly indexedDB?: IDBFactory;
+  readonly sessionStorage?: RoomOutboxStorageLike;
+  readonly locks?: RoomOutboxLocksLike;
+  readonly windowName?: RoomOutboxWindowNameLike;
+  readonly now?: () => number;
+  readonly addPagehideListener?: (listener: () => void) => void;
+  readonly reloadLockRetryMs?: number;
+  readonly deadTabGraceMs?: number;
+  readonly maxRecordAgeMs?: number;
+}
+
+export interface RoomOutboxReadResult {
+  readonly payload: PostBotRoomMessagePayload | null;
+  readonly recoveryLost: boolean;
+  readonly clonedFromParent: boolean;
+}
+
+export interface RoomOutboxPreSendStatus {
+  readonly ok: boolean;
+  readonly reason?: OutboxUnavailableReason;
+  readonly clonedFromParent: boolean;
+  readonly keyLost: boolean;
+}
+
+export interface RoomOutbox {
+  readonly clonedFromParent: boolean;
+  read(): Promise<RoomOutboxReadResult>;
+  preSendCheck(pendingClientMessageId?: string): Promise<RoomOutboxPreSendStatus>;
+  save(payload: PostBotRoomMessagePayload): Promise<void>;
+  clear(clientMessageId: string): Promise<void>;
+}
+
+export interface RoomOutboxRuntime {
+  open(scope: string): Promise<RoomOutbox>;
+  sweepOrphans(): Promise<number>;
+  releaseTabLock(): void;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function hexToBytes(hex: string): Uint8Array<ArrayBuffer> {
+  const buffer = new ArrayBuffer(hex.length / 2);
+  const bytes = new Uint8Array(buffer);
+  for (let i = 0; i < bytes.length; i += 1) {
+    bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+function randomHex(cryptoApi: Crypto, byteLength: number): string {
+  const bytes = cryptoApi.getRandomValues(new Uint8Array(byteLength));
+  return bytesToHex(bytes);
+}
+
+export function roomRequestId(): string {
+  return randomHex(globalThis.crypto, 16);
+}
+
+export function restoredAttachments(payload: PostBotRoomMessagePayload): ComposerAttachment[] {
+  return (payload.attachments ?? []).map((attachment, index) => {
+    const id = `${payload.clientMessageId}-${index}`;
+    const name = attachment.name ?? "";
+    const data = attachment.source?.type === "base64" ? attachment.source.data : undefined;
+    if (attachment.type === "file") {
+      return {
+        id,
+        name,
+        type: attachment.type,
+        path: attachment.path,
+        ...(attachment.mediaType ? { mediaType: attachment.mediaType } : {}),
+        ...(data !== undefined ? { data } : {}),
+      };
+    }
+    if (data === undefined) throw new Error("첨부 이미지를 복원할 수 없어요.");
+    return {
+      id,
+      name,
+      type: attachment.type,
+      mediaType: attachment.mediaType,
+      data,
+      previewUrl: `data:${attachment.mediaType};base64,${data}`,
+    };
+  });
+}
+
+function defaultEnv(): RoomOutboxEnv {
+  return {
+    crypto: globalThis.crypto,
+    indexedDB: typeof globalThis.indexedDB !== "undefined" ? globalThis.indexedDB : undefined,
+    sessionStorage:
+      typeof globalThis.sessionStorage !== "undefined" ? globalThis.sessionStorage : undefined,
+    locks:
+      typeof globalThis.navigator !== "undefined" &&
+      globalThis.navigator.locks &&
+      typeof globalThis.navigator.locks.request === "function"
+        ? (globalThis.navigator.locks as unknown as RoomOutboxLocksLike)
+        : undefined,
+    windowName:
+      typeof globalThis.window !== "undefined"
+        ? {
+            get: () => globalThis.window.name,
+            set: (value: string) => {
+              globalThis.window.name = value;
+            },
+          }
+        : undefined,
+    now: () => Date.now(),
+    addPagehideListener:
+      typeof globalThis.window !== "undefined" &&
+      typeof globalThis.window.addEventListener === "function"
+        ? (listener: () => void) => {
+            globalThis.window.addEventListener("pagehide", listener);
+          }
+        : undefined,
+  };
+}
+
+function isArrayBufferLike(value: unknown): value is ArrayBuffer {
+  if (value instanceof ArrayBuffer) return true;
+  return Object.prototype.toString.call(value) === "[object ArrayBuffer]";
+}
+
+function isStoredCipherRecord(raw: unknown): raw is StoredCipherRecord {
+  if (!raw || typeof raw !== "object") return false;
+  const candidate = raw as Record<string, unknown>;
+  return (
+    candidate.v === 2 &&
+    typeof candidate.tabId === "string" &&
+    HEX_32_RE.test(candidate.tabId) &&
+    ArrayBuffer.isView(candidate.iv) &&
+    candidate.iv.byteLength === 12 &&
+    isArrayBufferLike(candidate.cipher) &&
+    typeof candidate.savedAt === "number" &&
+    Number.isFinite(candidate.savedAt)
+  );
+}
+
+interface ActiveTabSession {
+  readonly tabId: string;
+  readonly secret: string;
+  readonly clonedFromParent: boolean;
+  readonly releaseLock: () => void;
+}
+
+export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRuntime {
+  const getEnv = (): RoomOutboxEnv => customEnv ?? defaultEnv();
+  let activeSession: ActiveTabSession | null = null;
+  let pendingInit: Promise<ActiveTabSession> | null = null;
+  let pagehideBound = false;
+
+  const requireCrypto = (): Crypto => {
+    const api = getEnv().crypto;
+    if (
+      !api ||
+      typeof api.getRandomValues !== "function" ||
+      !api.subtle ||
+      typeof api.subtle.digest !== "function" ||
+      typeof api.subtle.importKey !== "function" ||
+      typeof api.subtle.deriveKey !== "function" ||
+      typeof api.subtle.encrypt !== "function" ||
+      typeof api.subtle.decrypt !== "function"
+    ) {
+      throw new OutboxUnavailableError("webcrypto_unavailable");
+    }
+    return api;
+  };
+
+  const requireIndexedDb = (): IDBFactory => {
+    const idb = getEnv().indexedDB;
+    if (!idb || typeof idb.open !== "function") {
+      throw new OutboxUnavailableError("indexeddb_unavailable");
+    }
+    return idb;
+  };
+
+  const requireWritableSessionStorage = (cryptoApi: Crypto): RoomOutboxStorageLike => {
+    const storage = getEnv().sessionStorage;
+    if (!storage) {
+      throw new OutboxUnavailableError("session_storage_unavailable");
+    }
+    const probeKey = `${PROBE_PREFIX}${randomHex(cryptoApi, 8)}`;
+    try {
+      storage.setItem(probeKey, "1");
+      if (storage.getItem(probeKey) !== "1") {
+        throw new OutboxUnavailableError("session_storage_unavailable");
+      }
+      storage.removeItem(probeKey);
+      return storage;
+    } catch (error) {
+      try {
+        storage.removeItem(probeKey);
+      } catch (cleanupError) {
+        console.debug("room-outbox probe cleanup failed", cleanupError);
+      }
+      if (error instanceof OutboxUnavailableError) throw error;
+      throw new OutboxUnavailableError("session_storage_unavailable");
+    }
+  };
+
+  const openDb = async (): Promise<IDBDatabase> => {
+    const idb = requireIndexedDb();
+    const opened = Promise.withResolvers<IDBDatabase>();
+    let request: IDBOpenDBRequest;
+    try {
+      request = idb.open(DB_NAME, DB_VERSION);
+    } catch {
+      throw new OutboxUnavailableError("indexeddb_unavailable");
+    }
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (db.objectStoreNames.contains(LEGACY_STORE_NAME)) {
+        db.deleteObjectStore(LEGACY_STORE_NAME);
+      }
+      if (!db.objectStoreNames.contains(STORE_NAME)) {
+        db.createObjectStore(STORE_NAME).createIndex("savedAt", "savedAt");
+      }
+    };
+    request.onerror = () => opened.reject(new OutboxUnavailableError("indexeddb_unavailable"));
+    request.onblocked = () => opened.reject(new OutboxUnavailableError("indexeddb_unavailable"));
+    request.onsuccess = () => opened.resolve(request.result);
+    return opened.promise;
+  };
+
+  const withStore = async <T>(
+    mode: IDBTransactionMode,
+    run: (store: IDBObjectStore) => IDBRequest<T>,
+  ): Promise<T> => {
+    const db = await openDb();
+    try {
+      const done = Promise.withResolvers<T>();
+      const tx = db.transaction(STORE_NAME, mode);
+      const store = tx.objectStore(STORE_NAME);
+      const req = run(store);
+      tx.oncomplete = () => done.resolve(req.result);
+      tx.onabort = () => done.reject(tx.error ?? new Error("indexeddb transaction aborted"));
+      tx.onerror = () => done.reject(tx.error ?? new Error("indexeddb transaction failed"));
+      return await done.promise;
+    } finally {
+      db.close();
+    }
+  };
+
+  const putRecord = async (recordId: string, record: StoredCipherRecord): Promise<void> => {
+    await withStore("readwrite", (store) => store.put(record, recordId));
+  };
+
+  const getRecord = async (recordId: string): Promise<unknown> => {
+    return withStore("readonly", (store) => store.get(recordId));
+  };
+
+  const deleteRecord = async (recordId: string): Promise<void> => {
+    await withStore("readwrite", (store) => store.delete(recordId));
+  };
+
+  const readStoredTabSession = (
+    storage: RoomOutboxStorageLike,
+  ): z.infer<typeof TabSessionRecordSchema> | null => {
+    const raw = storage.getItem(TAB_STORAGE_KEY);
+    if (!raw) return null;
+    try {
+      const parsed = TabSessionRecordSchema.safeParse(JSON.parse(raw));
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const snapshotStorageKeys = (storage: RoomOutboxStorageLike): string[] => {
+    const keys: string[] = [];
+    for (let i = 0; i < storage.length; i += 1) {
+      const k = storage.key(i);
+      if (k !== null) keys.push(k);
+    }
+    return keys;
+  };
+
+  const collectOwnPointerRecordIds = (storage: RoomOutboxStorageLike): Set<string> => {
+    const ids = new Set<string>();
+    for (const key of snapshotStorageKeys(storage)) {
+      if (!key.startsWith(PTR_PREFIX)) continue;
+      const raw = storage.getItem(key);
+      if (!raw) continue;
+      try {
+        const parsed = PointerRecordSchema.safeParse(JSON.parse(raw));
+        if (parsed.success) ids.add(parsed.data.recordId);
+      } catch (parseError) {
+        console.debug("room-outbox pointer parse skipped", parseError);
+      }
+    }
+    return ids;
+  };
+
+  const clearOwnSessionPointers = (storage: RoomOutboxStorageLike): ReadonlyArray<string> => {
+    const removedRecordIds: string[] = [];
+    for (const key of snapshotStorageKeys(storage)) {
+      if (!key.startsWith(PTR_PREFIX) && !key.startsWith(LEGACY_PTR_PREFIX)) continue;
+      if (key.startsWith(PTR_PREFIX)) {
+        const raw = storage.getItem(key);
+        if (raw) {
+          try {
+            const parsed = PointerRecordSchema.safeParse(JSON.parse(raw));
+            if (parsed.success) removedRecordIds.push(parsed.data.recordId);
+          } catch (parseError) {
+            console.debug("room-outbox clear pointer parse skipped", parseError);
+          }
+        }
+      }
+      storage.removeItem(key);
+    }
+    return removedRecordIds;
+  };
+
+  const checkWindowNameOwnership = (tabId: string): "match" | "cloned" | "neutral" => {
+    const wn = getEnv().windowName;
+    if (!wn) return "neutral";
+    try {
+      const current = wn.get();
+      if (current === `${WINDOW_NAME_PREFIX}${tabId}`) return "match";
+      if (current === "" || current.startsWith(WINDOW_NAME_PREFIX)) return "cloned";
+      return "neutral";
+    } catch {
+      return "neutral";
+    }
+  };
+
+  const stampWindowName = (tabId: string): void => {
+    const wn = getEnv().windowName;
+    if (!wn) return;
+    try {
+      const current = wn.get();
+      if (current === "" || current.startsWith(WINDOW_NAME_PREFIX)) {
+        wn.set(`${WINDOW_NAME_PREFIX}${tabId}`);
+      }
+    } catch (windowNameError) {
+      console.debug("room-outbox window.name stamp skipped", windowNameError);
+    }
+  };
+
+  const acquireLockOnce = async (
+    locks: RoomOutboxLocksLike,
+    tabId: string,
+  ): Promise<{ readonly acquired: boolean; readonly release: () => void }> => {
+    const result = Promise.withResolvers<{
+      readonly acquired: boolean;
+      readonly release: () => void;
+    }>();
+    const lockName = `${LOCK_PREFIX}${tabId}`;
+    void locks
+      .request(lockName, { ifAvailable: true }, (lock) => {
+        if (!lock) {
+          result.resolve({ acquired: false, release: () => {} });
+          return;
+        }
+        const hold = Promise.withResolvers<void>();
+        result.resolve({
+          acquired: true,
+          release: () => hold.resolve(),
+        });
+        return hold.promise;
+      })
+      .catch(() => {
+        result.resolve({ acquired: true, release: () => {} });
+      });
+    return result.promise;
+  };
+
+  const tryAcquireTabLock = async (
+    tabId: string,
+    allowReloadRetry: boolean,
+  ): Promise<{ readonly acquired: boolean; readonly release: () => void }> => {
+    const locks = getEnv().locks;
+    if (!locks) return { acquired: true, release: () => {} };
+    const first = await acquireLockOnce(locks, tabId);
+    if (first.acquired || !allowReloadRetry) return first;
+    const retryDelay = getEnv().reloadLockRetryMs ?? RELOAD_LOCK_RETRY_MS;
+    await new Promise((resolve) => setTimeout(resolve, retryDelay));
+    return acquireLockOnce(locks, tabId);
+  };
+
+  const bindPagehide = (): void => {
+    if (pagehideBound) return;
+    const addListener = getEnv().addPagehideListener;
+    if (!addListener) return;
+    pagehideBound = true;
+    addListener(() => {
+      if (activeSession) {
+        activeSession.releaseLock();
+        activeSession = null;
+      }
+    });
+  };
+
+  const createFreshSession = async (
+    cryptoApi: Crypto,
+    storage: RoomOutboxStorageLike,
+    clonedFromParent: boolean,
+  ): Promise<ActiveTabSession> => {
+    const tabId = randomHex(cryptoApi, 16);
+    const secret = randomHex(cryptoApi, 32);
+    const lock = await tryAcquireTabLock(tabId, false);
+    storage.setItem(TAB_STORAGE_KEY, JSON.stringify({ v: 2, tabId, secret }));
+    stampWindowName(tabId);
+    bindPagehide();
+    return {
+      tabId,
+      secret,
+      clonedFromParent,
+      releaseLock: lock.release,
+    };
+  };
+
+  const ensureOwnedTabSession = async (): Promise<ActiveTabSession> => {
+    const cryptoApi = requireCrypto();
+    const storage = requireWritableSessionStorage(cryptoApi);
+    if (activeSession) {
+      const stored = readStoredTabSession(storage);
+      const nameState = checkWindowNameOwnership(activeSession.tabId);
+      if (
+        stored &&
+        stored.tabId === activeSession.tabId &&
+        stored.secret === activeSession.secret &&
+        nameState !== "cloned"
+      ) {
+        return activeSession;
+      }
+      activeSession.releaseLock();
+      activeSession = null;
+    }
+    if (pendingInit) return pendingInit;
+
+    const init = (async (): Promise<ActiveTabSession> => {
+      const stored = readStoredTabSession(storage);
+      if (stored) {
+        const nameState = checkWindowNameOwnership(stored.tabId);
+        if (nameState === "cloned") {
+          clearOwnSessionPointers(storage);
+          const rotated = await createFreshSession(cryptoApi, storage, true);
+          activeSession = rotated;
+          return rotated;
+        }
+        const lock = await tryAcquireTabLock(stored.tabId, nameState === "match");
+        if (!lock.acquired) {
+          clearOwnSessionPointers(storage);
+          const rotated = await createFreshSession(cryptoApi, storage, true);
+          activeSession = rotated;
+          return rotated;
+        }
+        stampWindowName(stored.tabId);
+        bindPagehide();
+        const resumed: ActiveTabSession = {
+          tabId: stored.tabId,
+          secret: stored.secret,
+          clonedFromParent: false,
+          releaseLock: lock.release,
+        };
+        activeSession = resumed;
+        return resumed;
+      }
+
+      const orphanedRecordIds = clearOwnSessionPointers(storage);
+      for (const orphanId of orphanedRecordIds) {
+        await deleteRecord(orphanId).catch(() => {});
+      }
+      const created = await createFreshSession(cryptoApi, storage, false);
+      activeSession = created;
+      return created;
+    })();
+
+    pendingInit = init;
+    try {
+      return await init;
+    } finally {
+      if (pendingInit === init) pendingInit = null;
+    }
+  };
+
+  const deriveKey = async (
+    cryptoApi: Crypto,
+    secretHex: string,
+    recordIdHex: string,
+    scope: string,
+  ): Promise<CryptoKey> => {
+    const baseKey = await cryptoApi.subtle.importKey("raw", hexToBytes(secretHex), "HKDF", false, [
+      "deriveKey",
+    ]);
+    return cryptoApi.subtle.deriveKey(
+      {
+        name: "HKDF",
+        hash: "SHA-256",
+        salt: hexToBytes(recordIdHex),
+        info: encoder.encode(`${HKDF_DOMAIN}:${scope}`),
+      },
+      baseKey,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"],
+    );
+  };
+
+  const buildAad = (tabId: string, recordId: string, scope: string): Uint8Array<ArrayBuffer> => {
+    return encoder.encode(`${HKDF_DOMAIN}:${tabId}:${recordId}:${scope}`);
+  };
+
+  const sweepOrphans = async (): Promise<number> => {
+    const cryptoApi = requireCrypto();
+    const storage = requireWritableSessionStorage(cryptoApi);
+    const session = await ensureOwnedTabSession();
+    const referenced = collectOwnPointerRecordIds(storage);
+    const locks = getEnv().locks;
+    let heldTabIds: Set<string> | null = null;
+    if (locks && typeof locks.query === "function") {
+      try {
+        const snapshot = await locks.query();
+        heldTabIds = new Set<string>();
+        for (const held of snapshot.held ?? []) {
+          if (typeof held.name === "string" && held.name.startsWith(LOCK_PREFIX)) {
+            heldTabIds.add(held.name.slice(LOCK_PREFIX.length));
+          }
+        }
+      } catch {
+        heldTabIds = null;
+      }
+    }
+    const now = (getEnv().now ?? Date.now)();
+    const maxAge = getEnv().maxRecordAgeMs ?? MAX_RECORD_AGE_MS;
+    const deadGrace = getEnv().deadTabGraceMs ?? DEAD_TAB_GRACE_MS;
+
+    const db = await openDb();
+    try {
+      const done = Promise.withResolvers<number>();
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      const store = tx.objectStore(STORE_NAME);
+      const cursorReq = store.openCursor();
+      let deleted = 0;
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (!cursor) return;
+        const key = typeof cursor.primaryKey === "string" ? cursor.primaryKey : "";
+        const val = cursor.value;
+        if (!isStoredCipherRecord(val)) {
+          cursor.delete();
+          deleted += 1;
+          cursor.continue();
+          return;
+        }
+        const age = now - val.savedAt;
+        const isExpired = age > maxAge;
+        const isOwnUnreferenced = val.tabId === session.tabId && !referenced.has(key);
+        const isDeadOtherTab =
+          heldTabIds !== null &&
+          val.tabId !== session.tabId &&
+          !heldTabIds.has(val.tabId) &&
+          age > deadGrace;
+        if (isExpired || isOwnUnreferenced || isDeadOtherTab) {
+          cursor.delete();
+          deleted += 1;
+        }
+        cursor.continue();
+      };
+      tx.oncomplete = () => done.resolve(deleted);
+      tx.onabort = () => done.reject(tx.error ?? new Error("sweep aborted"));
+      tx.onerror = () => done.reject(tx.error ?? new Error("sweep failed"));
+      return await done.promise;
+    } finally {
+      db.close();
+    }
+  };
+
+  const open = async (scope: string): Promise<RoomOutbox> => {
+    if (!HEX_64_RE.test(scope)) {
+      throw new Error("유효하지 않은 전송 범위예요.");
+    }
+    const cryptoApi = requireCrypto();
+    requireIndexedDb();
+    const initialSession = await ensureOwnedTabSession();
+    const probeDb = await openDb();
+    probeDb.close();
+
+    const scopeDigest = bytesToHex(
+      new Uint8Array(await cryptoApi.subtle.digest("SHA-256", encoder.encode(scope))),
+    );
+    const pointerKey = `${PTR_PREFIX}${scopeDigest}`;
+    const recordIdsByMessageId = new Map<string, string>();
+
+    void sweepOrphans().catch(() => {});
+
+    const readPointer = (
+      storage: RoomOutboxStorageLike,
+    ): z.infer<typeof PointerRecordSchema> | null => {
+      const raw = storage.getItem(pointerKey);
+      if (!raw) return null;
+      try {
+        const parsed = PointerRecordSchema.safeParse(JSON.parse(raw));
+        return parsed.success ? parsed.data : null;
+      } catch {
+        return null;
+      }
+    };
+
+    const removePointerIfMatches = (storage: RoomOutboxStorageLike, recordId: string): void => {
+      const current = readPointer(storage);
+      if (current?.recordId === recordId) {
+        storage.removeItem(pointerKey);
+      }
+    };
+
+    return {
+      clonedFromParent: initialSession.clonedFromParent,
+
+      async read(): Promise<RoomOutboxReadResult> {
+        const currentCrypto = requireCrypto();
+        const storage = requireWritableSessionStorage(currentCrypto);
+        const session = await ensureOwnedTabSession();
+        const raw = storage.getItem(pointerKey);
+        if (!raw) {
+          return {
+            payload: null,
+            recoveryLost: false,
+            clonedFromParent: session.clonedFromParent,
+          };
+        }
+        const pointer = readPointer(storage);
+        if (!pointer) {
+          storage.removeItem(pointerKey);
+          return {
+            payload: null,
+            recoveryLost: true,
+            clonedFromParent: session.clonedFromParent,
+          };
+        }
+        if (pointer.tabId !== session.tabId) {
+          storage.removeItem(pointerKey);
+          return {
+            payload: null,
+            recoveryLost: true,
+            clonedFromParent: session.clonedFromParent,
+          };
+        }
+        try {
+          const rawRecord = await getRecord(pointer.recordId);
+          if (!isStoredCipherRecord(rawRecord)) {
+            removePointerIfMatches(storage, pointer.recordId);
+            if (rawRecord !== undefined) {
+              await deleteRecord(pointer.recordId).catch(() => {});
+            }
+            return {
+              payload: null,
+              recoveryLost: true,
+              clonedFromParent: session.clonedFromParent,
+            };
+          }
+          if (rawRecord.tabId !== session.tabId) {
+            removePointerIfMatches(storage, pointer.recordId);
+            return {
+              payload: null,
+              recoveryLost: true,
+              clonedFromParent: session.clonedFromParent,
+            };
+          }
+          const key = await deriveKey(currentCrypto, session.secret, pointer.recordId, scope);
+          const ivBytes = new Uint8Array(new ArrayBuffer(rawRecord.iv.byteLength));
+          ivBytes.set(
+            new Uint8Array(rawRecord.iv.buffer, rawRecord.iv.byteOffset, rawRecord.iv.byteLength),
+          );
+          const cipherBytes = new Uint8Array(new ArrayBuffer(rawRecord.cipher.byteLength));
+          cipherBytes.set(new Uint8Array(rawRecord.cipher));
+          const plainBuffer = await currentCrypto.subtle.decrypt(
+            {
+              name: "AES-GCM",
+              iv: ivBytes,
+              additionalData: buildAad(session.tabId, pointer.recordId, scope),
+            },
+            key,
+            cipherBytes,
+          );
+          const payload = PendingRoomRequestSchema.parse(JSON.parse(decoder.decode(plainBuffer)));
+          if (
+            payload.roomSendScope !== scope ||
+            payload.clientMessageId !== pointer.clientMessageId
+          ) {
+            removePointerIfMatches(storage, pointer.recordId);
+            await deleteRecord(pointer.recordId).catch(() => {});
+            return {
+              payload: null,
+              recoveryLost: true,
+              clonedFromParent: session.clonedFromParent,
+            };
+          }
+          recordIdsByMessageId.set(payload.clientMessageId, pointer.recordId);
+          return {
+            payload,
+            recoveryLost: false,
+            clonedFromParent: session.clonedFromParent,
+          };
+        } catch {
+          removePointerIfMatches(storage, pointer.recordId);
+          await deleteRecord(pointer.recordId).catch(() => {});
+          return {
+            payload: null,
+            recoveryLost: true,
+            clonedFromParent: session.clonedFromParent,
+          };
+        }
+      },
+
+      async preSendCheck(pendingClientMessageId?: string): Promise<RoomOutboxPreSendStatus> {
+        try {
+          const currentCrypto = requireCrypto();
+          requireIndexedDb();
+          const storage = requireWritableSessionStorage(currentCrypto);
+          const storedBefore = readStoredTabSession(storage);
+          const priorTabId = activeSession?.tabId ?? null;
+          const keyWasCleared =
+            priorTabId !== null && (!storedBefore || storedBefore.tabId !== priorTabId);
+          const session = await ensureOwnedTabSession();
+          let pointerMissing = false;
+          if (pendingClientMessageId) {
+            const ptr = readPointer(storage);
+            pointerMissing =
+              !ptr || ptr.tabId !== session.tabId || ptr.clientMessageId !== pendingClientMessageId;
+          }
+          return {
+            ok: true,
+            clonedFromParent: session.clonedFromParent,
+            keyLost: keyWasCleared || pointerMissing,
+          };
+        } catch (error) {
+          const reason: OutboxUnavailableReason =
+            error instanceof OutboxUnavailableError ? error.reason : "session_storage_unavailable";
+          return {
+            ok: false,
+            reason,
+            clonedFromParent: false,
+            keyLost: true,
+          };
+        }
+      },
+
+      async save(payload: PostBotRoomMessagePayload): Promise<void> {
+        const validated = PendingRoomRequestSchema.parse(payload);
+        if (validated.roomSendScope !== scope) {
+          throw new Error("전송 계정이 바뀌었어요.");
+        }
+        const currentCrypto = requireCrypto();
+        requireIndexedDb();
+        const storage = requireWritableSessionStorage(currentCrypto);
+        const session = await ensureOwnedTabSession();
+        const previousPointer = readPointer(storage);
+
+        const recordId = randomHex(currentCrypto, 16);
+        const key = await deriveKey(currentCrypto, session.secret, recordId, scope);
+        const iv = currentCrypto.getRandomValues(new Uint8Array(12));
+        const cipher = await currentCrypto.subtle.encrypt(
+          {
+            name: "AES-GCM",
+            iv,
+            additionalData: buildAad(session.tabId, recordId, scope),
+          },
+          key,
+          encoder.encode(JSON.stringify(validated)),
+        );
+        const now = (getEnv().now ?? Date.now)();
+        await putRecord(recordId, {
+          v: 2,
+          tabId: session.tabId,
+          iv,
+          cipher,
+          savedAt: now,
+        });
+        try {
+          storage.setItem(
+            pointerKey,
+            JSON.stringify({
+              v: 2,
+              recordId,
+              clientMessageId: validated.clientMessageId,
+              tabId: session.tabId,
+            }),
+          );
+        } catch {
+          await deleteRecord(recordId).catch(() => {});
+          throw new OutboxUnavailableError("persist_write_failed");
+        }
+        recordIdsByMessageId.set(validated.clientMessageId, recordId);
+        if (
+          previousPointer &&
+          previousPointer.tabId === session.tabId &&
+          previousPointer.recordId !== recordId
+        ) {
+          await deleteRecord(previousPointer.recordId).catch(() => {});
+        }
+      },
+
+      async clear(clientMessageId: string): Promise<void> {
+        const recordIdsToDelete = new Set<string>();
+        const storage = getEnv().sessionStorage;
+        if (storage) {
+          try {
+            const ptr = readPointer(storage);
+            if (ptr && ptr.clientMessageId === clientMessageId) {
+              recordIdsToDelete.add(ptr.recordId);
+              storage.removeItem(pointerKey);
+            }
+          } catch (clearError) {
+            console.warn("room-outbox session pointer clear failed", clearError);
+          }
+        }
+        const trackedId = recordIdsByMessageId.get(clientMessageId);
+        if (trackedId) {
+          recordIdsToDelete.add(trackedId);
+          recordIdsByMessageId.delete(clientMessageId);
+        }
+        for (const id of recordIdsToDelete) {
+          await deleteRecord(id);
+        }
+      },
+    };
+  };
+
+  const releaseTabLock = (): void => {
+    if (activeSession) {
+      activeSession.releaseLock();
+      activeSession = null;
+    }
+  };
+
+  return {
+    open,
+    sweepOrphans,
+    releaseTabLock,
+  };
+}
+
+const defaultRuntime = createRoomOutboxRuntime();
+
+export function openRoomOutbox(scope: string): Promise<RoomOutbox> {
+  return defaultRuntime.open(scope);
+}

@@ -117,6 +117,8 @@ export type CommitRoomCardResult =
     };
 
 export interface PostBotRoomMessagePayload {
+  readonly clientMessageId: string;
+  readonly roomSendScope?: string;
   readonly content: string;
   readonly replyTarget?: RoomReplyTarget;
   readonly sendMode?: "steer" | "stop_and_send" | "queue";
@@ -1638,6 +1640,9 @@ export function normalizeRoomSummary(raw: unknown): BotRoomSummary {
     roomId,
     name: readOptionalTrimmedString(obj.name) ?? roomId,
     memberCount,
+    ...(typeof obj.roomSendScope === "string" && /^[a-f0-9]{64}$/.test(obj.roomSendScope)
+      ? { roomSendScope: obj.roomSendScope }
+      : {}),
     ...(typeof obj.turnSeq === "number" && Number.isSafeInteger(obj.turnSeq)
       ? { turnSeq: obj.turnSeq }
       : {}),
@@ -1714,6 +1719,8 @@ export async function postBotRoomMessage(
         credentials: "include",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          clientMessageId: payload.clientMessageId,
+          ...(payload.roomSendScope ? { roomSendScope: payload.roomSendScope } : {}),
           content: payload.content,
           ...(payload.replyTarget ? { replyTarget: payload.replyTarget } : {}),
           sendMode: payload.sendMode ?? "steer",
@@ -1739,6 +1746,9 @@ export async function postBotRoomMessage(
     const room = roomSource ? normalizeRoomSummary(roomSource) : null;
     const messageSource = readRecord(body?.message);
     const message = messageSource ? normalizeRoomMessageRow(messageSource, roomId) : null;
+    if (!message && body?.queued !== true) {
+      return { ok: false, error: "전송 결과를 확인하지 못했어요." };
+    }
     return { ok: true, room, message, queued: body?.queued === true };
   } catch {
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };

@@ -1,9 +1,210 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  createServer,
+  request as httpRequest,
+  type IncomingHttpHeaders,
+  type Server,
+} from "node:http";
+import { type AddressInfo, connect as netConnect, type Socket } from "node:net";
 import { join } from "node:path";
-import { expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { startE2eServer } from "./support/server";
+
+interface AckDropProxy {
+  readonly url: string;
+  armDropOnce(pathSuffix: string): void;
+  getDropped(): { readonly requestBody: string; readonly firstId: string | undefined };
+  stop(): Promise<void>;
+}
+
+async function startAckDropProxy(targetOrigin: string): Promise<AckDropProxy> {
+  const upstream = new URL(targetOrigin);
+  let armedSuffix: string | null = null;
+  let droppedRequestBody = "";
+  let droppedFirstId: string | undefined;
+  let proxyHost = "";
+  const sockets = new Set<Socket>();
+
+  const rewriteReqHeaders = (raw: IncomingHttpHeaders): IncomingHttpHeaders => {
+    const next: IncomingHttpHeaders = { ...raw, host: upstream.host };
+    if (typeof next.origin === "string" && proxyHost) {
+      next.origin = next.origin.replaceAll(proxyHost, upstream.host);
+    }
+    if (typeof next.referer === "string" && proxyHost) {
+      next.referer = next.referer.replaceAll(proxyHost, upstream.host);
+    }
+    return next;
+  };
+
+  const rewriteResHeaders = (raw: IncomingHttpHeaders): IncomingHttpHeaders => {
+    const next: IncomingHttpHeaders = { ...raw };
+    if (proxyHost) {
+      for (const key of ["location", "content-security-policy"]) {
+        const val = next[key];
+        if (typeof val === "string") {
+          next[key] = val.replaceAll(upstream.host, proxyHost);
+        }
+      }
+    }
+    return next;
+  };
+
+  const server: Server = createServer((clientReq, clientRes) => {
+    const reqUrl = clientReq.url ?? "/";
+    const shouldDrop =
+      armedSuffix !== null && clientReq.method === "POST" && reqUrl.endsWith(armedSuffix);
+    if (shouldDrop) {
+      armedSuffix = null;
+      const reqChunks: Buffer[] = [];
+      clientReq.on("data", (chunk: Buffer) => reqChunks.push(chunk));
+      clientReq.on("end", () => {
+        const bodyBuf = Buffer.concat(reqChunks);
+        droppedRequestBody = bodyBuf.toString("utf8");
+        const upReq = httpRequest(
+          {
+            hostname: upstream.hostname,
+            port: upstream.port,
+            method: clientReq.method,
+            path: reqUrl,
+            headers: rewriteReqHeaders(clientReq.headers),
+          },
+          (upRes) => {
+            const resChunks: Buffer[] = [];
+            upRes.on("data", (chunk: Buffer) => resChunks.push(chunk));
+            upRes.on("end", () => {
+              if (upRes.statusCode === 200) {
+                try {
+                  const parsed = JSON.parse(Buffer.concat(resChunks).toString("utf8")) as {
+                    queueItem?: { queueId?: string };
+                    message?: { messageId?: string };
+                  };
+                  droppedFirstId = parsed.queueItem?.queueId ?? parsed.message?.messageId;
+                } catch {
+                  droppedFirstId = undefined;
+                }
+              }
+              clientRes.writeHead(200, {
+                "content-type": "application/json",
+                "content-length": "256",
+                connection: "close",
+              });
+              clientRes.write("{", () => {
+                clientReq.socket.destroy();
+              });
+            });
+          },
+        );
+        upReq.on("error", () => clientReq.socket.destroy());
+        upReq.end(bodyBuf);
+      });
+      return;
+    }
+
+    const upReq = httpRequest(
+      {
+        hostname: upstream.hostname,
+        port: upstream.port,
+        method: clientReq.method,
+        path: reqUrl,
+        headers: rewriteReqHeaders(clientReq.headers),
+      },
+      (upRes) => {
+        clientRes.writeHead(upRes.statusCode ?? 502, rewriteResHeaders(upRes.headers));
+        upRes.pipe(clientRes);
+      },
+    );
+    upReq.on("error", () => {
+      if (!clientRes.headersSent) clientRes.writeHead(502);
+      clientRes.end();
+    });
+    clientReq.pipe(upReq);
+  });
+
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+
+  server.on("upgrade", (req, clientSocket, head) => {
+    const upSocket = netConnect(Number(upstream.port), upstream.hostname, () => {
+      sockets.add(upSocket);
+      upSocket.on("close", () => sockets.delete(upSocket));
+      const headers = rewriteReqHeaders(req.headers);
+      let raw = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`;
+      for (const [k, v] of Object.entries(headers)) {
+        if (v === undefined) continue;
+        if (Array.isArray(v)) {
+          for (const item of v) raw += `${k}: ${item}\r\n`;
+        } else {
+          raw += `${k}: ${v}\r\n`;
+        }
+      }
+      raw += "\r\n";
+      upSocket.write(raw);
+      if (head.length > 0) upSocket.write(head);
+      upSocket.pipe(clientSocket);
+      clientSocket.pipe(upSocket);
+    });
+    upSocket.on("error", () => clientSocket.destroy());
+    clientSocket.on("error", () => upSocket.destroy());
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const addr = server.address() as AddressInfo;
+  proxyHost = `127.0.0.1:${addr.port}`;
+  return {
+    url: `http://${proxyHost}`,
+    armDropOnce(pathSuffix: string) {
+      droppedRequestBody = "";
+      droppedFirstId = undefined;
+      armedSuffix = pathSuffix;
+    },
+    getDropped() {
+      return { requestBody: droppedRequestBody, firstId: droppedFirstId };
+    },
+    stop() {
+      return new Promise<void>((resolve) => {
+        for (const sock of sockets) sock.destroy();
+        sockets.clear();
+        server.closeAllConnections();
+        server.close(() => resolve());
+      });
+    },
+  };
+}
+
+async function countOutboxEntries(page: Page): Promise<number> {
+  return page.evaluate(
+    () =>
+      new Promise<number>((resolve, reject) => {
+        const req = indexedDB.open("room-outbox", 2);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains("entries")) {
+            db.createObjectStore("entries").createIndex("savedAt", "savedAt");
+          }
+        };
+        req.onerror = () => reject(req.error);
+        req.onsuccess = () => {
+          const db = req.result;
+          const tx = db.transaction("entries", "readonly");
+          const countReq = tx.objectStore("entries").count();
+          tx.oncomplete = () => {
+            db.close();
+            resolve(countReq.result);
+          };
+          tx.onerror = () => {
+            db.close();
+            reject(tx.error);
+          };
+        };
+      }),
+  );
+}
 
 for (const width of [390, 1440]) {
   for (const mode of [
@@ -16,6 +217,9 @@ for (const width of [390, 1440]) {
     "resume-race",
     "resume-archive",
     "estopped",
+    "signed-out",
+    "offline",
+    "cloned-tab",
   ]) {
     test(`room ${mode} at ${width}px delivers each owner request once`, async ({ page }, info) => {
       let marker = "";
@@ -89,213 +293,371 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           members,
         });
         await page.setViewportSize({ width, height: 900 });
-        await page.goto(server.launchUrl);
-        if (mode.startsWith("resume") || mode === "estopped") {
-          const state =
-            mode === "estopped" ? "ESTOPPED" : mode === "resume-budget" ? "HALTED_BUDGET" : "HALTED_LOOP";
-          const halted = await api(`${room}/halt`, { state });
-          expect(halted.state).toBe(state);
-          await page.goto(`${server.url}/bots?room=check-send`);
-          const input = page.getByTestId("room-composer-input");
-          const resume = page.getByRole("button", { name: "재개하고 보내기" });
-          const path = `/${room}/messages`;
-          const posts: unknown[] = [];
-          page.on("request", (req) => {
-            if (req.method() === "POST" && req.url().endsWith(path)) posts.push(req.postDataJSON());
-          });
-          await input.fill("보존할 초안");
-          await input.press("Enter");
-          await expect(input).toHaveValue("보존할 초안");
-          expect((await api(room)).messages).toEqual([]);
-          expect(existsSync(marker)).toBe(false);
-          expect(posts).toEqual([]);
-          if (mode === "estopped") {
-            await expect(resume).toHaveCount(0);
-            await expect(page.getByTestId("room-composer-submit-btn")).toBeDisabled();
+        if (mode === "cloned-tab") {
+          const proxy = await startAckDropProxy(server.url);
+          try {
+            await page.goto(server.launchUrl.replace(server.url, proxy.url));
+            await page.goto(`${proxy.url}/bots?room=check-send`);
+            const input = page.getByTestId("room-composer-input");
+            await expect(input).toBeEnabled();
+            await input.fill("첫 번째 탭");
+            proxy.armDropOnce(`/${room}/messages`);
+            await input.press("Enter");
+            const retry = page.getByRole("button", { name: "같은 요청 다시 보내기" });
+            await expect(retry).toBeEnabled();
+            const dropped = proxy.getDropped();
+            expect(dropped.requestBody).not.toBe("");
+            expect(dropped.firstId).toBeTruthy();
+            await expect.poll(() => existsSync(marker)).toBe(true);
+            writeFileSync(`${marker}.release`, "ok");
+            await expect.poll(async () => (await api(room)).state).toBe("COMPLETED");
+            const popup = page.waitForEvent("popup");
+            await page.evaluate(() => {
+              window.open(location.href, "_blank");
+            });
+            const other = await popup;
+            const otherInput = other.getByTestId("room-composer-input");
+            await expect(otherInput).toBeEnabled();
+            await expect(otherInput).toHaveValue("");
+            await expect(other.getByRole("button", { name: "같은 요청 다시 보내기" })).toHaveCount(
+              0,
+            );
+            await otherInput.fill("두 번째 탭");
+            await otherInput.press("Enter");
+            await expect.poll(() => readFileSync(marker, "utf8")).toBe("AB");
+            await expect.poll(async () => (await api(room)).state).toBe("COMPLETED");
+            await expect(otherInput).toHaveValue("");
+            await other.close();
+            await page.reload();
+            await expect(input).toHaveValue("첫 번째 탭");
+            await expect(retry).toBeEnabled();
+            const retried = page.waitForResponse(
+              (res) => res.request().method() === "POST" && res.url().endsWith(`/${room}/messages`),
+            );
+            await retry.click();
+            const retryRes = await retried;
+            expect(retryRes.request().postData()).toBe(dropped.requestBody);
+            expect(retryRes.status()).toBe(200);
+            const retryAck = await retryRes.json();
+            expect(retryAck.duplicate).toBe(true);
+            expect(retryAck.queueItem?.queueId ?? retryAck.message?.messageId).toBe(
+              dropped.firstId,
+            );
+            expect(readFileSync(marker, "utf8")).toBe("AB");
+            await expect.poll(() => countOutboxEntries(page)).toBe(0);
+            return;
+          } finally {
+            await proxy.stop();
+          }
+        }
+        const useAckProxy = mode === "steer" || mode === "queue" || mode === "stop_and_send";
+        const ackProxy = useAckProxy ? await startAckDropProxy(server.url) : null;
+        const appOrigin = ackProxy ? ackProxy.url : server.url;
+        try {
+          await page.goto(server.launchUrl.replace(server.url, appOrigin));
+          if (mode === "signed-out" || mode === "offline") {
+            await page.goto(`${appOrigin}/bots?room=check-send`);
+            const input = page.getByTestId("room-composer-input");
+            await expect(input).toBeEnabled();
+            await input.fill("별도 전송");
+            const matches = (url: string) => url.endsWith(`/${room}/messages`);
+            if (mode === "signed-out") {
+              await page.context().clearCookies();
+              const denied = page.waitForResponse(
+                (r) => matches(r.url()) && r.request().method() === "POST",
+              );
+              await input.press("Enter");
+              expect([401, 403]).toContain((await denied).status());
+              expect((await api(room)).messages).toEqual([]);
+              expect(existsSync(marker)).toBe(false);
+              await expect.poll(() => countOutboxEntries(page)).toBe(0);
+              return;
+            }
+            const requests: string[] = [];
+            page.on("request", (req) => {
+              if (matches(req.url()) && req.method() === "POST")
+                requests.push(req.postData() ?? "");
+            });
+            await page.context().setOffline(true);
+            await input.press("Enter");
+            const retry = page.getByRole("button", { name: "같은 요청 다시 보내기" });
+            await expect(retry).toBeEnabled();
+            expect(existsSync(marker)).toBe(false);
+            await page.context().setOffline(false);
+            await page.reload();
+            await expect(retry).toBeEnabled();
+            await retry.click();
+            await expect.poll(() => existsSync(marker)).toBe(true);
+            expect(requests[1]).toBe(requests[0]);
+            writeFileSync(`${marker}.release`, "ok");
+            await expect.poll(async () => (await api(room)).state).toBe("COMPLETED");
+            await expect(input).toHaveValue("");
+            await expect.poll(() => countOutboxEntries(page)).toBe(0);
+            await input.fill("별도 전송");
+            await input.press("Enter");
+            await expect.poll(() => readFileSync(marker, "utf8")).toBe("AB");
+            expect(JSON.parse(requests[2] ?? "").clientMessageId).not.toEqual(
+              JSON.parse(requests[0] ?? "").clientMessageId,
+            );
+            expect(
+              (await api(room)).messages.filter(
+                (m: { senderRole: string }) => m.senderRole === "user",
+              ),
+            ).toHaveLength(2);
+            await expect.poll(() => countOutboxEntries(page)).toBe(0);
             return;
           }
+          if (mode.startsWith("resume") || mode === "estopped") {
+            const state =
+              mode === "estopped"
+                ? "ESTOPPED"
+                : mode === "resume-budget"
+                  ? "HALTED_BUDGET"
+                  : "HALTED_LOOP";
+            const halted = await api(`${room}/halt`, { state });
+            expect(halted.state).toBe(state);
+            await page.goto(`${server.url}/bots?room=check-send`);
+            const input = page.getByTestId("room-composer-input");
+            const resume = page.getByRole("button", { name: "재개하고 보내기" });
+            const path = `/${room}/messages`;
+            const posts: unknown[] = [];
+            page.on("request", (req) => {
+              if (req.method() === "POST" && req.url().endsWith(path))
+                posts.push(req.postDataJSON());
+            });
+            await input.fill("보존할 초안");
+            await input.press("Enter");
+            await expect(input).toHaveValue("보존할 초안");
+            expect((await api(room)).messages).toEqual([]);
+            expect(existsSync(marker)).toBe(false);
+            expect(posts).toEqual([]);
+            if (mode === "estopped") {
+              await expect(resume).toHaveCount(0);
+              await expect(page.getByTestId("room-composer-submit-btn")).toBeDisabled();
+              return;
+            }
+            await page.getByTestId("room-reply-target-pill").click();
+            await page.getByTestId("room-reply-option-bot-beta-bot").click();
+            await page.getByTestId("room-file-input").setInputFiles({
+              name: "resume.txt",
+              mimeType: "text/plain",
+              buffer: Buffer.from("resume bytes"),
+            });
+            await expect(page.getByText("resume.txt", { exact: true })).toBeVisible();
+            const race = mode === "resume-race";
+            const archive = mode === "resume-archive";
+            if (race || archive) {
+              await page.route(`**${path}`, async (route) => {
+                if (route.request().method() === "POST" && archive) {
+                  await api(`${room}/archive`, { turnSeq: halted.turnSeq });
+                } else if (route.request().method() === "POST") {
+                  await api(`${room}/messages`, {
+                    content: "다른 기기",
+                    resume: true,
+                    turnSeq: halted.turnSeq,
+                    replyTarget: { mode: "bot", botId: members[0] },
+                  });
+                  await expect.poll(() => existsSync(marker)).toBe(true);
+                }
+                await route.continue();
+              });
+            }
+            await resume.scrollIntoViewIfNeeded();
+            const bounds = await resume.boundingBox();
+            expect(bounds?.x).toBeGreaterThanOrEqual(0);
+            expect((bounds?.x ?? 0) + (bounds?.width ?? 0)).toBeLessThanOrEqual(width);
+            await page.screenshot({ path: info.outputPath("resume.png") });
+            const pending = page.waitForResponse(
+              (r) => r.request().method() === "POST" && r.url().endsWith(path),
+            );
+            await resume.click();
+            const response = await pending;
+            expect(response.status()).toBe(race || archive ? 409 : 200);
+            expect(posts).toMatchObject([
+              {
+                content: "보존할 초안",
+                resume: true,
+                turnSeq: halted.turnSeq,
+                replyTarget: { mode: "bot", botId: members[1] },
+                attachments: [{ name: "resume.txt" }],
+              },
+            ]);
+            if (archive) {
+              await expect(resume).toHaveCount(0);
+              const saved = await api(room);
+              expect([saved.state, saved.messages, existsSync(marker)]).toEqual([
+                "ARCHIVED",
+                [],
+                false,
+              ]);
+              await expect.poll(() => countOutboxEntries(page)).toBe(0);
+              await page.reload();
+              await expect(page.getByTestId("bot-workspace")).toBeVisible();
+              await expect(resume).toHaveCount(0);
+              expect(posts).toHaveLength(1);
+              return;
+            }
+            if (race) {
+              expect((await response.json()).error.code).toBe("turn_seq_conflict");
+              await expect(page.getByText("resume.txt", { exact: true })).toBeVisible();
+              await expect.poll(() => countOutboxEntries(page)).toBe(0);
+            }
+            writeFileSync(`${marker}.release`, "ok");
+            await expect.poll(async () => (await api(room)).state).toBe("COMPLETED");
+            await expect(page.getByTestId("room-thread-view")).toContainText("ALPHA_DONE");
+            await expect(input).toHaveValue(race ? "보존할 초안" : "");
+            expect((await api(room)).messages).toMatchObject([
+              { content: race ? "다른 기기" : "보존할 초안\n\n[첨부: resume.txt]" },
+              { senderBotId: race ? members[0] : members[1] },
+            ]);
+            expect(posts).toHaveLength(1);
+            expect(readFileSync(marker, "utf8")).toBe("A");
+            return;
+          }
+          await api(`${room}/messages`, {
+            content: "첫 번째 요청",
+            replyTarget: { mode: "bot", botId: members[0] },
+          });
+          await expect.poll(() => existsSync(marker)).toBe(true);
+          await page.goto(`${appOrigin}/bots?room=check-send`);
+          const initial = await api(room);
+          const firstPid = readFileSync(`${marker}.pid`, "utf8");
+          expect(spawnSync("ps", ["-p", firstPid, "-o", "pid="]).status).toBe(0);
+          const assertCancelled = async () => {
+            await expect.poll(() => spawnSync("ps", ["-p", firstPid, "-o", "pid="]).status).toBe(1);
+            expect(existsSync(`${marker}.finished`)).toBe(false);
+          };
+          if (mode === "stop") {
+            const stopping = page.waitForResponse(
+              (r) => r.request().method() === "POST" && r.url().endsWith(`/${room}/stop`),
+            );
+            await page.getByTestId("room-composer-stop-btn").click();
+            const stopped = await stopping;
+            expect(stopped.status()).toBe(200);
+            expect(stopped.request().postDataJSON().turnSeq).toBe(initial.turnSeq);
+            await assertCancelled();
+            const current = await api(room);
+            expect([
+              current.state,
+              current.haltReason,
+              current.messages,
+              readFileSync(marker, "utf8"),
+            ]).toEqual(["HALTED_LOOP", "manual_halt", initial.messages, "A"]);
+            await expect(
+              page.getByTestId("room-fsm-states").locator('[data-active="true"]'),
+            ).toHaveText("직접 멈춤");
+            await expect(page.getByTestId("room-composer-stop-btn")).toHaveCount(0);
+            await expect(page.getByTestId("room-thread-view")).not.toContainText("ALPHA_DONE");
+            const cards = page.getByTestId("room-owner-cards");
+            await expect(cards).toContainText("직접 멈춤");
+            await expect(cards).not.toContainText(/반복 중단|manual_halt/);
+            await cards.scrollIntoViewIfNeeded();
+            await page.screenshot({ path: info.outputPath("stopped.png") });
+            return;
+          }
+          const input = page.getByTestId("room-composer-input");
           await page.getByTestId("room-reply-target-pill").click();
           await page.getByTestId("room-reply-option-bot-beta-bot").click();
+          await input.fill("두 번째 요청");
           await page.getByTestId("room-file-input").setInputFiles({
-            name: "resume.txt",
+            name: "second.txt",
             mimeType: "text/plain",
-            buffer: Buffer.from("resume bytes"),
+            buffer: Buffer.from("second bytes"),
           });
-          await expect(page.getByText("resume.txt", { exact: true })).toBeVisible();
-          const race = mode === "resume-race";
-          const archive = mode === "resume-archive";
-          if (race || archive) {
-            await page.route(`**${path}`, async (route) => {
-              if (route.request().method() === "POST" && archive) {
-                await api(`${room}/archive`, { turnSeq: halted.turnSeq });
-              } else if (route.request().method() === "POST") {
-                await api(`${room}/messages`, {
-                  content: "다른 기기",
-                  resume: true,
-                  turnSeq: halted.turnSeq,
-                  replyTarget: { mode: "bot", botId: members[0] },
-                });
-                await expect.poll(() => existsSync(marker)).toBe(true);
-              }
-              await route.continue();
-            });
-          }
-          await resume.scrollIntoViewIfNeeded();
-          const bounds = await resume.boundingBox();
-          expect(bounds?.x).toBeGreaterThanOrEqual(0);
-          expect((bounds?.x ?? 0) + (bounds?.width ?? 0)).toBeLessThanOrEqual(width);
-          await page.screenshot({ path: info.outputPath("resume.png") });
-          const pending = page.waitForResponse(
-            (r) => r.request().method() === "POST" && r.url().endsWith(path),
-          );
-          await resume.click();
-          const response = await pending;
-          expect(response.status()).toBe(race || archive ? 409 : 200);
-          expect(posts).toMatchObject([
-            {
-              content: "보존할 초안",
-              resume: true,
-              turnSeq: halted.turnSeq,
-              replyTarget: { mode: "bot", botId: members[1] },
-              attachments: [{ name: "resume.txt" }],
-            },
-          ]);
-          if (archive) {
-            await expect(resume).toHaveCount(0);
-            const saved = await api(room);
-            expect([saved.state, saved.messages, existsSync(marker)]).toEqual(["ARCHIVED", [], false]);
+          await expect(page.getByText("second.txt", { exact: true })).toBeVisible();
+          const replace = page.getByRole("button", { name: "답변 중단 후 보내기" });
+          await expect(replace).toBeEnabled();
+          await replace.scrollIntoViewIfNeeded();
+          const rect = await replace.boundingBox();
+          expect(rect?.x).toBeGreaterThanOrEqual(0);
+          expect((rect?.x ?? 0) + (rect?.width ?? 0)).toBeLessThanOrEqual(width);
+          await page.screenshot({ path: info.outputPath("choices.png") });
+          ackProxy?.armDropOnce(`/${room}/messages`);
+          if (mode === "steer") await input.press("Enter");
+          else if (mode === "queue")
+            await page.getByRole("button", { name: "대기열에 추가" }).click();
+          else await replace.click();
+          const retry = page.getByRole("button", { name: "같은 요청 다시 보내기" });
+          await expect(retry).toBeEnabled();
+          await expect(input).toHaveValue("두 번째 요청");
+          await expect(input).toBeDisabled();
+          const dropped = ackProxy?.getDropped();
+          expect(dropped?.firstId).toBeTruthy();
+          expect(JSON.parse(dropped?.requestBody ?? "").roomSendScope).toBe(initial.roomSendScope);
+          if (width === 390) {
             await page.reload();
-            await expect(page.getByTestId("bot-workspace")).toBeVisible();
-            await expect(resume).toHaveCount(0);
-            expect(posts).toHaveLength(1);
-            return;
+            await expect(retry).toBeEnabled();
+            await expect(input).toHaveValue("두 번째 요청");
+            await expect(page.getByText("second.txt", { exact: true })).toBeVisible();
           }
-          if (race) {
-            expect((await response.json()).error.code).toBe("turn_seq_conflict");
-            await expect(page.getByText("resume.txt", { exact: true })).toBeVisible();
-          }
-          writeFileSync(`${marker}.release`, "ok");
-          await expect.poll(async () => (await api(room)).state).toBe("COMPLETED");
-          await expect(page.getByTestId("room-thread-view")).toContainText("ALPHA_DONE");
-          await expect(input).toHaveValue(race ? "보존할 초안" : "");
-          expect((await api(room)).messages).toMatchObject([
-            { content: race ? "다른 기기" : "보존할 초안\n\n[첨부: resume.txt]" },
-            { senderBotId: race ? members[0] : members[1] },
-          ]);
-          expect(posts).toHaveLength(1);
-          expect(readFileSync(marker, "utf8")).toBe("A");
-          return;
-        }
-        await api(`${room}/messages`, {
-          content: "첫 번째 요청",
-          replyTarget: { mode: "bot", botId: members[0] },
-        });
-        await expect.poll(() => existsSync(marker)).toBe(true);
-        await page.goto(`${server.url}/bots?room=check-send`);
-        const initial = await api(room);
-        const firstPid = readFileSync(`${marker}.pid`, "utf8");
-        expect(spawnSync("ps", ["-p", firstPid, "-o", "pid="]).status).toBe(0);
-        const assertCancelled = async () => {
-          await expect.poll(() => spawnSync("ps", ["-p", firstPid, "-o", "pid="]).status).toBe(1);
-          expect(existsSync(`${marker}.finished`)).toBe(false);
-        };
-        if (mode === "stop") {
-          const stopping = page.waitForResponse(
-            (r) => r.request().method() === "POST" && r.url().endsWith(`/${room}/stop`),
+          await retry.scrollIntoViewIfNeeded();
+          await page.screenshot({ path: info.outputPath("retry.png") });
+          const pending = page.waitForResponse(
+            (r) => r.request().method() === "POST" && r.url().endsWith(`/${room}/messages`),
           );
-          await page.getByTestId("room-composer-stop-btn").click();
-          const stopped = await stopping;
-          expect(stopped.status()).toBe(200);
-          expect(stopped.request().postDataJSON().turnSeq).toBe(initial.turnSeq);
-          await assertCancelled();
-          const current = await api(room);
-          expect([
-            current.state,
-            current.haltReason,
-            current.messages,
-            readFileSync(marker, "utf8"),
-          ]).toEqual(["HALTED_LOOP", "manual_halt", initial.messages, "A"]);
-          await expect(
-            page.getByTestId("room-fsm-states").locator('[data-active="true"]'),
-          ).toHaveText("직접 멈춤");
-          await expect(page.getByTestId("room-composer-stop-btn")).toHaveCount(0);
-          await expect(page.getByTestId("room-thread-view")).not.toContainText("ALPHA_DONE");
-          const cards = page.getByTestId("room-owner-cards");
-          await expect(cards).toContainText("직접 멈춤");
-          await expect(cards).not.toContainText(/반복 중단|manual_halt/);
-          await cards.scrollIntoViewIfNeeded();
-          await page.screenshot({ path: info.outputPath("stopped.png") });
-          return;
-        }
-        const input = page.getByTestId("room-composer-input");
-        await page.getByTestId("room-reply-target-pill").click();
-        await page.getByTestId("room-reply-option-bot-beta-bot").click();
-        await input.fill("두 번째 요청");
-        await page.getByTestId("room-file-input").setInputFiles({
-          name: "second.txt",
-          mimeType: "text/plain",
-          buffer: Buffer.from("second bytes"),
-        });
-        await expect(page.getByText("second.txt", { exact: true })).toBeVisible();
-        const replace = page.getByRole("button", { name: "답변 중단 후 보내기" });
-        await expect(replace).toBeEnabled();
-        await replace.scrollIntoViewIfNeeded();
-        const rect = await replace.boundingBox();
-        expect(rect?.x).toBeGreaterThanOrEqual(0);
-        expect((rect?.x ?? 0) + (rect?.width ?? 0)).toBeLessThanOrEqual(width);
-        await page.screenshot({ path: info.outputPath("choices.png") });
-        const pending = page.waitForResponse(
-          (r) => r.request().method() === "POST" && r.url().endsWith(`/${room}/messages`),
-        );
-        if (mode === "steer") await input.press("Enter");
-        else if (mode === "queue")
-          await page.getByRole("button", { name: "대기열에 추가" }).click();
-        else await replace.click();
-        const response = await pending;
-        expect(response.status(), await response.text()).toBe(200);
-        expect(response.request().postDataJSON().sendMode).toBe(mode);
-        const ack = await response.json();
-        expect(ack.queued).toBe(mode === "queue");
-        expect(ack.steered).toBe(mode === "steer");
-        if (mode === "stop_and_send") {
-          expect(ack.activeChainId).not.toBe(initial.activeChainId);
-          await expect(page.getByText("이전 답변을 중단하고 새 요청을 보냈어요.")).toBeVisible();
-          await assertCancelled();
-        } else {
-          expect(ack.activeChainId).toBe(initial.activeChainId);
-          if (mode === "queue") {
-            await expect(page.getByText("대기열에 추가했어요.")).toBeVisible();
-            const queued = await api(room);
-            expect([queued.queuedCount, queued.messages]).toEqual([1, initial.messages]);
+          await retry.click();
+          const response = await pending;
+          expect(response.request().postData()).toBe(dropped?.requestBody);
+          expect(response.request().postDataJSON().clientMessageId).toBeTruthy();
+          expect(response.status(), await response.text()).toBe(200);
+          expect(response.request().postDataJSON().sendMode).toBe(mode);
+          const ack = await response.json();
+          expect(ack.duplicate).toBe(true);
+          expect(ack.queueItem?.queueId ?? ack.message?.messageId).toBe(dropped?.firstId);
+          expect(ack.queued).toBe(mode === "queue");
+          expect(ack.steered).toBe(mode === "steer");
+          if (mode === "stop_and_send") {
+            expect(ack.activeChainId).not.toBe(initial.activeChainId);
+            await expect(page.getByText("이전 답변을 중단하고 새 요청을 보냈어요.")).toBeVisible();
+            await assertCancelled();
+          } else {
+            expect(ack.activeChainId).toBe(initial.activeChainId);
+            if (mode === "queue") {
+              await expect(page.getByText("대기열에 추가했어요.")).toBeVisible();
+              const queued = await api(room);
+              expect([queued.queuedCount, queued.messages]).toEqual([1, initial.messages]);
+            }
+            expect(readFileSync(marker, "utf8")).toBe("A");
+            writeFileSync(`${marker}.release`, "ok");
           }
-          expect(readFileSync(marker, "utf8")).toBe("A");
-          writeFileSync(`${marker}.release`, "ok");
+          const expected = mode === "stop_and_send" ? ["beta-bot"] : members;
+          await expect
+            .poll(async () => {
+              const current = await api(room);
+              return [
+                current.state,
+                current.messages
+                  .map((m: { senderBotId: string | null }) => m.senderBotId)
+                  .filter(Boolean),
+              ];
+            })
+            .toEqual(["COMPLETED", expected]);
+          const messages = (await api(room)).messages as { content: string; senderRole: string }[];
+          expect(messages.filter((m) => m.senderRole === "user").map((m) => m.content)).toEqual([
+            "첫 번째 요청",
+            "두 번째 요청\n\n[첨부: second.txt]",
+          ]);
+          expect(readFileSync(marker, "utf8")).toBe("AB");
+          const uploads = readdirSync(server.home, { recursive: true, withFileTypes: true }).filter(
+            (entry) => entry.isFile() && entry.parentPath.includes("chat-attachments"),
+          );
+          expect(uploads).toHaveLength(1);
+          const uploaded = uploads[0];
+          if (!uploaded) throw new Error("expected uploaded attachment");
+          expect(readFileSync(join(uploaded.parentPath, uploaded.name), "utf8")).toBe(
+            "second bytes",
+          );
+          expect(existsSync(`${marker}.finished`)).toBe(mode !== "stop_and_send");
+          if (mode === "queue") expect(existsSync(`${marker}.early`)).toBe(false);
+          const view = page.getByTestId("room-thread-view");
+          await expect(view).toContainText("BETA_DONE");
+          if (mode === "stop_and_send") await expect(view).not.toContainText("ALPHA_DONE");
+          else await expect(view).toContainText("ALPHA_DONE");
+          await expect.poll(() => countOutboxEntries(page)).toBe(0);
+          await page.screenshot({ path: info.outputPath("completed.png") });
+        } finally {
+          await ackProxy?.stop();
         }
-        const expected = mode === "stop_and_send" ? ["beta-bot"] : members;
-        await expect
-          .poll(async () => {
-            const current = await api(room);
-            return [
-              current.state,
-              current.messages
-                .map((m: { senderBotId: string | null }) => m.senderBotId)
-                .filter(Boolean),
-            ];
-          })
-          .toEqual(["COMPLETED", expected]);
-        const messages = (await api(room)).messages as { content: string; senderRole: string }[];
-        expect(messages.filter((m) => m.senderRole === "user").map((m) => m.content)).toEqual([
-          "첫 번째 요청",
-          "두 번째 요청\n\n[첨부: second.txt]",
-        ]);
-        expect(readFileSync(marker, "utf8")).toBe("AB");
-        expect(existsSync(`${marker}.finished`)).toBe(mode !== "stop_and_send");
-        if (mode === "queue") expect(existsSync(`${marker}.early`)).toBe(false);
-        const view = page.getByTestId("room-thread-view");
-        await expect(view).toContainText("BETA_DONE");
-        if (mode === "stop_and_send") await expect(view).not.toContainText("ALPHA_DONE");
-        else await expect(view).toContainText("ALPHA_DONE");
-        await page.screenshot({ path: info.outputPath("completed.png") });
       } finally {
         await server.stop();
       }

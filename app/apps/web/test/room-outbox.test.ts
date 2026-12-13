@@ -1,0 +1,615 @@
+import { webcrypto } from "node:crypto";
+import { describe, expect, it } from "vitest";
+import type { PostBotRoomMessagePayload } from "@/components/bots/bots-api";
+import {
+  createRoomOutboxRuntime,
+  OutboxUnavailableError,
+  type RoomOutboxLocksLike,
+  type RoomOutboxStorageLike,
+  type RoomOutboxWindowNameLike,
+  roomRequestId,
+} from "@/components/bots/room-outbox";
+
+const SCOPE_A = "a".repeat(64);
+const SCOPE_B = "b".repeat(64);
+const TEST_CRYPTO = webcrypto as unknown as Crypto;
+
+interface MemoryStorage extends RoomOutboxStorageLike {
+  readonly data: Map<string, string>;
+  clone(): MemoryStorage;
+  clearAll(): void;
+}
+
+function createMemoryStorage(initial?: Iterable<[string, string]>): MemoryStorage {
+  const data = new Map<string, string>(initial);
+  return {
+    data,
+    get length() {
+      return data.size;
+    },
+    key(index: number) {
+      return Array.from(data.keys())[index] ?? null;
+    },
+    getItem(key: string) {
+      return data.get(key) ?? null;
+    },
+    setItem(key: string, value: string) {
+      data.set(key, value);
+    },
+    removeItem(key: string) {
+      data.delete(key);
+    },
+    clone() {
+      return createMemoryStorage(data.entries());
+    },
+    clearAll() {
+      data.clear();
+    },
+  };
+}
+
+function createWindowName(initial = ""): RoomOutboxWindowNameLike {
+  let current = initial;
+  return {
+    get: () => current,
+    set: (next: string) => {
+      current = next;
+    },
+  };
+}
+
+function createMemoryLocks(): RoomOutboxLocksLike & { readonly held: Set<string> } {
+  const held = new Set<string>();
+  return {
+    held,
+    async request(name, _options, callback) {
+      if (held.has(name)) {
+        await callback(null);
+        return;
+      }
+      held.add(name);
+      try {
+        await callback({ name });
+      } finally {
+        held.delete(name);
+      }
+    },
+    async query() {
+      return {
+        held: Array.from(held, (name) => ({ name })),
+      };
+    },
+  };
+}
+
+interface FakeIdbHarness {
+  readonly idb: IDBFactory;
+  readonly stores: Map<string, Map<string, unknown>>;
+  seedVersion(version: number): void;
+}
+
+function createFakeIdb(): FakeIdbHarness {
+  let dbVersion = 0;
+  const stores = new Map<string, Map<string, unknown>>();
+
+  const makeStoreObject = (storeName: string): IDBObjectStore => {
+    const entries = stores.get(storeName);
+    if (!entries) throw new Error(`Missing object store ${storeName}`);
+
+    const makeReq = <T>(result: T): IDBRequest<T> => {
+      const req: Record<string, unknown> = { result, error: null, onsuccess: null, onerror: null };
+      queueMicrotask(() => {
+        if (typeof req.onsuccess === "function") {
+          (req.onsuccess as (ev: Event) => void)(new Event("success"));
+        }
+      });
+      return req as unknown as IDBRequest<T>;
+    };
+
+    const storeObj = {
+      createIndex: () => ({}),
+      put: (value: unknown, key: IDBValidKey) => {
+        entries.set(String(key), value);
+        return makeReq(key);
+      },
+      get: (key: IDBValidKey) => {
+        return makeReq(entries.get(String(key)));
+      },
+      delete: (key: IDBValidKey) => {
+        entries.delete(String(key));
+        return makeReq(undefined);
+      },
+      openCursor: () => {
+        const snapshot = Array.from(entries.entries());
+        let index = 0;
+        const req: Record<string, unknown> = {
+          result: null,
+          error: null,
+          onsuccess: null,
+          onerror: null,
+        };
+        const advance = () => {
+          queueMicrotask(() => {
+            if (index >= snapshot.length) {
+              req.result = null;
+              if (typeof req.onsuccess === "function") {
+                (req.onsuccess as (ev: Event) => void)(new Event("success"));
+              }
+              return;
+            }
+            const pair = snapshot[index];
+            if (!pair) {
+              req.result = null;
+              if (typeof req.onsuccess === "function") {
+                (req.onsuccess as (ev: Event) => void)(new Event("success"));
+              }
+              return;
+            }
+            const [primaryKey, value] = pair;
+            index += 1;
+            req.result = {
+              primaryKey,
+              value,
+              delete: () => {
+                entries.delete(primaryKey);
+              },
+              continue: () => {
+                advance();
+              },
+            };
+            if (typeof req.onsuccess === "function") {
+              (req.onsuccess as (ev: Event) => void)(new Event("success"));
+            }
+          });
+        };
+        advance();
+        return req as unknown as IDBRequest<IDBCursorWithValue | null>;
+      },
+    };
+    return storeObj as unknown as IDBObjectStore;
+  };
+
+  const makeDb = (): IDBDatabase => {
+    const db = {
+      objectStoreNames: {
+        contains: (name: string) => stores.has(name),
+      },
+      createObjectStore: (name: string) => {
+        if (!stores.has(name)) stores.set(name, new Map());
+        return makeStoreObject(name);
+      },
+      deleteObjectStore: (name: string) => {
+        stores.delete(name);
+      },
+      transaction: (storeName: string) => {
+        const tx: Record<string, unknown> = {
+          error: null,
+          oncomplete: null,
+          onabort: null,
+          onerror: null,
+          objectStore: () => makeStoreObject(storeName),
+        };
+        setTimeout(() => {
+          if (typeof tx.oncomplete === "function") {
+            (tx.oncomplete as (ev: Event) => void)(new Event("complete"));
+          }
+        }, 0);
+        return tx as unknown as IDBTransaction;
+      },
+      close: () => {},
+    };
+    return db as unknown as IDBDatabase;
+  };
+
+  const idb = {
+    open: (_name: string, version?: number) => {
+      const targetVersion = version ?? 1;
+      const req: Record<string, unknown> = {
+        result: null,
+        error: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+        onblocked: null,
+      };
+      queueMicrotask(() => {
+        const db = makeDb();
+        req.result = db;
+        if (dbVersion < targetVersion) {
+          dbVersion = targetVersion;
+          if (typeof req.onupgradeneeded === "function") {
+            (req.onupgradeneeded as (ev: Event) => void)(new Event("upgradeneeded"));
+          }
+        }
+        if (typeof req.onsuccess === "function") {
+          (req.onsuccess as (ev: Event) => void)(new Event("success"));
+        }
+      });
+      return req as unknown as IDBOpenDBRequest;
+    },
+  } as unknown as IDBFactory;
+
+  return {
+    idb,
+    stores,
+    seedVersion: (version: number) => {
+      dbVersion = version;
+    },
+  };
+}
+
+function samplePayload(
+  scope: string,
+  content: string,
+  overrides: Partial<PostBotRoomMessagePayload> = {},
+): PostBotRoomMessagePayload {
+  return {
+    clientMessageId: roomRequestId(),
+    roomSendScope: scope,
+    content,
+    sendMode: "queue",
+    turnSeq: 7,
+    replyTarget: { mode: "bot", botId: "bot-architect" },
+    attachments: [
+      {
+        type: "file",
+        name: "secret-doc.txt",
+        path: "secret-doc.txt",
+        mediaType: "text/plain",
+        source: { type: "base64", data: "c2VjcmV0LWJ5dGVz" },
+      },
+    ],
+    ...overrides,
+  };
+}
+
+describe("room-outbox redesigned per-tab secret, cloned-tab isolation, and zero-orphan invariants", () => {
+  it("separates per-tab secret from ciphertext storage so IndexedDB + scope cannot derive decryption key", async () => {
+    const fakeIdb = createFakeIdb();
+    const locks = createMemoryLocks();
+    const storage = createMemoryStorage();
+    const windowName = createWindowName();
+
+    const runtime = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: storage,
+      locks,
+      windowName,
+    });
+
+    const box = await runtime.open(SCOPE_A);
+    const payload = samplePayload(SCOPE_A, "민감한 본문 내용");
+    await box.save(payload);
+
+    const entries = fakeIdb.stores.get("entries");
+    expect(entries?.size).toBe(1);
+    const firstEntry = Array.from(entries?.entries() ?? [])[0];
+    if (!firstEntry) throw new Error("expected stored outbox entry");
+    const [recordId, rawRecord] = firstEntry;
+    expect(recordId).toMatch(/^[a-f0-9]{32}$/);
+    expect(recordId).not.toBe(payload.clientMessageId);
+
+    const record = rawRecord as {
+      v: number;
+      tabId: string;
+      iv: Uint8Array;
+      cipher: ArrayBuffer;
+      savedAt: number;
+    };
+    const serializedMeta = JSON.stringify({
+      recordId,
+      tabId: record.tabId,
+      savedAt: record.savedAt,
+    });
+    expect(serializedMeta).not.toContain(payload.clientMessageId);
+    expect(serializedMeta).not.toContain(SCOPE_A);
+    expect(serializedMeta).not.toContain("민감한 본문 내용");
+    expect(serializedMeta).not.toContain("secret-doc.txt");
+
+    const cipherTextStr = Buffer.from(record.cipher).toString("utf8");
+    expect(cipherTextStr).not.toContain("민감한 본문 내용");
+    expect(cipherTextStr).not.toContain(payload.clientMessageId);
+
+    const guessedBits = await TEST_CRYPTO.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(`room-request-v1:${recordId}:${SCOPE_A}`),
+    );
+    const guessedKey = await TEST_CRYPTO.subtle.importKey("raw", guessedBits, "AES-GCM", false, [
+      "decrypt",
+    ]);
+    const guessedIv = new Uint8Array(new ArrayBuffer(record.iv.byteLength));
+    guessedIv.set(record.iv);
+    await expect(
+      TEST_CRYPTO.subtle.decrypt({ name: "AES-GCM", iv: guessedIv }, guessedKey, record.cipher),
+    ).rejects.toThrow();
+
+    runtime.releaseTabLock();
+
+    const reloaded = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: storage,
+      locks,
+      windowName,
+    });
+    const restoredBox = await reloaded.open(SCOPE_A);
+    expect(restoredBox.clonedFromParent).toBe(false);
+    const restored = await restoredBox.read();
+    expect(restored).toEqual({
+      payload,
+      recoveryLost: false,
+      clonedFromParent: false,
+    });
+
+    await restoredBox.clear(payload.clientMessageId);
+    expect(entries?.size).toBe(0);
+    reloaded.releaseTabLock();
+  });
+
+  it("isolates a tab cloned AFTER failure without leaking or deleting the parent tab pending retry", async () => {
+    const fakeIdb = createFakeIdb();
+    const locks = createMemoryLocks();
+    const storageA = createMemoryStorage();
+    const windowNameA = createWindowName();
+
+    const tabA = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: storageA,
+      locks,
+      windowName: windowNameA,
+    });
+    const boxA = await tabA.open(SCOPE_A);
+    const payloadA = samplePayload(SCOPE_A, "탭 A 보류 요청");
+    await boxA.save(payloadA);
+    expect(fakeIdb.stores.get("entries")?.size).toBe(1);
+
+    const storageB = storageA.clone();
+    const windowNameB = createWindowName("");
+    const tabB = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: storageB,
+      locks,
+      windowName: windowNameB,
+    });
+    const boxB = await tabB.open(SCOPE_A);
+    expect(boxB.clonedFromParent).toBe(true);
+
+    const readB = await boxB.read();
+    expect(readB).toEqual({
+      payload: null,
+      recoveryLost: false,
+      clonedFromParent: true,
+    });
+    expect(fakeIdb.stores.get("entries")?.size).toBe(1);
+
+    const payloadB = samplePayload(SCOPE_A, "탭 B 독립 요청");
+    await boxB.save(payloadB);
+    expect(fakeIdb.stores.get("entries")?.size).toBe(2);
+    await boxB.clear(payloadB.clientMessageId);
+    expect(fakeIdb.stores.get("entries")?.size).toBe(1);
+
+    tabA.releaseTabLock();
+    const tabAReloaded = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: storageA,
+      locks,
+      windowName: windowNameA,
+    });
+    const boxAReloaded = await tabAReloaded.open(SCOPE_A);
+    expect(await boxAReloaded.read()).toEqual({
+      payload: payloadA,
+      recoveryLost: false,
+      clonedFromParent: false,
+    });
+
+    await boxAReloaded.clear(payloadA.clientMessageId);
+    expect(fakeIdb.stores.get("entries")?.size).toBe(0);
+    tabAReloaded.releaseTabLock();
+    tabB.releaseTabLock();
+  });
+
+  it("detects a cloned tab via live Web Lock even when window.name was inherited", async () => {
+    const fakeIdb = createFakeIdb();
+    const locks = createMemoryLocks();
+    const storageA = createMemoryStorage();
+    const windowNameA = createWindowName();
+
+    const tabA = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: storageA,
+      locks,
+      windowName: windowNameA,
+      reloadLockRetryMs: 1,
+    });
+    const boxA = await tabA.open(SCOPE_A);
+    const payloadA = samplePayload(SCOPE_A, "부모 탭 요청");
+    await boxA.save(payloadA);
+
+    const tabB = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: storageA.clone(),
+      locks,
+      windowName: createWindowName(windowNameA.get()),
+      reloadLockRetryMs: 1,
+    });
+    const boxB = await tabB.open(SCOPE_A);
+    expect(boxB.clonedFromParent).toBe(true);
+    expect((await boxB.read()).payload).toBeNull();
+    expect(fakeIdb.stores.get("entries")?.size).toBe(1);
+
+    tabA.releaseTabLock();
+    tabB.releaseTabLock();
+  });
+
+  it("leaves zero orphan entries when sessionStorage is blocked at open or fails during pointer commit", async () => {
+    const fakeIdb = createFakeIdb();
+    const locks = createMemoryLocks();
+
+    const blockedStorage: RoomOutboxStorageLike = {
+      length: 0,
+      key: () => null,
+      getItem: () => null,
+      setItem: () => {
+        throw new Error("QuotaExceededError");
+      },
+      removeItem: () => {},
+    };
+    const blockedRuntime = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: blockedStorage,
+      locks,
+      windowName: createWindowName(),
+    });
+    await expect(blockedRuntime.open(SCOPE_A)).rejects.toMatchObject({
+      name: "OutboxUnavailableError",
+      reason: "session_storage_unavailable",
+    });
+    expect(fakeIdb.stores.get("entries")?.size ?? 0).toBe(0);
+
+    const backing = createMemoryStorage();
+    let failPointerWrite = false;
+    const flakyStorage: RoomOutboxStorageLike = {
+      get length() {
+        return backing.length;
+      },
+      key: (i) => backing.key(i),
+      getItem: (k) => backing.getItem(k),
+      setItem: (k, v) => {
+        if (failPointerWrite && k.startsWith("af-room-outbox:ptr:v2:")) {
+          throw new Error("QuotaExceededError");
+        }
+        backing.setItem(k, v);
+      },
+      removeItem: (k) => backing.removeItem(k),
+    };
+    const runtime = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: flakyStorage,
+      locks,
+      windowName: createWindowName(),
+    });
+    const box = await runtime.open(SCOPE_A);
+    failPointerWrite = true;
+    await expect(box.save(samplePayload(SCOPE_A, "롤백 대상"))).rejects.toBeInstanceOf(
+      OutboxUnavailableError,
+    );
+    expect(fakeIdb.stores.get("entries")?.size).toBe(0);
+    runtime.releaseTabLock();
+  });
+
+  it("enforces lost-key constraint and sweeps dead-tab orphans without decrypting plaintext", async () => {
+    const fakeIdb = createFakeIdb();
+    const locks = createMemoryLocks();
+    let clock = 1_000_000;
+    const storageA = createMemoryStorage();
+
+    const tabA = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: storageA,
+      locks,
+      windowName: createWindowName(),
+      now: () => clock,
+      deadTabGraceMs: 60_000,
+    });
+    const boxA = await tabA.open(SCOPE_A);
+    const payloadA = samplePayload(SCOPE_A, "키 유실 테스트");
+    await boxA.save(payloadA);
+    expect(fakeIdb.stores.get("entries")?.size).toBe(1);
+
+    storageA.clearAll();
+    const preSend = await boxA.preSendCheck(payloadA.clientMessageId);
+    expect(preSend.ok).toBe(true);
+    expect(preSend.keyLost).toBe(true);
+
+    tabA.releaseTabLock();
+
+    clock += 120_000;
+    const newTab = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: createMemoryStorage(),
+      locks,
+      windowName: createWindowName(),
+      now: () => clock,
+      deadTabGraceMs: 60_000,
+    });
+    const boxNew = await newTab.open(SCOPE_A);
+    expect((await boxNew.read()).payload).toBeNull();
+    const swept = await newTab.sweepOrphans();
+    expect(swept).toBeGreaterThanOrEqual(0);
+    expect(fakeIdb.stores.get("entries")?.size).toBe(0);
+    newTab.releaseTabLock();
+  });
+
+  it("prevents cross-scope pointer replay via HKDF info and AES-GCM AAD authentication", async () => {
+    const fakeIdb = createFakeIdb();
+    const locks = createMemoryLocks();
+    const storage = createMemoryStorage();
+    const windowName = createWindowName();
+
+    const runtime = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: storage,
+      locks,
+      windowName,
+    });
+    const boxA = await runtime.open(SCOPE_A);
+    const boxB = await runtime.open(SCOPE_B);
+    const payloadA = samplePayload(SCOPE_A, "계정 A 기밀 메시지");
+    await boxA.save(payloadA);
+
+    expect((await boxB.read()).payload).toBeNull();
+
+    const ptrKeyA = Array.from(storage.data.keys()).find((k) =>
+      k.startsWith("af-room-outbox:ptr:v2:"),
+    );
+    if (!ptrKeyA) throw new Error("expected scope A pointer");
+    const ptrValA = storage.getItem(ptrKeyA);
+    if (!ptrValA) throw new Error("expected scope A pointer value");
+
+    const digestB = Buffer.from(
+      await TEST_CRYPTO.subtle.digest("SHA-256", new TextEncoder().encode(SCOPE_B)),
+    ).toString("hex");
+    const ptrKeyB = `af-room-outbox:ptr:v2:${digestB}`;
+    storage.setItem(ptrKeyB, ptrValA);
+
+    const forgedRead = await boxB.read();
+    expect(forgedRead).toEqual({
+      payload: null,
+      recoveryLost: true,
+      clonedFromParent: false,
+    });
+    expect(storage.getItem(ptrKeyB)).toBeNull();
+    expect(fakeIdb.stores.get("entries")?.size).toBe(0);
+    runtime.releaseTabLock();
+  });
+
+  it("removes legacy v1 pending store on database upgrade to v2", async () => {
+    const fakeIdb = createFakeIdb();
+    fakeIdb.seedVersion(1);
+    fakeIdb.stores.set("pending", new Map([["legacy-client-msg-id", { saved: Date.now() }]]));
+
+    const runtime = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: createMemoryStorage(),
+      locks: createMemoryLocks(),
+      windowName: createWindowName(),
+    });
+    await runtime.open(SCOPE_A);
+    expect(fakeIdb.stores.has("pending")).toBe(false);
+    expect(fakeIdb.stores.has("entries")).toBe(true);
+    expect(fakeIdb.stores.get("entries")?.size).toBe(0);
+    runtime.releaseTabLock();
+  });
+});
