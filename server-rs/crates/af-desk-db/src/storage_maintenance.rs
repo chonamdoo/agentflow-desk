@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
@@ -237,7 +237,7 @@ pub struct MemoryRestoreSnapshot {
     pub resume_epochs: BTreeMap<String, i64>,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryTombstoneSanitizationReport {
     pub preserved_tombstones: usize,
@@ -1003,39 +1003,86 @@ pub fn reconcile_staged_memory_tombstones(
     Ok(report)
 }
 
-pub fn reconcile_staged_memory_tombstones_if_present(
-    staged_db_path: &Path,
-    live_snapshot: &MemoryRestoreSnapshot,
-) -> Result<Option<MemoryTombstoneSanitizationReport>, DbError> {
-    let has_tombstones = {
-        let conn = Connection::open(staged_db_path)?;
-        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
-        if !table_exists(&conn, "bot_memory_tombstones")? {
-            false
-        } else {
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS bot_memory_generation_floors (
-                     bot_id text PRIMARY KEY NOT NULL,
-                     min_generation integer NOT NULL,
-                     updated_at integer NOT NULL,
-                     CHECK(min_generation >= 1),
-                     CHECK(updated_at >= 0)
-                 );
-                 CREATE TABLE IF NOT EXISTS bot_conversation_resume_floors (
-                     conversation_id text PRIMARY KEY NOT NULL,
-                     min_resume_epoch integer NOT NULL,
-                     updated_at integer NOT NULL,
-                     CHECK(min_resume_epoch >= 0),
-                     CHECK(updated_at >= 0)
-                 );",
-            )?;
-            true
+pub struct VerifiedOfflineServerLock {
+    lock_path: PathBuf,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl VerifiedOfflineServerLock {
+    pub fn verify_owned_lock_file(lock_path: &Path) -> Result<Self, DbError> {
+        let valid_name = lock_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "desk.server.lock");
+        if !valid_name {
+            return Err(DbError::Conflict {
+                code: "server_lock_required",
+                message: "Offline restore requires an owned desk.server.lock file".to_string(),
+            });
         }
-    };
-    if !has_tombstones {
-        return Ok(None);
+        let meta = fs::symlink_metadata(lock_path).map_err(|err| DbError::Conflict {
+            code: "server_lock_required",
+            message: format!("Failed to verify desk.server.lock: {err}"),
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(DbError::Conflict {
+                code: "server_lock_required",
+                message: "desk.server.lock must be a regular non-symlink file".to_string(),
+            });
+        }
+        let raw = fs::read_to_string(lock_path).map_err(|err| DbError::Conflict {
+            code: "server_lock_required",
+            message: format!("Failed to read desk.server.lock: {err}"),
+        })?;
+        let pid = raw.trim().parse::<u32>().ok();
+        if pid != Some(std::process::id()) {
+            return Err(DbError::Conflict {
+                code: "server_lock_required",
+                message: "desk.server.lock is not owned by the current offline restore process"
+                    .to_string(),
+            });
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(Self {
+                lock_path: lock_path.to_path_buf(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {
+                lock_path: lock_path.to_path_buf(),
+            })
+        }
     }
-    reconcile_staged_memory_tombstones(staged_db_path, live_snapshot).map(Some)
+
+    pub fn verify_still_owned(&self) -> Result<(), DbError> {
+        let rechecked = Self::verify_owned_lock_file(&self.lock_path)?;
+        #[cfg(unix)]
+        if rechecked.dev != self.dev || rechecked.ino != self.ino {
+            return Err(DbError::Conflict {
+                code: "server_lock_required",
+                message: "desk.server.lock identity changed during offline restore".to_string(),
+            });
+        }
+        #[cfg(not(unix))]
+        let _ = rechecked;
+        Ok(())
+    }
+}
+
+pub fn apply_migrations_to_staged_db_path(
+    staged_db_path: &Path,
+    migrations_dir: Option<&Path>,
+) -> Result<(), DbError> {
+    let stage_conn = Connection::open(staged_db_path)?;
+    crate::migrate::apply_migrations_to_staging_conn(&stage_conn, migrations_dir)
 }
 
 fn cleanup_sqlite_staging_files(path: &Path) {
@@ -1121,11 +1168,13 @@ fn prepare_staged_backup_file<T>(
 }
 
 pub fn restore_offline_verified_backup_staged<T>(
+    offline_lock: &VerifiedOfflineServerLock,
     db_path: &Path,
     backup_path: &Path,
     migrations_dir: Option<&Path>,
     sanitize_staged: impl FnOnce(&Path, &Path) -> Result<T, DbError>,
 ) -> Result<(T, MemoryTombstoneSanitizationReport), DbError> {
+    offline_lock.verify_still_owned()?;
     let meta = fs::symlink_metadata(backup_path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             DbError::NotFound {
@@ -1159,6 +1208,7 @@ pub fn restore_offline_verified_backup_staged<T>(
                     ),
                 });
             }
+            live_conn.execute_batch("PRAGMA journal_mode = DELETE;")?;
         }
         read_live_memory_restore_snapshot(db_path)?
     } else {
@@ -1183,6 +1233,11 @@ pub fn restore_offline_verified_backup_staged<T>(
         &live_memory_snapshot,
         sanitize_staged,
     )?;
+
+    if let Err(err) = offline_lock.verify_still_owned() {
+        cleanup_sqlite_staging_files(&staged_path);
+        return Err(err);
+    }
 
     let mut staged_projections = match StagedMemoryProjectionCleanup::stage(parent, &nonce) {
         Ok(s) => s,
@@ -1222,12 +1277,17 @@ pub fn restore_offline_verified_backup_staged<T>(
         return Err(DbError::Io(err));
     }
     if let Err(err) = fsync_dir(parent) {
-        if had_live_db {
-            let _ = fs::rename(&fallback_path, db_path);
+        let restored_original = if had_live_db {
+            fs::rename(&fallback_path, db_path).is_ok()
         } else {
-            let _ = fs::remove_file(db_path);
+            fs::remove_file(db_path).is_ok()
+        };
+        if restored_original {
+            let _ = fsync_dir(parent);
+            staged_projections.rollback();
+        } else {
+            staged_projections.commit();
         }
-        staged_projections.rollback();
         return Err(err);
     }
 
@@ -1236,13 +1296,17 @@ pub fn restore_offline_verified_backup_staged<T>(
             let sidecar = parent.join(format!("{file_name}{suffix}"));
             let _ = fs::remove_file(sidecar);
         }
-        if had_live_db {
-            let _ = fs::rename(&fallback_path, db_path);
+        let restored_original = if had_live_db {
+            fs::rename(&fallback_path, db_path).is_ok()
         } else {
-            let _ = fs::remove_file(db_path);
+            fs::remove_file(db_path).is_ok()
+        };
+        if restored_original {
+            let _ = fsync_dir(parent);
+            staged_projections.rollback();
+        } else {
+            staged_projections.commit();
         }
-        let _ = fsync_dir(parent);
-        staged_projections.rollback();
         return Err(err);
     }
 
@@ -1479,6 +1543,10 @@ pub fn vacuum_into_verified_from_path(
 }
 
 impl DeskDb {
+    pub fn migrations_dir(&self) -> Option<&Path> {
+        self.migrations_dir.as_deref()
+    }
+
     /// Persists the highest event sequence processed by a named projection consumer.
     pub fn record_projection_mark(&self, consumer: &str, through_seq: i64) -> Result<(), DbError> {
         let name = consumer.trim();
@@ -2103,201 +2171,12 @@ impl DeskDb {
             }
         }
     }
-
-    pub fn restore_from_verified_backup_staged<T>(
-        &self,
-        backup_path: &Path,
-        sanitize_staged: impl FnOnce(&Path, &Path) -> Result<T, DbError>,
-    ) -> Result<T, DbError> {
-        let (outcome, _) = self
-            .restore_from_verified_backup_staged_with_memory_report(backup_path, sanitize_staged)?;
-        Ok(outcome)
-    }
-
-    pub fn restore_from_verified_backup_staged_with_memory_report<T>(
-        &self,
-        backup_path: &Path,
-        sanitize_staged: impl FnOnce(&Path, &Path) -> Result<T, DbError>,
-    ) -> Result<(T, MemoryTombstoneSanitizationReport), DbError> {
-        let Some(db_path) = self.path.as_deref().map(Path::to_path_buf) else {
-            return Err(DbError::InvalidInput {
-                code: "restore_requires_file_db",
-                message: "In-memory database cannot be restored from a backup file".to_string(),
-            });
-        };
-        let meta = fs::symlink_metadata(backup_path).map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                DbError::NotFound {
-                    code: "backup_not_found",
-                    message: "Backup file not found".to_string(),
-                }
-            } else {
-                DbError::Io(err)
-            }
-        })?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(DbError::InvalidInput {
-                code: "invalid_backup_file",
-                message: "Backup path must be a regular non-symlink file".to_string(),
-            });
-        }
-
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
-        let (busy, log_frames, checkpointed_frames): (i64, i64, i64) =
-            guard.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?;
-        if busy != 0 || log_frames != checkpointed_frames {
-            return Err(DbError::Conflict {
-                code: "wal_checkpoint_incomplete",
-                message: format!(
-                    "Incomplete WAL checkpoint before backup restore (busy={busy}, log={log_frames}, checkpointed={checkpointed_frames})"
-                ),
-            });
-        }
-
-        guard.execute_batch("BEGIN EXCLUSIVE;")?;
-
-        let live_memory_snapshot = match read_live_memory_restore_snapshot(&db_path) {
-            Ok(snap) => snap,
-            Err(err) => {
-                let _ = guard.execute_batch("ROLLBACK;");
-                return Err(err);
-            }
-        };
-
-        let file_name = db_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("agentflow.db");
-        let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
-        let nonce = crate::write::new_uuid();
-        let staged_path = parent.join(format!("{file_name}.restore-{nonce}.staging"));
-        let fallback_path = parent.join(format!("{file_name}.restore-{nonce}.bak"));
-
-        let (outcome, mut memory_report) = match prepare_staged_backup_file(
-            &db_path,
-            backup_path,
-            meta.len(),
-            self.migrations_dir.as_deref(),
-            &staged_path,
-            &live_memory_snapshot,
-            sanitize_staged,
-        ) {
-            Ok(pair) => pair,
-            Err(err) => {
-                let _ = guard.execute_batch("ROLLBACK;");
-                return Err(err);
-            }
-        };
-
-        let live_snapshot_after = match read_live_memory_restore_snapshot(&db_path) {
-            Ok(snap) => snap,
-            Err(err) => {
-                let _ = guard.execute_batch("ROLLBACK;");
-                cleanup_sqlite_staging_files(&staged_path);
-                return Err(err);
-            }
-        };
-        if live_snapshot_after != live_memory_snapshot {
-            let _ = guard.execute_batch("ROLLBACK;");
-            cleanup_sqlite_staging_files(&staged_path);
-            return Err(DbError::Conflict {
-                code: "restore_concurrent_mutation",
-                message: "Live memory tombstones or generations changed during backup restore"
-                    .to_string(),
-            });
-        }
-
-        let mut staged_projections = match StagedMemoryProjectionCleanup::stage(parent, &nonce) {
-            Ok(s) => s,
-            Err(err) => {
-                let _ = guard.execute_batch("ROLLBACK;");
-                cleanup_sqlite_staging_files(&staged_path);
-                return Err(err);
-            }
-        };
-        memory_report.cleared_projected_memory_files = staged_projections.staged_count();
-
-        if let Err(err) = fs::copy(&db_path, &fallback_path).and_then(|_| {
-            fsync_file(&fallback_path).map_err(|e| match e {
-                DbError::Io(io) => io,
-                other => std::io::Error::other(other.to_string()),
-            })
-        }) {
-            let _ = guard.execute_batch("ROLLBACK;");
-            staged_projections.rollback();
-            cleanup_sqlite_staging_files(&staged_path);
-            let _ = fs::remove_file(&fallback_path);
-            return Err(DbError::Io(err));
-        }
-
-        let _ = guard.execute_batch("ROLLBACK;");
-        let placeholder = Connection::open_in_memory()?;
-        *guard = placeholder;
-
-        for suffix in ["-wal", "-shm"] {
-            let sidecar = parent.join(format!("{file_name}{suffix}"));
-            if sidecar.exists() {
-                let _ = fs::remove_file(sidecar);
-            }
-        }
-        let open_and_init = |path: &Path| -> Result<Connection, DbError> {
-            let conn = Connection::open(path)?;
-            crate::migrate::init_connection(
-                &conn,
-                self.migrations_dir.as_deref(),
-                self.data_dir(),
-            )?;
-            Ok(conn)
-        };
-        if let Err(err) = fs::rename(&staged_path, &db_path) {
-            staged_projections.rollback();
-            cleanup_sqlite_staging_files(&staged_path);
-            let _ = fs::remove_file(&fallback_path);
-            if let Ok(reopened) = open_and_init(&db_path) {
-                *guard = reopened;
-            }
-            return Err(DbError::Io(err));
-        }
-        if let Err(err) = fsync_dir(parent) {
-            let _ = fs::rename(&fallback_path, &db_path);
-            staged_projections.rollback();
-            if let Ok(reopened) = open_and_init(&db_path) {
-                *guard = reopened;
-            }
-            return Err(err);
-        }
-
-        match open_and_init(&db_path) {
-            Ok(new_conn) => {
-                *guard = new_conn;
-                staged_projections.commit();
-                let _ = fs::remove_file(&fallback_path);
-                self.touch_access_time();
-                Ok((outcome, memory_report))
-            }
-            Err(err) => {
-                for suffix in ["-wal", "-shm"] {
-                    let sidecar = parent.join(format!("{file_name}{suffix}"));
-                    let _ = fs::remove_file(sidecar);
-                }
-                let _ = fs::rename(&fallback_path, &db_path);
-                let _ = fsync_dir(parent);
-                staged_projections.rollback();
-                if let Ok(reopened) = open_and_init(&db_path) {
-                    *guard = reopened;
-                }
-                Err(err)
-            }
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2305,11 +2184,17 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        MemoryRestoreSnapshot, MemoryTombstoneRecord, reconcile_staged_memory_tombstones,
-        restore_offline_verified_backup_staged,
+        MemoryRestoreSnapshot, MemoryTombstoneRecord, VerifiedOfflineServerLock,
+        reconcile_staged_memory_tombstones, restore_offline_verified_backup_staged,
     };
     use crate::write_bots::AppendMemoryNoteInput;
     use crate::{DbError, DeskDb};
+
+    fn acquire_test_offline_lock(dir: &Path) -> VerifiedOfflineServerLock {
+        let lock_path = dir.join("desk.server.lock");
+        fs::write(&lock_path, format!("{}\n", std::process::id())).expect("write test server lock");
+        VerifiedOfflineServerLock::verify_owned_lock_file(&lock_path).expect("verify test lock")
+    }
 
     static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -2444,13 +2329,24 @@ mod tests {
         })
         .expect("forget clears active resume token");
 
-        let ((), mem_report) = db
-            .restore_from_verified_backup_staged_with_memory_report(&backup_path, |_, _| Ok(()))
-            .expect("restore older backup");
+        db.close().expect("close live db before offline restore");
+        drop(db);
+        let offline_lock = acquire_test_offline_lock(&dir);
+
+        let ((), mem_report) = restore_offline_verified_backup_staged(
+            &offline_lock,
+            &db_path,
+            &backup_path,
+            Some(&migrations_dir()),
+            |_, _| Ok(()),
+        )
+        .expect("restore older backup");
         assert_eq!(mem_report.preserved_tombstones, 1);
         assert_eq!(mem_report.purged_memory_notes, 1);
         assert_eq!(mem_report.cleared_resume_tokens, 1);
         assert_eq!(mem_report.bumped_memory_generations, 1);
+
+        let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("reopen after restore");
 
         let listed_active = db
             .list_bot_memory_notes("bot-c55", false)
@@ -2655,45 +2551,61 @@ mod tests {
             .expect("read epoch after forget");
         assert!(epoch_after_forget >= 1);
 
-        let ((), report_hop1) = db
-            .restore_from_verified_backup_staged_with_memory_report(&backup_before_bot2, |_, _| {
-                Ok(())
-            })
-            .expect("restore backup 0 without bot-beta must succeed and keep tombstone");
+        db.close().expect("close live db before hop 1");
+        drop(db);
+        let offline_lock = acquire_test_offline_lock(&dir);
+
+        let ((), report_hop1) = restore_offline_verified_backup_staged(
+            &offline_lock,
+            &db_path,
+            &backup_before_bot2,
+            Some(&migrations_dir()),
+            |_, _| Ok(()),
+        )
+        .expect("restore backup 0 without bot-beta must succeed and keep tombstone");
         assert_eq!(report_hop1.preserved_tombstones, 1);
         assert_eq!(report_hop1.purged_memory_notes, 0);
 
-        db.with_conn(|conn| {
-            let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM bot_memory_tombstones WHERE bot_id = 'bot-beta' AND note_id = 'beta-revoked'",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(count, 1);
-            let gen_floor: i64 = conn.query_row(
-                "SELECT min_generation FROM bot_memory_generation_floors WHERE bot_id = 'bot-beta'",
-                [],
-                |r| r.get(0),
-            )?;
-            assert!(gen_floor >= gen_after_forget);
-            let resume_floor: i64 = conn.query_row(
-                "SELECT min_resume_epoch FROM bot_conversation_resume_floors WHERE conversation_id = 'conv-beta-null-resume'",
-                [],
-                |r| r.get(0),
-            )?;
-            assert!(resume_floor >= epoch_after_forget);
-            Ok(())
-        })
-        .expect("orphan tombstone and monotonic floors preserved after hop 1");
-
-        let ((), report_hop2) =
-            db.restore_from_verified_backup_staged_with_memory_report(&backup_with_bot2, |_, _| {
+        {
+            let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("reopen after hop 1");
+            db.with_conn(|conn| {
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM bot_memory_tombstones WHERE bot_id = 'bot-beta' AND note_id = 'beta-revoked'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(count, 1);
+                let gen_floor: i64 = conn.query_row(
+                    "SELECT min_generation FROM bot_memory_generation_floors WHERE bot_id = 'bot-beta'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert!(gen_floor >= gen_after_forget);
+                let resume_floor: i64 = conn.query_row(
+                    "SELECT min_resume_epoch FROM bot_conversation_resume_floors WHERE conversation_id = 'conv-beta-null-resume'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert!(resume_floor >= epoch_after_forget);
                 Ok(())
             })
-            .expect("restore backup 1 with bot-beta must purge forgotten note");
+            .expect("orphan tombstone and monotonic floors preserved after hop 1");
+            db.close().expect("close db before hop 2");
+        }
+
+        let ((), report_hop2) = restore_offline_verified_backup_staged(
+            &offline_lock,
+            &db_path,
+            &backup_with_bot2,
+            Some(&migrations_dir()),
+            |_, _| Ok(()),
+        )
+        .expect("restore backup 1 with bot-beta must purge forgotten note");
         assert_eq!(report_hop2.preserved_tombstones, 1);
         assert_eq!(report_hop2.purged_memory_notes, 1);
         assert!(report_hop2.bumped_resume_epochs >= 1);
+
+        let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("reopen after hop 2");
 
         let beta_notes = db
             .list_bot_memory_notes("bot-beta", true)
@@ -2848,11 +2760,22 @@ mod tests {
         db.forget_bot_memory_note("bot-future", "future-revoked", 1)
             .expect("forget future-revoked");
 
-        let ((), report) = db
-            .restore_from_verified_backup_staged_with_memory_report(&backup_path, |_, _| Ok(()))
-            .expect("restore pre-migration fk backup with union and orphan tombstone");
+        db.close().expect("close live db before union restore");
+        drop(db);
+        let offline_lock = acquire_test_offline_lock(&dir);
+
+        let ((), report) = restore_offline_verified_backup_staged(
+            &offline_lock,
+            &db_path,
+            &backup_path,
+            Some(&migrations_dir()),
+            |_, _| Ok(()),
+        )
+        .expect("restore pre-migration fk backup with union and orphan tombstone");
         assert_eq!(report.preserved_tombstones, 3);
         assert_eq!(report.purged_memory_notes, 1);
+
+        let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("reopen after union");
 
         let notes = db
             .list_bot_memory_notes("bot-union", true)
@@ -2968,6 +2891,7 @@ mod tests {
         fs::create_dir_all(&bot_dir).expect("mkdir bot dir");
         let memory_md = bot_dir.join("MEMORY.md");
         fs::write(&memory_md, "QAXREVOKED_OFFLINE stale file").expect("write stale MEMORY.md");
+        let offline_lock = acquire_test_offline_lock(&dir);
 
         #[cfg(unix)]
         {
@@ -2976,6 +2900,7 @@ mod tests {
                 .expect("chmod readonly");
 
             let err = restore_offline_verified_backup_staged(
+                &offline_lock,
                 &db_path,
                 &backup_path,
                 Some(&migrations_dir()),
@@ -3005,6 +2930,7 @@ mod tests {
         }
 
         let ((), report) = restore_offline_verified_backup_staged(
+            &offline_lock,
             &db_path,
             &backup_path,
             Some(&migrations_dir()),
@@ -3065,14 +2991,23 @@ mod tests {
         let memory_md = bot_dir.join("MEMORY.md");
         fs::write(&memory_md, "ORIGINAL_MEMORY_MD").expect("write MEMORY.md");
 
-        let err = db
-            .restore_from_verified_backup_staged_with_memory_report(&backup_path, |_, _| {
+        db.close().expect("close live db");
+        drop(db);
+        let offline_lock = acquire_test_offline_lock(&dir);
+
+        let err = restore_offline_verified_backup_staged(
+            &offline_lock,
+            &db_path,
+            &backup_path,
+            Some(&migrations_dir()),
+            |_, _| {
                 Err::<(), _>(DbError::Conflict {
                     code: "backup_verification_failed",
                     message: "simulated sanitization failure".to_string(),
                 })
-            })
-            .expect_err("failed sanitize must reject restore");
+            },
+        )
+        .expect_err("failed sanitize must reject restore");
         assert!(matches!(
             err,
             DbError::Conflict {
@@ -3085,6 +3020,7 @@ mod tests {
             fs::read_to_string(&memory_md).expect("read MEMORY.md"),
             "ORIGINAL_MEMORY_MD"
         );
+        let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("reopen live db");
         let notes = db
             .list_bot_memory_notes("bot-keep", true)
             .expect("list live notes");
@@ -3094,42 +3030,270 @@ mod tests {
     }
 
     #[test]
-    fn restore_blocks_concurrent_external_forget_while_staging_under_exclusive_write_lock() {
-        let dir = unique_temp_dir("concurrent-forget-race");
+    fn offline_restore_requires_owned_desk_server_lock() {
+        let dir = unique_temp_dir("offline-lock-guard");
         let db_path = dir.join("agentflow.db");
-        let backup_path = dir.join("backup-race.db");
+        let backup_path = dir.join("backup-lock.db");
+        {
+            let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+            create_test_bot(&db, "bot-lock", "bot-lock");
+            db.vacuum_into_verified(&backup_path)
+                .expect("create backup");
+            db.close().expect("close db");
+        }
 
-        let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
-        create_test_bot(&db, "bot-race", "bot-race");
+        let missing_lock = dir.join("desk.server.lock");
+        let err = VerifiedOfflineServerLock::verify_owned_lock_file(&missing_lock)
+            .err()
+            .expect("missing lock must fail");
+        assert!(matches!(
+            err,
+            DbError::Conflict {
+                code: "server_lock_required",
+                ..
+            }
+        ));
+
+        let wrong_name = dir.join("other.lock");
+        fs::write(&wrong_name, format!("{}\n", std::process::id())).expect("write wrong name");
+        let err = VerifiedOfflineServerLock::verify_owned_lock_file(&wrong_name)
+            .err()
+            .expect("wrong lock filename must fail");
+        assert!(matches!(
+            err,
+            DbError::Conflict {
+                code: "server_lock_required",
+                ..
+            }
+        ));
+
+        fs::write(&missing_lock, "99999999\n").expect("write foreign pid");
+        let err = VerifiedOfflineServerLock::verify_owned_lock_file(&missing_lock)
+            .err()
+            .expect("foreign pid lock must fail");
+        assert!(matches!(
+            err,
+            DbError::Conflict {
+                code: "server_lock_required",
+                ..
+            }
+        ));
+
+        let owned_lock = acquire_test_offline_lock(&dir);
+        fs::write(&missing_lock, "99999999\n").expect("overwrite lock with foreign pid");
+        let err = restore_offline_verified_backup_staged(
+            &owned_lock,
+            &db_path,
+            &backup_path,
+            Some(&migrations_dir()),
+            |_, _| Ok(()),
+        )
+        .expect_err("lost lock ownership must fail closed");
+        assert!(matches!(
+            err,
+            DbError::Conflict {
+                code: "server_lock_required",
+                ..
+            }
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recreating_bot_and_conversation_after_missing_bot_backup_respects_monotonic_floors() {
+        let dir = unique_temp_dir("recreate-floors");
+        let db_path = dir.join("agentflow.db");
+        let backup_without_bot = dir.join("backup-0-without-bot.db");
+
+        let (gen_after_forget, epoch_after_forget, cached_key_before_restore) = {
+            let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+            create_test_bot(&db, "bot-anchor", "bot-anchor");
+            db.vacuum_into_verified(&backup_without_bot)
+                .expect("create backup 0 without bot-reborn");
+
+            create_test_bot(&db, "bot-reborn", "bot-reborn");
+            db.append_bot_memory_note(AppendMemoryNoteInput {
+                bot_id: "bot-reborn",
+                note_id: "reborn-revoked",
+                title: "Reborn Revoked",
+                body: "QAXREVOKED_REBORN",
+                pinned: true,
+                priority: 9,
+                expires_at: None,
+                scope_ref: None,
+            })
+            .expect("append revoked");
+            db.upsert_bot_chat_turn(
+                "bot-reborn",
+                &json!({
+                    "conversationId": "conv-reborn",
+                    "clientMessageId": "cm-reborn-1",
+                    "content": "hello reborn"
+                }),
+            )
+            .expect("create conv-reborn");
+            db.forget_bot_memory_note("bot-reborn", "reborn-revoked", 1)
+                .expect("forget reborn-revoked");
+
+            let turn = db
+                .prepare_bot_turn_context(
+                    "bot-reborn",
+                    &json!({
+                        "conversationId": "conv-reborn",
+                        "turnKey": "turn-before-restore",
+                        "userText": "check before restore"
+                    }),
+                )
+                .expect("prepare before restore");
+            let mem_gen = turn["memoryGeneration"].as_i64().expect("memoryGeneration");
+            let cached_key = turn["cacheKey"].clone();
+            let epoch: i64 = db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT resume_epoch FROM bot_conversations WHERE conversation_id = 'conv-reborn'",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+                .expect("read epoch");
+            db.close().expect("close live db");
+            (mem_gen, epoch, cached_key)
+        };
+
+        let offline_lock = acquire_test_offline_lock(&dir);
+        let ((), report) = restore_offline_verified_backup_staged(
+            &offline_lock,
+            &db_path,
+            &backup_without_bot,
+            Some(&migrations_dir()),
+            |_, _| Ok(()),
+        )
+        .expect("restore backup 0 without bot-reborn");
+        assert_eq!(report.preserved_tombstones, 1);
+
+        let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("reopen after restore");
+        create_test_bot(&db, "bot-reborn", "bot-reborn");
+        let reborn_bot = db.get_bot("bot-reborn").expect("get recreated bot");
+        let gen_on_recreate = reborn_bot["memoryGeneration"]
+            .as_i64()
+            .expect("recreated memoryGeneration");
+        assert!(gen_on_recreate > gen_after_forget);
+
+        let err = db
+            .append_bot_memory_note(AppendMemoryNoteInput {
+                bot_id: "bot-reborn",
+                note_id: "reborn-revoked",
+                title: "Retry Revoked",
+                body: "QAXREVOKED_REBORN",
+                pinned: false,
+                priority: 1,
+                expires_at: None,
+                scope_ref: None,
+            })
+            .expect_err("revoked note must stay blocked on recreated bot");
+        assert!(matches!(
+            err,
+            DbError::Conflict {
+                code: "note_forgotten",
+                ..
+            }
+        ));
+
+        db.upsert_bot_chat_turn(
+            "bot-reborn",
+            &json!({
+                "conversationId": "conv-reborn",
+                "clientMessageId": "cm-reborn-2",
+                "content": "hello reborn again"
+            }),
+        )
+        .expect("recreate conv-reborn");
+
+        let epoch_on_recreate: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT resume_epoch FROM bot_conversations WHERE conversation_id = 'conv-reborn'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("read recreated epoch");
+        assert!(epoch_on_recreate > epoch_after_forget);
+
+        let turn_after_recreate = db
+            .prepare_bot_turn_context(
+                "bot-reborn",
+                &json!({
+                    "conversationId": "conv-reborn",
+                    "turnKey": "turn-after-recreate",
+                    "userText": "check after recreate",
+                    "cachedKey": cached_key_before_restore
+                }),
+            )
+            .expect("prepare after recreate");
+        assert_eq!(turn_after_recreate["cacheHit"], false);
+        assert_eq!(
+            turn_after_recreate["cacheMissReason"],
+            "memory_generation_changed"
+        );
+
         db.append_bot_memory_note(AppendMemoryNoteInput {
-            bot_id: "bot-race",
-            note_id: "race-note",
-            title: "Race Note",
-            body: "QAXREVOKED_RACE",
+            bot_id: "bot-reborn",
+            note_id: "reborn-new-note",
+            title: "Fresh Note",
+            body: "FRESH_REBORN_NOTE",
             pinned: false,
             priority: 1,
             expires_at: None,
             scope_ref: None,
         })
-        .expect("append race note");
-        db.vacuum_into_verified(&backup_path)
-            .expect("create backup");
-
-        let db_path_for_ext = db_path.clone();
-        let (external_blocked, _report) = db
-            .restore_from_verified_backup_staged_with_memory_report(&backup_path, |_, _| {
-                let ext = Connection::open(&db_path_for_ext).expect("open external conn");
-                ext.execute_batch("PRAGMA busy_timeout = 50;")
-                    .expect("set short busy_timeout");
-                let ext_write_err = ext.execute_batch("BEGIN IMMEDIATE;");
-                assert!(
-                    ext_write_err.is_err(),
-                    "external writer must be blocked while restore holds exclusive write lock"
-                );
-                Ok(true)
+        .expect("append new note bumps floor");
+        let (gen_after_append, floor_after_append): (i64, i64) = db
+            .with_conn(|conn| {
+                let g: i64 = conn.query_row(
+                    "SELECT memory_generation FROM bots WHERE bot_id = 'bot-reborn'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let f: i64 = conn.query_row(
+                    "SELECT min_generation FROM bot_memory_generation_floors WHERE bot_id = 'bot-reborn'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((g, f))
             })
-            .expect("restore succeeds while blocking concurrent external writer");
-        assert!(external_blocked);
+            .expect("read bumped gen and floor");
+        assert!(gen_after_append > gen_on_recreate);
+        assert_eq!(floor_after_append, gen_after_append);
+
+        let (epoch_after_consume, resume_floor_after_consume): (i64, i64) = db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE bot_conversations SET resume_token = 'tok-reborn', resume_binding_hash = 'bind-hash' WHERE conversation_id = 'conv-reborn'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .and_then(|()| {
+                db.consume_bot_conversation_resume_token("bot-reborn", "conv-reborn")?;
+                db.with_conn(|conn| {
+                    let e: i64 = conn.query_row(
+                        "SELECT resume_epoch FROM bot_conversations WHERE conversation_id = 'conv-reborn'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    let f: i64 = conn.query_row(
+                        "SELECT min_resume_epoch FROM bot_conversation_resume_floors WHERE conversation_id = 'conv-reborn'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    Ok((e, f))
+                })
+            })
+            .expect("consume resume token bumps floor");
+        assert!(epoch_after_consume > epoch_on_recreate);
+        assert_eq!(resume_floor_after_consume, epoch_after_consume);
 
         let _ = fs::remove_dir_all(&dir);
     }

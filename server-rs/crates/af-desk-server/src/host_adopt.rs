@@ -4,10 +4,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use af_desk_db::DbError;
 use af_desk_db::rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use af_desk_db::storage_maintenance::{
-    MemoryRestoreSnapshot, StagedMemoryProjectionCleanup, read_live_memory_restore_snapshot,
-    reconcile_staged_memory_tombstones_if_present,
+    MemoryRestoreSnapshot, MemoryTombstoneSanitizationReport, StagedMemoryProjectionCleanup,
+    VerifiedOfflineServerLock, apply_migrations_to_staged_db_path,
+    read_live_memory_restore_snapshot, reconcile_staged_memory_tombstones,
+    restore_offline_verified_backup_staged,
 };
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -80,6 +83,7 @@ pub struct AdoptRestoredHostOptions {
     pub lock_home: Option<PathBuf>,
     pub global_hold: Option<AdoptGlobalHold>,
     pub mode_file: Option<PathBuf>,
+    pub migrations_dir: Option<PathBuf>,
     pub write_mode: Option<ModeWriter>,
     pub min_policy_epochs: BTreeMap<String, i64>,
     pub min_estop_active: bool,
@@ -95,6 +99,7 @@ impl AdoptRestoredHostOptions {
             lock_home: None,
             global_hold,
             mode_file: None,
+            migrations_dir: None,
             write_mode: None,
             min_policy_epochs: BTreeMap::new(),
             min_estop_active: false,
@@ -103,6 +108,39 @@ impl AdoptRestoredHostOptions {
             on_before_stage_commit: None,
         }
     }
+}
+
+pub struct OfflineBackupRestoreOptions {
+    pub home_dir: PathBuf,
+    pub lock_home: Option<PathBuf>,
+    pub backup_path: PathBuf,
+    pub migrations_dir: Option<PathBuf>,
+    pub now_ms: Option<i64>,
+}
+
+impl OfflineBackupRestoreOptions {
+    pub fn new(home_dir: PathBuf, backup_path: PathBuf) -> Self {
+        Self {
+            home_dir,
+            lock_home: None,
+            backup_path,
+            migrations_dir: None,
+            now_ms: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineBackupRestoreResult {
+    pub ok: bool,
+    pub restored: bool,
+    pub db_path: PathBuf,
+    pub backup_path: PathBuf,
+    pub sqlite_sanitization: SqliteRestoreSanitizationReport,
+    pub memory_tombstone_sanitization: MemoryTombstoneSanitizationReport,
+    pub estop_active: bool,
+    pub estop_epoch: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -466,6 +504,21 @@ pub fn adopt_restored_host(
     let staged_db_path = if db_path.is_file() {
         let staged_path = stage_dir.path().join(AGENTFLOW_DB_FILENAME);
         create_sqlite_online_snapshot(&db_path, &staged_path)?;
+        let has_drizzle_or_memory_tables = {
+            let ro = Connection::open_with_flags(&staged_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(sqlite_stage_err)?;
+            let tables = list_sqlite_tables(&ro)?;
+            tables.contains("__drizzle_migrations") || tables.contains("bot_memory_tombstones")
+        };
+        if has_drizzle_or_memory_tables {
+            apply_migrations_to_staged_db_path(&staged_path, opts.migrations_dir.as_deref())
+                .map_err(|err| {
+                    HostAdoptError::new(
+                        HostAdoptErrorCode::AdoptStagingFailed,
+                        format!("Failed to apply official Drizzle migrations during adopt: {err}"),
+                    )
+                })?;
+        }
         sqlite_sanitization = Some(sanitize_and_verify_restored_desk_db(
             &staged_path,
             &merged_epochs,
@@ -473,14 +526,16 @@ pub fn adopt_restored_host(
             merged_estop_epoch,
             now_ms,
         )?);
-        reconcile_staged_memory_tombstones_if_present(&staged_path, &pre_memory_snapshot).map_err(
-            |err| {
-                HostAdoptError::new(
-                    HostAdoptErrorCode::AdoptVerificationFailed,
-                    format!("Failed to reconcile memory tombstones during adopt: {err}"),
-                )
-            },
-        )?;
+        if has_drizzle_or_memory_tables || !pre_memory_snapshot.tombstones.is_empty() {
+            reconcile_staged_memory_tombstones(&staged_path, &pre_memory_snapshot).map_err(
+                |err| {
+                    HostAdoptError::new(
+                        HostAdoptErrorCode::AdoptVerificationFailed,
+                        format!("Failed to reconcile memory tombstones during adopt: {err}"),
+                    )
+                },
+            )?;
+        }
         qa_sanitization = sanitize_and_verify_qa_tables(&staged_path, &now_iso)?;
         fsync_file(&staged_path)?;
         Some(staged_path)
@@ -511,23 +566,47 @@ pub fn adopt_restored_host(
             staged_memory_projections.rollback();
             return Err(err);
         }
+        let fallback_path = abs_home.join(format!(
+            "{AGENTFLOW_DB_FILENAME}.adopt-{}.bak",
+            Uuid::new_v4()
+        ));
+        if let Err(err) = fs::copy(&db_path, &fallback_path)
+            .map_err(|io| {
+                HostAdoptError::new(
+                    HostAdoptErrorCode::AdoptStagingFailed,
+                    format!("Failed to snapshot original database before adopt swap: {io}"),
+                )
+            })
+            .and_then(|_| fsync_file(&fallback_path))
+        {
+            staged_memory_projections.rollback();
+            let _ = fs::remove_file(&fallback_path);
+            return Err(err);
+        }
         if let Err(err) = fs::rename(&staged_path, &db_path) {
             staged_memory_projections.rollback();
+            let _ = fs::remove_file(&fallback_path);
             return Err(HostAdoptError::new(
                 HostAdoptErrorCode::AdoptStagingFailed,
                 format!("Failed to commit staged database: {err}"),
             ));
         }
-        if let Err(err) = remove_sqlite_sidecars_strict(&db_path) {
-            staged_memory_projections.rollback();
+        if let Err(err) =
+            remove_sqlite_sidecars_strict(&db_path).and_then(|()| fsync_directory(&abs_home))
+        {
+            if fs::rename(&fallback_path, &db_path).is_ok() {
+                let _ = fsync_directory(&abs_home);
+                staged_memory_projections.rollback();
+            } else {
+                staged_memory_projections.commit();
+            }
             return Err(err);
         }
-        if let Err(err) = fsync_directory(&abs_home) {
-            staged_memory_projections.rollback();
-            return Err(err);
-        }
+        staged_memory_projections.commit();
+        let _ = fs::remove_file(&fallback_path);
+    } else {
+        staged_memory_projections.commit();
     }
-    staged_memory_projections.commit();
 
     if let Some(staged_runtime) = staged_runtime_state_path {
         fs::rename(&staged_runtime, &runtime_state_path).map_err(|err| {
@@ -568,6 +647,118 @@ pub fn adopt_restored_host(
         runner_token_reissued: true,
         sessions_wiped,
         remote_access_reset_backup,
+    })
+}
+
+pub fn restore_backup_offline(
+    opts: OfflineBackupRestoreOptions,
+) -> Result<OfflineBackupRestoreResult, HostAdoptError> {
+    let abs_home = absolutize_dir(&opts.home_dir);
+    let abs_lock_home = resolve_adopt_lock_home(opts.lock_home.as_deref(), &abs_home);
+    let abs_backup = absolutize_dir(&opts.backup_path);
+
+    fs::create_dir_all(&abs_home).map_err(|err| {
+        HostAdoptError::new(
+            HostAdoptErrorCode::AdoptStagingFailed,
+            format!(
+                "Failed to prepare home directory '{}': {err}",
+                abs_home.display()
+            ),
+        )
+    })?;
+    if !paths_refer_to_same_dir(&abs_lock_home, &abs_home) {
+        fs::create_dir_all(&abs_lock_home).map_err(|err| {
+            HostAdoptError::new(
+                HostAdoptErrorCode::AdoptStagingFailed,
+                format!(
+                    "Failed to prepare lock home directory '{}': {err}",
+                    abs_lock_home.display()
+                ),
+            )
+        })?;
+    }
+
+    let locks = acquire_adopt_locks(&abs_lock_home, &abs_home)?;
+    let mut verified_locks = Vec::with_capacity(locks.len());
+    for lock in &locks {
+        let verified = VerifiedOfflineServerLock::verify_owned_lock_file(lock.lock_path())
+            .map_err(|err| {
+                HostAdoptError::new(HostAdoptErrorCode::ServerLockHeld, err.to_string())
+            })?;
+        verified_locks.push(verified);
+    }
+    let primary_verified = verified_locks.first().ok_or_else(|| {
+        HostAdoptError::new(
+            HostAdoptErrorCode::ServerLockHeld,
+            "Failed to acquire desk.server.lock for offline restore",
+        )
+    })?;
+
+    let now_ms = opts.now_ms.unwrap_or_else(|| Utc::now().timestamp_millis());
+    let db_path = abs_home.join(AGENTFLOW_DB_FILENAME);
+
+    let (sqlite_sanitization, memory_tombstone_sanitization) =
+        restore_offline_verified_backup_staged(
+            primary_verified,
+            &db_path,
+            &abs_backup,
+            opts.migrations_dir.as_deref(),
+            |live_db, staged_db| {
+                let live_snapshot = if live_db.is_file() {
+                    read_db_safety_snapshot(live_db).map_err(|err| DbError::Conflict {
+                        code: "backup_restore_failed",
+                        message: err.message,
+                    })?
+                } else {
+                    DbSafetySnapshot::default()
+                };
+                sanitize_and_verify_restored_desk_db(
+                    staged_db,
+                    &live_snapshot.epochs,
+                    live_snapshot.estop_active,
+                    live_snapshot.estop_epoch,
+                    now_ms,
+                )
+                .map_err(|err| match err.code {
+                    HostAdoptErrorCode::AdoptVerificationFailed => DbError::Conflict {
+                        code: "backup_verification_failed",
+                        message: err.message,
+                    },
+                    _ => DbError::InvalidInput {
+                        code: "backup_restore_failed",
+                        message: err.message,
+                    },
+                })
+            },
+        )
+        .map_err(|err| match err {
+            DbError::Conflict {
+                code: "server_lock_required",
+                message,
+            } => HostAdoptError::new(HostAdoptErrorCode::ServerLockHeld, message),
+            DbError::Conflict {
+                code: "backup_verification_failed",
+                message,
+            } => HostAdoptError::new(HostAdoptErrorCode::AdoptVerificationFailed, message),
+            other => HostAdoptError::new(HostAdoptErrorCode::AdoptStagingFailed, other.to_string()),
+        })?;
+
+    for lock in &verified_locks {
+        lock.verify_still_owned().map_err(|err| {
+            HostAdoptError::new(HostAdoptErrorCode::ServerLockHeld, err.to_string())
+        })?;
+    }
+
+    let post_state = read_db_safety_snapshot(&db_path)?;
+    Ok(OfflineBackupRestoreResult {
+        ok: true,
+        restored: true,
+        db_path,
+        backup_path: abs_backup,
+        sqlite_sanitization,
+        memory_tombstone_sanitization,
+        estop_active: post_state.estop_active,
+        estop_epoch: post_state.estop_epoch,
     })
 }
 
@@ -2608,6 +2799,126 @@ mod tests {
                 Ok(())
             })
             .expect("verify physical removal");
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn adopt_restored_host_migrates_pre_tombstone_floor_db_and_boots_cleanly_on_next_open() {
+        let home = temp_home("pre-migration-adopt");
+        let db_path = home.join("agentflow.db");
+        {
+            let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+            db.upsert_provider_binding(
+                "bind-pre",
+                &json!({
+                    "harness": "codex",
+                    "model": "gpt-5",
+                    "authMode": "host_cli_login"
+                }),
+            )
+            .expect("upsert binding");
+            db.create_bot(&json!({
+                "botId": "bot-pre",
+                "slug": "bot-pre",
+                "displayName": "Pre Migration Bot",
+                "kind": "assistant",
+                "role": "Helper",
+                "bindingId": "bind-pre"
+            }))
+            .expect("create bot");
+            db.append_bot_memory_note(AppendMemoryNoteInput {
+                bot_id: "bot-pre",
+                note_id: "pre-revoked",
+                title: "Pre Revoked",
+                body: "QAXREVOKED_PRE_MIGRATION",
+                pinned: false,
+                priority: 5,
+                expires_at: None,
+                scope_ref: None,
+            })
+            .expect("append revoked");
+            db.append_bot_memory_note(AppendMemoryNoteInput {
+                bot_id: "bot-pre",
+                note_id: "pre-normal",
+                title: "Pre Normal",
+                body: "QAXNORMAL_PRE_MIGRATION",
+                pinned: false,
+                priority: 1,
+                expires_at: None,
+                scope_ref: None,
+            })
+            .expect("append normal");
+            db.with_conn(|conn| {
+                conn.execute_batch(
+                    "PRAGMA foreign_keys = OFF;
+                     INSERT INTO bot_memory_tombstones (bot_id, note_id, rev, forgotten_at)
+                     VALUES ('bot-pre', 'pre-revoked', 2, 1000);
+                     CREATE TABLE __legacy_bot_memory_tombstones (
+                         bot_id text NOT NULL,
+                         note_id text NOT NULL,
+                         rev integer NOT NULL,
+                         forgotten_at integer NOT NULL,
+                         CONSTRAINT bot_memory_tombstones_pk PRIMARY KEY(bot_id, note_id),
+                         CONSTRAINT fk_bot_memory_tombstones_bot_id_bots_bot_id_fk FOREIGN KEY (bot_id) REFERENCES bots(bot_id),
+                         CONSTRAINT bot_memory_tombstones_rev_chk CHECK(rev >= 1),
+                         CONSTRAINT bot_memory_tombstones_forgotten_at_chk CHECK(forgotten_at >= 0)
+                     );
+                     INSERT INTO __legacy_bot_memory_tombstones
+                     SELECT bot_id, note_id, rev, forgotten_at FROM bot_memory_tombstones;
+                     DROP TABLE bot_memory_tombstones;
+                     ALTER TABLE __legacy_bot_memory_tombstones RENAME TO bot_memory_tombstones;
+                     DROP TABLE IF EXISTS bot_memory_generation_floors;
+                     DROP TABLE IF EXISTS bot_conversation_resume_floors;
+                     DELETE FROM __drizzle_migrations WHERE name = '20261213010000_bot_memory_tombstones_detached';
+                     PRAGMA foreign_keys = ON;",
+                )?;
+                Ok(())
+            })
+            .expect("downgrade db to pre-migration schema");
+            db.close().expect("close pre-migration db");
+        }
+
+        let hold = Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(true),
+        });
+        let mut opts = AdoptRestoredHostOptions::new(home.clone(), hold);
+        opts.migrations_dir = Some(migrations_dir());
+        let res = adopt_restored_host(opts).expect("adopt pre-migration db must succeed");
+        assert!(res.ok);
+
+        let reopened = DeskDb::open(&db_path, Some(&migrations_dir()))
+            .expect("second DeskDb::open after pre-migration adopt must boot cleanly");
+        let notes = reopened
+            .list_bot_memory_notes("bot-pre", true)
+            .expect("list notes after second boot");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["noteId"], "pre-normal");
+
+        reopened
+            .with_conn(|conn| {
+                let mig_applied: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM __drizzle_migrations WHERE name = '20261213010000_bot_memory_tombstones_detached'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(mig_applied, 1);
+                let raw_revoked: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM p4_bot_memory_notes WHERE note_id = 'pre-revoked'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(raw_revoked, 0);
+                let floor_gen: i64 = conn.query_row(
+                    "SELECT min_generation FROM bot_memory_generation_floors WHERE bot_id = 'bot-pre'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert!(floor_gen >= 1);
+                Ok(())
+            })
+            .expect("verify drizzle migration recorded and tombstone purged");
 
         let _ = fs::remove_dir_all(&home);
     }

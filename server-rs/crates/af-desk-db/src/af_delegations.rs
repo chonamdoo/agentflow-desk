@@ -786,12 +786,13 @@ impl DeskDb {
                         message: format!("Conversation {conv_id} is queued for purge"),
                     });
                 }
-                let changed = tx.execute(
-                    "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at)
-                     VALUES (?1, ?2, NULL, ?3, ?3)
-                     ON CONFLICT(conversation_id) DO UPDATE SET updated_at = excluded.updated_at
-                     WHERE bot_conversations.bot_id = excluded.bot_id",
-                    params![conv_id, canonical_bot_id, now],
+                let changed = crate::write_bots::upsert_bot_conversation_with_floor_on_conn(
+                    tx,
+                    &conv_id,
+                    &canonical_bot_id,
+                    None,
+                    now,
+                    true,
                 )?;
                 if changed == 0 {
                     return Err(DbError::Conflict {

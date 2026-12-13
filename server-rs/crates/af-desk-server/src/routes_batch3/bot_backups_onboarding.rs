@@ -5,7 +5,7 @@ use std::time::UNIX_EPOCH;
 
 use af_desk_db::DbError;
 use af_desk_db::storage_maintenance::verify_sqlite_snapshot_readonly;
-use af_desk_db::write::{now_millis, sha256_lower_hex};
+use af_desk_db::write::sha256_lower_hex;
 use af_redact::redact_sensitive_text_untruncated;
 use bytes::Bytes;
 use http::StatusCode;
@@ -16,9 +16,6 @@ use serde_json::{Map, Value, json};
 use crate::auth::IngressMode;
 use crate::config::HostMode;
 use crate::event_hub::sync_db_events_and_notify;
-use crate::host_adopt::{
-    HostAdoptErrorCode, read_db_safety_snapshot, sanitize_and_verify_restored_desk_db,
-};
 use crate::routes_batch1::{Batch1Context, db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::bot_templates::first_chat_proposal_for_template;
@@ -295,7 +292,7 @@ fn resolve_verified_backup_file(
 
 pub(crate) async fn handle_restore_bot_backup(
     ctx: &Batch3Context<'_>,
-    b1: &Batch1Context<'_>,
+    _b1: &Batch1Context<'_>,
 ) -> Response<Full<Bytes>> {
     if let Some(resp) = require_local_owner(ctx) {
         return resp;
@@ -330,8 +327,6 @@ pub(crate) async fn handle_restore_bot_backup(
         Ok(pair) => pair,
         Err((status, code, msg)) => return ctx.err(status, code, &msg),
     };
-
-    let _exclusive = ctx.state.storage_gate.lock_exclusive().await;
     if let Err(err) = ctx
         .state
         .disk_guard
@@ -343,63 +338,30 @@ pub(crate) async fn handle_restore_bot_backup(
             &err.message,
         );
     }
-
-    let restore_res = run_db(ctx.db, move |db| {
-        let (report, memory_report) = db.restore_from_verified_backup_staged_with_memory_report(
-            &backup_path,
-            |live_db, staged_db| {
-                let live_snapshot =
-                    read_db_safety_snapshot(live_db).map_err(|err| DbError::Conflict {
-                        code: "backup_restore_failed",
-                        message: err.message,
-                    })?;
-                sanitize_and_verify_restored_desk_db(
-                    staged_db,
-                    &live_snapshot.epochs,
-                    live_snapshot.estop_active,
-                    live_snapshot.estop_epoch,
-                    now_millis(),
-                )
-                .map_err(|err| match err.code {
-                    HostAdoptErrorCode::AdoptVerificationFailed => DbError::Conflict {
-                        code: "backup_verification_failed",
-                        message: err.message,
-                    },
-                    _ => DbError::InvalidInput {
-                        code: "backup_restore_failed",
-                        message: err.message,
-                    },
-                })
-            },
-        )?;
-        let (estop_active, _, estop_epoch) = db.get_estop_state()?;
-        Ok((report, memory_report, estop_active, estop_epoch))
-    })
-    .await;
-
-    match restore_res {
-        Ok((report, memory_report, estop_active, estop_epoch)) => {
-            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-            json_response_opts(
-                StatusCode::OK,
-                &json!({
-                    "ok": true,
-                    "restored": true,
-                    "fileName": file_name,
-                    "byteLen": byte_len,
-                    "sqliteSanitization": report,
-                    "memoryTombstoneSanitization": memory_report,
-                    "postRestoreState": {
-                        "estopActive": estop_active,
-                        "estopEpoch": estop_epoch,
-                    },
-                }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            )
-        }
-        Err(err) => db_error_response(err, b1),
+    let header_ok = {
+        use std::io::Read as _;
+        let mut hdr = [0u8; 16];
+        byte_len >= 16
+            && fs::File::open(&backup_path)
+                .and_then(|mut f| f.read_exact(&mut hdr))
+                .is_ok()
+            && &hdr == b"SQLite format 3\0"
+    };
+    if !header_ok {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_backup_file",
+            "Backup file is not a valid SQLite database",
+        );
     }
+
+    ctx.err(
+        StatusCode::CONFLICT,
+        "offline_restore_required",
+        &format!(
+            "Online backup restore is disabled per §26.4; stop the Desk server and run offline restore under desk.server.lock: af-desk-host host restore --backup {file_name}"
+        ),
+    )
 }
 
 async fn load_active_bot_for_onboarding(
@@ -797,7 +759,6 @@ pub(crate) async fn handle_register_bot_mcp_connector(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -811,6 +772,10 @@ mod tests {
     use tokio::net::TcpStream;
 
     use crate::config::{Config, HostMode};
+    use crate::host_adopt::{
+        HostAdoptErrorCode, OfflineBackupRestoreOptions, restore_backup_offline,
+    };
+    use crate::host_cli::{CliDeps, execute as execute_host_cli};
     use crate::server::{RunningServer, spawn_server_with_isolated_discovery};
 
     const TOKEN: &str = "bots-817-memory-tombstone-e2e-token-0123456789abcdef";
@@ -879,10 +844,6 @@ mod tests {
                 data_dir,
                 root,
             }
-        }
-
-        async fn start(label: &str) -> Self {
-            Self::start_at(temp_root(label)).await
         }
 
         fn port(&self) -> u16 {
@@ -1104,62 +1065,101 @@ mod tests {
         assert_eq!(scoped_restore["error"]["code"], "invalid_restore_request");
         assert!(projected_memory.exists());
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let (st, live_note_resp) = req_json(
-                h.port(),
-                "POST",
-                &format!("/api/bots/{bot_id}/memory"),
-                Some(json!({
-                    "noteId": "qax-live-before-ro-fail",
-                    "title": "Live Before Readonly Fail",
-                    "body": "MUST_STAY_WHEN_MEMORY_MD_LOCKED"
-                })),
-            )
-            .await;
-            assert_eq!(st, StatusCode::CREATED, "{live_note_resp}");
+        let (st, live_note_resp) = req_json(
+            h.port(),
+            "POST",
+            &format!("/api/bots/{bot_id}/memory"),
+            Some(json!({
+                "noteId": "qax-live-before-ro-fail",
+                "title": "Live Before Readonly Fail",
+                "body": "MUST_STAY_WHEN_MEMORY_MD_LOCKED"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{live_note_resp}");
 
-            fs::set_permissions(&projected_dir, fs::Permissions::from_mode(0o555))
-                .expect("chmod readonly projected dir");
-            let (st, ro_err) = req_json(
-                h.port(),
-                "POST",
-                "/api/bots/backups/restore",
-                Some(json!({ "fileName": file_name })),
-            )
-            .await;
-            fs::set_permissions(&projected_dir, fs::Permissions::from_mode(0o755))
-                .expect("restore projected dir permissions");
-            assert_eq!(st, StatusCode::CONFLICT, "{ro_err}");
-            assert_eq!(ro_err["error"]["code"], "projected_memory_cleanup_failed");
-            assert!(projected_memory.exists());
-
-            let (st, list_after_ro_fail) = req_json(
-                h.port(),
-                "GET",
-                &format!("/api/bots/{bot_id}/memory?includeInactive=true"),
-                None,
-            )
-            .await;
-            assert_eq!(st, StatusCode::OK, "{list_after_ro_fail}");
-            assert!(
-                list_after_ro_fail["notes"]
-                    .as_array()
-                    .expect("notes")
-                    .iter()
-                    .any(|n| n["noteId"] == "qax-live-before-ro-fail")
-            );
-        }
-
-        let (st, restore_resp) = req_json(
+        let (st, online_rejected) = req_json(
             h.port(),
             "POST",
             "/api/bots/backups/restore",
             Some(json!({ "fileName": file_name })),
         )
         .await;
-        assert_eq!(st, StatusCode::OK, "{restore_resp}");
+        assert_eq!(st, StatusCode::CONFLICT, "{online_rejected}");
+        assert_eq!(online_rejected["error"]["code"], "offline_restore_required");
+        assert!(projected_memory.exists());
+
+        let data_dir = h.data_dir.clone();
+        let lock_home = root.join("home");
+        let backup_file = data_dir.join("backups").join(&file_name);
+
+        let mut running_opts =
+            OfflineBackupRestoreOptions::new(data_dir.clone(), backup_file.clone());
+        running_opts.lock_home = Some(lock_home.clone());
+        running_opts.migrations_dir = Some(migrations_dir());
+        let lock_err = restore_backup_offline(running_opts)
+            .expect_err("offline restore must reject while Desk server holds desk.server.lock");
+        assert_eq!(lock_err.code, HostAdoptErrorCode::ServerLockHeld);
+
+        h.shutdown().await;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&projected_dir, fs::Permissions::from_mode(0o555))
+                .expect("chmod readonly projected dir");
+            let mut ro_opts =
+                OfflineBackupRestoreOptions::new(data_dir.clone(), backup_file.clone());
+            ro_opts.lock_home = Some(lock_home.clone());
+            ro_opts.migrations_dir = Some(migrations_dir());
+            let ro_err = restore_backup_offline(ro_opts)
+                .expect_err("readonly projected dir must fail closed");
+            fs::set_permissions(&projected_dir, fs::Permissions::from_mode(0o755))
+                .expect("restore projected dir permissions");
+            assert_eq!(ro_err.code, HostAdoptErrorCode::AdoptStagingFailed);
+            assert!(ro_err.message.contains("projected_memory_cleanup_failed"));
+            assert!(projected_memory.exists());
+
+            let check_db =
+                af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir()))
+                    .expect("reopen live db after failed offline restore");
+            let notes = check_db
+                .list_bot_memory_notes(&bot_id, true)
+                .expect("list preserved live notes");
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n["noteId"] == "qax-live-before-ro-fail")
+            );
+            check_db.close().expect("close check db");
+        }
+
+        let cli_args = vec![
+            "host".to_string(),
+            "restore".to_string(),
+            "--backup".to_string(),
+            file_name.clone(),
+            "--home".to_string(),
+            data_dir.to_string_lossy().to_string(),
+            "--lock-home".to_string(),
+            lock_home.to_string_lossy().to_string(),
+            "--json".to_string(),
+        ];
+        let cli_out = execute_host_cli(
+            &cli_args,
+            &CliDeps {
+                skip_server_discovery: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            cli_out.exit_code, 0,
+            "stdout={} stderr={}",
+            cli_out.stdout, cli_out.stderr
+        );
+        let restore_resp: Value =
+            serde_json::from_str(&cli_out.stdout).expect("parse cli restore json");
         assert_eq!(restore_resp["ok"], true);
         assert_eq!(restore_resp["restored"], true);
         assert_eq!(
@@ -1176,8 +1176,10 @@ mod tests {
         );
         assert!(!projected_memory.exists());
 
+        let h2 = Harness::start_at(root.clone()).await;
+
         let (st, list_after_restore) = req_json(
-            h.port(),
+            h2.port(),
             "GET",
             &format!("/api/bots/{bot_id}/memory?includeInactive=true"),
             None,
@@ -1189,7 +1191,7 @@ mod tests {
         assert_eq!(notes_after_restore[0]["noteId"], "qax-normal-note");
 
         let (st, pack_after_restore) = req_json(
-            h.port(),
+            h2.port(),
             "GET",
             &format!("/api/bots/{bot_id}/memory/pack"),
             None,
@@ -1201,7 +1203,7 @@ mod tests {
         assert!(pack_rendered.contains("QAXNORMAL"));
 
         let (st, prep_after_restore) = req_json(
-            h.port(),
+            h2.port(),
             "POST",
             &format!("/api/bots/{bot_id}/turns/prepare"),
             Some(json!({
@@ -1229,7 +1231,7 @@ mod tests {
         );
 
         let (st, readd_err) = req_json(
-            h.port(),
+            h2.port(),
             "POST",
             &format!("/api/bots/{bot_id}/memory"),
             Some(json!({
@@ -1243,22 +1245,23 @@ mod tests {
         assert_eq!(readd_err["error"]["code"], "note_forgotten");
 
         let (st, search_resp) = req_json(
-            h.port(),
+            h2.port(),
             "GET",
             "/api/search/transcripts?q=QAXREVOKED",
             None,
         )
         .await;
         assert_eq!(st, StatusCode::OK, "{search_resp}");
-        assert!(
-            search_resp["items"]
+        assert_eq!(
+            search_resp["hits"]
                 .as_array()
-                .map(|a| a.is_empty())
-                .unwrap_or(true)
+                .expect("transcript search hits array")
+                .len(),
+            0
         );
 
         let (st, owner_new_note) = req_json(
-            h.port(),
+            h2.port(),
             "POST",
             &format!("/api/bots/{bot_id}/memory"),
             Some(json!({
@@ -1270,41 +1273,38 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::CREATED, "{owner_new_note}");
 
-        {
-            let export_db =
-                af_desk_db::DeskDb::open(&h.data_dir.join("agentflow.db"), Some(&migrations_dir()))
-                    .expect("open db for projection export");
-            let session_dir = h.root.join("session-export");
-            fs::create_dir_all(&session_dir).expect("mkdir session export");
-            let mat = export_db
-                .materialize_bot_home_views(
-                    &bot_id,
-                    &h.data_dir.join("bots"),
-                    Some(&session_dir),
-                    &BTreeMap::new(),
-                )
-                .expect("materialize bot home and session views");
-            let mem_export =
-                fs::read_to_string(mat["memoryPath"].as_str().expect("memoryPath")).expect("read");
-            assert!(!mem_export.contains("QAXREVOKED"));
-            assert!(mem_export.contains("QAXNORMAL"));
-            assert!(mem_export.contains("QAXOWNER_EXPLICIT_DECISION"));
-            let agents_export = fs::read_to_string(
-                mat["sessionProjection"]["agentsMdPath"]
-                    .as_str()
-                    .expect("agentsMdPath"),
-            )
-            .expect("read AGENTS.md");
-            assert!(!agents_export.contains("QAXREVOKED"));
-            assert!(agents_export.contains("QAXNORMAL"));
-        }
+        let session_dir = h2.data_dir.join("session-export");
+        fs::create_dir_all(&session_dir).expect("mkdir session export");
+        let (st, mat) = req_json(
+            h2.port(),
+            "POST",
+            &format!("/api/bots/{bot_id}/home/materialize"),
+            Some(json!({
+                "sessionDir": session_dir.to_string_lossy()
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{mat}");
+        let mem_export =
+            fs::read_to_string(mat["memoryPath"].as_str().expect("memoryPath")).expect("read");
+        assert!(!mem_export.contains("QAXREVOKED"));
+        assert!(mem_export.contains("QAXNORMAL"));
+        assert!(mem_export.contains("QAXOWNER_EXPLICIT_DECISION"));
+        let agents_export = fs::read_to_string(
+            mat["sessionProjection"]["agentsMdPath"]
+                .as_str()
+                .expect("agentsMdPath"),
+        )
+        .expect("read AGENTS.md");
+        assert!(!agents_export.contains("QAXREVOKED"));
+        assert!(agents_export.contains("QAXNORMAL"));
 
-        h.shutdown().await;
+        h2.shutdown().await;
 
-        let h2 = Harness::start_at(root).await;
+        let h3 = Harness::start_at(root).await;
 
         let (st, list_restarted) = req_json(
-            h2.port(),
+            h3.port(),
             "GET",
             &format!("/api/bots/{bot_id}/memory?includeInactive=true"),
             None,
@@ -1330,7 +1330,7 @@ mod tests {
         );
 
         let (st, pack_restarted) = req_json(
-            h2.port(),
+            h3.port(),
             "GET",
             &format!("/api/bots/{bot_id}/memory/pack"),
             None,
@@ -1343,7 +1343,7 @@ mod tests {
         assert!(restarted_pack.contains("QAXOWNER_EXPLICIT_DECISION"));
 
         let (st, prep_restarted) = req_json(
-            h2.port(),
+            h3.port(),
             "POST",
             &format!("/api/bots/{bot_id}/turns/prepare"),
             Some(json!({
@@ -1364,12 +1364,13 @@ mod tests {
         assert!(!restarted_ids.iter().any(|id| id == "qax-revoked-note"));
         assert!(restarted_ids.iter().any(|id| id == "qax-normal-note"));
 
-        h2.shutdown_and_cleanup().await;
+        h3.shutdown_and_cleanup().await;
     }
 
     #[tokio::test]
     async fn http_two_hop_restore_across_missing_bot_backup_still_blocks_revoked_memory() {
-        let h = Harness::start("two-hop-http").await;
+        let root = temp_root("two-hop-http");
+        let h = Harness::start_at(root.clone()).await;
 
         let (st, bot1_resp) = req_json(
             h.port(),
@@ -1452,38 +1453,46 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK, "{forget_resp}");
 
-        let (st, hop1_resp) = req_json(
-            h.port(),
-            "POST",
-            "/api/bots/backups/restore",
-            Some(json!({ "fileName": backup0_name })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK, "{hop1_resp}");
+        let data_dir = h.data_dir.clone();
+        let lock_home = root.join("home");
+        h.shutdown().await;
+
+        let mut hop1_opts = OfflineBackupRestoreOptions::new(
+            data_dir.clone(),
+            data_dir.join("backups").join(&backup0_name),
+        );
+        hop1_opts.lock_home = Some(lock_home.clone());
+        hop1_opts.migrations_dir = Some(migrations_dir());
+        let hop1_res = restore_backup_offline(hop1_opts).expect("offline hop 1 restore");
         assert_eq!(
-            hop1_resp["memoryTombstoneSanitization"]["preservedTombstones"],
+            hop1_res.memory_tombstone_sanitization.preserved_tombstones,
+            1
+        );
+        assert_eq!(
+            hop1_res.memory_tombstone_sanitization.purged_memory_notes,
+            0
+        );
+
+        let mut hop2_opts = OfflineBackupRestoreOptions::new(
+            data_dir.clone(),
+            data_dir.join("backups").join(&backup1_name),
+        );
+        hop2_opts.lock_home = Some(lock_home);
+        hop2_opts.migrations_dir = Some(migrations_dir());
+        let hop2_res = restore_backup_offline(hop2_opts).expect("offline hop 2 restore");
+        assert_eq!(
+            hop2_res.memory_tombstone_sanitization.preserved_tombstones,
+            1
+        );
+        assert_eq!(
+            hop2_res.memory_tombstone_sanitization.purged_memory_notes,
             1
         );
 
-        let (st, hop2_resp) = req_json(
-            h.port(),
-            "POST",
-            "/api/bots/backups/restore",
-            Some(json!({ "fileName": backup1_name })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK, "{hop2_resp}");
-        assert_eq!(
-            hop2_resp["memoryTombstoneSanitization"]["preservedTombstones"],
-            1
-        );
-        assert_eq!(
-            hop2_resp["memoryTombstoneSanitization"]["purgedMemoryNotes"],
-            1
-        );
+        let h2 = Harness::start_at(root).await;
 
         let (st, list_after) = req_json(
-            h.port(),
+            h2.port(),
             "GET",
             &format!("/api/bots/{bot2_id}/memory?includeInactive=true"),
             None,
@@ -1495,7 +1504,7 @@ mod tests {
         assert_eq!(notes[0]["noteId"], "bot2-normal");
 
         let (st, pack_after) = req_json(
-            h.port(),
+            h2.port(),
             "GET",
             &format!("/api/bots/{bot2_id}/memory/pack"),
             None,
@@ -1506,6 +1515,6 @@ mod tests {
         assert!(!rendered.contains("QAXREVOKED_HTTP_HOP2"));
         assert!(rendered.contains("QAXNORMAL_HTTP_HOP2"));
 
-        h.shutdown_and_cleanup().await;
+        h2.shutdown_and_cleanup().await;
     }
 }

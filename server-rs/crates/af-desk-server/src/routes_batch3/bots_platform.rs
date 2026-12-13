@@ -6949,6 +6949,7 @@ async fn handle_bot_subroute(
             }
         }
 
+        let _exclusive = ctx.state.storage_gate.lock_exclusive().await;
         let res = run_db(ctx.db, move |db| {
             db.materialize_bot_home_views(
                 &bot_id,
