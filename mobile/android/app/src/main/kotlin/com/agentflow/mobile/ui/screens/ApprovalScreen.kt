@@ -84,8 +84,9 @@ fun ApprovalPanel(
         else -> ButtonPhase.IDLE
     }
     val busy = phase != ButtonPhase.IDLE
+    val isTerminal = item.approvalId in inbox.terminalApprovalIds
     val isOutboundSend = item.sendPreview != null || descriptor.actionClass == ActionClass.SEND
-    val canAct = if (isOutboundSend) {
+    val scopeAllowsAction = if (isOutboundSend) {
         BotControlPolicy.canApproveOutboundSend(scope, estopActive, hostMode)
     } else {
         MobileScope.isMobileOwner(scope) &&
@@ -93,6 +94,7 @@ fun ApprovalPanel(
             hostMode != HostMode.QUARANTINE &&
             hostMode != HostMode.ADOPTING
     }
+    val canAct = !isTerminal && scopeAllowsAction
     var rejecting by rememberSaveable(item.approvalId) { mutableStateOf(false) }
     val refusal = inbox.lastOutcome?.takeIf { it.approvalId == item.approvalId && !it.accepted }
 
@@ -128,6 +130,7 @@ fun ApprovalPanel(
         }
         if (!canAct) {
             val blockReason = when {
+                isTerminal -> "이 승인 요청은 이미 처리되었거나 만료되어 다시 실행할 수 없습니다."
                 estopActive -> "전체 봇 멈춤이 켜져 있어 승인·거절할 수 없습니다."
                 !MobileScope.isMobileOwner(scope) -> "보기만 권한에서는 승인·거절할 수 없습니다."
                 isOutboundSend && hostMode == HostMode.BOOT_HOLD -> "재개 대기 중에는 외부 전송을 승인할 수 없습니다."

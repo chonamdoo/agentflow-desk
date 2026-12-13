@@ -9,6 +9,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -257,5 +258,32 @@ class ApprovalScreenRenderAndMeasurementTest {
         readState = ApprovalScreenReadState.Authoritative
         composeRule.waitForIdle()
         composeRule.onNodeWithText("이 확인 요청은 더 이상 대기 중이 아닙니다").assertIsDisplayed()
+    }
+
+    @Test
+    fun approvalPanelDisablesActionsWhenApprovalIsInTerminalConflictSet() {
+        val item = sampleApproval()
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(Modifier.width(360.dp).fillMaxSize()) {
+                    ApprovalScreen(
+                        item = item,
+                        inbox = InboxUiState(
+                            readState = ApprovalScreenReadState.Authoritative,
+                            terminalApprovalIds = setOf(item.approvalId),
+                        ),
+                        nowMs = nowMs,
+                        dispatch = {},
+                        onBack = {},
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("이미 처리되었거나 만료되어 다시 실행할 수 없습니다.", substring = true)
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeRule.onNodeWithText("승인").performScrollTo().assertIsNotEnabled()
+        composeRule.onNodeWithText("거절").performScrollTo().assertIsNotEnabled()
     }
 }

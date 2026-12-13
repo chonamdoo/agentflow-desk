@@ -135,6 +135,8 @@ import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.HostSessionKey
+import com.agentflow.mobile.core.model.toSessionKey
 import com.agentflow.mobile.domain.repository.BotChatRepository
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
@@ -349,7 +351,7 @@ class InboxViewModel @Inject constructor(
     private val effectChannel = Channel<InboxUiEffect>(Channel.BUFFERED)
     val effects: Flow<InboxUiEffect> = effectChannel.receiveAsFlow()
 
-    private var lastObservedHost: HostProfile? = null
+    private var lastSessionKey: HostSessionKey? = null
 
     init {
         viewModelScope.launch {
@@ -357,28 +359,32 @@ class InboxViewModel @Inject constructor(
                 hostRepository.activeProfile,
                 sessionExpiry.epochs,
                 approvalFeedStore.state,
-            ) { host, epochs, feedState ->
-                Triple(host, epochs, feedState)
-            }.collect { (host, epochs, feedState) ->
-                val hostChanged = lastObservedHost != null && host != lastObservedHost
-                if (hostChanged) {
-                    approvalFeedStore.reset()
-                    dispatchLedger.reset()
-                }
-                lastObservedHost = host
-                val effectiveFeedState = if (hostChanged) null else feedState
+            ) { host, epochs, storedEntry ->
+                Triple(host, epochs, storedEntry)
+            }.collect { (host, epochs, storedEntry) ->
+                val currentKey = host?.toSessionKey()
+                val sessionChanged = lastSessionKey != null && currentKey != lastSessionKey
+                lastSessionKey = currentKey
+                val matchedFeed = storedEntry
+                    ?.takeIf { currentKey != null && it.sessionKey == currentKey }
+                    ?.feedState
                 val nextReadState = when {
                     host == null -> ApprovalScreenReadState.Disconnected
                     epochs[host.id] == host.pairedAtEpochMs -> ApprovalScreenReadState.AuthExpired
-                    effectiveFeedState == null -> ApprovalScreenReadState.Loading
-                    effectiveFeedState is ApprovalFeedState.Error -> ApprovalScreenReadState.Error(
-                        kind = effectiveFeedState.kind,
-                        message = effectiveFeedState.message,
-                        httpStatus = effectiveFeedState.httpStatus,
+                    matchedFeed == null -> ApprovalScreenReadState.Loading
+                    matchedFeed is ApprovalFeedState.Error -> ApprovalScreenReadState.Error(
+                        kind = matchedFeed.kind,
+                        message = matchedFeed.message,
+                        httpStatus = matchedFeed.httpStatus,
                     )
                     else -> ApprovalScreenReadState.Authoritative
                 }
-                dispatch(InboxUiIntent.FeedReadStateChanged(nextReadState))
+                if (sessionChanged) {
+                    dispatchLedger.reset()
+                    dispatch(InboxUiIntent.HostSessionReset(nextReadState))
+                } else {
+                    dispatch(InboxUiIntent.FeedReadStateChanged(nextReadState))
+                }
             }
         }
         viewModelScope.launch {

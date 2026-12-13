@@ -51,6 +51,7 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.VpnTransportState
+import com.agentflow.mobile.core.model.toSessionKey
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
@@ -218,6 +219,8 @@ class AppViewModelsTest {
         assertEquals(0, vm.state.value.dispatchMetrics.totalDispatchAttempts)
 
         feedStore.record(
+            host.toSessionKey(),
+            feedStore.nextGeneration(),
             ApprovalFeedState.Error(
                 kind = ApprovalReadFailureKind.SERVER_ERROR,
                 message = "서버 오류 (HTTP 500)",
@@ -248,10 +251,11 @@ class AppViewModelsTest {
             expiresAtEpochMs = 1797078279232L,
             cardId = "apr:apr-vm-1",
         )
-        feedStore.record(ApprovalFeedState.Loaded(listOf(approvalItem)))
+        feedStore.record(host.toSessionKey(), feedStore.nextGeneration(), ApprovalFeedState.Loaded(listOf(approvalItem)))
         runCurrent()
         assertEquals(ApprovalScreenReadState.Authoritative, vm.state.value.readState)
 
+        vm.dispatch(InboxUiIntent.UpdateRejectDraft(approvalItem.approvalId, "임시 사유"))
         vm.dispatch(InboxUiIntent.RequestDecision(approvalItem, ApprovalScopeChoice.ONCE))
         vm.dispatch(InboxUiIntent.RequestDecision(approvalItem, ApprovalScopeChoice.REJECT))
         runCurrent()
@@ -261,8 +265,26 @@ class AppViewModelsTest {
         vm.dispatch(InboxUiIntent.RequestDecision(approvalItem, ApprovalScopeChoice.ONCE))
         runCurrent()
         assertEquals(1, resolveCalls)
+        assertTrue(approvalItem.approvalId in vm.state.value.awaitingSnapshotIds)
+        assertTrue(vm.state.value.lastOutcome != null)
 
-        sessionExpiry.expire(host)
+        val hostB = sampleHost(pairedAtEpochMs = 9_999L).copy(
+            id = "pair-host-b",
+            baseUrl = "https://host-b.tail9f.ts.net",
+        )
+        hostRepo.activeProfile.value = hostB
+        runCurrent()
+        assertEquals(ApprovalScreenReadState.Loading, vm.state.value.readState)
+        assertTrue(vm.state.value.awaitingSnapshotIds.isEmpty())
+        assertTrue(vm.state.value.pendingApprovalIds.isEmpty())
+        assertTrue(vm.state.value.rejectDraftById.isEmpty())
+        assertEquals(null, vm.state.value.lastOutcome)
+
+        feedStore.record(hostB.toSessionKey(), feedStore.nextGeneration(), ApprovalFeedState.Loaded(emptyList()))
+        runCurrent()
+        assertEquals(ApprovalScreenReadState.Authoritative, vm.state.value.readState)
+
+        sessionExpiry.expire(hostB)
         runCurrent()
         assertEquals(ApprovalScreenReadState.AuthExpired, vm.state.value.readState)
     }

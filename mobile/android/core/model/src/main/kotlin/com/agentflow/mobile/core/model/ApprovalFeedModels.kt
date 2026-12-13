@@ -10,6 +10,19 @@ enum class ApprovalReadFailureKind {
 }
 
 @Immutable
+data class HostSessionKey(
+    val hostId: String,
+    val baseUrl: String,
+    val pairedAtEpochMs: Long,
+)
+
+fun HostProfile.toSessionKey(): HostSessionKey = HostSessionKey(
+    hostId = id,
+    baseUrl = baseUrl,
+    pairedAtEpochMs = pairedAtEpochMs,
+)
+
+@Immutable
 sealed interface ApprovalFeedState {
     @Immutable
     data class Loaded(val items: List<BotApprovalItem>) : ApprovalFeedState {
@@ -24,6 +37,13 @@ sealed interface ApprovalFeedState {
         val httpStatus: Int? = null,
     ) : ApprovalFeedState
 }
+
+@Immutable
+data class ApprovalFeedEntry(
+    val sessionKey: HostSessionKey,
+    val generation: Long,
+    val feedState: ApprovalFeedState,
+)
 
 @Immutable
 sealed interface ApprovalScreenReadState {
@@ -48,20 +68,31 @@ enum class ApprovalLifecycleState {
     REFUSED,
 }
 
+enum class ApprovalDispatchOutcomeKind {
+    PENDING_RESPONSE,
+    ACCEPTED,
+    REJECTED_BY_SERVER,
+    AMBIGUOUS_NETWORK_ERROR,
+    BLOCKED_BEFORE_DISPATCH,
+}
+
 @Immutable
 data class ApprovalDispatchMetrics(
     val totalDispatchAttempts: Int = 0,
     val acceptedDispatches: Int = 0,
     val failedDispatches: Int = 0,
+    val ambiguousDispatches: Int = 0,
     val blockedBeforeDispatch: Int = 0,
     val byApprovalId: Map<String, Int> = emptyMap(),
 )
 
 @Immutable
 data class ApprovalDispatchRecord(
+    val recordId: Long,
     val approvalId: String,
     val action: String,
     val dispatchedToNetwork: Boolean,
+    val outcome: ApprovalDispatchOutcomeKind,
     val httpStatus: Int?,
     val errorCode: String?,
     val totalDispatchCountAfter: Int,

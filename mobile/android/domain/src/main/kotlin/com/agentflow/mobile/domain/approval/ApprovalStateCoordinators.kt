@@ -1,35 +1,61 @@
 package com.agentflow.mobile.domain.approval
 
-import com.agentflow.mobile.core.model.ApprovalDispatchMetrics
+import com.agentflow.mobile.core.model.ApprovalDispatchOutcomeKind
 import com.agentflow.mobile.core.model.ApprovalDispatchRecord
 import com.agentflow.mobile.core.model.ApprovalDispatchSnapshot
+import com.agentflow.mobile.core.model.ApprovalFeedEntry
 import com.agentflow.mobile.core.model.ApprovalFeedState
 import com.agentflow.mobile.core.model.ApprovalLifecycleState
+import com.agentflow.mobile.core.model.HostSessionKey
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 
 @Singleton
 class ApprovalFeedStateStore @Inject constructor() {
-    private val mutableState = MutableStateFlow<ApprovalFeedState?>(null)
-    val state: StateFlow<ApprovalFeedState?> = mutableState.asStateFlow()
+    private val lock = Any()
+    private val generationSeq = AtomicLong(0L)
+    private val mutableState = MutableStateFlow<ApprovalFeedEntry?>(null)
+    val state: StateFlow<ApprovalFeedEntry?> = mutableState.asStateFlow()
 
-    fun record(feedState: ApprovalFeedState) {
-        mutableState.value = feedState
+    fun nextGeneration(): Long = generationSeq.incrementAndGet()
+
+    fun record(sessionKey: HostSessionKey, generation: Long, feedState: ApprovalFeedState) {
+        synchronized(lock) {
+            val current = mutableState.value
+            if (current != null && current.sessionKey == sessionKey && generation < current.generation) {
+                return
+            }
+            mutableState.value = ApprovalFeedEntry(
+                sessionKey = sessionKey,
+                generation = generation,
+                feedState = feedState,
+            )
+        }
+    }
+
+    fun clearForSession(sessionKey: HostSessionKey) {
+        synchronized(lock) {
+            if (mutableState.value?.sessionKey == sessionKey) {
+                mutableState.value = null
+            }
+        }
     }
 
     fun reset() {
-        mutableState.value = null
+        synchronized(lock) {
+            mutableState.value = null
+        }
     }
 }
 
 @Singleton
 class ApprovalDispatchLedger @Inject constructor() {
-    private val lock = Mutex()
+    private val lock = Any()
+    private val recordSeq = AtomicLong(0L)
     private val inFlightIds = mutableSetOf<String>()
     private val mutableSnapshot = MutableStateFlow(ApprovalDispatchSnapshot())
     val state: StateFlow<ApprovalDispatchSnapshot> = mutableSnapshot.asStateFlow()
@@ -39,9 +65,13 @@ class ApprovalDispatchLedger @Inject constructor() {
     fun stateOf(approvalId: String): ApprovalLifecycleState =
         mutableSnapshot.value.states[approvalId] ?: ApprovalLifecycleState.PENDING
 
-    suspend fun tryBeginFlight(approvalId: String): Boolean = lock.withLock {
+    fun isInFlight(approvalId: String): Boolean = synchronized(lock) {
+        approvalId in inFlightIds
+    }
+
+    fun tryBeginFlight(approvalId: String): Boolean = synchronized(lock) {
         if (!inFlightIds.add(approvalId)) {
-            return@withLock false
+            return false
         }
         val current = mutableSnapshot.value
         mutableSnapshot.value = current.copy(
@@ -50,99 +80,144 @@ class ApprovalDispatchLedger @Inject constructor() {
         true
     }
 
-    suspend fun recordBlockedBeforeDispatch(
+    fun recordBlockedBeforeDispatch(
         approvalId: String,
         action: String,
         nextState: ApprovalLifecycleState?,
         httpStatus: Int? = null,
         errorCode: String? = null,
         releaseFlight: Boolean = false,
-    ) = lock.withLock {
-        if (releaseFlight) {
-            inFlightIds.remove(approvalId)
+    ) {
+        synchronized(lock) {
+            if (releaseFlight) {
+                inFlightIds.remove(approvalId)
+            }
+            val current = mutableSnapshot.value
+            val nextMetrics = current.metrics.copy(
+                blockedBeforeDispatch = current.metrics.blockedBeforeDispatch + 1,
+            )
+            val nextStates = if (nextState != null) {
+                current.states + (approvalId to nextState)
+            } else {
+                current.states
+            }
+            val nextRecord = ApprovalDispatchRecord(
+                recordId = recordSeq.incrementAndGet(),
+                approvalId = approvalId,
+                action = action,
+                dispatchedToNetwork = false,
+                outcome = ApprovalDispatchOutcomeKind.BLOCKED_BEFORE_DISPATCH,
+                httpStatus = httpStatus,
+                errorCode = errorCode,
+                totalDispatchCountAfter = nextMetrics.totalDispatchAttempts,
+            )
+            mutableSnapshot.value = current.copy(
+                metrics = nextMetrics,
+                states = nextStates,
+                records = (current.records + nextRecord).takeLast(MAX_RECORDS),
+            )
         }
-        val current = mutableSnapshot.value
-        val nextMetrics = current.metrics.copy(
-            blockedBeforeDispatch = current.metrics.blockedBeforeDispatch + 1,
-        )
-        val nextStates = if (nextState != null) {
-            current.states + (approvalId to nextState)
-        } else {
-            current.states
-        }
-        val nextRecord = ApprovalDispatchRecord(
-            approvalId = approvalId,
-            action = action,
-            dispatchedToNetwork = false,
-            httpStatus = httpStatus,
-            errorCode = errorCode,
-            totalDispatchCountAfter = nextMetrics.totalDispatchAttempts,
-        )
-        mutableSnapshot.value = current.copy(
-            metrics = nextMetrics,
-            states = nextStates,
-            records = (current.records + nextRecord).takeLast(MAX_RECORDS),
-        )
     }
 
-    suspend fun recordNetworkDispatch(
+    fun beginNetworkDispatch(
         approvalId: String,
         action: String,
-        accepted: Boolean,
-        httpStatus: Int?,
-        errorCode: String?,
-        nextState: ApprovalLifecycleState,
-    ) = lock.withLock {
-        inFlightIds.remove(approvalId)
+    ): Long = synchronized(lock) {
         val current = mutableSnapshot.value
         val previousForId = current.metrics.byApprovalId[approvalId] ?: 0
         val nextTotal = current.metrics.totalDispatchAttempts + 1
         val nextMetrics = current.metrics.copy(
             totalDispatchAttempts = nextTotal,
-            acceptedDispatches = current.metrics.acceptedDispatches + if (accepted) 1 else 0,
-            failedDispatches = current.metrics.failedDispatches + if (accepted) 0 else 1,
             byApprovalId = current.metrics.byApprovalId + (approvalId to (previousForId + 1)),
         )
+        val id = recordSeq.incrementAndGet()
         val nextRecord = ApprovalDispatchRecord(
+            recordId = id,
             approvalId = approvalId,
             action = action,
             dispatchedToNetwork = true,
-            httpStatus = httpStatus,
-            errorCode = errorCode,
+            outcome = ApprovalDispatchOutcomeKind.PENDING_RESPONSE,
+            httpStatus = null,
+            errorCode = null,
             totalDispatchCountAfter = nextTotal,
         )
         mutableSnapshot.value = current.copy(
             metrics = nextMetrics,
-            states = current.states + (approvalId to nextState),
+            states = current.states + (approvalId to ApprovalLifecycleState.DISPATCHING),
             records = (current.records + nextRecord).takeLast(MAX_RECORDS),
         )
+        id
     }
 
-    suspend fun releaseFlightOnException(approvalId: String) = lock.withLock {
-        inFlightIds.remove(approvalId)
-        val current = mutableSnapshot.value
-        if (current.states[approvalId] == ApprovalLifecycleState.DISPATCHING) {
+    fun completeNetworkDispatch(
+        recordId: Long,
+        approvalId: String,
+        outcome: ApprovalDispatchOutcomeKind,
+        httpStatus: Int?,
+        errorCode: String?,
+        nextState: ApprovalLifecycleState,
+    ) {
+        synchronized(lock) {
+            inFlightIds.remove(approvalId)
+            val current = mutableSnapshot.value
+            val nextMetrics = current.metrics.copy(
+                acceptedDispatches = current.metrics.acceptedDispatches +
+                    if (outcome == ApprovalDispatchOutcomeKind.ACCEPTED) 1 else 0,
+                failedDispatches = current.metrics.failedDispatches +
+                    if (outcome == ApprovalDispatchOutcomeKind.REJECTED_BY_SERVER) 1 else 0,
+                ambiguousDispatches = current.metrics.ambiguousDispatches +
+                    if (outcome == ApprovalDispatchOutcomeKind.AMBIGUOUS_NETWORK_ERROR) 1 else 0,
+            )
+            val updatedRecords = current.records.map { record ->
+                if (record.recordId == recordId) {
+                    record.copy(
+                        outcome = outcome,
+                        httpStatus = httpStatus,
+                        errorCode = errorCode,
+                    )
+                } else {
+                    record
+                }
+            }
             mutableSnapshot.value = current.copy(
-                states = current.states + (approvalId to ApprovalLifecycleState.REFUSED),
+                metrics = nextMetrics,
+                states = current.states + (approvalId to nextState),
+                records = updatedRecords,
             )
         }
     }
 
-    suspend fun reconcileAuthoritativePending(pendingIds: Set<String>) = lock.withLock {
-        val current = mutableSnapshot.value
-        val retained = current.states.filter { (id, lifecycle) ->
-            id in inFlightIds ||
-                id in pendingIds ||
-                lifecycle == ApprovalLifecycleState.TERMINAL_CONFLICT
-        }
-        if (retained != current.states) {
-            mutableSnapshot.value = current.copy(states = retained)
+    fun releaseFlightOnException(approvalId: String) {
+        synchronized(lock) {
+            inFlightIds.remove(approvalId)
+            val current = mutableSnapshot.value
+            if (current.states[approvalId] == ApprovalLifecycleState.DISPATCHING) {
+                mutableSnapshot.value = current.copy(
+                    states = current.states + (approvalId to ApprovalLifecycleState.REFUSED),
+                )
+            }
         }
     }
 
-    suspend fun reset() = lock.withLock {
-        inFlightIds.clear()
-        mutableSnapshot.value = ApprovalDispatchSnapshot()
+    fun reconcileAuthoritativePending(pendingIds: Set<String>) {
+        synchronized(lock) {
+            val current = mutableSnapshot.value
+            val retained = current.states.filter { (id, lifecycle) ->
+                id in inFlightIds ||
+                    id in pendingIds ||
+                    lifecycle == ApprovalLifecycleState.TERMINAL_CONFLICT
+            }
+            if (retained != current.states) {
+                mutableSnapshot.value = current.copy(states = retained)
+            }
+        }
+    }
+
+    fun reset() {
+        synchronized(lock) {
+            inFlightIds.clear()
+            mutableSnapshot.value = ApprovalDispatchSnapshot()
+        }
     }
 
     private companion object {

@@ -2,6 +2,7 @@ package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.ApprovalDecision
+import com.agentflow.mobile.core.model.ApprovalDispatchOutcomeKind
 import com.agentflow.mobile.core.model.ApprovalFeedState
 import com.agentflow.mobile.core.model.ApprovalLifecycleState
 import com.agentflow.mobile.core.model.ApprovalReadFailureKind
@@ -13,31 +14,37 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.VpnTransportState
+import com.agentflow.mobile.core.model.toSessionKey
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.di.NetworkModule
-import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
-import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
 import com.agentflow.mobile.core.network.dto.IssueBotTicketRequestDto
 import com.agentflow.mobile.core.network.dto.IssueBotTicketResponseDto
 import com.agentflow.mobile.core.network.dto.SignedActionTicketDto
 import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
+import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
 import com.agentflow.mobile.core.network.dto.TicketDispatchResponseDto
+import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
 import com.agentflow.mobile.domain.approval.ApprovalFeedStateStore
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
-import kotlinx.serialization.json.Json
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -68,6 +75,9 @@ class ApprovalDispatchCounterexampleTest {
         override val vpnState: StateFlow<VpnTransportState> = MutableStateFlow(VpnTransportState())
         fun setScope(scope: String) {
             profileFlow.value = profileFlow.value?.copy(scope = scope)
+        }
+        fun setProfile(profile: HostProfile?) {
+            profileFlow.value = profile
         }
         override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) {
             profileFlow.value = profile
@@ -337,7 +347,7 @@ class ApprovalDispatchCounterexampleTest {
             val empty = repo.fetchSnapshot().getOrThrow()
             assertTrue(empty.isApprovalFeedAuthoritative)
             assertEquals(ApprovalFeedState.Loaded(emptyList()), empty.approvalFeedState)
-            assertEquals(ApprovalFeedState.Loaded(emptyList()), feedStore.state.value)
+            assertEquals(ApprovalFeedState.Loaded(emptyList()), feedStore.state.value?.feedState)
 
             nextApprovalResponse.set(MockResponse().setResponseCode(403).setBody("""{"error":{"code":"forbidden"}}"""))
             val forbidden = repo.fetchSnapshot().getOrThrow()
@@ -390,9 +400,205 @@ class ApprovalDispatchCounterexampleTest {
             assertFalse(offline.isApprovalFeedAuthoritative)
             val offlineErr = offline.approvalFeedState as ApprovalFeedState.Error
             assertEquals(ApprovalReadFailureKind.OFFLINE, offlineErr.kind)
-            assertEquals(offlineErr, feedStore.state.value)
+            assertEquals(offlineErr, feedStore.state.value?.feedState)
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun preDispatchAttemptIsRecordedOnNetworkTimeoutAndCancellationRethrowsWithoutLockLeak() = runTest {
+        val hostRepo = MutableHostRepo()
+        val ledger = ApprovalDispatchLedger()
+        val ticket = SignedActionTicketDto(
+            ticketId = "tkt_timeout",
+            cardId = "apr:apr-timeout",
+            approvalId = "apr-timeout",
+            action = "approve",
+            payloadSha256 = validSha,
+            botId = "bot-1",
+            policyEpoch = 1,
+            channel = "mobile",
+            deviceBinding = "dev-1",
+            exp = 1_800_000_000_000L,
+            nonce = "0123456789abcdef0123456789abcdef",
+            mac = validSha,
+        )
+        val timeoutApi = object : StubApiService() {
+            override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> =
+                Response.success(201, IssueBotTicketResponseDto(ticket = ticket))
+
+            override suspend fun dispatchBotTicket(request: SignedTicketDispatchRequestDto): Response<TicketDispatchResponseDto> {
+                throw SocketTimeoutException("read timed out after server received request")
+            }
+        }
+        val repo = ApprovalRepositoryImpl(hostRepo, timeoutApi, FakeSigner(), ledger)
+        val timeoutRes = repo.resolveApproval(
+            ApprovalDecision("apr-timeout", ApprovalScopeChoice.ONCE, cardId = "apr:apr-timeout", payloadSha256 = validSha, policyEpoch = 1),
+        )
+        assertTrue(timeoutRes.isFailure)
+        assertFalse(ledger.isInFlight("apr-timeout"))
+        assertEquals(1, ledger.snapshot().metrics.totalDispatchAttempts)
+        assertEquals(1, ledger.snapshot().metrics.byApprovalId["apr-timeout"])
+        assertEquals(1, ledger.snapshot().metrics.ambiguousDispatches)
+        assertEquals(0, ledger.snapshot().metrics.acceptedDispatches)
+        assertEquals(ApprovalDispatchOutcomeKind.AMBIGUOUS_NETWORK_ERROR, ledger.snapshot().records.last().outcome)
+        assertTrue(ledger.snapshot().records.last().dispatchedToNetwork)
+
+        val enteredDispatch = CompletableDeferred<Unit>()
+        val neverComplete = CompletableDeferred<Unit>()
+        var cancelledAsExpected = false
+        val cancelApi = object : StubApiService() {
+            override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> =
+                Response.success(201, IssueBotTicketResponseDto(ticket = ticket.copy(approvalId = request.approvalId)))
+
+            override suspend fun dispatchBotTicket(request: SignedTicketDispatchRequestDto): Response<TicketDispatchResponseDto> {
+                enteredDispatch.complete(Unit)
+                neverComplete.await()
+                return Response.success(TicketDispatchResponseDto(dispatched = true, ok = true))
+            }
+        }
+        val cancelRepo = ApprovalRepositoryImpl(hostRepo, cancelApi, FakeSigner(), ledger)
+        val job = launch {
+            try {
+                cancelRepo.resolveApproval(
+                    ApprovalDecision("apr-cancel", ApprovalScopeChoice.ONCE, cardId = "apr:apr-cancel", payloadSha256 = validSha, policyEpoch = 1),
+                )
+            } catch (ce: CancellationException) {
+                cancelledAsExpected = true
+                throw ce
+            }
+        }
+        enteredDispatch.await()
+        assertEquals(2, ledger.snapshot().metrics.totalDispatchAttempts)
+        assertEquals(ApprovalDispatchOutcomeKind.PENDING_RESPONSE, ledger.snapshot().records.last().outcome)
+        job.cancel()
+        job.join()
+        assertTrue(cancelledAsExpected)
+        assertFalse(ledger.isInFlight("apr-cancel"))
+        assertEquals(2, ledger.snapshot().metrics.ambiguousDispatches)
+        assertEquals("cancelled_after_dispatch", ledger.snapshot().records.last().errorCode)
+
+        val okApi = object : StubApiService() {
+            override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> =
+                Response.success(201, IssueBotTicketResponseDto(ticket = ticket.copy(approvalId = request.approvalId)))
+
+            override suspend fun dispatchBotTicket(request: SignedTicketDispatchRequestDto): Response<TicketDispatchResponseDto> =
+                Response.success(TicketDispatchResponseDto(dispatched = true, ok = true))
+        }
+        val retryAfterCancel = ApprovalRepositoryImpl(hostRepo, okApi, FakeSigner(), ledger)
+            .resolveApproval(
+                ApprovalDecision("apr-cancel", ApprovalScopeChoice.ONCE, cardId = "apr:apr-cancel", payloadSha256 = validSha, policyEpoch = 1),
+            )
+            .getOrThrow()
+        assertTrue(retryAfterCancel.accepted)
+        assertEquals(3, ledger.snapshot().metrics.totalDispatchAttempts)
+        assertEquals(1, ledger.snapshot().metrics.acceptedDispatches)
+
+        val expiredApi = object : StubApiService() {
+            override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> =
+                Response.error(409, """{"error":{"code":"approval_expired","message":"expired"}}""".toResponseBody())
+        }
+        val expiredOutcome = ApprovalRepositoryImpl(hostRepo, expiredApi, FakeSigner(), ledger)
+            .resolveApproval(
+                ApprovalDecision("apr-exp", ApprovalScopeChoice.ONCE, cardId = "apr:apr-exp", payloadSha256 = validSha, policyEpoch = 1),
+            )
+            .getOrThrow()
+        assertFalse(expiredOutcome.accepted)
+        assertEquals(ApprovalLifecycleState.TERMINAL_CONFLICT, ledger.stateOf("apr-exp"))
+
+        val notFoundApi = object : StubApiService() {
+            override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> =
+                Response.error(404, """{"error":{"code":"approval_not_found","message":"missing"}}""".toResponseBody())
+        }
+        val notFoundOutcome = ApprovalRepositoryImpl(hostRepo, notFoundApi, FakeSigner(), ledger)
+            .resolveApproval(
+                ApprovalDecision("apr-404", ApprovalScopeChoice.ONCE, cardId = "apr:apr-404", payloadSha256 = validSha, policyEpoch = 1),
+            )
+            .getOrThrow()
+        assertFalse(notFoundOutcome.accepted)
+        assertEquals(ApprovalLifecycleState.TERMINAL_CONFLICT, ledger.stateOf("apr-404"))
+    }
+
+    @Test
+    fun hostSwitchAndStaleGenerationsAndMalformedSnapshotCannotCorruptFeedStore() = runTest {
+        val hostA = HostProfile(
+            id = "host-a",
+            displayName = "a.tail.ts.net",
+            baseUrl = "https://a.tail.ts.net",
+            transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+            isActive = true,
+            pairedAtEpochMs = 1_000L,
+        )
+        val hostB = HostProfile(
+            id = "host-b",
+            displayName = "b.tail.ts.net",
+            baseUrl = "https://b.tail.ts.net",
+            transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+            isActive = true,
+            pairedAtEpochMs = 2_000L,
+        )
+        val hostRepo = MutableHostRepo()
+        hostRepo.setProfile(hostA)
+        val feedStore = ApprovalFeedStateStore()
+        val ledger = ApprovalDispatchLedger()
+
+        val slowAStarted = CompletableDeferred<Unit>()
+        val releaseSlowA = CompletableDeferred<Unit>()
+        val callCount = AtomicInteger(0)
+        val raceApi = object : StubApiService() {
+            override suspend fun getBotApprovals(): Response<BotApprovalsResponseDto> {
+                val n = callCount.incrementAndGet()
+                return if (n == 1) {
+                    slowAStarted.complete(Unit)
+                    releaseSlowA.await()
+                    Response.error(500, "".toResponseBody())
+                } else {
+                    Response.success(BotApprovalsResponseDto(approvals = emptyList()))
+                }
+            }
+        }
+        val repo = DeskSnapshotRepositoryImpl(hostRepo, raceApi, feedStore, ledger)
+        val slowA = async { repo.fetchSnapshot() }
+        slowAStarted.await()
+
+        hostRepo.setProfile(hostB)
+        val hostBResult = repo.fetchSnapshot().getOrThrow()
+        assertTrue(hostBResult.isApprovalFeedAuthoritative)
+        assertEquals(hostB.toSessionKey(), feedStore.state.value?.sessionKey)
+        assertTrue(feedStore.state.value?.feedState is ApprovalFeedState.Loaded)
+
+        releaseSlowA.complete(Unit)
+        slowA.await()
+        assertEquals(hostB.toSessionKey(), feedStore.state.value?.sessionKey)
+        assertTrue(feedStore.state.value?.feedState is ApprovalFeedState.Loaded)
+
+        val gen1 = feedStore.nextGeneration()
+        val gen2 = feedStore.nextGeneration()
+        feedStore.record(hostB.toSessionKey(), gen2, ApprovalFeedState.Loaded(emptyList()))
+        feedStore.record(
+            hostB.toSessionKey(),
+            gen1,
+            ApprovalFeedState.Error(ApprovalReadFailureKind.SERVER_ERROR, "stale", 500),
+        )
+        assertTrue(feedStore.state.value?.feedState is ApprovalFeedState.Loaded)
+
+        val malformedSnapApi = object : StubApiService() {
+            override suspend fun getSnapshot(): Response<SnapshotResponseDto> {
+                throw SerializationException("bad snapshot json")
+            }
+        }
+        val malformedRepo = DeskSnapshotRepositoryImpl(hostRepo, malformedSnapApi, feedStore, ledger)
+        assertTrue(malformedRepo.fetchSnapshot().isFailure)
+        val malformedState = feedStore.state.value?.feedState as ApprovalFeedState.Error
+        assertEquals(ApprovalReadFailureKind.MALFORMED_RESPONSE, malformedState.kind)
+
+        val emptySnapBodyApi = object : StubApiService() {
+            override suspend fun getSnapshot(): Response<SnapshotResponseDto> = Response.success(null)
+        }
+        val emptyBodyRepo = DeskSnapshotRepositoryImpl(hostRepo, emptySnapBodyApi, feedStore, ledger)
+        assertTrue(emptyBodyRepo.fetchSnapshot().isFailure)
+        val emptyBodyState = feedStore.state.value?.feedState as ApprovalFeedState.Error
+        assertEquals(ApprovalReadFailureKind.MALFORMED_RESPONSE, emptyBodyState.kind)
     }
 }

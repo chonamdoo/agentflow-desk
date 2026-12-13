@@ -139,6 +139,7 @@ import com.agentflow.mobile.core.network.dto.WorkflowHandoffDto
 import com.agentflow.mobile.core.network.dto.WorkflowRunDto
 import java.time.Instant
 import java.time.LocalDate
+import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -1372,7 +1373,10 @@ object DeskMappers {
     )
 
     fun parseInstantMs(raw: String?): Long? =
-        raw?.takeIf { it.isNotBlank() }?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }
+        raw?.trim()?.takeIf { it.isNotEmpty() }?.let { text ->
+            runCatching { OffsetDateTime.parse(text).toInstant().toEpochMilli() }.getOrNull()
+                ?: runCatching { Instant.parse(text).toEpochMilli() }.getOrNull()
+        }
 
     fun parseWireTimestampMs(raw: JsonPrimitive?): Long? {
         if (raw == null || raw is JsonNull) return null

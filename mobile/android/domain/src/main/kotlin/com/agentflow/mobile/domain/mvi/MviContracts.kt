@@ -145,6 +145,7 @@ sealed interface InboxUiIntent {
     data class Loaded(val items: List<BotApprovalItem>) : InboxUiIntent
     data class LoadFailed(val message: String) : InboxUiIntent
     data class FeedReadStateChanged(val readState: ApprovalScreenReadState) : InboxUiIntent
+    data class HostSessionReset(val readState: ApprovalScreenReadState) : InboxUiIntent
     data class DispatchMetricsChanged(
         val metrics: ApprovalDispatchMetrics,
         val terminalApprovalIds: Set<String>,
@@ -174,6 +175,8 @@ object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
         "approval_not_pending",
         "approval_already_consumed",
         "ticket_already_consumed",
+        "approval_expired",
+        "approval_not_found",
     )
 
     override fun reduce(state: InboxUiState, intent: InboxUiIntent): Reduction<InboxUiState, InboxUiEffect> =
@@ -195,6 +198,13 @@ object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
                 state.copy(
                     readState = intent.readState,
                     isLoading = intent.readState is ApprovalScreenReadState.Loading,
+                    errorMessage = (intent.readState as? ApprovalScreenReadState.Error)?.message,
+                ),
+            )
+            is InboxUiIntent.HostSessionReset -> Reduction(
+                InboxUiState(
+                    isLoading = intent.readState is ApprovalScreenReadState.Loading,
+                    readState = intent.readState,
                     errorMessage = (intent.readState as? ApprovalScreenReadState.Error)?.message,
                 ),
             )

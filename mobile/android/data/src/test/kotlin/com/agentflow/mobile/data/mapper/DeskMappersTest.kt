@@ -271,6 +271,15 @@ class DeskMappersTest {
         val fromSeconds = DeskMappers.mapApproval(secondsDto, null)
         assertEquals(1797077379000L, fromSeconds.createdAtEpochMs)
         assertEquals(1797078279000L, fromSeconds.expiresAtEpochMs)
+
+        val offsetDto = dto.copy(
+            createdAt = kotlinx.serialization.json.JsonPrimitive("2026-12-12T21:09:39.232+09:00"),
+            expiresAt = kotlinx.serialization.json.JsonPrimitive("2026-12-12T21:24:39.232+09:00"),
+        )
+        val fromOffset = DeskMappers.mapApproval(offsetDto, null)
+        assertEquals(1797077379232L, fromOffset.createdAtEpochMs)
+        assertEquals(1797078279232L, fromOffset.expiresAtEpochMs)
+        assertEquals(1797078279232L, DeskMappers.parseInstantMs("2026-12-12T07:24:39.232-05:00"))
     }
 
     @Test
