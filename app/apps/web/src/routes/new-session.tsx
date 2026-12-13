@@ -1,15 +1,18 @@
-import type { AutonomyLevel } from "@codeden/contracts";
+import type { AutonomyLevel, UserInputInit } from "@codeden/contracts";
 import { FolderX, MessageSquareDashed } from "lucide-react";
-import { useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "@/components/common/bits";
 import { Composer } from "@/components/composer/composer";
+import { canSendDraft } from "@/components/composer/composer-box";
 import { DraftOptions } from "@/components/composer/draft-options";
+import { NewSessionStarters } from "@/components/new-session-starters";
 import { ConflictCard } from "@/components/project/conflict-card";
 import { NewSessionHeader } from "@/components/project/new-session-header";
 import { useDraftPolicy } from "@/components/project/use-draft-policy";
 import { useStartDraft } from "@/components/project/use-start-draft";
 import { useI18n } from "@/lib/i18n";
 import { resolveDraftChoice } from "@/lib/new-session";
+import { resolveStarterBlockKind } from "@/lib/new-session-starters";
 import {
   useEnabledProviders,
   useProject,
@@ -17,7 +20,8 @@ import {
   useSnapshot,
   useSnapshotData,
 } from "@/lib/queries";
-import { newSessionDraftKey, useComposerStore } from "@/stores/composer";
+import { getDraft, newSessionDraftKey, useComposerStore } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
 
 /**
@@ -29,7 +33,10 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const loaded = useSnapshot().data !== undefined;
   const project = useProject(projectId);
   const providers = useEnabledProviders();
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const draftKey = newSessionDraftKey(projectId);
+  const auth = useConnectionStore((s) => s.auth);
+  const hostMode = useConnectionStore((s) => s.hostMode);
   const defaultAutonomy = useSnapshotData<AutonomyLevel>(
     (s) => s.settings.autonomy.default,
     "auto",
@@ -56,9 +63,82 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   );
   const start = useStartDraft(projectId, resolved, draft.workKey, policy);
   const checks = useProjectChecks(projectId);
+  const [composingProjectId, setComposingProjectId] = useState<string | null>(null);
+  const mountedRef = useRef(false);
+  const activeProjectIdRef = useRef(projectId);
+  const pageEpochRef = useRef(1);
+  const permissionGenerationRef = useRef(1);
+  const prevPermissionSigRef = useRef("");
+  const composingProjectIdRef = useRef<string | null>(null);
+
+  if (activeProjectIdRef.current !== projectId) {
+    activeProjectIdRef.current = projectId;
+    pageEpochRef.current += 1;
+    permissionGenerationRef.current += 1;
+  }
+
+  const blockKind = project
+    ? resolveStarterBlockKind({
+        policyMessage: policy.message,
+        authLocked: auth === "unauthorized",
+        killSwitch: project.killSwitch,
+        archived: project.archivedAt !== null,
+        hostHeld: hostMode === "boot-hold",
+        hasProvider: resolved.provider !== null,
+      })
+    : null;
+
+  const permissionSig = [
+    projectId,
+    blockKind ?? "ok",
+    auth,
+    hostMode,
+    project?.killSwitch ? "1" : "0",
+    project?.archivedAt ?? "",
+    resolved.provider?.id ?? "",
+    resolved.model ?? "",
+    resolved.accountId ?? "",
+    resolved.autonomy,
+    start.sending ? "1" : "0",
+    start.conflict ? "1" : "0",
+  ].join("|");
+  if (prevPermissionSigRef.current !== permissionSig) {
+    prevPermissionSigRef.current = permissionSig;
+    permissionGenerationRef.current += 1;
+  }
+
+  const blockKindRef = useRef(blockKind);
+  blockKindRef.current = blockKind;
+  composingProjectIdRef.current = composingProjectId;
+
+  const mountRef = useCallback((node: HTMLDivElement | null) => {
+    mountedRef.current = node !== null;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const activeComposing = composingProjectId === projectId;
+  const capturedEpoch = pageEpochRef.current;
+  const capturedGeneration = permissionGenerationRef.current;
 
   // Open ready to type, like a session.
   useEffect(() => useComposerStore.getState().focus(), []);
+
+  const handleSend = (input: UserInputInit) => {
+    if (!mountedRef.current) return;
+    if (activeProjectIdRef.current !== projectId) return;
+    if (pageEpochRef.current !== capturedEpoch) return;
+    if (permissionGenerationRef.current !== capturedGeneration) return;
+    if (composingProjectIdRef.current === projectId) return;
+    if (blockKindRef.current !== null) return;
+    const connection = useConnectionStore.getState();
+    if (connection.auth === "unauthorized" || connection.hostMode === "boot-hold") return;
+    if (!project || project.archivedAt !== null || project.killSwitch) return;
+    const liveDraft = getDraft(useComposerStore.getState(), draftKey);
+    if (!canSendDraft(liveDraft)) return;
+    start.send(input);
+  };
 
   // Nothing until the snapshot has loaded, so a cold start never flashes "not found".
   if (!loaded) return null;
@@ -71,14 +151,20 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col" data-testid="new-session">
+    <div
+      ref={mountRef}
+      className="flex min-h-0 flex-1 flex-col"
+      data-testid="new-session"
+      onCompositionStart={() => setComposingProjectId(projectId)}
+      onCompositionEnd={() => setComposingProjectId(null)}
+    >
       <NewSessionHeader
         project={project}
         workKey={draft.workKey}
         onWorkKey={(key) => setWorkKey(projectId, key)}
       />
-      <div className="flex min-h-0 flex-1 flex-col justify-end overflow-y-auto px-4 pb-8 scroll-pb-8 scroll-thin sm:px-6">
-        <div className="mx-auto flex w-full max-w-[860px] flex-col items-center py-8 text-center">
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-[var(--s4u)] py-[var(--s6u)] scroll-pb-[var(--s6u)] scroll-thin sm:px-[var(--s6u)]">
+        <div className="mx-auto mt-auto flex w-full max-w-[860px] flex-col items-center py-[var(--s4u)] text-center">
           <div className="card mb-4 flex size-12 items-center justify-center text-[var(--fg3)]">
             <MessageSquareDashed className="size-5" />
           </div>
@@ -132,6 +218,17 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                 : t("newSession.checksOff")}
             </span>
           </div>
+          <NewSessionStarters
+            key={project.id}
+            project={project}
+            lang={lang}
+            supportsSlashCommands={resolved.provider !== null}
+            isComposing={activeComposing}
+            hasConflict={Boolean(start.conflict)}
+            sending={start.sending}
+            blockKind={blockKind}
+            permissionGeneration={capturedGeneration}
+          />
         </div>
       </div>
       {start.conflict && (
@@ -198,8 +295,8 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             </div>
           ) : null
         }
-        sending={start.sending || !!policy.message}
-        onSend={(input) => start.send(input)}
+        sending={start.sending || blockKind !== null}
+        onSend={handleSend}
       />
     </div>
   );
