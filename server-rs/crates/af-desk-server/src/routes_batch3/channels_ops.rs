@@ -252,8 +252,15 @@ pub async fn handle_channel_tickets(
                     .map(str::to_string),
                 ttl_ms: body.get("ttlMs").and_then(Value::as_i64),
             };
+            let connector_id = body
+                .get("connectorId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let res = run_db(ctx.db, move |db| {
-                let ticket = db.create_channel_ticket(&input)?;
+                let ticket =
+                    db.create_channel_ticket_scoped(&input, connector_id.as_deref(), true)?;
                 let tickets = db.list_channel_tickets()?;
                 Ok((ticket, tickets))
             })
@@ -772,13 +779,26 @@ pub async fn handle_channel_connector_delivery(
                     "ticketId must be a non-empty string",
                 ));
             }
-            let send_lock = ctx.state.card_commit_lock("channel_ticket_send", ticket_id);
-            let _send_guard = send_lock.lock().await;
+            let requested_connector_id = body
+                .get("connectorId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
 
             let tid_q = ticket_id.to_string();
-            let (ticket, ticket_status) =
-                match run_db(ctx.db, move |db| db.get_channel_ticket_with_status(&tid_q)).await {
-                    Ok(Some(t)) => t,
+            let (ticket, ticket_status, bound_connector_id, pairing_lock_id) =
+                match run_db(ctx.db, move |db| {
+                    let Some((t, st)) = db.get_channel_ticket_with_status(&tid_q)? else {
+                        return Ok(None);
+                    };
+                    let bound = db.get_channel_ticket_bound_connector(&t.action_id)?;
+                    let pair_lock = db.resolve_channel_pairing_lock_id(&t.record_id)?;
+                    Ok(Some((t, st, bound, pair_lock)))
+                })
+                .await
+                {
+                    Ok(Some(v)) => v,
                     Ok(None) => {
                         return Some(ctx.err(
                             StatusCode::NOT_FOUND,
@@ -819,6 +839,17 @@ pub async fn handle_channel_connector_delivery(
                     "Channel action ticket provider does not match delivery provider",
                 ));
             }
+            let target_connector_id = match resolve_delivery_connector_id(
+                provider,
+                bound_connector_id.as_deref(),
+                requested_connector_id.as_deref(),
+                ctx,
+            )
+            .await
+            {
+                Ok(cid) => cid,
+                Err(err_resp) => return Some(err_resp),
+            };
             let channel_id = body
                 .get("channelId")
                 .and_then(Value::as_str)
@@ -850,22 +881,43 @@ pub async fn handle_channel_connector_delivery(
                 }),
             };
 
-            let (url, hdrs) =
-                match prepare_messenger_delivery_target(provider, channel_id, ctx).await {
-                    Ok(target) => target,
-                    Err(err_resp) => return Some(err_resp),
-                };
+            let conn_lock = ctx
+                .state
+                .card_commit_lock("connector_lifecycle", &target_connector_id);
+            let _conn_guard = conn_lock.lock().await;
+            let pair_lock = ctx
+                .state
+                .card_commit_lock("pairing_lifecycle", &pairing_lock_id);
+            let _pair_guard = pair_lock.lock().await;
+            let send_lock = ctx.state.card_commit_lock("channel_ticket_send", ticket_id);
+            let _send_guard = send_lock.lock().await;
+
+            let (url, hdrs) = match prepare_messenger_delivery_target_by_id(
+                provider,
+                &target_connector_id,
+                channel_id,
+                ctx,
+            )
+            .await
+            {
+                Ok(target) => target,
+                Err(err_resp) => return Some(err_resp),
+            };
             let tid_claim = ticket.action_id.clone();
             let prov_claim = provider.to_string();
-            if let Err(err) = run_db(ctx.db, move |db| {
-                db.claim_channel_ticket_delivery(&tid_claim, &prov_claim)
+            let cid_claim = target_connector_id.clone();
+            let claimed = match run_db(ctx.db, move |db| {
+                db.claim_channel_ticket_delivery(&tid_claim, &prov_claim, &cid_claim)
             })
             .await
             {
-                return Some(db_error_response(err, &b1));
-            }
+                Ok(c) => c,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
 
-            let tid_fin = ticket.action_id.clone();
+            let tid_fin = claimed.ticket.action_id.clone();
+            let cid_fin = claimed.connector_id.clone();
+            let att_fin = claimed.delivery_attempt_id.clone();
             Some(
                 match execute_messenger_delivery(provider, channel_id, &url, &hdrs, &formatted, ctx)
                     .await
@@ -876,10 +928,36 @@ pub async fn handle_channel_connector_delivery(
                             .get("externalMessageId")
                             .and_then(Value::as_str)
                             .map(str::to_string);
-                        let _ = run_db(ctx.db, move |db| {
-                            db.finalize_channel_ticket_delivery(&tid_fin, ok, ext_id.as_deref())
+                        let err_code = (!ok).then_some("delivery_failed");
+                        let fin_res = run_db(ctx.db, move |db| {
+                            db.finalize_channel_ticket_delivery(
+                                &tid_fin,
+                                &cid_fin,
+                                &att_fin,
+                                ok,
+                                ext_id.as_deref(),
+                                err_code,
+                            )
                         })
                         .await;
+                        if fin_res.is_err() {
+                            return Some(json_response_opts(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                &json!({
+                                    "error": {
+                                        "code": "delivery_finalize_failed",
+                                        "message": "Delivery receipt persistence failed; inspect delivery receipt before retrying"
+                                    },
+                                    "reconcileRequired": true,
+                                    "upstreamOutcome": if ok { "succeeded" } else { "failed" },
+                                    "deliveryAttemptId": claimed.delivery_attempt_id,
+                                    "connectorId": claimed.connector_id,
+                                    "delivery": delivery,
+                                }),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ));
+                        }
                         if !ok {
                             ctx.err(
                                 StatusCode::BAD_GATEWAY,
@@ -889,17 +967,45 @@ pub async fn handle_channel_connector_delivery(
                         } else {
                             json_response_opts(
                                 StatusCode::OK,
-                                &json!({ "delivery": delivery }),
+                                &json!({
+                                    "delivery": delivery,
+                                    "deliveryAttemptId": claimed.delivery_attempt_id,
+                                    "connectorId": claimed.connector_id,
+                                }),
                                 ctx.csp_host,
                                 ctx.skip_csp,
                             )
                         }
                     }
                     Err(err_resp) => {
-                        let _ = run_db(ctx.db, move |db| {
-                            db.finalize_channel_ticket_delivery(&tid_fin, false, None)
+                        let fin_res = run_db(ctx.db, move |db| {
+                            db.finalize_channel_ticket_delivery(
+                                &tid_fin,
+                                &cid_fin,
+                                &att_fin,
+                                false,
+                                None,
+                                Some("upstream_delivery_error"),
+                            )
                         })
                         .await;
+                        if fin_res.is_err() {
+                            return Some(json_response_opts(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                &json!({
+                                    "error": {
+                                        "code": "delivery_finalize_failed",
+                                        "message": "Upstream delivery failed and local failure receipt could not be persisted; inspect delivery receipt before retrying"
+                                    },
+                                    "reconcileRequired": true,
+                                    "upstreamOutcome": "failed",
+                                    "deliveryAttemptId": claimed.delivery_attempt_id,
+                                    "connectorId": claimed.connector_id,
+                                }),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ));
+                        }
                         err_resp
                     }
                 },
@@ -910,26 +1016,82 @@ pub async fn handle_channel_connector_delivery(
     }
 }
 
-async fn prepare_messenger_delivery_target(
+async fn resolve_delivery_connector_id(
     provider: &str,
+    bound_connector_id: Option<&str>,
+    requested_connector_id: Option<&str>,
+    ctx: &Batch3Context<'_>,
+) -> Result<String, Response<Full<Bytes>>> {
+    if let Some(bound) = bound_connector_id {
+        if let Some(req) = requested_connector_id
+            && req != bound
+        {
+            return Err(ctx.err(
+                StatusCode::CONFLICT,
+                "ticket_connector_mismatch",
+                "Channel action ticket is bound to a different connector",
+            ));
+        }
+        return Ok(bound.to_string());
+    }
+    if let Some(req) = requested_connector_id {
+        return Ok(req.to_string());
+    }
+    let b1 = ctx.as_batch1();
+    let connectors = run_db(ctx.db, |db| db.list_connectors_rich())
+        .await
+        .map_err(|err| db_error_response(err, &b1))?;
+    let matching: Vec<_> = connectors
+        .into_iter()
+        .filter(|c| c.id == provider || c.kind.eq_ignore_ascii_case(provider))
+        .collect();
+    if matching.is_empty() {
+        return Err(ctx.err(
+            StatusCode::NOT_FOUND,
+            "connector_not_found",
+            "No configured connector found for provider",
+        ));
+    }
+    if let Some(exact) = matching.iter().find(|c| c.id == provider) {
+        return Ok(exact.id.clone());
+    }
+    if matching.len() == 1 {
+        return Ok(matching[0].id.clone());
+    }
+    Err(ctx.err(
+        StatusCode::CONFLICT,
+        "ambiguous_connector",
+        "Multiple connectors exist for provider; specify connectorId",
+    ))
+}
+
+async fn prepare_messenger_delivery_target_by_id(
+    provider: &str,
+    connector_id: &str,
     channel_id: &str,
     ctx: &Batch3Context<'_>,
 ) -> Result<(String, Vec<(String, String)>), Response<Full<Bytes>>> {
     let b1 = ctx.as_batch1();
-    let prov_owned = provider.to_string();
-    let connectors = run_db(ctx.db, |db| db.list_connectors_rich())
-        .await
-        .map_err(|err| db_error_response(err, &b1))?;
-    let rec = connectors
-        .into_iter()
-        .find(|c| c.id == prov_owned || c.kind == prov_owned)
-        .ok_or_else(|| {
-            ctx.err(
-                StatusCode::NOT_FOUND,
-                "connector_not_found",
-                "No configured connector found for provider",
-            )
-        })?;
+    let cid_owned = connector_id.to_string();
+    let rec = run_db(ctx.db, move |db| {
+        db.get_connector_runtime_record(&cid_owned)
+    })
+    .await
+    .map_err(|err| db_error_response(err, &b1))?
+    .ok_or_else(|| {
+        ctx.err(
+            StatusCode::NOT_FOUND,
+            "connector_not_found",
+            "No configured connector found for provider",
+        )
+    })?;
+    if !rec.kind.eq_ignore_ascii_case(provider) {
+        return Err(ctx.err(
+            StatusCode::CONFLICT,
+            "ticket_connector_mismatch",
+            "Target connector kind does not match ticket provider",
+        ));
+    }
     if rec.state == "paused" {
         return Err(ctx.err(
             StatusCode::CONFLICT,
@@ -1131,10 +1293,9 @@ pub async fn handle_webhooks(
     ))
 }
 
-fn resolve_webhook_delivery_id(
+fn resolve_explicit_webhook_delivery_id(
     headers: Option<&HeaderMap>,
-    signed_payload: &[u8],
-) -> Result<String, (&'static str, String)> {
+) -> Result<Option<String>, (&'static str, String)> {
     const DELIVERY_HEADERS: [&str; 4] = [
         "x-agentflow-delivery-id",
         "x-webhook-delivery-id",
@@ -1160,11 +1321,32 @@ fn resolve_webhook_delivery_id(
                         format!("{name} must be a non-empty string up to 160 printable characters"),
                     ));
                 }
-                return Ok(trimmed.to_string());
+                return Ok(Some(trimmed.to_string()));
             }
         }
     }
-    Ok(sha256_lower_hex(signed_payload))
+    Ok(None)
+}
+
+fn extract_webhook_body_event_id(body: &[u8]) -> Option<String> {
+    let parsed: Value = serde_json::from_slice(body).ok()?;
+    let obj = parsed.as_object()?;
+    for key in ["event_id", "eventId", "id", "update_id"] {
+        match obj.get(key) {
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty()
+                    && trimmed.len() <= MAX_WEBHOOK_DELIVERY_ID_BYTES
+                    && !trimmed.chars().any(char::is_control)
+                {
+                    return Some(trimmed.to_string());
+                }
+            }
+            Some(Value::Number(n)) => return Some(n.to_string()),
+            _ => {}
+        }
+    }
+    None
 }
 
 async fn handle_signed_webhook(
@@ -1203,33 +1385,38 @@ async fn handle_signed_webhook(
         );
     }
     let vault = resolve_vault(ctx);
-    let signing_secret = matching
+    let candidates: Vec<(String, String)> = matching
         .into_iter()
         .filter(|c| c.state != "paused")
-        .find_map(|c| {
+        .filter_map(|c| {
             let secrets = load_connector_secrets(&vault, &c.id)?;
-            secrets
+            let sec = secrets
                 .get("webhookSecret")
                 .or_else(|| secrets.get("signingSecret"))
                 .or_else(|| secrets.get("appSecret"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        });
-    let Some(secret) = signing_secret else {
+                .map(str::to_string)?;
+            Some((c.id, sec))
+        })
+        .collect();
+    if candidates.is_empty() {
         return ctx.err(
             StatusCode::FORBIDDEN,
             "webhook_not_configured",
             "Webhook signing secret is not configured in vault for this provider",
         );
-    };
+    }
     let sig_header = headers
         .and_then(|h| h.get("x-agentflow-signature"))
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .unwrap_or("");
-    let sig_hex = sig_header.strip_prefix("sha256=").unwrap_or(sig_header);
+    let sig_hex = sig_header
+        .strip_prefix("sha256=")
+        .unwrap_or(sig_header)
+        .to_ascii_lowercase();
     let Some(ts_raw) = headers
         .and_then(|h| h.get("x-agentflow-timestamp"))
         .and_then(|v| v.to_str().ok())
@@ -1261,22 +1448,41 @@ async fn handle_signed_webhook(
     signed_payload.extend_from_slice(ts_raw.as_bytes());
     signed_payload.push(b'.');
     signed_payload.extend_from_slice(ctx.body);
-    let expected = hmac_sha256_lower_hex(secret.as_bytes(), &signed_payload);
-    if !ct_eq_hex_64(&expected, &sig_hex.to_ascii_lowercase()) {
+
+    let matched_connector_id = candidates.iter().find_map(|(cid, secret)| {
+        let expected = hmac_sha256_lower_hex(secret.as_bytes(), &signed_payload);
+        ct_eq_hex_64(&expected, &sig_hex).then(|| cid.clone())
+    });
+    let Some(connector_id) = matched_connector_id else {
         return ctx.err(
             StatusCode::UNAUTHORIZED,
             "invalid_webhook_signature",
             "Webhook HMAC-SHA256 signature verification failed",
         );
-    }
-    let delivery_id = match resolve_webhook_delivery_id(headers, &signed_payload) {
+    };
+    let explicit_delivery_id = match resolve_explicit_webhook_delivery_id(headers) {
         Ok(id) => id,
         Err((code, msg)) => return ctx.err(StatusCode::BAD_REQUEST, code, &msg),
     };
+    let envelope_digest = sha256_lower_hex(&signed_payload);
+    let body_event_id = extract_webhook_body_event_id(ctx.body);
+    let reported_delivery_id = explicit_delivery_id
+        .clone()
+        .unwrap_or_else(|| envelope_digest.clone());
     let prov_owned = provider.to_string();
-    let deliv_owned = delivery_id.clone();
+    let cid_owned = connector_id.clone();
+    let env_owned = envelope_digest.clone();
+    let exp_owned = explicit_delivery_id.clone();
+    let body_id_owned = body_event_id.clone();
     let fresh = match run_db(ctx.db, move |db| {
-        db.record_signed_webhook_delivery(&prov_owned, &deliv_owned, WEBHOOK_DEDUP_TTL_MS)
+        db.record_signed_webhook_delivery(
+            &prov_owned,
+            &cid_owned,
+            &env_owned,
+            exp_owned.as_deref(),
+            body_id_owned.as_deref(),
+            WEBHOOK_DEDUP_TTL_MS,
+        )
     })
     .await
     {
@@ -1288,11 +1494,12 @@ async fn handle_signed_webhook(
         &json!({
             "ok": true,
             "provider": provider,
+            "connectorId": connector_id,
             "verified": true,
             "accepted": fresh,
             "duplicate": !fresh,
             "outcome": if fresh { "accepted" } else { "duplicate" },
-            "deliveryId": delivery_id,
+            "deliveryId": reported_delivery_id,
             "receivedAt": millis_to_iso_utc(now_millis()),
         }),
         ctx.csp_host,
@@ -1438,7 +1645,17 @@ pub async fn handle_bot_ticket_route(
                     .map(str::to_string),
                 ttl_ms: body.get("ttlMs").and_then(Value::as_i64),
             };
-            return match run_db(ctx.db, move |db| db.create_channel_ticket(&input)).await {
+            let connector_id = body
+                .get("connectorId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            return match run_db(ctx.db, move |db| {
+                db.create_channel_ticket_scoped(&input, connector_id.as_deref(), false)
+            })
+            .await
+            {
                 Ok(ticket) => with_no_store(json_response_opts(
                     StatusCode::CREATED,
                     &json!({ "ok": true, "ticket": ticket }),

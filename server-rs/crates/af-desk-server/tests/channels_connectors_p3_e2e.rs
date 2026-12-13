@@ -1945,6 +1945,189 @@ async fn c16_revocation_readonly_disconnect_and_offline_retry_zero_side_effects(
     assert_eq!(off_retry_err["error"]["code"], "approval_already_consumed");
     assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 0);
 
+    let (st_slug_bot, _, slug_bot_resp) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "botId": "bot-c16-id-distinct",
+            "slug": "bot-c16-slug-distinct",
+            "displayName": "Bot C16 Distinct Slug",
+            "agentHarness": "codex",
+            "subagentConfig": { "mode": "off" }
+        })),
+    )
+    .await;
+    assert_eq!(st_slug_bot, StatusCode::CREATED, "{slug_bot_resp}");
+
+    let (st_sb, _, _) = http_req(
+        srv.port(),
+        Method::PUT,
+        "/api/connectors/bots/bot-c16-slug-distinct/bindings/slack-c16",
+        Some(json!({ "mode": "send_with_approval", "ownerOnlyChat": true })),
+    )
+    .await;
+    assert_eq!(st_sb, StatusCode::OK);
+
+    let p_atom = make_preview(
+        "slack-c16",
+        "Must survive failed downgrade and failed delete",
+    );
+    let (st_ar, _, req_atom) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-c16/send-request",
+        Some(json!({
+            "botId": "bot-c16-id-distinct",
+            "runId": "run-c16-atomic",
+            "preview": p_atom
+        })),
+    )
+    .await;
+    assert_eq!(st_ar, StatusCode::CREATED, "{req_atom}");
+    let aid_atom = req_atom["approvalId"]
+        .as_str()
+        .expect("aid_atom")
+        .to_string();
+    let ep_atom = req_atom["policyEpoch"].as_i64().expect("ep_atom");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_approvals SET status = 'approved', approved_at = 1733600000000, approved_by = 'owner' \
+             WHERE approval_id = ?1",
+            [&aid_atom],
+        )?;
+        Ok(())
+    })
+    .expect("approve atomic");
+
+    let (st_bad_down, _, bad_down_err) = http_req(
+        srv.port(),
+        Method::PUT,
+        "/api/connectors/bots/bot-c16-slug-distinct/bindings/slack-c16",
+        Some(json!({
+            "mode": "read_only",
+            "ownerOnlyChat": true,
+            "allowlist": { "ownerOnlyChat": false }
+        })),
+    )
+    .await;
+    assert_eq!(st_bad_down, StatusCode::FORBIDDEN, "{bad_down_err}");
+
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER fail_conn_del BEFORE DELETE ON external_connectors \
+             WHEN OLD.id = 'slack-c16' \
+             BEGIN SELECT RAISE(ABORT, 'injected_delete_failure'); END;",
+        )?;
+        Ok(())
+    })
+    .expect("install delete fail trigger");
+    let (st_fail_del, _, _) = http_req(
+        srv.port(),
+        Method::DELETE,
+        "/api/connectors/slack-c16",
+        None,
+    )
+    .await;
+    assert_eq!(st_fail_del, StatusCode::INTERNAL_SERVER_ERROR);
+    db.with_conn(|conn| {
+        conn.execute_batch("DROP TRIGGER fail_conn_del;")?;
+        Ok(())
+    })
+    .expect("drop delete fail trigger");
+
+    let (atom_send_st, atom_bot_st): (String, String) = db
+        .with_conn(|conn| {
+            let o: String = conn.query_row(
+                "SELECT status FROM outbound_send_approvals WHERE approval_id = ?1",
+                [&aid_atom],
+                |r| r.get(0),
+            )?;
+            let b: String = conn.query_row(
+                "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+                [&aid_atom],
+                |r| r.get(0),
+            )?;
+            Ok((o, b))
+        })
+        .expect("read atomic statuses");
+    assert_eq!(atom_send_st, "pending");
+    assert_eq!(atom_bot_st, "approved");
+
+    let (st_slug_exec, _, slug_exec_err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-c16/send-execute",
+        Some(json!({
+            "approvalId": aid_atom,
+            "botId": "bot-c16-slug-distinct",
+            "runId": "run-c16-atomic",
+            "policyEpoch": ep_atom,
+            "preview": p_atom
+        })),
+    )
+    .await;
+    assert_eq!(st_slug_exec, StatusCode::FORBIDDEN, "{slug_exec_err}");
+    assert_eq!(slug_exec_err["error"]["code"], "binding_not_found");
+    assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 0);
+
+    let (st_del_by_slug, _, del_by_slug_resp) = http_req(
+        srv.port(),
+        Method::DELETE,
+        "/api/connectors/bots/bot-c16-slug-distinct/bindings/slack-c16",
+        None,
+    )
+    .await;
+    assert_eq!(st_del_by_slug, StatusCode::OK, "{del_by_slug_resp}");
+    assert_eq!(del_by_slug_resp["ok"], true);
+
+    let (after_del_send_st, after_del_bot_st): (String, String) = db
+        .with_conn(|conn| {
+            let o: String = conn.query_row(
+                "SELECT status FROM outbound_send_approvals WHERE approval_id = ?1",
+                [&aid_atom],
+                |r| r.get(0),
+            )?;
+            let b: String = conn.query_row(
+                "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+                [&aid_atom],
+                |r| r.get(0),
+            )?;
+            Ok((o, b))
+        })
+        .expect("read voided statuses after slug delete");
+    assert_eq!(after_del_send_st, "void");
+    assert_eq!(after_del_bot_st, "void");
+
+    let (st_rebind_slug, _, _) = http_req(
+        srv.port(),
+        Method::PUT,
+        "/api/connectors/bots/bot-c16-slug-distinct/bindings/slack-c16",
+        Some(json!({ "mode": "send_with_approval", "ownerOnlyChat": true })),
+    )
+    .await;
+    assert_eq!(st_rebind_slug, StatusCode::OK);
+
+    let (st_replay_slug, _, replay_slug_err) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-c16/send-execute",
+        Some(json!({
+            "approvalId": aid_atom,
+            "botId": "bot-c16-id-distinct",
+            "runId": "run-c16-atomic",
+            "policyEpoch": ep_atom,
+            "preview": p_atom
+        })),
+    )
+    .await;
+    assert_eq!(st_replay_slug, StatusCode::CONFLICT, "{replay_slug_err}");
+    assert_eq!(
+        replay_slug_err["error"]["code"],
+        "approval_already_consumed"
+    );
+    assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 0);
+
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }

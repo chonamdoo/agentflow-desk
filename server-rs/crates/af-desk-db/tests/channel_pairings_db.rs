@@ -309,13 +309,52 @@ fn revoking_pairing_revokes_pending_tickets_and_webhook_dedup_persists_across_re
             })
             .expect("ticket by pairing id");
 
+        let env_1 = sha256_lower_hex(b"1700000001.{\"id\":\"evt-1\"}");
+        let env_1_ts2 = sha256_lower_hex(b"1700000002.{\"id\":\"evt-1\"}");
+        let env_2 = sha256_lower_hex(b"1700000003.{\"id\":\"evt-2\"}");
         assert!(
-            db.record_signed_webhook_delivery("slack", "deliv-persist-1", 660_000)
-                .expect("first delivery")
+            db.record_signed_webhook_delivery(
+                "slack",
+                "slack-conn-1",
+                &env_1,
+                Some("deliv-persist-1"),
+                Some("evt-1"),
+                660_000,
+            )
+            .expect("first delivery")
         );
         assert!(
-            !db.record_signed_webhook_delivery("slack", "deliv-persist-1", 660_000)
-                .expect("duplicate delivery")
+            !db.record_signed_webhook_delivery(
+                "slack",
+                "slack-conn-1",
+                &env_1,
+                None,
+                Some("evt-1"),
+                660_000,
+            )
+            .expect("same envelope without delivery-id header must dedup")
+        );
+        assert!(
+            !db.record_signed_webhook_delivery(
+                "slack",
+                "slack-conn-1",
+                &env_1_ts2,
+                Some("deliv-persist-1"),
+                Some("evt-1"),
+                660_000,
+            )
+            .expect("same delivery-id with new timestamp must dedup")
+        );
+        assert!(
+            db.record_signed_webhook_delivery(
+                "slack",
+                "slack-conn-1",
+                &env_2,
+                None,
+                Some("evt-2"),
+                660_000,
+            )
+            .expect("distinct event must be accepted")
         );
 
         assert!(db.revoke_channel_pairing(&confirmed.id).expect("revoke"));
@@ -324,9 +363,28 @@ fn revoking_pairing_revokes_pending_tickets_and_webhook_dedup_persists_across_re
     };
 
     let db = DeskDb::open(&db_path, Some(&mig_dir)).expect("reopen db");
+    let env_1_reopen = sha256_lower_hex(b"1700000001.{\"id\":\"evt-1\"}");
     assert!(
-        !db.record_signed_webhook_delivery("slack", "deliv-persist-1", 660_000)
-            .expect("duplicate persists across reopen")
+        !db.record_signed_webhook_delivery(
+            "slack",
+            "slack-conn-1",
+            &env_1_reopen,
+            Some("deliv-persist-1"),
+            Some("evt-1"),
+            660_000,
+        )
+        .expect("duplicate persists across reopen")
+    );
+    assert!(
+        !db.record_signed_webhook_delivery(
+            "slack",
+            "slack-conn-1",
+            &env_1_reopen,
+            None,
+            Some("evt-1"),
+            660_000,
+        )
+        .expect("headerless duplicate persists across reopen")
     );
     for tid in [&ticket_by_rec, &ticket_by_pid] {
         let err = db

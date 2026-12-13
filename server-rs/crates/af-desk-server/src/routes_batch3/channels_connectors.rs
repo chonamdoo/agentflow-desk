@@ -417,6 +417,17 @@ async fn handle_channels(
         ) {
             return Some(ctx.err(st, code, &msg));
         }
+        let pid_lookup = pid.to_string();
+        let lock_id = match run_db(ctx.db, move |db| {
+            db.resolve_channel_pairing_lock_id(&pid_lookup)
+        })
+        .await
+        {
+            Ok(id) => id,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
+        let pair_lock = ctx.state.card_commit_lock("pairing_lifecycle", &lock_id);
+        let _pair_guard = pair_lock.lock().await;
         let pid_owned = pid.to_string();
         let res = run_db(ctx.db, move |db| db.revoke_channel_pairing(&pid_owned)).await;
         return Some(match res {
@@ -465,16 +476,19 @@ async fn handle_channels(
             if let Err(resp) = require_connector_gate_open(ctx).await {
                 return Some(resp);
             }
+            let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &provider);
+            let _conn_guard = conn_lock.lock().await;
             let vault = resolve_vault(ctx);
             let prov_del = provider.clone();
             let res = run_db(ctx.db, move |db| {
-                db.revoke_pending_state_for_deleted_connector(&prov_del, Some(&prov_del))?;
-                db.delete_connector(&prov_del)
+                db.delete_connector_atomic(&prov_del, Some(&prov_del))
             })
             .await;
             return Some(match res {
                 Ok(deleted) => {
-                    delete_connector_secrets(&vault, &provider);
+                    if deleted {
+                        delete_connector_secrets(&vault, &provider);
+                    }
                     json_response_opts(
                         StatusCode::OK,
                         &json!({ "ok": deleted }),
@@ -735,21 +749,10 @@ async fn handle_connectors(
                 }
             };
             let owner_only = explicit_owner_only.or(allowlist_owner_only).unwrap_or(true);
+            let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &cid);
+            let _conn_guard = conn_lock.lock().await;
             let res = run_db(ctx.db, move |db| {
-                let updated =
-                    db.upsert_bot_channel_binding_rich(&bid, &cid, &mode, owner_only, &allowlist)?;
-                let effective_mode = updated
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .unwrap_or(mode.as_str());
-                if !matches!(effective_mode, "send_with_approval" | "owner_chat") {
-                    let canonical_bot = updated
-                        .get("botId")
-                        .and_then(Value::as_str)
-                        .unwrap_or(bid.as_str());
-                    db.void_pending_outbound_sends_for_bot_connector(canonical_bot, &cid)?;
-                }
-                Ok(updated)
+                db.upsert_bot_channel_binding_atomic(&bid, &cid, &mode, owner_only, &allowlist)
             })
             .await;
             return Some(match res {
@@ -769,9 +772,10 @@ async fn handle_connectors(
             }
             let bid = segs[0].to_string();
             let cid = segs[2].to_string();
+            let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &cid);
+            let _conn_guard = conn_lock.lock().await;
             let res = run_db(ctx.db, move |db| {
-                db.void_pending_outbound_sends_for_bot_connector(&bid, &cid)?;
-                db.delete_bot_channel_binding(&bid, &cid)
+                db.delete_bot_channel_binding_atomic(&bid, &cid)
             })
             .await;
             return Some(match res {
@@ -809,16 +813,16 @@ async fn handle_connectors(
             if let Err(resp) = require_connector_gate_open(ctx).await {
                 return Some(resp);
             }
+            let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &cid);
+            let _conn_guard = conn_lock.lock().await;
             let vault = resolve_vault(ctx);
             let cid_del = cid.clone();
-            let res = run_db(ctx.db, move |db| {
-                db.revoke_pending_state_for_deleted_connector(&cid_del, None)?;
-                db.delete_connector(&cid_del)
-            })
-            .await;
+            let res = run_db(ctx.db, move |db| db.delete_connector_atomic(&cid_del, None)).await;
             return Some(match res {
                 Ok(deleted) => {
-                    delete_connector_secrets(&vault, &cid);
+                    if deleted {
+                        delete_connector_secrets(&vault, &cid);
+                    }
                     json_response_opts(
                         StatusCode::OK,
                         &json!({ "ok": deleted }),
@@ -851,6 +855,8 @@ async fn handle_connectors(
                     );
                 }
                 Some("send-execute") => {
+                    let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &cid);
+                    let _conn_guard = conn_lock.lock().await;
                     if let Err(resp) = require_connector_gate_open(ctx).await {
                         return Some(resp);
                     }

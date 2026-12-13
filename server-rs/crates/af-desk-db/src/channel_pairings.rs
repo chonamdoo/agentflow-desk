@@ -499,6 +499,23 @@ impl DeskDb {
         })
     }
 
+    pub fn resolve_channel_pairing_lock_id(&self, id: &str) -> Result<String, DbError> {
+        let t = id.trim();
+        if t.is_empty() {
+            return Ok(String::new());
+        }
+        self.with_conn(|conn| {
+            let found: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM channel_pairings WHERE id = ?1 OR pairing_id = ?1 LIMIT 1",
+                    [t],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(found.unwrap_or_else(|| t.to_string()))
+        })
+    }
+
     pub fn revoke_channel_pairing(&self, id: &str) -> Result<bool, DbError> {
         let t = id.trim();
         if t.is_empty() {
