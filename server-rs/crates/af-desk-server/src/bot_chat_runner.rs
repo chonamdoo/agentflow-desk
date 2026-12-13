@@ -1528,7 +1528,21 @@ fn prepare_chat_turn(
             return Ok::<_, DbError>(((result, Vec::new()), None));
         }
         uploads.mark_committed();
-        let attachments = uploads.publish_committed()?;
+        let attachments = match uploads.publish_committed() {
+            Ok(attachments) => attachments,
+            Err(err) => {
+                if let Some(assistant_id) = result["assistantMessage"]["messageId"].as_str() {
+                    let _ = db.update_bot_chat_message_with_phase_reason_and_tool_events(
+                        assistant_id,
+                        "첨부 파일을 공개하지 못해 턴을 실행하지 않았습니다.",
+                        BotMessagePhase::Failed,
+                        Some("attachment_publish_failed"),
+                        &[],
+                    );
+                }
+                return Err(err.into());
+            }
+        };
         let meta = TurnEnqueueMeta {
             conversation_id: result["conversationId"]
                 .as_str()
