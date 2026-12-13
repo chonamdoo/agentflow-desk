@@ -122,9 +122,29 @@ fn web_blocks_arbitrary_non_scale_inline_css_and_bypasses_while_allowing_closed_
             ".new-panel {\n  padding: 17px;\n}",
         ),
         (
+            "index-css-single-line-block",
+            "app/apps/web/src/index.css",
+            ".new-card { padding: 17px; }",
+        ),
+        (
+            "index-css-space-before-colon",
+            "app/apps/web/src/index.css",
+            ".new-card { padding : 17px; }",
+        ),
+        (
+            "index-css-pseudo-single-line-block",
+            "app/apps/web/src/index.css",
+            ".btn:hover { gap: 12px; }",
+        ),
+        (
             "index-css-apply-non-scale",
             "app/apps/web/src/index.css",
             ".new-panel {\n  @apply p-7;\n}",
+        ),
+        (
+            "index-css-single-line-apply",
+            "app/apps/web/src/index.css",
+            ".new-card { @apply p-[17px]; }",
         ),
     ];
 
@@ -140,23 +160,26 @@ fn web_blocks_arbitrary_non_scale_inline_css_and_bypasses_while_allowing_closed_
     let allowed_tsx = make_added_file_diff(
         "app/apps/web/src/components/sample-card.tsx",
         concat!(
-            "export const LABELS = { padding: \"여백\", gap: \"간격\" };\n",
+            "const THRESHOLD = 2;\n",
+            "export const LABELS = { padding: \"여백\", gap: \"간격\", pr: \"pr-1040\" };\n",
             "export function SampleCard({ indent, count }: { indent: number; count: number }) {\n",
             "  const floating = shift({ padding: 8 });\n",
             "  const virt = useVirtualizer({ gap: 8 });\n",
             "  return (\n",
             "    <div\n",
+            "      id=\"pr-1040\"\n",
+            "      data-testid=\"p-7\"\n",
             "      data-k=\"p-[한글]\"\n",
             "      className=\"p-0 p-0.5 p-1 p-1.5 p-2 p-2.5 p-3 p-3.5 p-4 p-5 p-6 p-8 p-12 p-18 mx-auto space-x-reverse p-[var(--s4u)] [padding:var(--s3u)] gap-[var(--s2u)] p-[0px] pb-[max(1rem,env(safe-area-inset-bottom))] rounded-[12px]\"\n",
             "      style={{\n",
             "        padding: \"var(--s3u)\",\n",
-            "        gap: count > 1 ? \"var(--s2u)\" : \"var(--s1u)\",\n",
+            "        gap: count > THRESHOLD ? \"var(--s2u)\" : \"var(--s1u)\",\n",
             "        marginTop: 0,\n",
             "        paddingLeft: indent,\n",
             "        paddingBottom: \"env(safe-area-inset-bottom)\",\n",
             "      }}\n",
             "    >\n",
-            "      {floating}{virt}\n",
+            "      <a href=\"m-11\">{floating}{virt}</a>\n",
             "    </div>\n",
             "  );\n",
             "}",
@@ -225,6 +248,14 @@ fn android_blocks_direct_dp_constructor_spacer_and_local_const_while_allowing_cl
             "named-arg-after-window-insets",
             "fun Sample() {\n    Row(modifier = Modifier.windowInsetsPadding(WindowInsets.statusBars), horizontalSpacing = 8.dp) {}\n}",
         ),
+        (
+            "multiline-named-arg",
+            "fun Sample() {\n    FlowRow(\n        horizontalSpacing =\n            8.dp,\n    ) {}\n}",
+        ),
+        (
+            "if-branch-direct-dp",
+            "fun Sample(maxWidth: Dp) {\n    Box(modifier = Modifier.padding(if (maxWidth < 600.dp) 8.dp else AgentFlowSpacing.s4u))\n}",
+        ),
     ];
 
     for (label, body) in blocked_cases {
@@ -242,7 +273,8 @@ fn android_blocks_direct_dp_constructor_spacer_and_local_const_while_allowing_cl
     let allowed = make_added_file_diff(
         "mobile/android/feature/home/src/main/kotlin/SampleScreen.kt",
         concat!(
-            "fun Sample() {\n",
+            "fun Sample(maxWidth: Dp) {\n",
+            "    val isCompact = maxWidth < 600.dp\n",
             "    val shape = RoundedCornerShape(12.dp)\n",
             "    val border = BorderStroke(1.dp, Color.Black)\n",
             "    val insets = WindowInsets(top = 8.dp)\n",
@@ -252,6 +284,8 @@ fn android_blocks_direct_dp_constructor_spacer_and_local_const_while_allowing_cl
             "            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)\n",
             "            .windowInsetsPadding(WindowInsets.statusBars)\n",
             "            .padding(0.dp)\n",
+            "            .padding(if (isCompact) AgentFlowSpacing.s2u else AgentFlowSpacing.s4u)\n",
+            "            .padding(if (maxWidth < 600.dp) AgentFlowSpacing.s2u else AgentFlowSpacing.s4u)\n",
             "            .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2_5u),\n",
             "    )\n",
             "    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {}\n",
@@ -336,21 +370,27 @@ fn ios_blocks_direct_spacing_bypasses_while_allowing_closed_exceptions_and_found
         concat!(
             "struct SampleView: View {\n",
             "    let count: Int\n",
+            "    let items: [String]\n",
             "    var body: some View {\n",
+            "        let maxVisible = 3\n",
+            "        let hasItems = items.prefix(3).isEmpty\n",
             "        let padded = \"x\".padding(toLength: 10, withPad: \" \", startingAt: 0)\n",
             "        GeometryReader { proxy in\n",
-            "            VStack(spacing: count > 1 ? AgentFlowSpace.u2 : AgentFlowSpace.u1) {\n",
-            "                Spacer()\n",
-            "                Spacer(minLength: 0)\n",
-            "                Spacer().frame(height: AgentFlowSpace.u2)\n",
-            "                Image(systemName: \"star\").frame(width: 16, height: 16)\n",
-            "                RoundedRectangle(cornerRadius: 12).strokeBorder(Color.gray, lineWidth: 1)\n",
-            "                Text(padded)\n",
-            "                    .padding(0)\n",
-            "                    .padding(.horizontal, AgentFlowSpace.u4)\n",
-            "                    .padding(.horizontal, proxy.size.width * 0.05)\n",
-            "                    .padding(.top, proxy.safeAreaInsets.top)\n",
-            "                    .frame(minWidth: 44, minHeight: 44)\n",
+            "            VStack(spacing: items.prefix(maxVisible).isEmpty ? AgentFlowSpace.u1 : AgentFlowSpace.u2) {\n",
+            "                VStack(spacing: hasItems ? AgentFlowSpace.u1 : AgentFlowSpace.u2) {\n",
+            "                    Spacer()\n",
+            "                    Spacer(minLength: 0)\n",
+            "                    Spacer().frame(height: AgentFlowSpace.u2)\n",
+            "                    Image(systemName: \"star\").frame(width: 16, height: 16)\n",
+            "                    RoundedRectangle(cornerRadius: 12).strokeBorder(Color.gray, lineWidth: 1)\n",
+            "                    Text(padded)\n",
+            "                        .padding(0)\n",
+            "                        .padding(items.prefix(3).isEmpty ? AgentFlowSpace.u1 : AgentFlowSpace.u2)\n",
+            "                        .padding(.horizontal, AgentFlowSpace.u4)\n",
+            "                        .padding(.horizontal, proxy.size.width * 0.05)\n",
+            "                        .padding(.top, proxy.safeAreaInsets.top)\n",
+            "                        .frame(minWidth: 44, minHeight: 44)\n",
+            "                }\n",
             "            }\n",
             "            .safeAreaInset(edge: .bottom, spacing: 0) {\n",
             "                Color.clear\n",
@@ -437,5 +477,158 @@ fn gpui_generated_spacing_is_ssot_and_cli_blocks_all_four_platform_negative_cont
     assert_eq!(
         rc, 0,
         "UTF-8 Korean strings must not crash or false-positive; output:\n{output}"
+    );
+}
+
+#[test]
+fn multiline_value_only_diffs_are_caught_on_web_and_android() {
+    let web_multiline_num = concat!(
+        "diff --git a/app/apps/web/src/components/card.tsx b/app/apps/web/src/components/card.tsx\n",
+        "--- a/app/apps/web/src/components/card.tsx\n",
+        "+++ b/app/apps/web/src/components/card.tsx\n",
+        "@@ -1,6 +1,6 @@\n",
+        " export function Card() {\n",
+        "   return (\n",
+        "     <div style={{\n",
+        "       padding:\n",
+        "-        \"var(--s2u)\",\n",
+        "+        17,\n",
+        "     }} />\n",
+        "   );\n",
+        " }\n",
+    );
+    let web_num_violations = lint_diff_text(web_multiline_num, false);
+    assert!(
+        web_num_violations
+            .iter()
+            .any(|v| v.rule == WEB_SPACING_RULE_ID && v.line == 5),
+        "expected line 5 violation for web multiline value-only diff, got: {web_num_violations:?}"
+    );
+
+    let web_multiline_ternary = concat!(
+        "diff --git a/app/apps/web/src/components/card.tsx b/app/apps/web/src/components/card.tsx\n",
+        "--- a/app/apps/web/src/components/card.tsx\n",
+        "+++ b/app/apps/web/src/components/card.tsx\n",
+        "@@ -1,8 +1,8 @@\n",
+        " export function Card({ isCompact }: { isCompact: boolean }) {\n",
+        "   return (\n",
+        "     <div style={{\n",
+        "       padding: isCompact\n",
+        "         ? \"var(--s1u)\"\n",
+        "-        : \"var(--s2u)\",\n",
+        "+        : 17,\n",
+        "     }} />\n",
+        "   );\n",
+        " }\n",
+    );
+    let web_ternary_violations = lint_diff_text(web_multiline_ternary, false);
+    assert!(
+        web_ternary_violations
+            .iter()
+            .any(|v| v.rule == WEB_SPACING_RULE_ID && v.line == 6),
+        "expected line 6 violation for web multiline ternary diff, got: {web_ternary_violations:?}"
+    );
+
+    let android_multiline_named = concat!(
+        "diff --git a/mobile/android/feature/home/src/main/kotlin/SampleScreen.kt b/mobile/android/feature/home/src/main/kotlin/SampleScreen.kt\n",
+        "--- a/mobile/android/feature/home/src/main/kotlin/SampleScreen.kt\n",
+        "+++ b/mobile/android/feature/home/src/main/kotlin/SampleScreen.kt\n",
+        "@@ -1,6 +1,6 @@\n",
+        " fun Sample() {\n",
+        "     FlowRow(\n",
+        "         horizontalSpacing =\n",
+        "-            AgentFlowSpacing.s2u,\n",
+        "+            8.dp,\n",
+        "     ) {}\n",
+        " }\n",
+    );
+    let android_violations = lint_diff_text(android_multiline_named, false);
+    assert!(
+        android_violations
+            .iter()
+            .any(|v| v.rule == ANDROID_SPACING_RULE_ID && v.line == 4),
+        "expected line 4 violation for android multiline named arg diff, got: {android_violations:?}"
+    );
+}
+
+#[test]
+fn local_const_resolution_respects_lexical_scope_across_swift_kotlin_and_web() {
+    let swift_scoped = make_added_file_diff(
+        "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/ScopedView.swift",
+        concat!(
+            "struct ScopedView: View {\n",
+            "    func helper() -> CGFloat {\n",
+            "        let pad: CGFloat = 17\n",
+            "        return pad\n",
+            "    }\n",
+            "    func row(pad: CGFloat) -> some View {\n",
+            "        Text(\"ok\").padding(pad)\n",
+            "    }\n",
+            "    var body: some View {\n",
+            "        row(pad: AgentFlowSpace.u2)\n",
+            "    }\n",
+            "}\n",
+            "struct ShadowedView: View {\n",
+            "    let pad: CGFloat = 17\n",
+            "    func row(pad: CGFloat) -> some View {\n",
+            "        Text(\"ok\").padding(pad)\n",
+            "    }\n",
+            "    var body: some View {\n",
+            "        row(pad: AgentFlowSpace.u2)\n",
+            "    }\n",
+            "}",
+        ),
+    );
+    let swift_violations = lint_diff_text(&swift_scoped, false);
+    assert!(
+        !has_rule(&swift_violations, IOS_SPACING_RULE_ID),
+        "cross-scope or shadowed Swift local const should not false-positive: {swift_violations:?}"
+    );
+
+    let kotlin_scoped = make_added_file_diff(
+        "mobile/android/feature/home/src/main/kotlin/ScopedScreen.kt",
+        concat!(
+            "fun helper(): Dp {\n",
+            "    val pad = 17.dp\n",
+            "    return pad\n",
+            "}\n",
+            "fun Card(pad: Dp) {\n",
+            "    Box(modifier = Modifier.padding(pad))\n",
+            "}\n",
+            "fun ShadowedCard() {\n",
+            "    val pad = 17.dp\n",
+            "    run {\n",
+            "        val pad = AgentFlowSpacing.s2u\n",
+            "        Box(modifier = Modifier.padding(pad))\n",
+            "    }\n",
+            "}",
+        ),
+    );
+    let kotlin_violations = lint_diff_text(&kotlin_scoped, false);
+    assert!(
+        !has_rule(&kotlin_violations, ANDROID_SPACING_RULE_ID),
+        "cross-scope or shadowed Kotlin local const should not false-positive: {kotlin_violations:?}"
+    );
+
+    let web_scoped = make_added_file_diff(
+        "app/apps/web/src/components/scoped-card.tsx",
+        concat!(
+            "function helper() {\n",
+            "  const pad = \"17px\";\n",
+            "  return pad;\n",
+            "}\n",
+            "export function Card({ pad }: { pad: string }) {\n",
+            "  return <div style={{ padding: pad }}>ok</div>;\n",
+            "}\n",
+            "const outerPad = \"17px\";\n",
+            "export function ShadowedCard(outerPad: string) {\n",
+            "  return <div style={{ padding: outerPad }}>ok</div>;\n",
+            "}",
+        ),
+    );
+    let web_violations = lint_diff_text(&web_scoped, false);
+    assert!(
+        !has_rule(&web_violations, WEB_SPACING_RULE_ID),
+        "cross-scope or shadowed Web local const should not false-positive: {web_violations:?}"
     );
 }

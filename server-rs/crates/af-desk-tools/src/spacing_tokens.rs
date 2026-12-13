@@ -418,20 +418,80 @@ fn check_web_wiring(
             detail: "missing @import \"./styles/generated-spacing.css\";".to_string(),
         });
     }
-    for token in &spec.tokens {
-        let decl_prefix = format!("{}:", token.css);
-        if content
-            .lines()
-            .any(|line| line.trim_start().starts_with(&decl_prefix))
-        {
-            drift.push(SpacingDriftEntry {
-                path: WEB_WIRING_REL.to_string(),
-                kind: SpacingDriftKind::WiringDrift,
-                detail: format!("manual redefinition of {} is forbidden", token.css),
-            });
+    let uncommented = strip_css_block_comments(&content);
+    let mut manual_redefs = BTreeSet::new();
+    for segment in uncommented.split(['{', '}', ';']) {
+        if let Some((raw_prop, _)) = segment.split_once(':') {
+            let prop = raw_prop.trim();
+            if spec.tokens.iter().any(|token| token.css == prop) {
+                manual_redefs.insert(prop.to_string());
+            }
         }
     }
+    for css_name in manual_redefs {
+        drift.push(SpacingDriftEntry {
+            path: WEB_WIRING_REL.to_string(),
+            kind: SpacingDriftKind::WiringDrift,
+            detail: format!("manual redefinition of {css_name} is forbidden"),
+        });
+    }
     Ok(())
+}
+
+fn strip_css_block_comments(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let bytes = content.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push('\\');
+                i += 1;
+                if let Some(ch) = content[i..].chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            if let Some(ch) = content[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+        if matches!(b, b'"' | b'\'') {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if let Some(ch) = content[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn check_gpui_wiring(

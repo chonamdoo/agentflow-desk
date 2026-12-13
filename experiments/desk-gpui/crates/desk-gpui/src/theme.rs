@@ -237,10 +237,6 @@ pub mod space {
 
 pub use generated_spacing::SPACE_SCALE;
 
-pub const fn space_scale() -> &'static [f32] {
-    &SPACE_SCALE
-}
-
 pub mod border {
     pub const HAIRLINE: f32 = 1.0;
     pub const THICK: f32 = 2.0;

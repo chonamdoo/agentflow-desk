@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::Violation;
 use crate::diff::FileDiff;
@@ -185,16 +185,97 @@ const IOS_SPACER_FRAME_LABELS: [&str; 6] = [
     "idealHeight",
 ];
 
-struct LocalConst {
+const WEB_NON_CLASS_JSX_ATTRS: [&str; 14] = [
+    "id",
+    "data-testid",
+    "href",
+    "src",
+    "to",
+    "key",
+    "name",
+    "htmlFor",
+    "aria-label",
+    "aria-labelledby",
+    "aria-describedby",
+    "title",
+    "alt",
+    "placeholder",
+];
+
+struct LocalBinding {
+    name: String,
+    def_offset: usize,
     def_line: usize,
-    raw_value: String,
+    scope_start: usize,
+    scope_end: usize,
+    require_prior_decl: bool,
+    forbidden_raw_value: Option<String>,
+}
+
+struct LocalConstTable {
+    bindings: Vec<LocalBinding>,
+    forbidden_names: BTreeSet<String>,
+}
+
+impl LocalConstTable {
+    fn new() -> Self {
+        Self {
+            bindings: Vec::new(),
+            forbidden_names: BTreeSet::new(),
+        }
+    }
+
+    fn insert(&mut self, binding: LocalBinding) {
+        if binding.forbidden_raw_value.is_some() {
+            self.forbidden_names.insert(binding.name.clone());
+        }
+        self.bindings.push(binding);
+    }
+
+    fn resolve(&self, name: &str, ref_offset: usize) -> Option<(usize, &str)> {
+        let mut best: Option<&LocalBinding> = None;
+        for b in &self.bindings {
+            if b.name != name || ref_offset < b.scope_start || ref_offset >= b.scope_end {
+                continue;
+            }
+            if b.require_prior_decl && b.def_offset > ref_offset {
+                continue;
+            }
+            best = match best {
+                None => Some(b),
+                Some(cur) => {
+                    let b_len = b.scope_end - b.scope_start;
+                    let cur_len = cur.scope_end - cur.scope_start;
+                    if b_len < cur_len {
+                        Some(b)
+                    } else if b_len > cur_len {
+                        Some(cur)
+                    } else {
+                        let b_prior = b.def_offset <= ref_offset;
+                        let cur_prior = cur.def_offset <= ref_offset;
+                        match (b_prior, cur_prior) {
+                            (true, false) => Some(b),
+                            (false, true) => Some(cur),
+                            _ if b.def_offset >= cur.def_offset => Some(b),
+                            _ => Some(cur),
+                        }
+                    }
+                }
+            };
+        }
+        let winner = best?;
+        winner
+            .forbidden_raw_value
+            .as_deref()
+            .map(|raw| (winner.def_line, raw))
+    }
 }
 
 struct IosScanCtx<'a> {
     path: &'a str,
     lexed: &'a LexedFile,
     added_lines: &'a BTreeSet<usize>,
-    consts: &'a BTreeMap<String, LocalConst>,
+    consts: &'a LocalConstTable,
     reported_lines: BTreeSet<usize>,
 }
 
@@ -215,47 +296,77 @@ pub fn check_web_css_direct_spacing_values(
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(after_apply) = trimmed.strip_prefix("@apply")
-            && after_apply
-                .bytes()
-                .next()
-                .is_some_and(|b| b.is_ascii_whitespace())
-        {
-            if let Some(token) = find_forbidden_tailwind_spacing_token(after_apply)
-                && reported_lines.insert(line_no)
-            {
-                violations.push(Violation {
-                    rule: WEB_SPACING_RULE_ID,
-                    path: path.to_string(),
-                    line: line_no,
-                    message: format!(
-                        "direct spacing utility {token:?} in CSS @apply is forbidden; use --s*u spacing tokens"
-                    ),
-                });
-            }
-            continue;
-        }
-        for decl in trimmed.split(';') {
-            let Some((raw_prop, raw_val)) = decl.split_once(':') else {
-                continue;
-            };
-            let prop = raw_prop.trim().to_ascii_lowercase();
-            if prop.starts_with("--") || !WEB_CSS_SPACING_PROPS.contains(&prop.as_str()) {
-                continue;
-            }
-            let val = raw_val.split('!').next().unwrap_or(raw_val).trim();
-            if is_forbidden_web_css_spacing_expr(val, true) && reported_lines.insert(line_no) {
-                violations.push(Violation {
-                    rule: WEB_SPACING_RULE_ID,
-                    path: path.to_string(),
-                    line: line_no,
-                    message: format!(
-                        "direct CSS spacing {prop}: {val} is forbidden; use var(--s*u)"
-                    ),
-                });
+        for block_body in extract_css_declaration_segments(trimmed) {
+            for raw_decl in block_body.split(';') {
+                let decl = raw_decl.trim();
+                if decl.is_empty() {
+                    continue;
+                }
+                if let Some(after_apply) = decl.strip_prefix("@apply")
+                    && after_apply
+                        .bytes()
+                        .next()
+                        .is_some_and(|b| b.is_ascii_whitespace())
+                {
+                    if let Some(token) = find_forbidden_tailwind_spacing_token(after_apply)
+                        && reported_lines.insert(line_no)
+                    {
+                        violations.push(Violation {
+                            rule: WEB_SPACING_RULE_ID,
+                            path: path.to_string(),
+                            line: line_no,
+                            message: format!(
+                                "direct spacing utility {token:?} in CSS @apply is forbidden; use --s*u spacing tokens"
+                            ),
+                        });
+                    }
+                    continue;
+                }
+                let Some((raw_prop, raw_val)) = decl.split_once(':') else {
+                    continue;
+                };
+                let prop = raw_prop.trim().to_ascii_lowercase();
+                if prop.starts_with("--") || !WEB_CSS_SPACING_PROPS.contains(&prop.as_str()) {
+                    continue;
+                }
+                let val = raw_val.split('!').next().unwrap_or(raw_val).trim();
+                if is_forbidden_web_css_spacing_expr(val, true) && reported_lines.insert(line_no) {
+                    violations.push(Violation {
+                        rule: WEB_SPACING_RULE_ID,
+                        path: path.to_string(),
+                        line: line_no,
+                        message: format!(
+                            "direct CSS spacing {prop}: {val} is forbidden; use var(--s*u)"
+                        ),
+                    });
+                }
             }
         }
     }
+}
+
+fn extract_css_declaration_segments(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = line.as_bytes();
+    let mut seg_start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'{' => {
+                seg_start = i + 1;
+            }
+            b'}' => {
+                if seg_start < i {
+                    out.push(&line[seg_start..i]);
+                }
+                seg_start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if seg_start < line.len() {
+        out.push(&line[seg_start..]);
+    }
+    out
 }
 
 pub fn check_web_direct_spacing_values(
@@ -278,6 +389,9 @@ pub fn check_web_direct_spacing_values(
 
     for lit in &lexed.strings {
         if lit.end_line < *added_lines.first().unwrap_or(&usize::MAX) {
+            continue;
+        }
+        if is_non_class_jsx_attr_value(&lexed.code_no_strings, lit.start_byte) {
             continue;
         }
         let mut line_no = lit.start_line;
@@ -318,31 +432,42 @@ pub fn check_web_direct_spacing_values(
         );
     }
 
-    for &line_no in added_lines {
-        if lexed.is_line_in_test(line_no) || reported_lines.contains(&line_no) {
-            continue;
-        }
-        let Some(view) = lexed.line_view(line_no) else {
-            continue;
-        };
-        if let Some((prop, value)) = find_forbidden_dom_style_assignment(
-            &view.code_only,
-            &view.code_no_strings,
-            &local_consts,
-            added_lines,
-            line_no,
-        ) {
-            reported_lines.insert(line_no);
-            violations.push(Violation {
-                rule: WEB_SPACING_RULE_ID,
-                path: path.to_string(),
-                line: line_no,
-                message: format!(
-                    "direct static style assignment .style.{prop} = {value} is forbidden; use var(--s*u)"
-                ),
-            });
+    scan_web_dom_style_assignments(style_target, &mut reported_lines, violations);
+}
+
+fn is_non_class_jsx_attr_value(code_no_strings: &str, lit_start_byte: usize) -> bool {
+    let bytes = code_no_strings.as_bytes();
+    let mut pos = lit_start_byte.min(bytes.len());
+    while pos > 0 && bytes[pos - 1].is_ascii_whitespace() {
+        pos -= 1;
+    }
+    if pos > 0 && bytes[pos - 1] == b'{' {
+        pos -= 1;
+        while pos > 0 && bytes[pos - 1].is_ascii_whitespace() {
+            pos -= 1;
         }
     }
+    if pos == 0 || bytes[pos - 1] != b'=' {
+        return false;
+    }
+    if pos >= 2 && matches!(bytes[pos - 2], b'=' | b'!' | b'<' | b'>') {
+        return false;
+    }
+    pos -= 1;
+    while pos > 0 && bytes[pos - 1].is_ascii_whitespace() {
+        pos -= 1;
+    }
+    let name_end = pos;
+    while pos > 0
+        && (bytes[pos - 1].is_ascii_alphanumeric() || matches!(bytes[pos - 1], b'-' | b'_' | b':'))
+    {
+        pos -= 1;
+    }
+    if pos == name_end {
+        return false;
+    }
+    let attr_name = &code_no_strings[pos..name_end];
+    WEB_NON_CLASS_JSX_ATTRS.contains(&attr_name)
 }
 
 pub fn check_android_direct_spacing_values(
@@ -370,7 +495,8 @@ pub fn check_android_direct_spacing_values(
                 continue;
             };
             let args_slice = &code[open_paren + 1..close_paren];
-            for (rel_off, lit_text) in find_nonzero_dp_literals(args_slice) {
+            let masked_args = mask_kotlin_if_conditions(args_slice);
+            for (rel_off, lit_text) in find_nonzero_dp_literals(&masked_args) {
                 let abs_off = open_paren + 1 + rel_off;
                 let line_no = lexed.line_of_offset(abs_off);
                 if !added_lines.contains(&line_no)
@@ -392,13 +518,15 @@ pub fn check_android_direct_spacing_values(
                     ),
                 });
             }
-            for (rel_off, name, c) in find_local_const_refs(args_slice, &local_consts) {
+            for (rel_off, name, def_line, raw_val) in
+                find_local_const_refs(&masked_args, open_paren + 1, &local_consts)
+            {
                 let abs_off = open_paren + 1 + rel_off;
                 let line_no = lexed.line_of_offset(abs_off);
                 let report_line = if added_lines.contains(&line_no) {
                     line_no
-                } else if added_lines.contains(&c.def_line) {
-                    c.def_line
+                } else if added_lines.contains(&def_line) {
+                    def_line
                 } else {
                     continue;
                 };
@@ -414,8 +542,7 @@ pub fn check_android_direct_spacing_values(
                     path: path.to_string(),
                     line: report_line,
                     message: format!(
-                        "direct spacing local constant {name} ({}) in {call}(...) is forbidden; use AgentFlowSpacing.*",
-                        c.raw_value
+                        "direct spacing local constant {name} ({raw_val}) in {call}(...) is forbidden; use AgentFlowSpacing.*"
                     ),
                 });
             }
@@ -433,8 +560,10 @@ pub fn check_android_direct_spacing_values(
                     continue;
                 };
                 let inner = &spacer_args[rel_open + 1..rel_close];
-                for (inner_off, lit_text) in find_nonzero_dp_literals(inner) {
-                    let abs_off = open_paren + 1 + rel_open + 1 + inner_off;
+                let masked_inner = mask_kotlin_if_conditions(inner);
+                let inner_abs_start = open_paren + 1 + rel_open + 1;
+                for (inner_off, lit_text) in find_nonzero_dp_literals(&masked_inner) {
+                    let abs_off = inner_abs_start + inner_off;
                     let line_no = lexed.line_of_offset(abs_off);
                     if !added_lines.contains(&line_no)
                         || lexed.is_line_in_test(line_no)
@@ -455,13 +584,15 @@ pub fn check_android_direct_spacing_values(
                         ),
                     });
                 }
-                for (inner_off, name, c) in find_local_const_refs(inner, &local_consts) {
-                    let abs_off = open_paren + 1 + rel_open + 1 + inner_off;
+                for (inner_off, name, def_line, raw_val) in
+                    find_local_const_refs(&masked_inner, inner_abs_start, &local_consts)
+                {
+                    let abs_off = inner_abs_start + inner_off;
                     let line_no = lexed.line_of_offset(abs_off);
                     let report_line = if added_lines.contains(&line_no) {
                         line_no
-                    } else if added_lines.contains(&c.def_line) {
-                        c.def_line
+                    } else if added_lines.contains(&def_line) {
+                        def_line
                     } else {
                         continue;
                     };
@@ -480,8 +611,7 @@ pub fn check_android_direct_spacing_values(
                         path: path.to_string(),
                         line: report_line,
                         message: format!(
-                            "direct spacing local constant {name} ({}) in Spacer({size_call}(...)) is forbidden; use AgentFlowSpacing.*",
-                            c.raw_value
+                            "direct spacing local constant {name} ({raw_val}) in Spacer({size_call}(...)) is forbidden; use AgentFlowSpacing.*"
                         ),
                     });
                 }
@@ -489,23 +619,65 @@ pub fn check_android_direct_spacing_values(
         }
     }
 
-    for &line_no in added_lines {
-        if lexed.is_line_in_test(line_no) || reported_lines.contains(&line_no) {
-            continue;
-        }
-        let Some(view) = lexed.line_view(line_no) else {
-            continue;
-        };
-        if let Some((arg_name, lit_text)) =
-            find_android_named_spacing_dp(&view.code_no_strings, &local_consts)
-        {
-            reported_lines.insert(line_no);
+    for (arg_name, arg_off, rhs_start, rhs_end) in find_android_named_spacing_args(code) {
+        let arg_line = lexed.line_of_offset(arg_off);
+        let rhs = &code[rhs_start..rhs_end];
+        let masked_rhs = mask_kotlin_if_conditions(rhs);
+
+        for (rel_off, lit_text) in find_nonzero_dp_literals(&masked_rhs) {
+            let abs_off = rhs_start + rel_off;
+            let val_line = lexed.line_of_offset(abs_off);
+            let report_line = if added_lines.contains(&val_line) {
+                val_line
+            } else if added_lines.contains(&arg_line) {
+                arg_line
+            } else {
+                continue;
+            };
+            if lexed.is_line_in_test(report_line)
+                || reported_lines.contains(&report_line)
+                || is_in_android_window_insets_context(code, abs_off)
+            {
+                continue;
+            }
+            reported_lines.insert(report_line);
             violations.push(Violation {
                 rule: ANDROID_SPACING_RULE_ID,
                 path: path.to_string(),
-                line: line_no,
+                line: report_line,
                 message: format!(
                     "direct spacing literal {arg_name} = {lit_text} is forbidden; use AgentFlowSpacing.*"
+                ),
+            });
+        }
+
+        for (rel_off, name, def_line, raw_val) in
+            find_local_const_refs(&masked_rhs, rhs_start, &local_consts)
+        {
+            let abs_off = rhs_start + rel_off;
+            let val_line = lexed.line_of_offset(abs_off);
+            let report_line = if added_lines.contains(&val_line) {
+                val_line
+            } else if added_lines.contains(&arg_line) {
+                arg_line
+            } else if added_lines.contains(&def_line) {
+                def_line
+            } else {
+                continue;
+            };
+            if lexed.is_line_in_test(report_line)
+                || reported_lines.contains(&report_line)
+                || is_in_android_window_insets_context(code, abs_off)
+            {
+                continue;
+            }
+            reported_lines.insert(report_line);
+            violations.push(Violation {
+                rule: ANDROID_SPACING_RULE_ID,
+                path: path.to_string(),
+                line: report_line,
+                message: format!(
+                    "direct spacing literal {arg_name} = {name} ({raw_val}) is forbidden; use AgentFlowSpacing.*"
                 ),
             });
         }
@@ -645,7 +817,10 @@ fn check_ios_expr(
         return;
     }
 
-    for (rel_off, lit_text) in find_swift_expr_nonzero_numbers(expr) {
+    let cond_ranges = find_ternary_condition_ranges(expr);
+    let masked = mask_ranges_preserve_newlines(expr, &cond_ranges);
+
+    for (rel_off, lit_text) in find_swift_expr_nonzero_numbers(&masked) {
         let abs_off = expr_base_offset + rel_off;
         let line_no = ctx.lexed.line_of_offset(abs_off);
         if !ctx.added_lines.contains(&line_no)
@@ -665,13 +840,15 @@ fn check_ios_expr(
         });
     }
 
-    for (rel_off, name, c) in find_local_const_refs(expr, ctx.consts) {
+    for (rel_off, name, def_line, raw_val) in
+        find_local_const_refs(&masked, expr_base_offset, ctx.consts)
+    {
         let abs_off = expr_base_offset + rel_off;
         let line_no = ctx.lexed.line_of_offset(abs_off);
         let report_line = if ctx.added_lines.contains(&line_no) {
             line_no
-        } else if ctx.added_lines.contains(&c.def_line) {
-            c.def_line
+        } else if ctx.added_lines.contains(&def_line) {
+            def_line
         } else {
             continue;
         };
@@ -684,8 +861,7 @@ fn check_ios_expr(
             path: ctx.path.to_string(),
             line: report_line,
             message: format!(
-                "direct spacing local constant {name} ({}) in {context_label} is forbidden; use AgentFlowSpace.*",
-                c.raw_value
+                "direct spacing local constant {name} ({raw_val}) in {context_label} is forbidden; use AgentFlowSpace.*"
             ),
         });
     }
@@ -784,6 +960,9 @@ fn is_forbidden_tailwind_numeric_scale_suffix(suffix: &str) -> bool {
         return true;
     }
     if !suffix.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return false;
+    }
+    if !suffix.contains('.') && suffix.parse::<u32>().ok().is_none_or(|n| n > 96) {
         return false;
     }
     let Some(quarter_units) = parse_decimal_to_quarter_px(suffix) else {
@@ -971,8 +1150,12 @@ fn is_nonzero_number_literal(raw: &str) -> bool {
     }
 }
 
-fn collect_web_local_spacing_consts(lexed: &LexedFile) -> BTreeMap<String, LocalConst> {
-    let mut out = BTreeMap::new();
+fn collect_web_local_spacing_consts(lexed: &LexedFile) -> LocalConstTable {
+    let mut out = LocalConstTable::new();
+    let code = &lexed.code_no_strings;
+    let scopes = collect_brace_scopes(code);
+    collect_fn_param_bindings(code, &scopes, lexed.language, &mut out);
+
     for line_no in 1..=lexed.lines.len() {
         if lexed.is_line_in_test(line_no) {
             continue;
@@ -980,23 +1163,30 @@ fn collect_web_local_spacing_consts(lexed: &LexedFile) -> BTreeMap<String, Local
         let Some(view) = lexed.line_view(line_no) else {
             continue;
         };
+        let line_start = lexed.line_starts.get(line_no - 1).copied().unwrap_or(0);
         let trimmed = view.code_no_strings.trim_start();
-        let after_kw = trimmed
-            .strip_prefix("const ")
-            .or_else(|| trimmed.strip_prefix("let "))
-            .or_else(|| trimmed.strip_prefix("export const "))
-            .or_else(|| trimmed.strip_prefix("export let "));
-        let Some(after_kw) = after_kw else {
+        let lead_ws = view.code_no_strings.len() - trimmed.len();
+        let (kw_len, after_kw) = if let Some(rest) = trimmed.strip_prefix("export const ") {
+            (13usize, rest)
+        } else if let Some(rest) = trimmed.strip_prefix("export let ") {
+            (11usize, rest)
+        } else if let Some(rest) = trimmed.strip_prefix("const ") {
+            (6usize, rest)
+        } else if let Some(rest) = trimmed.strip_prefix("let ") {
+            (4usize, rest)
+        } else {
             continue;
         };
-        let name_end = after_kw
+        let name_trimmed = after_kw.trim_start();
+        let name_ws = after_kw.len() - name_trimmed.len();
+        let name_end = name_trimmed
             .bytes()
             .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
             .count();
         if name_end == 0 {
             continue;
         }
-        let name = &after_kw[..name_end];
+        let name = &name_trimmed[..name_end];
         let Some(eq_idx) = view.code_no_strings.find('=') else {
             continue;
         };
@@ -1005,16 +1195,20 @@ fn collect_web_local_spacing_consts(lexed: &LexedFile) -> BTreeMap<String, Local
         {
             continue;
         }
+        let def_offset = line_start + lead_ws + kw_len + name_ws;
+        let (scope_start, scope_end) = enclosing_scope_for_offset(&scopes, def_offset, code.len());
+        let require_prior_decl = !is_type_or_file_scope(code, scope_start);
         let rhs_raw = extract_inline_prop_rhs(&view.code_only[eq_idx + 1..]);
-        if let Some(bad) = check_web_simple_spacing_literal(rhs_raw) {
-            out.insert(
-                name.to_string(),
-                LocalConst {
-                    def_line: line_no,
-                    raw_value: bad,
-                },
-            );
-        }
+        let forbidden = check_web_simple_spacing_literal(rhs_raw);
+        out.insert(LocalBinding {
+            name: name.to_string(),
+            def_offset,
+            def_line: line_no,
+            scope_start,
+            scope_end,
+            require_prior_decl,
+            forbidden_raw_value: forbidden,
+        });
     }
     out
 }
@@ -1103,7 +1297,7 @@ struct WebStyleScanTarget<'a> {
     path: &'a str,
     lexed: &'a LexedFile,
     added_lines: &'a BTreeSet<usize>,
-    consts: &'a BTreeMap<String, LocalConst>,
+    consts: &'a LocalConstTable,
 }
 
 fn scan_web_style_slice(
@@ -1143,12 +1337,13 @@ fn scan_web_style_slice(
                         let (rel_s, rel_e) = extract_inline_prop_rhs_span(&slice_only[rhs_start..]);
                         let rhs_only = &slice_only[rhs_start + rel_s..rhs_start + rel_e];
                         let rhs_no_str = &slice_no_str[rhs_start + rel_s..rhs_start + rel_e];
+                        let rhs_abs_start = span_start + rhs_start + rel_s;
                         let usage_line = target.lexed.line_of_offset(span_start + i);
                         if let Some((report_line, bad)) = check_web_spacing_rhs_expr(
+                            target,
+                            rhs_abs_start,
                             rhs_only,
                             rhs_no_str,
-                            target.consts,
-                            target.added_lines,
                             usage_line,
                         ) && !target.lexed.is_line_in_test(report_line)
                             && reported_lines.insert(report_line)
@@ -1170,13 +1365,13 @@ fn scan_web_style_slice(
     }
 }
 
-fn find_forbidden_dom_style_assignment(
-    code_only: &str,
-    code_no_strings: &str,
-    consts: &BTreeMap<String, LocalConst>,
-    added_lines: &BTreeSet<usize>,
-    line_no: usize,
-) -> Option<(&'static str, String)> {
+fn scan_web_dom_style_assignments(
+    target: WebStyleScanTarget<'_>,
+    reported_lines: &mut BTreeSet<usize>,
+    violations: &mut Vec<Violation>,
+) {
+    let code_no_strings = &target.lexed.code_no_strings;
+    let code_only = &target.lexed.code_only;
     let bytes = code_no_strings.as_bytes();
     let needle = b".style.";
     let mut i = 0usize;
@@ -1202,21 +1397,31 @@ fn find_forbidden_dom_style_assignment(
                     let (rel_s, rel_e) = extract_inline_prop_rhs_span(&code_only[rhs_start..]);
                     let rhs_only = &code_only[rhs_start + rel_s..rhs_start + rel_e];
                     let rhs_no_str = &code_no_strings[rhs_start + rel_s..rhs_start + rel_e];
-                    if let Some((_, bad)) = check_web_spacing_rhs_expr(
+                    let rhs_abs_start = rhs_start + rel_s;
+                    let usage_line = target.lexed.line_of_offset(i);
+                    if let Some((report_line, bad)) = check_web_spacing_rhs_expr(
+                        target,
+                        rhs_abs_start,
                         rhs_only,
                         rhs_no_str,
-                        consts,
-                        added_lines,
-                        line_no,
-                    ) {
-                        return Some((matched_prop, bad));
+                        usage_line,
+                    ) && !target.lexed.is_line_in_test(report_line)
+                        && reported_lines.insert(report_line)
+                    {
+                        violations.push(Violation {
+                            rule: WEB_SPACING_RULE_ID,
+                            path: target.path.to_string(),
+                            line: report_line,
+                            message: format!(
+                                "direct static style assignment .style.{matched_prop} = {bad} is forbidden; use var(--s*u)"
+                            ),
+                        });
                     }
                 }
             }
         }
         i += 1;
     }
-    None
 }
 
 fn extract_inline_prop_rhs(rest: &str) -> &str {
@@ -1296,40 +1501,59 @@ fn check_web_simple_spacing_literal(rhs: &str) -> Option<String> {
 }
 
 fn check_web_spacing_rhs_expr(
+    target: WebStyleScanTarget<'_>,
+    rhs_abs_start: usize,
     rhs_only: &str,
     rhs_no_str: &str,
-    consts: &BTreeMap<String, LocalConst>,
-    added_lines: &BTreeSet<usize>,
     usage_line: usize,
 ) -> Option<(usize, String)> {
     if rhs_only.is_empty() {
         return None;
     }
-    if added_lines.contains(&usage_line) {
-        if let Some(bad) = check_web_simple_spacing_literal(rhs_only) {
-            return Some((usage_line, bad));
-        }
-        for quoted in extract_quoted_strings(rhs_only) {
-            if is_forbidden_web_css_spacing_expr(quoted, true) {
+    let cond_ranges = find_ternary_condition_ranges(rhs_no_str);
+    let masked_no_str = mask_ranges_preserve_newlines(rhs_no_str, &cond_ranges);
+    let masked_only = mask_ranges_preserve_newlines(rhs_only, &cond_ranges);
+
+    for (rel_off, quoted) in extract_quoted_strings_with_offsets(&masked_only) {
+        if is_forbidden_web_css_spacing_expr(quoted, true) {
+            let token_line = target.lexed.line_of_offset(rhs_abs_start + rel_off);
+            if target.added_lines.contains(&token_line) {
+                return Some((token_line, format!("{quoted:?}")));
+            }
+            if target.added_lines.contains(&usage_line) {
                 return Some((usage_line, format!("{quoted:?}")));
             }
         }
-        if let Some((_, num_lit)) = find_expr_nonzero_numbers(rhs_no_str).into_iter().next() {
+    }
+
+    for (rel_off, num_lit) in find_expr_nonzero_numbers(&masked_no_str) {
+        let token_line = target.lexed.line_of_offset(rhs_abs_start + rel_off);
+        if target.added_lines.contains(&token_line) {
+            return Some((token_line, num_lit));
+        }
+        if target.added_lines.contains(&usage_line) {
             return Some((usage_line, num_lit));
         }
     }
-    for (_, name, c) in find_local_const_refs(rhs_no_str, consts) {
-        if added_lines.contains(&usage_line) {
-            return Some((usage_line, format!("{name} ({})", c.raw_value)));
+
+    for (rel_off, name, def_line, raw_val) in
+        find_local_const_refs(&masked_no_str, rhs_abs_start, target.consts)
+    {
+        let token_line = target.lexed.line_of_offset(rhs_abs_start + rel_off);
+        if target.added_lines.contains(&token_line) {
+            return Some((token_line, format!("{name} ({raw_val})")));
         }
-        if added_lines.contains(&c.def_line) {
-            return Some((c.def_line, format!("{name} ({})", c.raw_value)));
+        if target.added_lines.contains(&usage_line) {
+            return Some((usage_line, format!("{name} ({raw_val})")));
+        }
+        if target.added_lines.contains(&def_line) {
+            return Some((def_line, format!("{name} ({raw_val})")));
         }
     }
     None
 }
 
-fn extract_quoted_strings(text: &str) -> Vec<&str> {
+fn extract_quoted_strings_with_offsets(text: &str) -> Vec<(usize, &str)> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -1337,6 +1561,7 @@ fn extract_quoted_strings(text: &str) -> Vec<&str> {
         let b = bytes[i];
         if matches!(b, b'"' | b'\'' | b'`') {
             let q = b;
+            let quote_start = i;
             let start = i + 1;
             i += 1;
             let mut has_interp = false;
@@ -1353,7 +1578,7 @@ fn extract_quoted_strings(text: &str) -> Vec<&str> {
                 }
                 if bytes[i] == q {
                     if !has_interp {
-                        out.push(&text[start..i]);
+                        out.push((quote_start, &text[start..i]));
                     }
                     i += 1;
                     break;
@@ -1471,8 +1696,12 @@ fn is_tuple_or_member_index(expr: &str, start: usize) -> bool {
     before.ends_with('.')
 }
 
-fn collect_android_local_dp_consts(lexed: &LexedFile) -> BTreeMap<String, LocalConst> {
-    let mut out = BTreeMap::new();
+fn collect_android_local_dp_consts(lexed: &LexedFile) -> LocalConstTable {
+    let mut out = LocalConstTable::new();
+    let full_code = &lexed.code_no_strings;
+    let scopes = collect_brace_scopes(full_code);
+    collect_fn_param_bindings(full_code, &scopes, lexed.language, &mut out);
+
     for line_no in 1..=lexed.lines.len() {
         if lexed.is_line_in_test(line_no) {
             continue;
@@ -1480,9 +1709,12 @@ fn collect_android_local_dp_consts(lexed: &LexedFile) -> BTreeMap<String, LocalC
         let Some(view) = lexed.line_view(line_no) else {
             continue;
         };
+        let line_start = lexed.line_starts.get(line_no - 1).copied().unwrap_or(0);
         let code = &view.code_no_strings;
         if let Some(pos) = find_word_pos(code, "val") {
-            let after_val = code[pos + 3..].trim_start();
+            let after_val_raw = &code[pos + 3..];
+            let after_val = after_val_raw.trim_start();
+            let name_ws = after_val_raw.len() - after_val.len();
             let name_end = after_val
                 .bytes()
                 .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
@@ -1498,25 +1730,42 @@ fn collect_android_local_dp_consts(lexed: &LexedFile) -> BTreeMap<String, LocalC
             if after_val.as_bytes().get(eq_idx + 1) == Some(&b'=') {
                 continue;
             }
-            let rhs = &after_val[eq_idx + 1..];
-            if let Some((off, lit)) = find_nonzero_dp_literals(rhs).into_iter().next()
-                && !is_in_android_window_insets_context(rhs, off)
+            let def_offset = line_start + pos + 3 + name_ws;
+            let (scope_start, scope_end) =
+                enclosing_scope_for_offset(&scopes, def_offset, full_code.len());
+            let require_prior_decl = !is_type_or_file_scope(full_code, scope_start);
+            let rhs = after_val[eq_idx + 1..].trim();
+            let masked_rhs = mask_kotlin_if_conditions(rhs);
+            let forbidden = if !has_comparison_or_logic_op(&masked_rhs)
+                && !has_non_spacing_call(&masked_rhs, &["Dp"])
             {
-                out.insert(
-                    name.to_string(),
-                    LocalConst {
-                        def_line: line_no,
-                        raw_value: lit,
-                    },
-                );
-            }
+                find_nonzero_dp_literals(&masked_rhs)
+                    .into_iter()
+                    .find(|(off, _)| !is_in_android_window_insets_context(rhs, *off))
+                    .map(|(_, lit)| lit)
+            } else {
+                None
+            };
+            out.insert(LocalBinding {
+                name: name.to_string(),
+                def_offset,
+                def_line: line_no,
+                scope_start,
+                scope_end,
+                require_prior_decl,
+                forbidden_raw_value: forbidden,
+            });
         }
     }
     out
 }
 
-fn collect_swift_local_numeric_consts(lexed: &LexedFile) -> BTreeMap<String, LocalConst> {
-    let mut out = BTreeMap::new();
+fn collect_swift_local_numeric_consts(lexed: &LexedFile) -> LocalConstTable {
+    let mut out = LocalConstTable::new();
+    let full_code = &lexed.code_no_strings;
+    let scopes = collect_brace_scopes(full_code);
+    collect_fn_param_bindings(full_code, &scopes, lexed.language, &mut out);
+
     for line_no in 1..=lexed.lines.len() {
         if lexed.is_line_in_test(line_no) {
             continue;
@@ -1524,6 +1773,7 @@ fn collect_swift_local_numeric_consts(lexed: &LexedFile) -> BTreeMap<String, Loc
         let Some(view) = lexed.line_view(line_no) else {
             continue;
         };
+        let line_start = lexed.line_starts.get(line_no - 1).copied().unwrap_or(0);
         let code = &view.code_no_strings;
         let trimmed = code.trim_start();
         if trimmed.starts_with("if ")
@@ -1533,7 +1783,9 @@ fn collect_swift_local_numeric_consts(lexed: &LexedFile) -> BTreeMap<String, Loc
             continue;
         }
         if let Some(pos) = find_word_pos(code, "let") {
-            let after_let = code[pos + 3..].trim_start();
+            let after_let_raw = &code[pos + 3..];
+            let after_let = after_let_raw.trim_start();
+            let name_ws = after_let_raw.len() - after_let.len();
             let name_end = after_let
                 .bytes()
                 .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
@@ -1549,19 +1801,33 @@ fn collect_swift_local_numeric_consts(lexed: &LexedFile) -> BTreeMap<String, Loc
             if after_let.as_bytes().get(eq_idx + 1) == Some(&b'=') {
                 continue;
             }
+            let def_offset = line_start + pos + 3 + name_ws;
+            let (scope_start, scope_end) =
+                enclosing_scope_for_offset(&scopes, def_offset, full_code.len());
+            let require_prior_decl = !is_type_or_file_scope(full_code, scope_start);
             let rhs = after_let[eq_idx + 1..].trim();
-            if is_ios_dynamic_geometry_expr(rhs) {
-                continue;
-            }
-            if let Some((_, lit)) = find_swift_expr_nonzero_numbers(rhs).into_iter().next() {
-                out.insert(
-                    name.to_string(),
-                    LocalConst {
-                        def_line: line_no,
-                        raw_value: lit,
-                    },
-                );
-            }
+            let cond_ranges = find_ternary_condition_ranges(rhs);
+            let masked_rhs = mask_ranges_preserve_newlines(rhs, &cond_ranges);
+            let forbidden = if !is_ios_dynamic_geometry_expr(rhs)
+                && !has_comparison_or_logic_op(&masked_rhs)
+                && !has_non_spacing_call(&masked_rhs, &["CGFloat"])
+            {
+                find_swift_expr_nonzero_numbers(&masked_rhs)
+                    .into_iter()
+                    .next()
+                    .map(|(_, lit)| lit)
+            } else {
+                None
+            };
+            out.insert(LocalBinding {
+                name: name.to_string(),
+                def_offset,
+                def_line: line_no,
+                scope_start,
+                scope_end,
+                require_prior_decl,
+                forbidden_raw_value: forbidden,
+            });
         }
     }
     out
@@ -1585,11 +1851,15 @@ fn find_word_pos(haystack: &str, word: &str) -> Option<usize> {
 
 fn find_local_const_refs<'a>(
     expr: &str,
-    consts: &'a BTreeMap<String, LocalConst>,
-) -> Vec<(usize, &'a str, &'a LocalConst)> {
+    expr_abs_offset: usize,
+    consts: &'a LocalConstTable,
+) -> Vec<(usize, &'a str, usize, &'a str)> {
     let mut out = Vec::new();
+    if consts.forbidden_names.is_empty() {
+        return out;
+    }
     let bytes = expr.as_bytes();
-    for (name, c) in consts {
+    for name in &consts.forbidden_names {
         let nbytes = name.as_bytes();
         if nbytes.is_empty() || bytes.len() < nbytes.len() {
             continue;
@@ -1612,8 +1882,18 @@ fn find_local_const_refs<'a>(
                     after += 1;
                 }
                 let is_arg_label = after < bytes.len() && bytes[after] == b':';
-                if (!preceded_by_dot || preceded_by_self) && !is_arg_label {
-                    out.push((i, name.as_str(), c));
+                let followed_by_dot = after < bytes.len()
+                    && (bytes[after] == b'.'
+                        || (bytes[after] == b'?' && bytes.get(after + 1) == Some(&b'.')));
+                let is_cmp = is_comparison_operand(expr, i, i + nbytes.len());
+                if (!preceded_by_dot || preceded_by_self)
+                    && !is_arg_label
+                    && !followed_by_dot
+                    && !is_cmp
+                    && let Some((def_line, raw_val)) =
+                        consts.resolve(name.as_str(), expr_abs_offset + i)
+                {
+                    out.push((i, name.as_str(), def_line, raw_val));
                 }
             }
             i += 1;
@@ -1726,7 +2006,9 @@ fn find_nonzero_dp_literals(text: &str) -> Vec<(usize, String)> {
                         } else {
                             num_start
                         };
-                    out.push((report_start, text[report_start..i + 3].to_string()));
+                    if !is_comparison_operand(text, report_start, i + 3) {
+                        out.push((report_start, text[report_start..i + 3].to_string()));
+                    }
                 }
             }
             i += 3;
@@ -1740,7 +2022,9 @@ fn find_nonzero_dp_literals(text: &str) -> Vec<(usize, String)> {
             let inner = text[open_paren + 1..close_paren].trim();
             if is_nonzero_number_literal(inner) {
                 let dp_start = open_paren.saturating_sub(2);
-                out.push((dp_start, text[dp_start..=close_paren].to_string()));
+                if !is_comparison_operand(text, dp_start, close_paren + 1) {
+                    out.push((dp_start, text[dp_start..=close_paren].to_string()));
+                }
             }
         }
     }
@@ -1761,11 +2045,9 @@ fn is_in_android_window_insets_context(slice: &str, offset: usize) -> bool {
     false
 }
 
-fn find_android_named_spacing_dp(
-    line: &str,
-    consts: &BTreeMap<String, LocalConst>,
-) -> Option<(&'static str, String)> {
-    let bytes = line.as_bytes();
+fn find_android_named_spacing_args(code: &str) -> Vec<(&'static str, usize, usize, usize)> {
+    let bytes = code.as_bytes();
+    let mut out = Vec::new();
     for arg in ANDROID_NAMED_SPACING_ARGS {
         let abytes = arg.as_bytes();
         let mut i = 0usize;
@@ -1774,31 +2056,665 @@ fn find_android_named_spacing_dp(
                 && is_word_start(bytes, i)
                 && is_word_end(bytes, i + abytes.len())
             {
-                if is_in_android_window_insets_context(line, i) {
-                    i += 1;
-                    continue;
+                let mut before = i;
+                while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+                    before -= 1;
                 }
-                let rest = line[i + abytes.len()..].trim_start();
-                if let Some(after_eq) = rest.strip_prefix('=')
-                    && !after_eq.starts_with('=')
+                let preceded_by_dot = before > 0 && bytes[before - 1] == b'.';
+                if !preceded_by_dot
+                    && !is_kotlin_decl_prefix(code, before)
+                    && is_inside_parens(code, i)
+                    && !is_in_android_window_insets_context(code, i)
                 {
-                    let rhs = after_eq.trim_start();
-                    let end = rhs.find([',', ')', ';']).unwrap_or(rhs.len());
-                    let candidate = rhs[..end].trim();
-                    if let Some((_, lit)) = find_nonzero_dp_literals(candidate).into_iter().next() {
-                        return Some((arg, lit));
+                    let mut after = i + abytes.len();
+                    while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                        after += 1;
                     }
-                    if let Some((_, name, c)) =
-                        find_local_const_refs(candidate, consts).into_iter().next()
+                    if after < bytes.len()
+                        && bytes[after] == b'='
+                        && bytes.get(after + 1) != Some(&b'=')
                     {
-                        return Some((arg, format!("{name} ({})", c.raw_value)));
+                        let rhs_start = after + 1;
+                        let rhs_end = find_kotlin_arg_end(code, rhs_start);
+                        out.push((arg, i, rhs_start, rhs_end));
                     }
                 }
             }
             i += 1;
         }
     }
+    out
+}
+
+fn is_kotlin_decl_prefix(code: &str, end: usize) -> bool {
+    let prefix = code[..end].trim_end();
+    for kw in ["val", "var"] {
+        if let Some(before_kw) = prefix.strip_suffix(kw)
+            && before_kw
+                .bytes()
+                .next_back()
+                .is_none_or(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_kotlin_arg_end(code: &str, start: usize) -> usize {
+    let bytes = code.as_bytes();
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => {
+                if paren == 0 {
+                    break;
+                }
+                paren -= 1;
+            }
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => {
+                if brace == 0 {
+                    break;
+                }
+                brace -= 1;
+            }
+            b',' | b';' if paren == 0 && bracket == 0 && brace == 0 => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+fn collect_brace_scopes(code: &str) -> Vec<(usize, usize)> {
+    let mut stack = Vec::new();
+    let mut scopes = Vec::new();
+    for (i, &b) in code.as_bytes().iter().enumerate() {
+        match b {
+            b'{' => stack.push(i),
+            b'}' => {
+                if let Some(open) = stack.pop() {
+                    scopes.push((open, i + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    scopes
+}
+
+fn enclosing_scope_for_offset(
+    scopes: &[(usize, usize)],
+    pos: usize,
+    total_len: usize,
+) -> (usize, usize) {
+    scopes
+        .iter()
+        .copied()
+        .filter(|&(s, e)| s < pos && pos < e)
+        .min_by_key(|&(s, e)| e - s)
+        .unwrap_or((0, total_len))
+}
+
+fn is_type_or_file_scope(code: &str, scope_start: usize) -> bool {
+    if scope_start == 0 {
+        return true;
+    }
+    let prefix = &code[..scope_start];
+    let header_start = prefix
+        .rfind(['{', '}', ';'])
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let header = prefix[header_start..].trim();
+    for kw in [
+        "struct",
+        "class",
+        "enum",
+        "extension",
+        "object",
+        "interface",
+        "actor",
+    ] {
+        if find_word_pos(header, kw).is_some()
+            && find_word_pos(header, "func").is_none()
+            && find_word_pos(header, "fun").is_none()
+            && find_word_pos(header, "function").is_none()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_fn_param_bindings(
+    code: &str,
+    scopes: &[(usize, usize)],
+    language: Language,
+    table: &mut LocalConstTable,
+) {
+    let bytes = code.as_bytes();
+    let fn_kw: &[u8] = match language {
+        Language::Kotlin => b"fun",
+        Language::Swift => b"func",
+        Language::TsJs { .. } => b"function",
+        _ => return,
+    };
+
+    let mut i = 0usize;
+    while i + fn_kw.len() <= bytes.len() {
+        if &bytes[i..i + fn_kw.len()] == fn_kw
+            && is_word_start(bytes, i)
+            && is_word_end(bytes, i + fn_kw.len())
+            && let Some(open_paren) = find_next_char_before_brace(code, i + fn_kw.len(), b'(')
+            && let Some(close_paren) = find_matching_paren(code, open_paren)
+            && let Some(body_open) = find_fn_body_open_brace(code, close_paren + 1)
+            && let Some(&(_, body_end)) = scopes.iter().find(|&&(s, _)| s == body_open)
+        {
+            let params_slice = &code[open_paren + 1..close_paren];
+            for name in extract_param_names(params_slice, language) {
+                table.insert(LocalBinding {
+                    name,
+                    def_offset: body_open,
+                    def_line: 0,
+                    scope_start: body_open,
+                    scope_end: body_end,
+                    require_prior_decl: false,
+                    forbidden_raw_value: None,
+                });
+            }
+        }
+        i += 1;
+    }
+
+    if matches!(language, Language::Swift) {
+        let mut j = 0usize;
+        while j + 4 <= bytes.len() {
+            if &bytes[j..j + 4] == b"init"
+                && is_word_start(bytes, j)
+                && is_word_end(bytes, j + 4)
+                && let Some(open_paren) = find_next_char_before_brace(code, j + 4, b'(')
+                && let Some(close_paren) = find_matching_paren(code, open_paren)
+                && let Some(body_open) = find_fn_body_open_brace(code, close_paren + 1)
+                && let Some(&(_, body_end)) = scopes.iter().find(|&&(s, _)| s == body_open)
+            {
+                let params_slice = &code[open_paren + 1..close_paren];
+                for name in extract_param_names(params_slice, language) {
+                    table.insert(LocalBinding {
+                        name,
+                        def_offset: body_open,
+                        def_line: 0,
+                        scope_start: body_open,
+                        scope_end: body_end,
+                        require_prior_decl: false,
+                        forbidden_raw_value: None,
+                    });
+                }
+            }
+            j += 1;
+        }
+    }
+
+    if matches!(language, Language::TsJs { .. }) {
+        let mut j = 0usize;
+        while j + 1 < bytes.len() {
+            if bytes[j] == b'=' && bytes[j + 1] == b'>' {
+                let mut after = j + 2;
+                while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                    after += 1;
+                }
+                if after < bytes.len()
+                    && bytes[after] == b'{'
+                    && let Some(&(_, body_end)) = scopes.iter().find(|&&(s, _)| s == after)
+                {
+                    let mut before = j;
+                    while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+                        before -= 1;
+                    }
+                    if before > 0 && bytes[before - 1] == b')' {
+                        if let Some(open_paren) =
+                            find_matching_open_paren_backward(code, before - 1)
+                        {
+                            let params_slice = &code[open_paren + 1..before - 1];
+                            for name in extract_param_names(params_slice, language) {
+                                table.insert(LocalBinding {
+                                    name,
+                                    def_offset: after,
+                                    def_line: 0,
+                                    scope_start: after,
+                                    scope_end: body_end,
+                                    require_prior_decl: false,
+                                    forbidden_raw_value: None,
+                                });
+                            }
+                        }
+                    } else {
+                        let mut id_start = before;
+                        while id_start > 0
+                            && (bytes[id_start - 1].is_ascii_alphanumeric()
+                                || bytes[id_start - 1] == b'_')
+                        {
+                            id_start -= 1;
+                        }
+                        if id_start < before {
+                            table.insert(LocalBinding {
+                                name: code[id_start..before].to_string(),
+                                def_offset: after,
+                                def_line: 0,
+                                scope_start: after,
+                                scope_end: body_end,
+                                require_prior_decl: false,
+                                forbidden_raw_value: None,
+                            });
+                        }
+                    }
+                }
+            }
+            j += 1;
+        }
+    }
+}
+
+fn find_next_char_before_brace(code: &str, start: usize, target: u8) -> Option<usize> {
+    let bytes = code.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == target {
+            return Some(i);
+        }
+        if matches!(bytes[i], b'{' | b'}' | b';') {
+            return None;
+        }
+        i += 1;
+    }
     None
+}
+
+fn find_fn_body_open_brace(code: &str, start: usize) -> Option<usize> {
+    let bytes = code.as_bytes();
+    let mut i = start;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut angle = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'<' => angle += 1,
+            b'>' => angle = angle.saturating_sub(1),
+            b'{' if paren == 0 && bracket == 0 && angle == 0 => return Some(i),
+            b';' | b'=' if paren == 0 && bracket == 0 && angle == 0 => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_matching_open_paren_backward(code: &str, close_paren: usize) -> Option<usize> {
+    let bytes = code.as_bytes();
+    let mut depth = 0usize;
+    let mut i = close_paren + 1;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' => depth += 1,
+            b'(' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_param_names(params_slice: &str, language: Language) -> Vec<String> {
+    let mut names = Vec::new();
+    for (_, seg) in split_top_level_args(params_slice) {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match language {
+            Language::Swift => {
+                let lhs = split_top_level_once(trimmed, b':')
+                    .map(|(l, _)| l)
+                    .unwrap_or(trimmed);
+                if let Some(ident) = last_ascii_ident(lhs)
+                    && ident != "_"
+                {
+                    names.push(ident.to_string());
+                }
+            }
+            Language::Kotlin => {
+                let lhs = split_top_level_once(trimmed, b':')
+                    .map(|(l, _)| l)
+                    .unwrap_or(trimmed);
+                if let Some(ident) = last_ascii_ident(lhs) {
+                    names.push(ident.to_string());
+                }
+            }
+            Language::TsJs { .. } => {
+                let without_default = split_top_level_once(trimmed, b'=')
+                    .map(|(l, _)| l)
+                    .unwrap_or(trimmed);
+                let pattern = split_top_level_once(without_default, b':')
+                    .map(|(l, _)| l.trim())
+                    .unwrap_or(without_default.trim());
+                collect_ts_binding_names(pattern, &mut names);
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+fn split_top_level_once(s: &str, needle: u8) -> Option<(&str, &str)> {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        match b {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            _ if b == needle && paren == 0 && bracket == 0 && brace == 0 => {
+                return Some((&s[..i], &s[i + 1..]));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn last_ascii_ident(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && !(bytes[end - 1].is_ascii_alphanumeric() || bytes[end - 1] == b'_') {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        start -= 1;
+    }
+    if start < end {
+        Some(&s[start..end])
+    } else {
+        None
+    }
+}
+
+fn collect_ts_binding_names(pattern: &str, out: &mut Vec<String>) {
+    let trimmed = pattern.trim().trim_start_matches("...");
+    if let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        for (_, entry) in split_top_level_args(inner) {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let without_default = split_top_level_once(entry, b'=')
+                .map(|(l, _)| l.trim())
+                .unwrap_or(entry);
+            if let Some((_, alias)) = split_top_level_once(without_default, b':') {
+                collect_ts_binding_names(alias, out);
+            } else {
+                collect_ts_binding_names(without_default, out);
+            }
+        }
+        return;
+    }
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        for (_, entry) in split_top_level_args(inner) {
+            let without_default = split_top_level_once(entry.trim(), b'=')
+                .map(|(l, _)| l.trim())
+                .unwrap_or(entry.trim());
+            collect_ts_binding_names(without_default, out);
+        }
+        return;
+    }
+    let clean = trimmed.trim_end_matches('?').trim();
+    if !clean.is_empty()
+        && clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        out.push(clean.to_string());
+    }
+}
+
+fn has_comparison_or_logic_op(expr: &str) -> bool {
+    let bytes = expr.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' | b'>' => return true,
+            b'=' if bytes.get(i + 1) == Some(&b'=') => return true,
+            b'!' if bytes.get(i + 1) == Some(&b'=') => return true,
+            b'&' if bytes.get(i + 1) == Some(&b'&') => return true,
+            b'|' if bytes.get(i + 1) == Some(&b'|') => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_non_spacing_call(expr: &str, allowed_callees: &[&str]) -> bool {
+    let bytes = expr.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'(' {
+            continue;
+        }
+        let mut end = i;
+        while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        let mut start = end;
+        while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+            start -= 1;
+        }
+        if start < end {
+            let ident = &expr[start..end];
+            if ident != "if" && !allowed_callees.contains(&ident) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_ternary_condition_ranges(expr: &str) -> Vec<(usize, usize)> {
+    let bytes = expr.as_bytes();
+    let mut ranges = Vec::new();
+    for (q, &b) in bytes.iter().enumerate() {
+        if b != b'?' {
+            continue;
+        }
+        if (q > 0 && bytes[q - 1] == b'?')
+            || bytes.get(q + 1).is_some_and(|&n| matches!(n, b'?' | b'.'))
+        {
+            continue;
+        }
+        if !has_matching_ternary_colon(bytes, q) {
+            continue;
+        }
+        let cond_start = find_ternary_condition_start(bytes, q);
+        if cond_start < q {
+            ranges.push((cond_start, q));
+        }
+    }
+    ranges
+}
+
+fn has_matching_ternary_colon(bytes: &[u8], q_pos: usize) -> bool {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut nested_q = 0usize;
+    let mut seen_non_ws = false;
+    let mut i = q_pos + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => {
+                paren += 1;
+                seen_non_ws = true;
+            }
+            b')' => {
+                if paren == 0 {
+                    return false;
+                }
+                paren -= 1;
+            }
+            b'[' => {
+                bracket += 1;
+                seen_non_ws = true;
+            }
+            b']' => {
+                if bracket == 0 {
+                    return false;
+                }
+                bracket -= 1;
+            }
+            b'{' => {
+                brace += 1;
+                seen_non_ws = true;
+            }
+            b'}' => {
+                if brace == 0 {
+                    return false;
+                }
+                brace -= 1;
+            }
+            b',' | b';' if paren == 0 && bracket == 0 && brace == 0 => return false,
+            b'?' if paren == 0 && bracket == 0 && brace == 0 => {
+                let is_nullish_or_opt = (i > 0 && bytes[i - 1] == b'?')
+                    || bytes.get(i + 1).is_some_and(|&n| matches!(n, b'?' | b'.'));
+                if !is_nullish_or_opt {
+                    nested_q += 1;
+                }
+                seen_non_ws = true;
+            }
+            b':' if paren == 0 && bracket == 0 && brace == 0 => {
+                if nested_q == 0 {
+                    return seen_non_ws;
+                }
+                nested_q -= 1;
+            }
+            b if !b.is_ascii_whitespace() => {
+                seen_non_ws = true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn find_ternary_condition_start(bytes: &[u8], q_pos: usize) -> usize {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut i = q_pos;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' => paren += 1,
+            b'(' => {
+                if paren == 0 {
+                    return i + 1;
+                }
+                paren -= 1;
+            }
+            b']' => bracket += 1,
+            b'[' => {
+                if bracket == 0 {
+                    return i + 1;
+                }
+                bracket -= 1;
+            }
+            b'}' => brace += 1,
+            b'{' => {
+                if brace == 0 {
+                    return i + 1;
+                }
+                brace -= 1;
+            }
+            b',' | b';' | b'?' | b':' if paren == 0 && bracket == 0 && brace == 0 => {
+                return i + 1;
+            }
+            b'=' if paren == 0 && bracket == 0 && brace == 0 => {
+                let prev_op = i > 0 && matches!(bytes[i - 1], b'=' | b'!' | b'<' | b'>');
+                let next_op = bytes.get(i + 1).is_some_and(|&n| matches!(n, b'=' | b'>'));
+                if !prev_op && !next_op {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    0
+}
+
+fn find_kotlin_if_condition_ranges(expr: &str) -> Vec<(usize, usize)> {
+    let bytes = expr.as_bytes();
+    let mut ranges = Vec::new();
+    let mut i = 0usize;
+    while i + 2 <= bytes.len() {
+        if &bytes[i..i + 2] == b"if" && is_word_start(bytes, i) && is_word_end(bytes, i + 2) {
+            let mut after = i + 2;
+            while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                after += 1;
+            }
+            if after < bytes.len()
+                && bytes[after] == b'('
+                && let Some(close) = find_matching_paren(expr, after)
+            {
+                ranges.push((after + 1, close));
+                i = close + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    ranges
+}
+
+fn mask_kotlin_if_conditions(expr: &str) -> String {
+    let ranges = find_kotlin_if_condition_ranges(expr);
+    mask_ranges_preserve_newlines(expr, &ranges)
+}
+
+fn mask_ranges_preserve_newlines(text: &str, ranges: &[(usize, usize)]) -> String {
+    if ranges.is_empty() {
+        return text.to_string();
+    }
+    let mut bytes = text.as_bytes().to_vec();
+    for &(start, end) in ranges {
+        let s = start.min(bytes.len());
+        let e = end.min(bytes.len());
+        if s < e && text.is_char_boundary(s) && text.is_char_boundary(e) {
+            for b in &mut bytes[s..e] {
+                if *b != b'\n' {
+                    *b = b' ';
+                }
+            }
+        }
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| text.to_string())
 }
 
 fn split_top_level_args(args: &str) -> Vec<(usize, &str)> {
@@ -2006,16 +2922,56 @@ fn is_enclosing_call_safe_area_inset(code: &str, pos: usize) -> bool {
 
 fn strip_inline_css_comments(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    while let Some(start) = rest.find("/*") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        if let Some(end) = after.find("*/") {
-            rest = &after[end + 2..];
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push('\\');
+                i += 1;
+                if let Some(ch) = line[i..].chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            if let Some(ch) = line[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+        if matches!(b, b'"' | b'\'') {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if let Some(ch) = line[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
         } else {
-            return out;
+            break;
         }
     }
-    out.push_str(rest);
     out
 }

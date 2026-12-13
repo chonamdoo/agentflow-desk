@@ -173,6 +173,16 @@ fn manual_override_in_any_platform_wiring_file_fails_check() {
             "--s3u: 14px;\n  --r-xs: 5px;",
         ),
         (
+            WEB_WIRING_REL,
+            "--r-xs: 5px;",
+            "--r-xs: 5px;\n}\n:root { --s3u: 99px; }\n:root {",
+        ),
+        (
+            WEB_WIRING_REL,
+            "--r-xs: 5px;",
+            "--s3u : 99px;\n  --r-xs: 5px;",
+        ),
+        (
             GPUI_WIRING_REL,
             "pub use generated_spacing::SPACE_SCALE;",
             "pub const SPACE_SCALE: [f32; 13] = [0.0; 13];",
