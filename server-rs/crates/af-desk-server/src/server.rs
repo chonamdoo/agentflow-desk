@@ -63,6 +63,10 @@ use crate::http1::{
     is_valid_http_host, parse_content_length_header, payload_too_large_response, read_bounded_body,
 };
 use crate::lock::DeskServerLock;
+use crate::lsp_manager::{
+    LspManager,
+    routes::{LspRouteContext, try_handle_lsp},
+};
 use crate::model_discovery::{ModelDiscoveryCache, ProvidersUpdatedNotifier};
 use crate::oncall_repro::{OncallReproContext, is_oncall_repro_disabled, try_handle_oncall_repro};
 use crate::proxy::{
@@ -170,6 +174,7 @@ pub struct ServerState {
     pub factory_supervisor: Option<Arc<FactorySupervisor>>,
     pub power_gate: Arc<crate::power_gate::PowerGate>,
     pub provider_update: Arc<crate::provider_update::ProviderUpdateManager>,
+    pub lsp_manager: Arc<LspManager>,
     qa_browser: Option<Arc<QaBrowserManager>>,
     live_browser: Option<Arc<LiveBrowserManager>>,
     pub executed_startup_steps: Vec<StartupStep>,
@@ -600,6 +605,14 @@ impl ServerState {
             None
         };
         let provider_update = Arc::new(crate::provider_update::ProviderUpdateManager::new());
+        let lsp_manager = LspManager::start(
+            data_dir
+                .as_deref()
+                .unwrap_or(&config.lock_home)
+                .to_path_buf(),
+            shutdown_tx.subscribe(),
+            db.clone(),
+        );
         if config.legacy_upstream.is_none()
             && let Some(dir) = &data_dir
         {
@@ -895,6 +908,7 @@ impl ServerState {
             factory_supervisor: None,
             power_gate,
             provider_update,
+            lsp_manager,
             qa_browser,
             live_browser,
             executed_startup_steps,
@@ -1838,6 +1852,7 @@ where
     if let Some(manager) = &state.live_browser {
         manager.shutdown().await;
     }
+    state.lsp_manager.shutdown().await;
     state.batch4_state.pty_sessions.shutdown_all().await;
     state.computer_use.terminate_all_helpers().await;
     state.provider_update.shutdown().await;
@@ -3698,6 +3713,27 @@ async fn dispatch_authenticated(
                 parts.method == Method::HEAD,
             ));
         }
+    }
+
+    if !proxy_only
+        && let Some(resp) = try_handle_lsp(
+            &parts.method,
+            &decoded_path,
+            &LspRouteContext {
+                manager: &state.lsp_manager,
+                host_mode: state.host_state.current_mode(),
+                actor: &actor,
+                body: &body_bytes,
+                csp_host: csp_host_ref,
+                skip_csp,
+            },
+        )
+        .await
+    {
+        return Ok(finalize_local_response(
+            attach_cookie(resp, set_cookie),
+            parts.method == Method::HEAD,
+        ));
     }
 
     if !proxy_only && let (Some(db), Some(data_dir)) = (state.db.as_ref(), state.data_dir.as_ref())
