@@ -1,5 +1,5 @@
 <!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,interactive-widget=resizes-content"><title>AgentFlow · 최종 시안</title><script>if(innerWidth<=720&&(!location.search||new URLSearchParams(location.search).has('flow')))location.replace('Mobile.html'+(location.search||'?flow=home'))</script>
-<style>h1:focus,h2:focus{outline:none}
+<link rel="stylesheet" href="updates.css"><script src="updates.js"></script><style>h1:focus,h2:focus{outline:none}
 *{box-sizing:border-box}body{margin:0;font:15px/1.55 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans KR",Arial,sans-serif;color:#1b2229;word-break:keep-all;overflow-wrap:anywhere;background:#dadbde;letter-spacing:-.022em}button,input,select,textarea{font:inherit;color:inherit;letter-spacing:inherit}button,select{min-height:44px;min-width:44px;cursor:pointer;border:0;background:transparent;border-radius:11px;font-weight:590;padding:0 15px;transition:background .15s,color .15s}button:hover{background:var(--soft,#eee)}button:disabled{cursor:default;opacity:.54}button:focus-visible,select:focus-visible,a:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid #427df0;outline-offset:2px}button svg,svg{vertical-align:middle;flex:none}button svg+span{margin-left:8px}h1,h2,p{margin:0}h1{font-size:clamp(30px,3.4vw,46px);line-height:1.22;font-weight:730;letter-spacing:-.045em;text-wrap:balance}h2{font-size:20px;line-height:1.4;letter-spacing:-.035em}p{color:var(--muted);line-height:1.7}small{font-size:13px;color:var(--muted)}
 .lab{display:flex;align-items:center;justify-content:center;gap:6px;padding:5px 14px;background:#222529;color:#e7e9ee;font-size:13px;--soft:#44484e}.lab select,.lab button{padding-inline:12px;min-height:44px;border-radius:8px;background:#31353b}.lab select{color-scheme:dark}.lab :is(button,select):hover{background:#444951}.lab .right{flex:1}.lab strong{margin-right:14px;font-weight:500;color:#ced2d9}.lab b{color:#83e0cd;font-weight:700}.lab .ab{display:flex;gap:2px}.lab [aria-pressed=true]{background:#f7f7fa;color:#222529}.lab option{background:#23262b;color:white}
 #viewport{height:calc(100dvh - 54px);height:calc(var(--vh,100dvh) - 54px);display:flex;align-items:center;justify-content:center}
@@ -433,9 +433,9 @@ dialog{width:min(470px,96vw);max-height:94dvh;padding:25px;border-radius:22px;bo
 #view .path-response{max-width:94%;display:grid;gap:9px}
 #view .path-response strong{display:flex;gap:8px;align-items:center;font-size:14px}
 #view .path-bubble{border-radius:5px 20px 20px 20px;background:var(--panel);padding:14px 17px;white-space:pre-wrap}
-#view .path-scope{background:var(--panel);border-radius:19px;padding:13px 15px;display:flex;flex-direction:column;gap:8px;flex:none;border:1px solid var(--line)}
+#view .path-scope{background:var(--panel);border-radius:19px;padding:16px;display:flex;flex-direction:column;gap:10px;flex:none;border:1px solid var(--line)}
 #view .path-scope:focus-within{border-color:var(--accent)}
-#view .path-scope textarea{width:100%;font-size:16px;min-height:44px;line-height:1.45;resize:none;background:none;color:var(--ink);outline:none;border:none;padding:2px}
+#view .path-scope textarea{width:100%;font-size:16px;min-height:44px;line-height:24px;resize:none;background:none;color:var(--ink);outline:none;border:none;padding:2px 8px;overflow-wrap:anywhere}
 #view .path-scope .path-ico{width:44px;height:44px;background:var(--soft);border:0}
 #view .path-scope .path-send{margin-left:auto;background:var(--primary);color:var(--on)}
 #view .path-scope .path-send:disabled{background:var(--soft);color:var(--muted)}
@@ -464,7 +464,7 @@ dialog{width:min(470px,96vw);max-height:94dvh;padding:25px;border-radius:22px;bo
  #view .path-row{padding:13px 14px;gap:11px}
  #view .path-row small{font-size:12px}
  #view .path-ico,#view .path-link,#view .path-chip{min-height:44px}
- #view .path-scope{padding:11px 12px;gap:5px;border-radius:23px}
+ #view .path-scope{padding:12px;gap:8px;border-radius:23px}
  #view .path-actions{gap:6px}
  #view .path-scope textarea{min-height:35px}
  #view .thread-page{padding:13px 14px max(12px,env(safe-area-inset-bottom))}
@@ -516,6 +516,109 @@ dialog{width:min(470px,96vw);max-height:94dvh;padding:25px;border-radius:22px;bo
 }
 
 
+#view .work-split{display:flex;flex:1;min-height:0;position:relative}
+#view .work-split>:first-child{flex:1;min-width:0}
+#view .new-work{display:flex;flex:1;flex-direction:column;min-height:0;container:writing / inline-size}
+#view .guide-scroll{flex:1;overflow:auto;display:flex;flex-direction:column;min-height:0;padding:24px}
+#view .guide{width:min(100%,740px);margin:auto;text-align:center}
+#view .new-work .guide img.logo.markA{width:44px;height:44px;max-width:none;margin:0 auto 15px;display:block;border-radius:12px}
+#view .guide h1{font-size:clamp(26px,4cqi,34px);font-weight:665;line-height:1.3;letter-spacing:-.055em;margin:0 0 32px}
+#view .idea-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+#view .guide button,#view .workspace-inspector button,#view .bar .bar-action,#view .auth-cta{border:1px solid transparent;background:none;color:var(--ink);margin:0;box-shadow:none}
+#view .guide .idea,#view .hold,#view .auth-card{background:color-mix(in srgb,var(--panel) 78%,var(--paper));border:1px solid var(--line);border-radius:17px}
+#view .guide .idea{display:flex;flex-direction:column;text-wrap:balance;align-items:flex-start;justify-content:flex-start;text-align:left;font-size:15px;letter-spacing:-.025em;font-weight:515;line-height:1.5;padding:17px 18px;gap:15px;white-space:normal;word-break:keep-all;text-wrap:balance}
+#view .guide .idea:hover,#view .hold:hover{background:var(--panel);border-color:color-mix(in srgb,var(--accent) 65%,var(--line))}
+#view .guide-icon{display:grid;place-items:center;width:34px;height:34px;border-radius:11px;flex:none;color:var(--accent);background:color-mix(in srgb,currentColor 12%,transparent)}
+#view .idea:nth-child(2) .guide-icon{color:light-dark(#245eaa,#93baf9)}
+#view .idea:nth-child(3) .guide-icon{color:var(--good)}
+#view .hold .guide-icon,#view .auth-card .guide-icon{color:var(--warn)}
+#view .hold{display:flex;align-items:center;margin-bottom:12px;padding-right:10px}
+#view .guide .held-task{flex:1;display:flex;gap:14px;min-width:0;align-items:center;text-align:left;justify-content:flex-start;padding:15px 8px 15px 18px;font-size:15px;line-height:1.5}
+#view .held-task small{display:block;font-weight:450;font-size:13px;color:var(--muted)}
+#view .open-old{margin-left:auto;color:var(--accent);font-size:13px;display:flex;align-items:center;gap:6px;white-space:nowrap}
+#view .guide .dismiss,#view .panel-name .dismiss{display:grid;place-items:center;min-height:36px;width:36px;padding:0;color:var(--muted);border-radius:10px}
+#view .idea-hint{font-size:13px;color:var(--muted);margin-top:18px}
+#view .new-work .guide{width:min(100%,780px)}
+#view .new-work .foot{position:static;margin:0 auto;padding:12px 24px 24px;width:min(100%,828px);flex:none}
+#view.b .shell .new-work .composer{grid-template-columns:minmax(0,1fr) auto;gap:10px;padding:15px 16px 16px}
+#view.b .shell .new-work .composer textarea{height:76px;min-width:0;padding:2px 8px;font-size:16px;line-height:24px;resize:none;overflow-wrap:anywhere}
+#view.b .shell .new-work .composer .extras{min-width:0;gap:4px;flex-wrap:wrap}
+#view.b .shell .new-work .composer .extras button{min-height:44px;padding:0 8px;gap:6px;white-space:nowrap}
+#view.b .shell .new-work .composer .meta{gap:10px;align-self:end}
+#view.b .shell .new-work .composer .meta .primary{min-height:44px;padding:0 16px;gap:8px;white-space:nowrap}
+#view .new-work .composer .tabs{grid-column:1/-1;min-width:0;overflow:auto;gap:8px;margin:0;padding:0 8px}
+#view .bar .bar-action{display:flex;align-items:center;justify-content:center;gap:6px;padding:0 11px;border-radius:10px;font-size:13px;min-height:36px;white-space:nowrap;color:var(--muted)}
+#view .bar b{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#view .bar .bar-action[aria-expanded=true]{color:var(--accent);background:var(--wash)}
+#view .guide .dismiss:hover,#view .bar .bar-action:hover,#view .workspace-inspector button:hover,#view .treeFiles summary:hover{background:var(--soft);color:var(--ink)}
+#view .rail .tree:has(.filtered,.project[hidden])+.thread-list,#view .rail .tree[hidden]+.thread-list,#view .rail .thread-list[hidden]{display:none}
+#view .rail .thread-list{margin:3px 3px 7px 12px;border-left:1px solid var(--line);padding:0 3px 0 9px;max-height:180px;overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+#view .rail .thread-list button.thread{position:relative;display:flex;align-items:center;gap:9px;height:36px;min-height:36px;padding:0 8px 0 15px;line-height:1.45;font-size:13px;border-radius:8px;background:none;color:var(--muted);font-weight:450}
+#view .thread-list .thread span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#view .rail .thread-list button.thread:hover{background:var(--soft);color:var(--ink)}
+#view .rail .thread-list button.thread[aria-current]{background:var(--wash);color:var(--accent);font-weight:600}
+#view .rail .thread-list button.thread:focus-visible,#view .rail .tree button[aria-expanded]:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+#view .rail .thread-list .thread i{position:absolute;left:3px;display:block;width:6px;height:6px;border-radius:50%;background:var(--warn);flex:none}
+#view .rail .tree:has(.project) .mini:first-child{width:30px;min-width:30px}
+#view .rail .tree:has(.project){padding-right:5px}
+#view .rail .tree .project span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#view .shell .new-work .composer .permission{display:inline-flex;position:relative;align-items:center;min-width:0}
+#view .shell .new-work .composer #mode{appearance:none;-webkit-appearance:none;padding:0 36px 0 13px;width:auto;min-width:0;height:44px}
+#view .shell .new-work .composer .permission svg{position:absolute;right:12px;width:16px;height:16px;pointer-events:none;color:var(--ink)}
+#view.b .shell .new-work .composer .extras .model{padding:0 10px;gap:7px;white-space:nowrap}
+#view .new-work .model svg,#view .open-old svg{flex:none}
+#view .guide .held-task{padding-right:14px}
+@media(forced-colors:active){#view .shell .new-work .composer #mode{appearance:auto;padding-right:12px}#view .new-work .permission svg{display:none}}
+#view .workspace-inspector{background:var(--rail);width:clamp(302px,30%,420px);border-left:1px solid var(--line);display:flex;flex-direction:column;overflow:auto;padding:14px 16px 20px;font-size:14px;gap:13px}
+#view .panel-name,#view .panel-tabs,#view .by,#view .workspace-inspector .leaf,#view .treeFiles summary{display:flex;gap:8px;align-items:center}
+#view .panel-name b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#view .panel-name small{color:var(--muted);font-size:12px}
+#view .panel-name .dismiss{margin-left:auto}
+#view .guide .idea>span:last-child{max-width:20ch}
+#view .panel-tabs{border-bottom:1px solid var(--line);justify-content:space-between;gap:2px}
+#view .panel-tabs button,#view .by button{padding:0 7px;min-height:36px;color:var(--muted);font-size:13px;font-weight:530;border-radius:0;white-space:nowrap}
+#view .panel-tabs button[aria-pressed=true]{color:var(--accent);border-bottom:2px solid currentColor}
+#view .by{border-radius:10px;padding:3px;background:var(--paper);margin-bottom:10px}
+#view .by button{flex:1;min-height:31px;border-radius:8px}
+#view .by button[aria-pressed=true]{color:var(--ink);background:var(--soft)}
+#view .treeFiles{margin-top:12px}
+#view .fileSwitch{display:flex;gap:6px;margin-top:10px}
+#view .fileSwitch button{display:inline-flex;align-items:center;gap:4px;padding:4px 10px;min-height:32px;border-radius:9px;background:var(--panel);color:var(--muted);font-size:13px}
+#view .fileSwitch button[aria-pressed=true]{background:var(--wash);color:var(--accent)}
+#view .treeFiles small{margin-left:auto;color:var(--accent);font-size:12px}
+#view .workspace-inspector .leaf,#view .treeFiles summary{min-height:35px;border-radius:8px;justify-content:flex-start;padding:6px 10px;color:var(--ink);font-size:14px;cursor:pointer;width:100%;font-weight:460}
+#view .treeFiles summary:before{content:"›";color:var(--muted);font-size:16px;width:10px}
+#view .treeFiles details[open] summary:before{transform:rotate(90deg)}
+#view .treeFiles details .leaf{padding-left:47px}
+#view .treeFiles svg{color:var(--muted)}
+#view .workspace-inspector pre{background:var(--paper);padding:14px;font:13px/1.6 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;border-radius:10px}
+#view .auth-card{display:flex;align-items:flex-start;gap:14px;padding:19px;max-width:580px;margin:14px 0;text-align:left;font-size:16px;line-height:1.6}
+#view .auth-card p,#view .auth-card details{color:var(--muted);font-size:14px;margin:4px 0 10px}
+#view .auth-card details{font-size:13px}
+#view .auth-card summary{cursor:pointer}
+#view .auth-cta{display:inline-flex;justify-content:center;align-items:center;gap:6px;border-radius:11px;color:var(--on);background:var(--primary);font-weight:650;padding:10px 16px;min-height:40px;font-size:14px}
+#view .auth-cta:disabled{opacity:.55}
+#view :is(.work-split,.guide,.bar,.auth-card) :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#view .new-work .composer:has(#draft:focus-visible){outline:2px solid var(--accent);outline-offset:1px}
+#view .new-work .composer #draft:focus-visible,#view .path-scope textarea:focus-visible{outline:none}
+@container writing (max-width:760px){
+ #view.b .shell .new-work .composer{grid-template-columns:minmax(0,1fr);gap:8px;padding:12px}
+ #view .new-work .composer .extras,#view .new-work .composer .meta{grid-column:1/-1;display:flex;justify-content:space-between;padding:0;margin:0}
+ #view.b .shell .new-work .composer textarea{height:76px;min-height:76px}
+ #view .new-work .foot{padding:6px 16px 16px}
+ #view .guide-scroll{padding:20px 16px}
+ #view .guide .idea{padding:14px;font-size:14px}
+}
+@container writing (max-width:590px){
+ #view .idea-grid{grid-template-columns:1fr;gap:8px}
+ #view .guide .idea{flex-direction:row;align-items:center;padding:10px 13px}
+ #view .guide h1{margin-bottom:18px}
+ #view .open-old{font-size:0;gap:0}
+}
+@container (max-width:870px){
+ #view .workspace-inspector{position:absolute;right:0;top:0;bottom:0;z-index:6;width:min(100%,340px);box-shadow:-12px 0 32px #0002}
+ #view .bar .bar-action span{display:none}
+}
 </style><style>#view{--good:#147c57;--bad:#ad344e;--warn:#96540a;--deep:var(--rail);--hint:color-mix(in srgb,var(--accent) 8%,var(--paper));--line2:color-mix(in srgb,var(--muted) 18%,transparent)}
 #view.dark{--good:#5cd9a3;--bad:#ff909d;--warn:#f6bf7a;color-scheme:dark}
 #view .rail-top,#view .bar{height:56px}
@@ -960,13 +1063,15 @@ const projectList=()=>customList||baseProjects()
 const baseProjects=()=>projects==='long'?demoProjects.slice(-2):Array.from({length:Math.min(100,Number(projects)||0)},(_,i)=>demoProjects[i]||'workspace-'+String(i+1).padStart(3,'0'))
 const many=()=>projects==='long'||Number(projects)>2
 const compact=n=>n.length>24?n.slice(0,12)+'…'+n.slice(-6):n
+const appRelease=updatePreview(plat,q.get('flow'),()=>prefs.updateNotice,()=>navigator.onLine)
+const showReleaseGuide=appRelease.bind(view,()=>openHub(4,true),(title,content)=>sheet(title,content+x('close','확인','solid')),exitHub)
 const prefTitles=['일반','모델 · 프로바이더','시크릿 · 환경','미디어 · 음성','업데이트 · 네트워크','단축키']
 const prefIcons=['M4 6h5m4 0h7M4 18h10m4 0h2M9 3h4v6H9ZM14 15h4v6h-4Z','M12 2l10 6-10 6L2 8Zm-10 11 10 6 10-6M2 17l10 6 10-6','M6 10V7a6 6 0 0 1 12 0v3M4 10h16v11H4Zm8 4v3','M5 10v4m4-10v16m5-13v10m5-7v4','M20 9A9 9 0 1 0 20 16M20 3v6h-6','M2 5h20v14H2Zm4 4h.2m3.8 0h.2m3.8 0h.2m3.8 0h.2M7 15h10']
 const xIcon=icon('M6 6l12 12M6 18L18 6'),downIcon=icon('M6 9l6 6 6-6',16),homeIcon=icon('M3 10l9-7 9 7v10h-6v-6H9v6H3Z',16),searchIcon=icon('M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M15 15l6 6')
 const hexMark='<svg aria-hidden="true" height="23" width="23" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" fill="none">  <path fill="currentColor" fill-rule="evenodd" d="M50 5l36 20.5v49L50 95 14 74.5v-49zM38.5 34a8.5 8.5 0 0 1 8.5 8.5v4.5a8.5 8.5 0 0 1-17 0v-4.5a8.5 8.5 0 0 1 8.5-8.5zM61.75 28a7.75 7.75 0 0 1 7.75 7.75v4a7.75 7.75 0 0 1-15.5 0v-4a7.75 7.75 0 0 1 7.75-7.75z"/></svg>',ballMark='<svg aria-hidden="true" height="23" width="23" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" fill="none">  <path fill="currentColor" fill-rule="evenodd" d="M50 6a44 44 0 1 1 0 88 44 44 0 0 1 0-88zM38.5 34a8.5 8.5 0 0 1 8.5 8.5v4.5a8.5 8.5 0 0 1-17 0v-4.5a8.5 8.5 0 0 1 8.5-8.5zM61.75 28a7.75 7.75 0 0 1 7.75 7.75v4a7.75 7.75 0 0 1-15.5 0v-4a7.75 7.75 0 0 1 7.75-7.75z"/></svg>'
 const botIcon=icon('M4 7h16v13H4ZM12 3v4m-4 5v2m8-2v2M2 11v4m20-4v4',19)
 let pane='',pref=0,bot=1,botcat='모두',botQuery='',master=false,more=false,chosenBot='',expanded=false
-const prefs={follow:true,send:false,retry:true,auto:false,notice:true,bell:false,system:false,model:'기본 모델',pm:'기본 모델',lang:'자동 감지',update:'알림',save:'가볍게'}
+const prefs={follow:true,send:false,retry:true,auto:false,notice:true,bell:false,system:false,model:'기본 모델',pm:'기본 모델',lang:'자동 감지',updateNotice:true,save:'가볍게'}
 const dialog=()=>$('panel')
 const isSmall=()=>matchMedia('(max-width:720px),(max-height:540px)').matches
 const searchLine=placeholder=>'<div class="searchline">'+searchIcon+'<input type="search" id="look" placeholder="'+placeholder+'" aria-label="'+placeholder+'" autocomplete="off">'+btn('wipe',xIcon,'bare','aria-label="검색 지우기" hidden')+'</div>'
@@ -994,7 +1099,7 @@ const parts=[
 ()=>h('역할별 기본 모델')+prefRow('총괄','홈에서 여러 프로젝트의 요청을 조율합니다.',choice('model','총괄 모델',models))+prefRow('프로젝트 매니저','프로젝트별 계획과 작업을 맡습니다.',choice('pm','프로젝트 매니저 모델',models))+h('계정')+prefRow(provider,'Studio Mac · 예시 계정',pill(skipped?'로그인 필요':'연결됨'))+tog('auto','사용 한도에 도달하면 계정 전환','사용 가능한 다른 계정이 있을 때만 전환합니다.'),
 ()=>h('실행 권한')+prefRow('기본 실행 권한','파일을 수정하기 전에 승인을 요청합니다.',pill('매번 확인'))+prefRow('현재 요청',tx(receiver()),mode==='plan'?'읽기 전용':'승인 후 수정')+h('프로젝트 환경')+prefRow('연결된 프로젝트',names().length-1+'개 · Studio Mac')+prefRow('시크릿','이 시안은 실제 키를 읽거나 저장하지 않습니다.',pill('예시 0개')),
 ()=>h('알림')+tog('notice','앱 안에서 알림 표시')+tog('system','창이 비활성화되면 시스템 알림 표시','기기의 알림 권한은 바뀌지 않습니다.')+tog('bell','알림음')+h('음성 입력')+prefRow('받아쓰기 언어','말한 내용을 텍스트로 변환할 때 사용합니다.',choice('lang','받아쓰기 언어',['자동 감지','한국어','English','日本語'])),
-()=>h('데스크톱 앱')+prefRow('업데이트 확인 방식','이번 체험에서는 다운로드하지 않습니다.',choice('update','업데이트 확인 방식',['끄기','알림','버전 확인']))+h('네트워크')+prefRow('데스크톱 연결','Studio Mac',pill('연결됨'))+prefRow('원격 HTTP 접속','실제 네트워크 설정은 변경하지 않습니다.',pill('꺼짐'))+prefRow('연결된 기기','테스트 기기 한 대','1대'),
+()=>h('앱 업데이트')+appRelease.card()+tog('updateNotice','새 버전 알림','새 버전이 나오면 설정 위에 표시합니다.')+h('네트워크')+prefRow('데스크톱 연결','Studio Mac',pill('연결됨'))+prefRow('원격 HTTP 접속','실제 네트워크 설정은 변경하지 않습니다.',pill('꺼짐'))+prefRow('연결된 기기','테스트 기기 한 대','1대'),
 ()=>h('화면 이동')+shortcutRows()
 ]
 return '<h3>'+prefTitles[pref]+'</h3>'+parts[pref]()
@@ -1076,6 +1181,7 @@ function focusPanel(k){
  if(item){if(item.tagName==='H3')item.tabIndex=-1;item.focus({preventScroll:true});item.scrollIntoView({block:'nearest'})}
 }
 function selectProject(id){
+ if(workDesk())return switchDraft(id)
  if(enhanced&&id!==target&&state==='home'&&(draft.trim()||localfiles.length)&&!active())return confirmLocal('받는 곳 변경',tx(names()[id])+'에 지금 작성한 내용과 첨부를 옮깁니다. 권한은 계획만으로 바뀝니다.','옮기기',()=>{target=id;mode='plan';page='';draw('home')})
  if(!active())page=""
  if(active())return toast('진행 중인 요청은 다른 프로젝트로 옮길 수 없습니다.')
@@ -1132,7 +1238,7 @@ function updateRail(){
 
 function rail(){
 const ps=names().slice(1).map((n,i)=>btn('project'+(i+1),folder+'<span>'+tx(n)+'</span><i title="'+(active()&&target===i+1?'작업 중':'대기')+'" ></i>','project '+(n.length>24?'longP ':'')+(target===i+1?'selected':''))).join('')
-return '<aside class="rail" aria-label="작업 공간"><div class="rail-top"><span class="brand row">'+(blind?'':logo()+name())+'</span>'+btn('close',icon('M5 5l14 14M19 5 5 19'),'ico close','aria-label="메뉴 닫기"')+'</div><div class="rail-scroll"><label class="find">'+icon('M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M15 15l6 6',17)+'<input id="filter" placeholder="목록 필터" aria-label="목록 필터"><kbd>⌘1</kbd></label><nav>'+navList.map(([t,d],i)=>i?preview(t,icon(d)+t):btn('return',icon(d)+t,'selected')).join('')+'</nav><div class="phoneActions">'+btn('task',icon('M5 12h14M12 5v14')+'새 작업')+btn('fresh',icon('M3 5h18v13H9l-6 4Z')+'새 대화')+preview('Diff · PR',panelIcon+'Diff · PR')+preview('받은 편지함',icon('M3 14l3-10h12l3 10v6H3Zm0 0h5l2 3h4l2-3h5')+'받은 편지함')+''+'</div><div class="cap">프로젝트'+(many()?' · '+(names().length-1):'')+(projects==='0'?btn('add','+','ico','aria-label="예시 프로젝트 추가"'):preview('프로젝트 추가','+','ico'))+'</div>'+projectTree(ps)+(!old()&&names().length>6?btn('expandP','전체 보기','allP'):'')+(ps?'<div class="subline">'+(state==='home'?'최근 대화 없음':'첫 요청')+'</div>':'<small>연결된 프로젝트 없음</small>')+'<div class="cap">봇'+preview('봇 추가','+','ico')+'</div>'+memberRows()+'<div class="cap">그룹 대화'+preview('그룹 대화 추가','+','ico')+'</div>'+groupRows()+'</div><div class="rail-foot">'+preview('설정',icon('M12 2l3 3 4 1v4l2 3-3 3-1 4h-4l-3 2-3-3-4-1v-4l-1-3 3-3 1-4h4ZM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0')+'설정<kbd>⌘,</kbd>')+'</div></aside>'}
+return '<aside class="rail" aria-label="작업 공간"><div class="rail-top"><span class="brand row">'+(blind?'':logo()+name())+'</span>'+btn('close',icon('M5 5l14 14M19 5 5 19'),'ico close','aria-label="메뉴 닫기"')+'</div><div class="rail-scroll"><label class="find">'+icon('M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M15 15l6 6',17)+'<input id="filter" placeholder="목록 필터" aria-label="목록 필터"><kbd>⌘1</kbd></label><nav>'+navList.map(([t,d],i)=>i?preview(t,icon(d)+t):btn('return',icon(d)+t,'selected')).join('')+'</nav><div class="phoneActions">'+btn('task',icon('M5 12h14M12 5v14')+'새 작업')+btn('fresh',icon('M3 5h18v13H9l-6 4Z')+'새 대화')+preview('Diff · PR',panelIcon+'Diff · PR')+preview('받은 편지함',icon('M3 14l3-10h12l3 10v6H3Zm0 0h5l2 3h4l2-3h5')+'받은 편지함')+''+'</div><div class="cap">프로젝트'+(many()?' · '+(names().length-1):'')+(projects==='0'?btn('add','+','ico','aria-label="예시 프로젝트 추가"'):preview('프로젝트 추가','+','ico'))+'</div>'+projectTree(ps)+(!old()&&names().length>6?btn('expandP','전체 보기','allP'):'')+(ps?'<div class="subline">'+(state==='home'?'최근 대화 없음':'첫 요청')+'</div>':'<small>연결된 프로젝트 없음</small>')+'<div class="cap">봇'+preview('봇 추가','+','ico')+'</div>'+memberRows()+'<div class="cap">그룹 대화'+preview('그룹 대화 추가','+','ico')+'</div>'+groupRows()+'</div>'+appRelease.notice()+'<div class="rail-foot">'+preview('설정',icon('M12 2l3 3 4 1v4l2 3-3 3-1 4h-4l-3 2-3-3-4-1v-4l-1-3 3-3 1-4h4ZM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0')+'설정<kbd>⌘,</kbd>')+'</div></aside>'}
 
 function systemPanel(){return ''}
 function deviceButton(){
@@ -1154,7 +1260,7 @@ function showRail(on){
 }
 function filterItems(){const input=$('filter');if(!input)return;input.oninput=()=>{const term=input.value.trim().toLowerCase();for(const n of view.querySelectorAll('.rail-scroll nav button,.rail-scroll .project,.rail-scroll>.preview'))n.hidden=!n.innerText.toLowerCase().includes(term)&&!n.textContent.toLowerCase().includes(term);updateRail()};updateRail()}
 
-const additions=()=>'<div class="extras">'+preview('파일 추가',icon('M5 12h14M12 5v14',16)+'<span>파일 추가</span>','attach')+preview('멘션','@ 멘션','mention')+preview('스킬','/ 스킬','skills')+'<div class="spacer"></div>'+preview('모델과 추론 강도',pickedModel()+' · '+effort+'　⌄','model')+'</div>'
+const additions=()=>'<div class="extras">'+preview('파일 추가',icon('M5 12h14M12 5v14',16)+'<span>파일 추가</span>','attach')+preview('멘션','@ 멘션','mention')+preview('스킬','/ 스킬','skills')+'<div class="spacer"></div>'+preview('모델과 추론 강도',pickedModel()+' · '+effort+(workDesk()?downIcon:'　⌄'),'model')+'</div>'
 
 function header(){let on=['home','run','review','finished','stop'].includes(state)
 return '<header class="row top spread"><div class="row"><div class="brand">'+(blind||(state==='intro'&&plat==='Mac')?'':logo())+name()+'</div><span class="crumb">'+(on?'홈':labels[state])+'</span></div>'+(on?'<div class="device">Studio Mac 연결됨</div>':'<small>'+plat+'　/　체험용</small>'+themeBtn())+'</header>'}
@@ -1170,7 +1276,8 @@ function targets(){if(!old()&&many())return projectRow();return '<div class="tar
 const detail=()=>'<div class="receipt" aria-live="polite">'+(mode==='plan'?safe:folder)+'<div><b>'+tx(receiver())+'</b> · '+(state==='stop'?'요청 중단 · 파일 변경 없음':state==='finished'&&mode==='edit'?'수정 예시 완료 · 실제 파일 변경 없음':mode==='plan'?'읽기 전용 · 파일이 바뀌지 않습니다.':'승인하면 이 프로젝트의 파일이 바뀔 수 있습니다.')+'</div></div>'
 function home(){
 const head='<div class="head"><div><h1>무엇을 맡길까요?</h1><p>'+(projects==='0'?'프로젝트 없이도 계획을 세울 수 있어요.':'요청은 연결된 Mac에서 처리합니다.')+'</p></div>'+'</div>'
-const foot='<div class="foot"><div class="composer">'+'<textarea name="draft" id="draft" aria-label="요청 내용" placeholder="메시지 또는 작업을 입력하세요" spellcheck="false">'+esc(draft)+'</textarea>'+quickTools()+additions()+'<div class="meta"><select aria-label="파일 변경 권한" id="mode"><option value="plan">계획만 · 파일 변경 없음</option><option value="edit" '+(target?'':'disabled')+'>승인 후 수정</option></select>'+btn('submit','보내기 '+arrow,'primary','aria-label="보내기" '+(draft.trim()?'':'disabled'))+'</div></div>'+detail()+'</div>'
+const foot='<div class="foot"><div class="composer">'+'<textarea name="draft" id="draft" aria-label="요청 내용" placeholder="메시지 또는 작업을 입력하세요" spellcheck="false">'+esc(draft)+'</textarea>'+quickTools()+additions()+'<div class="meta"><select aria-label="파일 변경 권한" id="mode"><option value="plan">계획만 · 파일 변경 없음</option><option value="edit" '+(target?'':'disabled')+'>승인 후 수정</option></select>'+btn('submit','보내기 '+arrow,'primary','aria-label="보내기" '+(draft.trim()?'':'disabled'))+'</div></div>'+(workDesk()?'':detail())+'</div>'
+if(workDesk())return workIntro(foot)
 return '<div class="stage"><div class="welcome '+(old()?'baseline':'')+'">'+(old()?targets()+head+foot:'<div class="center">'+mobileGreeting()+head+(q.get('logo')==='A'&&many()?projectRow():targets())+foot+'</div>')+'</div></div>'
 }
 function work(){let running=state==='run',review=state==='review',stopped=state==='stop'
@@ -1218,8 +1325,8 @@ if(!page&&state==='home'){
  $('mode').value=mode
  if(skipped)$('draft').insertAdjacentHTML('beforebegin','<div class="row spread wrap" style="margin-bottom:12px"><small>전송 전 도구를 설정하세요.</small>'+second('resume','도구 설정')+'</div>')
 
- $('draft').oninput=e=>{draft=e.target.value;view.querySelector('[data-do=submit]').disabled=!draft.trim()}
- $('mode').onchange=e=>{mode=e.target.value;view.querySelector('.receipt').outerHTML=detail()}
+ $('draft').oninput=e=>{draft=e.target.value;view.querySelector('[data-do=submit]').disabled=!draft.trim()||(enhanced&&!pathOnline)}
+ $('mode').onchange=e=>{mode=e.target.value;if(view.querySelector('.receipt'))view.querySelector('.receipt').outerHTML=detail()}
  if(focus)$('draft').focus({preventScroll:true})
 }
 if($('drop')){
@@ -1232,7 +1339,7 @@ if(s==='delay'){
  const update=()=>{$('elapsed').textContent=Math.floor((performance.now()-delayAt)/1000)+'초 경과'}
  update();ticker=setInterval(update,500)
 }
-if(moved&&!focus){const el=view.querySelector("h1,h2");if(el){el.tabIndex=-1;el.focus({preventScroll:true})}}
+if(moved&&!focus&&!(workDesk()&&workDraft())){const el=view.querySelector("h1,h2");if(el){el.tabIndex=-1;el.focus({preventScroll:true})}}
 view.scrollTop=0
 }
 function jump(s){
@@ -1276,7 +1383,14 @@ if(k==='return'){if(state!=='home'&&!active()){mode='plan';draft='';draw('home')
 if(k==='preview'){toast(b.getAttribute('aria-label')+' · 첫 요청 시안에서는 위치만 표시합니다.');return}
 if(k==='device')return deviceDetails()
 if(['task','fresh'].includes(k)){if(active())return toast('진행 중인 요청을 먼저 확인하세요.');if(draft&&state==='home')return toast('작성 중인 요청을 그대로 두었습니다.');target=0;mode='plan';draft='';draw('home','',true);return}
-if(k.startsWith('project')){selectProject(Number(k.slice(7)));return}
+if(k.startsWith('project')){
+ const n=Number(k.slice(7))
+ if(workDesk()&&!active()){
+  if(workDraft()&&target===n)return toggleFolder(n)
+  openFolders.add(names()[n])
+ }
+ selectProject(n);return
+}
 if(k.startsWith('pick')){selectProject(Number(k.slice(4)));return}
 
 
@@ -1292,7 +1406,7 @@ case 'continue':draw(cond==='save'&&!recovered?'save':'home');break
 case 'restart':recovered=true;draw('guide','이전 설정을 저장하지 못했습니다. 여기서 이어가세요.');break
 case 'retry':recovered=true;draw('home');break
 case 'resume':resume=true;draw('tools');break
-case 'submit':if(skipped){resume=true;draw('tools','보낼 내용을 보관했습니다. 도구를 설정한 뒤 다시 보내세요.')}else if(draft.trim())draw('run');break
+case 'submit':if(skipped){resume=true;draw('tools','보낼 내용을 보관했습니다. 도구를 설정한 뒤 다시 보내세요.')}else if(draft.trim()){if(workDesk())draftCache.delete(names()[target]);draw('run')}break
 case 'deny':draw('stop');break
 case 'again':overrideModel='';effort='중간';localfiles=[];draft='';mode='plan';target=0;draw('home','',true);break
 case 'add':projects='2';draw('home');break
@@ -1372,7 +1486,7 @@ function sheet(t,body,save='',fn=null,wide=false){
  el.showModal();el.scrollTop=0;el.querySelector('h2').tabIndex=-1;el.querySelector('h2').focus({preventScroll:true})
 }
 function confirmLocal(t,d,l,fn){sheet(t,`<p>${d}</p>`,l,()=>{dialog().close();fn()})}
-function shortcuts(){return [['목록 필터','⌘1'],['프로젝트 대화','⌘2'],['홈','⌘3'],['Diff · PR','⌘4'],['확인','⌘5'],['봇 대화','⌘6'],['전체 대화 검색','⌘K'],['대화에서 찾기','⌘F'],['설정','⌘,'],['새 작업','⌘N'],['사이드바','⌘＼'],['테마 전환','⌘⇧T'],['이전 · 다음 프로젝트','⌘⇧↑ ↓'],['파일 추가','⌘U'],['창 닫기','Esc']]}
+function shortcuts(){return [['목록 필터','⌘1'],['프로젝트 대화','⌘2'],['홈','⌘3'],[workDesk()?'작업 패널':'Diff · PR','⌘4'],['확인','⌘5'],['봇 대화','⌘6'],['전체 대화 검색','⌘K'],['대화에서 찾기','⌘F'],['설정','⌘,'],['새 작업','⌘N'],['사이드바','⌘＼'],['테마 전환','⌘⇧T'],['이전 · 다음 프로젝트','⌘⇧↑ ↓'],['파일 추가','⌘U'],['창 닫기','Esc']]}
 function shortcutRows(){return shortcuts().map(([t,k])=>prefRow(t,'','<kbd>'+k+'</kbd>')).join('')}
 function bodyPage(){
  if(enhanced&&pathThread())return pathConversation()
@@ -1531,6 +1645,7 @@ function globalSearch(){
  if(['ArrowUp','ArrowDown'].includes(e.key)){e.preventDefault();(items[Math.min(items.length-1,index+(e.key==='ArrowUp'?-1:1))]||$('globalQ')).focus()}}
 }
 function taskForm(index=target){
+ if(workDesk())return switchDraft(index)
  if(active()){go();return toast('진행 중인 요청을 먼저 확인하세요.')}
  sheet('새 작업',pick('project','프로젝트',names(),names()[index])+area('request','작업 내용',draft,'메시지 또는 작업을 입력하세요')+pair(pick('model','모델',['기본 모델','Codex','Claude Code'],projectOptions.get(names()[index])?.engine||pickedModel()),pick('perm','파일 변경 권한',['계획만 · 파일 변경 없음','승인 후 수정'],projectOptions.get(names()[index])?.perm))+`<details id="runMore"><summary>세션 옵션 · 작업 위치</summary>${stack(pick('where','작업 위치',['현재 프로젝트','별도 작업 폴더'],projectOptions.get(names()[index])?.env),pick('saving','토큰 절약',['기본값','가볍게','최대'],projectOptions.get(names()[index])?.saving),field('branch','브랜치 이름','','자동 지정'))}</details>`+sub('요청을 입력창으로 옮깁니다. 아직 보내지 않습니다.'),'입력창에 적용',v=>{taskOpts=v;target=$('project').selectedIndex;draft=v.request;mode=target&&$('perm').selectedIndex?'edit':'plan';overrideModel=v.model;page='';draw('home','',true)})
 }
@@ -1628,6 +1743,7 @@ function act(k){
 
 
 function menuCmd(k,b){
+ if(workDesk()&&k==='return'&&!active())return switchDraft(0)
  if(page==='설정'&&(k.startsWith('tog-')||k.startsWith('skin'))){
   if(k.startsWith('tog-')){let val=k.slice(4);prefs[val]=/^p[012]$/.test(val)?prefs[val]===false:!prefs[val];if(!prefs.follow)prefs.send=false}
   else dark=k==='skin1'
@@ -1648,7 +1764,7 @@ function menuCmd(k,b){
  if(k==='modelMenu')return act('model')
  if(k.startsWith('member'))return startBot(+k.slice(6))
  if(k.startsWith('group')){groupIndex=+k.slice(5);localdraft='';return go('그룹 대화')}
- if(k.startsWith('tree')){let n=k.slice(4);if(projectClosed.has(n))projectClosed.delete(n);else projectClosed.add(n);return rerender()}
+ if(k.startsWith('tree')){let n=k.slice(4);if(workDesk())return toggleFolder(+n);if(projectClosed.has(n))projectClosed.delete(n);else projectClosed.add(n);return rerender()}
  if(k.startsWith('newIn'))return taskForm(+k.slice(5))
  if(k.startsWith('trashP')){
  let n=+k.slice(6);if(active())return toast('진행 중인 작업을 먼저 확인하세요.')
@@ -1659,7 +1775,7 @@ function menuCmd(k,b){
  if(k==='preview'){
  const t=b.getAttribute('aria-label')
  if(t==='설정')return openHub()
- if(t==='프로젝트 추가')return sheet(t,field('pname','프로젝트 이름','','예시 프로젝트','text','required maxlength="90"')+sub('시안에서만 프로젝트를 추가합니다.'),'추가',v=>{if(!v.pname.trim())return;customList=[...projectList(),v.pname.trim()];projects=String(customList.length);dialog().close();if(!active())selectProject(customList.length);else rerender()})
+ if(t==='프로젝트 추가')return sheet(t,field('pname','프로젝트 이름','','예시 프로젝트','text','required maxlength="90"')+sub('시안에서만 프로젝트를 추가합니다.'),'추가',v=>{if(!v.pname.trim())return;if(workDesk()&&names().includes(v.pname.trim())){const el=$('pname');el.setCustomValidity('같은 이름의 프로젝트가 있습니다.');el.oninput=()=>el.setCustomValidity('');return el.reportValidity()}customList=[...projectList(),v.pname.trim()];projects=String(customList.length);dialog().close();if(!active())selectProject(customList.length);else rerender()})
  if(t==='그룹 대화 추가')return newGroup()
  let tools={'파일 추가':'attach','멘션':'mention','스킬':'skills','모델과 추론 강도':'model','음성으로 입력':'voice'}
  if(tools[t])return act(tools[t])
@@ -1682,10 +1798,11 @@ document.addEventListener('keydown',e=>{
  if(page==='설정'&&hubKeys(e,k,cmd))return
  if($('appQuery')&&cmd&&k==='f'){e.preventDefault();$('appQuery').focus();$('appQuery').select();return}
  if($('appQuery')&&k==='escape'&&appQ){e.preventDefault();appQ='';$('appQuery').value='';filterApps();return}
+ if(workDesk()&&k==='escape'&&view.querySelector('.workspace-inspector')){e.preventDefault();return workAction('inspect')}
  if(k==='escape'){if(view.querySelector('.shell.open'))showRail(false);else if(page==='봇'&&cfopen)act('findChat');else if(page)go();return}
  if(k==='enter'&&e.target===$('btext')&&!e.shiftKey&&(!enhanced||!isSmall())){e.preventDefault();return act(page==='봇'?'speak':'groupSend')}
  if(!cmd)return
- let fn=({'1':()=>{if(collapsed||view.clientWidth<981)showRail(true);$('filter').focus()},'2':()=>go('',true),'3':()=>go(),'4':()=>go('Diff · PR'),'5':()=>go('확인'),'6':()=>startBot(room),'k':globalSearch,',':()=>openHub(),'n':()=>taskForm(),'\\':()=>showRail(view.clientWidth<981?!view.querySelector('.shell.open'):collapsed)})[k]
+ let fn=({'1':()=>{if(collapsed||view.clientWidth<981)showRail(true);$('filter').focus()},'2':()=>go('',true),'3':()=>workDesk()?switchDraft(0):go(),'4':()=>workDesk()&&canInspect()?(inspector?view.querySelector('.panel-tabs button[aria-pressed=true]')?.focus():workAction('inspect')):go('Diff · PR'),'5':()=>go('확인'),'6':()=>startBot(room),'k':globalSearch,',':()=>openHub(),'n':()=>taskForm(),'\\':()=>showRail(view.clientWidth<981?!view.querySelector('.shell.open'):collapsed)})[k]
  if(k==='f'&&page==='봇')fn=()=>{cfopen=true;go('봇')}
  if(k==='u'&&($('draft')||page==='봇'))fn=fileBox
  if(e.shiftKey&&k==='t')fn=()=>{dark=!dark;rerender()}
@@ -1698,7 +1815,7 @@ let fromQA='',fromHub='',detailOpen=false,searchPrefs='',overrideModel='',fromRo
 const pickedModel=()=>overrideModel||(target?prefs.pm:prefs.model)
 const sectionTitle=['일반','모델 · 계정','권한 · 프로젝트','알림 · 음성','기기 · 업데이트','단축키','봇 관리','작업 흐름 · 에이전트','사용량 · 예산']
 const sectionHelp=['테마, 언어와 대화 방식','기본 모델, 프로바이더와 계정 전환','실행 권한, 시크릿과 연결된 프로젝트','알림음, 시스템 알림과 받아쓰기 언어','연결된 기기, 네트워크와 업데이트','작업 공간과 대화에서 쓰는 키','봇별 프로필, 권한, 스킬과 자동화','프로젝트 지침, 자동화와 작업 단계','사용량 리포트, 예산 알림과 내보내기']
-const sectionKeywords=['앱 정보 라이트 다크 절약 토큰 재시도 외관 후속 제안','이미지 보조 모델 Claude Codex Antigravity CLI 업데이트 역할 총괄 매니저 로그인 한도','환경 승인 파일 변경 추가 삭제','조용한 시간 소리 미디어 마이크','진단 정보 문제 해결 Mac 페어링 모바일 QA 원격 접속','키보드 검색 명령 핫키','색상 이미지 캐릭터 아바타 아이콘 봇 추가 딥 드릴','스킬 훅 AGENTS.md YAML CLAUDE.md 구성 일정','비용 CSV 토큰 내보내기']
+const sectionKeywords=['앱 정보 라이트 다크 절약 토큰 재시도 외관 후속 제안','이미지 보조 모델 Claude Codex Antigravity CLI 업데이트 역할 총괄 매니저 로그인 한도','환경 승인 파일 변경 추가 삭제','조용한 시간 소리 미디어 마이크','앱 업데이트 버전 설치 배포 다운로드 진단 정보 문제 해결 Mac 페어링 모바일 QA 원격 접속','키보드 검색 명령 핫키','색상 이미지 캐릭터 아바타 아이콘 봇 추가 딥 드릴','스킬 훅 AGENTS.md YAML CLAUDE.md 구성 일정','비용 CSV 토큰 내보내기']
 const sectionGroups=[['개인 설정',[0,3,5]],['작업 공간',[1,2,6,7]],['시스템',[8,4]]]
 const extraIcons=['M4 7h16v13H4ZM12 3v4m-4 5v2m8-2v2','M3 4h7v6H3ZM14 14h7v6h-7ZM6 10v7h8','M4 3v17h17M9 15V9m5 6V5m5 10v-4']
 const arrowLeft=icon('M12 5l-7 7 7 7M5 12h15'),nextArrow=icon('M10 6l6 6-6 6',16)
@@ -1735,7 +1852,7 @@ function settingsBody(){
  const main=pref<6?prefContent().replace(/<h3>.*?<\/h3>/,''):''
  const providerRows=['Claude','Codex','Antigravity'].map((n,i)=>prefRow(n,['모델 5개','모델 9개','CLI'][i]+(prefs['p'+i]===false?' · 꺼짐':' · 사용 가능'),line(x('cli:'+i,'CLI 업데이트','plain'),btn('tog-p'+i,'<span></span>','tog',`role="switch" aria-label="${n} 사용" aria-checked="${prefs['p'+i]!==false}"`)))).join('')
  if(pref===9)return catalogPrefs()
- if(pref===0)return main+prefRow('앱 정보','AgentFlow · 오프라인 시안',x('aboutDesk','정보'))
+ if(pref===0)return main+prefRow('앱 정보','AgentFlow · 오프라인 시안',line(x('hubDevice','업데이트 확인'),x('aboutDesk','정보')))
  if(pref===1)return main+prefRow('이미지와 보조 모델',mediaOpts.image?'이미지 · '+mediaOpts.image+' / 요약 · '+mediaOpts.aux:'생성 및 요약에 사용할 모델',x('imageOpts','모델 설정'))+prefRow('계정 관리','예시 계정 · Studio Mac',x('account',plus+'계정 추가'))+sect('설치된 프로바이더')+providerRows
  if(pref===3)return main+prefRow('조용한 시간',quietOpts.start?quietOpts.start+' – '+quietOpts.end:'알림을 받지 않을 시간대',x('quiet','시간 설정'))
  if(pref===2)return main+prefRow('프로젝트 환경','작업 위치, 모델과 권한',x('projectInfo:'+(target||1),'설정'))+prefRow('프로젝트 관리','대상 프로젝트를 고르거나 추가합니다.',line(x('projList','목록'),x('hubProject',plus+'추가')))
@@ -2031,12 +2148,225 @@ function pathState(o){
  if(!pathDrafts.has(o))pathDrafts.set(o,{text:'',files:[],reply:null,failed:false})
  return pathDrafts.get(o)
 }
+const workDesk=()=>enhanced&&!phone()
+const draftCache=new Map()
+const startIdeas=[
+ [icon('M4 5h16v14H4zM4 10h16M9 10v9'),'프로젝트 구조를 처음 보는 사람에게 설명해 줘','폴더별 역할과 처음 읽을 파일 세 개를 순서대로 알려 줘.'],
+ [icon('M6 4v12m0 0a3 3 0 1 0 .1 0M6 8a3 3 0 1 0 -.1 0M13 5h2a4 4 0 0 1 4 4v7m0 0a3 3 0 1 0 .1 0M15 2l-3 3 3 3'),'최근 변경에서 확인할 부분을 짚어 줘','최근 변경을 살펴보고, 문제가 생길 수 있는 부분을 파일별로 정리해 줘.'],
+ [icon('M9 6h11M9 12h11M9 18h11M3 5l1 1 2-2M3 11l1 1 2-2M3 17l1 1 2-2'),'배포 전 꼭 확인할 테스트와 예상 결과를 알려 줘','배포 전에 꼭 해 볼 테스트를 중요도 순으로 정리해 줘. 각각의 예상 결과도 알려 줘.']
+]
+const homeIdeas=[
+ [pathClock,'지난주 작업을 프로젝트별로 정리해 줘','지난주 작업을 프로젝트별로 묶고, 아직 끝나지 않은 일을 먼저 보여 줘.'],
+ [botIcon,'작업에 맞는 봇을 추천해 줘','문서와 코드를 함께 검토하려고 해. 내 봇 중 누구에게 어떤 일을 부탁하면 좋을까?'],
+ [safe,'내 확인을 기다리는 일을 찾아 줘','내가 확인할 일을 모아서, 오늘 결정할 것과 나중에 볼 것으로 나눠 줘.']
+]
+const workProject=()=>page==='프로젝트 대화'?pathOpen.project:names()[target]
+const workDraft=()=>!page&&state==='home'
+const canInspect=()=>page==='프로젝트 대화'||(!page&&!!target)
+let inspector=false,inspectTab=0,fileTerm='',byContent=false,reading=-1,changesOnly=false,followChanges=true
+let problem=null
+const hiddenProblems=new WeakSet()
+const pendingWork=()=>target&&pathSessions(names()[target]).find(o=>(o.blocked||(o.testFailure&&!o.investigating))&&!hiddenProblems.has(o))
+function switchDraft(index){
+ if(active())return toast('진행 중인 요청을 먼저 확인하세요.')
+ if(!Number.isInteger(index)||!names()[index])return
+ if(dialog()?.open)dialog().close()
+ if(state==='home')draftCache.set(names()[target],{draft,mode,localfiles,overrideModel,effort,taskOpts})
+ if(workProject()!==names()[index])resetInspector()
+ target=index
+ const saved=draftCache.get(names()[index])
+ draft=saved?.draft||'';mode=saved?.mode||'plan';localfiles=saved?.localfiles||[]
+ overrideModel=saved?.overrideModel||'';effort=saved?.effort||'중간';taskOpts=saved?.taskOpts||{}
+ page='';draw('home','',true)
+}
+function workIntro(foot){
+ const issue=pendingWork()
+ const note=issue?.testFailure?'재연결 테스트에서 알림이 두 번 왔어요.':issue?.blocked==='login'?'로그인이 만료돼 작업이 멈췄어요':'로그인을 마쳤어요. 요청을 다시 보낼 수 있어요.'
+ const alert=issue?`<div class="hold">${pathButton('resumeIssue',`<span class="guide-icon">${issue.testFailure?icon('M12 3L2 21h20zM12 10v4M12 17v.3'):issue.blocked==='login'?icon('M7 10V7a5 5 0 0 1 10 0v3M5 10h14v11H5zM12 14v3'):tick}</span><span><b>${tx(issue.name)}</b><small>${note}</small></span><span class="open-old">이전 대화 열기 ${pathNext}</span>`,'held-task')}${pathButton('dismissIssue',xIcon,'dismiss','이 추천 숨기기')}</div>`:''
+ const ideas=(target?startIdeas:homeIdeas).map(([ic,title],n)=>pathButton('idea:'+n,`<span class="guide-icon">${ic}</span><span>${tx(title)}</span>`,'idea')).join('')
+ return `<div class="new-work"><div class="guide-scroll"><div class="guide">${logo(44)}<h1>무엇을 맡길까요?</h1>${alert}<div class="idea-grid">${ideas}</div><div class="idea-hint">예시를 누르면 입력창에서 내용을 수정할 수 있어요.</div></div></div>${foot}</div>`
+}
+function fillIdea(i){
+ const field=$('draft'),text=(target?startIdeas:homeIdeas)[i][2]
+ field.value=(field.value?field.value+'\n':'')+text
+ field.dispatchEvent(new Event('input'))
+ field.focus();field.setSelectionRange(field.value.length,field.value.length)
+}
+function signInCard(o){
+ if(o.testFailure&&!o.investigating)return pathButton('investigate',searchIcon+'원인 분석 요청 작성','path-chip')
+ if(!o.blocked)return ''
+ const ready=o.blocked==='retry'
+ return `<div class="auth-card" role="status"><span class="guide-icon">${ready?tick:safe}</span><div><b>${ready?'다시 로그인했어요':'Claude 로그인이 만료됐어요'}</b><p>${ready?'위 요청은 아직 보내지 않았어요.':'작업을 계속하려면 다시 로그인해 주세요. 작성 중인 답장은 그대로 남아요.'}</p>${!ready?'<details><summary>오류 정보</summary>auth_required · 세션을 갱신하지 못했습니다.</details>':''}${pathButton(ready?'retryOne':'loginGuide',ready?'이 요청만 다시 시도':'다시 로그인','auth-cta','',pathOnline?'':'disabled')}</div></div>`
+}
+function loginGuide(){
+ sheet('Claude 다시 로그인',stack(sub('Studio Mac에서 로그인하면 이 대화로 돌아옵니다. 요청은 자동으로 보내지 않습니다.'),box(row('설정 → 설치된 프로바이더','Claude → 다시 로그인')),sub('시안에서는 실제 계정을 연결하지 않습니다.'),pathButton('loginOk','로그인 성공 예시','auth-cta'),pathButton('loginFail','로그인 실패 예시','path-chip')))
+}
+function workAction(k,i){
+ if(k==='idea')return fillIdea(i)
+ if(k==='dismissIssue'&&pendingWork()){hiddenProblems.add(pendingWork());rerender();return view.querySelector('.idea').focus()}
+ if(k==='resumeIssue'&&pendingWork()){pathOpen=pendingWork();openFolders.add(pathOpen.project);return go('프로젝트 대화')}
+ if(k==='investigate'&&pathOpen.testFailure){
+  const entry=pathState(pathOpen)
+  entry.text+=(entry.text?'\n':'')+'재연결 전후의 알림 기록을 비교해서 중복 원인을 찾아 줘.'
+  go(page);return $('pathText').focus()
+ }
+ if(k==='loginGuide'&&pathOnline)return loginGuide()
+ if(k==='loginFail')return sheet('로그인을 완료하지 못했어요',stack(sub('연결 상태를 확인하고 다시 시도하세요. 요청과 초안은 그대로 남아 있습니다.'),pathButton('loginGuide','다시 로그인','auth-cta')))
+ if(k==='loginOk'&&pathOnline&&pathOpen.blocked==='login'){pathOpen.blocked='retry';return go(page)}
+ if(k==='retryOne'&&pathOnline&&pathOpen.blocked==='retry'){
+  pathOpen.blocked=''
+  pathOpen.msgs.push({text:'다시 보낸 요청을 받았어요. 실제 작업은 실행하지 않는 예시입니다.'})
+  return go(page)
+ }
+ if(k==='newDraft')return switchDraft(names().indexOf(workProject()))
+ if(k==='workOptions'){
+  const opts=projectOptions.get(names()[target])||{}
+  return sheet('작업 옵션',stack(pick('where','작업 위치',['현재 프로젝트','별도 작업 폴더'],taskOpts.where||opts.env),pick('saving','토큰 절약',['기본값','가볍게','최대'],taskOpts.saving||opts.saving),field('branch','브랜치 이름',taskOpts.branch||'','자동 지정')),'적용',v=>{taskOpts=v;dialog().close()})
+ }
+ if(k==='inspect'){inspector=!inspector;rerender();return view.querySelector(inspector?'[data-path="panelTab:'+inspectTab+'"]':'[data-path=inspect]')?.focus()}
+ if(k==='filterChange'||k==='followChange'){
+  if(k==='filterChange')changesOnly=!changesOnly
+  else followChanges=!followChanges
+  rerender();return view.querySelector('[data-path='+k+']').focus()
+ }
+ if(k==='panelTab'){inspectTab=i;reading=-1;rerender();return view.querySelector('[data-path="panelTab:'+i+'"]')?.focus()}
+ if(k==='by'){byContent=!!i;reading=-1;rerender();return $('fileTerm').focus()}
+ if(k==='read'){reading=i;rerender();return view.querySelector('[data-path="read:-1"]')?.focus()}
+ if(k==='includeFile'){
+  const list=page==='프로젝트 대화'?pathState(pathOpen).files:localfiles
+  const name=workFiles[i][0]
+  if(!list.includes(name))list.push(name)
+  if(view.clientWidth<1100)inspector=false
+  rerender();return ($('draft')||$('pathText'))?.focus()
+ }
+ if(k==='goDiff')return go('Diff · PR')
+}
+const workFiles=[
+ ['app/session.ts','export function sessionActive(expiry: number) {\n  return Date.now() < expiry\n}'],
+ ['app/login.ts','export const loginLabel = "다시 로그인"'],
+ ['design/colors.css','body { color: var(--ink) }'],
+ ['docs/session.md','세션이 만료되면 다시 로그인한 뒤 요청을 확인합니다.'],
+ ['tests/login.test.ts','expect(sessionActive(0)).toBe(false)'],
+ ['README.md','프로젝트 실행 방법과 로컬 테스트 안내']
+]
+const fileGlyph=icon('M5 3h9l5 5v13H5zM14 3v6h5M9 13h6M9 17h5',16)
+function resetInspector(){inspector=false;inspectTab=0;reading=-1;fileTerm='';byContent=false;changesOnly=false;followChanges=true}
+function fileList(){
+ const term=fileTerm.trim().toLowerCase(),parts=new Map()
+ for(const [idx,[name,text]] of workFiles.entries()){
+  if(changesOnly&&idx!==1)continue
+  if(!(byContent?text:name).toLowerCase().includes(term))continue
+  const partsOfName=name.split('/'),dir=partsOfName.length===1?'':partsOfName[0]
+  if(!parts.has(dir))parts.set(dir,[])
+  parts.get(dir).push(pathButton('read:'+idx,fileGlyph+tx(partsOfName.at(-1))+(idx===1?'<small>변경</small>':''),'leaf'))
+ }
+ return Array.from(parts,([folderName,files])=>folderName?`<details ${term||folderName==='app'?'open':''}><summary>${folder}${folderName}</summary>${files.join('')}</details>`:files.join('')).join('')||sub('일치하는 파일이 없습니다.')
+}
+function inspectorContent(){
+ if(reading!==-1){
+  const [file,text]=workFiles[reading],attachable=workDraft()||page==='프로젝트 대화'
+  const used=(page==='프로젝트 대화'?pathState(pathOpen).files:localfiles).includes(file)
+  return pathButton('read:-1',pathBack+'목록','leaf')+`<h3>${tx(file)}</h3><pre>${tx(text)}</pre>`+(attachable?pathButton('includeFile:'+reading,used?'첨부됨':plus+' 이 파일 첨부','auth-cta','',used?'disabled':''):'')
+ }
+ if(inspectTab===1)return `<h3>변경된 파일</h3>${pathButton('read:1',fileGlyph+'app/login.ts','leaf')}<pre>− 로그인 필요\n+ 다시 로그인</pre>${pathButton('goDiff','Diff · PR 열기 '+forward,'leaf')}`
+ if(inspectTab===2)return `<h3>브라우저 미리보기</h3>${sub('현재 열린 페이지가 없습니다.')}`
+ if(inspectTab===3)return `<h3>브랜치</h3><pre>${tx(workProject()===names()[target]&&taskOpts.branch||'main')}</pre><h3>터미널</h3>${sub('실행 중인 명령이 없습니다.')}`
+ return `<div class="by">${['이름','내용'].map((s,i)=>pathButton('by:'+i,s,'','',`aria-pressed="${i===+byContent}"`)).join('')}</div>${pathField('fileTerm',byContent?'파일 내용 검색':'파일 찾기',fileTerm)}<div class="fileSwitch">${pathButton('filterChange','변경만','','',`aria-pressed="${changesOnly}"`)}${pathButton('followChange',(followChanges?tick:'')+'따라가기','','',`aria-pressed="${followChanges}" title="새로 바뀐 파일을 자동으로 표시합니다"`)}</div><div class="treeFiles">${fileList()}</div>`
+}
+function workPanel(){
+ return `<aside class="workspace-inspector" aria-label="작업 패널"><div class="panel-name">${folder}<b>${tx(workProject())}</b><small>예시</small>${pathButton('inspect',xIcon,'dismiss','패널 닫기')}</div><div class="panel-tabs">${['폴더','변경','브라우저','Git · 터미널'].map((v,i)=>pathButton('panelTab:'+i,v,'','',`aria-pressed="${i===inspectTab}"`)).join('')}</div><div class="panel-body">${inspectorContent()}</div></aside>`
+}
+const openFolders=new Set(),threadOffsets=new Map()
+function paintFolder(row,n){
+ const project=names()[n],isOpen=openFolders.has(project)
+ const toggle=row.querySelector('[data-do="tree'+n+'"]')
+ const list=row.nextElementSibling
+ toggle.innerHTML=icon(isOpen?'M5 9l7 7 7-7':'M9 5l7 7-7 7',14)
+ toggle.setAttribute('aria-label',project+' 대화 '+(isOpen?'접기':'펼치기'))
+ toggle.setAttribute('aria-expanded',String(isOpen))
+ toggle.setAttribute('aria-controls',list.id)
+ list.hidden=!isOpen
+ if(!isOpen){list.replaceChildren();return}
+ list.innerHTML=pathSessions(project).map((item,i)=>{
+  const current=page==='프로젝트 대화'&&pathOpen===item
+  const pending=item.blocked||(item.testFailure&&!item.investigating)
+  const label=item.name+(pending?' · 확인 필요':'')
+  return pathButton('open:'+(n-1)+':'+i,(pending?'<i aria-hidden="true"></i>':'')+'<span>'+tx(item.name)+'</span>','thread',label,'title="'+tx(label)+'"'+(current?' aria-current="page"':''))
+ }).join('')
+ list.scrollTop=threadOffsets.get(project)||0
+ const chosen=list.querySelector('[aria-current]')
+ if(chosen){
+  const rect=chosen.getBoundingClientRect(),box=list.getBoundingClientRect()
+  if(rect.top<box.top||rect.bottom>box.bottom)list.scrollTop+=rect.top-box.top-(box.height-rect.height)/2
+ }
+ list.onscroll=()=>{if(list.isConnected&&!list.hidden&&list.clientHeight)threadOffsets.set(project,list.scrollTop)}
+}
+function toggleFolder(n){
+ const row=view.querySelector('[data-do="tree'+n+'"]').closest('.tree')
+ const name=names()[n]
+ if(openFolders.has(name)){
+  threadOffsets.set(name,row.nextElementSibling.scrollTop)
+  openFolders.delete(name)
+ }else openFolders.add(name)
+ paintFolder(row,n)
+}
+function wireWork(host){
+ const bar=host.querySelector('.bar'),rail=view.querySelector('.rail-scroll')
+ const index=page==='프로젝트 대화'?names().indexOf(pathOpen.project):target
+ const tree=rail.querySelector('[data-do="project'+index+'"]')
+ rail.querySelectorAll('div.subline').forEach(e=>e.remove())
+ for(const project of rail.querySelectorAll('button.project')){
+  const n=Number(project.dataset.do.slice(7)),row=project.closest('.tree')
+  row.insertAdjacentHTML('afterend','<div role="group" class="thread-list" id="threads-'+n+'" aria-label="'+tx(names()[n])+' 대화"></div>')
+  paintFolder(row,n)
+ }
+ if(!page||page==='프로젝트 대화'){
+  rail.querySelector('[data-do=return]').classList.toggle('selected',index===0)
+  if(tree)tree.classList.add('selected')
+  bar.querySelector('b').textContent=index?names()[index]:'홈'
+  bar.querySelector('b').title=bar.querySelector('b').textContent
+  if(page==='프로젝트 대화'){
+   host.querySelector('.path-head [data-path=network]')?.remove()
+   if(pathOnline)bar.querySelector('[data-do=device]').dataset.path='network'
+  }
+  bar.querySelectorAll('.diff,[data-do=fresh],[data-do=task]').forEach(b=>b.remove())
+  if(!workDraft()&&!active())bar.querySelector('.hotkey').insertAdjacentHTML('beforebegin',pathButton('newDraft',plus+'새 대화','bar-action'))
+  if(canInspect()){
+   bar.querySelector('.hotkey').insertAdjacentHTML('afterend',pathButton('inspect',icon('M3 4h18v16H3zM15 4v16')+'<span>작업 패널</span>','bar-action','작업 패널',`aria-expanded="${inspector}"`))
+   const main=bar.nextElementSibling
+   main.insertAdjacentHTML('beforebegin','<div class="work-split"></div>')
+   const split=bar.nextElementSibling
+   split.append(main)
+   if(inspector)split.insertAdjacentHTML('beforeend',workPanel())
+   if($('fileTerm'))$('fileTerm').oninput=e=>{fileTerm=e.target.value;host.querySelector('.treeFiles').innerHTML=fileList()}
+  }
+ }
+ if(workDraft()){
+  const modeField=$('mode')
+  const holder=document.createElement('span')
+  holder.className='permission'
+  modeField.before(holder)
+  holder.append(modeField)
+  holder.insertAdjacentHTML('beforeend',downIcon)
+  $('draft').placeholder=target?'이 프로젝트의 담당 PM에게 요청하세요':'홈 에이전트에게 요청하세요'
+  if(target)host.querySelector('.extras').insertAdjacentHTML('afterbegin',pathButton('workOptions',icon('M3 7h5m4 0h9M3 17h9m4 0h5M8 5h4v4H8zM12 15h4v4h-4z'),'work-options','작업 옵션'))
+ }
+}
 function pathSeed(){
  for(const [name,i,desc] of [['PR 리뷰',3,'변경 사항과 테스트를 확인합니다.'],['UI 디자인',2,'화면 구성과 사용성을 검토합니다.']]){
   members.push({...members[0],name,i,desc,skills:[],msgs:[]})
  }
  groupNames.push({name:'릴리즈 점검',ids:[1,2],msgs:[{own:true,text:'모바일에서 먼저 확인할 부분을 정리해 줘.'},{bot:2,text:'다시 연결했을 때도 초안이 남는지부터 확인해 볼게요.'}]},{name:'기획 회의',ids:[0,2],msgs:[]})
  pathOpen=pathSessions(names()[target]||names()[1])[0]
+ if(workDesk()&&names()[2]&&q.get('flow')!=='starter'){
+  problem=pathSessions(names()[2])[0]
+  problem.msgs=[{own:true,text:'로그인 화면에서 세션이 풀리는 원인을 확인해 줘.'}]
+  problem.blocked='login'
+  const failed=pathSessions(names()[1])[1]
+  failed.name='알림 중복 수정'
+  failed.testFailure=true
+  failed.msgs=[{own:true,text:'네트워크에 다시 연결할 때 알림이 한 번만 오는지 확인해 줘.'},{text:'재연결 테스트 1건이 실패했어요. 같은 알림이 두 번 도착했어요.'}]
+ }
 }
 function pathRecent(){
  const o=pathOpen
@@ -2112,12 +2442,12 @@ function pathConversation(){
   return `<div class="path-response"><strong>${m?face(m,25)+tx(m.name):folder+tx(to)}</strong><div class="path-bubble">${tx(t.text)}</div></div>`
  }).join('')
  return `<section class="thread-page" aria-label="${tx(o.name)}"><div class="journey">
- <div class="path-head">${pathButton(group?'bots':'backHistory',pathBack,'path-ico','목록으로')}<div class="path-label"><strong>${tx(o.name)}</strong>${sub(group?'그룹 대화 · '+o.ids.length+'명 참여':tx(o.project)+' · Studio Mac')}</div>${!group?pathButton('toHome',homeIcon,'path-ico','홈으로'):''}${pathButton('network',pathOnline?icon('M4 4h16v12H4zM2 20h20'):refresh,'path-ico',pathOnline?'기기 연결':'다시 연결')}</div>
- <div class="path-history" role="log">${log||emptyView(pathFaces(o.ids),'새 그룹 대화',o.ids.map(i=>tx(members[i].name)).join(' · '))}</div>
- ${!pathOnline||d.failed?`<div class="path-notice" role="status">${pathOnline?'연결 복구됨 · 전송 전':'오프라인 · 초안 보관 중'}${pathButton(pathOnline?'send':'restore',pathOnline?'다시 보내기':'다시 연결')}</div>`:''}
+ <div class="path-head">${pathButton(group?'bots':'backHistory',pathBack,'path-ico','목록으로')}<div class="path-label"><strong>${tx(o.name)}</strong>${sub(group?'그룹 대화 · '+o.ids.length+'명 참여':workDesk()?'프로젝트 대화':tx(o.project)+' · Studio Mac')}</div>${!group&&!workDesk()?pathButton('toHome',homeIcon,'path-ico','홈으로'):''}${pathButton('network',pathOnline?icon('M4 4h16v12H4zM2 20h20'):refresh,'path-ico',pathOnline?'기기 연결':'다시 연결')}</div>
+ <div class="path-history" role="log">${log||emptyView(pathFaces(o.ids),'새 그룹 대화',o.ids.map(i=>tx(members[i].name)).join(' · '))}${signInCard(o)}</div>
+ ${!pathOnline||(d.failed&&!o.blocked)?`<div class="path-notice" role="status">${pathOnline?'연결 복구됨 · 전송 전':'오프라인 · 초안 보관 중'}${pathButton(pathOnline?'send':'restore',pathOnline?'다시 보내기':'다시 연결')}</div>`:''}
  <div class="path-scope">${d.files.length?`<div class="path-file">${d.files.map((f,i)=>pathButton('remove:'+i,'<span>'+tx(f)+'</span> ×','path-chip',f+' 삭제')).join('')}</div>`:''}
  <textarea id="pathText" aria-label="답장" rows="1" placeholder="답장을 입력하세요">${tx(d.text)}</textarea>
- ${pathActions(pathButton('file',plus,'path-ico','파일 추가'),group?pathButton('reply',(valid?face(d.reply,23):'@')+'<span>'+tx(to)+'</span>'+downIcon,'path-chip'):sub('계획만 · 읽기 전용'),pathButton('send',arrow,'path-ico path-send','보내기',d.text.trim()&&pathOnline?'':'disabled'))}</div>
+ ${pathActions(pathButton('file',plus,'path-ico','파일 추가'),group?pathButton('reply',(valid?face(d.reply,23):'@')+'<span>'+tx(to)+'</span>'+downIcon,'path-chip'):sub('계획만 · 읽기 전용'),pathButton('send',arrow,'path-ico path-send','보내기',d.text.trim()&&pathOnline&&!o.blocked?'':'disabled'))}</div>
  <div class="path-caption">${group?o.ids.length+'명 모두에게 공개 · '+(valid?tx(d.reply.name)+'만 답장':'답장할 봇을 지정하세요'):tx(to)+'에게 보냅니다'}</div>
  </div></section>`
 }
@@ -2127,9 +2457,11 @@ function pathReply(){
 }
 function pathSend(){
  const group=page==='그룹 대화',o=group?groupNames[groupIndex]:pathOpen,d=pathState(o)
+ if(o.blocked)return view.querySelector('.auth-cta')?.focus()
  if(!d.text.trim())return $('pathText').focus()
  if(group&&(!d.reply||d.reply.paused||!o.ids.some(i=>members[i]===d.reply)))return pathReply()
  if(!pathOnline){d.failed=true;return go(page)}
+ if(o.testFailure)o.investigating=true
  const author=group?d.reply:null
  o.msgs.push({own:true,text:d.text,files:d.files,to:group?author.name+'에게 답장 요청':o.project+' 담당 PM'},{author,text:'요청을 받았습니다. 이 시안에서는 실제 작업을 실행하지 않아요.'})
  pathDrafts.delete(o);go(page)
@@ -2138,7 +2470,7 @@ function pathAction(key){
  const [k,v,j]=key.split(':'),i=Number(v)
  const o=page==='그룹 대화'?groupNames[groupIndex]:pathOpen,d=o&&pathState(o)
  switch(k){
-  case 'toHome':return go()
+  case 'toHome':return workDesk()?switchDraft(0):go()
   case 'find':return pathSearch()
   case 'templates':botcat='모두';botQuery='';return openPanel('bots')
   case 'create':return pathGroup()
@@ -2151,13 +2483,22 @@ function pathAction(key){
   case 'project':return pathSearch(projectList()[i])
   case 'bots':pathQuery='';return go('내 봇')
   case 'history':pathQuery='';return go('프로젝트 목록')
-  case 'open':pathOpen=pathSessions(projectList()[i])[+j];return go('프로젝트 대화')
+  case 'open':{
+   const project=projectList()[i]
+   if(workProject()!==project)resetInspector()
+   if(workDesk()){openFolders.add(project);if(i>=4)expanded=true}
+   pathOpen=pathSessions(project)[+j]
+   go('프로젝트 대화')
+   const chosen=view.querySelector('.thread[aria-current]')
+   if(chosen){chosen.scrollIntoView({block:'nearest'});chosen.focus({preventScroll:true})}
+   return
+  }
   case 'resume':pathQuery='';return go('프로젝트 대화')
   case 'backHistory':return pathSearch(pathOpen.project,pathQuery)
   case 'bot':return startBot(i)
   case 'group':groupIndex=i;return go('그룹 대화')
   case 'network':return sheet('Studio Mac',sub('연결이 끊겨도 이 화면의 초안은 유지됩니다. 복구 후 직접 전송하세요.')+pathButton(pathOnline?'sever':'restore',pathOnline?'연결 끊김 체험':'다시 연결','path-chip'))
-  case 'sever':pathOnline=false;d.failed=!!d.text.trim();return go(page)
+  case 'sever':pathOnline=false;d.failed=!o.blocked&&!!d.text.trim();return go(page)
   case 'restore':pathOnline=true;return go(page)
   case 'reply':return pathReply()
   case 'replyTo':{
@@ -2171,14 +2512,16 @@ function pathAction(key){
   case 'send':return pathSend()
   case 'file':return sheet('파일 추가',`<input id="pathFiles" type="file" multiple aria-label="파일 선택">`+sub('시안에는 파일 이름만 표시됩니다.'),'추가',()=>{d.files.push(...Array.from($('pathFiles').files,f=>f.name));go(page)})
   case 'remove':d.files.splice(i,1);return go(page)
+  default:if(workDesk())return workAction(k,i)
  }
 }
 function pathWire(){
  const host=view.querySelector('.workspace')
  const directory=page==='내 봇'||page==='프로젝트 목록'
- if(!page&&state==='home')host.querySelector('.targets')?.insertAdjacentHTML('beforebegin',pathRecent())
+ if(workDesk())wireWork(host)
+ else if(!page&&state==='home')host.querySelector('.targets')?.insertAdjacentHTML('beforebegin',pathRecent())
  const nav=view.querySelector('.rail nav')
- if(nav)nav.insertAdjacentHTML('afterend',pathButton('find',pathClock+'대화 찾기','path-rail')+pathButton('bots',botIcon+'내 봇과 그룹','path-rail'))
+ if(nav)nav.insertAdjacentHTML('afterend',(workDesk()&&view.clientWidth>1100?'':pathButton('find',pathClock+'대화 찾기','path-rail'))+pathButton('bots',botIcon+'내 봇과 그룹','path-rail'))
  if(!page&&state!=='home'&&localfiles.length)host.querySelector('.work .request')?.insertAdjacentHTML('afterend','<div class="path-attachments">'+localfiles.map(f=>'<span>'+tx(f)+'</span>').join('')+'</div>')
  const current=page==='내 봇'||page==='그룹 대화'?'봇':page.startsWith('프로젝트')?'프로젝트':page
  if(current)for(const t of host.querySelectorAll('.appTabs button'))t.toggleAttribute('aria-current',t.textContent.trim()===current)
@@ -2202,7 +2545,7 @@ function pathWire(){
    }
    d.text=field.value
    field.style.height='auto';field.style.height=Math.min(100,field.scrollHeight)+'px'
-   host.querySelector('[data-path=send]').disabled=!d.text.trim()||!pathOnline
+   host.querySelector('[data-path=send]').disabled=!d.text.trim()||!pathOnline||!!o.blocked
   }
   field.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229&&!isSmall()){e.preventDefault();pathSend()}}
   const log=host.querySelector('.path-history')
@@ -2221,6 +2564,16 @@ function pathWire(){
 }
 function pathStart(){
  const id=q.get('flow')
+ if(appRelease.initial){
+  openHub(4,true)
+  if(id==='install')showReleaseGuide()
+  return
+ }
+ if(workDesk()&&id==='tree'){openFolders.add(names()[2]);switchDraft(2)}
+ if(workDesk()&&id==='expired'&&problem){pathOpen=problem;openFolders.add(problem.project);go('프로젝트 대화')}
+ if(workDesk()&&id==='files'){inspector=true;rerender()}
+ if(workDesk()&&id==='test')switchDraft(1)
+ if(workDesk()&&id==='general')switchDraft(0)
  if(id==='bots')pathAction('bots')
  if(id==='projects')pathAction('history')
  if(id==='search')pathSearch('','회귀 점검 1')

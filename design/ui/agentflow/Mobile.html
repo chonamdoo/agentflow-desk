@@ -1,14 +1,14 @@
 <!DOCTYPE html>
 <html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>AgentFlow · 프로젝트와 봇</title>
-<style>
+<link rel="stylesheet" href="updates.css"><script src="updates.js"></script><style>
 *{box-sizing:border-box}body{margin:0;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans KR",system-ui,sans-serif;background:#f2f1f6;color:#24212f;letter-spacing:-.02em;word-break:keep-all}
 button,input{font:inherit;color:inherit;background:none;border:0;padding:0;letter-spacing:inherit}button{cursor:pointer;touch-action:manipulation;text-align:inherit}button:focus-visible{outline:2px solid #a17bf3;outline-offset:-2px}button:disabled{cursor:default}b,strong{font-weight:670}small{font-size:13px}svg{flex:none;vertical-align:middle}h1,h2,p,h3{margin:0}#wrap{margin:auto;width:min(1238px,94vw);padding:26px 0 32px}.bar,.flex,.line,.space,.tile,.head,.label,.bottom,.title,.pill,.row,.ask,.actions,.brand{display:flex;align-items:center;gap:10px}.bar,.space,.label{justify-content:space-between}.bar{margin-bottom:24px}.bar h1{font-size:23px;letter-spacing:-.05em}.bar small,.label small{color:#726e7e}.bar img{width:36px}.switch{display:flex;gap:4px;background:#e7e4ee;border-radius:14px;padding:4px}.switch button{padding:9px 17px;border-radius:10px;color:#696274;font-size:14px;font-weight:600}.switch .on{background:white;color:#5834a7;box-shadow:0 1px 5px #1a0c3610}.grid{display:grid;grid-template-columns:repeat(3,390px);justify-content:space-between;gap:18px}.label{height:44px;margin-bottom:6px}.label b{font-size:17px}.label em{font:650 13px system-ui;color:#7752c6;margin-right:10px}.label small{font-size:13px}.phone{border-radius:30px;overflow:hidden;box-shadow:0 10px 24px #1914310c,0 1px 4px #1914311f;position:relative;height:844px;background:#1b1a21;color:#f6f5fa;color-scheme:dark;--purple:#c9afff;--muted:#b1adbf;--faint:#9793a6;--panel:#27262f;--line:#393741;--peach:#efbc86;--bright:#bb9af9;--tint:#403359;display:flex;flex-direction:column;letter-spacing:-.025em;-webkit-tap-highlight-color:transparent;isolation:isolate}
 .before{display:block;width:100%;height:100%;object-fit:contain}
 .head{flex:none;min-height:74px;padding:12px 18px;justify-content:space-between;gap:6px}.head .brand{font-size:19px;gap:9px;font-weight:700}.brand img{width:28px}.pill{min-height:42px;border-radius:24px;font-size:13px;gap:7px;padding:0 13px;background:#282731;border:1px solid var(--line);font-weight:550}.dot{width:7px;height:7px;background:var(--purple);display:inline-block;border-radius:50%}.head .pill{color:#e2d8f7}.icon{height:44px;min-width:44px;border-radius:50%;display:grid;place-items:center;color:#e6e4ef}.icon.bg{background:var(--panel)}.head .center{display:grid;gap:2px;justify-items:center}.center b{font-size:16px;display:flex;align-items:center;gap:6px}
 .phone small,.muted{color:var(--muted);font-weight:450}.purple{color:var(--purple)}.peach{color:var(--peach)}.soft{color:var(--faint)}.grow{flex:1;min-width:0}.body{flex:1;min-height:0;overflow:auto;scrollbar-width:none;overscroll-behavior:contain;padding:8px 20px 22px;overflow-wrap:anywhere}
 .welcome{padding:clamp(35px,7vh,68px) 2px 30px}.phone h1{font-size:28px;line-height:1.25;font-weight:700;letter-spacing:-.045em}.welcome p{font-size:16px;margin-top:10px;color:var(--muted)}.phone h2{font-size:17px;font-weight:650;line-height:1.45}.kicker{font-size:14px;font-weight:580;color:var(--muted);margin:14px 0 9px}.space .link,.link{color:var(--purple);min-height:44px;display:flex;align-items:center;gap:4px;font-size:14px}.box{border-radius:20px;overflow:hidden;background:var(--panel);border:1px solid #ffffff09}.row{width:100%;min-height:72px;gap:12px;padding:12px 14px;position:relative}.row+.row:after,.rule:after{content:"";position:absolute;top:0;right:0;left:61px;height:1px;background:var(--line)}.row b,.row small{display:block}.row b{font-size:15.5px;font-weight:590}.row small{margin-top:3px;line-height:1.4}.tile{width:36px;height:36px;justify-content:center;background:#413656;color:var(--purple);border-radius:12px;flex:none}.tile.amber{color:#f2c598;background:#493a33}.tile.blue{color:#a6cafd;background:#2d3a51}.tile.dim{background:#34323e;color:#ccc9d8}.tile svg{width:19px;height:19px}.row>svg:last-child{color:#9993a7}.row .end{display:flex;align-items:center;gap:4px}.bot{color:#65ccdf;display:flex;align-items:center;flex:none}.bot svg{width:100%;height:100%}.suggest{display:flex;gap:8px;margin:0 0 12px;padding-left:4px}.suggest button{background:transparent;color:#ded4f0;font-size:14px;border:1px solid #454150;font-weight:500;padding:0 13px;min-height:44px;border-radius:26px;display:flex;align-items:center;gap:7px}
-footer{padding:0 14px max(14px,env(safe-area-inset-bottom));flex:none}.ask{background:#2b2a35;border-radius:26px;border:1px solid #41404e;min-height:58px;padding:6px;gap:6px}.ask input{min-width:0;width:100%;font-size:16px;outline:none}.ask input::placeholder{color:#b4afc2}.ask:focus-within{border-color:#aa88f2}.ask .send{background:var(--bright);color:#241932}.ask .send[data-id=voice]{background:transparent;color:#eeeaf8}.new{background:#2b2a35;border-radius:24px;border:1px solid #41404e}.new .ask{background:none;border:0}.new:focus-within{border-color:#9c7fde}.context{padding:6px 12px 0 17px;gap:2px}.context button{height:42px;gap:6px;font-size:14px;font-weight:560}.context .muted{font-size:13px;font-weight:450}.bottom{margin:14px 0 0;padding:5px;background:var(--panel);border-radius:35px;border:1px solid var(--line);gap:0}.bottom button{flex:1;display:grid;place-items:center;gap:3px;border-radius:29px;font-weight:530;font-size:12px;height:54px;color:#bebacb}.bottom button.sel{background:var(--tint);color:var(--purple)}.bottom svg{width:20px;height:20px}.phone button:active{opacity:.68}
+footer{padding:0 14px max(14px,env(safe-area-inset-bottom));flex:none}.ask{background:#2b2a35;border-radius:26px;border:1px solid #41404e;min-height:62px;padding:8px;gap:10px}.ask input{min-width:0;width:100%;font-size:16px;outline:none}.ask input::placeholder{color:#b4afc2}.ask:focus-within{border-color:#aa88f2}.ask .send{background:var(--bright);color:#241932}.ask .send[data-id=voice]{background:transparent;color:#eeeaf8}.new{background:#2b2a35;border-radius:24px;border:1px solid #41404e}.new .ask{background:none;border:0}.new:focus-within{border-color:#9c7fde}.context{padding:6px 12px 0 17px;gap:2px}.context button{height:42px;gap:6px;font-size:14px;font-weight:560}.context .muted{font-size:13px;font-weight:450}.bottom{margin:14px 0 0;padding:5px;background:var(--panel);border-radius:35px;border:1px solid var(--line);gap:0}.bottom button{flex:1;display:grid;place-items:center;gap:3px;border-radius:29px;font-weight:530;font-size:12px;height:54px;color:#bebacb}.bottom button.sel{background:var(--tint);color:var(--purple)}.bottom svg{width:20px;height:20px}.phone button:active{opacity:.68}
 .chat{padding-top:16px}.user{width:fit-content;margin:8px 0 31px auto;background:#483665;color:#f9f5ff;border-radius:23px 23px 6px 23px;font-size:16px;padding:13px 17px;max-width:90%}.by{font-size:14px;gap:7px;margin-bottom:12px}.prose{font-size:16.5px;line-height:1.68;letter-spacing:-.023em}.prose p+p{margin-top:14px}.card{margin:22px 0 10px}.card .lead{padding:16px 16px 11px}.card .row{min-height:64px}.card .row:after{left:16px}.card .row .tile{width:32px;height:32px;border-radius:10px}.card .row b{font-size:15px}.card .row small{font-size:12.5px}.source{font-size:13px;color:var(--muted);margin:13px 3px}.stage{height:6px;background:var(--line);border-radius:4px;overflow:hidden;margin:13px 0 4px}.stage div{height:100%;background:var(--bright);border-radius:6px}.section{margin:25px 0 11px}.detail{padding:16px 22px 26px}.detail h1{margin:13px 0 15px;font-size:26px}.detail .meta{font-size:14px;gap:7px}.change{padding:17px;display:grid;gap:15px}.change>div{display:grid;gap:4px}.change>div+div{border-top:1px solid var(--line);padding-top:13px}.change b{font-size:17px}.action{border-radius:15px;background:#34323f;display:flex;align-items:center;justify-content:center;gap:8px;color:#eeebf7;min-height:50px;padding:8px 15px;font-weight:600;width:100%;font-size:15px}.action.primary{background:var(--bright);color:#261938}.action.stop{color:#ffc3be;background:#452f38}.actions{margin:16px 0 6px}.actions .action{flex:1}.shade{position:absolute;inset:0;background:#08061090;display:flex;align-items:flex-end;z-index:3}.sheet{background:#25242d;border-radius:28px 28px 0 0;width:100%;padding:8px 20px max(24px,env(safe-area-inset-bottom));max-height:90%;overflow:auto}.sheet:before{content:"";display:block;width:38px;height:4px;border-radius:8px;background:#64606f;margin:2px auto 12px}.sheet h2{font-size:20px}.sheet .space{margin-bottom:12px}.sheet .box{background:#302e39}.sheet p{margin:10px 0 16px;font-size:15px;line-height:1.65}.sheet .row{min-height:64px}
 @media(max-width:760px){body{background:#1b1a21}.bar,.label,.grid>section:not(:first-child){display:none}#wrap{width:auto;padding:0}.grid{display:block}.phone{height:100vh;height:100dvh;border-radius:0;padding-top:env(safe-area-inset-top)}}
 @media(max-height:760px) and (max-width:760px){.welcome{padding:14px 0 5px}.section{margin:17px 0 9px}.detail{padding-top:12px;padding-bottom:16px}.head{min-height:62px;padding:8px 14px}.kicker{margin:6px 0}.row{min-height:66px}.phone h1{font-size:25px}.body{padding-left:16px;padding-right:16px}.card .row{min-height:59px}.suggest{margin-bottom:8px}.bottom{margin-top:9px}.suggest button{font-size:13px;padding:0 10px}}
@@ -21,7 +21,7 @@ footer{padding:0 14px max(14px,env(safe-area-inset-bottom));flex:none}.ask{backg
 .phone .persona{display:inline-flex;flex:none;color:var(--aqua)}
 .phone .persona .bot{color:var(--aqua)}
 .dock{padding:8px 14px 12px}
-.phone .files{display:flex;gap:9px;flex-wrap:wrap;word-break:break-all}
+.phone .files{display:flex;gap:8px;flex-wrap:wrap;word-break:break-all}.files:not(:empty){padding-block:4px 8px}
 .files button{margin-left:14px;overflow-wrap:anywhere;min-height:36px}
 .phone .answer{padding:16px;border-radius:5px 20px 20px;background:var(--panel);font-size:16px;line-height:1.62;margin:8px 0 22px}
 .phone .convo .user{margin-top:19px}
@@ -64,6 +64,21 @@ html.light .phone .bottom .sel{color:#513484}
 html.light .phone .tile,html.light .phone .meta2{background:#edeaf6;color:#533d85}
 html.light .phone .meta2.warn,html.light .phone .tile.amber{background:#fff0db;color:#814712}
 html.light .phone .head .name,html.light .phone .row b,html.light .phone h1,html.light .phone .sub{color:#221e31}
+html.light .phone .starter button{border-color:#ddd9e7}
+.phone .ask .icon{flex:0 0 44px;height:44px;align-self:flex-end}
+.phone .ask textarea{flex:1 1 0;width:100%;min-width:0;min-height:24px;max-height:96px;margin:0;padding:0;border:0;background:none;color:inherit;font:inherit;font-size:16px;line-height:24px;letter-spacing:inherit;resize:none;outline:none;word-break:normal;overflow-wrap:anywhere}
+.phone .ask textarea::placeholder{color:var(--muted)}
+.phone .starter{display:grid;gap:9px;grid-template-columns:1fr 1fr}
+.phone .starter button{padding:14px;display:flex;flex-direction:column;gap:11px;text-align:left;font-size:15px;line-height:1.45;text-wrap:balance;word-break:keep-all;background:var(--panel);border:1px solid var(--line);border-radius:18px}
+.phone .starter button:hover{border-color:var(--purple)}
+.phone .starter-note{margin:9px 0 14px;font-size:13px;color:var(--muted)}
+.phone .notice-top{margin:7px 0 19px}
+.phone .notice-top .row b{white-space:normal}
+.phone .notice-top .row small{white-space:normal;line-height:1.45}
+.phone .dashboard .space.kicker{margin:4px 0 11px}
+.phone .convo .answer .action{margin-top:14px}
+.phone .convo .answer b{display:block;margin-bottom:6px}
+@media(max-height:755px){.phone .dashboard .welcome{padding:12px 0}.phone .dashboard .welcome h1{font-size:25px}.phone .starter button{padding:12px;gap:8px}.phone .notice-top{margin-bottom:14px}}
 </style>
 <div id="wrap"><div class="bar"><div class="flex"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAYAAABS3GwHAAAQAElEQVR4nOyda5Ac1XWAz7kzszvPfUgCCQQSsnjZWBIP6wHiZUwAO2ARAish8aiU8yOhkiri/Ewq5VRCUeVKlVOOYyc2EgTbAWzzsGNiYh5SwBjCG0wcIxeSJZCEHuyuduel3Z0+OadXu1qtZmdndvr2TnefT6Xtnu6e6XtP39Pn3nPvPTcOLUoqNec0xMoCB6ETDXaQgxmDkCHCDKKTlq1BTBM4aQRMEWCav8b7lOItTfW7hJgEoiTylohS/N0kICT5VAdEiwGWUpmQSiyDMsuiDIhllG0NWM5yvshyLpK7xaJD/BtIBSJTkK1DUDCGtw4NGoJ+gOF9xWJxL7QgCL7T1ZXJwGIuwKeCgUWchNM4FQtZsgtZqKfwBafwg5gHSvggOMB/PiKEveDgHn7u8v9DdGD3MNKeoXzf+3xVCXzEpgLkkpnOVTEwF/Jbdw0X7rO4YC+G6L1plYagPrYy77Ml2s6W5VUy+Hp5sO81sKQYnipAWy53bgLi69g0rmNtX83VDAOK0iRcPRvhqtbzDjhPQOXIY6VSaQ94hBcKEE9munuMwbv5x1aCotiG4Gly6GvFYt9TUKO9Vw/NKEAqlZlzFyJ8mf+fCoriP++B49xbKPT/G8yQGSlAKtv9Z1y3+Ruu058EijLLEND7UIG72SL8FBqkIQVIp9OnoGn/dy74V4KitBjkwOZiofdu3s3X+526FSCZ6740BvAf/JUuUJQWha3BTnToJq4WvVXP9XV5aTKZrjtigC9o4VdaHfYWLQFj3mTHzKb6rp+GZLbrcgP4HLs0Y6AoAYFdpxUH6Kpyvv/5WtfVVID29tzZ8baEdELkQFGCx2BluHJ+uXx4x1QX1KoCtccTicdBC78SXHImbh7lbWKqC6as1mSyc/6B7cMNoCgBhqvuCxKJZHx4uPxs1fPVDqZSqYUYS+7Ser8SBoighHTkE4VC4aPJ56pWgTCeukcLvxIWECFF2PbXVc+dcCSXm5em+H4dyKaECbYC5WK+V4bZFyYeP6GQp5zYbVr4lbDBViDJ/Vk9k4+bEy/EO0FRwgjiHSccmvghmew6I5YwO0FRQgh3jlExL6MZegfGjh1nATCubk8lvKBMBM/Q9ROPmUkXfAEUJcTEDHx+4ufj2wCEV4CihBgivHri53EFSKU6Vom/FBQlxHAZX8Bt3cVjn49ZAGMuBkWJABg3a8b2xxXAIK4GRYkABp1VY/vxCceXgaJEATLjZX3cAhDAWaAoEYCQxsu6qwDJZOcSdoG2g6JEAAQ8gzdtsu8qQCwWOxsUJUK0Zee4VsBVADYJS0BRIkTcoTPc7dHPp4GiRAkDC2UzqgCIqgBKxEBXAdwqEJJaACVi0EQLAKMfFCUyGHIDOh+tAtHJs7JYTMhJtyEs6I7DSbk4xE1j8h1xCA4OjsBHfSNQHGoqArhSDYKTZeMqABF0o5Z/z7h6eQb+/Lp5cPHZGfCCF98rwNd/dgi2vlsAxSMQ5o5ustmTMth2ABRP+MaXToWei+2EUP3u833wlw/uA8UTBguDvR2Gu8N0QTqP+Nue+dYKv3D75d3wlVvmg+IJEvEQjcGEKoAHXPSJFPzpNXPBNnddOxdWLtVpG16QyWTmG1MBDXnuAV+9bQH4xb0b/btXmBk2pss4qMuWNsvas9OwbJF/b+Xli1PuPZXmiFcwx1UgVYBm2bC2E/xmNu4ZNhzDCoCqAE0hvv51q/wvjHJPubcyc7jwdxjuA1AFaIIvruyAZML/SJJyT7m3MnPQgZw8OV0AowluXTt7PoTZvHcYIMSsAURvuisjyOlzE5719s4EubekQZkZRJg2SKRO5Rmy6bLZb4i2QhqCCiIlDQEmQZkRGy/thtmmFdIQXDDJVSC1ADPhik9mYEHX7Fc/JA2SFqVxXAuABGoBZkDPJa1T9WiltAQJ9oByFQhRLUCDiP/9hs+0jgtS0qJ9AjOBLQCrQRsoDXHT6tnx/U+FpEXSpDSGxMIyCBoQq1FuXdt6Dc9WTFPLQ9DGVSC1AI0gfveVZ7beQDRJk/YJNAZ7QF07rlJrgDuvaN3e11ZOW0uCxApAqBagAXouad1C1sppa1ES3AYgtQB18tlPt4bvfyokbZJGpT6QMC5jgdQC1MmGALxhg5DG1oGrQNwZEAdlWjpSBq6/sPVdjZJGSasyPYQgjWCtAtXDTas6IBFv/c4mSaOkVakHjMmrIgbKtNx6aXCqFkFK6ywTM9wbpvZyGpbOb4MLlgRnErqkVdKsTAORFv56uO2y4L1Rg5jmWSCmCjANEjN1fQCnHkqaNd5rbVBWxwalJlcvy8K8XPAcZZJmSbtSE7UA0xHk+DsaO2g6UC1ALcSfft2K4LoUJe3aJ1ADVAtQk56LOwPh+58KSbvkQZkS9QLVIgxxdzR2UG1UAaZA/OjLFgd/tqjkQfsEqkOg/QBTcueV4XlzhikvHqMKUA3xn9+8JjyFRvKifQJVUQWoxrXLg+n7nwrJi+RJOQFVgGqEcTCZDpCriirAZOZlY/D5C/zx/b+xowhv7iyCH1y7IgdzszrwdxKqAJP5wzX++c03b+2D+57rAz+QpYBu0T6B4yFVgBO480p/4uv05kfgx68OuP9l3w/uuEJjB01GFWACyxa1w5kL/IkT9r3n+2BohNz/su8HkjfJo3IMVYAJbPCp19RxCLZsPVboZV+O+cEG7RmeiFaBxojHwOoq7xP5r7cHYW/fsWqP7MsxP5A8xrUtPI4qwFGuYy9JZ9qfkrGlSsN3i0+NYcmj5FURdD7wOH4NGvvdgSH47/8rnHBcjsk5P9ABcsdQBWDEP/45n2ZPffuZj2d0zkskr9on4KIWQFi/ttP1k9umeMSB7/+if8rzck6usY3kdb3OFnNRBQCJoOCPf/yRX/ZDaWhqb4+ck2v8wK88tzhqAS5YkvTN97/5uV5PrvECybPkPeLonGC/gsm+8Js8bN83fSNXrpFr/SDqgXQjHxZF/OE3rfanLnx/A27O+31yiUreo90nQNFWgOsv9Mf3f+DwCDz5Zv0dXXKtfMc2kneRQWSJelQIvxaWk3o9NTDSQa71qy0Q8cX1omsB5nfG4crz7K+mMlIheGBb41Ua+Y581zYiA5FFNIlwYKz1l3TKOrFgm8dfOQx9hQo0inxHvmsbkcH6iK40T1G2AH6Njb9/28yrMs18txEiO0+AItoGWLk0CYvm2Y+V886uErz2fhlminxXfsM2IguRSdRg45eMpAJs8Kvxu7V5d6YXv1EPGyLaGI6cArTLGlo++P4HSxV49OXm6/DyG/JbthGZtAc4DupMiZwC3HBRDjLt9rP94LbRKY/NIr/x4Db7VkBkIrKJGpFTAD9WeyF25H/HQz/+d9x+BPsu0SCuhNMskVIA8Xdf/kn7vv+n384fN+WxWeS35DdtI7KJUp8Av1QoUgqw6bIuX3z/my24Lzf74BIV2WyK2OJ6kVKAjT6EB5RpjVvfLYDXyG/6MWVyY7RCKEbHAlx8VsoX37/NMTx+jA8SGYmsokJkFMCPse/TTXlsFr+mTEZpnkAkFED8219cZd/3/yP22efL9gqo/PaPXrY/PkhkFZE+gWhUgdat6vDF9+9HVAc/7iGyEplFgUgogB9xcF7aXqhrymOzyD3kXraJQuwg9nqFfzDc6XMTsPYc+77/LT5NYPHrXiIzkV2Y4W6A4dArwK0+xL+R6Ys/fcOf2J6C3MuPKZO3RiB2kCE/+thnkdsutz/KUWZvVew7Z8aRez3gw/ggP2Q3y1Co+70vOzcNC7o8MuPynhDHiLwuXAcJHj1M8NnzMrCW7+UnbTF0732sZ5uOpc3dNu/FEdmJDF/4jT/LOM0CrgKMP9Kwsd5Lf/ZYgcLJhxFWnulv4a8OHkubh09TZBheBcDwukHTbez7X9msK4/cfxDEWiKNpbu5tIsMRZYhxVWAULYBbuTOnGSiWf1G918gV5nGsXQ3l3aR4Y2rQtsYDq8F0HVxvSPMsjTSGQAhQ/zXq5uul4fJMDaXF5FlKPsEEBxxg/qzRqeP3H65B28sLf/H4YlMW5BQtgE8WQkxiPX+qfAgL2FcXZKl4oROAa74VMYD338Y/QLN5UlkKrINFxQ+L5Cug2uPEMpWLACGRgHEX/37noT7RgjTCJHRvDRfDRLZhqxPIFwW4OY1Xvj+R9EmwImIbEXGISJcCuDtGPYwvem8y0uo5gmQVIEwHAqwdH4bXLTU6zE5YRCNt3kQGYuswwGGxwLYiWcTBivgfR7CEjuIpBEsvlAIOFLHteahGBtQFqRGseU0i6xD0kYSLxAFXgGu+nQG5uUsTW04OqDsqz85CI+82Ac79h+BVmUnp+0HnEZJK1gcxCeyFpkHH6pIqbEfe9syGy6xO3OpNz8CX3vy0Pisr3nZGJxzqj+La9fLe3uPwKH86KOUmd5//Lk5MCdrb76TyPzZX9mfnG8VBFYAbgkHuarbkTLwhQvshvV+YFvvcVMepaAd2t66k0RGp0z2wpevPxlsITIX2Q+UAl2BqBgCDLQFEL90wmIQJ8ch2OzTwtVeImmWtNtCZB70PgHksi9eoECrsG2/9JNvDsDBgeC9IyTNknabBL5PgEAUgAJrAcQfveIMu4FctzwbvLf/GLbTLrIPdp8AVaQjLLAKcLvlsB3SsHyxhev60yFplzzY5PYAh07hCuKIVIECOSFGPHw9lhd43vys/TictrGdhx53wXEIJojDBgmHIYBcsyJrz/cPo6s8PvKS/UjMtpE82FxlUp6BPItg4oZGpEAqgO0Y9g//sh9KQ8EfJSJ5kLzYJKjrCSDBELtBIXAKIP7na5bb9f1/+xn/gt3axnZe5FnIMwka3AUwZKQeBAFD3jg2ff/b/ncQdh0MpGGsiuRF8mQLeRaBtAJI0gYIXhXo5jV2F2/YvDW4rs+psJ2nm1YHcEENEgsA2Lqju6rQlTawfLE93/+e3mH4uQ9r8vqN5EnyZovzuU/Aj1V4vASBjhhCsr+siYfIIDRj7FV/NrurskPokDzZXGVSnsm5C1trgOB0EHIjmP+WIUDYdDkfGXbg+y/Y9ZjMJpI3yaMtMGjxFQhKrLcUKAXYabFx+vj/HIa+QuBHh0+J5O2JV+z1bQTNcYCAJUOEJQgQ+w+PWJuU8i9PB7/ndzq+9XM7edy+rxy4QYNEVGI3aLAsgPDPT3n/EGUm1a/3BKo5NCMkjz98yftq3j89FcCXB7ICYAAV4Ltcl936rreemr9//CBEhXufOABe8sw7g/DIi8EbNoJkpApkAjmv7Y5vfABPv918506hXIH1/7gLPuoPXZDsKfnw4xHY+PVdUBpqvsry1FsD8Eff/BCCCHtAC7G2RHIlN99/DwKGTPt77JUB2P3xECxflISOdOPLHPyAqwJ33bcX3tgZOCPYNDv2D8OTrw9CLmXgvNOT0Ci7Dg7BXz20D+557KCvK2R6iUPwMKaz3X+CiN+CgHPpOWk465R2mNcx9QhR8XlYjAAABBZJREFU8YXLBPf9/LZ/a1eJO4ai89avxWlz47BiUQrmd8XdifS1hjcfGhiB7QGfJzEGgbMOk5nuTTGD3wNFiRgVcq4yxlD4+v0VpQ6MQ4P8n+wNE1SUFqZScQaMcSC8ff+KUoMjCeo3joPh7/5UlGrk8wdMudyvCqBEEHInSMgA7jy7B6PnCFciDh6Sv2MzGMI3BUpRakBAExWA9oOiRAkCt8yPKgDCHlCUaOEOYBpVAIJgjmZSlBmCCB/IdmzgzAegKBHCIdgtW9cCINFuUJQoUcFdsnEVwDG4AxQlQhhzxC3zrgKUaPi3oCgRgbjvq1AoTPACcZcw/7W7nIiitA6/HtsZD+XFWvEeKEoEQKDtY/sTY9n9ChQlCjjwztjuMQUgeg0UJQJUkF4d2z+mAE5FFUCJBOV8/8tj++MKUCwOvAqKEnaI3uW/46Ofj49nTfAcKEqowWcnfpqkAPQUKEqYocp/Tvx4nAIMI/wMFCWkENFQoXB468RjxynAUL5P6kfbQVFCCAL8ECYtCnnCmjaO43wTFCWEVBD+dfKxKkHwurrSWbMPERoPGKkorQp7fwr5vmWTD1dZ1ay/H1GtgBIuHIB7qh2vHgY1l5ubpsQHbAXsLceoKP7xXmGw99xqJ6rHFB8aKiXa2pG5ChQl4FTI6RkZKv+u2rlaiy7GMtnutwHxPFCUgEIAW4qDvV+a6nytlY0r3HC4DRQloLDff3dxEP6i1jU1l/YuFPrf4tbDdfxDAV0DRIkqXGaHwaEbAXprTvSadl2h4eHS+22J5G6uCt0IihIQHII7SsX+p6e7ru6F11O5rj9Awke4YZwARWlR3Dc/0s3Fwf6f1HN93QogJHPdlxnCh9k9eiooSotBBB9SBXpKpd6X6v1OQ0srsitp9/BQ6r5EOy1EwBWgKC0Ce3vuL+Z7rx8ZKTUU4qchCzCRtuycT3Fd6CsEdLN0GICi+Iw4Z7jgPTSCI393ZHBwRkEdmi64qdSc002cNrEKbuSG8jJQFMtwwX+dCB9CKj9ULBb3QhN4+uZOJjuXxBLmFjZH61gh1rBhMKAoTcIFfoQL6i8coh+DYx7lOr5nsWxtVl1yyWznyhialaytn+GW+QXcblgKijIdRBKi512H8DVC57Vyvl8CNlhZmdvvunuKq0znY4yWE8JSQ7CIt6fxcWlUnwFKJHCX5ELag6Nh+fdIpGY09Fuo0DvF4mFfo5O0WuM1DdlsNjkSy8ZimHMMZo3jZHib4eZOxiBk2JpkEB13axBTBE6alSdN8l3eIlCK+DiSbCEFxPtIKT7XBUpdcAEtsczKLOMSF9QSF9QSy5S3xFt+ExMW+XzRvQ6Qt1QE97Mp8PECF+iCMbx1aBCdWLFiKG8qTr4cr+Qhn5d1qVtmTbr/BwAA//99YnyXAAAABklEQVQDANf9iXwDDxTYAAAAAElFTkSuQmCC" alt=""><div><h1>AgentFlow 프로젝트와 봇</h1><small>이슈와 PR은 조회 시점의 기록입니다. 봇과 작업 제어는 예시이며 각 화면은 독립적으로 동작합니다.</small></div></div><button class="pill" id="reset">처음으로</button></div><main class="grid" id="grid"></main></div><script>
 const art="<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\" fill=\"none\">\n  <path fill=\"currentColor\" fill-rule=\"evenodd\" d=\"M50 5l36 20.5v49L50 95 14 74.5v-49zM38.5 34a8.5 8.5 0 0 1 8.5 8.5v4.5a8.5 8.5 0 0 1-17 0v-4.5a8.5 8.5 0 0 1 8.5-8.5zM61.75 28a7.75 7.75 0 0 1 7.75 7.75v4a7.75 7.75 0 0 1-15.5 0v-4a7.75 7.75 0 0 1 7.75-7.75z\"/>\n</svg>"
@@ -124,6 +139,22 @@ const titles=['로그인 오류 확인','알림 중복 수정','주간 작업 �
 const sessions=projectNames.flatMap((project,p)=>Array.from({length:40},(_,n)=>({project,p,id:40*p+n,name:n<3?titles[n]:titles[n%10]+' '+(40-n),date:n?' '+n+'일 전':'오늘'})))
 const buffers=new Map(),params=new URLSearchParams(location.search)
 const mobileFlow=params.get('flow')
+let releaseAlerts=true
+const appRelease=updatePreview(params.get('p')==='Android'?'Android':'iOS',mobileFlow,()=>releaseAlerts,()=>navigator.onLine)
+const showReleaseGuide=appRelease.bind(el,()=>{close();go('updates')},(title,content)=>sheet(title,content+action('close','확인')),()=>handle('back'))
+let authStep=mobileFlow==='starter'?'':'login'
+const samples=['주요 폴더와 처음 읽을 파일을 알려 줘','최근 변경에서 주의할 부분을 짚어 줘']
+const locked=()=>page==='session'&&chat===0&&!!authStep
+function mobileAuth(){
+ const login=authStep==='login'
+ return `<div class="user">로그인 화면에서 세션이 풀리는 원인을 확인해 줘.</div><div class="answer"><b>${login?'Claude 로그인이 만료됐어요':'다시 로그인했어요'}</b>${login?'다시 로그인하면 이전 요청을 이어갈 수 있어요.':'위 요청은 아직 보내지 않았어요.'}${connected?action(login?'reauth':'retryOne',login?'다시 로그인':'이 요청만 다시 시도'):''}</div>`
+}
+function mobileGuide(){
+ const test=project===4&&!buffer('s161').messages.length&&mobileFlow!=='starter'
+ const issue=!project&&authStep,session=sessions[sessions[recent].p===project?recent:project*40]
+ const notice=test?row('session-161','list',sessions[161].name,'재연결 테스트 실패 · 이전 대화 열기','amber'):issue?row('session-0',authStep==='login'?'lock':'check',sessions[0].name,authStep==='login'?'로그인 만료로 중단 · 이전 대화 열기':'로그인 완료 · 재시도 대기','amber'):row('session-'+session.id,'time',session.name,session.date+' · 이전 대화 열기')
+ return `<div class="space kicker"><h2>${issue||test?'이어서 확인할 일':'최근 대화'}</h2>${btn('history','전체 대화'+i('right',15),'link')}</div><div class="notice-top">${fill(notice)}</div><div class="space kicker"><h2>새 요청 예시</h2></div><div class="starter">${samples.map((text,n)=>btn('sample-'+n,tile(n?'list':'folder',n?'blue':'')+text)).join('')}</div><p class="starter-note">누르면 입력창에서 수정할 수 있어요.</p>`
+}
 const buffer=key=>{if(!buffers.has(key))buffers.set(key,{text:'',files:[],to:null,messages:[],retry:false,readOnly:true});return buffers.get(key)}
 let project=0,chat=0,botId=0,group=0,connected=true,scope=-1,term='',limit=40,recent=0
 let current=()=>page==='room'?'r'+group:page==='private'?'b'+botId:page==='session'?'s'+chat:'h'+project
@@ -148,16 +179,15 @@ const compose=(home=false)=>{
  const reply=page==='room',who=reply?(d.to===null?'답장할 봇 선택':people[d.to]+'만 답장'):projectNames[project]
  return `<div class="new">${home?`<div class="space context">${btn('change',i('folder',16)+who+i('down',14),'line purple')}${btn('mode',i('lock',14)+(readOnly?'읽기 전용':'승인 후 수정'),'line muted')}</div>`:reply?`<div class="space context">${btn('chooseReply',i('bots',17)+who+i('down',14),'line purple')}<small>${groups[group].ids.length}명에게 공개</small></div>`:''}
  <div class="files">${d.files.map((f,n)=>btn('remove-'+n,esc(f)+' ×','link')).join('')}</div>
- <form class="ask" data-compose>${btn('tools',i('plus',23),'icon','파일 및 도구')}<input aria-label="메시지" autocomplete="off" placeholder="${home?'무엇을 맡길까요?':'답장을 입력하세요'}" value="${esc(d.text).replaceAll('"','&quot;')}"><button class="icon send" aria-label="보내기" ${!d.text.trim()||!connected?'disabled':''}>${i('up')}</button></form></div>`
+ <form class="ask" data-compose>${btn('tools',i('plus',23),'icon','파일 및 도구')}<textarea rows="1" aria-label="메시지" autocomplete="off" placeholder="${home?'메시지를 입력하세요':'답장을 입력하세요'}">${esc(d.text)}</textarea><button class="icon send" aria-label="보내기" ${!d.text.trim()||!connected||locked()?'disabled':''}>${i('up')}</button></form></div>`
 }
 function mobileScreen(){
  const d=buffer(current())
+ if(page==='updates')return head('앱 업데이트',null,'<span style="width:44px"></span>')+'<div class="body">'+appRelease.card()+fill(row('releaseAlert','time','새 버전 알림','홈에서 새 버전을 알려 드려요.','',tag(releaseAlerts?'켬':'끔',releaseAlerts?'purple':'')))+'</div>'
  if(page==='home'){
-  const last=sessions[recent],set=sessions.slice(project*40,project*40+3)
   return head('홈',circle('go-projects','folder','프로젝트 목록'),circle('network','mac','기기 연결'))+
    `<div class="body dashboard"><div class="welcome"><h1>무엇을 맡길까요?</h1><p class="line">${i('mac',17)}Studio Mac · ${connected?'연결됨':'오프라인'}</p></div>`+
-   `<div class="space kicker"><h2>최근 작업</h2>${btn('history','전체 보기'+i('right',15),'link')}</div>`+
-   fill([last,...set.filter(s=>s.id!==recent)].slice(0,3).map((s,n)=>row('session-'+s.id,['time','run','doc'][n],s.name,s.project+' · '+(buffer('s'+s.id).text?'내 초안':n===0?'Studio Mac에서 이어하기':s.date),['','blue','dim'][n])).join(''))+
+   appRelease.notice()+mobileGuide()+
    (d.approval?section('확인 필요')+fill(row('request','shield','파일 변경 승인',projectNames[project]+' · 검토 대기','amber')):'')+
    `</div><div class="dock">${!connected?btn("reconnect","오프라인 · 다시 연결","link"):d.retry?btn("retry","연결 복구됨 · 다시 보내기","link"):""}${compose(true)}</div>`+nav()
  }
@@ -175,7 +205,7 @@ function mobileScreen(){
   const who=room?g.name:dm?people[botId]:o.name,desc=room?g.ids.map(n=>people[n]).join(' · '):dm?'개인 봇 · 예시':o.project+' · 읽기 전용'
   const msg=(n,text)=>`<div class="by line">${n!=null?faceIcon(n,26):i('folder',19)}<b>${n!=null?people[n]:o.project+' 담당 PM'}</b></div><div class="answer">${esc(text)}</div>`
   const sent=d.messages.map(m=>`<div class="user">${esc(m.text)}${m.files.length?'<br>'+m.files.map(esc).join(', '):''}</div>`+msg(m.from,'요청을 확인했어요. 시안에서만 보이는 예시 답변입니다.')).join('')
-  const start=dm?msg(botId,'무엇을 함께 확인할까요?'):room?`<div class="intro">${g.ids.length}명이 함께 보는 대화입니다. 답장할 봇은 아래에서 지정하세요.</div>`:msg(null,'Studio Mac에서 확인한 내용이에요. 마지막 요청과 결과를 여기서 이어서 볼 수 있어요.')
+  const start=locked()?mobileAuth():page==='session'&&chat===161&&mobileFlow!=='starter'?msg(null,'재연결 테스트에서 같은 알림이 두 번 도착했어요.')+(d.messages.length?'':action('explainTest','원인 분석 요청 작성','muted')):dm?msg(botId,'무엇을 함께 확인할까요?'):room?`<div class="intro">${g.ids.length}명이 함께 보는 대화입니다. 답장할 봇은 아래에서 지정하세요.</div>`:msg(null,'Studio Mac에서 확인한 내용이에요. 마지막 요청과 결과를 여기서 이어서 볼 수 있어요.')
   return head(`<span class="center">${esc(who)}<small>${desc}</small></span>`,null,circle('network','mac','기기 연결'))+`<div class="body convo">${start}${sent}</div><footer>${!connected?btn('reconnect','오프라인 · 초안 보관 중　다시 연결','link'):d.retry?btn('retry','연결 복구됨 · 다시 보내기','link'):''}${dm&&off&&botId===0?action('go-bot','일시 정지됨 · 봇 상세'):compose()}</footer>`
  }
 }
@@ -183,7 +213,7 @@ function mobileScreen(){
 
 function sendLocal(){
  const d=buffer(current())
- if(!d.text.trim()||!connected)return
+ if(!d.text.trim()||!connected||locked())return
  if(page==='home'&&d.approval)return go('request')
  if(page==='home'){d.approval=!d.readOnly;d.result='읽기 전용 요청';d.sent=d.text;d.sentFiles=d.files;d.text='';d.files=[];d.retry=false;return go('request')}
  if(page==='room'&&(d.to===null||!groups[group].ids.includes(d.to)||(d.to===0&&off)))return handle('chooseReply')
@@ -193,9 +223,21 @@ function sendLocal(){
 }
 function extra(id,k,n){
  const d=buffer(current())
+ if(k==='sample'||id==='explainTest'){
+  d.text+=(d.text?' ':'')+(id==='explainTest'?'재연결 전후의 알림 기록을 비교해서 중복 원인을 찾아 줘.':samples[n]);draw()
+  const input=el.querySelector('[data-compose] textarea')
+  input.focus();input.setSelectionRange(d.text.length,d.text.length);return
+ }
+ if(id==='reauth'&&locked()&&connected)return sheet('Claude 다시 로그인','<p>Studio Mac의 설정에서 설치된 프로바이더를 열고 다시 로그인하세요. 이 시안에서는 실제 계정을 연결하지 않습니다.</p>'+action('signInOk','로그인 성공 예시')+action('signInFailed','로그인 실패 예시','muted'))
+ if(id==='signInFailed')return sheet('로그인을 완료하지 못했어요','<p>요청과 초안을 보관하고 있어요.</p>'+action('reauth','다시 로그인'))
+ if(id==='signInOk'&&connected&&locked()){authStep='retry';return draw()}
+ if(id==='retryOne'&&connected&&locked()&&authStep==='retry'){
+  authStep='';d.messages.push({text:'로그인 화면에서 세션이 풀리는 원인을 확인해 줘.',files:[],from:null});return draw()
+ }
  if(k==='tab'&&['home','project','bot'].includes(id.slice(4))){term='';scope=-1;limit=40}
- if(id==='network')return sheet('Studio Mac',`<p>${connected?'연결됨':'오프라인'} · 시안에서 연결 상태를 바꿔 볼 수 있어요. 새로고침하면 초기화됩니다.</p>`+action(connected?'disconnect':'reconnect',connected?'연결 끊김 체험':'다시 연결'))
- if(id==='disconnect'||id==='reconnect'){connected=id==='reconnect';if(!connected&&d.text.trim())d.retry=true;return draw()}
+ if(id==='releaseAlert'){releaseAlerts=!releaseAlerts;draw();el.querySelector('[data-id=releaseAlert]').focus();return}
+ if(id==='network')return sheet('기기 · 업데이트',fill(row('go-updates','layers','앱 업데이트','이 휴대폰에 설치한 버전 확인'))+section('Studio Mac')+`<p>${connected?'연결됨':'오프라인'} · 시안에서 연결 상태를 바꿔 볼 수 있어요. 새로고침하면 초기화됩니다.</p>`+action(connected?'disconnect':'reconnect',connected?'연결 끊김 체험':'다시 연결'))
+ if(id==='disconnect'||id==='reconnect'){connected=id==='reconnect';if(!connected&&d.text.trim()&&!locked())d.retry=true;return draw()}
  if(id==='retry')return sendLocal()
  if(id==='history'){scope=-1;term='';limit=40;return go('sessions')}
  if(id==='go-projects'||id==='go-bots'){term='';scope=-1;limit=40}
@@ -208,7 +250,7 @@ function extra(id,k,n){
  if(k==='to'){
   if(n===0&&off)return sheet('일시 정지된 봇','<p>다른 봇을 직접 선택해 주세요.</p>'+action('chooseReply','다시 선택'))
   if(d.to!==null&&d.text.startsWith('@'+people[d.to]+' '))d.text=d.text.slice(people[d.to].length+2)
-  d.to=n;if(!d.text.startsWith('@'+people[n]+' '))d.text='@'+people[n]+' '+d.text;draw();el.querySelector('[data-compose] input').focus();return
+  d.to=n;if(!d.text.startsWith('@'+people[n]+' '))d.text='@'+people[n]+' '+d.text;draw();el.querySelector('[data-compose] textarea').focus();return
  }
  if(id==='tools')return sheet('요청 도구',`<p>파일은 이름만 표시하고 업로드하지 않아요.</p><input aria-label="파일 선택" type="file" multiple>`+(page==='room'?action('chooseReply','답장할 봇 선택'):''))
  if(k==='remove'){d.files.splice(n,1);return draw()}
@@ -234,23 +276,33 @@ function extra(id,k,n){
 }
 function setup(){
  if(mobileFlow&&initial===labels[0][2]){
-  const to=({home:'home',projects:'projects',bots:'bots',search:'sessions',session:'session',personal:'private',create:'bots',group:'room',reply:'room',addressed:'room',offline:'room',sent:'room',approval:'request',bot:'bot',pulls:'pulls',project:'project'})[mobileFlow]
+  const to=({notice:'home',test:'home',starter:'home',expired:'session',home:'home',projects:'projects',bots:'bots',search:'sessions',session:'session',personal:'private',create:'bots',group:'room',reply:'room',addressed:'room',offline:'room',sent:'room',approval:'request',bot:'bot',pulls:'pulls',project:'project'})[mobileFlow]
   if(to)page=to
+  if(appRelease.initial){history.push(['home',filter,'',0]);page='updates'}
+  if(mobileFlow==='test'){project=4;recent=160}
+  if(mobileFlow==='starter')recent=2
   if(mobileFlow==='search')term='회귀 점검 1'
   if(mobileFlow==='session')chat=79
   if(mobileFlow==='approval'){const d=buffer(current());d.approval=true;d.sent='로그인 화면 문구 수정'}
   if(['addressed','offline','sent'].includes(mobileFlow)){const d=buffer(current());d.to=1;d.files=['note.txt'];d.text='@PR 리뷰 재연결 테스트를 확인해 줘.';if(mobileFlow==='sent')sendLocal();if(mobileFlow==='offline'){connected=false;d.retry=true}}
  }
  draw()
+ if(initial===labels[0][2]&&mobileFlow==='install')showReleaseGuide()
  if(initial===labels[0][2]&&mobileFlow==='create')handle('create')
  if(initial===labels[0][2]&&mobileFlow==='reply')handle('chooseReply')
 }
 
 
+function fitMessage(field){
+ if(!field)return
+ field.style.height='auto'
+ field.style.height=Math.min(96,field.scrollHeight)+'px'
+}
 function draw(){
 const screen=mobileScreen()
 if(screen){
  el.innerHTML=screen;el.style.setProperty('--aqua',colors[color])
+ fitMessage(el.querySelector('[data-compose] textarea'))
  const log=el.querySelector('.convo')
  if(log)log.scrollTop=log.scrollHeight
  return
@@ -306,10 +358,11 @@ el.oninput=e=>{
 const a=e.target,d=buffer(current())
 if(a.hasAttribute('data-find')){term=a.value;limit=40;el.querySelector('[data-matches]').innerHTML=matches();return}
 if(a.closest('[data-compose]')){
+ fitMessage(a)
  if(page==='room'&&d.to!==null&&!a.value.startsWith('@'+people[d.to]+' ')){
  d.to=null;el.querySelector('[data-id=chooseReply]').innerHTML=i('bots',17)+'답장할 봇 선택'+i('down',14)
  }
- d.text=a.value;a.form.querySelector('.send').disabled=!a.value.trim()||!connected;return
+ d.text=a.value;a.form.querySelector('.send').disabled=!a.value.trim()||!connected||locked();return
 }
 if(a.type==='file'){d.files.push(...Array.from(a.files,f=>f.name));draw();return}
 if(a.closest('[data-group]')){a.form.querySelector('.action').disabled=!a.form.querySelector('input').value.trim()||a.form.querySelectorAll(':checked').length<2;return}
@@ -328,7 +381,9 @@ if(form.hasAttribute('data-group')){
 }
 if(off||!draft)return;log=draft;draft='';draw()}
 el.onclick=e=>{let t=e.target.closest('[data-id]');if(t)handle(t.dataset.id);else if(e.target.classList.contains('shade'))close()}
-el.onkeydown=e=>{if(e.key==='Escape'){if(el.querySelector('.shade'))close();else back()}}
+el.onkeydown=e=>{
+ if((e.metaKey||e.ctrlKey)&&e.key==='Enter'&&!e.isComposing&&e.keyCode!==229&&e.target.closest('[data-compose]')){e.preventDefault();return sendLocal()}
+ if(e.key==='Escape'){if(el.querySelector('.shade'))close();else back()}}
 setup()
 }
 if(new URLSearchParams(location.search).get('theme')==='light')document.documentElement.classList.add('light')
