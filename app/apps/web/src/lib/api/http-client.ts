@@ -15,6 +15,7 @@ import {
   DisconnectGithubResponse,
   DismissInboxResponse,
   ExecutionBackendsResponse,
+  ExecutionDecision,
   ForkSessionResponse,
   FsListResponse,
   GitCommitResponse,
@@ -225,6 +226,26 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     },
     // A 409 conflict is persisted by the server (`conflictId`) and listed by `listConflicts`.
     startSession: (input) => fetchStart(origin, input),
+    sessionPolicy: {
+      evaluate: (input) =>
+        post("/policy/evaluate", { ...input, surface: "session" }, (v) =>
+          ExecutionDecision.parse(v),
+        ),
+      candidates: () =>
+        get(
+          "/settings",
+          (v) =>
+            z
+              .object({
+                providers: z.object({
+                  allowlist: z.array(
+                    z.object({ provider: z.string(), model: z.string(), account: z.string() }),
+                  ),
+                }),
+              })
+              .parse(v).providers.allowlist,
+        ),
+    },
     async stopSession(id) {
       const response = await http.raw("POST", `/sessions/${enc(id)}/stop`);
       return response.status === 202 ? "pending" : undefined;

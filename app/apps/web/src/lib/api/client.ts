@@ -23,6 +23,7 @@ import type {
   DisconnectGithubResponse,
   DismissInboxResponse,
   ExecutionBackendsResponse,
+  ExecutionDecision,
   ForkSessionRequest,
   ForkSessionResponse,
   FsListResponse,
@@ -233,6 +234,15 @@ export interface CodeDenClient extends AfCompositionsApi {
   compactSession(sessionId: string): Promise<CompactSessionResponse>;
   respond(sessionId: string, requestId: string, response: RuntimeResponse): Promise<void>;
   startSession(input: StartSessionRequestInit): Promise<StartSessionResponse>;
+  sessionPolicy?: {
+    evaluate(
+      input: Pick<
+        StartSessionRequestInit,
+        "projectId" | "provider" | "model" | "accountId" | "autonomy" | "planMode"
+      >,
+    ): Promise<ExecutionDecision>;
+    candidates(): Promise<{ provider: string; model: string; account: string }[]>;
+  };
   stopSession(sessionId: string): Promise<"pending" | undefined>;
   /**
    * A new session that continues this one's conversation (the provider's fork) in a new
