@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, DEFAULT_ATTACH_PORT, HostMode, resolve_attach_port};
-use af_desk_server::server::{RunningServer, spawn_server, spawn_server_with_tailscale_bin};
+use af_desk_server::server::{
+    RunningServer, spawn_server, spawn_server_isolated, spawn_server_with_tailscale_bin,
+};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
 use http::{HeaderMap, StatusCode};
@@ -1406,6 +1408,543 @@ async fn ssh_attach_ws_revoked_mid_request_gets_401_before_capability_gate() {
     })
     .await;
     assert_eq!(status, 401, "{body}");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+async fn open_attach_sse(
+    attach_port: u16,
+    path: &str,
+    cookie_pair: &str,
+) -> (StatusCode, hyper::body::Incoming) {
+    let stream = TcpStream::connect(("127.0.0.1", attach_port))
+        .await
+        .expect("connect attach sse");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("attach sse handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header(HOST, FORWARD_HOST)
+        .header(ORIGIN, FORWARD_ORIGIN)
+        .header(COOKIE, cookie_pair)
+        .body(Full::new(bytes::Bytes::new()))
+        .expect("attach sse req");
+    let resp = sender.send_request(req).await.expect("send attach sse");
+    (resp.status(), resp.into_body())
+}
+
+async fn read_attach_sse_until(body: &mut hyper::body::Incoming, needle: &str) -> String {
+    let mut buf = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = body.frame().await {
+            let chunk = frame.expect("sse frame").into_data().expect("sse data");
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            if buf.contains(needle) {
+                return;
+            }
+        }
+        panic!("attach SSE closed before {needle:?}: {buf}");
+    })
+    .await
+    .expect("attach SSE timeout");
+    buf
+}
+
+async fn assert_attach_sse_closed_without_data(body: &mut hyper::body::Incoming) {
+    let mut trailing = String::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame) = body.frame().await {
+            match frame {
+                Ok(frame) => {
+                    if let Ok(data) = frame.into_data() {
+                        trailing.push_str(&String::from_utf8_lossy(&data));
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    })
+    .await
+    .expect("revoked attach SSE still open");
+    assert!(
+        trailing.is_empty(),
+        "revoked attach SSE delivered trailing data: {trailing:?}"
+    );
+}
+
+#[tokio::test]
+async fn ssh_attach_revocation_terminates_live_sse_and_blocks_ws_ticket() {
+    let root = temp_dir("attach-sse-revoke");
+    let home = root.join("home");
+    let bin = root.join("bin");
+    fs::create_dir_all(&home).expect("mkdir home");
+    fs::create_dir_all(&bin).expect("mkdir bin");
+    let srv = spawn_server_isolated(
+        make_config(
+            &root.join("data"),
+            &root.join("lock"),
+            true,
+            HostMode::Normal,
+            "inst-attach-sse-revoke",
+            Some(0),
+            None,
+        ),
+        home,
+        bin,
+    )
+    .await
+    .expect("spawn server");
+    let main_port = srv.port();
+
+    let created_bot = send_req(
+        main_port,
+        "POST",
+        "/api/bots",
+        &[("authorization", &format!("Bearer {TEST_TOKEN}"))],
+        Some(&json!({
+            "botId": "bot-attach-c49",
+            "slug": "bot-attach-c49",
+            "displayName": "Attach Revoke Bot",
+            "kind": "specialist",
+            "role": "upstream_radar",
+            "provider": "claude"
+        })),
+    )
+    .await;
+    assert_eq!(
+        created_bot.status,
+        StatusCode::CREATED,
+        "{}",
+        created_bot.text
+    );
+
+    let (attach_port, _code_a, ex_a, cookie_a) =
+        issue_and_exchange_attach(&srv, FORWARD_HOST, FORWARD_ORIGIN).await;
+    let (_attach_port_b, _code_b, _ex_b, cookie_b) =
+        issue_and_exchange_attach(&srv, FORWARD_HOST, FORWARD_ORIGIN).await;
+
+    let headers_a = [
+        ("host", FORWARD_HOST),
+        ("origin", FORWARD_ORIGIN),
+        ("cookie", cookie_a.as_str()),
+    ];
+    let headers_b = [
+        ("host", FORWARD_HOST),
+        ("origin", FORWARD_ORIGIN),
+        ("cookie", cookie_b.as_str()),
+    ];
+
+    let ticket_attempt = send_req(
+        attach_port,
+        "POST",
+        "/api/auth/ws-ticket",
+        &headers_a,
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(
+        ticket_attempt.status,
+        StatusCode::FORBIDDEN,
+        "attach must not mint local ws tickets: {}",
+        ticket_attempt.text
+    );
+
+    let connect_attach_ws = |cookie: &str| {
+        let mut req = format!("ws://127.0.0.1:{attach_port}/ws")
+            .into_client_request()
+            .expect("ws req");
+        req.headers_mut()
+            .insert(HOST, FORWARD_HOST.parse().expect("host"));
+        req.headers_mut()
+            .insert(ORIGIN, FORWARD_ORIGIN.parse().expect("origin"));
+        req.headers_mut()
+            .insert(COOKIE, cookie.parse().expect("cookie"));
+        async move {
+            let (mut ws, _) = tokio_tungstenite::connect_async(req)
+                .await
+                .expect("connect attach ws");
+            let hello = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .expect("hello timeout")
+                .expect("hello frame")
+                .expect("hello ok");
+            let parsed: Value =
+                serde_json::from_str(&hello.into_text().expect("text")).expect("json");
+            assert_eq!(parsed["type"], "hello");
+            ws
+        }
+    };
+
+    let mut ws_a = connect_attach_ws(&cookie_a).await;
+    let mut ws_b = connect_attach_ws(&cookie_b).await;
+
+    let (st, mut sse_a_agui) = open_attach_sse(
+        attach_port,
+        "/api/ag-ui/bots/bot-attach-c49/stream",
+        &cookie_a,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    read_attach_sse_until(&mut sse_a_agui, "bot.created").await;
+
+    let (st, mut sse_a_comp) = open_attach_sse(
+        attach_port,
+        "/api/bots/bot-attach-c49/computer/stream",
+        &cookie_a,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    read_attach_sse_until(&mut sse_a_comp, "id: g:").await;
+
+    let (st, mut sse_b_agui) = open_attach_sse(
+        attach_port,
+        "/api/ag-ui/bots/bot-attach-c49/stream",
+        &cookie_b,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    read_attach_sse_until(&mut sse_b_agui, "bot.created").await;
+
+    let revoke_a = send_req(
+        main_port,
+        "DELETE",
+        &format!("/api/network/devices/{}", ex_a.session_id),
+        &[("authorization", &format!("Bearer {TEST_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(revoke_a.status, StatusCode::OK, "{}", revoke_a.text);
+    assert_eq!(revoke_a.json["revoked"], true);
+
+    let patched = send_req(
+        main_port,
+        "PATCH",
+        "/api/bots/bot-attach-c49",
+        &[("authorization", &format!("Bearer {TEST_TOKEN}"))],
+        Some(&json!({ "displayName": "After Attach Revoke" })),
+    )
+    .await;
+    assert_eq!(patched.status, StatusCode::OK, "{}", patched.text);
+
+    assert_attach_sse_closed_without_data(&mut sse_a_agui).await;
+    assert_attach_sse_closed_without_data(&mut sse_a_comp).await;
+    let ws_a_closed = tokio::time::timeout(Duration::from_secs(2), ws_a.next())
+        .await
+        .expect("revoked attach WS still open");
+    assert!(
+        matches!(ws_a_closed, None | Some(Ok(Message::Close(_)) | Err(_))),
+        "revoked attach WS received data: {ws_a_closed:?}"
+    );
+
+    let b_sse = read_attach_sse_until(&mut sse_b_agui, "bot.updated").await;
+    assert!(b_sse.contains("bot-attach-c49"));
+    ws_b.send(Message::Text(
+        json!({ "type": "ping", "id": "b-alive" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("ping b");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let msg = ws_b.next().await.expect("b ws open").expect("b frame");
+            let parsed: Value =
+                serde_json::from_str(&msg.into_text().expect("text")).expect("json");
+            if parsed["type"] == "pong" && parsed["id"] == "b-alive" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("device B pong");
+
+    let (st_a_retry, _) = open_attach_sse(
+        attach_port,
+        "/api/ag-ui/bots/bot-attach-c49/stream",
+        &cookie_a,
+    )
+    .await;
+    assert_eq!(st_a_retry, StatusCode::UNAUTHORIZED);
+    let snap_a = send_req(attach_port, "GET", "/api/snapshot", &headers_a, None).await;
+    assert_eq!(snap_a.status, StatusCode::UNAUTHORIZED);
+
+    let sign_out_b = send_req(
+        attach_port,
+        "POST",
+        "/api/auth/sign-out",
+        &headers_b,
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(sign_out_b.status, StatusCode::OK);
+    assert_attach_sse_closed_without_data(&mut sse_b_agui).await;
+    let ws_b_closed = tokio::time::timeout(Duration::from_secs(2), ws_b.next())
+        .await
+        .expect("signed-out attach WS still open");
+    assert!(
+        matches!(ws_b_closed, None | Some(Ok(Message::Close(_)) | Err(_))),
+        "signed-out attach WS received data: {ws_b_closed:?}"
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn ssh_attach_revocation_and_sign_out_terminate_active_workbench_browser_ws() {
+    let root = temp_dir("attach-browser-ws-revoke");
+    let home = root.join("home");
+    let bin = root.join("bin");
+    let repo = root.join("repo");
+    fs::create_dir_all(&home).expect("mkdir home");
+    fs::create_dir_all(&bin).expect("mkdir bin");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    let fake_browser = bin.join("fake-browser");
+    fs::write(&fake_browser, "#!/bin/sh\nexit 0\n").expect("write fake browser");
+    fs::set_permissions(&fake_browser, fs::Permissions::from_mode(0o755))
+        .expect("chmod fake browser");
+
+    let srv = spawn_server_isolated(
+        make_config(
+            &root.join("data"),
+            &root.join("lock"),
+            true,
+            HostMode::Normal,
+            "inst-attach-browser-ws-revoke",
+            Some(0),
+            None,
+        ),
+        home,
+        bin,
+    )
+    .await
+    .expect("spawn server");
+    srv.set_test_live_browser_bin(Some(fake_browser)).await;
+    let main_port = srv.port();
+    let owner_auth = format!("Bearer {TEST_TOKEN}");
+
+    let created_project = send_req(
+        main_port,
+        "POST",
+        "/api/projects",
+        &[("authorization", owner_auth.as_str())],
+        Some(&json!({
+            "name": "wb-revoke-proj",
+            "path": repo.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(
+        created_project.status,
+        StatusCode::CREATED,
+        "{}",
+        created_project.text
+    );
+    let project_id = created_project.json["project"]["id"]
+        .as_str()
+        .or_else(|| created_project.json["id"].as_str())
+        .expect("project id")
+        .to_string();
+
+    let created_session = send_req(
+        main_port,
+        "POST",
+        "/api/sessions",
+        &[("authorization", owner_auth.as_str())],
+        Some(&json!({
+            "projectId": project_id,
+            "title": "WB Browser Revoke Session"
+        })),
+    )
+    .await;
+    assert_eq!(
+        created_session.status,
+        StatusCode::CREATED,
+        "{}",
+        created_session.text
+    );
+    let session_id = created_session.json["session"]["id"]
+        .as_str()
+        .or_else(|| created_session.json["id"].as_str())
+        .expect("session id")
+        .to_string();
+
+    let (attach_port, _code_a, ex_a, cookie_a) =
+        issue_and_exchange_attach(&srv, FORWARD_HOST, FORWARD_ORIGIN).await;
+    let (_attach_port_b, _code_b, _ex_b, cookie_b) =
+        issue_and_exchange_attach(&srv, FORWARD_HOST, FORWARD_ORIGIN).await;
+    let headers_b = [
+        ("host", FORWARD_HOST),
+        ("origin", FORWARD_ORIGIN),
+        ("cookie", cookie_b.as_str()),
+    ];
+
+    let browser_ws_path = format!("/ws/browser?sessionId={session_id}");
+    let connect_attach_browser_ws = |cookie: &str| {
+        let mut req = format!("ws://127.0.0.1:{attach_port}{browser_ws_path}")
+            .into_client_request()
+            .expect("attach browser ws req");
+        req.headers_mut()
+            .insert(HOST, FORWARD_HOST.parse().expect("host"));
+        req.headers_mut()
+            .insert(ORIGIN, FORWARD_ORIGIN.parse().expect("origin"));
+        req.headers_mut()
+            .insert(COOKIE, cookie.parse().expect("cookie"));
+        async move {
+            let (mut ws, _) = tokio_tungstenite::connect_async(req)
+                .await
+                .expect("connect attach /ws/browser");
+            let state_frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .expect("initial browser state timeout")
+                .expect("initial browser state frame")
+                .expect("initial browser state ok");
+            let parsed: Value = serde_json::from_str(&state_frame.into_text().expect("state text"))
+                .expect("state json");
+            assert_eq!(parsed["type"], "state");
+            assert_eq!(parsed["open"], false);
+            ws
+        }
+    };
+
+    let mut owner_req = format!("ws://127.0.0.1:{main_port}{browser_ws_path}")
+        .into_client_request()
+        .expect("owner browser ws req");
+    owner_req
+        .headers_mut()
+        .insert(AUTHORIZATION, owner_auth.parse().expect("owner auth"));
+    let (mut ws_owner, _) = tokio_tungstenite::connect_async(owner_req)
+        .await
+        .expect("connect owner /ws/browser");
+    let owner_init = tokio::time::timeout(Duration::from_secs(5), ws_owner.next())
+        .await
+        .expect("owner browser state timeout")
+        .expect("owner browser state frame")
+        .expect("owner browser state ok");
+    let owner_parsed: Value =
+        serde_json::from_str(&owner_init.into_text().expect("owner text")).expect("owner json");
+    assert_eq!(owner_parsed["type"], "state");
+    assert_eq!(owner_parsed["open"], false);
+
+    let mut ws_a = connect_attach_browser_ws(&cookie_a).await;
+    let mut ws_b = connect_attach_browser_ws(&cookie_b).await;
+
+    let revoke_a = send_req(
+        main_port,
+        "DELETE",
+        &format!("/api/network/devices/{}", ex_a.session_id),
+        &[("authorization", owner_auth.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(revoke_a.status, StatusCode::OK, "{}", revoke_a.text);
+    assert_eq!(revoke_a.json["revoked"], true);
+
+    let ws_a_closed = tokio::time::timeout(Duration::from_secs(2), ws_a.next())
+        .await
+        .expect("revoked attach /ws/browser still open");
+    assert!(
+        matches!(ws_a_closed, None | Some(Ok(Message::Close(_)) | Err(_))),
+        "revoked attach /ws/browser received unexpected frame: {ws_a_closed:?}"
+    );
+
+    let mut retry_a_req = format!("ws://127.0.0.1:{attach_port}{browser_ws_path}")
+        .into_client_request()
+        .expect("retry browser ws req");
+    retry_a_req
+        .headers_mut()
+        .insert(HOST, FORWARD_HOST.parse().expect("host"));
+    retry_a_req
+        .headers_mut()
+        .insert(ORIGIN, FORWARD_ORIGIN.parse().expect("origin"));
+    retry_a_req
+        .headers_mut()
+        .insert(COOKIE, cookie_a.parse().expect("cookie"));
+    let retry_a = tokio_tungstenite::connect_async(retry_a_req).await;
+    assert!(
+        retry_a.is_err(),
+        "revoked attach cookie must be rejected on new /ws/browser upgrade"
+    );
+
+    ws_b.send(Message::Ping(b"browser-b-alive".to_vec().into()))
+        .await
+        .expect("ping browser ws b");
+    let pong_b = tokio::time::timeout(Duration::from_secs(5), ws_b.next())
+        .await
+        .expect("pong b timeout")
+        .expect("pong b open")
+        .expect("pong b ok");
+    assert_eq!(pong_b, Message::Pong(b"browser-b-alive".to_vec().into()));
+
+    ws_owner
+        .send(Message::Ping(b"browser-owner-alive".to_vec().into()))
+        .await
+        .expect("ping owner browser ws");
+    let pong_owner = tokio::time::timeout(Duration::from_secs(5), ws_owner.next())
+        .await
+        .expect("pong owner timeout")
+        .expect("pong owner open")
+        .expect("pong owner ok");
+    assert_eq!(
+        pong_owner,
+        Message::Pong(b"browser-owner-alive".to_vec().into())
+    );
+
+    let sign_out_b = send_req(
+        attach_port,
+        "POST",
+        "/api/auth/sign-out",
+        &headers_b,
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(sign_out_b.status, StatusCode::OK, "{}", sign_out_b.text);
+
+    let ws_b_closed = tokio::time::timeout(Duration::from_secs(2), ws_b.next())
+        .await
+        .expect("signed-out attach /ws/browser still open");
+    assert!(
+        matches!(ws_b_closed, None | Some(Ok(Message::Close(_)) | Err(_))),
+        "signed-out attach /ws/browser received unexpected frame: {ws_b_closed:?}"
+    );
+
+    let mut retry_b_req = format!("ws://127.0.0.1:{attach_port}{browser_ws_path}")
+        .into_client_request()
+        .expect("retry browser ws b req");
+    retry_b_req
+        .headers_mut()
+        .insert(HOST, FORWARD_HOST.parse().expect("host"));
+    retry_b_req
+        .headers_mut()
+        .insert(ORIGIN, FORWARD_ORIGIN.parse().expect("origin"));
+    retry_b_req
+        .headers_mut()
+        .insert(COOKIE, cookie_b.parse().expect("cookie"));
+    let retry_b = tokio_tungstenite::connect_async(retry_b_req).await;
+    assert!(
+        retry_b.is_err(),
+        "signed-out attach cookie must be rejected on new /ws/browser upgrade"
+    );
+
+    ws_owner
+        .send(Message::Ping(b"browser-owner-final".to_vec().into()))
+        .await
+        .expect("ping owner browser ws after sign-out");
+    let pong_owner_final = tokio::time::timeout(Duration::from_secs(5), ws_owner.next())
+        .await
+        .expect("pong owner final timeout")
+        .expect("pong owner final open")
+        .expect("pong owner final ok");
+    assert_eq!(
+        pong_owner_final,
+        Message::Pong(b"browser-owner-final".to_vec().into())
+    );
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
