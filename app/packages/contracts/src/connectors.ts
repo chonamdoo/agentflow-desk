@@ -29,6 +29,7 @@ export type MessengerAdapterMode = z.infer<typeof MessengerAdapterModeSchema>;
 
 export const MessengerAdapterStatusSchema = z.object({
   provider: MessengerProviderSchema,
+  connectorId: z.string().min(1).nullable(),
   configured: z.boolean(),
   enabled: z.boolean(),
   mode: MessengerAdapterModeSchema,

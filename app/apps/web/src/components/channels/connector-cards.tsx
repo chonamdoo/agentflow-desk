@@ -18,8 +18,12 @@ export interface ConnectorCardsProps {
   readonly onConfigure: (
     provider: MessengerProvider,
     config: Record<string, unknown>,
+    connectorId: string | null,
   ) => Promise<void>;
-  readonly onDisconnect: (provider: MessengerProvider) => Promise<void>;
+  readonly onDisconnect: (
+    provider: MessengerProvider,
+    connectorId: string | null,
+  ) => Promise<void>;
   readonly onTestDelivery: (
     provider: MessengerProvider,
     input: { channelId: string; text?: string; dryRun: boolean },
@@ -132,7 +136,7 @@ export function ConnectorCards({
     setDraft(emptyDraft(provider));
   };
 
-  const handleSave = async (provider: MessengerProvider) => {
+  const handleSave = async (provider: MessengerProvider, connectorId: string | null) => {
     if (provider === "whatsapp") {
       if (!draft.accessToken.trim() || !draft.phoneNumberId.trim() || !draft.appSecret.trim()) {
         setCardError(
@@ -149,7 +153,7 @@ export function ConnectorCards({
     setCardError(null);
     setBusyProvider(provider);
     try {
-      await onConfigure(provider, buildConfigPayload(provider, draft));
+      await onConfigure(provider, buildConfigPayload(provider, draft), connectorId);
       setDraft(emptyDraft());
       setEditingProvider(null);
     } catch (error) {
@@ -159,11 +163,11 @@ export function ConnectorCards({
     }
   };
 
-  const handleDisconnect = async (provider: MessengerProvider) => {
+  const handleDisconnect = async (provider: MessengerProvider, connectorId: string | null) => {
     setCardError(null);
     setBusyProvider(provider);
     try {
-      await onDisconnect(provider);
+      await onDisconnect(provider, connectorId);
       if (editingProvider === provider) setEditingProvider(null);
       if (testingProvider === provider) setTestingProvider(null);
     } catch (error) {
@@ -284,7 +288,9 @@ export function ConnectorCards({
                       size="sm"
                       variant="ghost"
                       data-testid={`connector-disconnect-btn-${connector.provider}`}
-                      onClick={() => void handleDisconnect(connector.provider)}
+                      onClick={() =>
+                        void handleDisconnect(connector.provider, connector.connectorId)
+                      }
                       disabled={isBusy}
                     >
                       <Unplug className="size-3.5 text-fg3" />
@@ -660,7 +666,7 @@ export function ConnectorCards({
                       type="button"
                       size="sm"
                       data-testid={`connector-save-btn-${connector.provider}`}
-                      onClick={() => void handleSave(connector.provider)}
+                      onClick={() => void handleSave(connector.provider, connector.connectorId)}
                       disabled={isBusy}
                     >
                       Save Credentials

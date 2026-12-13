@@ -13,7 +13,7 @@ use hyper::Response;
 use serde_json::{Map, Value, json};
 
 use crate::auth::IngressMode;
-use crate::routes_batch1::{db_error_response, run_db};
+use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::channels_ops;
 use crate::routes_batch3::connectors_runtime::{
@@ -91,6 +91,7 @@ fn build_messenger_adapter_status(
     let Some(rec) = rec else {
         return json!({
             "provider": provider,
+            "connectorId": Value::Null,
             "configured": false,
             "enabled": false,
             "mode": default_messenger_mode(provider),
@@ -117,6 +118,7 @@ fn build_messenger_adapter_status(
     let mode = normalize_messenger_mode(provider, &rec.transport_mode);
     if let Some(obj) = status.as_object_mut() {
         obj.insert("provider".to_string(), Value::String(provider.to_string()));
+        obj.insert("connectorId".to_string(), Value::String(rec.id.clone()));
         obj.insert("configured".to_string(), Value::Bool(configured));
         obj.insert("enabled".to_string(), Value::Bool(enabled));
         obj.insert("mode".to_string(), Value::String(mode.to_string()));
@@ -148,15 +150,11 @@ fn build_channel_connectors_list(
         .collect()
 }
 
-fn collect_matching_messenger_ids(list: &[ConnectorRuntimeRecord], provider: &str) -> Vec<String> {
-    let mut ids: Vec<String> = list
-        .iter()
-        .filter(|rec| rec.id == provider || rec.kind.eq_ignore_ascii_case(provider))
-        .map(|rec| rec.id.clone())
-        .collect();
-    ids.sort();
-    ids.dedup();
-    ids
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RequestedConnectorTarget {
+    Unspecified,
+    ExplicitNull,
+    ExplicitId(String),
 }
 
 fn validate_path_matching_field(
@@ -175,10 +173,222 @@ fn validate_path_matching_field(
     }
 }
 
+fn validate_connector_id_str(
+    field: &str,
+    raw: &str,
+) -> Result<String, (StatusCode, &'static str, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !is_valid_connector_id(trimmed) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_connector_id",
+            format!("{field} must contain only ASCII letters, digits, '.', '_', or '-'"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn extract_put_requested_target(
+    obj: &mut Map<String, Value>,
+    provider: &str,
+    raw_query: Option<&str>,
+) -> Result<RequestedConnectorTarget, (StatusCode, &'static str, String)> {
+    let query_cid = match parse_query_map(raw_query).get("connectorId") {
+        None => None,
+        Some(raw) => Some(validate_connector_id_str("connectorId", raw)?),
+    };
+    let body_cid = match obj.remove("connectorId") {
+        None => RequestedConnectorTarget::Unspecified,
+        Some(Value::Null) => RequestedConnectorTarget::ExplicitNull,
+        Some(Value::String(s)) => {
+            RequestedConnectorTarget::ExplicitId(validate_connector_id_str("connectorId", &s)?)
+        }
+        Some(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_connector_id",
+                "connectorId must be a string or null".to_string(),
+            ));
+        }
+    };
+    let body_id = match obj.get("id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(validate_connector_id_str("id", s)?),
+        Some(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_connector_id",
+                "id must be a string".to_string(),
+            ));
+        }
+    };
+    let mut merged = match (body_cid, body_id) {
+        (RequestedConnectorTarget::ExplicitId(c), Some(i)) if c != i => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "connector_provider_mismatch",
+                "id must match connectorId".to_string(),
+            ));
+        }
+        (RequestedConnectorTarget::ExplicitNull, Some(_)) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "connector_provider_mismatch",
+                "id conflicts with null connectorId".to_string(),
+            ));
+        }
+        (RequestedConnectorTarget::ExplicitId(c), _) => RequestedConnectorTarget::ExplicitId(c),
+        (RequestedConnectorTarget::ExplicitNull, None) => RequestedConnectorTarget::ExplicitNull,
+        (RequestedConnectorTarget::Unspecified, Some(i)) => RequestedConnectorTarget::ExplicitId(i),
+        (RequestedConnectorTarget::Unspecified, None) => RequestedConnectorTarget::Unspecified,
+    };
+    if let Some(q) = query_cid {
+        match &merged {
+            RequestedConnectorTarget::ExplicitId(c) if *c != q => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "connector_provider_mismatch",
+                    "connectorId query must match request body".to_string(),
+                ));
+            }
+            RequestedConnectorTarget::ExplicitNull => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "connector_provider_mismatch",
+                    "connectorId query conflicts with null body connectorId".to_string(),
+                ));
+            }
+            _ => {
+                merged = RequestedConnectorTarget::ExplicitId(q);
+            }
+        }
+    }
+    if let RequestedConnectorTarget::ExplicitId(ref cid) = merged
+        && MESSENGER_PROVIDERS.contains(&cid.as_str())
+        && cid != provider
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "connector_provider_mismatch",
+            format!("connectorId '{cid}' cannot target path provider '{provider}'"),
+        ));
+    }
+    Ok(merged)
+}
+
+fn extract_delete_requested_target(
+    raw_query: Option<&str>,
+    provider: &str,
+) -> Result<Option<String>, (StatusCode, &'static str, String)> {
+    let q = parse_query_map(raw_query);
+    let Some(raw) = q.get("connectorId") else {
+        return Ok(None);
+    };
+    let cid = validate_connector_id_str("connectorId", raw)?;
+    if MESSENGER_PROVIDERS.contains(&cid.as_str()) && cid != provider {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "connector_provider_mismatch",
+            format!("connectorId '{cid}' cannot target path provider '{provider}'"),
+        ));
+    }
+    Ok(Some(cid))
+}
+
+fn resolve_messenger_put_target(
+    list: &[ConnectorRuntimeRecord],
+    vault: &ServerVault,
+    provider: &str,
+    requested: &RequestedConnectorTarget,
+) -> Result<String, (StatusCode, &'static str, String)> {
+    let selected = select_messenger_record(list, vault, provider);
+    let selected_id = selected.map(|rec| rec.id.as_str());
+    match requested {
+        RequestedConnectorTarget::Unspecified => Ok(selected_id.unwrap_or(provider).to_string()),
+        RequestedConnectorTarget::ExplicitNull => {
+            if let Some(current) = selected_id {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "connector_target_mismatch",
+                    format!(
+                        "Provider '{provider}' already has selected connector '{current}'; refresh before configuring"
+                    ),
+                ));
+            }
+            Ok(provider.to_string())
+        }
+        RequestedConnectorTarget::ExplicitId(req_id) => {
+            if let Some(existing) = list.iter().find(|rec| rec.id == *req_id)
+                && !existing.kind.eq_ignore_ascii_case(provider)
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "connector_provider_mismatch",
+                    format!(
+                        "connectorId '{req_id}' belongs to provider '{}', not '{provider}'",
+                        existing.kind
+                    ),
+                ));
+            }
+            if selected_id == Some(req_id.as_str()) {
+                return Ok(req_id.clone());
+            }
+            if selected_id.is_none() && req_id == provider {
+                return Ok(req_id.clone());
+            }
+            Err((
+                StatusCode::CONFLICT,
+                "connector_target_mismatch",
+                format!(
+                    "Requested connectorId '{req_id}' does not match currently selected '{provider}' connector"
+                ),
+            ))
+        }
+    }
+}
+
+fn resolve_messenger_delete_target(
+    list: &[ConnectorRuntimeRecord],
+    vault: &ServerVault,
+    provider: &str,
+    requested_id: Option<&str>,
+) -> Result<Option<String>, (StatusCode, &'static str, String)> {
+    let selected = select_messenger_record(list, vault, provider);
+    let selected_id = selected.map(|rec| rec.id.as_str());
+    match requested_id {
+        None => Ok(selected_id.map(str::to_string)),
+        Some(req_id) => {
+            if let Some(existing) = list.iter().find(|rec| rec.id == req_id)
+                && !existing.kind.eq_ignore_ascii_case(provider)
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "connector_provider_mismatch",
+                    format!(
+                        "connectorId '{req_id}' belongs to provider '{}', not '{provider}'",
+                        existing.kind
+                    ),
+                ));
+            }
+            if selected_id == Some(req_id) {
+                return Ok(Some(req_id.to_string()));
+            }
+            Err((
+                StatusCode::CONFLICT,
+                "connector_target_mismatch",
+                format!(
+                    "Requested connectorId '{req_id}' does not match currently selected '{provider}' connector"
+                ),
+            ))
+        }
+    }
+}
+
 fn normalize_channel_connector_upsert_body(
     provider: &str,
     body: &mut Value,
-) -> Result<(), (StatusCode, &'static str, String)> {
+    raw_query: Option<&str>,
+) -> Result<RequestedConnectorTarget, (StatusCode, &'static str, String)> {
     let Some(obj) = body.as_object_mut() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -186,13 +396,27 @@ fn normalize_channel_connector_upsert_body(
             "Request body must be a JSON object".to_string(),
         ));
     };
-    validate_path_matching_field(obj, "id", provider)?;
     validate_path_matching_field(obj, "kind", provider)?;
-    obj.insert("id".to_string(), Value::String(provider.to_string()));
+    let requested = extract_put_requested_target(obj, provider, raw_query)?;
     obj.insert("kind".to_string(), Value::String(provider.to_string()));
     if !MESSENGER_PROVIDERS.contains(&provider) {
-        return Ok(());
+        if let RequestedConnectorTarget::ExplicitId(ref cid) = requested
+            && cid != provider
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "connector_provider_mismatch",
+                format!("id must match path provider '{provider}'"),
+            ));
+        }
+        obj.insert("id".to_string(), Value::String(provider.to_string()));
+        return Ok(requested);
     }
+    let tentative_id = match &requested {
+        RequestedConnectorTarget::ExplicitId(cid) => cid.clone(),
+        _ => provider.to_string(),
+    };
+    obj.insert("id".to_string(), Value::String(tentative_id));
     let missing_transport_mode = match obj.get("transportMode") {
         None | Some(Value::Null) => true,
         Some(Value::String(s)) => s.trim().is_empty(),
@@ -247,7 +471,7 @@ fn normalize_channel_connector_upsert_body(
             Value::String("disconnected".to_string()),
         );
     }
-    Ok(())
+    Ok(requested)
 }
 
 fn generate_confirmation_code() -> Result<String, &'static str> {
@@ -687,58 +911,70 @@ async fn handle_channels(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            if let Err((st, code, msg)) =
-                normalize_channel_connector_upsert_body(&provider, &mut body)
-            {
-                return Some(ctx.err(st, code, &msg));
-            }
+            let requested_target = match normalize_channel_connector_upsert_body(
+                &provider,
+                &mut body,
+                ctx.raw_query,
+            ) {
+                Ok(target) => target,
+                Err((st, code, msg)) => return Some(ctx.err(st, code, &msg)),
+            };
             let channel_provider = MESSENGER_PROVIDERS
                 .contains(&provider.as_str())
                 .then_some(provider.as_str());
-            let has_secrets = body.get("secrets").is_some_and(|v| !v.is_null());
             let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &provider);
             let _conn_guard = conn_lock.lock().await;
             if let Err(resp) = require_connector_gate_open(ctx).await {
                 return Some(resp);
             }
-            let resp =
-                upsert_connector_with_vault(body, StatusCode::OK, channel_provider, ctx).await;
-            if channel_provider.is_some() && resp.status().is_success() && has_secrets {
+            if let Some(prov) = channel_provider {
                 let vault = resolve_vault(ctx);
                 let list = match run_db(ctx.db, |db| db.list_connectors_rich()).await {
                     Ok(list) => list,
                     Err(err) => return Some(db_error_response(err, &b1)),
                 };
-                let stale_ids: Vec<String> = collect_matching_messenger_ids(&list, &provider)
-                    .into_iter()
-                    .filter(|cid| cid != &provider)
-                    .collect();
-                if !stale_ids.is_empty() {
-                    let extra_locks: Vec<_> = stale_ids
-                        .iter()
-                        .map(|cid| ctx.state.card_commit_lock("connector_lifecycle", cid))
-                        .collect();
-                    let mut extra_guards = Vec::with_capacity(extra_locks.len());
-                    for lock in &extra_locks {
-                        extra_guards.push(lock.lock().await);
-                    }
-                    for stale_id in stale_ids {
-                        let sid = stale_id.clone();
-                        let prov_hint = provider.clone();
-                        match run_db(ctx.db, move |db| {
-                            db.delete_connector_atomic(&sid, Some(&prov_hint))
-                        })
-                        .await
-                        {
-                            Ok(true) => delete_connector_secrets(&vault, &stale_id),
-                            Ok(false) => {}
+                let target_id =
+                    match resolve_messenger_put_target(&list, &vault, prov, &requested_target) {
+                        Ok(id) => id,
+                        Err((st, code, msg)) => return Some(ctx.err(st, code, &msg)),
+                    };
+                let extra_lock = (target_id != provider).then(|| {
+                    ctx.state
+                        .card_commit_lock("connector_lifecycle", &target_id)
+                });
+                let _extra_guard = match &extra_lock {
+                    Some(lock) => {
+                        let guard = lock.lock().await;
+                        if let Err(resp) = require_connector_gate_open(ctx).await {
+                            return Some(resp);
+                        }
+                        let list2 = match run_db(ctx.db, |db| db.list_connectors_rich()).await {
+                            Ok(list) => list,
                             Err(err) => return Some(db_error_response(err, &b1)),
+                        };
+                        match resolve_messenger_put_target(&list2, &vault, prov, &requested_target)
+                        {
+                            Ok(rechecked) if rechecked == target_id => Some(guard),
+                            Ok(_) => {
+                                return Some(ctx.err(
+                                    StatusCode::CONFLICT,
+                                    "connector_target_mismatch",
+                                    "Selected connector changed concurrently; refresh and retry",
+                                ));
+                            }
+                            Err((st, code, msg)) => return Some(ctx.err(st, code, &msg)),
                         }
                     }
-                    drop(extra_guards);
+                    None => None,
+                };
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("id".to_string(), Value::String(target_id));
                 }
+                return Some(
+                    upsert_connector_with_vault(body, StatusCode::OK, Some(prov), ctx).await,
+                );
             }
-            return Some(resp);
+            return Some(upsert_connector_with_vault(body, StatusCode::OK, None, ctx).await);
         }
         if action.is_none() && *method == Method::DELETE {
             if let Err((st, code, msg)) = require_local_pairing_ingress(
@@ -751,54 +987,93 @@ async fn handle_channels(
             if let Err(resp) = require_connector_gate_open(ctx).await {
                 return Some(resp);
             }
+            let is_messenger = MESSENGER_PROVIDERS.contains(&provider.as_str());
+            let requested_id = if is_messenger {
+                match extract_delete_requested_target(ctx.raw_query, &provider) {
+                    Ok(cid) => cid,
+                    Err((st, code, msg)) => return Some(ctx.err(st, code, &msg)),
+                }
+            } else {
+                None
+            };
             let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &provider);
             let _conn_guard = conn_lock.lock().await;
             if let Err(resp) = require_connector_gate_open(ctx).await {
                 return Some(resp);
             }
             let vault = resolve_vault(ctx);
-            if MESSENGER_PROVIDERS.contains(&provider.as_str()) {
+            if is_messenger {
                 let list = match run_db(ctx.db, |db| db.list_connectors_rich()).await {
                     Ok(list) => list,
                     Err(err) => return Some(db_error_response(err, &b1)),
                 };
-                let target_ids = collect_matching_messenger_ids(&list, &provider);
-                let extra_ids: Vec<&str> = target_ids
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|cid| *cid != provider.as_str())
-                    .collect();
-                let extra_locks: Vec<_> = extra_ids
-                    .iter()
-                    .map(|cid| ctx.state.card_commit_lock("connector_lifecycle", cid))
-                    .collect();
-                let mut extra_guards = Vec::with_capacity(extra_locks.len());
-                for lock in &extra_locks {
-                    extra_guards.push(lock.lock().await);
-                }
-                if !extra_locks.is_empty()
-                    && let Err(resp) = require_connector_gate_open(ctx).await
-                {
-                    return Some(resp);
-                }
-                let mut any_deleted = false;
-                for cid in target_ids {
-                    let cid_del = cid.clone();
-                    let prov_hint = provider.clone();
-                    match run_db(ctx.db, move |db| {
-                        db.delete_connector_atomic(&cid_del, Some(&prov_hint))
-                    })
-                    .await
-                    {
-                        Ok(true) => {
-                            delete_connector_secrets(&vault, &cid);
-                            any_deleted = true;
+                let target_id = match resolve_messenger_delete_target(
+                    &list,
+                    &vault,
+                    &provider,
+                    requested_id.as_deref(),
+                ) {
+                    Ok(id) => id,
+                    Err((st, code, msg)) => return Some(ctx.err(st, code, &msg)),
+                };
+                let Some(target_id) = target_id else {
+                    let adapter = build_messenger_adapter_status(&provider, None, &vault);
+                    return Some(json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "ok": false, "connector": adapter }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                };
+                let extra_lock = (target_id != provider).then(|| {
+                    ctx.state
+                        .card_commit_lock("connector_lifecycle", &target_id)
+                });
+                let _extra_guard = match &extra_lock {
+                    Some(lock) => {
+                        let guard = lock.lock().await;
+                        if let Err(resp) = require_connector_gate_open(ctx).await {
+                            return Some(resp);
                         }
-                        Ok(false) => {}
-                        Err(err) => return Some(db_error_response(err, &b1)),
+                        let list2 = match run_db(ctx.db, |db| db.list_connectors_rich()).await {
+                            Ok(list) => list,
+                            Err(err) => return Some(db_error_response(err, &b1)),
+                        };
+                        match resolve_messenger_delete_target(
+                            &list2,
+                            &vault,
+                            &provider,
+                            requested_id.as_deref(),
+                        ) {
+                            Ok(Some(rechecked)) if rechecked == target_id => Some(guard),
+                            Ok(_) => {
+                                return Some(ctx.err(
+                                    StatusCode::CONFLICT,
+                                    "connector_target_mismatch",
+                                    "Selected connector changed concurrently; refresh and retry",
+                                ));
+                            }
+                            Err((st, code, msg)) => return Some(ctx.err(st, code, &msg)),
+                        }
                     }
-                }
-                drop(extra_guards);
+                    None => None,
+                };
+                let cid_del = target_id.clone();
+                let prov_hint = provider.clone();
+                let deleted = match run_db(ctx.db, move |db| {
+                    db.delete_connector_atomic(&cid_del, Some(&prov_hint))
+                })
+                .await
+                {
+                    Ok(deleted) => {
+                        if deleted {
+                            delete_connector_secrets(&vault, &target_id);
+                        }
+                        deleted
+                    }
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
+                drop(_extra_guard);
                 let remaining = match run_db(ctx.db, |db| db.list_connectors_rich()).await {
                     Ok(list) => list,
                     Err(err) => return Some(db_error_response(err, &b1)),
@@ -807,7 +1082,7 @@ async fn handle_channels(
                 let adapter = build_messenger_adapter_status(&provider, rec, &vault);
                 return Some(json_response_opts(
                     StatusCode::OK,
-                    &json!({ "ok": any_deleted, "connector": adapter }),
+                    &json!({ "ok": deleted, "connector": adapter }),
                     ctx.csp_host,
                     ctx.skip_csp,
                 ));
@@ -1304,6 +1579,7 @@ mod tests {
         ];
         for (item, (provider, mode)) in adapters.iter().zip(expected) {
             assert_eq!(item["provider"], provider);
+            assert!(item["connectorId"].is_null());
             assert_eq!(item["configured"], false);
             assert_eq!(item["enabled"], false);
             assert_eq!(item["hasCredentials"], false);
@@ -1330,7 +1606,10 @@ mod tests {
             "mode": "polling",
             "webhookSecretToken": "whsec_tg_synthetic"
         });
-        assert!(normalize_channel_connector_upsert_body("telegram", &mut flat).is_ok());
+        assert_eq!(
+            normalize_channel_connector_upsert_body("telegram", &mut flat, None),
+            Ok(RequestedConnectorTarget::Unspecified)
+        );
         assert_eq!(flat["id"], "telegram");
         assert_eq!(flat["kind"], "telegram");
         assert_eq!(flat["transportMode"], "polling");
@@ -1347,48 +1626,169 @@ mod tests {
             "transportMode": "webhook",
             "secrets": { "botToken": "xoxb-structured" }
         });
-        assert!(normalize_channel_connector_upsert_body("slack", &mut structured).is_ok());
+        assert_eq!(
+            normalize_channel_connector_upsert_body("slack", &mut structured, None),
+            Ok(RequestedConnectorTarget::Unspecified)
+        );
         assert_eq!(structured["id"], "slack");
         assert_eq!(structured["kind"], "slack");
         assert_eq!(structured["transportMode"], "webhook");
         assert_eq!(structured["state"], "disconnected");
         assert_eq!(structured["secrets"]["botToken"], "xoxb-structured");
 
+        let mut scoped_custom = json!({
+            "connectorId": "slack-team-ops",
+            "botToken": "xoxb-scoped"
+        });
+        assert_eq!(
+            normalize_channel_connector_upsert_body("slack", &mut scoped_custom, None),
+            Ok(RequestedConnectorTarget::ExplicitId(
+                "slack-team-ops".to_string()
+            ))
+        );
+        assert!(scoped_custom.get("connectorId").is_none());
+        assert_eq!(scoped_custom["id"], "slack-team-ops");
+        assert_eq!(scoped_custom["kind"], "slack");
+
         let mut pause_only = json!({ "label": "Slack Paused", "state": "paused" });
-        assert!(normalize_channel_connector_upsert_body("slack", &mut pause_only).is_ok());
+        assert_eq!(
+            normalize_channel_connector_upsert_body("slack", &mut pause_only, None),
+            Ok(RequestedConnectorTarget::Unspecified)
+        );
         assert!(pause_only.get("secrets").is_none());
         assert_eq!(pause_only["state"], "paused");
 
         let mut wrong_kind = json!({ "kind": "gmail", "botToken": "123:tok" });
-        let (st, code, _) = normalize_channel_connector_upsert_body("telegram", &mut wrong_kind)
-            .expect_err("mismatched kind must be rejected");
+        let (st, code, _) =
+            normalize_channel_connector_upsert_body("telegram", &mut wrong_kind, None)
+                .expect_err("mismatched kind must be rejected");
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert_eq!(code, "connector_provider_mismatch");
 
         let mut wrong_id = json!({ "id": "slack", "kind": "slack" });
-        let (st, code, _) = normalize_channel_connector_upsert_body("telegram", &mut wrong_id)
-            .expect_err("mismatched id must be rejected");
+        let (st, code, _) =
+            normalize_channel_connector_upsert_body("telegram", &mut wrong_id, None)
+                .expect_err("mismatched id must be rejected");
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(code, "connector_provider_mismatch");
+
+        let mut wrong_id_no_kind = json!({ "id": "slack", "botToken": "123:tok" });
+        let (st, code, _) =
+            normalize_channel_connector_upsert_body("telegram", &mut wrong_id_no_kind, None)
+                .expect_err("cross-provider messenger id must be rejected");
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert_eq!(code, "connector_provider_mismatch");
 
         let mut blank_flat = json!({ "botToken": "   ", "mode": "polling" });
-        let (st, code, _) = normalize_channel_connector_upsert_body("telegram", &mut blank_flat)
-            .expect_err("blank flat secret must be rejected");
+        let (st, code, _) =
+            normalize_channel_connector_upsert_body("telegram", &mut blank_flat, None)
+                .expect_err("blank flat secret must be rejected");
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert_eq!(code, "empty_secrets");
 
         let mut non_string_flat = json!({ "botToken": 42 });
         let (st, code, _) =
-            normalize_channel_connector_upsert_body("telegram", &mut non_string_flat)
+            normalize_channel_connector_upsert_body("telegram", &mut non_string_flat, None)
                 .expect_err("non-string flat secret must be rejected");
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert_eq!(code, "empty_secrets");
 
         let mut non_object_body = json!(["not", "an", "object"]);
         let (st, code, _) =
-            normalize_channel_connector_upsert_body("telegram", &mut non_object_body)
+            normalize_channel_connector_upsert_body("telegram", &mut non_object_body, None)
                 .expect_err("non-object body must be rejected");
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert_eq!(code, "invalid_body");
+    }
+
+    #[test]
+    fn resolve_messenger_targets_scope_to_single_selected_connector_and_reject_stale_ids() {
+        let vault = ServerVault::new_for_runtime(None);
+        let mk = |id: &str, kind: &str| ConnectorRuntimeRecord {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            label: id.to_string(),
+            transport_mode: "webhook".to_string(),
+            state: "disconnected".to_string(),
+            vault_ref: None,
+            config_nonsecret: json!({}),
+            cursor: json!({}),
+            allowlist: json!({}),
+            bound_bot_count: 0,
+            last_inbound_at: None,
+            last_outbound_at: None,
+            last_error: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        let list = vec![
+            mk("slack-a", "slack"),
+            mk("slack-b", "slack"),
+            mk("gmail-ops", "gmail"),
+        ];
+
+        assert_eq!(
+            resolve_messenger_put_target(
+                &list,
+                &vault,
+                "slack",
+                &RequestedConnectorTarget::ExplicitId("slack-a".to_string()),
+            ),
+            Ok("slack-a".to_string())
+        );
+        let (st, code, _) = resolve_messenger_put_target(
+            &list,
+            &vault,
+            "slack",
+            &RequestedConnectorTarget::ExplicitId("slack-b".to_string()),
+        )
+        .expect_err("non-selected sibling must return 409");
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(code, "connector_target_mismatch");
+
+        let (st, code, _) = resolve_messenger_put_target(
+            &list,
+            &vault,
+            "slack",
+            &RequestedConnectorTarget::ExplicitNull,
+        )
+        .expect_err("explicit null when configured must return 409");
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(code, "connector_target_mismatch");
+
+        let (st, code, _) = resolve_messenger_put_target(
+            &list,
+            &vault,
+            "slack",
+            &RequestedConnectorTarget::ExplicitId("gmail-ops".to_string()),
+        )
+        .expect_err("cross-provider connectorId must return 400");
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(code, "connector_provider_mismatch");
+
+        assert_eq!(
+            resolve_messenger_delete_target(&list, &vault, "slack", Some("slack-a")),
+            Ok(Some("slack-a".to_string()))
+        );
+        let (st, code, _) =
+            resolve_messenger_delete_target(&list, &vault, "slack", Some("slack-b"))
+                .expect_err("stale sibling delete must return 409");
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(code, "connector_target_mismatch");
+
+        let (st, code, _) =
+            resolve_messenger_delete_target(&list, &vault, "slack", Some("gmail-ops"))
+                .expect_err("cross-provider delete must return 400");
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(code, "connector_provider_mismatch");
+
+        assert_eq!(
+            resolve_messenger_delete_target(&[], &vault, "slack", None),
+            Ok(None)
+        );
+        let (st, code, _) = resolve_messenger_delete_target(&[], &vault, "slack", Some("slack-a"))
+            .expect_err("stale delete when unconfigured must return 409");
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(code, "connector_target_mismatch");
     }
 }

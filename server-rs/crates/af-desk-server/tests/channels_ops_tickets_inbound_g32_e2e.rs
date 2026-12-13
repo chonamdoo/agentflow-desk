@@ -4164,6 +4164,7 @@ async fn channels_connectors_messenger_adapter_contract_e2e() {
     ];
     for (entry, (provider, mode)) in initial_list.iter().zip(expected_defaults) {
         assert_eq!(entry["provider"], provider, "{entry}");
+        assert!(entry["connectorId"].is_null(), "{entry}");
         assert_eq!(entry["configured"], false, "{entry}");
         assert_eq!(entry["enabled"], false, "{entry}");
         assert_eq!(entry["hasCredentials"], false, "{entry}");
@@ -4339,6 +4340,7 @@ async fn channels_connectors_messenger_adapter_contract_e2e() {
     assert_eq!(with_unified_list.len(), 4, "{with_unified}");
     assert_eq!(with_unified_list[1]["provider"], "slack");
     assert_eq!(with_unified_list[1]["id"], "slack-team-ops");
+    assert_eq!(with_unified_list[1]["connectorId"], "slack-team-ops");
     assert_eq!(with_unified_list[1]["configured"], true);
     assert_eq!(with_unified_list[1]["enabled"], true);
     assert_eq!(with_unified_list[1]["mode"], "webhook");
@@ -4373,11 +4375,30 @@ async fn channels_connectors_messenger_adapter_contract_e2e() {
     assert_eq!(st, StatusCode::OK, "{team_wh_ok}");
     assert_eq!(team_wh_ok["connectorId"], "slack-team-ops");
 
-    let (st, _, del_slack_custom) =
-        req_json(p, "DELETE", "/api/channels/connectors/slack", None).await;
+    let (st, _, stale_del_custom) = req_json(
+        p,
+        "DELETE",
+        "/api/channels/connectors/slack?connectorId=slack-wrong",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_del_custom}");
+    assert_eq!(
+        stale_del_custom["error"]["code"],
+        "connector_target_mismatch"
+    );
+
+    let (st, _, del_slack_custom) = req_json(
+        p,
+        "DELETE",
+        "/api/channels/connectors/slack?connectorId=slack-team-ops",
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{del_slack_custom}");
     assert_eq!(del_slack_custom["ok"], true);
     assert_eq!(del_slack_custom["connector"]["provider"], "slack");
+    assert!(del_slack_custom["connector"]["connectorId"].is_null());
     assert_eq!(del_slack_custom["connector"]["configured"], false);
     assert_eq!(del_slack_custom["connector"]["enabled"], false);
     assert_eq!(del_slack_custom["connector"]["hasCredentials"], false);
@@ -4385,6 +4406,7 @@ async fn channels_connectors_messenger_adapter_contract_e2e() {
     let (st, _, after_del_slack) = req_json(p, "GET", "/api/channels/connectors", None).await;
     assert_eq!(st, StatusCode::OK, "{after_del_slack}");
     assert_eq!(after_del_slack["connectors"][1]["provider"], "slack");
+    assert!(after_del_slack["connectors"][1]["connectorId"].is_null());
     assert_eq!(after_del_slack["connectors"][1]["configured"], false);
     assert_eq!(after_del_slack["connectors"][1]["hasCredentials"], false);
 
@@ -4411,7 +4433,28 @@ async fn channels_connectors_messenger_adapter_contract_e2e() {
     assert_eq!(st, StatusCode::FORBIDDEN, "{team_wh_denied}");
     assert_eq!(team_wh_denied["error"]["code"], "webhook_not_configured");
 
-    let slack_old_secret = "whsec-slack-primary-old-001";
+    let (st, _, sibling_bot) = req_json(
+        p,
+        "POST",
+        "/api/bots",
+        Some(json!({
+            "name": "Sibling Guard Bot",
+            "domain": "inbox",
+            "role": "ops",
+            "provider": "claude",
+            "model": "sonnet",
+            "systemPrompt": "Guard sibling bindings",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sibling_bot}");
+    let sibling_bot_id = sibling_bot["bot"]["botId"]
+        .as_str()
+        .or_else(|| sibling_bot["botId"].as_str())
+        .expect("sibling_bot_id")
+        .to_string();
+
+    let slack_primary_secret = "whsec-slack-primary-old-001";
     let (st, _, slack_primary) = req_json(
         p,
         "POST",
@@ -4423,7 +4466,7 @@ async fn channels_connectors_messenger_adapter_contract_e2e() {
             "transportMode": "webhook",
             "secrets": {
                 "botToken": "xoxb-primary-old",
-                "webhookSecret": slack_old_secret,
+                "webhookSecret": slack_primary_secret,
             },
             "persistenceMode": "memory_only",
         })),
@@ -4431,12 +4474,173 @@ async fn channels_connectors_messenger_adapter_contract_e2e() {
     .await;
     assert_eq!(st, StatusCode::CREATED, "{slack_primary}");
 
+    let slack_sibling_secret = "whsec-slack-sibling-keep-003";
+    let (st, _, slack_sibling) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-sibling",
+            "kind": "slack",
+            "label": "Slack Sibling",
+            "transportMode": "webhook",
+            "secrets": {
+                "botToken": "xoxb-sibling-keep",
+                "webhookSecret": slack_sibling_secret,
+            },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{slack_sibling}");
+
+    for cid in ["slack-primary", "slack-sibling"] {
+        let (st, _, bind) = req_json(
+            p,
+            "PUT",
+            &format!("/api/connectors/bots/{sibling_bot_id}/bindings/{cid}"),
+            Some(json!({
+                "mode": "send_with_approval",
+                "allowedChannels": ["C_SIBLING"],
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{bind}");
+    }
+
+    let (st, _, req_primary_appr) = req_json(
+        p,
+        "POST",
+        "/api/connectors/slack-primary/send-request",
+        Some(json!({
+            "botId": sibling_bot_id,
+            "runId": "run-primary-guard",
+            "preview": {
+                "connectorId": "slack-primary",
+                "kind": "slack",
+                "accountLabel": "Slack Primary",
+                "recipientsOrTarget": ["C_SIBLING"],
+                "bodyPreview": "Primary pending approval",
+            },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{req_primary_appr}");
+    let primary_appr_id = req_primary_appr["approvalId"]
+        .as_str()
+        .expect("primary_appr_id")
+        .to_string();
+
+    let (st, _, req_sibling_appr) = req_json(
+        p,
+        "POST",
+        "/api/connectors/slack-sibling/send-request",
+        Some(json!({
+            "botId": sibling_bot_id,
+            "runId": "run-sibling-guard",
+            "preview": {
+                "connectorId": "slack-sibling",
+                "kind": "slack",
+                "accountLabel": "Slack Sibling",
+                "recipientsOrTarget": ["C_SIBLING"],
+                "bodyPreview": "Sibling pending approval",
+            },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{req_sibling_appr}");
+    let sibling_appr_id = req_sibling_appr["approvalId"]
+        .as_str()
+        .expect("sibling_appr_id")
+        .to_string();
+
+    let (st, _, two_slack_view) = req_json(p, "GET", "/api/channels/connectors", None).await;
+    assert_eq!(st, StatusCode::OK, "{two_slack_view}");
+    let selected_slack_id = two_slack_view["connectors"][1]["connectorId"]
+        .as_str()
+        .expect("selected slack connectorId")
+        .to_string();
+    assert!(
+        selected_slack_id == "slack-primary" || selected_slack_id == "slack-sibling",
+        "{two_slack_view}"
+    );
+    let kept_sibling_id = if selected_slack_id == "slack-primary" {
+        "slack-sibling"
+    } else {
+        "slack-primary"
+    };
+    let (selected_old_secret, kept_sibling_secret, selected_appr_id, kept_appr_id) =
+        if selected_slack_id == "slack-primary" {
+            (
+                slack_primary_secret,
+                slack_sibling_secret,
+                primary_appr_id.as_str(),
+                sibling_appr_id.as_str(),
+            )
+        } else {
+            (
+                slack_sibling_secret,
+                slack_primary_secret,
+                sibling_appr_id.as_str(),
+                primary_appr_id.as_str(),
+            )
+        };
+
+    let (st, _, stale_put_sibling) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/slack",
+        Some(json!({
+            "connectorId": kept_sibling_id,
+            "botToken": "xoxb-wrong-target",
+            "mode": "webhook",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_put_sibling}");
+    assert_eq!(
+        stale_put_sibling["error"]["code"],
+        "connector_target_mismatch"
+    );
+
+    let (st, _, stale_put_null) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/slack",
+        Some(json!({
+            "connectorId": Value::Null,
+            "botToken": "xoxb-null-target",
+            "mode": "webhook",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_put_null}");
+    assert_eq!(stale_put_null["error"]["code"], "connector_target_mismatch");
+
+    let (st, _, cross_put_gmail) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/slack",
+        Some(json!({
+            "connectorId": "gmail-ops",
+            "botToken": "xoxb-cross-provider",
+            "mode": "webhook",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{cross_put_gmail}");
+    assert_eq!(
+        cross_put_gmail["error"]["code"],
+        "connector_provider_mismatch"
+    );
+
     let slack_new_secret = "whsec-slack-reconfigured-002";
     let (st, _, slack_reconf) = req_json(
         p,
         "PUT",
         "/api/channels/connectors/slack",
         Some(json!({
+            "connectorId": selected_slack_id,
             "botToken": "xoxb-reconfigured-new",
             "mode": "webhook",
             "signingSecret": slack_new_secret,
@@ -4445,7 +4649,8 @@ async fn channels_connectors_messenger_adapter_contract_e2e() {
     .await;
     assert_eq!(st, StatusCode::OK, "{slack_reconf}");
     assert_eq!(slack_reconf["connector"]["provider"], "slack");
-    assert_eq!(slack_reconf["connector"]["id"], "slack");
+    assert_eq!(slack_reconf["connector"]["id"], selected_slack_id);
+    assert_eq!(slack_reconf["connector"]["connectorId"], selected_slack_id);
     assert_eq!(slack_reconf["connector"]["configured"], true);
     assert_eq!(slack_reconf["connector"]["enabled"], true);
 
@@ -4453,7 +4658,7 @@ async fn channels_connectors_messenger_adapter_contract_e2e() {
     let old_sig = format!(
         "sha256={}",
         hmac_sha256_lower_hex(
-            slack_old_secret.as_bytes(),
+            selected_old_secret.as_bytes(),
             format!("{wh_now_s}.{}", String::from_utf8_lossy(&reconf_body)).as_bytes(),
         )
     );
@@ -4461,6 +4666,13 @@ async fn channels_connectors_messenger_adapter_contract_e2e() {
         "sha256={}",
         hmac_sha256_lower_hex(
             slack_new_secret.as_bytes(),
+            format!("{wh_now_s}.{}", String::from_utf8_lossy(&reconf_body)).as_bytes(),
+        )
+    );
+    let sibling_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            kept_sibling_secret.as_bytes(),
             format!("{wh_now_s}.{}", String::from_utf8_lossy(&reconf_body)).as_bytes(),
         )
     );
@@ -4487,11 +4699,219 @@ async fn channels_connectors_messenger_adapter_contract_e2e() {
             ("x-agentflow-timestamp", &wh_now_s),
             ("x-agentflow-signature", &new_sig),
         ],
-        Some(reconf_body),
+        Some(reconf_body.clone()),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{new_sig_resp}");
-    assert_eq!(new_sig_resp["connectorId"], "slack");
+    assert_eq!(new_sig_resp["connectorId"], selected_slack_id);
+
+    let sibling_body_after_put = br#"{"event":"ping","id":"slack-sibling-after-put"}"#.to_vec();
+    let sibling_sig_after_put = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            kept_sibling_secret.as_bytes(),
+            format!(
+                "{wh_now_s}.{}",
+                String::from_utf8_lossy(&sibling_body_after_put)
+            )
+            .as_bytes(),
+        )
+    );
+    let (st, _, sib_wh_after_put) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &sibling_sig_after_put),
+        ],
+        Some(sibling_body_after_put),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sib_wh_after_put}");
+    assert_eq!(sib_wh_after_put["connectorId"], kept_sibling_id);
+
+    let (st, _, stale_del_sibling) = req_json(
+        p,
+        "DELETE",
+        &format!("/api/channels/connectors/slack?connectorId={kept_sibling_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_del_sibling}");
+    assert_eq!(
+        stale_del_sibling["error"]["code"],
+        "connector_target_mismatch"
+    );
+
+    let (st, _, del_selected_slack) = req_json(
+        p,
+        "DELETE",
+        &format!("/api/channels/connectors/slack?connectorId={selected_slack_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_selected_slack}");
+    assert_eq!(del_selected_slack["ok"], true);
+    assert_eq!(del_selected_slack["connector"]["provider"], "slack");
+    assert_eq!(
+        del_selected_slack["connector"]["connectorId"],
+        kept_sibling_id
+    );
+    assert_eq!(del_selected_slack["connector"]["configured"], true);
+    assert_eq!(del_selected_slack["connector"]["hasCredentials"], true);
+
+    let (st, _, stale_del_again) = req_json(
+        p,
+        "DELETE",
+        &format!("/api/channels/connectors/slack?connectorId={selected_slack_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_del_again}");
+    assert_eq!(
+        stale_del_again["error"]["code"],
+        "connector_target_mismatch"
+    );
+
+    let after_del_selected_body = br#"{"event":"ping","id":"slack-after-del-selected"}"#.to_vec();
+    let deleted_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            slack_new_secret.as_bytes(),
+            format!(
+                "{wh_now_s}.{}",
+                String::from_utf8_lossy(&after_del_selected_body)
+            )
+            .as_bytes(),
+        )
+    );
+    let kept_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            kept_sibling_secret.as_bytes(),
+            format!(
+                "{wh_now_s}.{}",
+                String::from_utf8_lossy(&after_del_selected_body)
+            )
+            .as_bytes(),
+        )
+    );
+    let (st, _, del_wh_denied) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &deleted_sig),
+        ],
+        Some(after_del_selected_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{del_wh_denied}");
+
+    let (st, _, kept_wh_ok) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &kept_sig),
+        ],
+        Some(after_del_selected_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{kept_wh_ok}");
+    assert_eq!(kept_wh_ok["connectorId"], kept_sibling_id);
+
+    let (st, _, unified_after_del) = req_json(p, "GET", "/api/connectors", None).await;
+    assert_eq!(st, StatusCode::OK, "{unified_after_del}");
+    let kept_row = unified_after_del["connectors"]
+        .as_array()
+        .expect("unified connectors")
+        .iter()
+        .find(|c| c["id"] == kept_sibling_id)
+        .expect("sibling connector must remain after deleting selected connector");
+    assert_eq!(kept_row["hasCredentials"], true);
+    assert_eq!(kept_row["boundBotCount"], 1);
+    assert!(
+        unified_after_del["connectors"]
+            .as_array()
+            .expect("unified connectors")
+            .iter()
+            .all(|c| c["id"] != selected_slack_id),
+        "{unified_after_del}"
+    );
+
+    let db_check = h.db();
+    let (selected_appr_status, kept_appr_status, kept_binding_count): (String, String, i64) =
+        db_check
+            .with_conn(|conn| {
+                let s1: String = conn.query_row(
+                    "SELECT status FROM outbound_send_approvals WHERE approval_id = ?1",
+                    [selected_appr_id],
+                    |r| r.get(0),
+                )?;
+                let s2: String = conn.query_row(
+                    "SELECT status FROM outbound_send_approvals WHERE approval_id = ?1",
+                    [kept_appr_id],
+                    |r| r.get(0),
+                )?;
+                let b_cnt: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM bot_channel_bindings WHERE connector_id = ?1",
+                    [kept_sibling_id],
+                    |r| r.get(0),
+                )?;
+                Ok((s1, s2, b_cnt))
+            })
+            .expect("query sibling invariants");
+    assert_eq!(selected_appr_status, "void");
+    assert_eq!(kept_appr_status, "pending");
+    assert_eq!(kept_binding_count, 1);
+
+    let (st, _, del_kept_slack) = req_json(
+        p,
+        "DELETE",
+        &format!("/api/channels/connectors/slack?connectorId={kept_sibling_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_kept_slack}");
+    assert_eq!(del_kept_slack["ok"], true);
+    assert!(del_kept_slack["connector"]["connectorId"].is_null());
+    assert_eq!(del_kept_slack["connector"]["configured"], false);
+    assert_eq!(del_kept_slack["connector"]["hasCredentials"], false);
+
+    let (st, _, stale_del_empty) = req_json(
+        p,
+        "DELETE",
+        &format!("/api/channels/connectors/slack?connectorId={kept_sibling_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_del_empty}");
+    assert_eq!(
+        stale_del_empty["error"]["code"],
+        "connector_target_mismatch"
+    );
+
+    let (st, _, sibling_wh_gone) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &sibling_sig),
+        ],
+        Some(reconf_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{sibling_wh_gone}");
+    assert_eq!(sibling_wh_gone["error"]["code"], "webhook_not_configured");
 
     let (st, _, ro_pair) = req_json(
         p,

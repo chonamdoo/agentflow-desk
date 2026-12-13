@@ -182,17 +182,26 @@ export function fetchChannelConnectors(signal?: AbortSignal) {
 export function configureChannelConnector(
   provider: MessengerProvider,
   config: Record<string, unknown>,
+  connectorId?: string | null,
 ) {
+  const payload = connectorId === undefined ? config : { ...config, connectorId };
   return requestJson<{ connector: MessengerAdapterStatus }>(`/connectors/${provider}`, {
     method: "PUT",
-    body: JSON.stringify(config),
+    body: JSON.stringify(payload),
   });
 }
 
-export function removeChannelConnector(provider: MessengerProvider) {
-  return requestJson<{ ok: true; connector: MessengerAdapterStatus }>(`/connectors/${provider}`, {
-    method: "DELETE",
-  });
+export function removeChannelConnector(provider: MessengerProvider, connectorId?: string | null) {
+  const query =
+    typeof connectorId === "string" && connectorId.trim().length > 0
+      ? `?connectorId=${encodeURIComponent(connectorId.trim())}`
+      : "";
+  return requestJson<{ ok: boolean; connector: MessengerAdapterStatus }>(
+    `/connectors/${provider}${query}`,
+    {
+      method: "DELETE",
+    },
+  );
 }
 
 export function testChannelConnector(

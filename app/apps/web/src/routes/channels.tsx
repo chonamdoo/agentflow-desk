@@ -200,12 +200,12 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
           <div className="flex flex-col gap-6">
             <ConnectorCards
               connectors={connectors}
-              onConfigure={async (provider, config) => {
-                await configureChannelConnector(provider, config);
+              onConfigure={async (provider, config, connectorId) => {
+                await configureChannelConnector(provider, config, connectorId);
                 await reloadAll();
               }}
-              onDisconnect={async (provider) => {
-                await removeChannelConnector(provider);
+              onDisconnect={async (provider, connectorId) => {
+                await removeChannelConnector(provider, connectorId);
                 await reloadAll();
               }}
               onTestDelivery={async (provider, input) => {
