@@ -28,6 +28,7 @@ use crate::schema::{GitRepoFixture, StageSkillFixture};
 use crate::ws_db::CheckError;
 
 pub const SANDBOX_TOKEN: &str = "journey-l1-sandbox-token-0123456789abcdef";
+pub const UNSHIP_TRIGGER: &str = "Remove class_b_off AFDESK_B_OFF/AFDESK_QA_MCP_OFF forwarding in sandbox.rs once all Class B toggles are retired from af-desk-server.";
 pub const CLOSED_LOOPBACK_PROXY_URL: &str = "http://127.0.0.1:1";
 pub const FORBIDDEN_ENV_PREFIXES: &str =
     "ANTHROPIC_ OPENAI_ GEMINI_ GOOGLE_ CLAUDE_ CODEX_ AGY_ CURSOR_";
@@ -86,6 +87,7 @@ pub struct SandboxLaunchConfig {
     pub stage_skills: Vec<StageSkillFixture>,
     pub extra_parent_env: Vec<(String, String)>,
     pub audit_child_env: bool,
+    pub class_b_off: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -482,7 +484,11 @@ async fn spawn_server_process(
 ) -> Result<(Child, u16, String), String> {
     let tok_file = root.join("install-token");
     let stderr_path = root.join("server.stderr");
-    let env = build_sanitized_server_env(std::env::vars(), &cfg.extra_parent_env, root);
+    let mut env = build_sanitized_server_env(std::env::vars(), &cfg.extra_parent_env, root);
+    if cfg.class_b_off {
+        env.insert("AFDESK_B_OFF".to_owned(), "1".to_owned());
+        env.insert("AFDESK_QA_MCP_OFF".to_owned(), "1".to_owned());
+    }
     let mut cmd = Command::new(&cfg.paths.server_bin);
     let base_flags = "--host 127.0.0.1 --port 0 --version 0.2.0-journey-l1";
     cmd.env_clear()

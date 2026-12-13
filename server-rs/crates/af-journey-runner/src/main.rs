@@ -17,6 +17,10 @@ use af_journey_runner::schema::{
     JourneySpec, parse_and_validate_journey, validate_schema_document,
 };
 use af_journey_runner::self_test::run_class_a_self_tests;
+use af_journey_runner::state_model::{
+    BuildIdentity, GeneratorConfig, GuardControl, ModelProvider, RunOutcome, StateModelRunReport,
+    execute_and_shrink_real_server, parse_surface, replay_counterexample_against_real_server,
+};
 use serde_json::json;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -28,11 +32,21 @@ struct CliOpts {
     mig: Option<PathBuf>,
     strict_ui: bool,
     cache_dir: Option<PathBuf>,
+    expected_commit: Option<String>,
     serve_l2: bool,
     exit_stdin: bool,
     expect_fail: bool,
     cold_runs: usize,
     warm_requests: usize,
+    seed: u64,
+    surface: String,
+    provider: String,
+    length: usize,
+    commit_sha: String,
+    build_id: String,
+    class_b_off: bool,
+    artifact_dir: Option<PathBuf>,
+    replay: Option<PathBuf>,
 }
 
 fn flag_val<'a>(args: &'a [String], i: &mut usize, name: &str) -> Result<&'a str, String> {
@@ -45,11 +59,26 @@ fn flag_val<'a>(args: &'a [String], i: &mut usize, name: &str) -> Result<&'a str
     Ok(v.as_str())
 }
 
+fn parse_seed(raw: &str) -> Result<u64, String> {
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).map_err(|_| format!("invalid --seed: {raw}"))
+    } else {
+        raw.parse::<u64>()
+            .map_err(|_| format!("invalid --seed: {raw}"))
+    }
+}
+
 fn parse_cli(cmd: &str, args: &[String]) -> Result<CliOpts, String> {
     let mut o = CliOpts {
         tier: "fake".into(),
         cold_runs: 5,
         warm_requests: 50,
+        seed: 0x855,
+        surface: "web".into(),
+        provider: "claude".into(),
+        length: 6,
+        commit_sha: "0".repeat(40),
+        build_id: "local-build".into(),
         ..CliOpts::default()
     };
     let (mut pos, mut i) = (Vec::new(), 0);
@@ -61,7 +90,9 @@ fn parse_cli(cmd: &str, args: &[String]) -> Result<CliOpts, String> {
             "--migrations-dir" if cmd != "validate" => {
                 o.mig = Some(flag_val(args, &mut i, "--migrations-dir")?.into())
             }
-            "--dir" if cmd != "self-test" => o.dir = Some(flag_val(args, &mut i, "--dir")?.into()),
+            "--dir" if !matches!(cmd, "self-test" | "state-model") => {
+                o.dir = Some(flag_val(args, &mut i, "--dir")?.into())
+            }
             "--tier" if cmd == "run" => o.tier = flag_val(args, &mut i, "--tier")?.into(),
             "--only" if cmd == "run" => o.only = Some(flag_val(args, &mut i, "--only")?.into()),
             "--strict-replay" | "--strict-cache" if cmd == "run" => {
@@ -70,6 +101,9 @@ fn parse_cli(cmd: &str, args: &[String]) -> Result<CliOpts, String> {
             }
             "--cache-dir" if cmd == "run" => {
                 o.cache_dir = Some(flag_val(args, &mut i, "--cache-dir")?.into())
+            }
+            "--expected-commit" if cmd == "run" => {
+                o.expected_commit = Some(flag_val(args, &mut i, "--expected-commit")?.into())
             }
             "--serve-for-l2" if cmd == "run" => {
                 o.serve_l2 = true;
@@ -95,6 +129,39 @@ fn parse_cli(cmd: &str, args: &[String]) -> Result<CliOpts, String> {
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --warm-requests: {raw}"))?;
             }
+            "--seed" if cmd == "state-model" => {
+                o.seed = parse_seed(flag_val(args, &mut i, "--seed")?)?;
+            }
+            "--surface" if cmd == "state-model" => {
+                o.surface = flag_val(args, &mut i, "--surface")?.into();
+            }
+            "--provider" if cmd == "state-model" => {
+                o.provider = flag_val(args, &mut i, "--provider")?.into();
+            }
+            "--length" if cmd == "state-model" => {
+                let raw = flag_val(args, &mut i, "--length")?;
+                o.length = raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n > 0 && *n <= 64)
+                    .ok_or_else(|| format!("invalid --length: {raw}"))?;
+            }
+            "--commit-sha" if cmd == "state-model" => {
+                o.commit_sha = flag_val(args, &mut i, "--commit-sha")?.into();
+            }
+            "--build-id" if cmd == "state-model" => {
+                o.build_id = flag_val(args, &mut i, "--build-id")?.into();
+            }
+            "--class-b-off" if cmd == "state-model" => {
+                o.class_b_off = true;
+                i += 1;
+            }
+            "--artifact-dir" if cmd == "state-model" => {
+                o.artifact_dir = Some(flag_val(args, &mut i, "--artifact-dir")?.into());
+            }
+            "--replay" if cmd == "state-model" => {
+                o.replay = Some(flag_val(args, &mut i, "--replay")?.into());
+            }
             other if other.starts_with('-') => return Err(format!("unexpected argument: {other}")),
             other => {
                 pos.push(PathBuf::from(other));
@@ -110,6 +177,7 @@ fn parse_cli(cmd: &str, args: &[String]) -> Result<CliOpts, String> {
     }
     if o.strict_ui && (o.expect_fail || o.serve_l2 || o.exit_stdin)
         || o.cache_dir.is_some() && o.serve_l2
+        || o.expected_commit.is_some() && !o.strict_ui
     {
         return Err("incompatible UI replay flags".into());
     }
@@ -215,9 +283,10 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<ExitCode, String> {
                     {
                         continue;
                     }
-                    match af_journey_runner::ui_core::replay::strict_journey(
+                    match af_journey_runner::ui_core::replay::strict_journey_for_build(
                         &spec,
                         &cache_for(&file),
+                        o.expected_commit.as_deref(),
                     )
                     .await
                     {
@@ -348,6 +417,83 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<ExitCode, String> {
             );
             Ok(ExitCode::SUCCESS)
         }
+        "state-model" => {
+            let paths = resolve_default_paths(o.srv.as_deref(), o.mig.as_deref())?;
+            let build = BuildIdentity {
+                commit_sha: o.commit_sha,
+                build_id: o.build_id,
+            };
+            build.validate()?;
+            if let Some(replay_path) = o.replay {
+                let outcome = replay_counterexample_against_real_server(
+                    &replay_path,
+                    &build,
+                    o.class_b_off,
+                    GuardControl::Enforced,
+                    &paths,
+                )
+                .await?;
+                return match outcome {
+                    RunOutcome::Pass {
+                        steps_executed,
+                        side_effects,
+                        restart_verified,
+                    } => {
+                        println!(
+                            "{}",
+                            json!({
+                                "status": "replayed_pass",
+                                "stepsExecuted": steps_executed,
+                                "restartVerified": restart_verified,
+                                "sideEffects": side_effects,
+                            })
+                        );
+                        Ok(ExitCode::SUCCESS)
+                    }
+                    RunOutcome::Mismatch(mismatch) => {
+                        println!(
+                            "{}",
+                            json!({
+                                "status": "replayed_mismatch",
+                                "mismatch": mismatch,
+                            })
+                        );
+                        Ok(ExitCode::from(1))
+                    }
+                    RunOutcome::HarnessError(err) => {
+                        eprintln!("ERROR: {err}");
+                        Ok(ExitCode::from(2))
+                    }
+                };
+            }
+            let surface = parse_surface(&o.surface)?;
+            let provider = ModelProvider::parse(&o.provider)?;
+            let cfg = GeneratorConfig {
+                seed: o.seed,
+                surface,
+                provider,
+                length: o.length,
+                build,
+                class_b_off: o.class_b_off,
+            };
+            let report = execute_and_shrink_real_server(
+                &cfg,
+                GuardControl::Enforced,
+                &paths,
+                o.artifact_dir.as_deref(),
+            )
+            .await?;
+            let passed = matches!(report, StateModelRunReport::Passed { .. });
+            println!(
+                "{}",
+                serde_json::to_string(&report).map_err(|e| e.to_string())?
+            );
+            Ok(if passed {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
         _ => Err(format!("unknown command: {cmd}")),
     }
 }
@@ -355,7 +501,9 @@ async fn execute(cmd: &str, o: CliOpts) -> Result<ExitCode, String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
-        eprintln!("Usage: af-journey-runner <run|self-test|validate|bench-server> [args...]");
+        eprintln!(
+            "Usage: af-journey-runner <run|self-test|validate|bench-server|state-model> [args...]"
+        );
         return ExitCode::from(2);
     };
     if cmd == "fake-cli" {
@@ -368,12 +516,14 @@ fn main() -> ExitCode {
         return ExitCode::from(u8::try_from(run_fake_gh_main(rest)).unwrap_or(1));
     }
     if matches!(cmd.as_str(), "-h" | "--help") {
-        println!("Usage: af-journey-runner <run|self-test|validate|bench-server> [args...]");
+        println!(
+            "Usage: af-journey-runner <run|self-test|validate|bench-server|state-model> [args...]"
+        );
         return ExitCode::SUCCESS;
     }
     if !matches!(
         cmd.as_str(),
-        "self-test" | "validate" | "run" | "bench-server"
+        "self-test" | "validate" | "run" | "bench-server" | "state-model"
     ) {
         eprintln!("ERROR: unknown command: {cmd}");
         return ExitCode::from(1);
@@ -454,5 +604,36 @@ mod tests {
             default_dir_for_run(Some(custom.clone()), true).expect("custom"),
             custom
         );
+
+        let sm = parse_cli(
+            "state-model",
+            &v(&[
+                "--seed",
+                "0x855",
+                "--surface",
+                "gpui",
+                "--provider",
+                "codex",
+                "--length",
+                "8",
+                "--class-b-off",
+                "--build-id",
+                "build-855",
+            ]),
+        )
+        .expect("state-model");
+        assert_eq!(sm.seed, 0x855);
+        assert_eq!(sm.surface, "gpui");
+        assert_eq!(sm.provider, "codex");
+        assert_eq!(sm.length, 8);
+        assert!(sm.class_b_off);
+        assert_eq!(sm.build_id, "build-855");
+        assert!(parse_cli("run", &v(&["--expected-commit", &"a".repeat(40)])).is_err());
+        let strict_build = parse_cli(
+            "run",
+            &v(&["--strict-replay", "--expected-commit", &"a".repeat(40)]),
+        )
+        .expect("strict build");
+        assert_eq!(strict_build.expected_commit, Some("a".repeat(40)));
     }
 }

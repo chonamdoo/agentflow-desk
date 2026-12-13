@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use super::recording::{Evidence, Operation, digest, validate_binding};
 use super::{
-    LiveSurfaceDriver, ReplayError, UiSurfaceDriver, relocate_target, verify_delta_anchors,
+    LiveSurfaceDriver, ReplayError, Tier, TraceTargetDescriptor, UiSurfaceDriver, relocate_target,
+    verify_delta_anchors,
 };
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -40,6 +41,15 @@ impl CachedUiStep {
         directory: &Path,
         driver: &mut LiveSurfaceDriver,
     ) -> Result<usize, ReplayError> {
+        self.run_for_build(directory, None, driver).await
+    }
+
+    pub async fn run_for_build(
+        &self,
+        directory: &Path,
+        expected_commit_sha: Option<&str>,
+        driver: &mut LiveSurfaceDriver,
+    ) -> Result<usize, ReplayError> {
         self.validate().map_err(ReplayError::Harness)?;
         let path = directory.join(format!("{}.json", self.cache_sha256));
         let file =
@@ -48,7 +58,8 @@ impl CachedUiStep {
         file.take(MAX_BUNDLE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| ReplayError::Harness("unreadable UI cache".into()))?;
-        self.replay(&bytes, driver).await
+        self.replay_for_build(&bytes, expected_commit_sha, driver)
+            .await
     }
 
     pub async fn replay(
@@ -56,7 +67,34 @@ impl CachedUiStep {
         bytes: &[u8],
         driver: &mut LiveSurfaceDriver,
     ) -> Result<usize, ReplayError> {
+        self.replay_for_build(bytes, None, driver).await
+    }
+
+    pub async fn replay_for_build(
+        &self,
+        bytes: &[u8],
+        expected_commit_sha: Option<&str>,
+        driver: &mut LiveSurfaceDriver,
+    ) -> Result<usize, ReplayError> {
+        self.replay_with_driver(bytes, expected_commit_sha, false, driver)
+            .await
+            .map(|targets| targets.len())
+    }
+
+    pub async fn replay_with_driver<D: UiSurfaceDriver>(
+        &self,
+        bytes: &[u8],
+        expected_commit_sha: Option<&str>,
+        strict_element_binding: bool,
+        driver: &mut D,
+    ) -> Result<Vec<TraceTargetDescriptor>, ReplayError> {
         self.validate().map_err(ReplayError::Harness)?;
+        if let Some(expected) = expected_commit_sha {
+            validate_binding(&self.lease_id, expected, None).map_err(ReplayError::Harness)?;
+            if self.commit_sha != expected {
+                return Err(ReplayError::Harness("UI_BUILD_MISMATCH".into()));
+            }
+        }
         if bytes.len() > MAX_BUNDLE_BYTES || af_redact::sha256_hex(bytes) != self.cache_sha256 {
             return Err(ReplayError::Harness("evidence digest mismatch".into()));
         }
@@ -70,6 +108,11 @@ impl CachedUiStep {
                 "evidence binding mismatch or empty recording".into(),
             ));
         }
+        if let Some(expected) = expected_commit_sha
+            && evidence.commit_sha != expected
+        {
+            return Err(ReplayError::Harness("UI_BUILD_MISMATCH".into()));
+        }
         let mut previous = evidence.seed();
         for entry in &evidence.entries {
             if digest(&(&previous, &entry.operation)) != entry.sha256 {
@@ -78,6 +121,7 @@ impl CachedUiStep {
             previous.clone_from(&entry.sha256);
         }
         let mut first_action = true;
+        let mut touched_targets = Vec::with_capacity(evidence.entries.len());
         for entry in &evidence.entries {
             let nodes = driver.observe().await?;
             match &entry.operation {
@@ -86,8 +130,17 @@ impl CachedUiStep {
                     action,
                     anchors,
                 } => {
-                    let (index, _) = relocate_target(target, nodes)
+                    let (index, tier) = relocate_target(target, nodes)
                         .map_err(|e| ReplayError::Assertion(format!("{e:?}")))?;
+                    if strict_element_binding
+                        && !target.test_id.is_empty()
+                        && (tier != Tier::Strict || nodes[index].test_id != target.test_id)
+                    {
+                        return Err(ReplayError::Assertion(format!(
+                            "UI_WRONG_ELEMENT: expected test_id '{}' got '{}'",
+                            target.test_id, nodes[index].test_id
+                        )));
+                    }
                     if first_action && let Ok((old, _)) = relocate_target(target, &evidence.nodes) {
                         let start = &evidence.nodes[old];
                         let live = &nodes[index];
@@ -100,22 +153,43 @@ impl CachedUiStep {
                         }
                     }
                     first_action = false;
+                    touched_targets.push(target.clone());
                     driver.apply(index, action).await?;
                     verify_delta_anchors(anchors, driver.observe().await?)
                         .map_err(ReplayError::Assertion)?;
                 }
                 Operation::Assert { assertion } => {
+                    if let Some(target) = assertion_target(assertion) {
+                        touched_targets.push(target.clone());
+                    }
                     assertion.verify(nodes).map_err(ReplayError::Assertion)?
                 }
             }
         }
-        Ok(evidence.entries.len())
+        Ok(touched_targets)
+    }
+}
+
+fn assertion_target(assertion: &super::UiAssertion) -> Option<&TraceTargetDescriptor> {
+    match assertion {
+        super::UiAssertion::Exists { target }
+        | super::UiAssertion::NotExists { target }
+        | super::UiAssertion::TextEquals { target, .. } => Some(target),
+        super::UiAssertion::AnchorsHold { .. } => None,
     }
 }
 
 pub async fn strict_journey(
     spec: &crate::schema::JourneySpec,
     directory: &Path,
+) -> Result<usize, ReplayError> {
+    strict_journey_for_build(spec, directory, None).await
+}
+
+pub async fn strict_journey_for_build(
+    spec: &crate::schema::JourneySpec,
+    directory: &Path,
+    expected_commit_sha: Option<&str>,
 ) -> Result<usize, ReplayError> {
     use crate::schema::{JourneyTier, StepSpec, StepTier};
     if !spec.tiers.contains(&JourneyTier::T0Fake) {
@@ -144,8 +218,9 @@ pub async fn strict_journey(
             return Err(ReplayError::Harness("missing cached UI step".into()));
         };
         count += cached
-            .run(
+            .run_for_build(
                 directory,
+                expected_commit_sha,
                 &mut LiveSurfaceDriver::configured_for(cached.session_id.as_deref()),
             )
             .await?;

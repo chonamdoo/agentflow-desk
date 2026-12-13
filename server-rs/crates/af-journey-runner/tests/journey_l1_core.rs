@@ -34,10 +34,12 @@ fn ensure_paths() -> RunnerPaths {
     let runner_bin = PathBuf::from(env!("CARGO_BIN_EXE_af-journey-runner"));
     let server_bin = BIN
         .get_or_init(|| {
-            if let Ok(raw) = std::env::var("AFDESK_SERVER_BIN")
-                && !raw.trim().is_empty()
-            {
-                return PathBuf::from(raw.trim());
+            for key in ["AFDESK_SERVER_BIN", "AF_DESK_SERVER_BIN"] {
+                if let Ok(raw) = std::env::var(key)
+                    && !raw.trim().is_empty()
+                {
+                    return PathBuf::from(raw.trim());
+                }
             }
             let mf = r.join("server-rs/Cargo.toml").display().to_string();
             let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
@@ -1203,4 +1205,578 @@ fn absence_assertion_rejects_ambiguous_twins_and_checks_exact_text() {
         .verify(unique)
         .is_err()
     );
+}
+
+fn c50_build_id(hex_char: char) -> af_journey_runner::state_model::BuildIdentity {
+    af_journey_runner::state_model::BuildIdentity {
+        commit_sha: std::iter::repeat_n(hex_char, 40).collect(),
+        build_id: format!("c50-build-{hex_char}"),
+    }
+}
+
+fn c50_unique_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("af-c50-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    dir
+}
+
+#[tokio::test]
+async fn state_model_passes_across_surfaces_providers_and_class_b_off_leaving_zero_failure_artifacts()
+ {
+    use af_journey_runner::state_model::{
+        GeneratorConfig, GuardControl, ModelProvider, StateModelRunReport,
+        execute_and_shrink_real_server,
+    };
+    use af_journey_runner::ui_core::Surface;
+
+    let paths = ensure_paths();
+    let build = c50_build_id('a');
+    let artifacts = c50_unique_dir("pass-empty");
+
+    let matrix = [
+        (0x85501_u64, Surface::Web, ModelProvider::Claude, false),
+        (0x85502_u64, Surface::Gpui, ModelProvider::Codex, true),
+        (0x85503_u64, Surface::Android, ModelProvider::Agy, true),
+        (0x85504_u64, Surface::Ios, ModelProvider::Claude, true),
+    ];
+
+    for (seed, surface, provider, class_b_off) in matrix {
+        let cfg = GeneratorConfig {
+            seed,
+            surface,
+            provider,
+            length: 6,
+            build: build.clone(),
+            class_b_off,
+        };
+        let report =
+            execute_and_shrink_real_server(&cfg, GuardControl::Enforced, &paths, Some(&artifacts))
+                .await
+                .expect("state model run");
+        match report {
+            StateModelRunReport::Passed {
+                steps_executed,
+                restart_verified,
+                side_effects,
+                class_b_off: actual_off,
+                ..
+            } => {
+                assert_eq!(steps_executed, 6);
+                assert!(restart_verified);
+                assert_eq!(actual_off, class_b_off);
+                assert_eq!(side_effects.denied_side_effects, 0);
+            }
+            StateModelRunReport::Failed { artifact, .. } => {
+                panic!("unexpected failure on {surface:?}/{provider:?}: {artifact:?}");
+            }
+        }
+    }
+
+    let entries: Vec<_> = fs::read_dir(&artifacts)
+        .expect("read dir")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("entries");
+    assert!(
+        entries.is_empty(),
+        "passing runs must not leave failure artifacts: {entries:?}"
+    );
+    let _ = fs::remove_dir_all(&artifacts);
+}
+
+#[tokio::test]
+async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay_deterministically()
+{
+    use af_journey_runner::state_model::{
+        ApprovalDecision, CounterexampleArtifact, GeneratorConfig, GuardControl, JourneyCommand,
+        ModelActor, ModelProvider, NegativeControl, RunOutcome, other_build_sha,
+        replay_counterexample_against_real_server, run_sequence_against_real_server,
+        shrink_sequence, with_provider, with_surface,
+    };
+    use af_journey_runner::ui_core::Surface;
+
+    let paths = ensure_paths();
+    let build_a = c50_build_id('a');
+    let build_b = c50_build_id('b');
+    let alt_sha = other_build_sha(&build_a.commit_sha);
+    let artifacts = c50_unique_dir("neg-controls");
+
+    let full_sequence = vec![
+        JourneyCommand::ReadSecrets {
+            actor: ModelActor::Owner,
+        },
+        JourneyCommand::UpdateTone {
+            preset: "concise".into(),
+            actor: ModelActor::Owner,
+        },
+        JourneyCommand::CreateBot {
+            slug: "c50-retry-bot".into(),
+            display_name: "Retry Bot".into(),
+            actor: ModelActor::Owner,
+        },
+        JourneyCommand::CreateBot {
+            slug: "c50-retry-bot".into(),
+            display_name: "Retry Bot".into(),
+            actor: ModelActor::Owner,
+        },
+        JourneyCommand::CreateBot {
+            slug: "c50-ro-bot".into(),
+            display_name: "Readonly Attempt".into(),
+            actor: ModelActor::MobileReadonly,
+        },
+        JourneyCommand::ProvisionAndRevokeMobile {
+            scope: "mobile:standard".into(),
+        },
+        JourneyCommand::ReplayRecordedUi {
+            surface: Surface::Web,
+            cache_commit_sha: alt_sha.clone(),
+            target_test_id: "search-query-input".into(),
+            live_test_id: "search-query-input".into(),
+            action_value: "stale-build-query".into(),
+        },
+        JourneyCommand::ReplayRecordedUi {
+            surface: Surface::Web,
+            cache_commit_sha: build_a.commit_sha.clone(),
+            target_test_id: "search-query-input".into(),
+            live_test_id: "wrong-search-input".into(),
+            action_value: "wrong-el-query".into(),
+        },
+        JourneyCommand::DecideApprovalRace {
+            request_key: "apr-c50".into(),
+            first_decision: ApprovalDecision::Deny,
+            second_decision: ApprovalDecision::Approve,
+        },
+        JourneyCommand::CheckRestartPersistence,
+    ];
+
+    let baseline = run_sequence_against_real_server(
+        &full_sequence,
+        Surface::Web,
+        &build_a,
+        true,
+        GuardControl::Enforced,
+        &paths,
+    )
+    .await;
+    assert!(
+        matches!(
+            baseline,
+            RunOutcome::Pass {
+                restart_verified: true,
+                ref side_effects,
+                ..
+            } if side_effects.persisted_bot_count == 1 && side_effects.denied_side_effects == 0
+        ),
+        "baseline enforced run must pass with class_b_off=true: {baseline:?}"
+    );
+
+    let controls = [
+        (
+            NegativeControl::IgnoreReadonlyDenial,
+            "READONLY_MUTATION_ALLOWED",
+            1usize,
+        ),
+        (
+            NegativeControl::IgnoreRevokedCredential,
+            "REVOKED_CREDENTIAL_ACCEPTED",
+            1usize,
+        ),
+        (
+            NegativeControl::AllowBuildCacheMismatch,
+            "UI_BUILD_MISMATCH_UNCAUGHT",
+            1usize,
+        ),
+        (
+            NegativeControl::AllowWrongUiElement,
+            "UI_WRONG_ELEMENT_UNCAUGHT",
+            1usize,
+        ),
+        (
+            NegativeControl::IgnoreDuplicateApprovalSideEffect,
+            "APPROVAL_RACE_VIOLATION",
+            1usize,
+        ),
+        (
+            NegativeControl::IgnoreRestartDivergence,
+            "RESTART_DIVERGENCE",
+            1usize,
+        ),
+    ];
+
+    for (idx, (control, expected_code, max_minimal_len)) in controls.into_iter().enumerate() {
+        let guard = GuardControl::Disabled(control);
+        let initial = run_sequence_against_real_server(
+            &full_sequence,
+            Surface::Web,
+            &build_a,
+            true,
+            guard,
+            &paths,
+        )
+        .await;
+        let RunOutcome::Mismatch(mismatch) = initial else {
+            panic!("negative control {control:?} must fail, got {initial:?}");
+        };
+        assert_eq!(mismatch.code, expected_code, "{control:?}");
+
+        let shrunk = shrink_sequence(&full_sequence, mismatch, |cand| {
+            let build = build_a.clone();
+            let paths = paths.clone();
+            async move {
+                run_sequence_against_real_server(&cand, Surface::Web, &build, true, guard, &paths)
+                    .await
+            }
+        })
+        .await;
+        assert_eq!(shrunk.original.len(), full_sequence.len());
+        assert!(
+            shrunk.minimal.len() <= max_minimal_len,
+            "{control:?} shrunk to {} steps: {:?}",
+            shrunk.minimal.len(),
+            shrunk.minimal
+        );
+        assert!(
+            !shrunk.minimal_mismatch.accessibility_elements.is_empty(),
+            "{control:?} must capture accessibility elements"
+        );
+        if control == NegativeControl::IgnoreRestartDivergence {
+            assert!(
+                shrunk.minimal_mismatch.restart_result.is_some(),
+                "restart divergence must retain restart_result"
+            );
+        }
+
+        let cfg = GeneratorConfig {
+            seed: 0x900 + idx as u64,
+            surface: Surface::Web,
+            provider: ModelProvider::Claude,
+            length: full_sequence.len(),
+            build: build_a.clone(),
+            class_b_off: true,
+        };
+        let artifact = CounterexampleArtifact::from_shrink(&cfg, &shrunk).expect("artifact");
+        let saved_path = artifact.save_to_dir(&artifacts).expect("save artifact");
+
+        let replayed_still_fails =
+            replay_counterexample_against_real_server(&saved_path, &build_a, true, guard, &paths)
+                .await
+                .expect("replay under mutated control");
+        assert!(
+            matches!(replayed_still_fails, RunOutcome::Mismatch(ref m) if m.code == expected_code),
+            "replaying minimal counterexample must reproduce {expected_code}: {replayed_still_fails:?}"
+        );
+
+        let replayed_enforced_passes = replay_counterexample_against_real_server(
+            &saved_path,
+            &build_a,
+            true,
+            GuardControl::Enforced,
+            &paths,
+        )
+        .await
+        .expect("replay under enforced guard");
+        assert!(
+            matches!(replayed_enforced_passes, RunOutcome::Pass { .. }),
+            "enforced guard must pass minimal counterexample for {control:?}: {replayed_enforced_passes:?}"
+        );
+
+        let wrong_build = replay_counterexample_against_real_server(
+            &saved_path,
+            &build_b,
+            true,
+            GuardControl::Enforced,
+            &paths,
+        )
+        .await
+        .expect_err("different build must be rejected");
+        assert!(wrong_build.contains("UI_BUILD_MISMATCH"), "{wrong_build}");
+
+        let on_gpui = with_surface(&artifact.minimal_commands, Surface::Gpui);
+        let on_codex = with_provider(&on_gpui, ModelProvider::Codex);
+        let cross_surface = run_sequence_against_real_server(
+            &on_codex,
+            Surface::Gpui,
+            &build_a,
+            true,
+            guard,
+            &paths,
+        )
+        .await;
+        assert!(
+            matches!(cross_surface, RunOutcome::Mismatch(ref m) if m.code == expected_code),
+            "cross-surface replay on GPUI/Codex must catch {expected_code}: {cross_surface:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&artifacts);
+}
+
+#[tokio::test]
+async fn recorded_ui_offline_replay_blocks_wrong_build_wrong_element_and_mcp_authority() {
+    use af_journey_runner::state_model::{EvidenceAuthority, require_class_a_authority};
+    use af_journey_runner::ui_core::replay::{CachedUiStep, strict_journey_for_build};
+    use af_journey_runner::ui_core::{
+        Action, ReplayError, SemanticNode, SnapshotFixtureDriver, UiRecording,
+    };
+
+    assert!(require_class_a_authority(EvidenceAuthority::ClassARunner).is_ok());
+    assert!(
+        require_class_a_authority(EvidenceAuthority::ExplorationMcp)
+            .unwrap_err()
+            .contains("EVIDENCE_AUTHORITY_REJECTED")
+    );
+
+    let commit_a = "a".repeat(40);
+    let commit_b = "b".repeat(40);
+    let make_node = |test_id: &str| -> SemanticNode {
+        serde_json::from_value(json!({
+            "surface": "web",
+            "kind": "textbox",
+            "testId": test_id,
+            "label": "Search",
+            "container": "toolbar"
+        }))
+        .expect("node")
+    };
+
+    let mut rec = UiRecording::start(
+        "lease-c50".into(),
+        commit_a.clone(),
+        vec![make_node("search-box")],
+        "",
+    )
+    .expect("start recording");
+    rec.act(
+        "@e1",
+        Action::Fill {
+            value: "offline-replay".into(),
+        },
+    )
+    .await
+    .expect("record act");
+    rec.assert_ref("@e1", None).await.expect("record assert");
+    let bundle = rec.bundle().expect("bundle");
+    let step = CachedUiStep {
+        cache_sha256: af_redact::sha256_hex(bundle.as_bytes()),
+        lease_id: "lease-c50".into(),
+        commit_sha: commit_a.clone(),
+        session_id: None,
+    };
+
+    let mut ok_driver = SnapshotFixtureDriver::new(vec![make_node("search-box")]);
+    let touched = step
+        .replay_with_driver(bundle.as_bytes(), Some(&commit_a), true, &mut ok_driver)
+        .await
+        .expect("valid offline replay");
+    assert_eq!(touched.len(), 2);
+    assert_eq!(ok_driver.nodes()[0].value, "offline-replay");
+
+    let mut build_driver = SnapshotFixtureDriver::new(vec![make_node("search-box")]);
+    let build_err = step
+        .replay_with_driver(bundle.as_bytes(), Some(&commit_b), true, &mut build_driver)
+        .await
+        .expect_err("cache from another build must fail");
+    assert!(
+        matches!(build_err, ReplayError::Harness(ref m) if m.contains("UI_BUILD_MISMATCH")),
+        "{build_err:?}"
+    );
+
+    let mut wrong_el_driver = SnapshotFixtureDriver::new(vec![make_node("different-box")]);
+    let wrong_el_err = step
+        .replay_with_driver(
+            bundle.as_bytes(),
+            Some(&commit_a),
+            true,
+            &mut wrong_el_driver,
+        )
+        .await
+        .expect_err("wrong element sharing same label must fail under strict binding");
+    assert!(
+        matches!(wrong_el_err, ReplayError::Assertion(ref m) if m.contains("UI_WRONG_ELEMENT")),
+        "{wrong_el_err:?}"
+    );
+
+    let mut ambig_driver =
+        SnapshotFixtureDriver::new(vec![make_node("search-box"), make_node("search-box")]);
+    let ambig_err = step
+        .replay_with_driver(bundle.as_bytes(), Some(&commit_a), true, &mut ambig_driver)
+        .await
+        .expect_err("ambiguous element must fail");
+    assert!(
+        matches!(ambig_err, ReplayError::Assertion(ref m) if m.contains("TargetAmbiguous")),
+        "{ambig_err:?}"
+    );
+
+    let cache_dir = c50_unique_dir("strict-build");
+    fs::write(
+        cache_dir.join(format!("{}.json", step.cache_sha256)),
+        bundle.as_bytes(),
+    )
+    .expect("write cache");
+    let spec = parse_and_validate_journey(
+        &json!({
+            "schemaVersion": 1,
+            "id": "C50-strict-build",
+            "title": "strict build mismatch check",
+            "category": "regression",
+            "ciBucket": "ci1",
+            "tiers": ["T0_fake"],
+            "steps": [{
+                "id": "s1",
+                "tier": "T0",
+                "actor": "user",
+                "intent": "replay recorded search input",
+                "ui": {
+                    "cache_sha256": step.cache_sha256,
+                    "lease_id": step.lease_id,
+                    "commit_sha": commit_a
+                }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("spec");
+    let strict_err = strict_journey_for_build(&spec, &cache_dir, Some(&commit_b))
+        .await
+        .expect_err("strict_journey_for_build must reject different build cache");
+    assert!(
+        matches!(strict_err, ReplayError::Harness(ref m) if m.contains("UI_BUILD_MISMATCH")),
+        "{strict_err:?}"
+    );
+    let _ = fs::remove_dir_all(&cache_dir);
+}
+
+#[tokio::test]
+async fn state_model_cli_runs_real_server_with_class_b_off_and_replays_saved_counterexample() {
+    use af_journey_runner::state_model::{
+        CounterexampleArtifact, GeneratorConfig, GuardControl, JourneyCommand, ModelActor,
+        ModelProvider, NegativeControl, RunOutcome, run_sequence_against_real_server,
+        shrink_sequence,
+    };
+    use af_journey_runner::ui_core::Surface;
+
+    let paths = ensure_paths();
+    let dir = c50_unique_dir("cli");
+    let build = c50_build_id('c');
+
+    let pass_out = Command::new(&paths.runner_bin)
+        .args([
+            "state-model",
+            "--seed",
+            "0x855",
+            "--surface",
+            "web",
+            "--provider",
+            "claude",
+            "--length",
+            "4",
+            "--commit-sha",
+            &build.commit_sha,
+            "--build-id",
+            &build.build_id,
+            "--class-b-off",
+            "--artifact-dir",
+        ])
+        .arg(&dir)
+        .arg("--server-bin")
+        .arg(&paths.server_bin)
+        .arg("--migrations-dir")
+        .arg(&paths.migrations_dir)
+        .output()
+        .expect("run state-model cli");
+    assert!(
+        pass_out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&pass_out.stdout),
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&pass_out.stdout).expect("json report");
+    assert_eq!(parsed["status"], "passed");
+    assert_eq!(parsed["class_b_off"], true);
+    assert_eq!(parsed["restart_verified"], true);
+    assert_eq!(fs::read_dir(&dir).expect("read dir").count(), 0);
+
+    let cfg = GeneratorConfig {
+        seed: 0x855,
+        surface: Surface::Android,
+        provider: ModelProvider::Agy,
+        length: 2,
+        build: build.clone(),
+        class_b_off: true,
+    };
+    let seq = vec![
+        JourneyCommand::CreateBot {
+            slug: "cli-ro".into(),
+            display_name: "CLI RO".into(),
+            actor: ModelActor::MobileReadonly,
+        },
+        JourneyCommand::CheckRestartPersistence,
+    ];
+    let guard = GuardControl::Disabled(NegativeControl::IgnoreReadonlyDenial);
+    let RunOutcome::Mismatch(initial) =
+        run_sequence_against_real_server(&seq, Surface::Android, &build, true, guard, &paths).await
+    else {
+        panic!("expected mismatch");
+    };
+    let shrunk = shrink_sequence(&seq, initial, |cand| {
+        let build = build.clone();
+        let paths = paths.clone();
+        async move {
+            run_sequence_against_real_server(&cand, Surface::Android, &build, true, guard, &paths)
+                .await
+        }
+    })
+    .await;
+    let artifact = CounterexampleArtifact::from_shrink(&cfg, &shrunk).expect("artifact");
+    let saved = artifact.save_to_dir(&dir).expect("save");
+
+    let replay_ok = Command::new(&paths.runner_bin)
+        .args(["state-model", "--replay"])
+        .arg(&saved)
+        .args([
+            "--commit-sha",
+            &build.commit_sha,
+            "--build-id",
+            &build.build_id,
+            "--class-b-off",
+            "--server-bin",
+        ])
+        .arg(&paths.server_bin)
+        .arg("--migrations-dir")
+        .arg(&paths.migrations_dir)
+        .output()
+        .expect("replay cli");
+    assert!(
+        replay_ok.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&replay_ok.stdout),
+        String::from_utf8_lossy(&replay_ok.stderr)
+    );
+    let replay_json: Value = serde_json::from_slice(&replay_ok.stdout).expect("replay json");
+    assert_eq!(replay_json["status"], "replayed_pass");
+
+    let other = c50_build_id('d');
+    let replay_bad_build = Command::new(&paths.runner_bin)
+        .args(["state-model", "--replay"])
+        .arg(&saved)
+        .args([
+            "--commit-sha",
+            &other.commit_sha,
+            "--build-id",
+            &other.build_id,
+            "--server-bin",
+        ])
+        .arg(&paths.server_bin)
+        .arg("--migrations-dir")
+        .arg(&paths.migrations_dir)
+        .output()
+        .expect("replay wrong build cli");
+    assert!(!replay_bad_build.status.success());
+    assert!(
+        String::from_utf8_lossy(&replay_bad_build.stderr).contains("UI_BUILD_MISMATCH"),
+        "stderr={}",
+        String::from_utf8_lossy(&replay_bad_build.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }
