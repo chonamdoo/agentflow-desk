@@ -109,17 +109,26 @@ function parseAfdeskMcp() {
   for (let i = 0; i < args.length - 1; i += 1) {
     if (args[i] !== "--mcp-config") continue;
     const raw = args[i + 1];
+    let parsed;
     try {
-      const parsed = JSON.parse(raw.startsWith("{") ? raw : readFileSync(raw, "utf8"));
-      const srv = parsed?.mcpServers?.afdesk;
-      if (srv?.url) {
-        const headers = {};
-        for (const [k, v] of Object.entries(srv.headers ?? {})) {
-          headers[k] = String(v).replace(/\\$\\{([A-Za-z0-9_]+)\\}/g, (_, name) => process.env[name] ?? "");
-        }
-        return { url: srv.url, headers };
+      parsed = JSON.parse(raw.startsWith("{") ? raw : readFileSync(raw, "utf8"));
+    } catch (err) {
+      if (raw.includes("afdesk")) {
+        throw new Error(\`failed to parse --mcp-config for afdesk: \${err instanceof Error ? err.message : String(err)}\`);
       }
-    } catch {
+      continue;
+    }
+    const srv = parsed?.mcpServers?.afdesk;
+    if (srv?.url) {
+      const target = new URL(srv.url);
+      if (target.protocol !== "http:" || (target.hostname !== "127.0.0.1" && target.hostname !== "localhost")) {
+        throw new Error(\`refusing non-loopback afdesk MCP url: \${srv.url}\`);
+      }
+      const headers = {};
+      for (const [k, v] of Object.entries(srv.headers ?? {})) {
+        headers[k] = String(v).replace(/\\$\\{([A-Za-z0-9_]+)\\}/g, (_, name) => process.env[name] ?? "");
+      }
+      return { url: target.toString(), headers };
     }
   }
   return null;

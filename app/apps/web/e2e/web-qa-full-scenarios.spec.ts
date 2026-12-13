@@ -155,6 +155,9 @@ test("S-01: first-run setup checklist and full navigation across core routes", a
         const el = page.getByTestId("incidents-page");
         await expect(el).toBeVisible();
         await expect(page.getByTestId("incidents-policy-notice")).toBeVisible();
+        await expect(page.getByText(/초안 \d+건 · 민감 \d+건/)).toBeVisible();
+        await expect(page.getByTestId("incidents-shareable-list")).toBeVisible();
+        await expect(el).not.toContainText("Invalid input");
         return el;
       },
     },
@@ -317,24 +320,7 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
     await routinesDisclosure.locator("summary").click();
     const routinesPanel = page.getByTestId("inspector-panel-routines");
     await expect(routinesPanel).toBeVisible();
-    const toggleBtn = routinesPanel.locator('[data-testid^="routine-toggle-"]').first();
-    if ((await toggleBtn.count()) === 0) {
-      await routinesPanel.getByTestId("routine-create-btn").click();
-      const creator = routinesPanel.getByTestId("routine-creator-panel");
-      await expect(creator).toBeVisible();
-      await creator.getByTestId("routine-title-input").fill("QA Watch Brief");
-      await creator.getByTestId("routine-prompt-input").fill("Summarize verified watch deltas.");
-      await Promise.all([
-        page.waitForResponse(
-          (res) =>
-            res.url().includes("/api/bots/") &&
-            res.url().endsWith("/routines") &&
-            res.request().method() === "POST" &&
-            res.ok(),
-        ),
-        creator.getByTestId("routine-save-btn").click(),
-      ]);
-    }
+    const toggleBtn = routinesPanel.getByTestId("routine-toggle-daily_watch_brief");
     await expect(toggleBtn).toBeVisible();
     await expect(toggleBtn).toHaveText("다시 켜기");
     await Promise.all([
@@ -502,6 +488,8 @@ test("S-06: Channels tabs and Inbox filter pills render cleanly without console/
     await page.goto(`${env("CODEDEN_E2E_URL")}/channels`);
     await expect(page.getByTestId("channels-page")).toBeVisible();
     await page.getByTestId("channels-tab-connectors").click();
+    await expect(page.getByTestId("channels-connectors-section")).toBeVisible();
+    await expect(page.getByTestId("connector-card-telegram")).toBeVisible();
     await expect(page.getByTestId("email-social-section")).toBeVisible();
     await expect(page.getByTestId("channels-open-wizard-btn")).toBeVisible();
     await page.getByTestId("channels-tab-pairings").click();
@@ -532,7 +520,7 @@ test("S-06: Channels tabs and Inbox filter pills render cleanly without console/
   expect(errors).toEqual([]);
 });
 
-test("S-07: new session resolution on real server with deterministic codex provider", async ({
+test("S-07: real-server incidents overview/tracking contract and deterministic codex session resolution", async ({
   page,
 }) => {
   const errors = trackErrors(page);
@@ -545,6 +533,24 @@ test("S-07: new session resolution on real server with deterministic codex provi
     },
   });
   const project = await ensureProject(page);
+
+  await test.step("verify real-server /incidents overview and tracking contract without route mocks", async () => {
+    const overview = await api<Record<string, unknown>>(page, "GET", "/af/incidents");
+    expect(Array.isArray(overview.drafts), "GET /af/incidents drafts must be an array").toBe(true);
+    expect(
+      Array.isArray(overview.privateDrafts),
+      "GET /af/incidents privateDrafts must be an array",
+    ).toBe(true);
+    expect(typeof overview.publishSupported).toBe("boolean");
+    expect(overview.tracking && typeof overview.tracking === "object").toBe(true);
+
+    await page.goto(`${env("CODEDEN_E2E_URL")}/incidents`);
+    const incidentsPage = page.getByTestId("incidents-page");
+    await expect(incidentsPage).toBeVisible();
+    await expect(page.getByText(/초안 \d+건 · 민감 \d+건/)).toBeVisible();
+    await expect(page.getByTestId("incidents-shareable-list")).toBeVisible();
+    await expect(incidentsPage).not.toContainText("Invalid input");
+  });
 
   await test.step("resolve work on CODEDEN_E2E_REPO with real server codex session", async () => {
     await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project}/new`);
