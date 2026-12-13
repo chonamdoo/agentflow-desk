@@ -1,15 +1,23 @@
-import type { AutonomyLevel } from "@codeden/contracts";
+import type { AutonomyLevel, UserInputInit } from "@codeden/contracts";
+import { useQueryClient } from "@tanstack/react-query";
 import { FolderX, MessageSquareDashed } from "lucide-react";
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "@/components/common/bits";
 import { Composer } from "@/components/composer/composer";
 import { DraftOptions } from "@/components/composer/draft-options";
+import { NewSessionStarters } from "@/components/new-session-starters";
 import { ConflictCard } from "@/components/project/conflict-card";
 import { NewSessionHeader } from "@/components/project/new-session-header";
 import { useDraftPolicy } from "@/components/project/use-draft-policy";
 import { useStartDraft } from "@/components/project/use-start-draft";
+import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { resolveDraftChoice } from "@/lib/new-session";
+import {
+  getStarterCopy,
+  matchesProjectRepoIssueUrl,
+  type SeededIssueRef,
+} from "@/lib/new-session-starters";
 import {
   useEnabledProviders,
   useProject,
@@ -17,7 +25,8 @@ import {
   useSnapshot,
   useSnapshotData,
 } from "@/lib/queries";
-import { newSessionDraftKey, useComposerStore } from "@/stores/composer";
+import { getDraft, newSessionDraftKey, useComposerStore } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
 
 /**
@@ -26,10 +35,17 @@ import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
  * the session; the draft (text, options, work key) is kept in the browser until then.
  */
 export function NewSessionPage({ projectId }: { projectId: string }) {
+  const client = useClient();
+  const queryClient = useQueryClient();
   const loaded = useSnapshot().data !== undefined;
   const project = useProject(projectId);
   const providers = useEnabledProviders();
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const starterCopy = useMemo(() => getStarterCopy(lang), [lang]);
+  const draftKey = newSessionDraftKey(projectId);
+  const composerDraft = useComposerStore((s) => getDraft(s, draftKey));
+  const disconnected = useConnectionStore((s) => s.disconnected);
+  const hostMode = useConnectionStore((s) => s.hostMode);
   const defaultAutonomy = useSnapshotData<AutonomyLevel>(
     (s) => s.settings.autonomy.default,
     "auto",
@@ -56,9 +72,97 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   );
   const start = useStartDraft(projectId, resolved, draft.workKey, policy);
   const checks = useProjectChecks(projectId);
+  const [composingProjectId, setComposingProjectId] = useState<string | null>(null);
+  const [seededIssue, setSeededIssue] = useState<SeededIssueRef | null>(null);
+  const [issueSendBlocked, setIssueSendBlocked] = useState<{
+    projectId: string;
+    message: string;
+  } | null>(null);
+  const [verifyingProjectId, setVerifyingProjectId] = useState<string | null>(null);
+  const activeProjectIdRef = useRef(projectId);
+  const sendCheckSeqRef = useRef(0);
+  const verifyingProjectRef = useRef<string | null>(null);
+  activeProjectIdRef.current = projectId;
+
+  const draftHasText = composerDraft.text.trim().length > 0;
+  const activeComposing = composingProjectId === projectId;
+  const activeSeededIssue =
+    seededIssue && seededIssue.projectId === projectId && draftHasText ? seededIssue : null;
+  const activeIssueSendBlocked =
+    issueSendBlocked && issueSendBlocked.projectId === projectId && draftHasText
+      ? issueSendBlocked.message
+      : null;
+  const verifyingIssueSend = verifyingProjectId === projectId;
 
   // Open ready to type, like a session.
   useEffect(() => useComposerStore.getState().focus(), []);
+
+  const handleSend = async (input: UserInputInit) => {
+    if (verifyingProjectRef.current === projectId) return;
+    if (!activeSeededIssue) {
+      start.send(input);
+      return;
+    }
+    const targetProjectId = projectId;
+    const issueNumber = activeSeededIssue.number;
+    const offline =
+      disconnected || (typeof navigator !== "undefined" && navigator.onLine === false);
+    if (offline || !project || project.kind !== "github" || project.archivedAt) {
+      setSeededIssue(null);
+      setIssueSendBlocked({
+        projectId: targetProjectId,
+        message: starterCopy.issueSendBlockedUnverified(issueNumber),
+      });
+      return;
+    }
+    const seq = ++sendCheckSeqRef.current;
+    verifyingProjectRef.current = targetProjectId;
+    setVerifyingProjectId(targetProjectId);
+    setIssueSendBlocked(null);
+    try {
+      const fresh = await client.github.issue(targetProjectId, issueNumber);
+      if (sendCheckSeqRef.current !== seq || activeProjectIdRef.current !== targetProjectId) {
+        return;
+      }
+      if (
+        fresh.projectId !== targetProjectId ||
+        fresh.state !== "open" ||
+        fresh.closedAt !== null ||
+        !matchesProjectRepoIssueUrl(
+          fresh.url,
+          project.github.owner,
+          project.github.repo,
+          issueNumber,
+        )
+      ) {
+        setSeededIssue(null);
+        setIssueSendBlocked({
+          projectId: targetProjectId,
+          message: starterCopy.issueSendBlockedClosed(issueNumber),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["github", "issues", targetProjectId, "open"],
+        });
+        return;
+      }
+      setSeededIssue(null);
+      start.send(input);
+    } catch {
+      if (sendCheckSeqRef.current !== seq || activeProjectIdRef.current !== targetProjectId) {
+        return;
+      }
+      setSeededIssue(null);
+      setIssueSendBlocked({
+        projectId: targetProjectId,
+        message: starterCopy.issueSendBlockedUnverified(issueNumber),
+      });
+    } finally {
+      if (sendCheckSeqRef.current === seq) {
+        verifyingProjectRef.current = null;
+        setVerifyingProjectId(null);
+      }
+    }
+  };
 
   // Nothing until the snapshot has loaded, so a cold start never flashes "not found".
   if (!loaded) return null;
@@ -70,15 +174,32 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
     );
   }
 
+  const draftActionBlockedReason =
+    policy.message ??
+    (project.killSwitch
+      ? starterCopy.blockedNotice
+      : project.archivedAt
+        ? starterCopy.blockedNotice
+        : hostMode === "boot-hold"
+          ? starterCopy.blockedNotice
+          : resolved.provider === null
+            ? starterCopy.blockedNotice
+            : null);
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col" data-testid="new-session">
+    <div
+      className="flex min-h-0 flex-1 flex-col"
+      data-testid="new-session"
+      onCompositionStart={() => setComposingProjectId(projectId)}
+      onCompositionEnd={() => setComposingProjectId(null)}
+    >
       <NewSessionHeader
         project={project}
         workKey={draft.workKey}
         onWorkKey={(key) => setWorkKey(projectId, key)}
       />
-      <div className="flex min-h-0 flex-1 flex-col justify-end overflow-y-auto px-4 pb-8 scroll-pb-8 scroll-thin sm:px-6">
-        <div className="mx-auto flex w-full max-w-[860px] flex-col items-center py-8 text-center">
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-6 scroll-pb-6 scroll-thin sm:px-6">
+        <div className="mx-auto mt-auto flex w-full max-w-[860px] flex-col items-center py-4 text-center">
           <div className="card mb-4 flex size-12 items-center justify-center text-[var(--fg3)]">
             <MessageSquareDashed className="size-5" />
           </div>
@@ -132,6 +253,19 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                 : t("newSession.checksOff")}
             </span>
           </div>
+          <NewSessionStarters
+            key={project.id}
+            project={project}
+            lang={lang}
+            supportsSlashCommands={resolved.provider !== null}
+            isComposing={activeComposing}
+            hasConflict={Boolean(start.conflict)}
+            sending={start.sending || verifyingIssueSend}
+            draftActionBlockedReason={draftActionBlockedReason}
+            issueSendBlockedMessage={activeIssueSendBlocked}
+            onDismissIssueSendBlocked={() => setIssueSendBlocked(null)}
+            onSeededIssueChange={setSeededIssue}
+          />
         </div>
       </div>
       {start.conflict && (
@@ -198,8 +332,8 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             </div>
           ) : null
         }
-        sending={start.sending || !!policy.message}
-        onSend={(input) => start.send(input)}
+        sending={start.sending || !!policy.message || verifyingIssueSend}
+        onSend={(input) => void handleSend(input)}
       />
     </div>
   );
