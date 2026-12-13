@@ -10,24 +10,32 @@ import android.view.Window
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.agentflow.mobile.biometric.ActivityBiometricSigner
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.NotificationDeepLinkGateState
+import com.agentflow.mobile.core.model.NotificationDeepLinkParser
+import com.agentflow.mobile.core.model.NotificationDeepLinkTarget
+import com.agentflow.mobile.core.model.QaResumeAnchor
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.DisplayMode
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
-import com.agentflow.mobile.core.model.QaDeepLinkParser
-import com.agentflow.mobile.core.model.QaPushPayloadParser
-import com.agentflow.mobile.core.model.QaResumeAnchor
 import com.agentflow.mobile.ui.AgentFlowAppShell
 import com.agentflow.mobile.ui.BiometricAuthGate
-import com.agentflow.mobile.biometric.ActivityBiometricSigner
+import com.agentflow.mobile.ui.components.NotificationDeepLinkGateOverlay
+import com.agentflow.mobile.viewmodel.NotificationDeepLinkViewModel
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
 
@@ -56,8 +64,9 @@ class MainActivity : FragmentActivity() {
     @Inject lateinit var biometricSigner: ActivityBiometricSigner
     @Inject lateinit var devicePrefs: DevicePrefs
 
+    private val notificationDeepLinkViewModel: NotificationDeepLinkViewModel by viewModels()
+
     private var pendingPairingUri by mutableStateOf<String?>(null)
-    private var pendingQaAnchor by mutableStateOf<QaResumeAnchor?>(null)
     private var lastDarkTheme: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -68,32 +77,91 @@ class MainActivity : FragmentActivity() {
         )
         applyEdgeToEdgeAppearance(initialDarkTheme, window.decorView)
         biometricSigner.activity = this
-        captureIncomingIntent(intent)
+
+        if (savedInstanceState != null) {
+            restoreNotificationDeepLinkState(savedInstanceState)
+        } else {
+            captureIncomingIntent(intent)
+        }
 
         setContent {
             val prefs by devicePrefs.state.collectAsStateWithLifecycle()
+            val machineState by notificationDeepLinkViewModel.machineState.collectAsStateWithLifecycle()
+            val gate = machineState.gate
             val darkTheme = resolveDarkTheme(prefs.displayMode, isSystemInDarkTheme())
             val view = LocalView.current
             DisposableEffect(darkTheme, view) {
                 applyEdgeToEdgeAppearance(darkTheme, view)
                 onDispose {}
             }
-            AgentFlowTheme(darkTheme = darkTheme) {
-                AgentFlowAppShell(
-                    incomingPairingUri = pendingPairingUri,
-                    onPairingUriConsumed = { pendingPairingUri = null },
-                    incomingQaAnchor = pendingQaAnchor,
-                    onQaAnchorConsumed = { pendingQaAnchor = null },
-                    onRequestBiometric = { title, subtitle, onResult ->
-                        BiometricAuthGate.authenticate(
-                            activity = this@MainActivity,
-                            title = title,
-                            subtitle = subtitle,
-                            onResult = onResult,
-                        )
-                    },
-                )
+
+            LaunchedEffect(gate) {
+                if (gate is NotificationDeepLinkGateState.LockedPendingAuth) {
+                    triggerDeepLinkBiometric(gate.promptTitle, gate.promptSubtitle)
+                }
             }
+
+            val readyRoute = gate as? NotificationDeepLinkGateState.ReadyToRoute
+            val readyQaAnchor: QaResumeAnchor? =
+                (readyRoute?.request?.target as? NotificationDeepLinkTarget.QaDetail)?.anchor
+            val readyNotificationTarget: NotificationDeepLinkTarget? =
+                readyRoute?.request?.target?.takeUnless { it is NotificationDeepLinkTarget.QaDetail }
+
+            AgentFlowTheme(darkTheme = darkTheme) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    AgentFlowAppShell(
+                        incomingPairingUri = pendingPairingUri,
+                        onPairingUriConsumed = { pendingPairingUri = null },
+                        incomingQaAnchor = readyQaAnchor,
+                        onQaAnchorConsumed = {
+                            readyRoute?.let { notificationDeepLinkViewModel.onRouteConsumed(it.request.deliveryId) }
+                        },
+                        incomingNotificationTarget = readyNotificationTarget,
+                        onNotificationTargetConsumed = {
+                            readyRoute?.let { notificationDeepLinkViewModel.onRouteConsumed(it.request.deliveryId) }
+                        },
+                        onRequestBiometric = { title, subtitle, onResult ->
+                            BiometricAuthGate.authenticate(
+                                activity = this@MainActivity,
+                                title = title,
+                                subtitle = subtitle,
+                                onResult = onResult,
+                            )
+                        },
+                    )
+                    NotificationDeepLinkGateOverlay(
+                        gate = gate,
+                        onAuthenticate = {
+                            val locked = gate as? NotificationDeepLinkGateState.LockedPendingAuth
+                            if (locked != null) {
+                                triggerDeepLinkBiometric(locked.promptTitle, locked.promptSubtitle)
+                            }
+                        },
+                        onRetryAuth = notificationDeepLinkViewModel::retryAuth,
+                        onDismiss = notificationDeepLinkViewModel::dismiss,
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onStop() {
+        notificationDeepLinkViewModel.onBackgroundOrScreenOff()
+        super.onStop()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        val consumed = ArrayList(notificationDeepLinkViewModel.consumedDeliveryIds())
+        if (consumed.isNotEmpty()) {
+            outState.putStringArrayList(STATE_CONSUMED_DELIVERY_IDS, consumed)
+        }
+        val pending = notificationDeepLinkViewModel.pendingRequestForSave()
+        if (pending != null) {
+            val map = NotificationDeepLinkParser.toBundleMap(pending)
+            val bundle = Bundle()
+            map.forEach { (k, v) -> bundle.putString(k, v) }
+            outState.putBundle(STATE_PENDING_DEEP_LINK, bundle)
         }
     }
 
@@ -122,11 +190,47 @@ class MainActivity : FragmentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         captureIncomingIntent(intent)
+    }
+
+    private fun triggerDeepLinkBiometric(title: String, subtitle: String) {
+        val available = BiometricAuthGate.isStrongAvailable(this)
+        if (!available) {
+            notificationDeepLinkViewModel.onBiometricResult(succeeded = false, biometricAvailable = false)
+            return
+        }
+        BiometricAuthGate.authenticate(
+            activity = this,
+            title = title,
+            subtitle = subtitle,
+            onResult = { verified ->
+                notificationDeepLinkViewModel.onBiometricResult(succeeded = verified, biometricAvailable = true)
+            },
+        )
+    }
+
+    private fun restoreNotificationDeepLinkState(savedInstanceState: Bundle) {
+        val consumed = savedInstanceState.getStringArrayList(STATE_CONSUMED_DELIVERY_IDS)
+        if (consumed != null) {
+            notificationDeepLinkViewModel.restoreConsumedDeliveries(consumed)
+        }
+        val pendingBundle = savedInstanceState.getBundle(STATE_PENDING_DEEP_LINK)
+        if (pendingBundle != null) {
+            val map = buildMap {
+                for (key in pendingBundle.keySet()) {
+                    pendingBundle.getString(key)?.let { put(key, it) }
+                }
+            }
+            NotificationDeepLinkParser.fromBundleMap(map, System.currentTimeMillis())?.let { restored ->
+                notificationDeepLinkViewModel.receiveRequest(restored)
+            }
+        }
     }
 
     private fun captureIncomingIntent(intent: Intent?) {
         val data = intent?.data
+        val nowMs = System.currentTimeMillis()
         if (data != null) {
             val scheme = data.scheme?.lowercase()
             val host = data.host?.lowercase()
@@ -136,8 +240,8 @@ class MainActivity : FragmentActivity() {
                 pendingPairingUri = data.toString()
                 return
             }
-            QaDeepLinkParser.parse(data.toString())?.let { anchor ->
-                pendingQaAnchor = anchor
+            NotificationDeepLinkParser.parseUri(data.toString(), nowMs)?.let { request ->
+                notificationDeepLinkViewModel.receiveRequest(request)
                 return
             }
         }
@@ -147,8 +251,13 @@ class MainActivity : FragmentActivity() {
                 extras.getString(key)?.let { put(key, it) }
             }
         }
-        QaPushPayloadParser.parseFromMap(extraMap)?.let { payload ->
-            pendingQaAnchor = payload.toResumeAnchor()
+        NotificationDeepLinkParser.parseExtras(extraMap, nowMs)?.let { request ->
+            notificationDeepLinkViewModel.receiveRequest(request)
         }
+    }
+
+    private companion object {
+        const val STATE_CONSUMED_DELIVERY_IDS = "af_notif_consumed_delivery_ids"
+        const val STATE_PENDING_DEEP_LINK = "af_notif_pending_deep_link"
     }
 }

@@ -138,6 +138,8 @@ fun AgentFlowAppShell(
     onPairingUriConsumed: () -> Unit,
     incomingQaAnchor: QaResumeAnchor? = null,
     onQaAnchorConsumed: () -> Unit = {},
+    incomingNotificationTarget: com.agentflow.mobile.core.model.NotificationDeepLinkTarget? = null,
+    onNotificationTargetConsumed: () -> Unit = {},
     onRequestBiometric: (title: String, subtitle: String, onResult: (Boolean) -> Unit) -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -274,6 +276,52 @@ fun AgentFlowAppShell(
             ),
         )
         onQaAnchorConsumed()
+    }
+
+    LaunchedEffect(incomingNotificationTarget) {
+        val target = incomingNotificationTarget ?: return@LaunchedEffect
+        backStack.clear()
+        backStack.add(AppDestination.Home)
+        when (target) {
+            is com.agentflow.mobile.core.model.NotificationDeepLinkTarget.Approval -> {
+                backStack.add(AppDestination.Approvals)
+                backStack.add(AppDestination.Approval(target.approvalId))
+            }
+            is com.agentflow.mobile.core.model.NotificationDeepLinkTarget.BotThread -> {
+                backStack.add(AppDestination.Bots)
+                backStack.add(AppDestination.BotThread(target.botId))
+            }
+            is com.agentflow.mobile.core.model.NotificationDeepLinkTarget.ProjectSession -> {
+                backStack.add(AppDestination.Projects)
+                backStack.add(AppDestination.ProjectSession(sessionId = target.sessionId, projectName = target.projectName))
+            }
+            is com.agentflow.mobile.core.model.NotificationDeepLinkTarget.RoomThread -> {
+                backStack.add(AppDestination.Bots)
+                backStack.add(AppDestination.RoomThread(target.roomId))
+            }
+            is com.agentflow.mobile.core.model.NotificationDeepLinkTarget.QaDetail -> {
+                val anchor = target.anchor
+                qaViewModel.openDetail(
+                    afRun = anchor.afRun,
+                    requestId = anchor.requestId,
+                    attempt = anchor.attempt,
+                    platform = anchor.platform,
+                )
+                backStack.add(AppDestination.QaList)
+                backStack.add(
+                    AppDestination.QaDetail(
+                        afRun = anchor.afRun,
+                        requestId = anchor.requestId,
+                        attempt = anchor.attempt,
+                        platform = anchor.platform?.wire,
+                    ),
+                )
+            }
+            com.agentflow.mobile.core.model.NotificationDeepLinkTarget.NotificationsInbox -> {
+                backStack.add(AppDestination.Notifications)
+            }
+        }
+        onNotificationTargetConsumed()
     }
 
     LaunchedEffect(inboxViewModel) {
@@ -898,8 +946,17 @@ fun AgentFlowAppShell(
                         onSelectFilter = notificationsViewModel::selectFilter,
                         onMarkAllRead = notificationsViewModel::markAllRead,
                         onOpenEntry = { entry ->
-                            snapshot?.evidence?.firstOrNull { it.sessionId != null && it.sessionId == entry.sessionId }
-                                ?.let { push(AppDestination.EvidenceDetail(it.runId)) }
+                            when (val route = com.agentflow.mobile.core.model.NotificationEntryRouteResolver.resolve(entry, snapshot)) {
+                                is com.agentflow.mobile.core.model.NotificationEntryRoute.Approval ->
+                                    push(AppDestination.Approval(route.approvalId))
+                                is com.agentflow.mobile.core.model.NotificationEntryRoute.EvidenceDetail ->
+                                    push(AppDestination.EvidenceDetail(route.runId))
+                                is com.agentflow.mobile.core.model.NotificationEntryRoute.BotThread ->
+                                    push(AppDestination.BotThread(route.botId))
+                                is com.agentflow.mobile.core.model.NotificationEntryRoute.ProjectSession ->
+                                    push(AppDestination.ProjectSession(sessionId = route.sessionId, projectName = route.projectName))
+                                null -> Unit
+                            }
                         },
                         onBack = ::pop,
                     )
