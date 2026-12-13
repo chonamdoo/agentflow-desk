@@ -86,18 +86,22 @@ object AgUiStateReducer {
 
     fun reduce(state: AgUiStreamState, event: AgUiEvent): AgUiStreamState {
         return when (event) {
-            is AgUiEvent.RunStarted -> state.copy(
-                threadId = event.threadId,
-                activeRunId = event.runId,
-                isRunning = true,
-                lastOutcome = null,
-                activeInterrupt = null,
-                lastError = null,
-                liveProgressLabel = null,
-                liveProgressPhase = null,
-                terminalRunIds = (state.terminalRunIds - event.runId).toImmutableSet(),
-                lastEventTimestamp = event.timestamp,
-            )
+            is AgUiEvent.RunStarted -> {
+                if (event.runId in state.terminalRunIds) {
+                    return state
+                }
+                state.copy(
+                    threadId = event.threadId,
+                    activeRunId = event.runId,
+                    isRunning = true,
+                    lastOutcome = null,
+                    activeInterrupt = null,
+                    lastError = null,
+                    liveProgressLabel = null,
+                    liveProgressPhase = null,
+                    lastEventTimestamp = event.timestamp,
+                )
+            }
 
             is AgUiEvent.RunFinished -> state.copy(
                 threadId = event.threadId,
@@ -105,6 +109,7 @@ object AgUiStateReducer {
                 isRunning = false,
                 lastOutcome = event.outcome,
                 activeInterrupt = if (event.outcome == AgUiRunOutcome.INTERRUPT) event.interrupt else null,
+                activeSteps = if (event.outcome == AgUiRunOutcome.INTERRUPT) state.activeSteps else persistentListOf(),
                 liveProgressLabel = null,
                 liveProgressPhase = null,
                 terminalRunIds = appendBoundedId(state.terminalRunIds, event.runId),
@@ -123,6 +128,9 @@ object AgUiStateReducer {
             )
 
             is AgUiEvent.StepStarted -> {
+                if (event.runId in state.terminalRunIds) {
+                    return state
+                }
                 val updatedActive = if (event.stepName in state.activeSteps) {
                     state.activeSteps
                 } else {
@@ -136,16 +144,27 @@ object AgUiStateReducer {
                 )
             }
 
-            is AgUiEvent.StepFinished -> state.copy(
-                threadId = event.threadId,
-                activeRunId = event.runId,
-                activeSteps = state.activeSteps.filterNot { it == event.stepName }.toImmutableList(),
-                completedSteps = (state.completedSteps + event.stepName).toImmutableList(),
-                lastEventTimestamp = event.timestamp,
-            )
+            is AgUiEvent.StepFinished -> {
+                if (event.runId in state.terminalRunIds && event.stepName !in state.activeSteps) {
+                    return state
+                }
+                state.copy(
+                    threadId = event.threadId,
+                    activeRunId = event.runId,
+                    activeSteps = state.activeSteps.filterNot { it == event.stepName }.toImmutableList(),
+                    completedSteps = (state.completedSteps + event.stepName).toImmutableList(),
+                    lastEventTimestamp = event.timestamp,
+                )
+            }
 
             is AgUiEvent.TextMessageStart -> {
+                if (event.messageId in state.terminalMessageIds) {
+                    return state
+                }
                 val existing = state.messages.indexOfFirst { it.messageId == event.messageId }
+                if (existing >= 0 && state.messages[existing].completed) {
+                    return state
+                }
                 val message = AgUiTextMessage(
                     messageId = event.messageId,
                     role = event.role,
@@ -162,7 +181,13 @@ object AgUiStateReducer {
             }
 
             is AgUiEvent.TextMessageContent -> {
+                if (event.messageId in state.terminalMessageIds) {
+                    return state
+                }
                 val existing = state.messages.indexOfFirst { it.messageId == event.messageId }
+                if (existing >= 0 && state.messages[existing].completed) {
+                    return state
+                }
                 val updated = if (existing >= 0) {
                     state.messages.toMutableList().apply {
                         val prev = this[existing]
