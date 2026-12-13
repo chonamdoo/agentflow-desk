@@ -16,10 +16,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -66,6 +69,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.components.BrandLogo
 import com.agentflow.mobile.core.designsystem.components.MarkdownText
@@ -173,6 +177,7 @@ fun BriefingScreen(
 
     var showQuickMenu by rememberSaveable { mutableStateOf(false) }
     var showQuickActions by rememberSaveable { mutableStateOf(false) }
+    val composerFocus = remember { FocusRequester() }
 
     val voiceController = rememberVoiceInputController(
         currentText = state.input,
@@ -198,6 +203,7 @@ fun BriefingScreen(
             .imePadding(),
     ) {
         HomeTopChrome(
+            title = projects.firstOrNull { it.projectId == state.selectedProjectId }?.name ?: "홈",
             statusPill = topStatusPill,
             onOpenDrawer = { showQuickMenu = true },
             onClickStatusPill = { handlePillAction(topStatusPill.action) },
@@ -225,6 +231,22 @@ fun BriefingScreen(
                 HomeIdleCanvas(
                     greeting = greeting,
                     heroStatusPill = heroStatusPill,
+                    guide = if (contentState is HomeContentState.Loaded && !hostOffline) {
+                        {
+                            HomeRequestGuide(
+                                hostName = home.activeHost?.displayName.orEmpty(),
+                                projects = projects,
+                                projectId = state.selectedProjectId,
+                                showExamples = showFollowUps && state.input.isEmpty() && !state.isSending,
+                                onOpenSearch = onOpenSearch,
+                                onOpenSession = onOpenProjectSession,
+                                onEdit = { prompt ->
+                                    onEdit(prompt)
+                                    composerFocus.requestFocus()
+                                },
+                            )
+                        }
+                    } else null,
                     attentionSection = attentionSection,
                     isLoading = contentState == HomeContentState.Loading,
                     hostStatus = hostStatus,
@@ -266,7 +288,8 @@ fun BriefingScreen(
         val canSelectModel = writable && !BriefingReducer.isProjectTargetedInput(state)
         UnifiedChatComposer(
             value = state.input,
-            placeholder = "무엇이든 물어보세요",
+            placeholder = "메시지를 입력하세요",
+            focusRequester = composerFocus,
             canSend = canSend,
             isSending = state.isSending,
             onEdit = onEdit,
@@ -364,6 +387,7 @@ fun BriefingScreen(
 
 @Composable
 private fun HomeTopChrome(
+    title: String,
     statusPill: HomeStatusPill,
     onOpenDrawer: () -> Unit,
     onClickStatusPill: () -> Unit,
@@ -378,6 +402,16 @@ private fun HomeTopChrome(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         FloatingDrawerButton(onClick = onOpenDrawer)
+        Text(
+            title,
+            modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+            fontSize = 19.sp,
+            fontWeight = FontWeight.Bold,
+            textAlign = TextAlign.Center,
+            color = tokens.fg,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
         FloatingConnectionStatusPill(
             pill = statusPill,
             onClick = onClickStatusPill,
@@ -502,6 +536,7 @@ private fun FloatingConnectionStatusPill(
 private fun HomeIdleCanvas(
     greeting: String,
     heroStatusPill: HomeStatusPill?,
+    guide: (@Composable () -> Unit)?,
     attentionSection: HomeAttentionSectionModel?,
     isLoading: Boolean,
     hostStatus: HostStatus?,
@@ -519,7 +554,7 @@ private fun HomeIdleCanvas(
         modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 8.dp),
+            .padding(horizontal = 16.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (hostStatus != null && hostStatus.mode != HostMode.NORMAL) {
@@ -538,6 +573,12 @@ private fun HomeIdleCanvas(
                 onOpenApprovals = onOpenApprovals,
                 onOpenQaList = onOpenQaList,
             )
+        }
+
+        if (guide != null) {
+            if (heroStatusPill != null) HeroActionPill(pill = heroStatusPill, onClick = onClickHeroPill)
+            guide()
+            return@Column
         }
 
         Box(
@@ -588,6 +629,85 @@ private fun HomeIdleCanvas(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun HomeRequestGuide(
+    hostName: String,
+    projects: List<RegisteredProject>,
+    projectId: String?,
+    showExamples: Boolean,
+    onOpenSearch: () -> Unit,
+    onOpenSession: (String, String, String) -> Unit,
+    onEdit: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    val recent = remember(projects, projectId) {
+        projects.asSequence()
+            .filter { projectId == null || it.projectId == projectId }
+            .flatMap { project -> project.sessions.asSequence().filter { it.projectId == project.projectId } }
+            .filterNot { it.isArchived }
+            .maxByOrNull { it.updatedAtEpochMs }
+    }
+    val failed = recent?.statusTone == StatusTone.FAILED
+    val heading = MaterialTheme.typography.titleMedium.copy(fontSize = 17.sp, lineHeight = 25.sp, fontWeight = FontWeight.SemiBold)
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(7.dp)) {
+        Text("무엇을 맡길까요?", color = tokens.fg, style = MaterialTheme.typography.headlineSmall, fontSize = 25.sp, lineHeight = 31.sp, fontWeight = FontWeight.Bold)
+        if (hostName.isNotBlank()) Text("$hostName · 연결됨", color = tokens.fg3, fontSize = 15.sp)
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Text(if (failed) "이어서 확인할 일" else "최근 대화", color = tokens.fg, style = heading, modifier = Modifier.weight(1f))
+            TextButton(onClick = onOpenSearch) {
+                Text("전체 대화", color = tokens.accent)
+                Icon(DsIcons.Chevron, null, Modifier.size(15.dp), tint = tokens.accent)
+            }
+        }
+        if (recent != null) {
+            val project = projects.first { it.projectId == recent.projectId }
+            Row(
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(tokens.s1)
+                    .clickable(role = Role.Button) { onOpenSession(project.projectId, project.name, recent.sessionId) }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(if (failed) DsIcons.Warning else DsIcons.TabThreads, null, tint = if (failed) tokens.needs else tokens.accent)
+                Column(Modifier.weight(1f)) {
+                    Text(recent.title, color = tokens.fg, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text("${project.name} · ${recent.statusLabelKo} · 이전 대화 열기", color = tokens.fg3, fontSize = 13.sp)
+                }
+                Icon(DsIcons.Chevron, null, Modifier.size(15.dp), tint = tokens.fg3)
+            }
+        }
+        if (showExamples) {
+            Text("새 요청 예시", style = heading, color = tokens.fg, modifier = Modifier.padding(top = 5.dp))
+            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                RequestExample("주요 폴더와 처음 읽을 파일을 알려 줘", DsIcons.Folder, tokens.accent, onEdit, Modifier.weight(1f))
+                RequestExample("최근 변경에서 주의할 부분을 짚어 줘", DsIcons.TabBoard, tokens.running, onEdit, Modifier.weight(1f))
+            }
+            Text("누르면 입력창에서 수정할 수 있어요.", color = tokens.fg3, fontSize = 13.sp)
+        }
+    }
+}
+
+@Composable
+private fun RequestExample(
+    prompt: String,
+    icon: ImageVector,
+    tint: Color,
+    onEdit: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    val shape = RoundedCornerShape(18.dp)
+    Column(
+        modifier = modifier.fillMaxHeight().clip(shape).background(tokens.s1).border(1.dp, tokens.line, shape)
+            .clickable(role = Role.Button) { onEdit(prompt) }.padding(13.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(icon, null, Modifier.size(36.dp).background(tint.copy(alpha = 0.12f), RoundedCornerShape(11.dp)).padding(8.dp), tint = tint)
+        Text(prompt, color = tokens.fg, fontSize = 15.sp, lineHeight = 22.sp, fontWeight = FontWeight.Medium)
     }
 }
 
