@@ -1255,29 +1255,29 @@ fn commit_time_revalidation_enforces_exact_expiry_boundary_node_revocation_devic
         })
         .expect("deadline");
 
-    let shrunk_catalog = db
-        .report_qa_attempt_with_evidence_at(
-            Some("req-multi"),
-            Some("android"),
-            Some(1),
-            &json!({
-                "leaseId": l1,
-                "nodeId": "node-multi",
-                "afRun": "run-multi",
-                "verdict": "PASS",
-                "deviceId": "dev-2",
-                "devices": [{ "id": "dev-2", "platform": "android" }],
-                "builtCommitSha": "1234567890abcdef",
-                "checkoutSha": "1234567890abcdef",
-                "artifactSha256": sha,
-                "installedSha256": sha,
-                "appQaRunId": "dq-req-multi-android-1",
-                "requiredTestIds": ["smoke.launch"],
-                "tests": [{ "id": "smoke.launch", "status": "PASS", "deviceId": "dev-2" }]
-            }),
-            deadline_mono - 1,
-        )
-        .expect("shrunk catalog blocked");
+    let shrunk_catalog = af_desk_db::test_support::report_qa_attempt_with_evidence_at(
+        &db,
+        Some("req-multi"),
+        Some("android"),
+        Some(1),
+        &json!({
+            "leaseId": l1,
+            "nodeId": "node-multi",
+            "afRun": "run-multi",
+            "verdict": "PASS",
+            "deviceId": "dev-2",
+            "devices": [{ "id": "dev-2", "platform": "android" }],
+            "builtCommitSha": "1234567890abcdef",
+            "checkoutSha": "1234567890abcdef",
+            "artifactSha256": sha,
+            "installedSha256": sha,
+            "appQaRunId": "dq-req-multi-android-1",
+            "requiredTestIds": ["smoke.launch"],
+            "tests": [{ "id": "smoke.launch", "status": "PASS", "deviceId": "dev-2" }]
+        }),
+        deadline_mono - 1,
+    )
+    .expect("shrunk catalog blocked");
     assert_eq!(shrunk_catalog["verdict"], "BLOCKED");
     assert_eq!(shrunk_catalog["code"], "suite_mismatch");
 
@@ -1306,7 +1306,8 @@ fn commit_time_revalidation_enforces_exact_expiry_boundary_node_revocation_devic
         })
         .expect("deadline 2");
 
-    let exact_expiry = db.report_qa_attempt_with_evidence_at(
+    let exact_expiry = af_desk_db::test_support::report_qa_attempt_with_evidence_at(
+        &db,
         Some("req-multi"),
         Some("android"),
         Some(2),

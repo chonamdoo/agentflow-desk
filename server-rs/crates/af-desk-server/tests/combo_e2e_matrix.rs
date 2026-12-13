@@ -1352,6 +1352,77 @@ async fn matrix_d2a_pairwise_bot_runs_e2e() {
 }
 
 #[tokio::test]
+async fn coordinator_preflight_respects_selected_room_members() {
+    let harness = SandboxHarness::start("coordinator-targets").await;
+    install_all_ok(&harness);
+    for (id, provider) in [
+        ("lead", SupportedProvider::Agy),
+        ("writer", SupportedProvider::Claude),
+        ("editor", SupportedProvider::Claude),
+    ] {
+        create_bot_with_mode(&harness, id, provider, BotWriteMode::WorkspaceWrite).await;
+    }
+    for (room_id, request, expected) in [
+        (
+            "explicit-target",
+            json!({"content":"review", "replyTarget":{"mode":"bot","botId":"writer"}}),
+            vec!["writer"],
+        ),
+        (
+            "single-mention",
+            json!({"content":"@editor review"}),
+            vec!["editor"],
+        ),
+        (
+            "multiple-mentions",
+            json!({"content":"@editor @writer review"}),
+            vec!["editor", "writer"],
+        ),
+        ("implicit-coordinator", json!({"content":"review"}), vec![]),
+        (
+            "explicit-coordinator",
+            json!({"content":"review", "replyTarget":{"mode":"bot","botId":"lead"}}),
+            vec![],
+        ),
+    ] {
+        let (status, created) = harness
+            .request(
+                Method::POST,
+                "/api/bots/rooms",
+                Some(json!({
+                    "roomId": room_id, "name": room_id, "mode":"coordinator",
+                    "members":["lead","writer","editor"], "coordinatorBotId":"lead",
+                    "autoRun":false
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{room_id}: {created}");
+        let (status, sent) = harness
+            .request(
+                Method::POST,
+                &format!("/api/bots/rooms/{room_id}/messages"),
+                Some(request),
+            )
+            .await;
+        if expected.is_empty() {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{room_id}: {sent}");
+            assert_eq!(sent["error"]["code"], "capability_unavailable");
+            assert_eq!(sent["error"]["capability"], "providers.agy_read_only");
+            continue;
+        }
+        assert_eq!(status, StatusCode::OK, "{room_id}: {sent}");
+        let room = wait_room_settled(&harness, room_id, 1 + expected.len()).await;
+        let messages = room["messages"].as_array().expect("room messages");
+        assert_eq!(messages.len(), 1 + expected.len(), "{room_id}: {room}");
+        for (reply, bot_id) in messages[1..].iter().zip(expected) {
+            assert_eq!(reply["senderRole"], "assistant", "{room_id}: {reply}");
+            assert_eq!(reply["senderBotId"], bot_id, "{room_id}: {reply}");
+        }
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn matrix_d2b_pairwise_rooms_e2e() {
     let harness = SandboxHarness::start("matrix-d2b").await;
     for (idx, row) in d2b_pairwise_rows().into_iter().enumerate() {
