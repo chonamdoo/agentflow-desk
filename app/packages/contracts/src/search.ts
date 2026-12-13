@@ -11,8 +11,6 @@ import { Id, Role, Timestamp } from "./common";
 export const TRANSCRIPT_SEARCH_DEFAULT_LIMIT = 20;
 /** Most hits one request returns; page with `cursor` for more. */
 export const TRANSCRIPT_SEARCH_MAX_LIMIT = 100;
-/** Search terms shorter than this can't use the index on their own (trigram index, §6). */
-export const TRANSCRIPT_SEARCH_MIN_TERM = 3;
 
 /** A boolean from a query string (`true`/`false`) or from code. */
 const QueryBoolean = z.union([

@@ -136,8 +136,6 @@ export const enPages = {
   "search.emptyTitle": "Search every transcript",
   "search.emptyBody":
     "Find what was asked, answered or run in any session, archived ones included: a message, a command, a file path.",
-  "search.keepTypingTitle": "Keep typing",
-  "search.keepTypingBody": "Search needs a word of at least 3 characters.",
   "search.errorTitle": "Couldn't search transcripts",
   "search.noMatchesTitle": "No matches",
   "search.noMatchesFiltered": "Nothing in these sessions contains every word of “{query}”.",

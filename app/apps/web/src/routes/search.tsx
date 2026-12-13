@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from "react";
 import { EmptyState, Hotkey } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { SnippetText } from "@/components/search/snippet-text";
+import { UnauthorizedScreen } from "@/components/shell/unauthorized";
 import { FilterChip } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -22,7 +23,6 @@ import { ago } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useProject, useSession, useSnapshotData } from "@/lib/queries";
 import {
-  canSearchTranscripts,
   hitKindLabel,
   hitLinkSearch,
   roleBadge,
@@ -108,7 +108,7 @@ function HitRow({ hit, terms }: { hit: TranscriptSearchHit; terms: string[] }) {
 
 function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }) {
   const { t } = useI18n();
-  const { hits, query, error, offline, searching, hasMore, loadingMore, loadMore } =
+  const { hits, query, error, offline, unauthorized, searching, hasMore, loadingMore, loadMore } =
     useTranscriptSearchPages(q, { ...filters, limit: PAGE });
   const [locationState, setLocationState] = useState<{ q: string; value: string }>({
     q,
@@ -136,13 +136,7 @@ function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }
       </div>
     );
   }
-  if (!canSearchTranscripts(q)) {
-    return (
-      <EmptyState icon={<TextSearch />} title={t("search.keepTypingTitle")} className="py-16">
-        {t("search.keepTypingBody")}
-      </EmptyState>
-    );
-  }
+  if (unauthorized) return <UnauthorizedScreen />;
   if (offline) {
     return <EmptyState icon={<SearchX />} title={t("ambient.offline")} className="py-16" />;
   }

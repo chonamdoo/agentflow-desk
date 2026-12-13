@@ -1,21 +1,8 @@
-import {
-  type Role,
-  type Session,
-  TRANSCRIPT_SEARCH_MIN_TERM,
-  type TranscriptSearchHit,
-} from "@codeden/contracts";
+import type { Role, Session, TranscriptSearchHit } from "@codeden/contracts";
 import { onlineManager, useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { useConnectionStore } from "@/stores/connection";
 import { useClient } from "./api";
-
-/** True when the query has a term long enough to search transcripts with (3+ characters). */
-export function canSearchTranscripts(q: string): boolean {
-  return q
-    .trim()
-    .split(/\s+/)
-    .some((t) => [...t].length >= TRANSCRIPT_SEARCH_MIN_TERM);
-}
 
 /** `value`, once it has stopped changing for `ms`. */
 export function useDebouncedValue<T>(value: T, ms: number): T {
@@ -42,10 +29,21 @@ export interface TranscriptSearchFilters {
 const subscribeOnline = (notify: () => void) => onlineManager.subscribe(notify);
 const isOnline = () => onlineManager.isOnline();
 
-function useSearchOnline() {
+function useSearchRequest(q: string, opts: TranscriptSearchFilters & { limit?: number }) {
+  const client = useClient();
   const online = useSyncExternalStore(subscribeOnline, isOnline, isOnline);
-  const disconnected = useConnectionStore((s) => s.disconnected || s.auth === "unauthorized");
-  return online && !disconnected;
+  const disconnected = useConnectionStore((s) => s.disconnected);
+  const unauthorized = useConnectionStore((s) => s.auth === "unauthorized");
+  const offline = !unauthorized && (!online || disconnected);
+  const enabled = !offline && !unauthorized && q !== "";
+  const { limit, projectId, role, includeArchived } = opts;
+  const request = { q, limit, projectId, role, includeArchived };
+  const search = async (signal: AbortSignal, cursor?: string) => {
+    const result = await client.searchTranscripts({ ...request, cursor });
+    signal.throwIfAborted();
+    return result;
+  };
+  return { unauthorized, offline, enabled, key: enabled ? request : null, search };
 }
 
 const searchFreshness = {
@@ -58,24 +56,24 @@ export function useTranscriptSearch(
   q: string,
   opts: TranscriptSearchFilters & { limit?: number; debounceMs?: number } = {},
 ) {
-  const client = useClient();
   const settled = useDebouncedValue(q.trim(), opts.debounceMs ?? 200);
-  const online = useSearchOnline();
-  const enabled = online && q.trim() === settled && canSearchTranscripts(settled);
-  const { limit, projectId, role, includeArchived } = opts;
+  const { offline, unauthorized, enabled, key, search } = useSearchRequest(
+    q.trim() === settled ? settled : "",
+    opts,
+  );
   const query = useQuery({
-    queryKey: ["search", "transcripts", settled, limit, projectId, role, includeArchived],
-    queryFn: () =>
-      client.searchTranscripts({ q: settled, limit, projectId, role, includeArchived }),
+    queryKey: ["search", "transcripts", key],
+    queryFn: ({ signal }) => search(signal),
     enabled,
     ...searchFreshness,
   });
   return {
-    data: enabled && query.isSuccess && query.fetchStatus === "idle" ? query.data : undefined,
-    offline: !online,
-    error: enabled ? query.error : null,
+    data: enabled && query.isSuccess && query.isFetchedAfterMount ? query.data : undefined,
+    offline,
+    unauthorized,
+    error: query.error,
     /** Typing hasn't settled, or a search is running. */
-    searching: canSearchTranscripts(q) && (q.trim() !== settled || query.isFetching),
+    searching: q.trim() !== "" && (q.trim() !== settled || query.isFetching),
   };
 }
 
@@ -87,37 +85,25 @@ export function useTranscriptSearchPages(
   q: string,
   opts: TranscriptSearchFilters & { limit: number },
 ) {
-  const client = useClient();
   const settled = q.trim();
-  const online = useSearchOnline();
-  const enabled = online && canSearchTranscripts(settled);
-  const { limit, projectId, role, includeArchived } = opts;
+  const { offline, unauthorized, enabled, key, search } = useSearchRequest(settled, opts);
   const query = useInfiniteQuery({
-    queryKey: ["search", "transcripts", "pages", settled, limit, projectId, role, includeArchived],
-    queryFn: ({ pageParam }) =>
-      client.searchTranscripts({
-        q: settled,
-        limit,
-        projectId,
-        role,
-        includeArchived,
-        cursor: pageParam,
-      }),
+    queryKey: ["search", "transcripts", "pages", key],
+    queryFn: ({ pageParam, signal }) => search(signal, pageParam),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.nextCursor ?? undefined,
     enabled,
     ...searchFreshness,
   });
   const pages =
-    enabled && query.isSuccess && (query.fetchStatus === "idle" || query.isFetchingNextPage)
-      ? query.data.pages
-      : undefined;
+    enabled && query.isSuccess && query.isFetchedAfterMount ? query.data.pages : undefined;
   return {
     /** Undefined until the first page arrives. */
     hits: pages?.flatMap((p) => p.hits),
     query: pages?.[0]?.query ?? settled,
-    offline: !online,
-    error: enabled ? query.error : null,
+    offline,
+    unauthorized,
+    error: query.error,
     searching: query.isFetching && !query.isFetchingNextPage,
     hasMore: Boolean(query.hasNextPage),
     loadingMore: query.isFetchingNextPage,

@@ -7,13 +7,7 @@ import { SnippetText } from "@/components/search/snippet-text";
 import { CommandGroup, CommandItem } from "@/components/ui/command";
 import { ageShort } from "@/lib/format";
 import { useProject, useSession } from "@/lib/queries";
-import {
-  canSearchTranscripts,
-  hitKindLabel,
-  hitLinkSearch,
-  roleBadge,
-  useTranscriptSearch,
-} from "@/lib/search";
+import { hitKindLabel, hitLinkSearch, roleBadge, useTranscriptSearch } from "@/lib/search";
 
 const HIT = "transcript-hit:";
 const ALL = "transcript-all:";
@@ -80,15 +74,13 @@ function HitRow({
   );
 }
 
-/**
- * "Transcripts" in the command palette: the newest transcript matches for what's typed (3+
- * characters), and a row that opens the full results with their filters and more pages.
- */
 export function PaletteTranscripts({ search, close }: { search: string; close: () => void }) {
   const navigate = useNavigate();
-  const { data, searching, error, offline } = useTranscriptSearch(search, { limit: 5 });
-  if (!canSearchTranscripts(search) || offline) return null;
+  const { data, searching, error, offline, unauthorized } = useTranscriptSearch(search, {
+    limit: 5,
+  });
   const q = search.trim();
+  if (!q || offline || unauthorized) return null;
   const terms = searchTerms(q);
 
   const open = (hit: TranscriptSearchHit) => {

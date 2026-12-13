@@ -99,7 +99,7 @@ describe("mock client", () => {
     expect(hit).toMatchObject({ kind: "user_message", anchorItemId: hit?.itemId });
     expect(hit?.snippet).toMatch(/webhooks/i);
     expect(hit?.snippet).toMatch(/retried/i);
-    expect((await short).hits).toEqual([]);
+    expect((await short).hits[0]?.snippet).toMatch(/pr/i);
   });
 
   it("filters transcript search by role and archived state, newest first, a page at a time", async () => {

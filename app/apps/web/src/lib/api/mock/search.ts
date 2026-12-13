@@ -4,7 +4,6 @@ import {
   searchMatchRanges,
   searchTerms,
   TRANSCRIPT_SEARCH_DEFAULT_LIMIT,
-  TRANSCRIPT_SEARCH_MIN_TERM,
   type TranscriptSearchHit,
   type TranscriptSearchResponse,
 } from "@codeden/contracts";
@@ -26,7 +25,7 @@ export function mockSearch(
   const q = terms.join(" ");
   const folded = terms.map(foldSearchText);
   const limit = req.limit ?? TRANSCRIPT_SEARCH_DEFAULT_LIMIT;
-  if (!terms.some((t) => [...t].length >= TRANSCRIPT_SEARCH_MIN_TERM)) {
+  if (terms.length === 0) {
     return { query: q, hits: [], nextCursor: null };
   }
   const sessions = world.snapshot.sessions.filter(

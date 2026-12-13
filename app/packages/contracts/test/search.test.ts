@@ -45,6 +45,8 @@ describe("transcript search contracts", () => {
       projectId: "p1",
     });
     expect(TranscriptSearchQuery.safeParse({ q: "cart", limit: "101" }).success).toBe(false);
+    expect(TranscriptSearchQuery.parse({ q: " 검색 " }).q).toBe("검색");
+    expect(TranscriptSearchQuery.parse({ q: "a" }).q).toBe("a");
     expect(TranscriptSearchQuery.safeParse({ q: "   " }).success).toBe(false);
     expect(TranscriptSearchQuery.safeParse({ q: "x".repeat(201) }).success).toBe(false);
   });
