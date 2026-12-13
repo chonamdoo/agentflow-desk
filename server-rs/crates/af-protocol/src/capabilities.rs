@@ -84,6 +84,7 @@ define_capability_ids!(
     ChannelsWebhookBotWake => "channels.webhook_bot_wake",
     AfUnverifiedStartModels => "af.unverified_start_models",
     ProvidersCliUpdate => "providers.cli_update",
+    SessionsStarterIssues => "sessions.starter_issues",
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

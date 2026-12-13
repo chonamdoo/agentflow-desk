@@ -127,4 +127,36 @@ class AgUiEventParserAndReducerTest {
         )
         assertEquals(setOf("genui:fresh-1"), freshActivity.activities.keys)
     }
+
+    @Test
+    fun terminalRunsAndCompletedMessagesIgnoreDelayedOrOutOfOrderRevivalEvents() {
+        var state = AgUiStreamState()
+        for (raw in listOf(
+            """{"type":"RUN_STARTED","threadId":"bot-1","runId":"run-c03","timestamp":10}""",
+            """{"type":"STEP_STARTED","threadId":"bot-1","runId":"run-c03","stepName":"think","timestamp":11}""",
+            """{"type":"TEXT_MESSAGE_START","messageId":"m-c03","role":"assistant","timestamp":12}""",
+            """{"type":"TEXT_MESSAGE_CONTENT","messageId":"m-c03","delta":"partial","timestamp":13}""",
+            """{"type":"TEXT_MESSAGE_END","messageId":"m-c03","timestamp":14}""",
+            """{"type":"RUN_FINISHED","threadId":"bot-1","runId":"run-c03","outcome":"success","timestamp":15}""",
+        )) {
+            state = AgUiStateReducer.reduce(state, AgUiEventParser.parse(raw))
+        }
+        assertFalse(state.isRunning)
+        assertTrue(state.activeSteps.isEmpty())
+        assertEquals("partial", state.messages.single().content)
+        assertTrue(state.messages.single().completed)
+
+        for (stale in listOf(
+            """{"type":"RUN_STARTED","threadId":"bot-1","runId":"run-c03","timestamp":16}""",
+            """{"type":"STEP_STARTED","threadId":"bot-1","runId":"run-c03","stepName":"zombie-step","timestamp":17}""",
+            """{"type":"TEXT_MESSAGE_START","messageId":"m-c03","role":"assistant","timestamp":18}""",
+            """{"type":"TEXT_MESSAGE_CONTENT","messageId":"m-c03","delta":"-zombie","timestamp":19}""",
+        )) {
+            state = AgUiStateReducer.reduce(state, AgUiEventParser.parse(stale))
+        }
+        assertFalse(state.isRunning)
+        assertTrue(state.activeSteps.isEmpty())
+        assertEquals("partial", state.messages.single().content)
+        assertTrue(state.messages.single().completed)
+    }
 }
