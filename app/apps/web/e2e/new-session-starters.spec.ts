@@ -74,6 +74,42 @@ test.beforeAll(async ({ browser }) => {
   await page.close();
 });
 
+test("project examples stay aligned with the composer and keep the draft across a compact resize", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+  await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${localProjectId}/new`);
+  const grid = page.getByTestId("starter-examples-grid");
+  const cards = grid.getByRole("button");
+  const composer = page.getByTestId("new-session").locator(".message-box");
+  const draft = composer.locator("textarea");
+  await expect(cards).toHaveCount(3);
+  await expect(draft).toBeEditable();
+  await page.evaluate(() => document.fonts.ready);
+  const row = await grid.boundingBox();
+  const box = await composer.boundingBox();
+  if (!row || !box) throw new Error("Missing project examples or composer");
+  expect(row).toMatchObject({ x: box.x, width: 780, height: 130 });
+  expect(box).toMatchObject({ width: 780, height: 163 });
+  const guide = page.getByTestId("starter-card-guide");
+  const action = await guide.boundingBox();
+  if (!action) throw new Error("Missing guide action");
+  expect(row.y + row.height).toBeLessThanOrEqual(action.y);
+  expect(action.y + action.height).toBeLessThanOrEqual(box.y);
+  expect(box.y + box.height).toBeLessThanOrEqual(800);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(cards).toHaveCount(2);
+  await page.getByTestId("starter-card-recent_changes").click();
+  await expect(draft).not.toHaveValue("");
+  const text = await draft.inputValue();
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expect(page.getByTestId("new-session-starters-collapsed")).toBeVisible();
+  await expect(draft).toHaveValue(text);
+  await expect(page).toHaveURL(`${env("CODEDEN_E2E_URL")}/projects/${localProjectId}/new`);
+});
+
 test("local project desktop wide web (1440x900): starters, guide, draft/undo protection, policy block, reload recovery, and zero side effects before explicit send", async ({
   browser,
 }) => {
