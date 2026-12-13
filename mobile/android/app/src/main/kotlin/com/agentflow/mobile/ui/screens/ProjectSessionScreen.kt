@@ -46,6 +46,7 @@ import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
@@ -106,12 +107,12 @@ fun ProjectSessionScreen(
                 BackHeader(onBack = onBack, label = "프로젝트")
             }
             item {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                     ScreenTitle(
                         text = session?.title ?: "프로젝트 대화",
                         subtitle = state.projectName.takeIf { it.isNotBlank() },
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u), verticalAlignment = Alignment.CenterVertically) {
                         StatusPill(
                             text = session?.statusLabelKo ?: "대기",
                             tone = session?.statusTone ?: StatusTone.IDLE,
@@ -257,7 +258,7 @@ fun ProjectSessionScreen(
                     text = noticeText,
                     style = MaterialTheme.typography.bodySmall,
                     color = tokens.fg3,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
                 )
             }
         } else {

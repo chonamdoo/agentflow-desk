@@ -313,7 +313,7 @@ fun RoomThreadScreen(
             conversationKey = room?.roomId ?: state.roomId,
             hasMessages = room != null && (room.messages.isNotEmpty() || workingCard != null || state.isSending),
             modifier = Modifier.weight(1f),
-            bottomPadding = 20.dp,
+            bottomPadding = AgentFlowSpacing.s5u,
         ) {
             item(key = "back", contentType = "back") {
                 BackHeader(
@@ -322,7 +322,7 @@ fun RoomThreadScreen(
                     trailing = if (room != null && canMutate) {
                         {
                             Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 TextAction(
@@ -368,7 +368,7 @@ fun RoomThreadScreen(
             }
             if (!haltReason.isNullOrBlank()) {
                 item(key = "room-halt-reason", contentType = "notice") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                         NoticeBox(
                             title = if (room.isHaltedBudget) {
                                 "토큰 예산 한도로 멈췄습니다"
@@ -722,7 +722,7 @@ private fun RoomHeaderSection(
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Column(
             modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         ) {
             ScreenTitle(room.name)
             Text(
@@ -732,7 +732,7 @@ private fun RoomHeaderSection(
             )
         }
         FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             StatusPill(room.stateLabelKo, room.stateTone)
@@ -754,7 +754,7 @@ private fun RoomHeaderSection(
         }
         if (participants.isNotEmpty()) {
             FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 participants.forEach { member ->
@@ -768,7 +768,7 @@ private fun RoomHeaderSection(
                                 if (isSpeaking) tokens.running else tokens.line,
                                 pillShape,
                             )
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                            .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -826,7 +826,7 @@ private fun RoomCommitHandoffCard(
     }
     val copyableText = prefill?.task ?: prefill?.starterPrompt ?: prefill?.summary
     DsCard(borderColorOverride = tokens.needs.copy(alpha = 0.45f)) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -904,10 +904,10 @@ internal fun RoomOwnerCardView(
     val actionOptions = remember(card.options) { card.options.filter { it.actionKind != RoomCardActionKind.DISMISS }.toImmutableList() }
 
     DsCard(modifier = modifier, borderColorOverride = borderOverride) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
                 itemVerticalAlignment = Alignment.CenterVertically,
             ) {
@@ -1157,11 +1157,11 @@ private fun RoomMessageRow(
                     )
                     Column(
                         modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                     ) {
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                             itemVerticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
@@ -1254,7 +1254,7 @@ private fun RoomQuickReplyButton(
             modifier = Modifier
                 .background(tokens.s2, chipShape)
                 .border(1.dp, tokens.line, chipShape)
-                .padding(horizontal = 8.dp, vertical = 4.dp),
+                .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -1314,7 +1314,7 @@ private fun RoomReplyTargetPicker(
                         shape = pillShape,
                     )
                     .padding(horizontal = 10.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -1507,8 +1507,8 @@ private fun RoomComposerBar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(horizontal = AgentFlowSpacing.s3u, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 RoomSendMode.entries.forEach { mode ->
@@ -1524,8 +1524,8 @@ private fun RoomComposerBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(horizontal = AgentFlowSpacing.s3u, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             FilterPill(
@@ -1729,9 +1729,9 @@ private fun RoomEditorSheetBody(
             .verticalScroll(rememberScrollState())
             .navigationBarsPadding()
             .imePadding()
-            .padding(horizontal = 20.dp)
-            .padding(bottom = 32.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(horizontal = AgentFlowSpacing.s5u)
+            .padding(bottom = AgentFlowSpacing.s7u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
     ) {
         ScreenTitle(title, subtitle = subtitle)
         if (showRecommendedPresets) {
@@ -1740,7 +1740,7 @@ private fun RoomEditorSheetBody(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
                 RECOMMENDED_ROOM_PRESETS.forEach { preset ->
                     FilterPill(
@@ -1759,7 +1759,7 @@ private fun RoomEditorSheetBody(
                 .clip(inputShape)
                 .background(tokens.sunk, inputShape)
                 .border(1.dp, tokens.line2, inputShape)
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = 14.dp, vertical = AgentFlowSpacing.s3u),
             contentAlignment = Alignment.CenterStart,
         ) {
             if (roomName.isEmpty()) {
@@ -1783,7 +1783,7 @@ private fun RoomEditorSheetBody(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         ) {
             CANONICAL_ROOM_MODE_OPTIONS.forEach { (modeKey, modeLabel) ->
                 FilterPill(
@@ -1810,7 +1810,7 @@ private fun RoomEditorSheetBody(
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         BotAvatar(seed = bot.identitySeed, state = bot.characterState, size = 34.dp)

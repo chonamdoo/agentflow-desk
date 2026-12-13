@@ -10,6 +10,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowDuration
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.WaitingKind
@@ -141,6 +142,19 @@ class AgentFlowDesignTokensTest {
         assertEquals(SnackbarTone.ERROR, inferSnackbarTone("거부 — 보기만 권한으로는 보낼 수 없습니다"))
         assertEquals(SnackbarTone.SUCCESS, inferSnackbarTone("접수했습니다"))
         assertEquals(SnackbarTone.SUCCESS, inferSnackbarTone("연결 저장됨"))
+    }
+
+    @Test
+    fun locksNineStepSpacingScaleValues() {
+        assertEquals(4.dp, AgentFlowSpacing.s1u)
+        assertEquals(8.dp, AgentFlowSpacing.s2u)
+        assertEquals(12.dp, AgentFlowSpacing.s3u)
+        assertEquals(16.dp, AgentFlowSpacing.s4u)
+        assertEquals(20.dp, AgentFlowSpacing.s5u)
+        assertEquals(24.dp, AgentFlowSpacing.s6u)
+        assertEquals(32.dp, AgentFlowSpacing.s7u)
+        assertEquals(48.dp, AgentFlowSpacing.s8u)
+        assertEquals(72.dp, AgentFlowSpacing.s9u)
     }
 
     private fun blendOver(fg: Color, bg: Color, alpha: Float): Color = Color(

@@ -78,6 +78,7 @@ import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.StatusTone
 
@@ -102,7 +103,7 @@ fun Modifier.innerTopHighlight(
 @Composable
 fun ScreenTitle(text: String, modifier: Modifier = Modifier, subtitle: String? = null) {
     val tokens = AgentFlowTokens.colors
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
         Text(
             text = text,
             style = MaterialTheme.typography.displaySmall.copy(
@@ -137,7 +138,7 @@ fun BackHeader(
             modifier = Modifier
                 .heightIn(min = 48.dp)
                 .clickable(role = Role.Button, onClick = onBack)
-                .padding(end = 16.dp),
+                .padding(end = AgentFlowSpacing.s4u),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -155,7 +156,7 @@ fun TextAction(label: String, onClick: () -> Unit, modifier: Modifier = Modifier
         modifier = modifier
             .heightIn(min = 48.dp)
             .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 8.dp),
+            .padding(horizontal = AgentFlowSpacing.s2u),
         contentAlignment = Alignment.Center,
     ) { Text(label, style = MaterialTheme.typography.titleMedium, color = AgentFlowTokens.colors.fg) }
 }
@@ -169,7 +170,7 @@ fun SectionLabel(text: String, modifier: Modifier = Modifier) {
             letterSpacing = 0.8.sp,
         ),
         color = AgentFlowTokens.colors.fg4,
-        modifier = modifier.padding(top = 8.dp),
+        modifier = modifier.padding(top = AgentFlowSpacing.s2u),
     )
 }
 
@@ -233,7 +234,7 @@ fun DsCard(
                 }
             }
             .padding(contentPadding.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         content = content,
     )
 }
@@ -326,7 +327,7 @@ fun NoticeBox(
             .background(color.copy(alpha = fillAlpha), shape)
             .then(borderModifier)
             .padding(14.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
     ) {
         Icon(resolvedIcon, null, tint = resolvedTint, modifier = Modifier.size(22.dp))
         Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
@@ -341,7 +342,7 @@ fun KeyValueRow(label: String, value: String, modifier: Modifier = Modifier, lab
     val tokens = AgentFlowTokens.colors
     Row(
         modifier = modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
         verticalAlignment = Alignment.Top,
     ) {
         Text(
@@ -437,7 +438,7 @@ private fun StatusPillInternal(
         modifier = modifier
             .background(containerTone.copy(alpha = 0.15f), pillShape)
             .border(1.dp, containerTone.copy(alpha = 0.30f), pillShape)
-            .padding(horizontal = 10.dp, vertical = 4.dp),
+            .padding(horizontal = 10.dp, vertical = AgentFlowSpacing.s1u),
     )
 }
 
@@ -506,7 +507,7 @@ fun CollapsibleDiagnosticsCard(
             HorizontalDivider(thickness = 1.dp, color = tokens.line)
             Column(
                 modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
                 entries.forEach { entry ->
                     KeyValueRow(label = entry.label, value = entry.value, labelWidth = 104)
@@ -599,7 +600,7 @@ fun AgentFlowTabBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 8.dp),
+                .padding(horizontal = AgentFlowSpacing.s5u, vertical = AgentFlowSpacing.s2u),
             contentAlignment = Alignment.Center,
         ) {
             Row(
@@ -611,7 +612,7 @@ fun AgentFlowTabBar(
                     .background(containerColor, capsuleShape)
                     .innerTopHighlight(highlightColor = tokens.hl2, shape = capsuleShape, borderColor = tokens.line2)
                     .padding(horizontal = 6.dp, vertical = 5.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 tabs.forEachIndexed { index, tab ->
@@ -798,7 +799,7 @@ fun SnackbarSurface(
     val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.65f) else Color(0xFF12151B).copy(alpha = 0.18f)
     Row(
         modifier = modifier
-            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u)
             .fillMaxWidth()
             .heightIn(min = 52.dp)
             .shadow(elevation = 8.dp, shape = shape, ambientColor = shadowColor, spotColor = shadowColor)
@@ -811,13 +812,18 @@ fun SnackbarSurface(
                     base
                 }
             }
-            .padding(start = 16.dp, end = if (actionLabel != null) 4.dp else 16.dp, top = 10.dp, bottom = 10.dp),
+            .padding(
+                start = AgentFlowSpacing.s4u,
+                end = if (actionLabel != null) AgentFlowSpacing.s1u else AgentFlowSpacing.s4u,
+                top = 10.dp,
+                bottom = 10.dp,
+            ),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
             modifier = Modifier.weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(iconVector, contentDescription = null, tint = iconTint, modifier = Modifier.size(20.dp))
@@ -828,7 +834,7 @@ fun SnackbarSurface(
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .clickable(role = Role.Button, onClick = onAction)
-                    .padding(horizontal = 12.dp),
+                    .padding(horizontal = AgentFlowSpacing.s3u),
                 contentAlignment = Alignment.Center,
             ) { Text(actionLabel, style = MaterialTheme.typography.titleMedium, color = contentColor) }
         }

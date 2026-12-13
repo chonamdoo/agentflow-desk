@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import com.agentflow.mobile.core.designsystem.components.BotCharacter
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotIdentity
@@ -49,8 +50,8 @@ import com.agentflow.mobile.core.model.BotIdentity
 @Composable
 fun ScreenList(
     modifier: Modifier = Modifier,
-    spacing: Dp = 12.dp,
-    bottomPadding: Dp = 48.dp,
+    spacing: Dp = AgentFlowSpacing.s3u,
+    bottomPadding: Dp = AgentFlowSpacing.s8u,
     applyImePadding: Boolean = true,
     state: LazyListState = rememberLazyListState(),
     content: LazyListScope.() -> Unit,
@@ -62,7 +63,12 @@ fun ScreenList(
             .fillMaxSize()
             .background(tokens.bg)
             .let { if (applyImePadding) it.imePadding() else it },
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = bottomPadding),
+        contentPadding = PaddingValues(
+            start = AgentFlowSpacing.s4u,
+            end = AgentFlowSpacing.s4u,
+            top = AgentFlowSpacing.s3u,
+            bottom = bottomPadding,
+        ),
         verticalArrangement = Arrangement.spacedBy(spacing),
         content = content,
     )
@@ -86,8 +92,8 @@ fun ChatScreenList(
     conversationKey: String?,
     hasMessages: Boolean,
     modifier: Modifier = Modifier,
-    spacing: Dp = 12.dp,
-    bottomPadding: Dp = 24.dp,
+    spacing: Dp = AgentFlowSpacing.s3u,
+    bottomPadding: Dp = AgentFlowSpacing.s6u,
     scrollToLatestSignal: Int = 0,
     content: LazyListScope.() -> Unit,
 ) {
@@ -142,7 +148,7 @@ fun ChatScreenList(
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 16.dp, bottom = 12.dp)
+                    .padding(end = AgentFlowSpacing.s4u, bottom = AgentFlowSpacing.s3u)
                     .size(40.dp)
                     .clip(CircleShape)
                     .background(tokens.s2, CircleShape)
