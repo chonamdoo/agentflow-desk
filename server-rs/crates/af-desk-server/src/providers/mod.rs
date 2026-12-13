@@ -8,6 +8,7 @@ pub mod claude;
 pub mod claude_isolation;
 pub mod codex;
 pub mod drivers;
+pub mod live_progress;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -30,6 +31,7 @@ use crate::setup_status::{SetupCheck, SetupProbeEnv};
 use self::agy::AgyAdapter;
 use self::claude::ClaudeAdapter;
 use self::codex::CodexAdapter;
+pub use self::live_progress::StructuredProgressSupport;
 
 macro_rules! supported_providers {
     ($($variant:ident => $adapter:ident),+ $(,)?) => {
@@ -746,6 +748,8 @@ impl ProviderDescriptor {
                 auto_fallback: self.capabilities.auto_fallback,
                 af_coding_delegation: self.capabilities.af_coding_delegation,
                 read_only: read_only_supported_for_lock(lock),
+                live_todo_stream: self.capabilities.live_todo_stream.is_supported(),
+                live_subagent_stream: self.capabilities.live_subagent_stream.is_supported(),
             },
             cli_sync_supported: self.cli_sync.is_some(),
             cli_sync_path: self
@@ -1002,6 +1006,8 @@ pub struct Capabilities {
     pub supports_isolated_bot_resume: bool,
     pub read_only: ReadOnlySupport,
     pub usage_mode: UsageMode,
+    pub live_todo_stream: StructuredProgressSupport,
+    pub live_subagent_stream: StructuredProgressSupport,
 }
 
 /// Bot/room routing communication mechanism used by a provider.
@@ -1048,6 +1054,8 @@ pub struct ProviderCapabilitiesDto {
     pub auto_fallback: bool,
     pub af_coding_delegation: bool,
     pub read_only: bool,
+    pub live_todo_stream: bool,
+    pub live_subagent_stream: bool,
 }
 
 /// Returns the ordered wire DTO list for all supported providers using the current disabled list.
@@ -2089,6 +2097,14 @@ impl SupportedProvider {
 
     pub const fn supports_isolated_bot_resume(self) -> bool {
         self.descriptor().capabilities.supports_isolated_bot_resume
+    }
+
+    pub const fn live_todo_stream_support(self) -> StructuredProgressSupport {
+        self.descriptor().capabilities.live_todo_stream
+    }
+
+    pub const fn live_subagent_stream_support(self) -> StructuredProgressSupport {
+        self.descriptor().capabilities.live_subagent_stream
     }
 
     /// Resolves a provider id or official alias, failing fast for unsupported or legacy identifiers.

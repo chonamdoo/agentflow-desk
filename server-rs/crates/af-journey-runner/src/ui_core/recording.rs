@@ -245,8 +245,20 @@ impl UiRecording {
         commit: String,
         session: Option<&str>,
     ) -> Result<Self, String> {
+        Self::start_with_live_driver(
+            lease,
+            commit,
+            super::LiveSurfaceDriver::configured_for(session),
+        )
+        .await
+    }
+
+    pub async fn start_with_live_driver(
+        lease: String,
+        commit: String,
+        mut live: super::LiveSurfaceDriver,
+    ) -> Result<Self, String> {
         validate_binding(&lease, &commit, None)?;
-        let mut live = super::LiveSurfaceDriver::configured_for(session);
         let nodes = live.observe().await.map_err(|e| e.to_string())?.to_vec();
         let mut recording = Self::start(lease, commit, nodes, "")?;
         recording.live = Some(live);

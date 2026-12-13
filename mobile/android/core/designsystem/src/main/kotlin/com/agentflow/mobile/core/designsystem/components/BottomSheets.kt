@@ -12,10 +12,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.unit.Velocity
+import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 
@@ -34,6 +37,8 @@ private object SheetScrollBarrierConnection : NestedScrollConnection {
 
 fun Modifier.sheetScrollBarrier(): Modifier = nestedScroll(SheetScrollBarrierConnection)
 
+internal fun bottomSheetDragHandleColor(tokens: AgentFlowColors): Color = tokens.fg4
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AgentFlowModalBottomSheet(
@@ -41,7 +46,13 @@ fun AgentFlowModalBottomSheet(
     modifier: Modifier = Modifier,
     sheetState: SheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     sheetGesturesEnabled: Boolean = true,
-    dragHandle: (@Composable () -> Unit)? = { BottomSheetDefaults.DragHandle() },
+    dragHandle: (@Composable () -> Unit)? = {
+        BottomSheetDefaults.DragHandle(
+            width = 38.dp,
+            height = 4.dp,
+            color = bottomSheetDragHandleColor(AgentFlowTokens.colors),
+        )
+    },
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -51,7 +62,7 @@ fun AgentFlowModalBottomSheet(
         sheetState = sheetState,
         sheetGesturesEnabled = sheetGesturesEnabled,
         dragHandle = dragHandle,
-        containerColor = tokens.s3,
+        containerColor = tokens.sheetBg,
         shape = RoundedCornerShape(
             topStart = AgentFlowRadius.sheetTop,
             topEnd = AgentFlowRadius.sheetTop,

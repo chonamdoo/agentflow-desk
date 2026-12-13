@@ -61,7 +61,11 @@ data class HomeUiState(
     val vpnState: VpnTransportState = VpnTransportState(),
     val errorMessage: String? = null,
     val authExpired: Boolean = false,
-)
+    val connectionLost: Boolean = false,
+) {
+    val isHostOffline: Boolean
+        get() = activeHost != null && !authExpired && (connectionLost || !errorMessage.isNullOrBlank())
+}
 
 sealed interface HomeUiIntent {
     data object Refresh : HomeUiIntent
@@ -84,16 +88,28 @@ object HomeReducer : MviReducer<HomeUiState, HomeUiIntent, HomeUiEffect> {
         when (intent) {
             HomeUiIntent.Refresh -> Reduction(state.copy(isLoading = true, errorMessage = null))
             is HomeUiIntent.SnapshotLoaded -> Reduction(
-                state.copy(isLoading = false, snapshot = intent.snapshot, errorMessage = null, authExpired = false),
+                state.copy(
+                    isLoading = false,
+                    snapshot = intent.snapshot,
+                    errorMessage = null,
+                    authExpired = false,
+                    connectionLost = false,
+                ),
             )
             is HomeUiIntent.LoadFailed -> Reduction(
-                state.copy(isLoading = false, errorMessage = intent.message, authExpired = intent.authExpired),
+                state.copy(
+                    isLoading = false,
+                    errorMessage = intent.message,
+                    authExpired = intent.authExpired,
+                    connectionLost = !intent.authExpired,
+                ),
             )
             is HomeUiIntent.HostChanged -> Reduction(
                 state.copy(
                     activeHost = intent.host,
                     vpnState = intent.vpn,
                     authExpired = if (intent.host != state.activeHost) false else state.authExpired,
+                    connectionLost = if (intent.host != state.activeHost) false else state.connectionLost,
                     snapshot = state.snapshot.takeIf { intent.host == state.activeHost },
                     errorMessage = state.errorMessage.takeIf { intent.host == state.activeHost },
                     isLoading = state.isLoading && intent.host == state.activeHost,

@@ -30,7 +30,6 @@ use crate::features::af_cli::cli::{
 };
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::{db_error_response, run_db};
-use crate::routes_batch3::sessions_inbox_orch::session_violates_agy_read_only;
 use crate::routes_batch3::studios_workbench_factory::{
     is_safe_git_ref, is_safe_repo_rel_path, run_with_workspace_write_lease,
 };
@@ -861,6 +860,66 @@ fn ensure_derived_worktree_parent(data_dir: &Path) -> Result<PathBuf, RouteErr> 
     })
 }
 
+fn derived_started_by_for_actor(actor: &str) -> Value {
+    if let Some(bot_id) = actor
+        .strip_prefix("bot:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return json!({ "kind": "bot", "botId": bot_id });
+    }
+    if let Some(session_id) = actor
+        .strip_prefix("session:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return json!({ "kind": "session", "sessionId": session_id });
+    }
+    json!({ "kind": "user" })
+}
+
+fn is_session_archived(session: &SessionRecord) -> bool {
+    session.archived_at.is_some() || session.status == "archived"
+}
+
+fn resolve_derived_requested_autonomy_on_db(
+    db: &DeskDb,
+    data_dir: &Path,
+    source: &SessionRecord,
+    kind: DerivedKind,
+) -> String {
+    if kind == DerivedKind::Review || restore_is_read_only(db, data_dir, source) {
+        return "read_only".to_string();
+    }
+    let settings = af_desk_db::read_settings_json(data_dir);
+    let (source_eff, _) =
+        crate::policy_shadow::evaluate_session_autonomy_on_db(db, &settings, source, None, None);
+    source_eff.as_str().to_string()
+}
+
+async fn cleanup_derived_worktree_and_branch(repo_top: &Path, wt_path: &Path, branch: &str) {
+    let wt_s = wt_path.to_string_lossy().into_owned();
+    let _ = run_isolated_git(repo_top, &["worktree", "remove", "--force", &wt_s]).await;
+    let _ = fs::remove_dir_all(wt_path);
+    let _ = run_isolated_git(repo_top, &["branch", "-D", branch]).await;
+}
+
+fn map_derived_db_err(err: DbError, ctx: &Batch3Context<'_>) -> RouteErr {
+    if matches!(
+        err,
+        DbError::Conflict { code, .. } if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE
+    ) {
+        return RouteErr::Raw(Box::new(
+            crate::providers::agy_read_only_unavailable_response(
+                Some(ctx.data_dir),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+        ));
+    }
+    RouteErr::db(err, ctx)
+}
+
 async fn run_handoff_or_review(
     ctx: &Batch3Context<'_>,
     sid: &str,
@@ -928,11 +987,19 @@ async fn run_handoff_or_review(
         )));
     }
 
-    let _review_guard = if kind == DerivedKind::Review {
-        Some(ctx.state.session_lock(sid).lock_owned().await)
-    } else {
-        None
-    };
+    let _session_guard = ctx.state.session_lock(sid).lock_owned().await;
+    if ctx
+        .state
+        .active_turns
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.contains_key(sid))
+    {
+        return Err(conflict_err(
+            "turn_running",
+            "Wait for the running or waiting turn to finish first",
+        ));
+    }
     let sid_owned = sid.to_string();
     let (source, snapshot, checkpoints, project) = run_db(ctx.db, move |db| {
         let source = db.get_session(&sid_owned)?;
@@ -973,6 +1040,12 @@ async fn run_handoff_or_review(
             "review_unsupported"
         };
         return Err(bad_req(code, "Only agent sessions support this action"));
+    }
+    if is_session_archived(&source) {
+        return Err(conflict_err(
+            "session_archived",
+            "Cannot derive a session from an archived session",
+        ));
     }
     if source.status == "waiting" || source.status == "running" || snapshot.has_active_turn {
         return Err(conflict_err(
@@ -1083,6 +1156,82 @@ async fn run_handoff_or_review(
             _ => None,
         };
 
+    let derived_started_by = derived_started_by_for_actor(ctx.actor);
+    let host_mode_derived = ctx.host_state.current_mode();
+    let data_dir_pre = ctx.data_dir.to_path_buf();
+    let derived_provenance = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
+    let source_pre = source.clone();
+    let target_provider_id_pre = target_provider.id().to_string();
+    let resolved_model_pre = resolved_model.clone();
+    let started_by_pre = derived_started_by.clone();
+    let source_workdir_pre = source_workdir.to_string_lossy().into_owned();
+    let provider_update_pre = std::sync::Arc::clone(&ctx.state.provider_update);
+    let prechecked_autonomy = run_db(ctx.db, move |db| {
+        let requested_autonomy =
+            resolve_derived_requested_autonomy_on_db(db, &data_dir_pre, &source_pre, kind);
+        let probe_input = json!({
+            "projectId": source_pre.project_id,
+            "role": "agent",
+            "startedBy": started_by_pre,
+            "provider": target_provider_id_pre,
+            "model": resolved_model_pre,
+            "autonomy": requested_autonomy,
+            "planMode": false,
+            "cwd": source_workdir_pre,
+            "forkedFrom": { "sessionId": source_pre.id, "kind": kind.as_str() },
+        });
+        let settings = af_desk_db::read_settings_json(&data_dir_pre);
+        let (derived_autonomy, _) = crate::policy_shadow::build_session_body_autonomy_input(
+            db,
+            &settings,
+            &probe_input,
+            "agent",
+            derived_provenance.grant,
+            Some(&source_pre.id),
+        );
+        let (clamped, _) = af_protocol::policy::effective_autonomy(&derived_autonomy);
+        if crate::providers::is_agy_read_only_session_input(
+            &data_dir_pre,
+            &target_provider_id_pre,
+            "agent",
+            Some(clamped.as_str()),
+            false,
+        ) {
+            return Err(DbError::Conflict {
+                code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+            });
+        }
+        let write_targets = crate::policy_shadow::resolve_session_body_write_targets_on_db(
+            db,
+            &probe_input,
+            &derived_autonomy,
+        );
+        let policy_enforced = crate::policy_shadow::enforce_provider_policy(
+            crate::policy_shadow::ProviderPolicyParams {
+                db,
+                data_dir: &data_dir_pre,
+                host_mode: host_mode_derived,
+                scope_paused: false,
+                project_paused: false,
+                requested_provider: &target_provider_id_pre,
+                requested_model: resolved_model_pre.as_deref(),
+                requested_account: None,
+                account_ready: true,
+                backup_accounts: Vec::new(),
+                write_targets,
+                autonomy: derived_autonomy,
+            },
+        )
+        .map_err(crate::policy_shadow::stop_deny_db_error)?;
+        if provider_update_pre.is_provider_id_updating(&policy_enforced.resolved_model.provider) {
+            return Err(crate::provider_update::provider_update_in_progress_db_error());
+        }
+        Ok(policy_enforced.autonomy.as_str().to_string())
+    })
+    .await
+    .map_err(|e| map_derived_db_err(e, ctx))?;
+
     let new_session_id = new_uuid();
     let wt_path = ensure_derived_worktree_parent(ctx.data_dir)?.join(&new_session_id);
     let new_branch = format!(
@@ -1135,12 +1284,7 @@ async fn run_handoff_or_review(
                         restored_changes = !restored_paths.is_empty() || !deleted_paths.is_empty();
                     }
                     Err(m) => {
-                        let _ = run_isolated_git(
-                            &leased_top,
-                            &["worktree", "remove", "--force", &wt_s],
-                        )
-                        .await;
-                        let _ = fs::remove_dir_all(&wt_task);
+                        cleanup_derived_worktree_and_branch(&leased_top, &wt_task, &br_task).await;
                         return Err((StatusCode::CONFLICT, "worktree_setup_failed", m));
                     }
                 }
@@ -1153,26 +1297,7 @@ async fn run_handoff_or_review(
     .map_err(|(s, c, m)| RouteErr::json(s, c, m))?;
 
     let wt_str = created_wt.to_string_lossy().into_owned();
-    let autonomy = if kind == DerivedKind::Review {
-        "read_only".to_string()
-    } else if target_provider == SupportedProvider::Agy && source.autonomy == "read_only" {
-        "supervised".to_string()
-    } else {
-        source.autonomy.clone()
-    };
-    if kind == DerivedKind::Handoff
-        && session_violates_agy_read_only(ctx.db, ctx.data_dir, &source, Some(target_provider.id()))
-        && autonomy == "read_only"
-    {
-        let _ = run_isolated_git(&repo_top, &["worktree", "remove", "--force", &wt_str]).await;
-        return Err(RouteErr::Raw(Box::new(
-            crate::providers::agy_read_only_unavailable_response(
-                Some(ctx.data_dir),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ),
-        )));
-    }
+    let autonomy = prechecked_autonomy;
 
     let source_provider_name = SupportedProvider::from_id(&source.provider)
         .map(|p| p.descriptor().display_name)
@@ -1212,7 +1337,7 @@ async fn run_handoff_or_review(
         "id": new_session_id,
         "projectId": source.project_id,
         "role": "agent",
-        "startedBy": { "kind": "user" },
+        "startedBy": derived_started_by,
         "purpose": source.purpose,
         "workKey": format!("{}:{}", kind.as_str(), source.id),
         "scope": source.scope,
@@ -1233,13 +1358,33 @@ async fn run_handoff_or_review(
     });
 
     let brief_clone = brief.clone();
-    let host_mode_derived = ctx.host_state.current_mode();
     let data_dir_derived = ctx.data_dir.to_path_buf();
-    let derived_provenance = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
     let source_id_for_cap = source.id.clone();
     let provider_update_derived = std::sync::Arc::clone(&ctx.state.provider_update);
-    let (created, turn_info) = run_db(ctx.db, move |db| {
+    let commit_result = run_db(ctx.db, move |db| {
+        let latest_source = db.get_session(&source_id_for_cap)?;
+        if is_session_archived(&latest_source) {
+            return Err(DbError::Conflict {
+                code: "session_archived",
+                message: "Cannot derive a session from an archived session".to_string(),
+            });
+        }
+        let latest_snapshot = db.load_derived_source_snapshot(&source_id_for_cap)?;
+        if latest_source.status == "waiting"
+            || latest_source.status == "running"
+            || latest_snapshot.has_active_turn
+        {
+            return Err(DbError::Conflict {
+                code: "turn_running",
+                message: "Wait for the running or waiting turn to finish first".to_string(),
+            });
+        }
         let mut create_input = create_input;
+        let requested_autonomy =
+            resolve_derived_requested_autonomy_on_db(db, &data_dir_derived, &latest_source, kind);
+        if let Some(obj) = create_input.as_object_mut() {
+            obj.insert("autonomy".to_string(), Value::String(requested_autonomy));
+        }
         let req_provider = create_input
             .get("provider")
             .and_then(Value::as_str)
@@ -1263,6 +1408,19 @@ async fn run_handoff_or_review(
                 derived_provenance.grant,
                 Some(&source_id_for_cap),
             );
+        let (clamped, _) = af_protocol::policy::effective_autonomy(&derived_autonomy);
+        if crate::providers::is_agy_read_only_session_input(
+            &data_dir_derived,
+            &req_provider,
+            "agent",
+            Some(clamped.as_str()),
+            false,
+        ) {
+            return Err(DbError::Conflict {
+                code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+            });
+        }
         let derived_attended = derived_autonomy.attended;
         let write_targets = crate::policy_shadow::resolve_session_body_write_targets_on_db(
             db,
@@ -1291,6 +1449,10 @@ async fn run_handoff_or_review(
             return Err(crate::provider_update::provider_update_in_progress_db_error());
         }
         if let Some(obj) = create_input.as_object_mut() {
+            obj.insert(
+                "autonomy".to_string(),
+                Value::String(policy_enforced.autonomy.as_str().to_string()),
+            );
             if let Some(model) =
                 crate::policy_shadow::resolved_model_for_cli(&policy_enforced.resolved_model)
             {
@@ -1312,26 +1474,22 @@ async fn run_handoff_or_review(
             &json!({ "text": brief_clone, "from": "codeden" }),
             TurnOrigin::Host,
         )?;
-        crate::policy_shadow::record_last_turn_provenance_db(
-            db,
-            &created.id,
-            crate::policy_shadow::derived_turn_provenance(
-                derived_provenance,
-                effective_grant,
-                derived_attended,
-            ),
-        )?;
-        Ok((created, turn_info))
+        let recorded_provenance = crate::policy_shadow::derived_turn_provenance(
+            derived_provenance,
+            effective_grant,
+            derived_attended,
+        );
+        crate::policy_shadow::record_last_turn_provenance_db(db, &created.id, recorded_provenance)?;
+        Ok((created, turn_info, recorded_provenance))
     })
-    .await
-    .map_err(|err| {
-        let repo_c = repo_top.clone();
-        let wt_c = wt_str.clone();
-        tokio::spawn(async move {
-            let _ = run_isolated_git(&repo_c, &["worktree", "remove", "--force", &wt_c]).await;
-        });
-        RouteErr::db(err, ctx)
-    })?;
+    .await;
+    let (created, turn_info, recorded_provenance) = match commit_result {
+        Ok(res) => res,
+        Err(err) => {
+            cleanup_derived_worktree_and_branch(&repo_top, &created_wt, &new_branch).await;
+            return Err(map_derived_db_err(err, ctx));
+        }
+    };
 
     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
     if let (Some(thread_id), Some(turn_id)) = (
@@ -1356,7 +1514,7 @@ async fn run_handoff_or_review(
                 is_queued_recovery: false,
                 turn_wake: None,
             },
-            derived_provenance,
+            recorded_provenance,
         );
     }
 
@@ -1916,13 +2074,14 @@ async fn run_get_checkpoints(
 }
 
 fn restore_is_read_only(db: &DeskDb, data_dir: &Path, session: &SessionRecord) -> bool {
-    session
-        .forked_from
-        .as_ref()
-        .and_then(|source| source.get("kind"))
-        .and_then(Value::as_str)
-        == Some("review")
-        || af_desk_db::normalize_autonomy_level(Some(&session.autonomy)) == Some("read_only")
+    matches!(
+        session
+            .forked_from
+            .as_ref()
+            .and_then(|source| source.get("kind"))
+            .and_then(Value::as_str),
+        Some("review" | "side_chat")
+    ) || af_desk_db::normalize_autonomy_level(Some(&session.autonomy)) == Some("read_only")
         || crate::policy_shadow::evaluate_session_autonomy_on_db(
             db,
             &af_desk_db::read_settings_json(data_dir),
@@ -2013,14 +2172,15 @@ async fn run_restore(
 
     let sid_owned = sid.to_string();
     let data_dir = ctx.data_dir.to_path_buf();
-    let (session, checkpoints) = run_db(ctx.db, move |db| {
+    let (session, has_active_turn, checkpoints) = run_db(ctx.db, move |db| {
         let session = db.get_session(&sid_owned)?;
+        let snapshot = db.load_derived_source_snapshot(&sid_owned)?;
         let checkpoints = if restore_is_read_only(db, &data_dir, &session) {
             None
         } else {
             Some(db.list_session_checkpoints(&sid_owned)?)
         };
-        Ok((session, checkpoints))
+        Ok((session, snapshot.has_active_turn, checkpoints))
     })
     .await
     .map_err(|e| RouteErr::db(e, ctx))?;
@@ -2037,6 +2197,27 @@ async fn run_restore(
             StatusCode::CONFLICT,
             "af_session_unsupported",
             "Session is managed by af run and cannot restore files directly",
+        ));
+    }
+    if is_session_archived(&session) {
+        return Err(RouteErr::json(
+            StatusCode::CONFLICT,
+            "session_archived",
+            "Cannot restore files in an archived session",
+        ));
+    }
+    if session.worktree_path.is_some() && session.worktree_removed_at.is_some() {
+        return Err(RouteErr::json(
+            StatusCode::CONFLICT,
+            "worktree_removed",
+            "Cannot restore files after session worktree was removed",
+        ));
+    }
+    if session.status == "running" || session.status == "waiting" || has_active_turn {
+        return Err(RouteErr::json(
+            StatusCode::CONFLICT,
+            "turn_running",
+            "Stop or wait for the active turn before restoring files",
         ));
     }
 
@@ -2110,16 +2291,44 @@ async fn run_restore(
     let (restored, deleted) =
         run_with_workspace_write_lease(ctx, &top, "restore_failed", move |leased_top| async move {
             let sid = sid_restore.clone();
-            let read_only = run_db(&db, move |db| {
-                Ok(restore_is_read_only(db, &data_dir, &db.get_session(&sid)?))
+            let guard_err = run_db(&db, move |db| {
+                let latest = db.get_session(&sid)?;
+                if is_session_archived(&latest) {
+                    return Ok(Some((
+                        StatusCode::CONFLICT,
+                        "session_archived",
+                        "Cannot restore files in an archived session".to_string(),
+                    )));
+                }
+                if latest.worktree_path.is_some() && latest.worktree_removed_at.is_some() {
+                    return Ok(Some((
+                        StatusCode::CONFLICT,
+                        "worktree_removed",
+                        "Cannot restore files after session worktree was removed".to_string(),
+                    )));
+                }
+                if latest.status == "running"
+                    || latest.status == "waiting"
+                    || db.load_derived_source_snapshot(&sid)?.has_active_turn
+                {
+                    return Ok(Some((
+                        StatusCode::CONFLICT,
+                        "turn_running",
+                        "Stop or wait for the active turn before restoring files".to_string(),
+                    )));
+                }
+                if restore_is_read_only(db, &data_dir, &latest) {
+                    return Ok(Some((
+                        StatusCode::CONFLICT,
+                        READ_ONLY.0,
+                        READ_ONLY.1.to_string(),
+                    )));
+                }
+                Ok(None)
             })
             .await?;
-            if read_only {
-                return Ok(Err((
-                    StatusCode::CONFLICT,
-                    READ_ONLY.0,
-                    READ_ONLY.1.to_string(),
-                )));
+            if let Some(err) = guard_err {
+                return Ok(Err(err));
             }
             let result =
                 restore_commit_into_workdir(&leased_top, &sid_restore, &commit_to_restore, &paths)

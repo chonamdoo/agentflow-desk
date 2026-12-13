@@ -14,7 +14,7 @@ use af_review_gate::breaker::{
     BreakerEvent, BreakerGuards, BreakerState, evaluate_breaker, parse_breaker_events_json,
 };
 use af_review_gate::calibrate::{CalibrateOptions, calibrate_repo};
-use af_review_gate::conform::check_trace_conformance;
+use af_review_gate::conform::{ConformGuards, check_trace_conformance_with_policy_rounds};
 use af_review_gate::eligibility::{
     EligibilityGuards, EligibilityInput, HumanSlotEvidence, MergeEligibility, evaluate_eligibility,
     parse_principal,
@@ -37,7 +37,9 @@ use af_review_gate::manifest::{
 };
 use af_review_gate::metrics::{compute_metrics, parse_metrics_input_json};
 use af_review_gate::policy::{DEFAULT_POLICY_REL_PATH, GateMode};
-use af_review_gate::rounds::{RoundStage, RoundState};
+use af_review_gate::rounds::{
+    DEFAULT_REVIEW_ROUNDS, RoundStage, RoundState, validate_review_max_rounds,
+};
 use af_review_gate::sha256_hex;
 use af_review_gate::shadow::{
     ShadowLinkOptions, ShadowRecordOptions, append_shadow_record_from_eligibility,
@@ -244,6 +246,7 @@ fn cmd_judge(args: &[String]) -> ExitCode {
     let mut submission_path: Option<PathBuf> = None;
     let mut submission_format = "json".to_string();
     let mut round_state_path: Option<PathBuf> = None;
+    let mut max_rounds_override: Option<u8> = None;
     let mut provider = "local-reviewer".to_string();
     let mut model = "unknown".to_string();
     let mut session = "cli".to_string();
@@ -284,6 +287,17 @@ fn cmd_judge(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 };
                 round_state_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--max-rounds" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate judge: --max-rounds requires an integer 1..=3");
+                    return ExitCode::from(2);
+                };
+                match parse_max_rounds_arg(val, "judge") {
+                    Ok(cap) => max_rounds_override = Some(cap),
+                    Err(code) => return code,
+                }
                 i += 2;
             }
             "--provider" => {
@@ -339,7 +353,12 @@ fn cmd_judge(args: &[String]) -> ExitCode {
         Err(code) => return code,
     };
 
-    let round_state = match load_round_state(round_state_path.as_deref(), &manifest, "judge") {
+    let round_state = match load_round_state(
+        round_state_path.as_deref(),
+        max_rounds_override,
+        &manifest,
+        "judge",
+    ) {
         Ok(st) => st,
         Err(code) => return code,
     };
@@ -535,6 +554,7 @@ fn cmd_eligibility(args: &[String]) -> ExitCode {
     let mut submission_path: Option<PathBuf> = None;
     let mut submission_format = "json".to_string();
     let mut round_state_path: Option<PathBuf> = None;
+    let mut max_rounds_override: Option<u8> = None;
     let mut provider = "local-reviewer".to_string();
     let mut model = "unknown".to_string();
     let mut session = "cli".to_string();
@@ -586,6 +606,17 @@ fn cmd_eligibility(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 };
                 round_state_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--max-rounds" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate eligibility: --max-rounds requires an integer 1..=3");
+                    return ExitCode::from(2);
+                };
+                match parse_max_rounds_arg(val, "eligibility") {
+                    Ok(cap) => max_rounds_override = Some(cap),
+                    Err(code) => return code,
+                }
                 i += 2;
             }
             "--provider" => {
@@ -804,8 +835,12 @@ fn cmd_eligibility(args: &[String]) -> ExitCode {
         Err(code) => return code,
     };
 
-    let round_state = match load_round_state(round_state_path.as_deref(), &manifest, "eligibility")
-    {
+    let round_state = match load_round_state(
+        round_state_path.as_deref(),
+        max_rounds_override,
+        &manifest,
+        "eligibility",
+    ) {
         Ok(st) => st,
         Err(code) => return code,
     };
@@ -1081,6 +1116,7 @@ fn cmd_conform(args: &[String]) -> ExitCode {
     let mut repo_root: Option<PathBuf> = None;
     let mut base_ref: Option<String> = None;
     let mut out_path: Option<PathBuf> = None;
+    let mut max_rounds = DEFAULT_REVIEW_ROUNDS;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1115,6 +1151,17 @@ fn cmd_conform(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 };
                 out_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--max-rounds" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate conform: --max-rounds requires an integer 1..=3");
+                    return ExitCode::from(2);
+                };
+                match parse_max_rounds_arg(val, "conform") {
+                    Ok(cap) => max_rounds = cap,
+                    Err(code) => return code,
+                }
                 i += 2;
             }
             other => {
@@ -1168,7 +1215,13 @@ fn cmd_conform(args: &[String]) -> ExitCode {
     let policy_ack = loaded_policy
         .as_ref()
         .and_then(|p| p.policy.breaker_ack.as_deref());
-    let report = check_trace_conformance(&raw_trace, thresholds, policy_ack);
+    let report = check_trace_conformance_with_policy_rounds(
+        &raw_trace,
+        thresholds,
+        policy_ack,
+        &ConformGuards::default(),
+        max_rounds,
+    );
     let write_code = write_json_output(&report, out_path.as_ref());
     if write_code != ExitCode::SUCCESS {
         return write_code;
@@ -2386,8 +2439,20 @@ fn load_submission_file(
     }
 }
 
+fn parse_max_rounds_arg(raw: &str, cmd: &str) -> Result<u8, ExitCode> {
+    let parsed = raw.trim().parse::<u8>().map_err(|_| {
+        eprintln!("af-review-gate {cmd}: invalid --max-rounds '{raw}': expected integer 1..=3");
+        ExitCode::from(2)
+    })?;
+    validate_review_max_rounds(parsed).map_err(|err| {
+        eprintln!("af-review-gate {cmd}: {err}");
+        ExitCode::from(2)
+    })
+}
+
 fn load_round_state(
     round_state_path: Option<&Path>,
+    max_rounds_override: Option<u8>,
     manifest: &ReviewManifest,
     cmd: &str,
 ) -> Result<RoundState, ExitCode> {
@@ -2408,6 +2473,15 @@ fn load_round_state(
             eprintln!("af-review-gate {cmd}: invalid round state JSON: {err}");
             ExitCode::from(2)
         })?;
+        if let Some(expected_cap) = max_rounds_override
+            && st.max_rounds != expected_cap
+        {
+            eprintln!(
+                "af-review-gate {cmd}: --round-state max_rounds ({}) does not match --max-rounds ({expected_cap})",
+                st.max_rounds
+            );
+            return Err(ExitCode::from(2));
+        }
         let violations = st.check_invariants();
         if !violations.is_empty() {
             eprintln!(
@@ -2417,6 +2491,11 @@ fn load_round_state(
             return Err(ExitCode::from(2));
         }
         st
+    } else if let Some(cap) = max_rounds_override {
+        RoundState::with_max_rounds(cap).map_err(|err| {
+            eprintln!("af-review-gate {cmd}: {err}");
+            ExitCode::from(2)
+        })?
     } else {
         RoundState::default()
     };
