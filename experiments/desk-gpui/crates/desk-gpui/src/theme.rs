@@ -7,7 +7,7 @@ use gpui::{
 
 pub(crate) const SIDEBAR_WIDTH_PX: f32 = 260.0;
 pub const BRAND_AMBER_HEX: u32 = 0xf5a93c;
-pub const BRAND_TILE_BG_HEX: u32 = 0x6348b2;
+pub const BRAND_TILE_BG_HEX: u32 = 0x0b0d12;
 
 #[cfg(target_os = "macos")]
 pub const MONO_FONT_FAMILY: &str = "Menlo";
@@ -339,30 +339,13 @@ pub mod target_switcher {
     pub const CHECK_ICON_PX: f32 = 12.0;
 }
 
-pub mod shell {
-    pub const RAIL_MIN_WIDTH_PX: f32 = 224.0;
-    pub const RAIL_MAX_WIDTH_PX: f32 = 258.0;
-    pub const TOPBAR_HEIGHT_PX: f32 = 56.0;
-    pub const STATUS_BAR_HEIGHT_PX: f32 = 30.0;
-    pub const CONTROL_MIN_HEIGHT_PX: f32 = 44.0;
-    pub const COMPOSER_MAX_WIDTH_PX: f32 = 780.0;
-    pub const COMPOSER_TEXTAREA_HEIGHT_PX: f32 = 76.0;
-    pub const ICON_NAV_PX: f32 = 18.0;
-    pub const ICON_FOLDER_PX: f32 = 16.0;
-    pub const ICON_BADGE_PX: f32 = 17.0;
-}
-
 pub mod radius {
     pub const XS: f32 = 5.0;
     pub const SM: f32 = 7.0;
     pub const MD: f32 = 9.0;
-    pub const CHIP: f32 = 11.0;
     pub const LG: f32 = 12.0;
-    pub const CONTROL: f32 = 12.0;
     pub const XL: f32 = 16.0;
-    pub const CARD: f32 = 20.0;
     pub const XXL: f32 = 22.0;
-    pub const COMPOSER: f32 = 22.0;
     pub const PILL: f32 = 999.0;
 
     pub mod legacy {
@@ -443,20 +426,6 @@ pub mod type_scale {
     pub const LH_XS2: f32 = 15.0;
     pub const XS3: f32 = 10.0;
     pub const LH_XS3: f32 = 13.0;
-    pub const SHELL_H1: f32 = 34.0;
-    pub const LH_SHELL_H1: f32 = 44.2;
-    pub const SHELL_H2: f32 = 20.0;
-    pub const LH_SHELL_H2: f32 = 28.0;
-    pub const SHELL_BRAND: f32 = 19.0;
-    pub const LH_SHELL_BRAND: f32 = 29.45;
-    pub const COMPOSER_INPUT: f32 = 16.0;
-    pub const LH_COMPOSER_INPUT: f32 = 24.0;
-    pub const SHELL_BODY: f32 = 15.0;
-    pub const LH_SHELL_BODY: f32 = 23.25;
-    pub const SHELL_NAV: f32 = 14.0;
-    pub const SHELL_CONTROL: f32 = 13.0;
-    pub const SHELL_STATUS: f32 = 12.0;
-    pub const LH_SHELL_STATUS: f32 = 18.6;
     #[cfg(target_os = "macos")]
     pub const FONT_SANS: &str = ".AppleSystemUIFont";
     #[cfg(target_os = "windows")]
@@ -588,6 +557,8 @@ pub struct ThemePalette {
     pub needs: u32,
     pub done: u32,
     pub failed: u32,
+    pub danger_bg: u32,
+    pub danger_border: u32,
     pub halt_bg: u32,
     pub halt_fg: u32,
     pub halt_border: u32,
@@ -616,20 +587,20 @@ pub const DARK_PALETTE: ThemePalette = ThemePalette {
     sunk: 0x16151b,
     s1: 0x22212a,
     s2: 0x353440,
-    s3: 0x3e3c4a,
+    s3: 0x2f2e3a,
     rail: 0x22212a,
     soft: 0x353440,
     surface_sunk: 0x16151b,
     surface_card: 0x282731,
     surface_elevated: 0x353440,
-    surface_popover: 0x3e3c4a,
+    surface_popover: 0x2f2e3a,
     fg: 0xf4f2fa,
     fg2: 0xb7b4c5,
-    fg3: 0x9f9cb0,
+    fg3: 0xa6a3b7,
     fg4: 0x78748a,
     text_primary: 0xf4f2fa,
     text_secondary: 0xb7b4c5,
-    text_tertiary: 0x9f9cb0,
+    text_tertiary: 0xa6a3b7,
     text_disabled: 0x78748a,
     accent: 0xc5adff,
     wash: 0x42365e,
@@ -650,7 +621,7 @@ pub const DARK_PALETTE: ThemePalette = ThemePalette {
     ember: 0xc5adff,
     ember_ink: 0x211838,
     brand_amber: BRAND_AMBER_HEX,
-    brand_tile_bg: BRAND_TILE_BG_HEX,
+    brand_tile_bg: 0x6348b2,
     action_bg: 0xb69af8,
     action_fg: 0x211838,
     ring: 0xc5adff,
@@ -658,15 +629,17 @@ pub const DARK_PALETTE: ThemePalette = ThemePalette {
     needs: 0xf6bf7a,
     done: 0x5cd9a3,
     failed: 0xff909d,
+    danger_bg: 0x422b33ff,
+    danger_border: 0x81474fff,
     halt_bg: 0x482b32ff,
     halt_fg: 0xffb4b7,
     halt_border: 0x824751ff,
-    idle: 0x8e8b9f,
-    refusal: 0x9d9ab0,
-    sealed: 0xc5adff,
-    human: 0x70cfe8,
-    merged: 0xb69af8,
-    taint: 0xe273d4,
+    idle: 0x9c99ad,
+    refusal: 0xb3b0c4,
+    sealed: 0xb0adff,
+    human: 0x5cd6cc,
+    merged: 0xc5adff,
+    taint: 0xed9ce0,
     diff_add: 0x5cd9a3,
     diff_del: 0xff909d,
     diff_add_bg: 0x1e352dff,
@@ -730,20 +703,22 @@ pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
     action_fg: 0xffffff,
     ring: 0x6442ba,
     running: 0x1f6f8b,
-    needs: 0x814712,
-    done: 0x116e4d,
-    failed: 0xb93124,
+    needs: 0x96540a,
+    done: 0x147c57,
+    failed: 0xad344e,
+    danger_bg: 0xffefeaff,
+    danger_border: 0xe7b6b2ff,
     halt_bg: 0xffeae9ff,
-    halt_fg: 0xb93124,
+    halt_fg: 0xbe353a,
     halt_border: 0xebb8b6ff,
     idle: 0x625f73,
     refusal: 0x575269,
-    sealed: 0x6442ba,
-    human: 0x1f6f8b,
+    sealed: 0x4f46ba,
+    human: 0x0e6f7a,
     merged: 0x6745bf,
     taint: 0xad344e,
-    diff_add: 0x116e4d,
-    diff_del: 0xb93124,
+    diff_add: 0x147c57,
+    diff_del: 0xad344e,
     diff_add_bg: 0xebf8f2ff,
     diff_del_bg: 0xffefeaff,
     diff_hunk_bg: 0xebe5fd88,
@@ -752,11 +727,11 @@ pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
     on_danger_fg: 0xffffff,
     term_cursor: 0x6442ba,
     ansi_16: [
-        0x222031, 0xb93124, 0x116e4d, 0x814712, 0x1f6f8b, 0x6745bf, 0x1f6f8b, 0x625f73, 0x827e94,
-        0xad344e, 0x19875e, 0x9e5918, 0x2784a6, 0x8462dd, 0x2689ab, 0x4c2e86,
+        0x222031, 0xad344e, 0x147c57, 0x96540a, 0x1f6f8b, 0x6745bf, 0x1f6f8b, 0x625f73, 0x827e94,
+        0xbe353a, 0x19875e, 0xa86214, 0x2784a6, 0x8462dd, 0x2689ab, 0x4c2e86,
     ],
     agents: [
-        0x6745bf, 0x1f6f8b, 0x8462dd, 0x6442ba, 0xad344e, 0x116e4d, 0x814712,
+        0x6745bf, 0x1f6f8b, 0x8462dd, 0x6442ba, 0xad344e, 0x147c57, 0x96540a,
     ],
 };
 
@@ -784,8 +759,8 @@ impl ThemePalette {
 
     pub fn tint_bg(&self, hex: u32) -> Rgba {
         let alpha = match self.mode {
-            ThemeMode::Dark => 0x26,
-            ThemeMode::Light => 0x1e,
+            ThemeMode::Dark => 0x1e,
+            ThemeMode::Light => 0x1a,
         };
         rgba((hex << 8) | alpha)
     }
@@ -799,17 +774,11 @@ impl ThemePalette {
     }
 
     pub fn danger_bg(&self) -> Rgba {
-        match self.mode {
-            ThemeMode::Dark => rgba(0x422b33ff),
-            ThemeMode::Light => rgba(0xffefeaff),
-        }
+        rgba(self.danger_bg)
     }
 
     pub fn danger_border(&self) -> Rgba {
-        match self.mode {
-            ThemeMode::Dark => rgba(0x81474fff),
-            ThemeMode::Light => rgba(0xe7b6b2ff),
-        }
+        rgba(self.danger_border)
     }
 
     pub fn halt_pill_colors(&self) -> (Rgba, Rgba, Rgba) {
@@ -856,8 +825,7 @@ impl ThemePalette {
     pub fn badge_colors(&self, tone: StatusTone) -> (Hsla, Rgba, Rgba) {
         let hex = self.tone_hex(tone);
         let text_hex = match (self.mode, tone) {
-            (ThemeMode::Dark, StatusTone::Idle) => self.fg2,
-            (ThemeMode::Light, StatusTone::Needs | StatusTone::Idle) => self.fg2,
+            (ThemeMode::Dark | ThemeMode::Light, StatusTone::Idle) => self.fg2,
             _ => hex,
         };
         (
@@ -1322,9 +1290,11 @@ mod tests {
         assert_eq!(dark.surface_card, 0x282731);
         assert_eq!(dark.s2, 0x353440);
         assert_eq!(dark.soft, 0x353440);
-        assert_eq!(dark.s3, 0x3e3c4a);
+        assert_eq!(dark.s3, 0x2f2e3a);
+        assert_eq!(dark.surface_popover, 0x2f2e3a);
         assert_eq!(dark.fg, 0xf4f2fa);
         assert_eq!(dark.fg2, 0xb7b4c5);
+        assert_eq!(dark.fg3, 0xa6a3b7);
         assert_eq!(dark.line, 0x3d3b49ff);
         assert_eq!(dark.accent, 0xc5adff);
         assert_eq!(dark.wash, 0x42365e);
@@ -1335,6 +1305,9 @@ mod tests {
         assert_eq!(dark.running, 0x70cfe8);
         assert_eq!(dark.done, 0x5cd9a3);
         assert_eq!(dark.failed, 0xff909d);
+        assert_eq!(dark.refusal, 0xb3b0c4);
+        assert_eq!(dark.merged, 0xc5adff);
+        assert_eq!(dark.taint, 0xed9ce0);
         assert_eq!(dark.brand_tile_bg, 0x6348b2);
         assert_eq!(dark.sidebar_active_bg(), rgb(0x42365e));
         assert_eq!(dark.sidebar_active_fg(), rgb(0xc5adff));
@@ -1357,10 +1330,11 @@ mod tests {
         assert_eq!(light.action_bg, 0x6745bf);
         assert_eq!(light.action_fg, 0xffffff);
         assert_eq!(light.ember, 0x6442ba);
-        assert_eq!(light.needs, 0x814712);
+        assert_eq!(light.needs, 0x96540a);
         assert_eq!(light.running, 0x1f6f8b);
-        assert_eq!(light.done, 0x116e4d);
-        assert_eq!(light.failed, 0xb93124);
+        assert_eq!(light.done, 0x147c57);
+        assert_eq!(light.failed, 0xad344e);
+        assert_eq!(light.halt_fg, 0xbe353a);
         assert_eq!(light.brand_tile_bg, 0x6745bf);
         assert_eq!(light.sidebar_active_bg(), rgb(0xebe5fd));
         assert_eq!(light.sidebar_active_fg(), rgb(0x6442ba));
@@ -1402,6 +1376,8 @@ mod tests {
             assert_eq!(palette.text_secondary, palette.fg2);
             assert_eq!(palette.text_tertiary, palette.fg3);
             assert_eq!(palette.text_disabled, palette.fg4);
+            assert_eq!(palette.danger_bg(), rgba(palette.danger_bg));
+            assert_eq!(palette.danger_border(), rgba(palette.danger_border));
             assert_eq!(palette.brand_amber, 0xf5a93c);
             assert_eq!(palette.lift_1().len(), 1);
             assert_eq!(palette.lift_2().len(), 1);
@@ -1411,22 +1387,6 @@ mod tests {
             assert_ne!(halt_bg, halt_border);
         }
 
-        assert_eq!(shell::RAIL_MIN_WIDTH_PX, 224.0);
-        assert_eq!(shell::RAIL_MAX_WIDTH_PX, 258.0);
-        assert_eq!(shell::TOPBAR_HEIGHT_PX, 56.0);
-        assert_eq!(shell::STATUS_BAR_HEIGHT_PX, 30.0);
-        assert_eq!(shell::CONTROL_MIN_HEIGHT_PX, 44.0);
-        assert_eq!(shell::COMPOSER_MAX_WIDTH_PX, 780.0);
-        assert_eq!(shell::COMPOSER_TEXTAREA_HEIGHT_PX, 76.0);
-        assert_eq!(shell::ICON_NAV_PX, 18.0);
-        assert_eq!(radius::CHIP, 11.0);
-        assert_eq!(radius::CONTROL, 12.0);
-        assert_eq!(radius::CARD, 20.0);
-        assert_eq!(radius::COMPOSER, 22.0);
-        assert_eq!(type_scale::SHELL_BODY, 15.0);
-        assert_eq!(type_scale::LH_SHELL_BODY, 23.25);
-        assert_eq!(type_scale::COMPOSER_INPUT, 16.0);
-        assert_eq!(type_scale::SHELL_H1, 34.0);
         assert_eq!(space::S1U, 4.0);
         assert_eq!(space::S4U, 16.0);
         assert_eq!(spacing::CHAT_TAIL_BREATHING_PX, 28.0);
@@ -1441,6 +1401,116 @@ mod tests {
         assert!(motion::spring_ease_out(0.25) > 0.5);
         assert_eq!(motion::ease_out(0.0), 0.0);
         assert_eq!(motion::ease_out(1.0), 1.0);
+    }
+
+    #[test]
+    fn all_surfaces_and_nine_badge_tones_meet_wcag_aa_in_dark_and_light() {
+        fn channel_lin(v: f32) -> f32 {
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn rel_luminance(c: Rgba) -> f32 {
+            0.2126 * channel_lin(c.r) + 0.7152 * channel_lin(c.g) + 0.0722 * channel_lin(c.b)
+        }
+        fn composite(over: Rgba, under: Rgba) -> Rgba {
+            let a = over.a;
+            Rgba {
+                r: over.r * a + under.r * (1.0 - a),
+                g: over.g * a + under.g * (1.0 - a),
+                b: over.b * a + under.b * (1.0 - a),
+                a: 1.0,
+            }
+        }
+        fn contrast_ratio(a: Rgba, b: Rgba) -> f32 {
+            let la = rel_luminance(a);
+            let lb = rel_luminance(b);
+            let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+
+        let all_tones = [
+            StatusTone::Running,
+            StatusTone::Needs,
+            StatusTone::Done,
+            StatusTone::Failed,
+            StatusTone::Idle,
+            StatusTone::Refusal,
+            StatusTone::Sealed,
+            StatusTone::Human,
+            StatusTone::Merged,
+        ];
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let p = ThemePalette::for_mode(mode);
+            let surfaces = [
+                ("bg", p.bg),
+                ("sunk", p.sunk),
+                ("s1", p.s1),
+                ("surface_card", p.surface_card),
+                ("s2", p.s2),
+                ("s3", p.s3),
+            ];
+            for (text_name, text_hex) in [("fg", p.fg), ("fg2", p.fg2), ("fg3", p.fg3)] {
+                for (surf_name, surf_hex) in surfaces {
+                    let ratio = contrast_ratio(rgb(text_hex), rgb(surf_hex));
+                    assert!(
+                        ratio >= 4.5,
+                        "mode={mode:?} {text_name} on {surf_name} contrast {ratio:.2} < 4.5"
+                    );
+                }
+            }
+
+            for tone in all_tones {
+                let (fg_hsla, tint_bg, _) = p.badge_colors(tone);
+                let fg_rgba: Rgba = fg_hsla.into();
+                let card_tint = composite(tint_bg, rgb(p.surface_card));
+                let card_tint_ratio = contrast_ratio(fg_rgba, card_tint);
+                assert!(
+                    card_tint_ratio >= 4.5,
+                    "mode={mode:?} badge {tone:?} over surface_card tint contrast {card_tint_ratio:.2} < 4.5"
+                );
+                for (surf_name, surf_hex) in
+                    [("bg", p.bg), ("surface_card", p.surface_card), ("s2", p.s2)]
+                {
+                    let plain_ratio = contrast_ratio(fg_rgba, rgb(surf_hex));
+                    assert!(
+                        plain_ratio >= 4.5,
+                        "mode={mode:?} tone {tone:?} on {surf_name} contrast {plain_ratio:.2} < 4.5"
+                    );
+                    if mode == ThemeMode::Dark {
+                        let tinted = composite(tint_bg, rgb(surf_hex));
+                        let tinted_ratio = contrast_ratio(fg_rgba, tinted);
+                        assert!(
+                            tinted_ratio >= 4.5,
+                            "mode={mode:?} badge {tone:?} over {surf_name} tint contrast {tinted_ratio:.2} < 4.5"
+                        );
+                    }
+                }
+            }
+
+            let taint_card = contrast_ratio(rgb(p.taint), rgb(p.surface_card));
+            let taint_s2 = contrast_ratio(rgb(p.taint), rgb(p.s2));
+            assert!(
+                taint_card >= 4.5,
+                "mode={mode:?} taint on card {taint_card:.2} < 4.5"
+            );
+            assert!(
+                taint_s2 >= 4.5,
+                "mode={mode:?} taint on s2 {taint_s2:.2} < 4.5"
+            );
+
+            let (act_bg, act_fg) = primary_action_style(p, true);
+            assert!(contrast_ratio(act_fg, act_bg) >= 4.5);
+
+            let (halt_fg, halt_bg, _) = p.halt_pill_colors();
+            assert!(contrast_ratio(halt_fg, composite(halt_bg, rgb(p.bg))) >= 4.5);
+
+            let (danger_fg, danger_bg, _) = danger_pill_colors(p);
+            assert!(contrast_ratio(danger_fg, composite(danger_bg, rgb(p.bg))) >= 4.5);
+        }
     }
 
     #[test]
