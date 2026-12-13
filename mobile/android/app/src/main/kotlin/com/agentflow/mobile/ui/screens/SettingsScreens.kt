@@ -65,9 +65,15 @@ import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.domain.mvi.Loadable
 import androidx.activity.compose.BackHandler
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agentflow.mobile.BuildConfig
+import com.agentflow.mobile.core.model.CliProviderId
+import com.agentflow.mobile.core.model.UpdateAccessPolicy
+import com.agentflow.mobile.core.model.UpdatesUiState
 import com.agentflow.mobile.prefs.DisplayMode
 import com.agentflow.mobile.prefs.DevicePrefsState
+import com.agentflow.mobile.viewmodel.UpdatesViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.time.LocalTime
 import com.agentflow.mobile.ui.BiometricAuthGate
@@ -113,9 +119,24 @@ fun SettingsScreen(
     onMoveBackupAccount: (AccountFailoverProvider, String, Int) -> Unit = { _, _, _ -> },
     onAddBackupAccount: (AccountFailoverProvider, String) -> Unit = { _, _ -> },
     onRemoveBackupAccount: (AccountFailoverProvider, String) -> Unit = { _, _ -> },
+    updatesState: UpdatesUiState? = null,
+    onRefreshUpdates: (() -> Unit)? = null,
+    onRequestProviderCliUpdate: ((CliProviderId) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val context = LocalContext.current
+    val resolvedUpdates = if (updatesState == null) {
+        rememberHiltUpdatesBinding(host)
+    } else {
+        Triple(
+            updatesState,
+            onRefreshUpdates ?: {},
+            onRequestProviderCliUpdate ?: {},
+        )
+    }
+    val effectiveUpdatesState = resolvedUpdates.first
+    val effectiveOnRefreshUpdates = resolvedUpdates.second
+    val effectiveOnRequestProviderCliUpdate = resolvedUpdates.third
     androidx.compose.runtime.LaunchedEffect(host?.id) { if (host != null) onLoadDevices() }
     val strongAvailable = remember(context) { BiometricAuthGate.isStrongAvailable(context) }
     // 등록됨 means the host holds this device's key; the phone cannot claim it on its own.
@@ -263,6 +284,15 @@ fun SettingsScreen(
             }
         }
         if (host != null) item { DevicesSection(devices, nowMs, onLoadDevices, onRevokeCurrentDevice) }
+        item {
+            UpdateStatusSection(
+                host = host,
+                fallbackServerVersion = serverVersion,
+                updatesState = effectiveUpdatesState,
+                onRefreshUpdates = effectiveOnRefreshUpdates,
+                onRequestProviderCliUpdate = effectiveOnRequestProviderCliUpdate,
+            )
+        }
         item { SettingsRow("기기 페어링", onClick = onOpenPairing) }
         item { SettingsRow("앱 정보", subtitle = BuildConfig.VERSION_NAME, onClick = { page = SettingsPage.ABOUT }) }
         }
@@ -355,8 +385,24 @@ fun SettingsScreen(
         item { SectionLabel("정보") }
         item {
             DsCard {
-                KeyValueRow("앱", "AgentFlow Mobile ${BuildConfig.VERSION_NAME}")
-                serverVersion?.let { KeyValueRow("서버", it) }
+                KeyValueRow("Android 앱", "AgentFlow Mobile ${effectiveUpdatesState.androidApp.installedVersion.ifBlank { BuildConfig.VERSION_NAME }}")
+                KeyValueRow("앱 업데이트", effectiveUpdatesState.androidApp.channelLabel)
+                KeyValueRow(
+                    "원격 Desk 서버",
+                    UpdateAccessPolicy.serverDiagnosticsSummary(
+                        fallbackServerVersion = serverVersion,
+                        status = effectiveUpdatesState.overview.serverUpdate,
+                        healthyCache = effectiveUpdatesState.overview.serverHealthyCache,
+                        error = effectiveUpdatesState.overview.serverUpdateError,
+                    ),
+                )
+                KeyValueRow(
+                    "원격 서버 CLI",
+                    UpdateAccessPolicy.cliDiagnosticsSummary(
+                        tools = effectiveUpdatesState.overview.providerCliTools,
+                        setupError = effectiveUpdatesState.overview.setupError,
+                    ),
+                )
                 Text(
                     "계정도 원격 수집도 없습니다. MIT 라이선스.",
                     style = MaterialTheme.typography.bodyMedium,
@@ -369,13 +415,41 @@ fun SettingsScreen(
         item {
             CollapsibleDiagnosticsCard(
                 title = "문제 해결 정보",
-                subtitle = "버전, 화면 크기, 권한과 연결 상태",
+                subtitle = "앱·서버·CLI 버전, 화면 크기, 권한과 연결 상태",
                 entries = buildList {
-                    add(AuthorityEntry("앱", BuildConfig.VERSION_NAME))
+                    add(AuthorityEntry("Android 앱 (스토어)", effectiveUpdatesState.androidApp.installedVersion.ifBlank { BuildConfig.VERSION_NAME }))
                     add(AuthorityEntry("화면 크기", "${configuration.screenWidthDp} × ${configuration.screenHeightDp} dp"))
                     add(AuthorityEntry("연결", if (reachable) "연결됨" else "응답 없음"))
                     host?.let { add(AuthorityEntry("권한", PrimaryUiLabels.mobileScopeLabelKo(it.scope))) }
-                    serverVersion?.takeIf { it.matches(Regex("""[0-9]+(?:\.[0-9]+){1,3}""")) }?.let { add(AuthorityEntry("서버", it)) }
+                    add(
+                        AuthorityEntry(
+                            "Desk 서버",
+                            UpdateAccessPolicy.serverDiagnosticsSummary(
+                                fallbackServerVersion = serverVersion?.takeIf { it.matches(Regex("""[0-9]+(?:\.[0-9]+){1,3}""")) },
+                                status = effectiveUpdatesState.overview.serverUpdate,
+                                healthyCache = effectiveUpdatesState.overview.serverHealthyCache,
+                                error = effectiveUpdatesState.overview.serverUpdateError,
+                            ),
+                        ),
+                    )
+                    add(
+                        AuthorityEntry(
+                            "원격 CLI",
+                            UpdateAccessPolicy.cliDiagnosticsSummary(
+                                tools = effectiveUpdatesState.overview.providerCliTools,
+                                setupError = effectiveUpdatesState.overview.setupError,
+                            ),
+                        ),
+                    )
+                    add(
+                        AuthorityEntry(
+                            "원격 설치 경계",
+                            UpdateAccessPolicy.remoteInstallBoundarySummary(
+                                scope = host?.scope ?: effectiveUpdatesState.activeScope,
+                                overview = effectiveUpdatesState.overview,
+                            ),
+                        ),
+                    )
                 },
                 footer = {
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -412,6 +486,18 @@ fun SettingsScreen(
             dismissButton = { TextButton({ confirmSignOut = false }) { Text("취소") } },
         )
     }
+}
+
+@Composable
+private fun rememberHiltUpdatesBinding(
+    host: HostProfile?,
+): Triple<UpdatesUiState, () -> Unit, (CliProviderId) -> Unit> {
+    val viewModel: UpdatesViewModel = hiltViewModel()
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    androidx.compose.runtime.LaunchedEffect(host?.id, host?.baseUrl, host?.scope) {
+        viewModel.syncConnectionAndLoad(host)
+    }
+    return Triple(state, viewModel::refreshCheck, viewModel::requestProviderCliUpdate)
 }
 
 @Composable
