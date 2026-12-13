@@ -302,13 +302,33 @@ fn resolve_review_status(
     }
 }
 
-fn resolve_lifecycle_phase(kind: &str, payload: &Value, review_status: &str) -> &'static str {
-    if payload.get("lastReplay").is_some_and(|v| v.is_object())
-        || payload
-            .get("replayCount")
-            .and_then(Value::as_u64)
-            .is_some_and(|n| n > 0)
-        || review_status == "reviewed"
+fn has_active_approval(payload: &Value, review_status: &str, status: &str) -> bool {
+    if review_status != "reviewed" || status == "dismissed" {
+        return false;
+    }
+    if let Some(decision) = payload.get("reviewDecision").and_then(Value::as_str) {
+        return decision == "approve_draft";
+    }
+    payload
+        .get("approvedBy")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+}
+
+fn resolve_lifecycle_phase(
+    kind: &str,
+    status: &str,
+    payload: &Value,
+    review_status: &str,
+) -> &'static str {
+    if status != "dismissed"
+        && (payload.get("lastReplay").is_some_and(|v| v.is_object())
+            || payload
+                .get("replayCount")
+                .and_then(Value::as_u64)
+                .is_some_and(|n| n > 0)
+            || has_active_approval(payload, review_status, status))
     {
         return "verification";
     }
@@ -351,7 +371,8 @@ fn decode_proposal_row(row: &rusqlite::Row<'_>) -> Result<Value, rusqlite::Error
         Some(&review_status),
         Some(&provenance),
     );
-    let lifecycle_phase = resolve_lifecycle_phase(&kind, &payload, &effective_review_status);
+    let lifecycle_phase =
+        resolve_lifecycle_phase(&kind, &status, &payload, &effective_review_status);
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("lifecyclePhase".to_string(), json!(lifecycle_phase));
         obj.insert("reviewStatus".to_string(), json!(effective_review_status));
@@ -360,7 +381,7 @@ fn decode_proposal_row(row: &rusqlite::Row<'_>) -> Result<Value, rusqlite::Error
         .get("reportCount")
         .and_then(Value::as_u64)
         .unwrap_or(1);
-    let approved_by = if effective_review_status == "reviewed" {
+    let approved_by = if has_active_approval(&payload, &effective_review_status, &status) {
         payload.get("approvedBy").cloned().unwrap_or(Value::Null)
     } else {
         Value::Null
@@ -1256,7 +1277,11 @@ impl DeskDb {
                         let can_preserve_review = same_target
                             && !author_promoted
                             && existing_has_valid_author
-                            && existing.review_status == "reviewed"
+                            && has_active_approval(
+                                &existing_payload,
+                                &existing.review_status,
+                                &existing.status,
+                            )
                             && provenance == "ledger"
                             && model_observed.is_some();
                         let requested_rs = if can_preserve_review {
@@ -1357,8 +1382,12 @@ impl DeskDb {
                         (incoming_evidence, incoming_runs, resolved_rs)
                     };
 
-                    let next_lifecycle_phase =
-                        resolve_lifecycle_phase(kind, &sanitized_payload, &review_status);
+                    let next_lifecycle_phase = resolve_lifecycle_phase(
+                        kind,
+                        effective_status,
+                        &sanitized_payload,
+                        &review_status,
+                    );
                     if let Some(obj) = sanitized_payload.as_object_mut() {
                         obj.insert("lifecyclePhase".to_string(), json!(next_lifecycle_phase));
                         obj.insert("reviewStatus".to_string(), json!(review_status));
@@ -1715,17 +1744,42 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let existing: Option<(String, String, String, String, String)> = tx
+                let existing: Option<(
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                    Option<String>,
+                    String,
+                )> = tx
                     .query_row(
-                        "SELECT kind, status, lesson, remove_when, payload_json
+                        "SELECT kind, status, lesson, remove_when, review_status, model_observed, payload_json
                          FROM self_improvement_proposals
                          WHERE project_id = ?1 AND id = ?2",
                         params![pid, prop_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                                r.get(6)?,
+                            ))
+                        },
                     )
                     .optional()?;
-                let Some((cur_kind, cur_status, cur_lesson, cur_remove_when, cur_payload_raw)) =
-                    existing
+                let Some((
+                    cur_kind,
+                    cur_status,
+                    cur_lesson,
+                    cur_remove_when,
+                    cur_review_status,
+                    cur_model_observed,
+                    cur_payload_raw,
+                )) = existing
                 else {
                     return Err(DbError::NotFound {
                         code: "proposal_not_found",
@@ -1740,18 +1794,27 @@ impl DeskDb {
                     });
                 }
                 let next_status = validated_status.unwrap_or(cur_status.as_str());
-                let next_lesson = redacted_lesson.unwrap_or(cur_lesson);
-                let next_remove_when = cleaned_remove_when.unwrap_or(cur_remove_when);
+                let next_lesson = redacted_lesson.unwrap_or_else(|| cur_lesson.clone());
+                let next_remove_when = cleaned_remove_when.unwrap_or_else(|| cur_remove_when.clone());
+                let content_changed =
+                    next_lesson != cur_lesson || next_remove_when != cur_remove_when;
+                let reopened = cur_status == "dismissed" && next_status != "dismissed";
+                let dismissed_now = cur_status != "dismissed" && next_status == "dismissed";
                 let mut payload_val: Value =
                     serde_json::from_str(&cur_payload_raw).unwrap_or_else(|_| json!({}));
                 if !payload_val.is_object() {
                     payload_val = json!({});
                 }
+                let provenance = payload_val
+                    .get("provenance")
+                    .and_then(Value::as_str)
+                    .unwrap_or("client")
+                    .to_string();
                 if let Some(obj) = payload_val.as_object_mut() {
                     if let Some(ref rc) = validated_reason_category {
                         obj.insert("reasonCategory".to_string(), json!(rc));
                     }
-                    if cur_status != "dismissed" && next_status == "dismissed" {
+                    if dismissed_now {
                         let actor_label = cleaned_actor
                             .clone()
                             .unwrap_or_else(|| "unknown".to_string());
@@ -1776,7 +1839,7 @@ impl DeskDb {
                             "at": now,
                         }));
                         obj.insert("cancellationHistory".to_string(), Value::Array(history));
-                    } else if cur_status == "dismissed" && next_status != "dismissed" {
+                    } else if reopened {
                         let actor_label = cleaned_actor
                             .clone()
                             .unwrap_or_else(|| "unknown".to_string());
@@ -1784,10 +1847,26 @@ impl DeskDb {
                         obj.insert("reopenedAt".to_string(), json!(now));
                     }
                 }
+                let next_review_status = if content_changed || reopened || dismissed_now {
+                    clear_approval_audit_fields(&mut payload_val);
+                    resolve_review_status(cur_model_observed.as_deref(), None, Some(&provenance))
+                } else {
+                    cur_review_status
+                };
+                let next_phase = resolve_lifecycle_phase(
+                    &cur_kind,
+                    next_status,
+                    &payload_val,
+                    &next_review_status,
+                );
+                if let Some(obj) = payload_val.as_object_mut() {
+                    obj.insert("lifecyclePhase".to_string(), json!(next_phase));
+                    obj.insert("reviewStatus".to_string(), json!(next_review_status));
+                }
                 let next_payload_json = serde_json::to_string(&payload_val)?;
                 tx.execute(
                     "UPDATE self_improvement_proposals
-                     SET status = ?3, lesson = ?4, remove_when = ?5, payload_json = ?6, updated_at = ?7
+                     SET status = ?3, lesson = ?4, remove_when = ?5, review_status = ?6, payload_json = ?7, updated_at = ?8
                      WHERE project_id = ?1 AND id = ?2",
                     params![
                         pid,
@@ -1795,6 +1874,7 @@ impl DeskDb {
                         next_status,
                         next_lesson,
                         next_remove_when,
+                        next_review_status,
                         next_payload_json,
                         now
                     ],
@@ -1841,16 +1921,49 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let existing: Option<(String, String, String)> = tx
+                let existing: Option<(
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                    Option<String>,
+                    String,
+                    String,
+                )> = tx
                     .query_row(
-                        "SELECT kind, status, payload_json
+                        "SELECT kind, status, device_class, cue, lesson, remove_when, model_observed, payload_json, updated_at
                          FROM self_improvement_proposals
                          WHERE project_id = ?1 AND id = ?2",
                         params![pid, prop_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                                r.get(6)?,
+                                r.get(7)?,
+                                r.get(8)?,
+                            ))
+                        },
                     )
                     .optional()?;
-                let Some((cur_kind, cur_status, cur_payload_raw)) = existing else {
+                let Some((
+                    cur_kind,
+                    cur_status,
+                    cur_device_class,
+                    cur_cue,
+                    cur_lesson,
+                    cur_remove_when,
+                    cur_model_observed,
+                    cur_payload_raw,
+                    cur_updated_at,
+                )) = existing
+                else {
                     return Err(DbError::NotFound {
                         code: "proposal_not_found",
                         message: format!("Self-improvement proposal '{prop_id}' not found"),
@@ -1868,6 +1981,36 @@ impl DeskDb {
                 if !payload_val.is_object() {
                     payload_val = json!({});
                 }
+                if let Some(expected) = sanitized_review
+                    .get("expectedSnapshot")
+                    .and_then(Value::as_object)
+                {
+                    let cur_provenance = payload_val
+                        .get("provenance")
+                        .and_then(Value::as_str)
+                        .unwrap_or("client");
+                    let matches_snapshot = expected.get("updatedAt").and_then(Value::as_str)
+                        == Some(cur_updated_at.as_str())
+                        && expected.get("deviceClass").and_then(Value::as_str)
+                            == Some(cur_device_class.as_str())
+                        && expected.get("cue").and_then(Value::as_str) == Some(cur_cue.as_str())
+                        && expected.get("lesson").and_then(Value::as_str)
+                            == Some(cur_lesson.as_str())
+                        && expected.get("removeWhen").and_then(Value::as_str)
+                            == Some(cur_remove_when.as_str())
+                        && expected.get("modelObserved").and_then(Value::as_str)
+                            == cur_model_observed.as_deref()
+                        && expected.get("provenance").and_then(Value::as_str)
+                            == Some(cur_provenance)
+                        && expected.get("authorId").and_then(Value::as_str)
+                            == extract_valid_author_id(&payload_val);
+                    if !matches_snapshot {
+                        return Err(DbError::Conflict {
+                            code: "proposal_modified_during_review",
+                            message: "Proposal changed before review could be persisted; reload and review again".to_string(),
+                        });
+                    }
+                }
                 let reviewer_id = sanitized_review
                     .get("authenticatedActor")
                     .or_else(|| sanitized_review.get("reviewerId"))
@@ -1880,6 +2023,7 @@ impl DeskDb {
                 if let Some(obj) = payload_val.as_object_mut() {
                     let mut entry = sanitized_review.clone();
                     if let Some(eobj) = entry.as_object_mut() {
+                        eobj.remove("expectedSnapshot");
                         eobj.insert("reviewedAt".to_string(), json!(now));
                         eobj.insert("reviewerId".to_string(), json!(reviewer_id));
                     }
@@ -1890,39 +2034,42 @@ impl DeskDb {
                     if decision.as_deref() == Some("approve_draft") {
                         obj.insert("approvedBy".to_string(), json!(reviewer_id));
                         obj.insert("approvedAt".to_string(), json!(now));
-                    } else if decision.as_deref() == Some("reject")
-                        && effective_status == "dismissed"
-                    {
-                        let actor_label =
-                            reviewer_id.clone().unwrap_or_else(|| "unknown".to_string());
-                        obj.insert("dismissedBy".to_string(), json!(actor_label));
-                        obj.insert("cancelledBy".to_string(), json!(actor_label));
-                        obj.insert("dismissedAt".to_string(), json!(now));
-                        let reason_opt = sanitized_review
-                            .get("reason")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string);
-                        if let Some(ref reason) = reason_opt {
-                            obj.insert("cancelReason".to_string(), json!(reason));
+                    } else {
+                        obj.remove("approvedBy");
+                        obj.remove("approvedAt");
+                        if decision.as_deref() == Some("reject") && effective_status == "dismissed"
+                        {
+                            let actor_label =
+                                reviewer_id.clone().unwrap_or_else(|| "unknown".to_string());
+                            obj.insert("dismissedBy".to_string(), json!(actor_label));
+                            obj.insert("cancelledBy".to_string(), json!(actor_label));
+                            obj.insert("dismissedAt".to_string(), json!(now));
+                            let reason_opt = sanitized_review
+                                .get("reason")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string);
+                            if let Some(ref reason) = reason_opt {
+                                obj.insert("cancelReason".to_string(), json!(reason));
+                            }
+                            let mut cancel_history = obj
+                                .get("cancellationHistory")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            if cancel_history.len() >= 16 {
+                                let drain_len = cancel_history.len() - 15;
+                                cancel_history.drain(0..drain_len);
+                            }
+                            cancel_history.push(json!({
+                                "actor": actor_label,
+                                "reason": reason_opt,
+                                "at": now,
+                            }));
+                            obj.insert(
+                                "cancellationHistory".to_string(),
+                                Value::Array(cancel_history),
+                            );
                         }
-                        let mut cancel_history = obj
-                            .get("cancellationHistory")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
-                        if cancel_history.len() >= 16 {
-                            let drain_len = cancel_history.len() - 15;
-                            cancel_history.drain(0..drain_len);
-                        }
-                        cancel_history.push(json!({
-                            "actor": actor_label,
-                            "reason": reason_opt,
-                            "at": now,
-                        }));
-                        obj.insert(
-                            "cancellationHistory".to_string(),
-                            Value::Array(cancel_history),
-                        );
                     }
                     let mut history = obj
                         .get("reviewHistory")
@@ -1936,8 +2083,12 @@ impl DeskDb {
                     history.push(entry);
                     obj.insert("reviewHistory".to_string(), Value::Array(history));
                 }
-                let next_phase =
-                    resolve_lifecycle_phase(&cur_kind, &payload_val, next_review_status);
+                let next_phase = resolve_lifecycle_phase(
+                    &cur_kind,
+                    effective_status,
+                    &payload_val,
+                    next_review_status,
+                );
                 if let Some(obj) = payload_val.as_object_mut() {
                     obj.insert("lifecyclePhase".to_string(), json!(next_phase));
                     obj.insert("reviewStatus".to_string(), json!(next_review_status));
@@ -2483,7 +2634,7 @@ impl DeskDb {
                     let existing_created = existing_obj
                         .and_then(|v| v.get("createdAt").and_then(Value::as_str))
                         .map(ToString::to_string)
-                        .unwrap_or_else(|| now.clone());
+                        .unwrap_or_else(|| existing_last_seen.clone());
                     let explicit_occurrence_count = existing_obj
                         .and_then(|v| v.get("occurrenceCount").and_then(Value::as_u64));
                     let (
@@ -2740,6 +2891,7 @@ impl DeskDb {
                     "sourceRef": cleaned_source,
                     "sourceRefs": payload["sourceRefs"],
                     "occurrenceCount": 1,
+                    "occurrenceCountLowerBound": false,
                     "kind": kind,
                     "rollback": cleaned_rollback.unwrap_or(Value::Null),
                     "createdAt": now,
@@ -4547,5 +4699,283 @@ mod tests {
             .find(|r| r["id"] == "prop-human-owned")
             .expect("human row present");
         assert_eq!(human_row["payload"]["authorId"], "desktop_owner:alice");
+    }
+
+    #[test]
+    fn r2_patch_invalidation_non_approval_review_clearing_snapshot_guard_and_lesson_defaults() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        let base_prop = json!({
+            "proposalId": "prop-r2-guard",
+            "kind": "lx_experience_draft",
+            "deviceClass": "B",
+            "category": "skills",
+            "recommendationCode": "r2_guard_code",
+            "targetLessonPath": ".agent-flow/lessons/lx-r2/EXPERIENCE.md",
+            "targetSurface": "skills",
+            "lessonId": "lx-r2",
+            "cue": "When verify fails",
+            "lesson": "Initial guidance",
+            "removeWhen": "5 clean runs",
+            "provenance": "ledger",
+            "modelObserved": "model-v1",
+            "authorId": "system:af_retro",
+            "evidence": ["ev-1"],
+        });
+        db.upsert_self_improvement_proposals("proj-r2", &[base_prop.clone()])
+            .expect("seed proposal");
+
+        let approve_record = json!({
+            "authorId": "system:af_retro",
+            "authenticatedActor": "reviewer-1",
+            "reviewerId": "reviewer-1",
+            "decision": "approve_draft",
+        });
+        let approved = db
+            .record_proposal_review(
+                "proj-r2",
+                "prop-r2-guard",
+                &approve_record,
+                "reviewed",
+                None,
+            )
+            .expect("approve");
+        assert_eq!(approved["approvedBy"], "reviewer-1");
+        assert_eq!(approved["reviewStatus"], "reviewed");
+        assert_eq!(approved["lifecyclePhase"], "verification");
+
+        let patched_lesson = db
+            .update_self_improvement_proposal(
+                "proj-r2",
+                "prop-r2-guard",
+                &ProposalAuditUpdate {
+                    lesson: Some("Modified guidance after approval"),
+                    actor: Some("owner-1"),
+                    ..Default::default()
+                },
+            )
+            .expect("patch lesson");
+        assert!(patched_lesson["approvedBy"].is_null());
+        assert!(patched_lesson["payload"].get("approvedBy").is_none());
+        assert_eq!(patched_lesson["reviewStatus"], "pending_human_review");
+        assert_eq!(patched_lesson["lifecyclePhase"], "hypothesis");
+        assert_eq!(
+            patched_lesson["payload"]["reviewHistory"]
+                .as_array()
+                .expect("history")
+                .len(),
+            1
+        );
+
+        let reapproved_1 = db
+            .record_proposal_review(
+                "proj-r2",
+                "prop-r2-guard",
+                &approve_record,
+                "reviewed",
+                None,
+            )
+            .expect("reapprove 1");
+        assert_eq!(reapproved_1["approvedBy"], "reviewer-1");
+        assert_eq!(reapproved_1["lifecyclePhase"], "verification");
+
+        let patched_rw = db
+            .update_self_improvement_proposal(
+                "proj-r2",
+                "prop-r2-guard",
+                &ProposalAuditUpdate {
+                    remove_when: Some("10 clean runs"),
+                    actor: Some("owner-1"),
+                    ..Default::default()
+                },
+            )
+            .expect("patch remove_when");
+        assert!(patched_rw["approvedBy"].is_null());
+        assert_eq!(patched_rw["reviewStatus"], "pending_human_review");
+        assert_eq!(patched_rw["lifecyclePhase"], "hypothesis");
+
+        let reapproved_2 = db
+            .record_proposal_review(
+                "proj-r2",
+                "prop-r2-guard",
+                &approve_record,
+                "reviewed",
+                None,
+            )
+            .expect("reapprove 2");
+        assert_eq!(reapproved_2["approvedBy"], "reviewer-1");
+
+        let dismissed = db
+            .update_self_improvement_proposal(
+                "proj-r2",
+                "prop-r2-guard",
+                &ProposalAuditUpdate {
+                    status: Some("dismissed"),
+                    actor: Some("owner-2"),
+                    cancel_reason: Some("Paused"),
+                    ..Default::default()
+                },
+            )
+            .expect("dismiss");
+        assert_eq!(dismissed["status"], "dismissed");
+        assert!(dismissed["approvedBy"].is_null());
+        assert_eq!(dismissed["lifecyclePhase"], "hypothesis");
+
+        let reopened = db
+            .update_self_improvement_proposal(
+                "proj-r2",
+                "prop-r2-guard",
+                &ProposalAuditUpdate {
+                    status: Some("proposed"),
+                    actor: Some("owner-2"),
+                    ..Default::default()
+                },
+            )
+            .expect("reopen");
+        assert_eq!(reopened["status"], "proposed");
+        assert!(reopened["approvedBy"].is_null());
+        assert_eq!(reopened["reviewStatus"], "pending_human_review");
+        assert_eq!(reopened["lifecyclePhase"], "hypothesis");
+
+        let reapproved_3 = db
+            .record_proposal_review(
+                "proj-r2",
+                "prop-r2-guard",
+                &approve_record,
+                "reviewed",
+                None,
+            )
+            .expect("reapprove 3");
+        assert_eq!(reapproved_3["approvedBy"], "reviewer-1");
+        assert_eq!(reapproved_3["lifecyclePhase"], "verification");
+
+        let more_ev = db
+            .record_proposal_review(
+                "proj-r2",
+                "prop-r2-guard",
+                &json!({
+                    "authorId": "system:af_retro",
+                    "authenticatedActor": "reviewer-2",
+                    "reviewerId": "reviewer-2",
+                    "decision": "request_more_evidence",
+                }),
+                "reviewed",
+                None,
+            )
+            .expect("request more evidence");
+        assert!(more_ev["approvedBy"].is_null());
+        assert!(more_ev["payload"].get("approvedBy").is_none());
+        assert!(more_ev["payload"].get("approvedAt").is_none());
+        assert_eq!(more_ev["reviewedBy"], "reviewer-2");
+        assert_eq!(more_ev["lifecyclePhase"], "hypothesis");
+
+        let mut refresh_same = base_prop;
+        refresh_same["lesson"] = json!("Modified guidance after approval");
+        refresh_same["removeWhen"] = json!("10 clean runs");
+        refresh_same["evidence"] = json!(["ev-2"]);
+        let after_refresh = db
+            .upsert_self_improvement_proposals("proj-r2", &[refresh_same])
+            .expect("refresh after non-approval");
+        assert!(after_refresh[0]["approvedBy"].is_null());
+        assert_eq!(after_refresh[0]["reviewStatus"], "pending_human_review");
+        assert_eq!(after_refresh[0]["lifecyclePhase"], "hypothesis");
+
+        let reapproved_4 = db
+            .record_proposal_review(
+                "proj-r2",
+                "prop-r2-guard",
+                &approve_record,
+                "reviewed",
+                None,
+            )
+            .expect("reapprove 4");
+        let stale_snapshot_err = db
+            .record_proposal_review(
+                "proj-r2",
+                "prop-r2-guard",
+                &json!({
+                    "authorId": "system:af_retro",
+                    "authenticatedActor": "reviewer-2",
+                    "reviewerId": "reviewer-2",
+                    "decision": "approve_draft",
+                    "expectedSnapshot": {
+                        "updatedAt": "1999-01-01T00:00:00Z",
+                        "deviceClass": reapproved_4["deviceClass"],
+                        "modelObserved": reapproved_4["modelObserved"],
+                        "provenance": "ledger",
+                        "authorId": "system:af_retro",
+                        "cue": reapproved_4["cue"],
+                        "lesson": reapproved_4["lesson"],
+                        "removeWhen": reapproved_4["removeWhen"],
+                    }
+                }),
+                "reviewed",
+                None,
+            )
+            .expect_err("stale snapshot must be rejected");
+        assert!(matches!(
+            stale_snapshot_err,
+            DbError::Conflict {
+                code: "proposal_modified_during_review",
+                ..
+            }
+        ));
+
+        let rejected = db
+            .record_proposal_review(
+                "proj-r2",
+                "prop-r2-guard",
+                &json!({
+                    "authorId": "system:af_retro",
+                    "authenticatedActor": "reviewer-2",
+                    "reviewerId": "reviewer-2",
+                    "decision": "reject",
+                    "reason": "Not reproducible",
+                }),
+                "reviewed",
+                Some("dismissed"),
+            )
+            .expect("reject approved proposal");
+        assert_eq!(rejected["status"], "dismissed");
+        assert!(rejected["approvedBy"].is_null());
+        assert!(rejected["payload"].get("approvedBy").is_none());
+        assert!(rejected["payload"].get("approvedAt").is_none());
+        assert_eq!(rejected["lifecyclePhase"], "hypothesis");
+
+        let inserted_lesson = db
+            .upsert_self_improvement_lesson_with_metadata(
+                "proj-r2",
+                "[rollback] Fresh rollback insert check",
+                Some("sess-r2:1"),
+                None,
+            )
+            .expect("insert fresh rollback");
+        assert_eq!(inserted_lesson["occurrenceCount"], 1);
+        assert_eq!(inserted_lesson["occurrenceCountLowerBound"], false);
+
+        let five_days_ago = (Utc::now() - Duration::days(5)).to_rfc3339();
+        let legacy_no_created_text = "[rollback] Legacy row missing createdAt";
+        let legacy_no_created_key = normalize_lesson_dedup_key(legacy_no_created_text);
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO self_improvement_lessons (id, project_id, key, lesson, last_seen_at, removed_at)
+                 VALUES ('leg-no-created', 'proj-r2', ?1, ?2, ?3, NULL)",
+                params![
+                    legacy_no_created_key,
+                    json!({ "text": legacy_no_created_text, "sourceRef": "sess-leg:1" }).to_string(),
+                    five_days_ago,
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("seed legacy row without createdAt");
+        let upserted_no_created = db
+            .upsert_self_improvement_lesson_with_metadata(
+                "proj-r2",
+                legacy_no_created_text,
+                Some("sess-leg:2"),
+                None,
+            )
+            .expect("upsert legacy row missing createdAt");
+        assert_eq!(upserted_no_created["createdAt"], five_days_ago);
     }
 }

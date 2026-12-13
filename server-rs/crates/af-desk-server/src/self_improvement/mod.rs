@@ -947,7 +947,12 @@ fn render_replay_spec(mut spec: Value, payload: &Value) -> Value {
         .get("roundsAttempted")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let cap_reached = rounds_attempted >= af_protocol::MAX_REVIEW_ROUNDS as u64;
+    let pr_attempt_total = spec
+        .get("prAttemptTotal")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cap_reached =
+        pr_attempt_total.max(rounds_attempted) >= af_protocol::MAX_REVIEW_ROUNDS as u64;
     let checklist = spec["acceptanceCriteria"]
         .as_array()
         .into_iter()
@@ -1609,6 +1614,23 @@ async fn handle_project_refresh(
                         .and_then(|p| p.get("reportCount"))
                         .and_then(Value::as_u64)
                 });
+                let has_active_approval = row.get("status").and_then(Value::as_str)
+                    != Some("dismissed")
+                    && row
+                        .get("approvedBy")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
+                let effective_ref_review_status = if has_active_approval {
+                    row.get("reviewStatus")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                } else {
+                    row.get("reviewStatus")
+                        .and_then(Value::as_str)
+                        .filter(|rs| *rs != "reviewed")
+                        .map(ToString::to_string)
+                };
                 proj_ctx.existing_proposals.push(ExistingRetroProposalRef {
                     proposal_id: prop_id.to_string(),
                     category: cat,
@@ -1638,10 +1660,7 @@ async fn handle_project_refresh(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(ToString::to_string),
-                    review_status: row
-                        .get("reviewStatus")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string),
+                    review_status: effective_ref_review_status,
                     target_path: row
                         .get("targetPath")
                         .and_then(Value::as_str)
@@ -2045,6 +2064,16 @@ async fn handle_proposal_review(
         "code": review_result.code,
         "resultingStatus": review_result.resulting_status,
         "reason": cancel_reason,
+        "expectedSnapshot": {
+            "updatedAt": existing.get("updatedAt").cloned().unwrap_or(Value::Null),
+            "deviceClass": existing.get("deviceClass").cloned().unwrap_or(Value::Null),
+            "modelObserved": existing.get("modelObserved").cloned().unwrap_or(Value::Null),
+            "provenance": provenance,
+            "authorId": author_id,
+            "cue": existing.get("cue").cloned().unwrap_or(Value::Null),
+            "lesson": existing.get("lesson").cloned().unwrap_or(Value::Null),
+            "removeWhen": existing.get("removeWhen").cloned().unwrap_or(Value::Null),
+        },
     });
     let pid_save = project_id.to_string();
     let prop_save = proposal_id.to_string();
@@ -2385,7 +2414,7 @@ mod tests {
     use af_arch_lint::backtest::ArchRuleProposal;
     use af_arch_lint::schema::{RuleFixtures, RuleMode};
 
-    use super::{map_arch_proposals_to_values, validate_reviewer_actor};
+    use super::{map_arch_proposals_to_values, render_replay_spec, validate_reviewer_actor};
 
     #[test]
     fn rejects_unauthenticated_reviewer_actors() {
@@ -2436,5 +2465,35 @@ mod tests {
         assert_eq!(mapped.len(), 1);
         assert_eq!(mapped[0]["authorId"], "system:arch_backtest");
         assert!(mapped[0]["payload"].get("authorId").is_none());
+    }
+
+    #[test]
+    fn render_replay_spec_sets_cap_reached_from_pr_attempt_total() {
+        let payload = serde_json::json!({
+            "asked": "Fix flaky replay",
+            "wentWrong": "Failed on round 2",
+            "roundsAttempted": 2,
+        });
+        let spec_at_cap = render_replay_spec(
+            serde_json::json!({
+                "verifyCommand": "cargo test",
+                "acceptanceCriteria": ["Pass tests"],
+                "prAttemptTotal": 3,
+            }),
+            &payload,
+        );
+        assert_eq!(spec_at_cap["samePrPatchBlocked"], true);
+        assert_eq!(spec_at_cap["requiresFreshApproach"], true);
+
+        let spec_below_cap = render_replay_spec(
+            serde_json::json!({
+                "verifyCommand": "cargo test",
+                "acceptanceCriteria": ["Pass tests"],
+                "prAttemptTotal": 2,
+            }),
+            &payload,
+        );
+        assert_eq!(spec_below_cap["samePrPatchBlocked"], false);
+        assert_eq!(spec_below_cap["requiresFreshApproach"], false);
     }
 }

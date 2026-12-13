@@ -3570,3 +3570,238 @@ async fn rd837_legacy_author_promotion_rollback_lower_bound_and_projection_parit
     drop(srv);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn r2_patch_invalidates_approval_non_approval_clears_approver_and_replay_cap_e2e() {
+    let root = unique_temp_dir("rd837-r2-e2e");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let home_dir = root.join("home");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&lock_dir).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(repo_dir.join(".agent-flow")).unwrap();
+
+    fs::write(
+        data_dir.join("settings.json"),
+        serde_json::to_string(&json!({
+            "providers": { "disabled": ["claude", "codex", "cursor", "gemini"] },
+            "selfImprovement": {
+                "enabled": true,
+                "captureReviewLessons": true,
+                "proposalMode": "draft_only"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut retro = sample_retro_report();
+    retro["recommendations"] = json!([
+        {
+            "code": "r2_budget_trim",
+            "severity": "low",
+            "category": "skills",
+            "targetSurface": "skills",
+            "evidence": "Run 1 duplicated skill reads",
+            "action": "Keep skill instructions brief"
+        }
+    ]);
+    let retro_path = root.join("retro-r2.json");
+    fs::write(&retro_path, serde_json::to_string(&retro).unwrap()).unwrap();
+    let fake_af = root.join("fake-af-r2.sh");
+    fs::write(
+        &fake_af,
+        format!(
+            "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nexit 2\n",
+            retro_path.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let srv = spawn_isolated_server(&root, &data_dir, &lock_dir, &home_dir, Some(&fake_af)).await;
+    let port = srv.port;
+
+    let (st_proj, proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "RD837 R2 E2E", "path": repo_dir })),
+    )
+    .await;
+    assert_eq!(st_proj, StatusCode::CREATED, "{proj}");
+    let pid = proj["project"]["id"].as_str().unwrap().to_string();
+
+    let refresh_url = format!("/api/projects/{pid}/self-improvement/refresh");
+    let (st_ref, ref_body) = http_req(port, Method::POST, &refresh_url, Some(json!({}))).await;
+    assert_eq!(st_ref, StatusCode::OK, "{ref_body}");
+    let prop_id = ref_body["proposals"][0]["id"].as_str().unwrap().to_string();
+    let patch_url = format!("/api/projects/{pid}/self-improvement/proposals/{prop_id}");
+    let review_url = format!("{patch_url}/review");
+
+    let approve_body = json!({
+        "confirmedDeviceClass": "B",
+        "decision": "approve_draft"
+    });
+    let (st_app1, app1) =
+        http_req(port, Method::POST, &review_url, Some(approve_body.clone())).await;
+    assert_eq!(st_app1, StatusCode::OK, "{app1}");
+    assert_eq!(app1["proposal"]["approvedBy"], "desktop_owner:local-human");
+    assert_eq!(app1["proposal"]["lifecyclePhase"], "verification");
+
+    let (st_patch_lesson, patched_lesson) = http_req(
+        port,
+        Method::PATCH,
+        &patch_url,
+        Some(json!({ "lesson": "Edited guidance must drop prior approval" })),
+    )
+    .await;
+    assert_eq!(st_patch_lesson, StatusCode::OK, "{patched_lesson}");
+    assert!(patched_lesson["proposal"]["approvedBy"].is_null());
+    assert_eq!(
+        patched_lesson["proposal"]["reviewStatus"],
+        "pending_human_review"
+    );
+    assert_eq!(patched_lesson["proposal"]["lifecyclePhase"], "hypothesis");
+
+    let (st_app2, _) = http_req(port, Method::POST, &review_url, Some(approve_body.clone())).await;
+    assert_eq!(st_app2, StatusCode::OK);
+    let (st_patch_rw, patched_rw) = http_req(
+        port,
+        Method::PATCH,
+        &patch_url,
+        Some(json!({ "removeWhen": "Retire after 12 clean runs" })),
+    )
+    .await;
+    assert_eq!(st_patch_rw, StatusCode::OK, "{patched_rw}");
+    assert!(patched_rw["proposal"]["approvedBy"].is_null());
+    assert_eq!(
+        patched_rw["proposal"]["reviewStatus"],
+        "pending_human_review"
+    );
+    assert_eq!(patched_rw["proposal"]["lifecyclePhase"], "hypothesis");
+
+    let (st_app3, _) = http_req(port, Method::POST, &review_url, Some(approve_body.clone())).await;
+    assert_eq!(st_app3, StatusCode::OK);
+    let (st_dis, dis_body) = http_req(
+        port,
+        Method::PATCH,
+        &patch_url,
+        Some(json!({ "status": "dismissed", "cancelReason": "Temporary hold" })),
+    )
+    .await;
+    assert_eq!(st_dis, StatusCode::OK, "{dis_body}");
+    assert!(dis_body["proposal"]["approvedBy"].is_null());
+    assert_eq!(dis_body["proposal"]["lifecyclePhase"], "hypothesis");
+
+    let (st_reopen, reopen_body) = http_req(
+        port,
+        Method::PATCH,
+        &patch_url,
+        Some(json!({ "status": "proposed" })),
+    )
+    .await;
+    assert_eq!(st_reopen, StatusCode::OK, "{reopen_body}");
+    assert!(reopen_body["proposal"]["approvedBy"].is_null());
+    assert_eq!(
+        reopen_body["proposal"]["reviewStatus"],
+        "pending_human_review"
+    );
+    assert_eq!(reopen_body["proposal"]["lifecyclePhase"], "hypothesis");
+
+    let (st_app4, _) = http_req(port, Method::POST, &review_url, Some(approve_body.clone())).await;
+    assert_eq!(st_app4, StatusCode::OK);
+    let (st_more, more_body) = http_req(
+        port,
+        Method::POST,
+        &review_url,
+        Some(json!({
+            "confirmedDeviceClass": "B",
+            "decision": "request_more_evidence"
+        })),
+    )
+    .await;
+    assert_eq!(st_more, StatusCode::OK, "{more_body}");
+    assert!(more_body["proposal"]["approvedBy"].is_null());
+    assert!(more_body["proposal"]["payload"].get("approvedBy").is_none());
+    assert!(more_body["proposal"]["payload"].get("approvedAt").is_none());
+    assert_eq!(more_body["proposal"]["lifecyclePhase"], "hypothesis");
+    assert_eq!(
+        more_body["proposal"]["payload"]["lifecyclePhase"],
+        "hypothesis"
+    );
+
+    let (st_ref_after_more, ref_after_more) =
+        http_req(port, Method::POST, &refresh_url, Some(json!({}))).await;
+    assert_eq!(st_ref_after_more, StatusCode::OK, "{ref_after_more}");
+    assert_eq!(
+        ref_after_more["projection"]["proposals"][0]["lifecyclePhase"],
+        "hypothesis"
+    );
+    let persisted_after_more = ref_after_more["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == prop_id)
+        .unwrap();
+    assert!(persisted_after_more["approvedBy"].is_null());
+    assert_eq!(persisted_after_more["lifecyclePhase"], "hypothesis");
+
+    let (st_app5, _) = http_req(port, Method::POST, &review_url, Some(approve_body)).await;
+    assert_eq!(st_app5, StatusCode::OK);
+    let (st_rej, rej_body) = http_req(
+        port,
+        Method::POST,
+        &review_url,
+        Some(json!({
+            "confirmedDeviceClass": "B",
+            "decision": "reject",
+            "reason": "False alarm"
+        })),
+    )
+    .await;
+    assert_eq!(st_rej, StatusCode::OK, "{rej_body}");
+    assert_eq!(rej_body["proposal"]["status"], "dismissed");
+    assert!(rej_body["proposal"]["approvedBy"].is_null());
+    assert!(rej_body["proposal"]["payload"].get("approvedBy").is_none());
+    assert_eq!(rej_body["proposal"]["lifecyclePhase"], "hypothesis");
+
+    let imp_url = format!("/api/projects/{pid}/self-improvement/impossible");
+    let (st_imp, imp_body) = http_req(
+        port,
+        Method::POST,
+        &imp_url,
+        Some(json!({
+            "asked": "Verify prAttemptTotal cap signal",
+            "wentWrong": "Failed round 2",
+            "reasonCategory": "verification_gap",
+            "failedModel": "model-v1",
+            "sourcePrId": "pr-cap-r2",
+            "roundsAttempted": 2
+        })),
+    )
+    .await;
+    assert_eq!(st_imp, StatusCode::CREATED, "{imp_body}");
+    let imp_id = imp_body["proposal"]["id"].as_str().unwrap().to_string();
+    let (st_rep, rep_body) = http_req(
+        port,
+        Method::POST,
+        &format!("{imp_url}/{imp_id}/replay"),
+        Some(json!({
+            "model": "model-v2",
+            "prId": "pr-cap-r2",
+            "acceptanceCriteria": ["Round 3 hits cap"],
+            "verifyCommand": "cargo test r2_cap"
+        })),
+    )
+    .await;
+    assert_eq!(st_rep, StatusCode::OK, "{rep_body}");
+    assert_eq!(rep_body["replaySpec"]["prAttemptTotal"], 3);
+    assert_eq!(rep_body["replaySpec"]["samePrPatchBlocked"], true);
+    assert_eq!(rep_body["replaySpec"]["requiresFreshApproach"], true);
+
+    drop(srv);
+    let _ = fs::remove_dir_all(&root);
+}
