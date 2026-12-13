@@ -172,8 +172,10 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
     };
     page.on("response", on401Response);
     await context.clearCookies();
-    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.locator("fieldset textarea").first().focus();
+    await page.keyboard.press("Enter");
     await expect.poll(() => observed401Urls.length, { timeout: 10_000 }).toBeGreaterThan(0);
+    await expect(page.getByTestId("unauthorized")).toBeVisible({ timeout: 10_000 });
     await expect
       .poll(() => page.evaluate((k) => sessionStorage.getItem(k), SCOPED_DRAFT_KEY), {
         timeout: 10_000,
