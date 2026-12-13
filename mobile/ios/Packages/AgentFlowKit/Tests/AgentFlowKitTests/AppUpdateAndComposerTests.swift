@@ -641,11 +641,11 @@ final class AppUpdateAndComposerTests: XCTestCase {
         print(
             "COMPOSER_LINES_MEASURE h1=\(oneLineField.height) h2=\(twoLineField.height) h3=\(threeLineField.height) h4=\(fourLineField.height) h5=\(fiveLineField.height)"
         )
-        XCTAssertGreaterThan(twoLineField.height, oneLineField.height)
-        XCTAssertGreaterThan(threeLineField.height, twoLineField.height)
-        XCTAssertGreaterThan(fourLineField.height, threeLineField.height)
-        XCTAssertLessThanOrEqual(fourLineField.height, ComposerLayoutMetrics.inputMaxHeight + 0.5)
-        XCTAssertEqual(fiveLineField.height, fourLineField.height, accuracy: 1.0)
+        XCTAssertEqual(oneLineField.height, 24)
+        XCTAssertEqual(twoLineField.height, 48)
+        XCTAssertEqual(threeLineField.height, 72)
+        XCTAssertEqual(fourLineField.height, 96)
+        XCTAssertEqual(fiveLineField.height, fourLineField.height)
         #endif
     }
 
