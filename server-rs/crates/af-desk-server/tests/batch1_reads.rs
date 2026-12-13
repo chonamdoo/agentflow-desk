@@ -392,17 +392,20 @@ async fn check_search_scope(port: u16, db: &af_desk_db::DeskDb) {
     db.set_session_archived("s2", false).expect("restore");
     let mut page = search(next).await;
     let mut seen = Vec::new();
-    for _ in 0..5 {
-        for hit in page["hits"].as_array().unwrap() {
+    for expected in [2, 2, 2, 2, 1] {
+        let hits = page["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), expected);
+        for hit in hits {
             assert_eq!(hit["sessionId"], "s2");
             seen.push(hit["itemId"].as_str().unwrap().to_owned());
         }
-        let Some(cursor) = page["nextCursor"].as_str() else {
+        if expected == 1 {
+            assert_eq!(page.get("nextCursor"), Some(&Value::Null));
             break;
-        };
+        }
+        let cursor = page["nextCursor"].as_str().expect("next page required");
         page = search(format!("{filter}&cursor={cursor}")).await;
     }
-    assert_eq!(page["nextCursor"], Value::Null);
     assert_eq!(
         seen,
         (1..=9)
