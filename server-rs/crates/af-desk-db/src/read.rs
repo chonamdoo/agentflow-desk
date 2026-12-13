@@ -448,8 +448,7 @@ impl DeskDb {
         include_archived: bool,
     ) -> Result<Vec<SessionRecord>, DbError> {
         self.with_conn(|conn| {
-            let mut clauses =
-                vec!["TRIM(s.role) IN ('orchestrator', 'pm', 'agent', 'worker')".to_string()];
+            let mut clauses = Vec::new();
             let mut args: Vec<SqlValue> = Vec::new();
             if !include_archived {
                 clauses.push("archived_at IS NULL".to_string());
@@ -1023,9 +1022,7 @@ impl DeskDb {
     ) -> Result<Vec<InboxItemRecord>, DbError> {
         let clamped = crate::validation::clamp_page_limit(limit);
         self.with_conn(|conn| {
-            let mut clauses = vec![
-                "TRIM(s.role) IN ('orchestrator', 'pm', 'agent', 'worker')".to_string(),
-            ];
+            let mut clauses = Vec::new();
             let mut args: Vec<SqlValue> = Vec::new();
             if let Some(st) = status {
                 args.push(SqlValue::Text(st.to_string()));
@@ -1161,9 +1158,7 @@ impl DeskDb {
         project_id: Option<&str>,
     ) -> Result<Vec<ArtifactRecord>, DbError> {
         self.with_conn(|conn| {
-            let mut clauses = vec![
-                "TRIM(s.role) IN ('orchestrator', 'pm', 'agent', 'worker')".to_string(),
-            ];
+            let mut clauses = Vec::new();
             let mut args: Vec<SqlValue> = Vec::new();
             if let Some(sid) = session_id {
                 args.push(SqlValue::Text(sid.to_string()));
