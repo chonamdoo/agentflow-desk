@@ -9,7 +9,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { RoleChat } from "@/components/orchestration/role-chat";
 import { RequestExample, RequestHeading } from "@/components/request-example";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
@@ -94,6 +94,7 @@ export function SuggestionGrid({
   const [expanded, setExpanded] = useState(false);
   const [pendingChoice, setPendingChoice] = useState<PendingSuggestionChoice | null>(null);
   const [undoSnapshot, setUndoSnapshot] = useState<SuggestionUndoSnapshot | null>(null);
+  const closeReasonRef = useRef<"confirm" | "cancel" | null>(null);
   const draft = useComposerStore((s) => getDraft(s, draftKey));
 
   const canUndo =
@@ -131,6 +132,7 @@ export function SuggestionGrid({
     const store = useComposerStore.getState();
     const liveDraft = getDraft(store, draftKey);
     if (hasExistingDraftContent(liveDraft)) {
+      closeReasonRef.current = null;
       setPendingChoice({
         prompt,
         hasText: liveDraft.text.length > 0,
@@ -144,6 +146,7 @@ export function SuggestionGrid({
   };
 
   const handleConfirmPending = (mode: "append" | "replace") => {
+    closeReasonRef.current = "confirm";
     const choice = pendingChoice;
     setPendingChoice(null);
     if (!choice) return;
@@ -151,6 +154,8 @@ export function SuggestionGrid({
   };
 
   const handleCancelPending = () => {
+    if (closeReasonRef.current !== null) return;
+    closeReasonRef.current = "cancel";
     const triggerEl = pendingChoice?.triggerEl ?? null;
     setPendingChoice(null);
     restoreTriggerFocus(triggerEl);
@@ -227,7 +232,16 @@ export function SuggestionGrid({
         existingText={pendingChoice?.existingText ?? ""}
         attachmentCount={pendingChoice?.attachmentCount ?? 0}
         onOpenChange={(open) => {
-          if (!open) handleCancelPending();
+          if (!open && closeReasonRef.current === null) {
+            handleCancelPending();
+          }
+        }}
+        onCloseAutoFocus={(event) => {
+          if (closeReasonRef.current === "confirm") {
+            event.preventDefault();
+            useComposerStore.getState().focus();
+          }
+          closeReasonRef.current = null;
         }}
         onAppend={() => handleConfirmPending("append")}
         onReplace={() => handleConfirmPending("replace")}

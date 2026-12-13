@@ -19,6 +19,7 @@ export interface StarterOverwriteDialogProps {
   readonly existingText: string;
   readonly attachmentCount: number;
   readonly onOpenChange: (open: boolean) => void;
+  readonly onCloseAutoFocus?: (event: Event) => void;
   readonly onAppend: () => void;
   readonly onReplace: () => void;
   readonly onKeep: () => void;
@@ -32,6 +33,7 @@ export function StarterOverwriteDialog({
   existingText,
   attachmentCount,
   onOpenChange,
+  onCloseAutoFocus,
   onAppend,
   onReplace,
   onKeep,
@@ -46,7 +48,10 @@ export function StarterOverwriteDialog({
 
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent data-testid="starter-overwrite-dialog">
+      <AlertDialogContent
+        data-testid="starter-overwrite-dialog"
+        onCloseAutoFocus={onCloseAutoFocus}
+      >
         <AlertDialogHeader>
           <AlertDialogTitle>{copy.overwriteTitle}</AlertDialogTitle>
           <AlertDialogDescription>
@@ -58,7 +63,7 @@ export function StarterOverwriteDialog({
             {previewText.length > 0 && (
               <p
                 data-testid="starter-overwrite-preview"
-                className="whitespace-pre-wrap break-words"
+                className="max-h-32 overflow-y-auto whitespace-pre-wrap break-words"
               >
                 {previewText}
               </p>

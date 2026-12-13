@@ -186,6 +186,87 @@ describe("Home canonical starters and draft protection (#1170)", () => {
     }) as HTMLTextAreaElement;
     expect(box.placeholder).toBe(MESSAGES.ko["composer.placeholder.orchestratorEmpty"]);
   });
+
+  it("bounds multiline draft preview scrolling and caps dialog viewport height so footer actions stay reachable", async () => {
+    const { client, startSession, sendMessage, orchestrationSend } = makeSpiedRoleClient();
+    renderWithClient(<HomePage />, client, { withRouter: true });
+
+    const box = (await screen.findByRole("textbox", {
+      name: MESSAGES.ko["composer.messageAria"],
+    })) as HTMLTextAreaElement;
+    const starterBtn = await screen.findByTestId("home-starter-weekly");
+    const multilineDraft = "a\n".repeat(60);
+    fireEvent.change(box, { target: { value: multilineDraft } });
+    fireEvent.click(starterBtn);
+
+    const dialog = await screen.findByTestId("starter-overwrite-dialog");
+    expect(dialog.className).toContain("max-h-[calc(100dvh-2rem)]");
+    expect(dialog.className).toContain("overflow-y-auto");
+
+    const preview = within(dialog).getByTestId("starter-overwrite-preview");
+    expect(preview.className).toContain("max-h-32");
+    expect(preview.className).toContain("overflow-y-auto");
+
+    const appendBtn = within(dialog).getByTestId("starter-overwrite-append");
+    const replaceBtn = within(dialog).getByTestId("starter-overwrite-replace");
+    const keepBtn = within(dialog).getByTestId("starter-overwrite-keep");
+    expect(appendBtn).toBeTruthy();
+    expect(replaceBtn).toBeTruthy();
+    expect(keepBtn).toBeTruthy();
+
+    fireEvent.click(keepBtn);
+    expect(box.value).toBe(multilineDraft);
+    expect(startSession).not.toHaveBeenCalled();
+    expect(sendMessage).not.toHaveBeenCalled();
+    expect(orchestrationSend).not.toHaveBeenCalled();
+  });
+
+  it("keeps focus on composer textarea after Append and Replace, and restores starter trigger focus after Keep and Escape", async () => {
+    const { client } = makeSpiedRoleClient();
+    renderWithClient(<HomePage />, client, { withRouter: true });
+
+    const flushFrames = async () => {
+      await act(async () => {
+        await new Promise<void>((resolve) => {
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+        });
+      });
+    };
+
+    const box = (await screen.findByRole("textbox", {
+      name: MESSAGES.ko["composer.messageAria"],
+    })) as HTMLTextAreaElement;
+    const starterBtn = (await screen.findByTestId("home-starter-bot")) as HTMLButtonElement;
+    fireEvent.change(box, { target: { value: "기존 초안" } });
+
+    starterBtn.focus();
+    fireEvent.click(starterBtn);
+    const keepDialog = await screen.findByTestId("starter-overwrite-dialog");
+    fireEvent.click(within(keepDialog).getByTestId("starter-overwrite-keep"));
+    await flushFrames();
+    expect(document.activeElement).toBe(starterBtn);
+
+    starterBtn.focus();
+    fireEvent.click(starterBtn);
+    const escDialog = await screen.findByTestId("starter-overwrite-dialog");
+    fireEvent.keyDown(escDialog, { key: "Escape", code: "Escape" });
+    await flushFrames();
+    expect(document.activeElement).toBe(starterBtn);
+
+    starterBtn.focus();
+    fireEvent.click(starterBtn);
+    const appendDialog = await screen.findByTestId("starter-overwrite-dialog");
+    fireEvent.click(within(appendDialog).getByTestId("starter-overwrite-append"));
+    await flushFrames();
+    expect(document.activeElement).toBe(box);
+
+    starterBtn.focus();
+    fireEvent.click(starterBtn);
+    const replaceDialog = await screen.findByTestId("starter-overwrite-dialog");
+    fireEvent.click(within(replaceDialog).getByTestId("starter-overwrite-replace"));
+    await flushFrames();
+    expect(document.activeElement).toBe(box);
+  });
 });
 
 describe("PM SuggestionGrid draft protection regression (#1170)", () => {
