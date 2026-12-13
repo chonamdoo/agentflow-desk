@@ -24,18 +24,24 @@ import {
   LoadedAgentConfig,
   LocalSttStatus,
   McpMarketplaceCatalogResponse,
+  McpMarketplaceInstallEnvelope,
   McpMarketplaceInstallsResponse,
-  McpMarketplaceInstallView,
   McpMarketplacePreviewResponse,
   McpMarketplaceRemoteRefreshResponse,
-  McpServerListResponse,
+  McpMarketplaceTestInstallEnvelope,
+  McpMarketplaceUninstallResponse,
+  McpServerDeleteWireResponse,
+  type McpServerEntry,
+  type McpServerListResponse,
+  McpServerListWireResponse,
+  type McpServerTarget,
   McpServerTestResult,
   McpServerWriteResponse,
+  McpStoredConfigDocument,
   SecretsStatus,
   SttResponse,
   VoiceListResponse,
 } from "@codeden/contracts";
-import { z } from "zod";
 import { openBrowserSocket } from "./browser-channel";
 import type {
   AfCompositionsApi,
@@ -97,9 +103,75 @@ export function httpBrowserApi(http: Fetcher, wsBase: string): BrowserApi {
   };
 }
 
-/** `/api/agent-config/*` and `/api/sessions/:id/agent-config/loaded`. */
+const STORED_MCP_FILE = "agent-config-mcp.json";
+
+function mcpEntryIdentity(target: {
+  provider: string;
+  scope: string;
+  projectId?: string | null;
+  name: string;
+}): string {
+  const pid = target.scope === "user" ? "" : (target.projectId ?? "");
+  return `${target.provider}:${target.scope}:${pid}:${target.name}`;
+}
+
+function normalizeStoredMcpEntries(doc: McpStoredConfigDocument): McpServerEntry[] {
+  const out: McpServerEntry[] = [];
+  const seenNames = new Set<string>();
+  const seenKeys = new Set<string>();
+  for (const entry of doc.entries ?? []) {
+    const key = mcpEntryIdentity(entry);
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    seenNames.add(entry.name);
+    out.push(entry);
+  }
+  for (const [name, spec] of Object.entries(doc.servers)) {
+    if (seenNames.has(name)) continue;
+    out.push({
+      provider: "claude",
+      scope: "user",
+      name,
+      spec,
+      file: STORED_MCP_FILE,
+      projectId: null,
+    });
+  }
+  return out;
+}
+
+function filterMcpEntriesByProject(
+  entries: readonly McpServerEntry[],
+  projectId: string | null | undefined,
+): McpServerEntry[] {
+  const activeProjectId = projectId ?? null;
+  return entries.filter(
+    (entry) =>
+      entry.scope === "user" || (activeProjectId !== null && entry.projectId === activeProjectId),
+  );
+}
+
+function buildStoredMcpDocument(entries: readonly McpServerEntry[]): McpStoredConfigDocument {
+  const servers: Record<string, McpServerEntry["spec"]> = {};
+  for (const entry of entries) {
+    servers[entry.name] = entry.spec;
+  }
+  return { servers, entries: [...entries] };
+}
+
+function mcpTargetProjectId(target: McpServerTarget): string | null {
+  return target.scope === "user" ? null : (target.projectId ?? null);
+}
+
+function isMcpServerListResponse(wire: McpServerListWireResponse): wire is McpServerListResponse {
+  return Array.isArray(wire.servers);
+}
+
 export function httpAgentConfigApi(http: Fetcher): AgentConfigApi {
   const { get, post, call } = http;
+  const readMcpWire = (projectId: string | null | undefined) =>
+    get(`/agent-config/mcp${qs({ projectId })}`, (v) => McpServerListWireResponse.parse(v));
+
   return {
     list: (q) => get(`/agent-config/files${qs(q)}`, (v) => AgentConfigListResponse.parse(v)),
     read: (l) => get(`/agent-config/file${locatorQs(l)}`, (v) => AgentConfigFileContent.parse(v)),
@@ -115,17 +187,76 @@ export function httpAgentConfigApi(http: Fetcher): AgentConfigApi {
         (v) => AgentConfigDeleteResponse.parse(v),
       ),
     diff: (req) => post("/agent-config/diff", req, (v) => AgentConfigDiff.parse(v)),
-    listMcp: (projectId) =>
-      get(`/agent-config/mcp${qs({ projectId })}`, (v) => McpServerListResponse.parse(v)),
-    upsertMcp: (req) =>
-      call("PUT", "/agent-config/mcp", req, (v) => McpServerWriteResponse.parse(v)),
-    removeMcp: (t) =>
-      call(
-        "DELETE",
-        `/agent-config/mcp${qs({ provider: t.provider, scope: t.scope, projectId: t.projectId, name: t.name })}`,
-        undefined,
-        (v) => McpServerWriteResponse.parse(v),
-      ),
+    listMcp: async (projectId) => {
+      const wire = await readMcpWire(projectId);
+      if (isMcpServerListResponse(wire)) {
+        return { servers: wire.servers };
+      }
+      return { servers: filterMcpEntriesByProject(normalizeStoredMcpEntries(wire), projectId) };
+    },
+    upsertMcp: async (req) => {
+      const current = await readMcpWire(req.projectId ?? null);
+      if (isMcpServerListResponse(current)) {
+        return call("PUT", "/agent-config/mcp", req, (v) => McpServerWriteResponse.parse(v));
+      }
+      const existing = normalizeStoredMcpEntries(current);
+      const nextEntry: McpServerEntry = {
+        provider: req.provider,
+        scope: req.scope,
+        name: req.name,
+        spec: req.spec,
+        file: STORED_MCP_FILE,
+        projectId: mcpTargetProjectId(req),
+      };
+      const key = mcpEntryIdentity(nextEntry);
+      const nextEntries = existing.some((e) => mcpEntryIdentity(e) === key)
+        ? existing.map((e) => (mcpEntryIdentity(e) === key ? nextEntry : e))
+        : [...existing, nextEntry];
+      const nextDoc = buildStoredMcpDocument(nextEntries);
+      await call("PUT", "/agent-config/mcp", nextDoc, (v) => McpStoredConfigDocument.parse(v));
+      return {
+        file: STORED_MCP_FILE,
+        backupPath: null,
+        servers: filterMcpEntriesByProject(nextEntries, req.projectId ?? null),
+      };
+    },
+    removeMcp: async (t) => {
+      const current = await readMcpWire(t.projectId ?? null);
+      if (isMcpServerListResponse(current)) {
+        return call(
+          "DELETE",
+          `/agent-config/mcp${qs({ provider: t.provider, scope: t.scope, projectId: t.projectId, name: t.name })}`,
+          undefined,
+          (v) => McpServerWriteResponse.parse(v),
+        );
+      }
+      const key = mcpEntryIdentity({
+        provider: t.provider,
+        scope: t.scope,
+        projectId: mcpTargetProjectId(t),
+        name: t.name,
+      });
+      const nextEntries = normalizeStoredMcpEntries(current).filter(
+        (e) => mcpEntryIdentity(e) !== key,
+      );
+      if (nextEntries.length === 0) {
+        await call(
+          "DELETE",
+          `/agent-config/mcp${qs({ provider: t.provider, scope: t.scope, projectId: t.projectId, name: t.name })}`,
+          undefined,
+          (v) => McpServerDeleteWireResponse.parse(v),
+        );
+      } else {
+        await call("PUT", "/agent-config/mcp", buildStoredMcpDocument(nextEntries), (v) =>
+          McpStoredConfigDocument.parse(v),
+        );
+      }
+      return {
+        file: STORED_MCP_FILE,
+        backupPath: null,
+        servers: filterMcpEntriesByProject(nextEntries, t.projectId ?? null),
+      };
+    },
     diffMcp: (req) => post("/agent-config/mcp/diff", req, (v) => AgentConfigDiff.parse(v)),
     testMcp: (req) => post("/agent-config/mcp/test", req, (v) => McpServerTestResult.parse(v)),
     listHooks: (projectId) =>
@@ -137,21 +268,6 @@ export function httpAgentConfigApi(http: Fetcher): AgentConfigApi {
   };
 }
 
-const McpMarketplaceInstallEnvelope = z.object({
-  install: McpMarketplaceInstallView,
-});
-
-const McpMarketplaceTestInstallEnvelope = z.object({
-  install: McpMarketplaceInstallView,
-  result: McpServerTestResult,
-});
-
-const McpMarketplaceUninstallEnvelope = z.object({
-  uninstalled: z.literal(true),
-  installId: z.string(),
-});
-
-/** `/api/mcp-marketplace/*`. */
 export function httpMcpMarketplaceApi(http: Fetcher): McpMarketplaceApi {
   return {
     catalog: () =>
@@ -172,10 +288,18 @@ export function httpMcpMarketplaceApi(http: Fetcher): McpMarketplaceApi {
       http.call("PATCH", `/mcp-marketplace/installs/${enc(installId)}`, patch, (v) =>
         McpMarketplaceInstallEnvelope.parse(v),
       ),
-    uninstall: (installId) =>
-      http.call("DELETE", `/mcp-marketplace/installs/${enc(installId)}`, undefined, (v) =>
-        McpMarketplaceUninstallEnvelope.parse(v),
-      ),
+    uninstall: async (installId) => {
+      const res = await http.call(
+        "DELETE",
+        `/mcp-marketplace/installs/${enc(installId)}`,
+        undefined,
+        (v) => McpMarketplaceUninstallResponse.parse(v),
+      );
+      return {
+        uninstalled: true as const,
+        installId: "installId" in res && res.installId ? res.installId : installId,
+      };
+    },
     refreshRemote: (req) =>
       http.post("/mcp-marketplace/refresh-remote", req, (v) =>
         McpMarketplaceRemoteRefreshResponse.parse(v),

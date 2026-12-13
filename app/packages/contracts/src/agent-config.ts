@@ -233,7 +233,7 @@ export const McpServerSpec = z.discriminatedUnion("type", [
 export type McpServerSpec = z.infer<typeof McpServerSpec>;
 
 /** One configured MCP server. `codeden` entries are CodeDen's own server (read-only). */
-export const McpServerEntry = z.object({
+const McpServerEntryBase = z.object({
   provider: z.enum(["claude", "codex", "codeden"]),
   scope: McpConfigScope,
   name: z.string(),
@@ -243,11 +243,23 @@ export const McpServerEntry = z.object({
   /** Project the entry belongs to (`local` and `project` scopes). */
   projectId: Id.nullable(),
 });
+
+export const McpServerEntry = McpServerEntryBase.extend({
+  provider: z.union([McpServerEntryBase.shape.provider, z.literal("agy")]),
+});
 export type McpServerEntry = z.infer<typeof McpServerEntry>;
 
-/** `GET /api/agent-config/mcp?projectId=`. */
 export const McpServerListResponse = z.object({ servers: z.array(McpServerEntry) });
 export type McpServerListResponse = z.infer<typeof McpServerListResponse>;
+
+export const McpStoredConfigDocument = z.object({
+  servers: z.record(z.string(), McpServerSpec),
+  entries: z.array(McpServerEntry).optional(),
+});
+export type McpStoredConfigDocument = z.infer<typeof McpStoredConfigDocument>;
+
+export const McpServerListWireResponse = z.union([McpServerListResponse, McpStoredConfigDocument]);
+export type McpServerListWireResponse = z.infer<typeof McpServerListWireResponse>;
 
 /**
  * Target of an MCP edit. Claude: `user` (~/.claude.json), `local` (~/.claude.json, this
@@ -280,5 +292,11 @@ export const McpServerWriteResponse = z.object({
   servers: z.array(McpServerEntry),
 });
 export type McpServerWriteResponse = z.infer<typeof McpServerWriteResponse>;
+
+export const McpServerDeleteWireResponse = z.union([
+  McpServerWriteResponse,
+  z.object({ ok: z.literal(true) }),
+]);
+export type McpServerDeleteWireResponse = z.infer<typeof McpServerDeleteWireResponse>;
 
 // The "what's loaded" view of a session is in `agent-config-loaded.ts`.

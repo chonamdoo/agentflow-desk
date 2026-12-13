@@ -6,11 +6,12 @@ import type {
   McpServerTestResult,
 } from "@codeden/contracts";
 import { AlertTriangle, CheckCircle2, Lock, PlugZap, ShieldCheck, X } from "lucide-react";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useClient } from "@/lib/api";
+import { evaluateMcpInstallState, MCP_PROVIDER_LABELS } from "./mcp-install-state";
 
 export interface BotOptionItem {
   readonly botId: string;
@@ -20,33 +21,54 @@ export interface BotOptionItem {
 export interface McpInstallDrawerProps {
   readonly entry: McpCatalogEntry | null;
   readonly existingInstall?: McpMarketplaceInstallView | null;
+  readonly projectId?: string | null;
   readonly bots?: readonly BotOptionItem[];
   readonly onClose: () => void;
   readonly onInstalled: (install: McpMarketplaceInstallView) => void;
 }
 
 const PROVIDERS: readonly { id: McpMarketplaceProviderTarget; label: string }[] = [
-  { id: "claude", label: "Claude Code" },
-  { id: "codex", label: "Codex" },
-  { id: "agy", label: "AGY" },
+  { id: "claude", label: MCP_PROVIDER_LABELS.claude },
+  { id: "codex", label: MCP_PROVIDER_LABELS.codex },
+  { id: "agy", label: MCP_PROVIDER_LABELS.agy },
 ];
+
+function buildDefaultConfigValues(entry: McpCatalogEntry | null): Record<string, string> {
+  if (!entry) return {};
+  const defaults: Record<string, string> = {};
+  for (const field of entry.configFields) {
+    if (field.defaultValue !== undefined) {
+      defaults[field.key] = field.defaultValue;
+    }
+  }
+  return defaults;
+}
 
 export function McpInstallDrawer({
   entry,
   existingInstall = null,
+  projectId = null,
   bots = [],
   onClose,
   onInstalled,
 }: McpInstallDrawerProps) {
   const client = useClient();
   const titleId = useId();
+  const drawerSessionKey = entry
+    ? `${entry.id}:${existingInstall?.installId ?? "new"}:${existingInstall?.updatedAt ?? 0}`
+    : "closed";
+  const [syncedSessionKey, setSyncedSessionKey] = useState(drawerSessionKey);
   const [step, setStep] = useState<"configure" | "confirm">("configure");
-  const [configValues, setConfigValues] = useState<Record<string, string>>({});
+  const [configValues, setConfigValues] = useState<Record<string, string>>(() =>
+    buildDefaultConfigValues(entry),
+  );
   const [secrets, setSecrets] = useState<Record<string, string>>({});
-  const [targetProviders, setTargetProviders] = useState<McpMarketplaceProviderTarget[]>([
-    "claude",
-  ]);
-  const [targetBotIds, setTargetBotIds] = useState<string[]>([]);
+  const [targetProviders, setTargetProviders] = useState<McpMarketplaceProviderTarget[]>(
+    () => existingInstall?.targetProviders ?? ["claude"],
+  );
+  const [targetBotIds, setTargetBotIds] = useState<string[]>(
+    () => existingInstall?.targetBotIds ?? [],
+  );
   const [syncNativeFiles, setSyncNativeFiles] = useState(true);
   const [preview, setPreview] = useState<McpMarketplacePreviewResponse | null>(null);
   const [testResult, setTestResult] = useState<McpServerTestResult | null>(null);
@@ -56,23 +78,9 @@ export function McpInstallDrawer({
   const [busyInstall, setBusyInstall] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!entry) {
-      setSecrets({});
-      setPreview(null);
-      setTestResult(null);
-      setConfirmedByOwner(false);
-      setStep("configure");
-      setError(null);
-      return;
-    }
-    const defaults: Record<string, string> = {};
-    for (const field of entry.configFields) {
-      if (field.defaultValue !== undefined) {
-        defaults[field.key] = field.defaultValue;
-      }
-    }
-    setConfigValues(defaults);
+  if (syncedSessionKey !== drawerSessionKey) {
+    setSyncedSessionKey(drawerSessionKey);
+    setConfigValues(buildDefaultConfigValues(entry));
     setSecrets({});
     setTargetProviders(existingInstall?.targetProviders ?? ["claude"]);
     setTargetBotIds(existingInstall?.targetBotIds ?? []);
@@ -82,10 +90,13 @@ export function McpInstallDrawer({
     setConfirmedByOwner(false);
     setStep("configure");
     setError(null);
-  }, [entry, existingInstall]);
+  }
 
   const missingRequired = useMemo(() => {
     if (!entry) return null;
+    if (targetProviders.length === 0) {
+      return "연결할 코딩 에이전트를 1개 이상 선택해 주세요.";
+    }
     for (const field of entry.configFields) {
       if (field.required && !(configValues[field.key] ?? "").trim()) {
         return `필수 설정을 입력해 주세요: ${field.labelKo}`;
@@ -98,11 +109,20 @@ export function McpInstallDrawer({
       }
     }
     return null;
-  }, [entry, configValues, secrets, existingInstall]);
+  }, [entry, configValues, secrets, existingInstall, targetProviders]);
 
   if (!entry) {
     return null;
   }
+
+  const targetInstallId = existingInstall?.installId ?? entry.id;
+  const existingEval = existingInstall ? evaluateMcpInstallState(existingInstall) : null;
+
+  const invalidateApprovalState = () => {
+    setPreview(null);
+    setTestResult(null);
+    setConfirmedByOwner(false);
+  };
 
   const trimmedConfig = Object.fromEntries(
     Object.entries(configValues)
@@ -132,6 +152,7 @@ export function McpInstallDrawer({
         targetBotIds,
       });
       setPreview(res);
+      setTestResult(null);
       setConfirmedByOwner(false);
       setStep("confirm");
     } catch (e) {
@@ -165,6 +186,12 @@ export function McpInstallDrawer({
   }
 
   async function handleConfirmInstall() {
+    if (testResult?.ok === false) {
+      setError(
+        "연결 테스트에 실패하여 설치를 확정할 수 없습니다. 설정을 수정하거나 다시 테스트해 주세요.",
+      );
+      return;
+    }
     if (!preview || !confirmedByOwner || missingRequired) {
       setError("실행 미리보기를 확인하고 소유자 승인에 체크해 주세요.");
       return;
@@ -183,6 +210,9 @@ export function McpInstallDrawer({
         configValues: trimmedConfig,
       });
       setSecrets({});
+      setPreview(null);
+      setTestResult(null);
+      setConfirmedByOwner(false);
       onInstalled(res.install);
       onClose();
     } catch (e) {
@@ -200,8 +230,9 @@ export function McpInstallDrawer({
         ].join(" ")
       : (preview?.resolvedSpecWithoutSecrets.url ?? "");
 
+  const previewTestFailed = testResult?.ok === false;
   const canConfirmInstall = Boolean(
-    preview && confirmedByOwner && !missingRequired && !busyInstall,
+    preview && confirmedByOwner && !missingRequired && !busyInstall && !previewTestFailed,
   );
 
   return (
@@ -237,12 +268,34 @@ export function McpInstallDrawer({
             aria-label="설치 창 닫기"
             onClick={() => {
               setSecrets({});
+              invalidateApprovalState();
               onClose();
             }}
           >
             <X className="size-4" />
           </Button>
         </div>
+
+        <div className="well flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-2xs text-fg2">
+          <span>
+            설치본 ID: <code data-testid="mcp-drawer-install-id">{targetInstallId}</code>
+          </span>
+          <span className="badge text-3xs" data-testid="mcp-drawer-scope">
+            {projectId ? `사용자 전역 설치 · 현재 프로젝트 ${projectId}` : "사용자 전역 설치"}
+          </span>
+        </div>
+
+        {existingInstall && existingEval ? (
+          <div
+            className="rounded-lg border border-[color-mix(in_oklch,var(--needs)_40%,transparent)] bg-[color-mix(in_oklch,var(--needs)_10%,transparent)] px-3 py-2 text-xs text-fg"
+            data-testid="mcp-existing-install-notice"
+          >
+            이미 설치된 항목(<code>{existingInstall.installId}</code> ·{" "}
+            {existingEval.usabilityLabel}
+            )을 갱신합니다. 중복 설치본을 새로 만들지 않고 같은 설치본 ID로 덮어쓰며 새 소유자
+            승인이 필요합니다.
+          </div>
+        ) : null}
 
         {step === "configure" ? (
           <div className="flex flex-col gap-4">
@@ -257,9 +310,10 @@ export function McpInstallDrawer({
                   data-testid={`mcp-cfg-${field.key}`}
                   value={configValues[field.key] ?? ""}
                   placeholder={field.placeholder ?? ""}
-                  onChange={(e) =>
-                    setConfigValues((prev) => ({ ...prev, [field.key]: e.target.value }))
-                  }
+                  onChange={(e) => {
+                    invalidateApprovalState();
+                    setConfigValues((prev) => ({ ...prev, [field.key]: e.target.value }));
+                  }}
                 />
               </div>
             ))}
@@ -288,9 +342,10 @@ export function McpInstallDrawer({
                             ? "저장된 시크릿 유지 (교체할 때만 입력)"
                             : `${sec.envOrHeader} 입력 (저장 후 다시 표시되지 않음)`
                         }
-                        onChange={(e) =>
-                          setSecrets((prev) => ({ ...prev, [sec.envOrHeader]: e.target.value }))
-                        }
+                        onChange={(e) => {
+                          invalidateApprovalState();
+                          setSecrets((prev) => ({ ...prev, [sec.envOrHeader]: e.target.value }));
+                        }}
                       />
                     </div>
                   );
@@ -307,18 +362,21 @@ export function McpInstallDrawer({
                     <button
                       key={provider.id}
                       type="button"
+                      data-testid={`mcp-provider-toggle-${provider.id}`}
+                      aria-pressed={active}
                       className={
                         active
                           ? "chip border-fg/30 bg-s3 font-semibold text-fg"
                           : "chip bg-s2 text-fg3"
                       }
-                      onClick={() =>
+                      onClick={() => {
+                        invalidateApprovalState();
                         setTargetProviders((prev) =>
                           prev.includes(provider.id)
                             ? prev.filter((p) => p !== provider.id)
                             : [...prev, provider.id],
-                        )
-                      }
+                        );
+                      }}
                     >
                       {provider.label}
                     </button>
@@ -384,6 +442,8 @@ export function McpInstallDrawer({
                   {commandPreview}
                 </pre>
                 <div className="text-2xs text-fg2">
+                  설치본 ID: <code data-testid="mcp-preview-install-id">{preview.installId}</code> ·
+                  제공자: {preview.targetProviders.map((p) => MCP_PROVIDER_LABELS[p]).join(", ")} ·
                   고정 버전: <code>{preview.pinnedVersion}</code> · 허용 작업:{" "}
                   {preview.defaultActionClasses.join(", ")}
                 </div>
@@ -424,23 +484,48 @@ export function McpInstallDrawer({
               </p>
               {testResult ? (
                 testResult.ok ? (
-                  <div className="flex items-center gap-1.5 text-2xs text-[var(--done)]">
-                    <CheckCircle2 className="size-3.5" />
-                    <span>
-                      연결 확인됨 ({testResult.toolCount}개 도구):{" "}
-                      {testResult.tools
-                        .slice(0, 6)
-                        .map((t) => t.name)
-                        .join(", ")}
-                    </span>
-                  </div>
+                  testResult.toolCount > 0 || testResult.morePages ? (
+                    <div
+                      className="flex items-center gap-1.5 text-2xs text-[var(--done)]"
+                      data-testid="mcp-preview-test-result"
+                    >
+                      <CheckCircle2 className="size-3.5" />
+                      <span>
+                        연결 확인됨 ({testResult.toolCount}개 도구):{" "}
+                        {testResult.tools
+                          .slice(0, 6)
+                          .map((t) => t.name)
+                          .join(", ")}
+                      </span>
+                    </div>
+                  ) : (
+                    <div
+                      className="text-2xs text-[var(--needs)]"
+                      data-testid="mcp-preview-test-result"
+                    >
+                      연결되었지만 보고된 도구가 0개입니다. 연결만으로 사용 가능 처리되지 않습니다.
+                    </div>
+                  )
                 ) : (
-                  <div className="text-2xs text-[var(--failed)]">
-                    연결 테스트 실패: {testResult.error}
+                  <div
+                    className="text-2xs text-[var(--failed)]"
+                    data-testid="mcp-preview-test-result"
+                  >
+                    연결 테스트 실패 ({testResult.stage}): {testResult.error}
                   </div>
                 )
               ) : null}
             </div>
+
+            {previewTestFailed ? (
+              <div
+                className="rounded-lg border border-[color-mix(in_oklch,var(--failed)_40%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-3 py-2 text-2xs text-[var(--failed)]"
+                data-testid="mcp-preview-test-blocked"
+              >
+                연결 테스트에 실패하여 설치를 확정할 수 없습니다. 이전 단계에서 설정을 수정하거나
+                연결 테스트를 다시 통과하세요.
+              </div>
+            ) : null}
 
             <label className="well flex cursor-pointer items-center gap-2.5 p-3 text-xs font-semibold text-fg">
               <input
@@ -472,8 +557,10 @@ export function McpInstallDrawer({
               <Button
                 type="button"
                 variant="ghost"
+                data-testid="mcp-install-cancel-btn"
                 onClick={() => {
                   setSecrets({});
+                  invalidateApprovalState();
                   onClose();
                 }}
               >
@@ -494,9 +581,10 @@ export function McpInstallDrawer({
               <Button
                 type="button"
                 variant="ghost"
+                data-testid="mcp-install-back-btn"
                 onClick={() => {
                   setStep("configure");
-                  setConfirmedByOwner(false);
+                  invalidateApprovalState();
                 }}
               >
                 이전
