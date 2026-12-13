@@ -11,8 +11,8 @@ use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
 
-fn resolve_actor_kind(ctx: &Batch3Context<'_>, body: &Value) -> &'static str {
-    if !crate::triangulation::is_triangulation_owner_actor(ctx.actor) {
+fn actor_kind_for_request(actor: &str, body: &Value) -> &'static str {
+    if !crate::triangulation::is_triangulation_owner_actor(actor) {
         return "non_owner";
     }
     if let Some(explicit) = body.get("actorKind").and_then(Value::as_str).map(str::trim)
@@ -24,12 +24,34 @@ fn resolve_actor_kind(ctx: &Batch3Context<'_>, body: &Value) -> &'static str {
     "owner"
 }
 
+fn resolve_actor_kind(ctx: &Batch3Context<'_>, body: &Value) -> &'static str {
+    actor_kind_for_request(ctx.actor, body)
+}
+
+fn is_readonly_actor(actor: &str) -> bool {
+    actor.starts_with("mobile:readonly")
+}
+
 fn readonly_denied(ctx: &Batch3Context<'_>) -> Option<Response<Full<Bytes>>> {
-    if ctx.actor.starts_with("mobile:readonly") {
+    if is_readonly_actor(ctx.actor) {
         return Some(ctx.err(
             StatusCode::FORBIDDEN,
             "readonly_forbidden",
             "Read-only session cannot mutate bot dashboard",
+        ));
+    }
+    None
+}
+
+fn owner_mutation_denied(ctx: &Batch3Context<'_>) -> Option<Response<Full<Bytes>>> {
+    if let Some(resp) = readonly_denied(ctx) {
+        return Some(resp);
+    }
+    if !crate::triangulation::is_triangulation_owner_actor(ctx.actor) {
+        return Some(ctx.err(
+            StatusCode::FORBIDDEN,
+            "owner_confirmation_required",
+            "Only a human owner actor can delete, restore, or revoke bot dashboards",
         ));
     }
     None
@@ -186,7 +208,7 @@ pub async fn handle_bot_dashboard_route(
     }
 
     if tail == "dashboard/delete" && *method == Method::POST {
-        if let Some(resp) = readonly_denied(ctx) {
+        if let Some(resp) = owner_mutation_denied(ctx) {
             return Some(resp);
         }
         let bid = bot_id.clone();
@@ -201,7 +223,7 @@ pub async fn handle_bot_dashboard_route(
     }
 
     if tail == "dashboard/restore" && *method == Method::POST {
-        if let Some(resp) = readonly_denied(ctx) {
+        if let Some(resp) = owner_mutation_denied(ctx) {
             return Some(resp);
         }
         let bid = bot_id.clone();
@@ -216,7 +238,7 @@ pub async fn handle_bot_dashboard_route(
     }
 
     if tail == "dashboard/revoke" && *method == Method::POST {
-        if let Some(resp) = readonly_denied(ctx) {
+        if let Some(resp) = owner_mutation_denied(ctx) {
             return Some(resp);
         }
         let bid = bot_id.clone();
@@ -231,7 +253,7 @@ pub async fn handle_bot_dashboard_route(
     }
 
     if tail == "dashboard" && *method == Method::DELETE {
-        if let Some(resp) = readonly_denied(ctx) {
+        if let Some(resp) = owner_mutation_denied(ctx) {
             return Some(resp);
         }
         let bid = bot_id.clone();
@@ -273,22 +295,37 @@ pub async fn handle_bot_dashboard_route(
 
 #[cfg(test)]
 mod tests {
-    use http::StatusCode;
-    use http_body_util::BodyExt;
-    use serde_json::Value;
+    use serde_json::json;
 
-    #[tokio::test]
-    async fn readonly_actor_is_rejected_with_readonly_forbidden_code() {
-        let resp = crate::routes_wave0::json_error_opts(
-            StatusCode::FORBIDDEN,
-            "readonly_forbidden",
-            "Read-only session cannot mutate bot dashboard",
-            None,
-            true,
+    use super::{actor_kind_for_request, is_readonly_actor};
+
+    #[test]
+    fn actor_classification_separates_readonly_non_owner_agent_and_owner() {
+        assert!(is_readonly_actor("mobile:readonly:dev-1"));
+        assert!(!is_readonly_actor("mobile:standard:dev-1"));
+        assert!(!is_readonly_actor("desktop_owner:local-human"));
+        assert_eq!(
+            actor_kind_for_request("mobile:readonly", &json!({})),
+            "non_owner"
         );
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
-        let val: Value = serde_json::from_slice(&bytes).expect("json");
-        assert_eq!(val["error"]["code"], "readonly_forbidden");
+        assert_eq!(
+            actor_kind_for_request("agent:bot-1", &json!({})),
+            "non_owner"
+        );
+        assert_eq!(
+            actor_kind_for_request("mobile:standard", &json!({})),
+            "owner"
+        );
+        assert_eq!(
+            actor_kind_for_request(
+                "desktop_owner:local-human",
+                &json!({ "actorKind": "agent" })
+            ),
+            "agent"
+        );
+        assert_eq!(
+            actor_kind_for_request("desktop_owner:local-human", &json!({})),
+            "owner"
+        );
     }
 }

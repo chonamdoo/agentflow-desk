@@ -301,18 +301,28 @@ fn verify_bot_evidence_target(
             )
             .optional()?,
         "work_item" => {
-            let has_table: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_work_items')",
-                    [],
-                    |r| r.get(0),
-                )?;
+            let has_table: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_work_items')",
+                [],
+                |r| r.get(0),
+            )?;
             if !has_table {
                 None
             } else {
+                let bot_project_id = crate::read_bots::bot_flag_on_conn(
+                    conn,
+                    "bot_project_id",
+                    bot_id,
+                )?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
                 conn.query_row(
-                    "SELECT 1 FROM session_work_items WHERE id = ?1 LIMIT 1",
-                    params![target_id],
+                    "SELECT 1 FROM session_work_items w \
+                     LEFT JOIN sessions s ON s.id = w.session_id \
+                     WHERE w.id = ?1 \
+                       AND (w.assignee = ?2 OR (?3 IS NOT NULL AND COALESCE(w.project_id, s.project_id) = ?3)) \
+                     LIMIT 1",
+                    params![target_id, bot_id, bot_project_id],
                     |r| r.get(0),
                 )
                 .optional()?
@@ -400,6 +410,163 @@ fn normalize_milestones(
             "codingComplete": false,
             "completionTruth": "bot_milestone",
         }));
+    }
+    Ok(out)
+}
+
+fn revalidate_evidence_links_in_items(conn: &Connection, bot_id: &str, items: Value) -> Value {
+    let Some(arr) = items.as_array() else {
+        return items;
+    };
+    let updated: Vec<Value> = arr
+        .iter()
+        .cloned()
+        .map(|mut item| {
+            if let Some(links) = item.get("evidenceLinks").and_then(Value::as_array) {
+                let rechecked: Vec<Value> = links
+                    .iter()
+                    .map(|link| {
+                        let mut l = link.clone();
+                        let kind = link.get("kind").and_then(Value::as_str).unwrap_or("");
+                        let tid = link.get("targetId").and_then(Value::as_str).unwrap_or("");
+                        let ok =
+                            verify_bot_evidence_target(conn, bot_id, kind, tid).unwrap_or(false);
+                        if let Some(m) = l.as_object_mut() {
+                            m.insert("verified".to_string(), json!(ok));
+                        }
+                        l
+                    })
+                    .collect();
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("evidenceLinks".to_string(), Value::Array(rechecked));
+                }
+            }
+            item
+        })
+        .collect();
+    Value::Array(updated)
+}
+
+fn revalidate_layout_milestone_evidence(
+    conn: &Connection,
+    bot_id: &str,
+    mut layout: Value,
+) -> Value {
+    if let Some(milestones) = layout.get("milestones").cloned() {
+        let rechecked = revalidate_evidence_links_in_items(conn, bot_id, milestones);
+        if let Some(obj) = layout.as_object_mut() {
+            obj.insert("milestones".to_string(), rechecked);
+        }
+    }
+    layout
+}
+
+fn resolve_confirmed_milestones_from_preview(
+    conn: &Connection,
+    bot_id: &str,
+    preview_milestones: &[Value],
+    requested: Option<&Value>,
+) -> Result<Vec<Value>, DbError> {
+    if preview_milestones.is_empty() {
+        return Err(DbError::Conflict {
+            code: "preview_required",
+            message: "Preview has no milestones to confirm".to_string(),
+        });
+    }
+    let mut status_overrides: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(raw_req) = requested {
+        let arr = raw_req.as_array().ok_or_else(|| DbError::InvalidInput {
+            code: "invalid_confirm_milestones",
+            message: "confirm milestones override must be a non-empty array".to_string(),
+        })?;
+        if arr.is_empty() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_confirm_milestones",
+                message: "confirm milestones override must not be empty".to_string(),
+            });
+        }
+        let preview_index: BTreeMap<String, &Value> = preview_milestones
+            .iter()
+            .filter_map(|m| {
+                let id = m.get("milestoneId").and_then(Value::as_str)?.to_string();
+                Some((id, m))
+            })
+            .collect();
+        for item in arr {
+            let milestone_id = item
+                .get("milestoneId")
+                .and_then(Value::as_str)
+                .map(|s| sanitize_text(s, 64))
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| DbError::InvalidInput {
+                    code: "invalid_confirm_milestones",
+                    message: "Each confirm milestone override requires milestoneId".to_string(),
+                })?;
+            let Some(preview_ms) = preview_index.get(&milestone_id) else {
+                return Err(DbError::Conflict {
+                    code: "confirm_milestone_mismatch",
+                    message: format!(
+                        "Milestone '{milestone_id}' is not present in the previewed layout"
+                    ),
+                });
+            };
+            if status_overrides.contains_key(&milestone_id) {
+                return Err(DbError::InvalidInput {
+                    code: "duplicate_confirm_milestone",
+                    message: format!("Duplicate milestoneId '{milestone_id}' in confirm request"),
+                });
+            }
+            if let Some(req_title) = item.get("title").and_then(Value::as_str) {
+                let clean_req = sanitize_text(req_title, 160);
+                let prev_title = preview_ms
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if clean_req != prev_title {
+                    return Err(DbError::Conflict {
+                        code: "confirm_milestone_mismatch",
+                        message: format!(
+                            "Milestone '{milestone_id}' title does not match previewed layout"
+                        ),
+                    });
+                }
+            }
+            let status = item
+                .get("status")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| DbError::InvalidInput {
+                    code: "invalid_milestone_status",
+                    message: format!("Milestone '{milestone_id}' requires a valid status"),
+                })?;
+            if !matches!(status.as_str(), "planned" | "in_progress" | "completed") {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_milestone_status",
+                    message: format!("Unsupported milestone status '{status}'"),
+                });
+            }
+            status_overrides.insert(milestone_id, status);
+        }
+    }
+    let mut out = Vec::with_capacity(preview_milestones.len());
+    for preview_ms in preview_milestones {
+        let mut next = preview_ms.clone();
+        let milestone_id = next
+            .get("milestoneId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let evidence_links = parse_evidence_links(conn, bot_id, next.get("evidenceLinks"))?;
+        if let Some(obj) = next.as_object_mut() {
+            if let Some(status) = status_overrides.get(&milestone_id) {
+                obj.insert("status".to_string(), json!(status));
+            }
+            obj.insert("evidenceLinks".to_string(), Value::Array(evidence_links));
+            obj.insert("codingComplete".to_string(), json!(false));
+            obj.insert("completionTruth".to_string(), json!("bot_milestone"));
+        }
+        out.push(next);
     }
     Ok(out)
 }
@@ -532,52 +699,32 @@ impl DeskDb {
                     "codingComplete": false,
                 }));
             }
-            let milestones: Value =
+            let raw_milestones: Value =
                 serde_json::from_str(&stored.milestones_json).unwrap_or_else(|_| json!([]));
-            let preview: Value = stored
+            let milestones =
+                revalidate_evidence_links_in_items(conn, &canonical_id, raw_milestones);
+            let raw_preview: Value = stored
                 .layout_preview_json
                 .as_deref()
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or(Value::Null);
-            let confirmed: Value = stored
+            let preview = revalidate_layout_milestone_evidence(conn, &canonical_id, raw_preview);
+            let raw_confirmed: Value = stored
                 .confirmed_layout_json
                 .as_deref()
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or(Value::Null);
+            let confirmed =
+                revalidate_layout_milestone_evidence(conn, &canonical_id, raw_confirmed);
             let raw_metrics: Vec<Value> =
                 serde_json::from_str(&stored.metrics_json).unwrap_or_default();
             let metrics: Vec<Value> = raw_metrics
                 .iter()
                 .map(|m| evaluate_metric_freshness(m, stored.stale_after_sec, now_ms))
                 .collect();
-            let raw_decisions: Vec<Value> =
-                serde_json::from_str(&stored.decision_items_json).unwrap_or_default();
-            let decisions: Vec<Value> = raw_decisions
-                .into_iter()
-                .map(|mut item| {
-                    if let Some(links) = item.get("evidenceLinks").and_then(Value::as_array) {
-                        let rechecked: Vec<Value> = links
-                            .iter()
-                            .map(|link| {
-                                let mut l = link.clone();
-                                let kind = link.get("kind").and_then(Value::as_str).unwrap_or("");
-                                let tid =
-                                    link.get("targetId").and_then(Value::as_str).unwrap_or("");
-                                let ok = verify_bot_evidence_target(conn, &canonical_id, kind, tid)
-                                    .unwrap_or(false);
-                                if let Some(m) = l.as_object_mut() {
-                                    m.insert("verified".to_string(), json!(ok));
-                                }
-                                l
-                            })
-                            .collect();
-                        if let Some(obj) = item.as_object_mut() {
-                            obj.insert("evidenceLinks".to_string(), Value::Array(rechecked));
-                        }
-                    }
-                    item
-                })
-                .collect();
+            let raw_decisions: Value =
+                serde_json::from_str(&stored.decision_items_json).unwrap_or_else(|_| json!([]));
+            let decisions = revalidate_evidence_links_in_items(conn, &canonical_id, raw_decisions);
             let (freshness, stale) = compute_dashboard_freshness(
                 &metrics,
                 stored.last_data_updated_at,
@@ -679,7 +826,16 @@ impl DeskDb {
                     .or_else(|| existing.as_ref().map(|r| r.stale_after_sec))
                     .unwrap_or(DEFAULT_STALE_AFTER_SEC)
                     .clamp(1, MAX_STALE_AFTER_SEC);
-                let starters = normalize_starter_questions(body.get("starterQuestions"), &bot);
+                let starters = if body.get("starterQuestions").is_some() {
+                    normalize_starter_questions(body.get("starterQuestions"), &bot)
+                } else if let Some(ref row) = existing {
+                    let existing_starters: Value =
+                        serde_json::from_str(&row.starter_questions_json)
+                            .unwrap_or_else(|_| json!([]));
+                    normalize_starter_questions(Some(&existing_starters), &bot)
+                } else {
+                    default_starter_questions_for_bot(&bot)
+                };
 
                 let preview_core = json!({
                     "botId": canonical_id,
@@ -687,6 +843,7 @@ impl DeskDb {
                     "milestones": milestones,
                     "widgets": widgets,
                     "staleAfterSec": stale_after_sec,
+                    "starterQuestions": starters,
                 });
                 let preview_sha = sha256_lower_hex(canonical_json_string(&preview_core).as_bytes());
                 let preview = json!({
@@ -695,30 +852,37 @@ impl DeskDb {
                     "milestones": milestones,
                     "widgets": widgets,
                     "staleAfterSec": stale_after_sec,
+                    "starterQuestions": starters,
                     "generatedAt": now,
                     "previewOnly": true,
                     "confirmed": false,
                     "countsAsApproval": false,
                 });
                 let preview_str = serde_json::to_string(&preview)?;
-                let starters_str = serde_json::to_string(&starters)?;
 
                 if existing.is_some() {
                     tx.execute(
                         "UPDATE bot_dashboards \
-                         SET starter_questions_json = ?2, layout_preview_json = ?3, \
-                             stale_after_sec = ?4, updated_at = ?5 \
+                         SET layout_preview_json = ?2, updated_at = ?3 \
                          WHERE bot_id = ?1",
-                        params![canonical_id, starters_str, preview_str, stale_after_sec, now],
+                        params![canonical_id, preview_str, now],
                     )?;
                 } else {
+                    let default_starters_str =
+                        serde_json::to_string(&default_starter_questions_for_bot(&bot))?;
                     tx.execute(
                         "INSERT INTO bot_dashboards \
                          (bot_id, goal, milestones_json, starter_questions_json, layout_preview_json, \
                           confirmed_layout_json, confirmed_version, metrics_json, metric_event_keys_json, \
                           decision_items_json, stale_after_sec, created_at, updated_at) \
                          VALUES (?1, '', '[]', ?2, ?3, NULL, 0, '[]', '[]', '[]', ?4, ?5, ?5)",
-                        params![canonical_id, starters_str, preview_str, stale_after_sec, now],
+                        params![
+                            canonical_id,
+                            default_starters_str,
+                            preview_str,
+                            DEFAULT_STALE_AFTER_SEC,
+                            now
+                        ],
                     )?;
                 }
 
@@ -780,21 +944,23 @@ impl DeskDb {
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let (canonical_id, _) = resolve_canonical_bot(tx, bot_id)?;
+                let (canonical_id, bot) = resolve_canonical_bot(tx, bot_id)?;
                 let existing = load_dashboard_row_on_conn(tx, &canonical_id)?;
                 check_not_revoked(existing.as_ref())?;
                 check_not_deleted(existing.as_ref())?;
 
-                let receipt: Option<(String, i64)> = tx
+                let receipt: Option<(String, i64, String, i64)> = tx
                     .query_row(
-                        "SELECT preview_sha256, confirmed_version \
+                        "SELECT preview_sha256, confirmed_version, confirmed_layout_json, created_at \
                          FROM bot_dashboard_confirm_receipts \
                          WHERE bot_id = ?1 AND request_id = ?2 LIMIT 1",
                         params![canonical_id, request_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                     )
                     .optional()?;
-                if let Some((receipt_sha, receipt_version)) = receipt {
+                if let Some((receipt_sha, receipt_version, receipt_layout_str, receipt_created_at)) =
+                    receipt
+                {
                     if receipt_sha != expected_sha {
                         return Err(DbError::Conflict {
                             code: "request_id_conflict",
@@ -802,15 +968,23 @@ impl DeskDb {
                                 .to_string(),
                         });
                     }
-                    let confirmed = existing
-                        .as_ref()
-                        .and_then(|r| r.confirmed_layout_json.as_deref())
-                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                        .unwrap_or(Value::Null);
+                    let parsed_receipt = serde_json::from_str::<Value>(&receipt_layout_str)
+                        .ok()
+                        .filter(|v| v.is_object() && !v.as_object().is_some_and(serde_json::Map::is_empty))
+                        .unwrap_or_else(|| {
+                            existing
+                                .as_ref()
+                                .and_then(|r| r.confirmed_layout_json.as_deref())
+                                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                                .unwrap_or(Value::Null)
+                        });
+                    let confirmed =
+                        revalidate_layout_milestone_evidence(tx, &canonical_id, parsed_receipt);
                     return Ok(json!({
                         "botId": canonical_id,
                         "confirmed": confirmed,
                         "confirmedVersion": receipt_version,
+                        "confirmedAt": receipt_created_at,
                         "requestId": request_id,
                         "idempotentReplay": true,
                         "codingComplete": false,
@@ -848,9 +1022,32 @@ impl DeskDb {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let milestones_raw = body.get("milestones").or_else(|| preview.get("milestones"));
-                let milestones = normalize_milestones(tx, &canonical_id, milestones_raw, true)?;
+                let preview_milestones = preview
+                    .get("milestones")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let milestones = resolve_confirmed_milestones_from_preview(
+                    tx,
+                    &canonical_id,
+                    &preview_milestones,
+                    body.get("milestones"),
+                )?;
                 let widgets = preview.get("widgets").cloned().unwrap_or_else(|| json!([]));
+                let next_stale_after_sec = preview
+                    .get("staleAfterSec")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(stored.stale_after_sec)
+                    .clamp(1, MAX_STALE_AFTER_SEC);
+                let next_starters = if let Some(prev_starters) = preview.get("starterQuestions") {
+                    normalize_starter_questions(Some(prev_starters), &bot)
+                } else {
+                    let existing_starters: Value =
+                        serde_json::from_str(&stored.starter_questions_json)
+                            .unwrap_or_else(|_| json!([]));
+                    normalize_starter_questions(Some(&existing_starters), &bot)
+                };
+                let next_starters_str = serde_json::to_string(&next_starters)?;
                 let next_version = stored.confirmed_version + 1;
                 let confirmed_layout = json!({
                     "layoutSha256": expected_sha,
@@ -858,6 +1055,8 @@ impl DeskDb {
                     "goal": goal,
                     "milestones": milestones,
                     "widgets": widgets,
+                    "staleAfterSec": next_stale_after_sec,
+                    "starterQuestions": next_starters,
                     "confirmedAt": now,
                     "confirmedBy": clean_actor,
                     "requestId": request_id,
@@ -869,25 +1068,35 @@ impl DeskDb {
 
                 tx.execute(
                     "UPDATE bot_dashboards \
-                     SET goal = ?2, milestones_json = ?3, layout_preview_json = NULL, \
-                         confirmed_layout_json = ?4, confirmed_version = ?5, \
-                         confirmed_at = ?6, confirmed_by = ?7, updated_at = ?6 \
+                     SET goal = ?2, milestones_json = ?3, starter_questions_json = ?4, \
+                         layout_preview_json = NULL, confirmed_layout_json = ?5, \
+                         confirmed_version = ?6, confirmed_at = ?7, confirmed_by = ?8, \
+                         stale_after_sec = ?9, updated_at = ?7 \
                      WHERE bot_id = ?1",
                     params![
                         canonical_id,
                         goal,
                         milestones_str,
+                        next_starters_str,
                         confirmed_str,
                         next_version,
                         now,
-                        clean_actor
+                        clean_actor,
+                        next_stale_after_sec
                     ],
                 )?;
                 tx.execute(
                     "INSERT INTO bot_dashboard_confirm_receipts \
-                     (bot_id, request_id, preview_sha256, confirmed_version, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![canonical_id, request_id, expected_sha, next_version, now],
+                     (bot_id, request_id, preview_sha256, confirmed_version, confirmed_layout_json, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        canonical_id,
+                        request_id,
+                        expected_sha,
+                        next_version,
+                        confirmed_str,
+                        now
+                    ],
                 )?;
                 append_event_on_conn(
                     tx,
@@ -906,6 +1115,7 @@ impl DeskDb {
                     "botId": canonical_id,
                     "confirmed": confirmed_layout,
                     "confirmedVersion": next_version,
+                    "confirmedAt": now,
                     "requestId": request_id,
                     "idempotentReplay": false,
                     "codingComplete": false,
@@ -999,14 +1209,26 @@ impl DeskDb {
                                 .map(ToString::to_string)
                         })
                         .unwrap_or_else(|| metric_id.clone());
-                    let unit = item
-                        .get("unit")
-                        .and_then(Value::as_str)
-                        .map(|s| sanitize_text(s, 32))
-                        .unwrap_or_default();
+                    let existing_metric = metric_map.get(&metric_id);
+                    let unit = match item.get("unit") {
+                        Some(v) => v
+                            .as_str()
+                            .map(|s| sanitize_text(s, 32))
+                            .unwrap_or_default(),
+                        None => existing_metric
+                            .and_then(|m| m.get("unit"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                            .unwrap_or_default(),
+                    };
                     let stale_after_sec = item
                         .get("staleAfterSec")
                         .and_then(Value::as_i64)
+                        .or_else(|| {
+                            existing_metric
+                                .and_then(|m| m.get("staleAfterSec"))
+                                .and_then(Value::as_i64)
+                        })
                         .unwrap_or(default_stale)
                         .clamp(1, MAX_STALE_AFTER_SEC);
                     let updated_at = match item.get("updatedAt") {
@@ -1031,12 +1253,13 @@ impl DeskDb {
                                     message: "delta must be a finite number or null".to_string(),
                                 },
                             )?;
-                            let prev = metric_map
-                                .get(&metric_id)
-                                .and_then(|m| m.get("value"))
-                                .and_then(Value::as_f64)
-                                .unwrap_or(0.0);
-                            Some(prev + delta)
+                            match existing_metric {
+                                Some(prev_metric) => prev_metric
+                                    .get("value")
+                                    .and_then(Value::as_f64)
+                                    .map(|prev| prev + delta),
+                                None => Some(delta),
+                            }
                         }
                     } else if let Some(raw_val) = item.get("value") {
                         if raw_val.is_null() {
@@ -1051,13 +1274,19 @@ impl DeskDb {
                             Some(n)
                         }
                     } else {
-                        None
+                        existing_metric
+                            .and_then(|m| m.get("value"))
+                            .and_then(Value::as_f64)
                     };
 
-                    let diagnostic = item
-                        .get("diagnostic")
-                        .and_then(Value::as_str)
-                        .map(|s| sanitize_text(s, 200));
+                    let diagnostic = match item.get("diagnostic") {
+                        Some(Value::Null) => None,
+                        Some(v) => v.as_str().map(|s| sanitize_text(s, 200)),
+                        None => existing_metric
+                            .and_then(|m| m.get("diagnostic"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                    };
 
                     let mut rec = json!({
                         "metricId": metric_id,

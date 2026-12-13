@@ -27,6 +27,7 @@ CREATE TABLE `bot_dashboard_confirm_receipts` (
 	`request_id` text NOT NULL,
 	`preview_sha256` text NOT NULL,
 	`confirmed_version` integer NOT NULL,
+	`confirmed_layout_json` text NOT NULL DEFAULT '{}',
 	`created_at` integer NOT NULL,
 	CONSTRAINT `bot_dashboard_confirm_receipts_pk` PRIMARY KEY(`bot_id`, `request_id`),
 	CONSTRAINT `fk_bot_dashboard_confirm_receipts_bot_id` FOREIGN KEY (`bot_id`) REFERENCES `bots`(`bot_id`),

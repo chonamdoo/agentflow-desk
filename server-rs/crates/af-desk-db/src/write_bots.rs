@@ -4446,6 +4446,21 @@ impl DeskDb {
         let sha = sha256_lower_hex(format!("{bid}:{page_id}:{title}:{source_kind}").as_bytes());
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let existing_owner: Option<String> = tx
+                    .query_row(
+                        "SELECT bot_id FROM bot_pages WHERE page_id = ?1 LIMIT 1",
+                        params![page_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(owner_bot) = existing_owner
+                    && owner_bot != bid
+                {
+                    return Err(DbError::Conflict {
+                        code: "page_id_owned_by_other_bot",
+                        message: "Page ID already belongs to another bot".to_string(),
+                    });
+                }
                 tx.execute(
                     "INSERT INTO bot_pages (page_id, bot_id, owner_id, title, source_kind, current_version, \
                      visibility, allowed_readers_json, bundle_path, compiled_sha256, source_sha256, \

@@ -419,7 +419,7 @@ async fn n01_metrics_unknown_vs_zero_dedup_stale_secrets_decisions_delete_restor
     let bot_b = create_bot(port, "metrics-b", "Metrics B").await;
     let ro_token = issue_readonly_mobile_token(port).await;
 
-    let (st_ro_prev, _) = send_request(
+    let (st_ro_prev, ro_prev) = send_request(
         port,
         "POST",
         &format!("/api/bots/{bot_a}/dashboard/preview"),
@@ -430,7 +430,8 @@ async fn n01_metrics_unknown_vs_zero_dedup_stale_secrets_decisions_delete_restor
         })),
     )
     .await;
-    assert_eq!(st_ro_prev, StatusCode::FORBIDDEN);
+    assert_eq!(st_ro_prev, StatusCode::FORBIDDEN, "{ro_prev}");
+    assert_eq!(ro_prev["error"]["code"], "readonly_forbidden");
 
     let now = now_millis();
     let stale_ts = now - 3_600_000;
@@ -823,5 +824,364 @@ async fn n01_metrics_unknown_vs_zero_dedup_stale_secrets_decisions_delete_restor
     assert_eq!(st_dash_rev_r, StatusCode::GONE);
 
     restarted.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn n01_r2_preview_isolation_confirm_binding_receipt_replay_milestone_revalidation_and_page_ownership()
+ {
+    let root = temp_dir("r2-hardening");
+    let server = spawn_test_server(&root).await;
+    let port = server.port();
+
+    let bot_a = create_bot(port, "r2-alpha", "R2 Alpha").await;
+    let bot_b = create_bot(port, "r2-beta", "R2 Beta").await;
+    let ro_token = issue_readonly_mobile_token(port).await;
+
+    let (st_pg, pg_resp) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_a}/pages"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "pageId": "pg-shared-collision",
+            "title": "Bot A Owned Page",
+            "sourceKind": "page_blocks_v1",
+            "blocks": [{ "kind": "text", "text": "alpha-only" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_pg, StatusCode::CREATED, "{pg_resp}");
+
+    let (st_hijack, hijack_resp) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_b}/pages"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "pageId": "pg-shared-collision",
+            "title": "Hijacked by Bot B",
+            "sourceKind": "page_blocks_v1",
+            "blocks": [{ "kind": "text", "text": "beta-overwrite" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_hijack, StatusCode::CONFLICT, "{hijack_resp}");
+    assert_eq!(hijack_resp["error"]["code"], "page_id_owned_by_other_bot");
+
+    let (st_a_bundle, a_bundle) = send_request(
+        port,
+        "GET",
+        &format!("/api/bots/{bot_a}/pages/pg-shared-collision/bundle"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_a_bundle, StatusCode::OK, "{a_bundle}");
+    assert_eq!(a_bundle["bundle"]["title"], "Bot A Owned Page");
+
+    let (st_p1, p1) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_a}/dashboard/preview"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "goal": "목표 v1",
+            "staleAfterSec": 120,
+            "starterQuestions": [
+                { "questionId": "q1", "label": "질문1", "prompt": "초기 질문 v1-1" },
+                { "questionId": "q2", "label": "질문2", "prompt": "초기 질문 v1-2" },
+                { "questionId": "q3", "label": "질문3", "prompt": "초기 질문 v1-3" }
+            ],
+            "milestones": [
+                {
+                    "milestoneId": "ms-1",
+                    "title": "마일스톤 1",
+                    "status": "in_progress",
+                    "evidenceLinks": [
+                        { "kind": "bot_page", "targetId": "pg-shared-collision", "label": "소유 페이지" },
+                        { "kind": "work_item", "targetId": "wi-other-project", "label": "타 범위 작업" }
+                    ]
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_p1, StatusCode::OK, "{p1}");
+    let sha_v1 = p1["preview"]["previewSha256"]
+        .as_str()
+        .expect("sha_v1")
+        .to_string();
+
+    let (st_before_c1, before_c1) = send_request(
+        port,
+        "GET",
+        &format!("/api/bots/{bot_a}/dashboard"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_before_c1, StatusCode::OK, "{before_c1}");
+    assert_eq!(before_c1["staleAfterSec"], 900);
+    assert_eq!(
+        before_c1["starterQuestions"][0]["questionId"],
+        "starter-goal"
+    );
+    assert_eq!(before_c1["preview"]["staleAfterSec"], 120);
+    assert_eq!(
+        before_c1["preview"]["milestones"][0]["evidenceLinks"][0]["verified"],
+        true
+    );
+    assert_eq!(
+        before_c1["preview"]["milestones"][0]["evidenceLinks"][1]["verified"],
+        false
+    );
+
+    let (st_empty_ms, empty_ms) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_a}/dashboard/confirm"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "confirm": true,
+            "previewSha256": sha_v1,
+            "requestId": "req-bad-empty",
+            "milestones": []
+        })),
+    )
+    .await;
+    assert_eq!(st_empty_ms, StatusCode::BAD_REQUEST, "{empty_ms}");
+    assert_eq!(empty_ms["error"]["code"], "invalid_confirm_milestones");
+
+    let (st_bad_ms, bad_ms) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_a}/dashboard/confirm"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "confirm": true,
+            "previewSha256": sha_v1,
+            "requestId": "req-bad-title",
+            "milestones": [
+                { "milestoneId": "ms-1", "title": "미리보기 외 제목", "status": "completed" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_bad_ms, StatusCode::CONFLICT, "{bad_ms}");
+    assert_eq!(bad_ms["error"]["code"], "confirm_milestone_mismatch");
+
+    let (st_c1, c1) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_a}/dashboard/confirm"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "confirm": true,
+            "previewSha256": sha_v1,
+            "requestId": "req-v1",
+            "milestones": [
+                { "milestoneId": "ms-1", "title": "마일스톤 1", "status": "completed" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_c1, StatusCode::OK, "{c1}");
+    assert_eq!(c1["confirmedVersion"], 1);
+    assert_eq!(c1["confirmed"]["staleAfterSec"], 120);
+
+    let (st_p2, p2) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_a}/dashboard/preview"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "goal": "목표 v2",
+            "staleAfterSec": 30,
+            "starterQuestions": [
+                { "questionId": "q2-1", "label": "질문2-1", "prompt": "초기 질문 v2-1" },
+                { "questionId": "q2-2", "label": "질문2-2", "prompt": "초기 질문 v2-2" },
+                { "questionId": "q2-3", "label": "질문2-3", "prompt": "초기 질문 v2-3" }
+            ],
+            "milestones": [
+                { "milestoneId": "ms-2", "title": "마일스톤 2", "status": "planned" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_p2, StatusCode::OK, "{p2}");
+    let sha_v2 = p2["preview"]["previewSha256"]
+        .as_str()
+        .expect("sha_v2")
+        .to_string();
+
+    let (st_mid, mid_dash) = send_request(
+        port,
+        "GET",
+        &format!("/api/bots/{bot_a}/dashboard"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_mid, StatusCode::OK, "{mid_dash}");
+    assert_eq!(mid_dash["staleAfterSec"], 120);
+    assert_eq!(mid_dash["starterQuestions"][0]["questionId"], "q1");
+
+    let (st_rev_pg, _) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_a}/pages/pg-shared-collision/revoke"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_rev_pg, StatusCode::OK);
+
+    let (st_after_rev_pg, after_rev_pg) = send_request(
+        port,
+        "GET",
+        &format!("/api/bots/{bot_a}/dashboard"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_after_rev_pg, StatusCode::OK, "{after_rev_pg}");
+    assert_eq!(
+        after_rev_pg["milestones"][0]["evidenceLinks"][0]["verified"],
+        false
+    );
+    assert_eq!(
+        after_rev_pg["confirmed"]["milestones"][0]["evidenceLinks"][0]["verified"],
+        false
+    );
+
+    let (st_c2, c2) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_a}/dashboard/confirm"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "confirm": true,
+            "previewSha256": sha_v2,
+            "requestId": "req-v2"
+        })),
+    )
+    .await;
+    assert_eq!(st_c2, StatusCode::OK, "{c2}");
+    assert_eq!(c2["confirmedVersion"], 2);
+    assert_eq!(c2["confirmed"]["staleAfterSec"], 30);
+
+    let (st_replay_v1, replay_v1) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_a}/dashboard/confirm"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "confirm": true,
+            "previewSha256": sha_v1,
+            "requestId": "req-v1"
+        })),
+    )
+    .await;
+    assert_eq!(st_replay_v1, StatusCode::OK, "{replay_v1}");
+    assert_eq!(replay_v1["idempotentReplay"], true);
+    assert_eq!(replay_v1["confirmedVersion"], 1);
+    assert_eq!(replay_v1["confirmed"]["version"], 1);
+    assert_eq!(replay_v1["confirmed"]["layoutSha256"], sha_v1);
+    assert_eq!(replay_v1["confirmed"]["requestId"], "req-v1");
+    assert_eq!(
+        replay_v1["confirmed"]["milestones"][0]["evidenceLinks"][0]["verified"],
+        false
+    );
+
+    let now = now_millis();
+    let (st_m_init, _) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_a}/dashboard/metrics"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "metrics": [
+                {
+                    "metricId": "unknown_cost",
+                    "label": "미상 비용",
+                    "value": null,
+                    "unit": "USD",
+                    "staleAfterSec": 450,
+                    "updatedAt": null
+                },
+                {
+                    "metricId": "known_total",
+                    "label": "확인된 건수",
+                    "value": 10.0,
+                    "unit": "items",
+                    "staleAfterSec": 300,
+                    "updatedAt": now
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_m_init, StatusCode::OK);
+
+    let (st_m_partial, m_partial) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_a}/dashboard/metrics"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "metrics": [
+                {
+                    "metricId": "unknown_cost",
+                    "delta": 2.5,
+                    "updatedAt": now
+                },
+                {
+                    "metricId": "known_total",
+                    "delta": 3.0,
+                    "updatedAt": now
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_m_partial, StatusCode::OK, "{m_partial}");
+    let arr = m_partial["metrics"].as_array().expect("metrics");
+    let unk = arr
+        .iter()
+        .find(|m| m["metricId"] == "unknown_cost")
+        .expect("unknown_cost");
+    assert!(unk["value"].is_null());
+    assert_eq!(unk["valueState"], "unknown");
+    assert_eq!(unk["unit"], "USD");
+    assert_eq!(unk["staleAfterSec"], 450);
+
+    let known = arr
+        .iter()
+        .find(|m| m["metricId"] == "known_total")
+        .expect("known_total");
+    assert_eq!(known["value"], 13.0);
+    assert_eq!(known["unit"], "items");
+    assert_eq!(known["staleAfterSec"], 300);
+
+    for (method, suffix) in [
+        ("POST", "dashboard/delete"),
+        ("POST", "dashboard/restore"),
+        ("POST", "dashboard/revoke"),
+        ("DELETE", "dashboard"),
+    ] {
+        let (st_ro, ro_resp) = send_request(
+            port,
+            method,
+            &format!("/api/bots/{bot_a}/{suffix}"),
+            Some(&ro_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_ro, StatusCode::FORBIDDEN, "{suffix}: {ro_resp}");
+        assert_eq!(ro_resp["error"]["code"], "readonly_forbidden");
+    }
+
+    server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
