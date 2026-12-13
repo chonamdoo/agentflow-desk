@@ -468,13 +468,16 @@ mod updates_boundary_e2e {
         port: u16,
         root: PathBuf,
         data_dir: PathBuf,
+        cleanup_root: bool,
     }
 
     impl Drop for ChildServer {
         fn drop(&mut self) {
             let _ = self.child.kill();
             let _ = self.child.wait();
-            let _ = fs::remove_dir_all(&self.root);
+            if self.cleanup_root {
+                let _ = fs::remove_dir_all(&self.root);
+            }
         }
     }
 
@@ -492,13 +495,13 @@ mod updates_boundary_e2e {
         root
     }
 
-    async fn spawn_real_server(
-        label: &str,
+    async fn spawn_real_server_in_root(
+        root: PathBuf,
+        cleanup_root: bool,
         version: &str,
         feed_url: Option<&str>,
         channel: Option<&str>,
     ) -> ChildServer {
-        let root = make_temp_root(label);
         let lock_home = root.join("lock");
         let data_dir = root.join("data");
         fs::create_dir_all(&lock_home).expect("mkdir lock");
@@ -557,6 +560,7 @@ mod updates_boundary_e2e {
             port,
             root,
             data_dir,
+            cleanup_root,
         };
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -575,6 +579,16 @@ mod updates_boundary_e2e {
         }
 
         srv
+    }
+
+    async fn spawn_real_server(
+        label: &str,
+        version: &str,
+        feed_url: Option<&str>,
+        channel: Option<&str>,
+    ) -> ChildServer {
+        let root = make_temp_root(label);
+        spawn_real_server_in_root(root, true, version, feed_url, channel).await
     }
 
     async fn api_req_with_token_raw(
@@ -1024,6 +1038,98 @@ mod updates_boundary_e2e {
         .await;
         assert_eq!(st, StatusCode::OK, "{std_refresh}");
         assert_eq!(feed_hits.load(Ordering::SeqCst), 2);
+
+        feed_task.abort();
+    }
+
+    #[tokio::test]
+    async fn updates_channel_switch_suppresses_cached_other_channel_release() {
+        let mode = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let feed_port = listener.local_addr().expect("addr").port();
+        let mode_srv = Arc::clone(&mode);
+        let feed_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mode_conn = Arc::clone(&mode_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let body = match mode_conn.load(Ordering::SeqCst) {
+                        0 => {
+                            r#"{"product":"agentflow-desk","channel":"canary","version":"0.8.0-canary.1","notes":["Canary build"]}"#
+                        }
+                        _ => {
+                            r#"{"product":"agentflow-desk","channel":"stable","version":"0.7.15","notes":["Stable 0.7.15"]}"#
+                        }
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let feed_url = format!("http://127.0.0.1:{feed_port}/feed.json");
+        let shared_root = make_temp_root("channel-switch");
+
+        {
+            let canary_srv = spawn_real_server_in_root(
+                shared_root.clone(),
+                false,
+                "0.7.14",
+                Some(&feed_url),
+                Some("canary"),
+            )
+            .await;
+
+            let (st, canary_res) =
+                api_req(canary_srv.port, Method::GET, "/api/updates?refresh=1", None).await;
+            assert_eq!(st, StatusCode::OK, "{canary_res}");
+            assert_eq!(canary_res["latest"], json!("0.8.0-canary.1"));
+            assert_eq!(canary_res["updateAvailable"], json!(true));
+            assert_eq!(canary_res["available"], json!(true));
+            let disk = read_disk_cache(&canary_srv.data_dir);
+            assert_eq!(disk["channel"], json!("canary"));
+        }
+
+        mode.store(1, Ordering::SeqCst);
+        let stable_srv =
+            spawn_real_server_in_root(shared_root, true, "0.7.14", Some(&feed_url), Some("stable"))
+                .await;
+
+        let (st, stable_cached) = api_req(stable_srv.port, Method::GET, "/api/updates", None).await;
+        assert_eq!(st, StatusCode::OK, "{stable_cached}");
+        assert_eq!(stable_cached["updateAvailable"], json!(false));
+        assert_eq!(stable_cached["available"], json!(false));
+        assert_eq!(stable_cached["latest"], Value::Null);
+        assert_eq!(stable_cached["checkedAt"], Value::Null);
+        assert_eq!(stable_cached["error"], Value::Null);
+
+        let (st, canary_notes) = api_req(
+            stable_srv.port,
+            Method::GET,
+            "/api/updates/notes?version=0.8.0-canary.1",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{canary_notes}");
+        assert_eq!(canary_notes["notes"], json!([]));
+
+        let (st, stable_refreshed) =
+            api_req(stable_srv.port, Method::GET, "/api/updates?refresh=1", None).await;
+        assert_eq!(st, StatusCode::OK, "{stable_refreshed}");
+        assert_eq!(stable_refreshed["latest"], json!("0.7.15"));
+        assert_eq!(stable_refreshed["updateAvailable"], json!(true));
+        assert_eq!(stable_refreshed["available"], json!(true));
+        assert_eq!(stable_refreshed["error"], Value::Null);
+        let disk_stable = read_disk_cache(&stable_srv.data_dir);
+        assert_eq!(disk_stable["channel"], json!("stable"));
 
         feed_task.abort();
     }

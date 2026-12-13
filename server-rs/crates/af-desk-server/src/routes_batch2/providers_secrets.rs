@@ -1125,6 +1125,8 @@ const MAX_CHANGELOG_BYTES: u64 = 2 * 1024 * 1024;
 struct UpdateCheckCache {
     #[serde(default)]
     latest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channel: Option<String>,
     #[serde(default)]
     checked_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1569,12 +1571,25 @@ async fn fetch_remote_update_check_for(
 
     Ok(UpdateCheckCache {
         latest: Some(latest),
+        channel: Some(expected_channel.trim().to_ascii_lowercase()),
         checked_at: Some(checked.clone()),
         last_success_at: Some(checked),
         last_error_at: None,
         error: None,
         notes,
     })
+}
+
+fn cache_channel_matches(cache: &UpdateCheckCache, expected_channel: &str) -> bool {
+    match cache
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(cached) => cached.eq_ignore_ascii_case(expected_channel),
+        None => expected_channel.eq_ignore_ascii_case("stable"),
+    }
 }
 
 #[cfg(test)]
@@ -1629,12 +1644,12 @@ async fn handle_get_updates(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     let enabled = mode != "off" && !env_disables_update_check();
     let source = detect_install_source();
 
+    let expected_channel = effective_update_channel();
     let cache = if refresh && enabled {
         let feed_url = std::env::var("AFDESK_UPDATE_CHECK_URL")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let expected_channel = effective_update_channel();
         refresh_update_check_cache(
             ctx.data_dir,
             feed_url.as_deref(),
@@ -1646,10 +1661,21 @@ async fn handle_get_updates(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         read_update_check_cache(ctx.data_dir)
     };
 
+    let channel_matches = cache_channel_matches(&cache, &expected_channel);
+    let visible_latest = if enabled && channel_matches {
+        cache.latest
+    } else {
+        None
+    };
+    let visible_checked_at = if channel_matches {
+        cache.checked_at
+    } else {
+        None
+    };
     let update_available = enabled
+        && channel_matches
         && cache.error.is_none()
-        && cache
-            .latest
+        && visible_latest
             .as_deref()
             .is_some_and(|latest| is_newer_version(latest, ctx.version));
     let command = if source == "packaged" {
@@ -1666,12 +1692,12 @@ async fn handle_get_updates(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     let payload = json!({
         "current": ctx.version,
         "currentVersion": ctx.version,
-        "latest": if enabled { cache.latest } else { None },
+        "latest": visible_latest,
         "updateAvailable": update_available,
         "available": update_available,
         "enabled": enabled,
         "mode": mode,
-        "checkedAt": cache.checked_at,
+        "checkedAt": visible_checked_at,
         "error": if enabled { cache.error } else { None },
         "command": command,
         "source": source,
@@ -1817,7 +1843,9 @@ fn handle_get_update_notes(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         } else {
             bullets
         }
-    } else if cache.latest.as_deref() == Some(version.as_str()) {
+    } else if cache_channel_matches(&cache, &effective_update_channel())
+        && cache.latest.as_deref() == Some(version.as_str())
+    {
         cache.notes
     } else {
         Vec::new()
@@ -4233,8 +4261,19 @@ exit 1
 
         let persisted = super::read_update_check_cache(&dir);
         assert_eq!(persisted.latest.as_deref(), Some("2.0.0"));
+        assert_eq!(persisted.channel.as_deref(), Some("stable"));
+        assert!(super::cache_channel_matches(&persisted, "stable"));
+        assert!(!super::cache_channel_matches(&persisted, "canary"));
         assert!(persisted.error.is_none());
         assert_eq!(persisted.notes, vec![json!("Fresh")]);
+
+        let legacy_no_channel = super::UpdateCheckCache {
+            latest: Some("1.3.0".to_string()),
+            channel: None,
+            ..Default::default()
+        };
+        assert!(super::cache_channel_matches(&legacy_no_channel, "stable"));
+        assert!(!super::cache_channel_matches(&legacy_no_channel, "canary"));
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
