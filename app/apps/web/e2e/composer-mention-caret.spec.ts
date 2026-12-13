@@ -38,10 +38,29 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
     expect(projectRes.status(), await projectRes.text()).toBe(201);
     const { project } = (await projectRes.json()) as { project: { id: string } };
 
+    const origin = new URL(server.url).origin;
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.goto(server.launchUrl);
+    await page.goto(`${origin}/auth/callback?token=${encodeURIComponent(server.token)}`, {
+      waitUntil: "networkidle",
+    });
 
-    await page.goto(`${server.url}/projects/${encodeURIComponent(project.id)}/new`);
+    const browserAuthCheck = await page.evaluate(async (expectedProjectId) => {
+      const [settingsRes, snapshotRes] = await Promise.all([
+        fetch("/api/settings"),
+        fetch("/api/snapshot"),
+      ]);
+      const snapshot = snapshotRes.ok ? ((await snapshotRes.json()) as { projects?: { id: string }[] }) : null;
+      return {
+        settingsStatus: settingsRes.status,
+        snapshotStatus: snapshotRes.status,
+        hasProject: Boolean(snapshot?.projects?.some((p) => p.id === expectedProjectId)),
+      };
+    }, project.id);
+    expect(browserAuthCheck.settingsStatus).toBe(200);
+    expect(browserAuthCheck.snapshotStatus).toBe(200);
+    expect(browserAuthCheck.hasProject).toBe(true);
+
+    await page.goto(`${origin}/projects/${encodeURIComponent(project.id)}/new`);
     const newTextarea = page.locator("fieldset textarea").first();
     await expect(newTextarea).toBeVisible({ timeout: 15_000 });
     await newTextarea.click();
@@ -85,7 +104,7 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
     expect(sessionRes.status(), await sessionRes.text()).toBe(201);
     const { session } = (await sessionRes.json()) as { session: { id: string } };
 
-    await page.goto(`${server.url}/sessions/${encodeURIComponent(session.id)}`);
+    await page.goto(`${origin}/sessions/${encodeURIComponent(session.id)}`);
     const sessionTextarea = page.locator("fieldset textarea").first();
     await expect(sessionTextarea).toBeVisible({ timeout: 15_000 });
     await sessionTextarea.click();
