@@ -2410,9 +2410,10 @@ public struct ResumableSessionsBanner: View {
                         }
                         .font(AgentFlowFont.xxs.weight(.semibold))
                         .foregroundStyle(palette.actionInk)
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 32)
+                        .padding(.horizontal, AgentFlowSpace.u3)
+                        .frame(minHeight: 44)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.action))
+                        .contentShape(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous))
                         .disabled(busy)
                         .opacity(busy ? 0.5 : 1.0)
                         .accessibilityIdentifier("resumable-session-resume-\(session.id)")

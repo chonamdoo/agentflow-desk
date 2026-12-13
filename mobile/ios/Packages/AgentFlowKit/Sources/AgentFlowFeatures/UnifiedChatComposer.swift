@@ -580,17 +580,21 @@ struct UnifiedChatComposer: View {
                                 submitWithVoiceStop()
                             } label: {
                                 Circle()
-                                    .fill(palette.action.opacity(canSend ? 1.0 : 0.28))
+                                    .fill(canSend ? palette.action : palette.s3)
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(canSend ? Color.clear : palette.line, lineWidth: 1)
+                                    )
                                     .frame(width: 34, height: 34)
                                     .overlay {
                                         if isSending {
                                             ProgressView()
                                                 .controlSize(.small)
-                                                .tint(palette.actionInk)
+                                                .tint(canSend ? palette.actionInk : palette.fg3)
                                         } else {
                                             Image(systemName: "arrow.up")
                                                 .font(.system(size: 15, weight: .semibold))
-                                                .foregroundStyle(palette.actionInk)
+                                                .foregroundStyle(canSend ? palette.actionInk : palette.fg3)
                                         }
                                     }
                                     .frame(minWidth: 44, minHeight: 44)

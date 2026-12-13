@@ -619,7 +619,9 @@ private struct HomeRequestGuide: View {
                 .font(.subheadline).foregroundStyle(palette.fg3)
             if let onSearch {
                 HStack {
-                    Text(failed ? "이어서 확인할 일" : "최근 대화").font(.headline)
+                    if session != nil {
+                        Text(failed ? "이어서 확인할 일" : "최근 대화").font(.headline)
+                    }
                     Spacer()
                     Button(action: onSearch) {
                         HStack(spacing: AgentFlowSpace.u1) {
