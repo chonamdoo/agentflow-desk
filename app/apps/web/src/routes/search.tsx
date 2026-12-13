@@ -110,12 +110,13 @@ function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }
   const { t } = useI18n();
   const { hits, query, error, offline, unauthorized, searching, hasMore, loadingMore, loadMore } =
     useTranscriptSearchPages(q, { ...filters, limit: PAGE });
-  const [locationState, setLocationState] = useState<{ q: string; value: string }>({
-    q,
+  const scopeKey = `${q}\0${filters.projectId ?? ""}\0${filters.role ?? ""}\0${filters.includeArchived === false ? "0" : "1"}`;
+  const [locationState, setLocationState] = useState<{ scopeKey: string; value: string }>({
+    scopeKey,
     value: ALL,
   });
-  const locationFilter = locationState.q === q ? locationState.value : ALL;
-  const setLocationFilter = (value: string) => setLocationState({ q, value });
+  const locationFilter = locationState.scopeKey === scopeKey ? locationState.value : ALL;
+  const setLocationFilter = (value: string) => setLocationState({ scopeKey, value });
 
   if (!q.trim()) {
     return (

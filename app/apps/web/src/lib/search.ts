@@ -1,8 +1,9 @@
 import type { Role, Session, TranscriptSearchHit } from "@codeden/contracts";
-import { onlineManager, useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { onlineManager, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { useConnectionStore } from "@/stores/connection";
 import { useClient } from "./api";
+import { snapshotKey } from "./snapshot-inbox";
 
 /** `value`, once it has stopped changing for `ms`. */
 export function useDebouncedValue<T>(value: T, ms: number): T {
@@ -31,6 +32,7 @@ const isOnline = () => onlineManager.isOnline();
 
 function useSearchRequest(q: string, opts: TranscriptSearchFilters & { limit?: number }) {
   const client = useClient();
+  const queryClient = useQueryClient();
   const online = useSyncExternalStore(subscribeOnline, isOnline, isOnline);
   const disconnected = useConnectionStore((s) => s.disconnected);
   const unauthorized = useConnectionStore((s) => s.auth === "unauthorized");
@@ -39,6 +41,16 @@ function useSearchRequest(q: string, opts: TranscriptSearchFilters & { limit?: n
   const { limit, projectId, role, includeArchived } = opts;
   const request = { q, limit, projectId, role, includeArchived };
   const search = async (signal: AbortSignal, cursor?: string) => {
+    if (!cursor) {
+      void queryClient.refetchQueries(
+        { queryKey: snapshotKey, type: "active" },
+        { cancelRefetch: false },
+      );
+      void queryClient.refetchQueries(
+        { queryKey: ["session-record"], type: "active" },
+        { cancelRefetch: false },
+      );
+    }
     const result = await client.searchTranscripts({ ...request, cursor });
     signal.throwIfAborted();
     return result;
