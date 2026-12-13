@@ -1,6 +1,8 @@
 import { capabilityState } from "@codeden/contracts";
 import {
   type Bot,
+  ChevronDown,
+  ChevronUp,
   ClipboardCheck,
   Compass,
   FolderPlus,
@@ -9,10 +11,13 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
+import { useState } from "react";
 import { RoleChat } from "@/components/orchestration/role-chat";
 import { RequestExample, RequestHeading } from "@/components/request-example";
+import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/design-system";
 import { type MessageKey, useI18n } from "@/lib/i18n";
+import { getStarterCopy } from "@/lib/new-session-starters";
 import { useSnapshotData } from "@/lib/queries";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { getDraft, useComposerStore } from "@/stores/composer";
@@ -37,6 +42,9 @@ export function SuggestionGrid({
   draftKey: string;
   items: { icon: typeof Bot; text: string }[];
 }) {
+  const { lang } = useI18n();
+  const copy = getStarterCopy(lang);
+  const [expanded, setExpanded] = useState(false);
   const hasText = useComposerStore((s) => getDraft(s, draftKey).text.length > 0);
   return (
     <div className="request-grid">
@@ -45,7 +53,7 @@ export function SuggestionGrid({
           key={text}
           icon={icon}
           disabled={hasText}
-          className={index >= 2 && items.length === 3 ? "hidden sm:flex" : undefined}
+          className={!expanded && index >= 2 && items.length === 3 ? "hidden sm:flex" : undefined}
           onClick={() => {
             const store = useComposerStore.getState();
             if (getDraft(store, draftKey).text.length > 0) return;
@@ -56,6 +64,18 @@ export function SuggestionGrid({
           {text}
         </RequestExample>
       ))}
+      {items.length === 3 && (
+        <Button
+          type="button"
+          variant="outline"
+          className="col-span-full min-h-11 sm:hidden"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((value) => !value)}
+        >
+          {expanded ? <ChevronUp aria-hidden /> : <ChevronDown aria-hidden />}
+          {expanded ? copy.showLessCards : copy.showMoreCards(items.length - 2)}
+        </Button>
+      )}
     </div>
   );
 }

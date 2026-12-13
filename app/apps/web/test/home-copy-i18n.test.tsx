@@ -137,9 +137,17 @@ describe("G-29: Home empty-state and capability-aware suggestions", () => {
       capabilities: makeCapabilities("available"),
     });
     renderWithClient(<HomePage />, availableClient, { withRouter: true });
-    expect(
-      await screen.findByRole("button", { name: MESSAGES.en["home.suggestion4Github"] }),
-    ).toBeTruthy();
+    const third = await screen.findByRole("button", {
+      name: MESSAGES.en["home.suggestion4Github"],
+    });
+    const more = screen.getByRole("button", { name: "Show 1 more" });
+    expect(more.getAttribute("aria-expanded")).toBe("false");
+    expect(third.classList.contains("hidden")).toBe(true);
+    fireEvent.click(more);
+    expect(more.getAttribute("aria-expanded")).toBe("true");
+    expect(third.classList.contains("hidden")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Show fewer" }));
+    expect(third.classList.contains("hidden")).toBe(true);
     expect(screen.queryByText(MESSAGES.en["home.suggestion4"])).toBeNull();
   });
 });
