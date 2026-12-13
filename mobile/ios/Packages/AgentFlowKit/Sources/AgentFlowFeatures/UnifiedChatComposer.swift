@@ -5,6 +5,8 @@ import UniformTypeIdentifiers
 #if os(iOS)
 import PhotosUI
 import UIKit
+#elseif os(macOS)
+import AppKit
 #endif
 
 struct ComposerActionFramePreferenceKey: PreferenceKey {
@@ -77,11 +79,12 @@ private struct ComposerTypography: ViewModifier {
         } else {
             #if os(iOS)
             let natural = UIFont.systemFont(ofSize: ComposerLayoutMetrics.inputFontSize).lineHeight
+            #else
+            let font = NSFont.systemFont(ofSize: ComposerLayoutMetrics.inputFontSize)
+            let natural = NSLayoutManager().defaultLineHeight(for: font)
+            #endif
             let leading = max(0, ComposerLayoutMetrics.inputMinHeight - natural)
             field.lineSpacing(leading).padding(.vertical, leading / 2)
-            #else
-            field
-            #endif
         }
     }
 }
