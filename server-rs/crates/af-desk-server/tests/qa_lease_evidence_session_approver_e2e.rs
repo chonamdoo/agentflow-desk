@@ -272,8 +272,8 @@ async fn qa_report_requires_lease_and_binding_evidence_and_first_wins() {
             "afRun": "run-e2e-1",
             "cardKey": "card:e2e-1",
             "commitSha": commit_sha,
-            "suiteId": "e2e-smoke",
-            "suiteVersion": "1.0",
+            "suiteId": "smoke",
+            "suiteVersion": "1",
             "requiredPlatforms": ["android"]
         })),
     )
@@ -330,7 +330,8 @@ async fn qa_report_requires_lease_and_binding_evidence_and_first_wins() {
             "nodeId": "node-e2e-1",
             "sessionId": "sess-e2e-1",
             "platforms": ["android"],
-            "projectIds": [pid]
+            "projectIds": [pid],
+            "simulators": [{ "platform": "android", "udidOrAvd": "registered-device" }]
         })),
     )
     .await;
@@ -471,10 +472,70 @@ async fn qa_report_requires_lease_and_binding_evidence_and_first_wins() {
         Method::POST,
         "/api/qa-node/jobs/req-e2e-lease-1/android/3/started",
         Some(TEST_TOKEN),
-        Some(json!({ "leaseId": lease_3, "nodeId": "node-e2e-1" })),
+        Some(
+            json!({ "leaseId": lease_3, "nodeId": "node-e2e-1", "deviceId": "registered-device" }),
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+
+    let (st, foreign_device_rejected) = http_req_with_token(
+        port,
+        Method::POST,
+        "/api/qa-node/jobs/req-e2e-lease-1/android/3/report",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "leaseId": lease_3,
+            "nodeId": "node-e2e-1",
+            "afRun": "run-e2e-1",
+            "verdict": "PASS",
+            "deviceId": "foreign-device",
+            "builtCommitSha": commit_sha,
+            "checkoutSha": commit_sha,
+            "artifactSha256": artifact_sha,
+            "installedSha256": artifact_sha,
+            "appQaRunId": "dq-req-e2e-lease-1-android-3",
+            "requiredTestIds": ["smoke.launch"],
+            "tests": [{ "id": "smoke.launch", "status": "PASS", "deviceId": "foreign-device" }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{foreign_device_rejected}");
+    assert_eq!(
+        foreign_device_rejected["error"]["code"],
+        "report_target_mismatch"
+    );
+
+    let (st, null_platform_mixed_rejected) = http_req_with_token(
+        port,
+        Method::POST,
+        "/api/qa-node/jobs/req-e2e-lease-1/android/3/report",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "leaseId": lease_3,
+            "nodeId": "node-e2e-1",
+            "afRun": "run-e2e-1",
+            "verdict": "PASS",
+            "deviceId": "registered-device",
+            "devices": [
+                { "id": "registered-device", "platform": "android" },
+                { "id": "foreign-device", "platform": null }
+            ],
+            "builtCommitSha": commit_sha,
+            "checkoutSha": commit_sha,
+            "artifactSha256": artifact_sha,
+            "installedSha256": artifact_sha,
+            "appQaRunId": "dq-req-e2e-lease-1-android-3",
+            "requiredTestIds": ["smoke.launch"],
+            "tests": [{ "id": "smoke.launch", "status": "PASS", "deviceId": "registered-device" }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{null_platform_mixed_rejected}");
+    assert_eq!(
+        null_platform_mixed_rejected["error"]["code"],
+        "report_target_mismatch"
+    );
 
     let (st, valid_pass) = http_req_with_token(
         port,
@@ -484,14 +545,17 @@ async fn qa_report_requires_lease_and_binding_evidence_and_first_wins() {
         Some(json!({
             "leaseId": lease_3,
             "nodeId": "node-e2e-1",
+            "afRun": "run-e2e-1",
             "verdict": "PASS",
+            "deviceId": "registered-device",
+            "devices": [{ "id": "registered-device", "platform": "android" }],
             "builtCommitSha": commit_sha,
             "checkoutSha": commit_sha,
             "artifactSha256": artifact_sha,
             "installedSha256": artifact_sha,
             "appQaRunId": "dq-req-e2e-lease-1-android-3",
-            "requiredTestIds": ["smoke.boot"],
-            "tests": [{ "id": "smoke.boot", "status": "PASS" }]
+            "requiredTestIds": ["smoke.launch"],
+            "tests": [{ "id": "smoke.launch", "status": "PASS", "deviceId": "registered-device" }]
         })),
     )
     .await;
@@ -509,14 +573,16 @@ async fn qa_report_requires_lease_and_binding_evidence_and_first_wins() {
         Some(json!({
             "leaseId": lease_3,
             "nodeId": "node-e2e-1",
+            "afRun": "run-e2e-1",
             "verdict": "FAIL",
+            "deviceId": "registered-device",
             "builtCommitSha": commit_sha,
             "checkoutSha": commit_sha,
             "artifactSha256": artifact_sha,
             "installedSha256": artifact_sha,
             "appQaRunId": "dq-req-e2e-lease-1-android-3",
-            "requiredTestIds": ["smoke.boot"],
-            "tests": [{ "id": "smoke.boot", "status": "FAIL" }]
+            "requiredTestIds": ["smoke.launch"],
+            "tests": [{ "id": "smoke.launch", "status": "FAIL", "deviceId": "registered-device" }]
         })),
     )
     .await;

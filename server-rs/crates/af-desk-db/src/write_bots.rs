@@ -521,7 +521,13 @@ fn validate_opt_memory_ref(val: Option<&str>, field: &str) -> Result<Option<Stri
 
 fn bump_memory_generation_on_conn(tx: &Connection, bot_id: &str, now: i64) -> Result<i64, DbError> {
     tx.execute(
-        "UPDATE bots SET memory_generation = memory_generation + 1, updated_at = ?2 WHERE bot_id = ?1",
+        "UPDATE bots \
+         SET memory_generation = MAX( \
+             memory_generation, \
+             COALESCE((SELECT min_generation FROM bot_memory_generation_floors WHERE bot_id = ?1), 0) \
+         ) + 1, \
+         updated_at = ?2 \
+         WHERE bot_id = ?1",
         params![bot_id, now],
     )?;
     let next_gen: i64 = tx.query_row(
@@ -529,7 +535,64 @@ fn bump_memory_generation_on_conn(tx: &Connection, bot_id: &str, now: i64) -> Re
         [bot_id],
         |r| r.get(0),
     )?;
+    tx.execute(
+        "INSERT INTO bot_memory_generation_floors (bot_id, min_generation, updated_at) \
+         VALUES (?1, ?2, ?3) \
+         ON CONFLICT(bot_id) DO UPDATE SET \
+         min_generation = MAX(bot_memory_generation_floors.min_generation, excluded.min_generation), \
+         updated_at = MAX(bot_memory_generation_floors.updated_at, excluded.updated_at)",
+        params![bot_id, next_gen, now],
+    )?;
     Ok(next_gen)
+}
+
+pub(crate) fn upsert_bot_conversation_with_floor_on_conn(
+    tx: &Connection,
+    conversation_id: &str,
+    bot_id: &str,
+    title: Option<&str>,
+    now: i64,
+    enforce_bot_match: bool,
+) -> Result<usize, DbError> {
+    let existing_floor: Option<i64> = tx
+        .query_row(
+            "SELECT min_resume_epoch FROM bot_conversation_resume_floors \
+             WHERE conversation_id = ?1 LIMIT 1",
+            [conversation_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let initial_epoch = existing_floor.map(|e| e + 1).unwrap_or(0);
+    let sql = if enforce_bot_match {
+        "INSERT INTO bot_conversations (conversation_id, bot_id, title, resume_epoch, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5) \
+         ON CONFLICT(conversation_id) DO UPDATE SET updated_at = excluded.updated_at \
+         WHERE bot_conversations.bot_id = excluded.bot_id"
+    } else {
+        "INSERT INTO bot_conversations (conversation_id, bot_id, title, resume_epoch, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5) \
+         ON CONFLICT(conversation_id) DO UPDATE SET updated_at = excluded.updated_at"
+    };
+    let changed = tx.execute(
+        sql,
+        params![conversation_id, bot_id, title, initial_epoch, now],
+    )?;
+    if changed > 0 {
+        let current_epoch: i64 = tx.query_row(
+            "SELECT resume_epoch FROM bot_conversations WHERE conversation_id = ?1 LIMIT 1",
+            [conversation_id],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO bot_conversation_resume_floors (conversation_id, min_resume_epoch, updated_at) \
+             VALUES (?1, ?2, ?3) \
+             ON CONFLICT(conversation_id) DO UPDATE SET \
+             min_resume_epoch = MAX(bot_conversation_resume_floors.min_resume_epoch, excluded.min_resume_epoch), \
+             updated_at = MAX(bot_conversation_resume_floors.updated_at, excluded.updated_at)",
+            params![conversation_id, current_epoch, now],
+        )?;
+    }
+    Ok(changed)
 }
 
 fn row_to_memory_note_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
@@ -1889,11 +1952,20 @@ pub(crate) fn create_bot_on_tx(
         requested_soul_sha,
         &format!("{bot_id}:{display_name}:{role}"),
     );
+    let existing_mem_floor: Option<i64> = tx
+        .query_row(
+            "SELECT min_generation FROM bot_memory_generation_floors \
+             WHERE bot_id = ?1 LIMIT 1",
+            [&bot_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let initial_mem_gen = existing_mem_floor.map(|g| g + 1).unwrap_or(1);
     tx.execute(
         "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, \
-         autonomy_level, exec_tier, binding_id, policy_epoch, state, parent_bot_id, \
+         autonomy_level, exec_tier, binding_id, policy_epoch, memory_generation, state, parent_bot_id, \
          expires_at, created_at, updated_at, exec_host_id, origin_template_id, avatar_seed) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, 'active', ?10, ?11, ?12, ?12, ?13, ?14, ?15)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, 'active', ?11, ?12, ?13, ?13, ?14, ?15, ?16)",
         params![
             bot_id,
             slug,
@@ -1904,6 +1976,7 @@ pub(crate) fn create_bot_on_tx(
             autonomy_level,
             exec_tier,
             binding_id,
+            initial_mem_gen,
             parent_bot_id,
             expires_at,
             now,
@@ -1911,6 +1984,14 @@ pub(crate) fn create_bot_on_tx(
             input.get("originTemplateId").and_then(Value::as_str),
             avatar_seed
         ],
+    )?;
+    tx.execute(
+        "INSERT INTO bot_memory_generation_floors (bot_id, min_generation, updated_at) \
+         VALUES (?1, ?2, ?3) \
+         ON CONFLICT(bot_id) DO UPDATE SET \
+         min_generation = MAX(bot_memory_generation_floors.min_generation, excluded.min_generation), \
+         updated_at = MAX(bot_memory_generation_floors.updated_at, excluded.updated_at)",
+        params![bot_id, initial_mem_gen, now],
     )?;
     settings.persist(tx, &bot_id, now)?;
     crate::write::set_policy_flag_on_tx(
@@ -3870,12 +3951,13 @@ impl DeskDb {
                     return Ok(dup_payload);
                 }
                 new_turn_admission?;
-                let changed = tx.execute(
-                    "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?4) \
-                     ON CONFLICT(conversation_id) DO UPDATE SET updated_at = excluded.updated_at
-                     WHERE bot_conversations.bot_id = excluded.bot_id",
-                    params![conv_id, bid, body.get("title").and_then(Value::as_str), now],
+                let changed = upsert_bot_conversation_with_floor_on_conn(
+                    tx,
+                    &conv_id,
+                    &bid,
+                    body.get("title").and_then(Value::as_str),
+                    now,
+                    true,
                 )?;
                 if changed == 0 {
                     return Err(DbError::Conflict {
@@ -4091,15 +4173,27 @@ impl DeskDb {
                         message: format!("Conversation {conv_id} not found"),
                     });
                 };
+                let now = now_millis();
                 let next_epoch: i64 = tx.query_row(
                     "UPDATE bot_conversations
                      SET resume_token = NULL,
                          resume_binding_hash = NULL,
-                         resume_epoch = resume_epoch + 1
+                         resume_epoch = MAX(
+                             resume_epoch,
+                             COALESCE((SELECT min_resume_epoch FROM bot_conversation_resume_floors WHERE conversation_id = ?2), 0)
+                         ) + 1
                      WHERE bot_id = ?1 AND conversation_id = ?2
                      RETURNING resume_epoch",
                     params![bid, conv_id],
                     |row| row.get(0),
+                )?;
+                tx.execute(
+                    "INSERT INTO bot_conversation_resume_floors (conversation_id, min_resume_epoch, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(conversation_id) DO UPDATE SET
+                     min_resume_epoch = MAX(bot_conversation_resume_floors.min_resume_epoch, excluded.min_resume_epoch),
+                     updated_at = MAX(bot_conversation_resume_floors.updated_at, excluded.updated_at)",
+                    params![conv_id, next_epoch, now],
                 )?;
                 Ok(BotConversationResumeLease {
                     resume_token: raw_token
@@ -6863,8 +6957,30 @@ impl DeskDb {
                      VALUES (?1, ?2, ?3, ?4) \
                      ON CONFLICT(bot_id, note_id) DO UPDATE SET \
                      rev = MAX(bot_memory_tombstones.rev, excluded.rev), \
-                     forgotten_at = excluded.forgotten_at",
+                     forgotten_at = MAX(bot_memory_tombstones.forgotten_at, excluded.forgotten_at)",
                     params![resolved_bid, nid, next_tombstone_rev, now],
+                )?;
+                tx.execute(
+                    "UPDATE bot_conversations \
+                     SET resume_token = NULL, \
+                         resume_binding_hash = NULL, \
+                         resume_epoch = MAX( \
+                             resume_epoch, \
+                             COALESCE((SELECT min_resume_epoch FROM bot_conversation_resume_floors WHERE conversation_id = bot_conversations.conversation_id), 0) \
+                         ) + 1, \
+                         updated_at = ?2 \
+                     WHERE bot_id = ?1",
+                    params![resolved_bid, now],
+                )?;
+                tx.execute(
+                    "INSERT INTO bot_conversation_resume_floors (conversation_id, min_resume_epoch, updated_at) \
+                     SELECT conversation_id, resume_epoch, ?2 \
+                     FROM bot_conversations \
+                     WHERE bot_id = ?1 \
+                     ON CONFLICT(conversation_id) DO UPDATE SET \
+                     min_resume_epoch = MAX(bot_conversation_resume_floors.min_resume_epoch, excluded.min_resume_epoch), \
+                     updated_at = MAX(bot_conversation_resume_floors.updated_at, excluded.updated_at)",
+                    params![resolved_bid, now],
                 )?;
                 let mem_gen = bump_memory_generation_on_conn(tx, &resolved_bid, now)?;
                 append_event_on_conn(
@@ -7983,11 +8099,13 @@ impl DeskDb {
                 {
                     return Ok(dup_payload);
                 }
-                tx.execute(
-                    "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?4) \
-                     ON CONFLICT(conversation_id) DO UPDATE SET updated_at = excluded.updated_at",
-                    params![conversation_id, bid, title, now],
+                upsert_bot_conversation_with_floor_on_conn(
+                    tx,
+                    conversation_id,
+                    &bid,
+                    title,
+                    now,
+                    false,
                 )?;
                 let next_seq: i64 = tx.query_row(
                     "SELECT COALESCE(MAX(seq), 0) + 1 FROM bot_chat_messages WHERE conversation_id = ?1",

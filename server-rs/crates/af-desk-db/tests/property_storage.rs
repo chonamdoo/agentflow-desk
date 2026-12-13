@@ -56,19 +56,22 @@ fn fresh_db() -> DeskDb {
 #[test]
 fn p06_qa_lease_evidence() {
     let finite = (0..2).flat_map(|late| {
-        (0..3).flat_map(move |lease| (0..9).map(move |evidence| [late, lease, evidence, 0]))
+        (0..3).flat_map(move |lease| (0..12).map(move |evidence| [late, lease, evidence, 0]))
     });
     runner::check(
         "P-06",
         finite,
-        [2, 3, 9, u64::MAX],
+        [2, 3, 12, u64::MAX],
         8,
         |[late, lease, evidence, salt]| {
             let db = fresh_db();
             let sha = format!("a{salt:039x}");
-            db.register_qa_node(
-                &json!({"nodeId":"node", "sessionId":"session", "platforms":["android"]}),
-            )
+            db.register_qa_node(&json!({
+                "nodeId": "node",
+                "sessionId": "session",
+                "platforms": ["android"],
+                "simulators": [{ "platform": "android", "udidOrAvd": "device-a" }]
+            }))
             .unwrap();
             db.create_qa_request(&json!({"requestId":"req","projectId":"project","afRun":"run","commitSha":sha,"requiredPlatforms":["android"]})).unwrap();
             db.approve_qa_request("req", "owner", None).unwrap();
@@ -80,7 +83,7 @@ fn p06_qa_lease_evidence() {
                 Some("req"),
                 Some("android"),
                 Some(1),
-                &json!({"nodeId":"node","leaseId":lid,"leaseTtlMs":60000}),
+                &json!({"nodeId":"node","leaseId":lid,"deviceId":"device-a","leaseTtlMs":60000}),
             )
             .unwrap();
             if late == 1 {
@@ -90,7 +93,7 @@ fn p06_qa_lease_evidence() {
                     (0, 1)
                 );
             }
-            let mut report = json!({"nodeId":"node", "verdict":"PASS"});
+            let mut report = json!({"nodeId":"node", "afRun":"run", "verdict":"PASS"});
             match lease {
                 0 => report["leaseId"] = json!(lid),
                 1 => report["leaseId"] = json!("stale"),
@@ -98,8 +101,17 @@ fn p06_qa_lease_evidence() {
             }
             if evidence != 4 {
                 let digest = "a".repeat(64);
-                let fields = json!({"builtCommitSha":sha, "checkoutSha":sha, "artifactSha256":digest, "installedSha256":digest,
-                "appQaRunId":"dq-req-android-1","requiredTestIds":["case"],"tests":[{"id":"case","status":"PASS"}]});
+                let fields = json!({
+                    "builtCommitSha": sha,
+                    "checkoutSha": sha,
+                    "artifactSha256": digest,
+                    "installedSha256": digest,
+                    "appQaRunId": "dq-req-android-1",
+                    "deviceId": "device-a",
+                    "devices": [{ "id": "device-a", "platform": "android" }],
+                    "requiredTestIds": ["smoke.launch"],
+                    "tests": [{ "id": "smoke.launch", "status": "PASS", "deviceId": "device-a" }]
+                });
                 report
                     .as_object_mut()
                     .unwrap()
@@ -110,8 +122,24 @@ fn p06_qa_lease_evidence() {
                     3 => report["installedSha256"] = Value::Null,
                     5 => report["installedSha256"] = json!("b".repeat(64)),
                     6 => report["appQaRunId"] = json!("other-run"),
-                    7 => report["tests"] = json!([{"id":"case","status":"FAIL"}]),
+                    7 => {
+                        report["tests"] =
+                            json!([{"id":"smoke.launch","status":"FAIL","deviceId":"device-a"}])
+                    }
                     8 => report["tests"] = json!([]),
+                    9 => report["deviceId"] = json!("device-b"),
+                    10 => {
+                        report["devices"] = json!([
+                            { "id": "device-a", "platform": "android" },
+                            { "id": "device-b", "platform": null }
+                        ])
+                    }
+                    11 => {
+                        report["devices"] = json!([
+                            { "id": "device-a", "platform": "android" },
+                            { "platform": "android" }
+                        ])
+                    }
                     _ => {}
                 }
             }
@@ -119,7 +147,7 @@ fn p06_qa_lease_evidence() {
                 db.report_qa_attempt_with_evidence(Some("req"), Some("android"), Some(1), &report);
             let request = db.get_qa_request("req").unwrap();
             let stored = &request["attempts"][0];
-            let valid = lease == 0 && evidence == 0;
+            let valid = late == 0 && lease == 0 && evidence == 0;
             if valid {
                 if !result
                     .is_ok_and(|r| r["verdict"] == "PASS" && r["bindingChain"]["matched"] == true)
@@ -133,7 +161,7 @@ fn p06_qa_lease_evidence() {
                 }
             } else if stored["verdict"] == "PASS"
                 || result.as_ref().is_ok_and(|r| r["verdict"] == "PASS")
-                || (lease != 0
+                || ((lease != 0 || late == 1)
                     && (result.is_ok()
                         || stored["state"] != if late == 1 { "unknown" } else { "running" }))
             {

@@ -98,7 +98,12 @@ import com.agentflow.mobile.core.agui.AgUiEventParser
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.model.ApprovalDecision
+import com.agentflow.mobile.core.model.ApprovalFeedState
+import com.agentflow.mobile.core.model.ApprovalLifecycleState
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
+import com.agentflow.mobile.core.model.ApprovalScreenReadState
+import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
+import com.agentflow.mobile.domain.approval.ApprovalFeedStateStore
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.BotSummary
@@ -132,6 +137,8 @@ import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.HostSessionKey
+import com.agentflow.mobile.core.model.toSessionKey
 import com.agentflow.mobile.domain.repository.BotChatRepository
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
@@ -181,7 +188,9 @@ class HomeViewModel internal constructor(
             val quiet = prefs.isQuietNow(LocalTime.now())
             val allowAlerts = prefs.notificationsEnabled && !quiet
             if (allowAlerts) notifier.update(snapshot.boardCards) else notifier.clear()
-            alertNewApprovals(snapshot.approvals, allowAlerts, devicePrefs, approvalNotifier)
+            if (snapshot.isApprovalFeedAuthoritative) {
+                alertNewApprovals(snapshot.approvals, allowAlerts, devicePrefs, approvalNotifier)
+            }
         },
         onClearAlerts = notifier::clear,
         onSyncPush = { pushRegistrar.sync() },
@@ -331,13 +340,65 @@ class HomeViewModel internal constructor(
 @HiltViewModel
 class InboxViewModel @Inject constructor(
     private val resolveApproval: ResolveApprovalUseCase,
+    private val approvalFeedStore: ApprovalFeedStateStore,
+    private val dispatchLedger: ApprovalDispatchLedger,
+    private val hostRepository: HostConnectionRepository,
+    private val sessionExpiry: SessionExpiry,
 ) : ViewModel() {
 
-    private val mutableState = MutableStateFlow(InboxUiState())
+    private val mutableState = MutableStateFlow(
+        InboxUiState(readState = ApprovalScreenReadState.Loading),
+    )
     val state: StateFlow<InboxUiState> = mutableState.asStateFlow()
 
     private val effectChannel = Channel<InboxUiEffect>(Channel.BUFFERED)
     val effects: Flow<InboxUiEffect> = effectChannel.receiveAsFlow()
+
+    private var lastSessionKey: HostSessionKey? = null
+
+    init {
+        viewModelScope.launch {
+            combine(
+                hostRepository.activeProfile,
+                sessionExpiry.epochs,
+                approvalFeedStore.state,
+            ) { host, epochs, storedEntry ->
+                Triple(host, epochs, storedEntry)
+            }.collect { (host, epochs, storedEntry) ->
+                val currentKey = host?.toSessionKey()
+                val sessionChanged = lastSessionKey != null && currentKey != lastSessionKey
+                lastSessionKey = currentKey
+                val matchedFeed = storedEntry
+                    ?.takeIf { currentKey != null && it.sessionKey == currentKey }
+                    ?.feedState
+                val nextReadState = when {
+                    host == null -> ApprovalScreenReadState.Disconnected
+                    epochs[host.id] == host.pairedAtEpochMs -> ApprovalScreenReadState.AuthExpired
+                    matchedFeed == null -> ApprovalScreenReadState.Loading
+                    matchedFeed is ApprovalFeedState.Error -> ApprovalScreenReadState.Error(
+                        kind = matchedFeed.kind,
+                        message = matchedFeed.message,
+                        httpStatus = matchedFeed.httpStatus,
+                    )
+                    else -> ApprovalScreenReadState.Authoritative
+                }
+                if (sessionChanged) {
+                    dispatchLedger.reset()
+                    dispatch(InboxUiIntent.HostSessionReset(nextReadState))
+                } else {
+                    dispatch(InboxUiIntent.FeedReadStateChanged(nextReadState))
+                }
+            }
+        }
+        viewModelScope.launch {
+            dispatchLedger.state.collect { snapshot ->
+                val terminalIds = snapshot.states
+                    .filterValues { it == ApprovalLifecycleState.TERMINAL_CONFLICT }
+                    .keys
+                dispatch(InboxUiIntent.DispatchMetricsChanged(snapshot.metrics, terminalIds))
+            }
+        }
+    }
 
     fun dispatch(intent: InboxUiIntent) {
         val reduction = InboxReducer.reduce(mutableState.value, intent)

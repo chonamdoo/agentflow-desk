@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use af_desk_db::rusqlite::{OptionalExtension, params};
 use af_desk_db::validation::truncate_utf8_bytes;
+use af_desk_db::work_items::WORK_ITEM_COMPLETION_AUTHORITY;
 use af_desk_db::{
     DbError, DeskDb, ERR_MCP_TERMINAL_STATUS_LOCKED, ERR_MCP_USER_CONFIRMED_FORBIDDEN,
     ERR_MCP_USER_ONLY_STATUS, ERR_WORK_ITEMS_BATCH_EMPTY, SessionRecord, SessionWorkItemRecord,
@@ -489,15 +490,49 @@ fn rendered_lines_total_bytes(lines: &[String]) -> usize {
     OPEN_WORK_ITEMS_HEADER.len() + lines.iter().map(|line| 1 + line.len()).sum::<usize>()
 }
 
+fn sanitize_single_line_meta(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn render_work_item_reinjection_line(item: &SessionWorkItemRecord) -> String {
+    let base = LiveOpenItemRef::WorkItem {
+        id: item.id.clone(),
+        origin_turn_seq: item.origin_turn_seq,
+        status: item.status.clone(),
+        title: item.title.clone(),
+        verbatim_constraint: item.verbatim_constraint.clone(),
+    }
+    .render_line();
+    let mut line = base;
+    if let Some(assignee) = item
+        .assignee
+        .as_deref()
+        .map(sanitize_single_line_meta)
+        .filter(|s| !s.is_empty())
+    {
+        line.push_str(" | assignee=");
+        line.push_str(&assignee);
+    }
+    if !item.depends_on.is_empty() {
+        line.push_str(" | depends_on=");
+        line.push_str(&item.depends_on.join(","));
+    }
+    RedactedText::redact(&line).into_inner()
+}
+
 /// Renders a live, deterministic `[Open Work Items]` block strictly bounded to `<= 1,536` UTF-8 bytes.
 pub fn render_open_work_items_block(items: &[SessionWorkItemRecord]) -> Option<String> {
-    let refs = to_live_work_item_refs(items);
-    if refs.is_empty() {
+    let mut open_items: Vec<&SessionWorkItemRecord> = items
+        .iter()
+        .filter(|item| item.is_open_for_reinjection())
+        .collect();
+    if open_items.is_empty() {
         return None;
     }
-    let rendered_lines: Vec<String> = refs
+    open_items.sort_by_key(|item| open_status_priority_rank(&item.status));
+    let rendered_lines: Vec<String> = open_items
         .iter()
-        .map(|item| RedactedText::redact(&item.render_line()).into_inner())
+        .map(|item| render_work_item_reinjection_line(item))
         .collect();
 
     if rendered_lines_total_bytes(&rendered_lines) <= OPEN_WORK_ITEMS_MAX_BYTES {
@@ -831,6 +866,83 @@ fn parse_nullable_string_field(
     Ok(None)
 }
 
+fn parse_optional_i64_field(
+    body: &Value,
+    keys: &[&str],
+    code: &'static str,
+    field_label: &str,
+) -> Result<Option<i64>, DbError> {
+    for key in keys {
+        if let Some(val) = body.get(*key) {
+            return match val {
+                Value::Null => Ok(None),
+                other => other
+                    .as_i64()
+                    .map(Some)
+                    .ok_or_else(|| DbError::InvalidInput {
+                        code,
+                        message: format!("{field_label} must be an integer"),
+                    }),
+            };
+        }
+    }
+    Ok(None)
+}
+
+fn parse_optional_bool_field(
+    body: &Value,
+    keys: &[&str],
+    code: &'static str,
+    field_label: &str,
+) -> Result<Option<bool>, DbError> {
+    for key in keys {
+        if let Some(val) = body.get(*key) {
+            return match val {
+                Value::Null => Ok(None),
+                Value::Bool(b) => Ok(Some(*b)),
+                _ => Err(DbError::InvalidInput {
+                    code,
+                    message: format!("{field_label} must be a boolean"),
+                }),
+            };
+        }
+    }
+    Ok(None)
+}
+
+fn parse_optional_string_array_field(
+    body: &Value,
+    keys: &[&str],
+    code: &'static str,
+    field_label: &str,
+) -> Result<Option<Vec<String>>, DbError> {
+    for key in keys {
+        if let Some(val) = body.get(*key) {
+            return match val {
+                Value::Null => Ok(None),
+                Value::Array(arr) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for entry in arr {
+                        let Some(s) = entry.as_str() else {
+                            return Err(DbError::InvalidInput {
+                                code,
+                                message: format!("{field_label} entries must be strings"),
+                            });
+                        };
+                        out.push(s.to_string());
+                    }
+                    Ok(Some(out))
+                }
+                _ => Err(DbError::InvalidInput {
+                    code,
+                    message: format!("{field_label} must be an array of strings"),
+                }),
+            };
+        }
+    }
+    Ok(None)
+}
+
 /// Parsed single-item or atomic batch work-item upsert payload.
 #[derive(Debug, Clone)]
 pub enum UpsertWorkItemsPayload {
@@ -838,7 +950,7 @@ pub enum UpsertWorkItemsPayload {
     Batch(Vec<UpsertSessionWorkItemInput>),
 }
 
-const BATCH_CONFLICTING_SINGLE_ITEM_KEYS: [&str; 13] = [
+const BATCH_CONFLICTING_SINGLE_ITEM_KEYS: [&str; 18] = [
     "title",
     "id",
     "itemId",
@@ -846,13 +958,27 @@ const BATCH_CONFLICTING_SINGLE_ITEM_KEYS: [&str; 13] = [
     "projectId",
     "project_id",
     "status",
+    "assignee",
+    "dependsOn",
+    "depends_on",
     "verbatimConstraint",
     "verbatim_constraint",
     "originTurnSeq",
     "origin_turn_seq",
     "evidenceRef",
     "evidence_ref",
+    "expectedRevision",
+    "expected_revision",
 ];
+
+fn parse_batch_idempotency_key(body: &Value) -> Result<Option<String>, DbError> {
+    parse_optional_string_field(
+        body,
+        &["idempotencyKey", "idempotency_key"],
+        "invalid_idempotency_key",
+        "idempotencyKey",
+    )
+}
 
 /// Parses either a single work-item object or `{ items: [...] }` batch payload with strict type validation.
 pub fn parse_upsert_work_items_payload(body: &Value) -> Result<UpsertWorkItemsPayload, DbError> {
@@ -877,7 +1003,18 @@ pub fn parse_upsert_work_items_payload(body: &Value) -> Result<UpsertWorkItemsPa
                 });
             }
             let mut inputs = Vec::with_capacity(arr.len());
-            for entry in arr {
+            for (idx, entry) in arr.iter().enumerate() {
+                if let Some(obj) = entry.as_object()
+                    && (obj.get("idempotencyKey").is_some_and(|v| !v.is_null())
+                        || obj.get("idempotency_key").is_some_and(|v| !v.is_null()))
+                {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_work_items_batch",
+                        message: format!(
+                            "items[{idx}] cannot declare per-item idempotencyKey; specify top-level idempotencyKey for batch requests"
+                        ),
+                    });
+                }
                 inputs.push(parse_upsert_work_item_input(entry)?);
             }
             Ok(UpsertWorkItemsPayload::Batch(inputs))
@@ -897,16 +1034,18 @@ pub fn parse_upsert_work_item_input(body: &Value) -> Result<UpsertSessionWorkIte
     require_json_object(body)?;
     let title = parse_optional_string_field(body, &["title"], "invalid_work_item_title", "title")?
         .unwrap_or_default();
-    let origin_turn_seq = match body
-        .get("originTurnSeq")
-        .or_else(|| body.get("origin_turn_seq"))
-    {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_i64().ok_or_else(|| DbError::InvalidInput {
-            code: "invalid_origin_turn_seq",
-            message: "originTurnSeq must be an integer".to_string(),
-        })?),
-    };
+    let origin_turn_seq = parse_optional_i64_field(
+        body,
+        &["originTurnSeq", "origin_turn_seq"],
+        "invalid_origin_turn_seq",
+        "originTurnSeq",
+    )?;
+    let expected_revision = parse_optional_i64_field(
+        body,
+        &["expectedRevision", "expected_revision"],
+        "invalid_expected_revision",
+        "expectedRevision",
+    )?;
     Ok(UpsertSessionWorkItemInput {
         id: parse_optional_string_field(
             body,
@@ -922,6 +1061,18 @@ pub fn parse_upsert_work_item_input(body: &Value) -> Result<UpsertSessionWorkIte
         )?,
         origin_turn_seq,
         title,
+        assignee: parse_nullable_string_field(
+            body,
+            &["assignee"],
+            "invalid_work_item_assignee",
+            "assignee",
+        )?,
+        depends_on: parse_optional_string_array_field(
+            body,
+            &["dependsOn", "depends_on"],
+            "invalid_work_item_dependency",
+            "dependsOn",
+        )?,
         verbatim_constraint: parse_optional_string_field(
             body,
             &["verbatimConstraint", "verbatim_constraint"],
@@ -939,6 +1090,13 @@ pub fn parse_upsert_work_item_input(body: &Value) -> Result<UpsertSessionWorkIte
             &["evidenceRef", "evidence_ref"],
             "invalid_work_item_evidence",
             "evidenceRef",
+        )?,
+        expected_revision,
+        idempotency_key: parse_optional_string_field(
+            body,
+            &["idempotencyKey", "idempotency_key"],
+            "invalid_idempotency_key",
+            "idempotencyKey",
         )?,
         actor: WorkItemActor::UserHost,
     })
@@ -963,17 +1121,47 @@ pub fn parse_transition_work_item_input(
             "evidenceRef",
         )?,
         title: parse_optional_string_field(body, &["title"], "invalid_work_item_title", "title")?,
+        assignee: parse_nullable_string_field(
+            body,
+            &["assignee"],
+            "invalid_work_item_assignee",
+            "assignee",
+        )?,
+        depends_on: parse_optional_string_array_field(
+            body,
+            &["dependsOn", "depends_on"],
+            "invalid_work_item_dependency",
+            "dependsOn",
+        )?,
         verbatim_constraint: parse_nullable_string_field(
             body,
             &["verbatimConstraint", "verbatim_constraint"],
             "invalid_work_item_constraint",
             "verbatimConstraint",
         )?,
+        expected_revision: parse_optional_i64_field(
+            body,
+            &["expectedRevision", "expected_revision"],
+            "invalid_expected_revision",
+            "expectedRevision",
+        )?,
+        idempotency_key: parse_optional_string_field(
+            body,
+            &["idempotencyKey", "idempotency_key"],
+            "invalid_idempotency_key",
+            "idempotencyKey",
+        )?,
+        allow_reopen: parse_optional_bool_field(
+            body,
+            &["allowReopen", "allow_reopen"],
+            "invalid_allow_reopen",
+            "allowReopen",
+        )?,
         actor: WorkItemActor::UserHost,
     })
 }
 
-/// Handles `GET/POST /api/sessions/:id/work-items` and `PATCH /api/sessions/:id/work-items/:item_id`.
+/// Handles `GET/POST /api/sessions/:id/work-items`, `GET /api/sessions/:id/work-items/history`, `GET /api/sessions/:id/work-items/:item_id/history`, and `PATCH /api/sessions/:id/work-items/:item_id`.
 pub async fn handle_session_work_items_route(
     method: &Method,
     sid: String,
@@ -988,7 +1176,12 @@ pub async fn handle_session_work_items_route(
             return Some(match res {
                 Ok(items) => json_response_opts(
                     StatusCode::OK,
-                    &json!({ "sessionId": sid, "workItems": items }),
+                    &json!({
+                        "sessionId": sid,
+                        "workItems": items,
+                        "completionAuthority": WORK_ITEM_COMPLETION_AUTHORITY,
+                        "isRunDoneTruth": false,
+                    }),
                     ctx.csp_host,
                     ctx.skip_csp,
                 ),
@@ -999,6 +1192,10 @@ pub async fn handle_session_work_items_route(
             let body = match ctx.parse_json() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
+            };
+            let batch_idempotency_key = match parse_batch_idempotency_key(&body) {
+                Ok(k) => k,
+                Err(err) => return Some(db_error_response(err, &b1)),
             };
             let payload = match parse_upsert_work_items_payload(&body) {
                 Ok(parsed) => parsed,
@@ -1013,12 +1210,14 @@ pub async fn handle_session_work_items_route(
                         Ok((outcome, work_items))
                     })
                     .await;
-                    if res.is_ok() {
+                    if let Ok((ref outcome, _)) = res
+                        && !outcome.deduplicated
+                    {
                         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     }
                     return Some(match res {
                         Ok((outcome, work_items)) => {
-                            let status = if outcome.created {
+                            let status = if outcome.created && !outcome.deduplicated {
                                 StatusCode::CREATED
                             } else {
                                 StatusCode::OK
@@ -1030,6 +1229,9 @@ pub async fn handle_session_work_items_route(
                                     "workItem": outcome.item,
                                     "workItems": work_items,
                                     "seq": outcome.seq,
+                                    "deduplicated": outcome.deduplicated,
+                                    "completionAuthority": WORK_ITEM_COMPLETION_AUTHORITY,
+                                    "isRunDoneTruth": false,
                                 }),
                                 ctx.csp_host,
                                 ctx.skip_csp,
@@ -1041,22 +1243,29 @@ pub async fn handle_session_work_items_route(
                 UpsertWorkItemsPayload::Batch(inputs) => {
                     let sid_write = sid.clone();
                     let res = run_db(ctx.db, move |db| {
-                        let outcomes = db.upsert_session_work_items_batch(&sid_write, inputs)?;
+                        let batch = db.upsert_session_work_items_batch_with_idempotency(
+                            &sid_write,
+                            inputs,
+                            batch_idempotency_key.as_deref(),
+                        )?;
                         let work_items = db.list_session_work_items(&sid_write)?;
-                        Ok((outcomes, work_items))
+                        Ok((batch, work_items))
                     })
                     .await;
-                    if res.is_ok() {
+                    if let Ok((ref batch, _)) = res
+                        && !batch.deduplicated
+                    {
                         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     }
                     return Some(match res {
-                        Ok((outcomes, work_items)) => {
+                        Ok((batch, work_items)) => {
+                            let outcomes = batch.outcomes;
                             let created_count = outcomes.iter().filter(|o| o.created).count();
                             let updated_count = outcomes.len().saturating_sub(created_count);
                             let last_seq = outcomes.last().map(|o| o.seq).unwrap_or(0);
                             let items: Vec<&SessionWorkItemRecord> =
                                 outcomes.iter().map(|o| &o.item).collect();
-                            let status = if created_count > 0 {
+                            let status = if created_count > 0 && !batch.deduplicated {
                                 StatusCode::CREATED
                             } else {
                                 StatusCode::OK
@@ -1070,6 +1279,9 @@ pub async fn handle_session_work_items_route(
                                     "items": items,
                                     "workItems": work_items,
                                     "seq": last_seq,
+                                    "deduplicated": batch.deduplicated,
+                                    "completionAuthority": WORK_ITEM_COMPLETION_AUTHORITY,
+                                    "isRunDoneTruth": false,
                                 }),
                                 ctx.csp_host,
                                 ctx.skip_csp,
@@ -1083,9 +1295,64 @@ pub async fn handle_session_work_items_route(
         return None;
     }
 
-    if let Some(item_id) = action.strip_prefix("work-items/")
-        && !item_id.is_empty()
-        && !item_id.contains('/')
+    if action == "work-items/history" && *method == Method::GET {
+        let sid_read = sid.clone();
+        let res = run_db(ctx.db, move |db| {
+            db.list_session_work_item_history(&sid_read, None)
+        })
+        .await;
+        return Some(match res {
+            Ok(history) => json_response_opts(
+                StatusCode::OK,
+                &json!({
+                    "sessionId": sid,
+                    "history": history,
+                    "completionAuthority": WORK_ITEM_COMPLETION_AUTHORITY,
+                    "isRunDoneTruth": false,
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if let Some(rest) = action.strip_prefix("work-items/")
+        && let Some(raw_item_id) = rest.strip_suffix("/history")
+        && !raw_item_id.is_empty()
+        && !raw_item_id.contains('/')
+        && *method == Method::GET
+    {
+        let decoded_item_id = crate::auth::try_decode_uri_component(raw_item_id);
+        let sid_read = sid.clone();
+        let iid = decoded_item_id.clone();
+        let res = run_db(ctx.db, move |db| {
+            let item = db.get_session_work_item(&sid_read, &iid)?;
+            let history = db.list_session_work_item_history(&sid_read, Some(&iid))?;
+            Ok((item, history))
+        })
+        .await;
+        return Some(match res {
+            Ok((item, history)) => json_response_opts(
+                StatusCode::OK,
+                &json!({
+                    "sessionId": sid,
+                    "workItemId": decoded_item_id,
+                    "workItem": item,
+                    "history": history,
+                    "completionAuthority": WORK_ITEM_COMPLETION_AUTHORITY,
+                    "isRunDoneTruth": false,
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Err(err) => db_error_response(err, &b1),
+        });
+    }
+
+    if let Some(raw_item_id) = action.strip_prefix("work-items/")
+        && !raw_item_id.is_empty()
+        && !raw_item_id.contains('/')
         && *method == Method::PATCH
     {
         let body = match ctx.parse_json() {
@@ -1097,24 +1364,29 @@ pub async fn handle_session_work_items_route(
             Err(err) => return Some(db_error_response(err, &b1)),
         };
         let sid_write = sid.clone();
-        let iid = item_id.to_string();
+        let iid = crate::auth::try_decode_uri_component(raw_item_id);
         let res = run_db(ctx.db, move |db| {
-            let (item, seq) = db.transition_session_work_item(&sid_write, &iid, input)?;
+            let outcome = db.transition_session_work_item_with_outcome(&sid_write, &iid, input)?;
             let work_items = db.list_session_work_items(&sid_write)?;
-            Ok((item, seq, work_items))
+            Ok((outcome, work_items))
         })
         .await;
-        if res.is_ok() {
+        if let Ok((ref outcome, _)) = res
+            && !outcome.deduplicated
+        {
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
         }
         return Some(match res {
-            Ok((item, seq, work_items)) => json_response_opts(
+            Ok((outcome, work_items)) => json_response_opts(
                 StatusCode::OK,
                 &json!({
                     "sessionId": sid,
-                    "workItem": item,
+                    "workItem": outcome.item,
                     "workItems": work_items,
-                    "seq": seq,
+                    "seq": outcome.seq,
+                    "deduplicated": outcome.deduplicated,
+                    "completionAuthority": WORK_ITEM_COMPLETION_AUTHORITY,
+                    "isRunDoneTruth": false,
                 }),
                 ctx.csp_host,
                 ctx.skip_csp,
@@ -1140,6 +1412,11 @@ fn work_item_record_output_schema(nullable: bool) -> Value {
             "projectId": { "type": ["string", "null"] },
             "originTurnSeq": { "type": "integer", "minimum": 0 },
             "title": { "type": "string" },
+            "assignee": { "type": ["string", "null"] },
+            "dependsOn": {
+                "type": "array",
+                "items": { "type": "string" }
+            },
             "verbatimConstraint": { "type": ["string", "null"] },
             "status": {
                 "type": "string",
@@ -1152,6 +1429,7 @@ fn work_item_record_output_schema(nullable: bool) -> Value {
                 ]
             },
             "evidenceRef": { "type": ["string", "null"] },
+            "revision": { "type": "integer", "minimum": 1 },
             "createdAt": { "type": "string" },
             "updatedAt": { "type": "string" }
         },
@@ -1161,9 +1439,12 @@ fn work_item_record_output_schema(nullable: bool) -> Value {
             "projectId",
             "originTurnSeq",
             "title",
+            "assignee",
+            "dependsOn",
             "verbatimConstraint",
             "status",
             "evidenceRef",
+            "revision",
             "createdAt",
             "updatedAt"
         ],
@@ -1183,11 +1464,17 @@ pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
             "id": { "type": "string" },
             "originTurnSeq": { "type": "integer", "minimum": 0 },
             "title": { "type": "string" },
+            "assignee": { "type": "string" },
+            "dependsOn": {
+                "type": "array",
+                "items": { "type": "string" }
+            },
             "verbatimConstraint": { "type": "string" },
             "status": {
                 "type": "string",
                 "enum": ["open", "in_progress", "blocked"]
-            }
+            },
+            "expectedRevision": { "type": "integer", "minimum": 0 }
         },
         "required": ["title"],
         "additionalProperties": false
@@ -1233,11 +1520,18 @@ pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
                     "id": { "type": "string" },
                     "originTurnSeq": { "type": "integer", "minimum": 0 },
                     "title": { "type": "string" },
+                    "assignee": { "type": "string" },
+                    "dependsOn": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
                     "verbatimConstraint": { "type": "string" },
                     "status": {
                         "type": "string",
                         "enum": ["open", "in_progress", "blocked"]
                     },
+                    "expectedRevision": { "type": "integer", "minimum": 0 },
+                    "idempotencyKey": { "type": "string" },
                     "items": {
                         "type": "array",
                         "minItems": 1,
@@ -1263,7 +1557,8 @@ pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
                         "type": "array",
                         "items": record_schema
                     },
-                    "seq": { "type": "integer", "minimum": 0 }
+                    "seq": { "type": "integer", "minimum": 0 },
+                    "deduplicated": { "type": "boolean" }
                 },
                 "required": [
                     "sessionId",
@@ -1273,7 +1568,8 @@ pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
                     "updatedCount",
                     "items",
                     "workItems",
-                    "seq"
+                    "seq",
+                    "deduplicated"
                 ],
                 "additionalProperties": false
             }
@@ -1291,7 +1587,14 @@ pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
                         "type": "string",
                         "enum": ["open", "in_progress", "blocked"]
                     },
-                    "title": { "type": "string" }
+                    "title": { "type": "string" },
+                    "assignee": { "type": "string" },
+                    "dependsOn": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "expectedRevision": { "type": "integer", "minimum": 1 },
+                    "idempotencyKey": { "type": "string" }
                 },
                 "required": ["itemId", "status"],
                 "additionalProperties": false
@@ -1305,9 +1608,10 @@ pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
                         "type": "array",
                         "items": record_schema
                     },
-                    "seq": { "type": "integer", "minimum": 0 }
+                    "seq": { "type": "integer", "minimum": 0 },
+                    "deduplicated": { "type": "boolean" }
                 },
-                "required": ["sessionId", "workItem", "workItems", "seq"],
+                "required": ["sessionId", "workItem", "workItems", "seq", "deduplicated"],
                 "additionalProperties": false
             }
         }),
@@ -1385,23 +1689,39 @@ fn resolve_and_authorize_mcp_session_id(
 }
 
 const MCP_LIST_ALLOWED_KEYS: [&str; 1] = ["sessionId"];
-const MCP_UPSERT_ALLOWED_KEYS: [&str; 7] = [
+const MCP_UPSERT_ALLOWED_KEYS: [&str; 11] = [
     "sessionId",
     "id",
     "originTurnSeq",
     "title",
+    "assignee",
+    "dependsOn",
     "verbatimConstraint",
     "status",
+    "expectedRevision",
+    "idempotencyKey",
     "items",
 ];
-const MCP_UPSERT_BATCH_ITEM_ALLOWED_KEYS: [&str; 5] = [
+const MCP_UPSERT_BATCH_ITEM_ALLOWED_KEYS: [&str; 8] = [
     "id",
     "originTurnSeq",
     "title",
+    "assignee",
+    "dependsOn",
     "verbatimConstraint",
     "status",
+    "expectedRevision",
 ];
-const MCP_TRANSITION_ALLOWED_KEYS: [&str; 4] = ["sessionId", "itemId", "status", "title"];
+const MCP_TRANSITION_ALLOWED_KEYS: [&str; 8] = [
+    "sessionId",
+    "itemId",
+    "status",
+    "title",
+    "assignee",
+    "dependsOn",
+    "expectedRevision",
+    "idempotencyKey",
+];
 
 fn reject_unknown_mcp_work_item_keys(tool: &str, args: &Value) -> Result<bool, DbError> {
     let Some(obj) = args.as_object() else {
@@ -1439,12 +1759,17 @@ fn reject_unknown_mcp_work_item_keys(tool: &str, args: &Value) -> Result<bool, D
                 continue;
             };
             for key in item_obj.keys() {
-                if !MCP_UPSERT_BATCH_ITEM_ALLOWED_KEYS.contains(&key.as_str()) {
-                    return Err(DbError::InvalidInput {
-                        code: "unknown_mcp_argument",
-                        message: format!("Unknown argument 'items[{idx}].{key}' for tool '{tool}'"),
-                    });
+                if MCP_UPSERT_BATCH_ITEM_ALLOWED_KEYS.contains(&key.as_str()) {
+                    continue;
                 }
+                if key == "evidenceRef" {
+                    has_undeclared_evidence_ref = true;
+                    continue;
+                }
+                return Err(DbError::InvalidInput {
+                    code: "unknown_mcp_argument",
+                    message: format!("Unknown argument 'items[{idx}].{key}' for tool '{tool}'"),
+                });
             }
         }
     }
@@ -1458,13 +1783,32 @@ async fn reject_undeclared_evidence_ref_preserving_policy(
     args: &Value,
     db: &Arc<DeskDb>,
 ) -> DbError {
+    let mut candidate_objects: Vec<&Value> = vec![args];
+    if let Some(items) = args.get("items").and_then(Value::as_array) {
+        for item in items {
+            candidate_objects.push(item);
+        }
+    }
+    let mut target_ids: Vec<String> = Vec::new();
     if let Some(item_id) = target_item_id {
+        target_ids.push(item_id.to_string());
+    }
+    for obj in &candidate_objects {
+        if let Some(id) = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            target_ids.push(id.to_string());
+        }
+    }
+    if !target_ids.is_empty() {
         let sid_q = sid.to_string();
-        let item_id_q = item_id.to_string();
         if let Ok(items) = run_db(db, move |d| d.list_session_work_items(&sid_q)).await
             && items
                 .iter()
-                .any(|item| item.id == item_id_q && item.is_terminal())
+                .any(|item| target_ids.contains(&item.id) && item.is_terminal())
         {
             return DbError::Forbidden {
                 code: ERR_MCP_TERMINAL_STATUS_LOCKED,
@@ -1472,25 +1816,25 @@ async fn reject_undeclared_evidence_ref_preserving_policy(
             };
         }
     }
-    if args
-        .get("evidenceRef")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .is_some_and(|ev| ev.eq_ignore_ascii_case(WORK_ITEM_USER_CONFIRMED_EVIDENCE))
-    {
+    if candidate_objects.iter().any(|obj| {
+        obj.get("evidenceRef")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|ev| ev.eq_ignore_ascii_case(WORK_ITEM_USER_CONFIRMED_EVIDENCE))
+    }) {
         return DbError::Forbidden {
             code: ERR_MCP_USER_CONFIRMED_FORBIDDEN,
             message: "Agent MCP calls cannot spoof user_confirmed completion evidence".to_string(),
         };
     }
-    if args
-        .get("status")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .is_some_and(|st| {
-            st == WORK_ITEM_STATUS_VERIFIED_DONE || st == WORK_ITEM_STATUS_DROPPED_BY_USER
-        })
-    {
+    if candidate_objects.iter().any(|obj| {
+        obj.get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|st| {
+                st == WORK_ITEM_STATUS_VERIFIED_DONE || st == WORK_ITEM_STATUS_DROPPED_BY_USER
+            })
+    }) {
         return DbError::Forbidden {
             code: ERR_MCP_USER_ONLY_STATUS,
             message: "Agent MCP calls may only set open, in_progress, or blocked status"
@@ -1547,6 +1891,10 @@ pub async fn execute_mcp_work_items_tool(
                 )
                 .await));
             }
+            let batch_idempotency_key = match parse_batch_idempotency_key(args) {
+                Ok(k) => k,
+                Err(err) => return Some(Err(err)),
+            };
             let payload = match parse_upsert_work_items_payload(args) {
                 Ok(parsed) => parsed,
                 Err(err) => return Some(Err(err)),
@@ -1562,6 +1910,7 @@ pub async fn execute_mcp_work_items_tool(
                     })
                     .await;
                     Some(res.map(|(outcome, work_items)| {
+                        let did_mutate = !outcome.deduplicated;
                         (
                             json!({
                                 "sessionId": sid,
@@ -1572,8 +1921,9 @@ pub async fn execute_mcp_work_items_tool(
                                 "items": Value::Null,
                                 "workItems": work_items,
                                 "seq": outcome.seq,
+                                "deduplicated": outcome.deduplicated,
                             }),
-                            true,
+                            did_mutate,
                         )
                     }))
                 }
@@ -1583,12 +1933,18 @@ pub async fn execute_mcp_work_items_tool(
                     }
                     let sid_w = sid.clone();
                     let res = run_db(db, move |d| {
-                        let outcomes = d.upsert_session_work_items_batch(&sid_w, inputs)?;
+                        let batch = d.upsert_session_work_items_batch_with_idempotency(
+                            &sid_w,
+                            inputs,
+                            batch_idempotency_key.as_deref(),
+                        )?;
                         let work_items = d.list_session_work_items(&sid_w)?;
-                        Ok((outcomes, work_items))
+                        Ok((batch, work_items))
                     })
                     .await;
-                    Some(res.map(|(outcomes, work_items)| {
+                    Some(res.map(|(batch, work_items)| {
+                        let did_mutate = !batch.deduplicated;
+                        let outcomes = batch.outcomes;
                         let created_count = outcomes.iter().filter(|o| o.created).count();
                         let updated_count = outcomes.len().saturating_sub(created_count);
                         let last_seq = outcomes.last().map(|o| o.seq).unwrap_or(0);
@@ -1604,8 +1960,9 @@ pub async fn execute_mcp_work_items_tool(
                                 "items": items,
                                 "workItems": work_items,
                                 "seq": last_seq,
+                                "deduplicated": batch.deduplicated,
                             }),
-                            true,
+                            did_mutate,
                         )
                     }))
                 }
@@ -1637,20 +1994,23 @@ pub async fn execute_mcp_work_items_tool(
             input.actor = WorkItemActor::AgentMcp;
             let sid_w = sid.clone();
             let res = run_db(db, move |d| {
-                let (item, seq) = d.transition_session_work_item(&sid_w, &item_id, input)?;
+                let outcome =
+                    d.transition_session_work_item_with_outcome(&sid_w, &item_id, input)?;
                 let work_items = d.list_session_work_items(&sid_w)?;
-                Ok((item, seq, work_items))
+                Ok((outcome, work_items))
             })
             .await;
-            Some(res.map(|(item, seq, work_items)| {
+            Some(res.map(|(outcome, work_items)| {
+                let did_mutate = !outcome.deduplicated;
                 (
                     json!({
                         "sessionId": sid,
-                        "workItem": item,
+                        "workItem": outcome.item,
                         "workItems": work_items,
-                        "seq": seq,
+                        "seq": outcome.seq,
+                        "deduplicated": outcome.deduplicated,
                     }),
-                    true,
+                    did_mutate,
                 )
             }))
         }
@@ -1688,9 +2048,12 @@ mod tests {
             project_id: None,
             origin_turn_seq: seq,
             title: title.to_string(),
+            assignee: None,
+            depends_on: Vec::new(),
             verbatim_constraint: constraint.map(ToString::to_string),
             status: status.to_string(),
             evidence_ref: None,
+            revision: 1,
             created_at: "2026-12-04T00:00:00Z".to_string(),
             updated_at: "2026-12-04T00:00:00Z".to_string(),
         }
@@ -2428,5 +2791,148 @@ mod tests {
         assert!(matching_dir.is_dir());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_open_work_items_block_preserves_assignee_and_dependencies_under_byte_cap() {
+        let mut active = sample_item(
+            "wi-dep",
+            2,
+            "in_progress",
+            "Implement recovery",
+            Some("No side effects on retry"),
+        );
+        active.assignee = Some("rust-worker".to_string());
+        active.depends_on = vec!["wi-schema".to_string()];
+
+        let mut done = sample_item("wi-schema", 1, "verified_done", "Schema done", None);
+        done.assignee = Some("db-worker".to_string());
+        done.evidence_ref = Some("cargo test PASS".to_string());
+
+        let block = render_open_work_items_block(&[done, active]).expect("rendered block");
+        assert!(block.len() <= OPEN_WORK_ITEMS_MAX_BYTES);
+        assert!(block.contains("wi-dep"));
+        assert!(block.contains("assignee=rust-worker"));
+        assert!(block.contains("depends_on=wi-schema"));
+        assert!(!block.contains("Schema done"));
+        assert!(!block.contains("db-worker"));
+    }
+
+    #[test]
+    fn strict_json_parsing_validates_c52_fields_and_batch_conflicts() {
+        for bad_upsert in [
+            json!({ "title": "Valid", "assignee": 42 }),
+            json!({ "title": "Valid", "dependsOn": "wi-1" }),
+            json!({ "title": "Valid", "dependsOn": ["wi-1", 2] }),
+            json!({ "title": "Valid", "expectedRevision": "1" }),
+            json!({ "title": "Valid", "idempotencyKey": true }),
+        ] {
+            let err = parse_upsert_work_item_input(&bad_upsert)
+                .expect_err("invalid c52 upsert field must fail fast");
+            assert!(matches!(err, DbError::InvalidInput { .. }));
+        }
+
+        for bad_transition in [
+            json!({ "assignee": false }),
+            json!({ "dependsOn": { "id": "wi-1" } }),
+            json!({ "expectedRevision": "2" }),
+            json!({ "idempotencyKey": 99 }),
+            json!({ "allowReopen": "false" }),
+        ] {
+            let err = parse_transition_work_item_input(&bad_transition)
+                .expect_err("invalid c52 transition field must fail fast");
+            assert!(matches!(err, DbError::InvalidInput { .. }));
+        }
+
+        for conflict_payload in [
+            json!({ "items": [{ "title": "A" }], "assignee": "alice" }),
+            json!({ "items": [{ "title": "A" }], "dependsOn": ["wi-0"] }),
+            json!({ "items": [{ "title": "A" }], "expectedRevision": 1 }),
+            json!({ "items": [{ "title": "A", "idempotencyKey": "item-key-1" }] }),
+            json!({ "items": [{ "title": "A", "idempotency_key": "item-key-2" }] }),
+        ] {
+            let err = super::parse_upsert_work_items_payload(&conflict_payload).expect_err(
+                "mixed batch + c52 top-level or per-item idempotencyKey must fail fast",
+            );
+            assert!(matches!(
+                err,
+                DbError::InvalidInput {
+                    code: "invalid_work_items_batch",
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_batch_evidence_ref_preserves_agent_policy_error_codes() {
+        use std::sync::Arc;
+
+        use af_desk_db::{UpsertSessionWorkItemInput, WORK_ITEM_STATUS_VERIFIED_DONE};
+
+        use crate::features::realtime::mcp_endpoint::McpCaller;
+
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db"));
+        let (sess, _) = db
+            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .expect("create session");
+        db.upsert_session_work_item(
+            &sess.id,
+            UpsertSessionWorkItemInput {
+                id: Some("wi-closed".to_string()),
+                title: "Already closed".to_string(),
+                status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
+                evidence_ref: Some("cargo test PASS".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("seed closed item");
+
+        let caller = McpCaller::ScopedToken {
+            role: super::MCP_ROLE_SESSION_WORK_ITEMS.to_string(),
+            session_id: sess.id.clone(),
+        };
+
+        let spoof_batch_err = super::execute_mcp_work_items_tool(
+            super::MCP_TOOL_WORK_ITEMS_UPSERT,
+            &json!({
+                "items": [{
+                    "id": "wi-open-spoof",
+                    "title": "Spoof in batch",
+                    "status": "verified_done",
+                    "evidenceRef": "user_confirmed"
+                }]
+            }),
+            &caller,
+            &db,
+        )
+        .await
+        .expect("tool matched")
+        .expect_err("spoof in batch must fail");
+        assert!(matches!(
+            spoof_batch_err,
+            DbError::Forbidden { code, .. } if code == af_desk_db::ERR_MCP_USER_CONFIRMED_FORBIDDEN
+        ));
+
+        let locked_batch_err = super::execute_mcp_work_items_tool(
+            super::MCP_TOOL_WORK_ITEMS_UPSERT,
+            &json!({
+                "items": [{
+                    "id": "wi-closed",
+                    "title": "Overwrite closed in batch",
+                    "status": "open",
+                    "evidenceRef": "tampered"
+                }]
+            }),
+            &caller,
+            &db,
+        )
+        .await
+        .expect("tool matched")
+        .expect_err("terminal overwrite in batch must fail");
+        assert!(matches!(
+            locked_batch_err,
+            DbError::Forbidden { code, .. } if code == af_desk_db::ERR_MCP_TERMINAL_STATUS_LOCKED
+        ));
     }
 }

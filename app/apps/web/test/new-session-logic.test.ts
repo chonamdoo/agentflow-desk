@@ -238,6 +238,7 @@ describe("buildStartRequest", () => {
   it("sends what the old dialog sent for the defaults", () => {
     expect(buildStartRequest("p1", input, resolveDraftChoice(choice(), defaults()), "")).toEqual({
       projectId: "p1",
+      role: "agent",
       input,
       autonomy: "auto",
       provider: "planner",
@@ -250,6 +251,7 @@ describe("buildStartRequest", () => {
     const resolved = resolveDraftChoice(choice({ planMode: true, effort: "low" }), defaults());
     expect(buildStartRequest("p1", input, resolved, "  issue:151 ")).toEqual({
       projectId: "p1",
+      role: "agent",
       input,
       autonomy: "auto",
       planMode: true,

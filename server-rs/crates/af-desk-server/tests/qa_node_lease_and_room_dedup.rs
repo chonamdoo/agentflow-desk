@@ -162,7 +162,11 @@ async fn qa_node_lease_expiry_and_six_link_binding_http_e2e() {
             "nodeId": "mac-qa-1",
             "sessionId": "qa-sess-1",
             "label": "namdoo-mbp",
-            "platforms": ["android", "ios"]
+            "platforms": ["android", "ios"],
+            "simulators": [
+                { "platform": "android", "udidOrAvd": "mac-android-1" },
+                { "platform": "ios", "udidOrAvd": "mac-ios-1" }
+            ]
         })),
     )
     .await;
@@ -264,29 +268,31 @@ async fn qa_node_lease_expiry_and_six_link_binding_http_e2e() {
     assert_eq!(android_att["verdict"], "unknown");
 
     let sha_a = "c".repeat(64);
-    let sha_b = "d".repeat(64);
-    let (st, mismatch_rep) = send_json(
+    let (st, expired_rep) = send_json(
         port,
         "POST",
         "/api/qa-node/jobs/req-http-1/android/1/report",
         Some(&json!({
             "leaseId": lease_id,
             "nodeId": "mac-qa-1",
+            "deviceId": "mac-android-1",
+            "devices": [{ "id": "mac-android-1", "platform": "android" }],
             "verdict": "PASS",
             "builtCommitSha": "7c1e4d9",
             "checkoutSha": "7c1e4d9",
             "artifactSha256": sha_a,
-            "installedSha256": sha_b,
+            "installedSha256": sha_a,
             "appQaRunId": "dq-req-http-1-android-1",
-            "requiredTestIds": ["pairing.reconnect"],
-            "tests": [{ "id": "pairing.reconnect", "status": "PASS" }]
+            "requiredTestIds": ["smoke.launch", "smoke.sync"],
+            "tests": [
+                { "id": "smoke.launch", "status": "PASS", "deviceId": "mac-android-1" },
+                { "id": "smoke.sync", "status": "PASS", "deviceId": "mac-android-1" }
+            ]
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(mismatch_rep["verdict"], "BLOCKED");
-    assert_eq!(mismatch_rep["reasonCode"], "binding_mismatch");
-    assert_eq!(mismatch_rep["bindingChain"]["matched"], false);
+    assert_eq!(st, StatusCode::CONFLICT, "{expired_rep}");
+    assert_eq!(expired_rep["error"]["code"], "stale_lease");
 
     let (st, ios_claim) = send_json(
         port,
@@ -305,7 +311,7 @@ async fn qa_node_lease_expiry_and_six_link_binding_http_e2e() {
         port,
         "POST",
         "/api/qa-node/jobs/req-http-1/ios/1/started",
-        Some(&json!({ "leaseId": ios_lease, "nodeId": "mac-qa-1" })),
+        Some(&json!({ "leaseId": ios_lease, "nodeId": "mac-qa-1", "deviceId": "mac-ios-1" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -327,14 +333,19 @@ async fn qa_node_lease_expiry_and_six_link_binding_http_e2e() {
         Some(&json!({
             "leaseId": ios_lease,
             "nodeId": "mac-qa-1",
+            "deviceId": "mac-ios-1",
+            "devices": [{ "id": "mac-ios-1", "platform": "ios" }],
             "verdict": "PASS",
             "builtCommitSha": "7c1e4d9",
             "checkoutSha": "7c1e4d9",
             "artifactSha256": sha_a,
             "installedSha256": sha_a,
             "appQaRunId": "dq-req-http-1-ios-1",
-            "requiredTestIds": ["pairing.reconnect"],
-            "tests": [{ "id": "pairing.reconnect", "status": "PASS" }]
+            "requiredTestIds": ["smoke.launch", "smoke.sync"],
+            "tests": [
+                { "id": "smoke.launch", "status": "PASS", "deviceId": "mac-ios-1" },
+                { "id": "smoke.sync", "status": "PASS", "deviceId": "mac-ios-1" }
+            ]
         })),
     )
     .await;
