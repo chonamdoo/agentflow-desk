@@ -220,7 +220,7 @@ describe("Shell and page controls", () => {
     };
 
     const home = renderWithClient(<HomePage />, emptyHomeClient, { withRouter: true });
-    expect(await screen.findByText("무엇을 만들어 볼까요?")).toBeTruthy();
+    expect(await screen.findByText("무엇을 맡길까요?")).toBeTruthy();
     expect(screen.getByText("읽기 전용 홈")).toBeTruthy();
     home.unmount();
 

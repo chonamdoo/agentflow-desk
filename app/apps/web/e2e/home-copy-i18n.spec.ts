@@ -60,7 +60,7 @@ test("G-29 & G-58: Home empty-state copy and Composer i18n on real af-desk-serve
 
     await test.step("switching to Korean translates Home empty copy, Composer placeholder, aria-labels, and tooltip", async () => {
       await page.getByTestId("sidebar-language-toggle").click();
-      await expect(page.getByText("무엇을 만들어 볼까요?")).toBeVisible();
+      await expect(page.getByText("무엇을 맡길까요?")).toBeVisible();
       await expect(
         page.getByText(
           "아직 등록된 프로젝트가 없습니다. 아래에서 프로젝트 폴더를 추가하거나, 이곳에서 읽기 전용 대화로 작업 계획을 세우고 사용법을 물어보세요.",
@@ -97,7 +97,7 @@ test("G-29 & G-58: Home empty-state copy and Composer i18n on real af-desk-serve
       });
 
       await page.reload();
-      await expect(page.getByText("무엇을 만들어 볼까요?")).toBeVisible();
+      await expect(page.getByText("무엇을 맡길까요?")).toBeVisible();
       await expect(
         page.getByText("프로젝트 진행 상황, 미완료 작업, 최근 실행 결과를 물어보세요."),
       ).toBeVisible();

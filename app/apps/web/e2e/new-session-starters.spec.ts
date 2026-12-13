@@ -110,64 +110,24 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
 
     await expectNoHorizontalScroll(page, "desktop 1440x900 light");
     await expectSymmetricPadding(page, "new-session-starters-panel");
-    await expectSymmetricPadding(page, "starter-card-guide");
-    await expectSymmetricPadding(page, "starter-card-run_project");
+    await expectSymmetricPadding(page, "starter-card-project_structure");
 
     const gridCols = await page
       .getByTestId("starter-examples-grid")
       .evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(" ").length);
     expect(gridCols).toBe(3);
 
-    const readTokenSpacing = () =>
-      page.evaluate(() => {
-        const panel = document.querySelector('[data-testid="new-session-starters-panel"]');
-        const guideCard = document.querySelector('[data-testid="starter-card-guide"]');
-        const runCardEl = document.querySelector('[data-testid="starter-card-run_project"]');
-        const grid = document.querySelector('[data-testid="starter-examples-grid"]');
-        if (!panel || !guideCard || !runCardEl || !grid) return null;
-        return {
-          panelPadTop: Number.parseFloat(getComputedStyle(panel).paddingTop),
-          guidePadTop: Number.parseFloat(getComputedStyle(guideCard).paddingTop),
-          runPadTop: Number.parseFloat(getComputedStyle(runCardEl).paddingTop),
-          gridRowGap: Number.parseFloat(getComputedStyle(grid).rowGap),
-          gridColGap: Number.parseFloat(getComputedStyle(grid).columnGap),
-        };
-      });
-
-    const baselineSpacing = await readTokenSpacing();
-    expect(baselineSpacing).toEqual({
-      panelPadTop: 16,
-      guidePadTop: 16,
-      runPadTop: 16,
-      gridRowGap: 12,
-      gridColGap: 12,
-    });
-
-    await page.evaluate(() => {
-      document.documentElement.style.setProperty("--s4u", "22px");
-      document.documentElement.style.setProperty("--s3u", "18px");
-    });
-    try {
-      const updatedSpacing = await readTokenSpacing();
-      expect(updatedSpacing).toEqual({
-        panelPadTop: 22,
-        guidePadTop: 22,
-        runPadTop: 22,
-        gridRowGap: 18,
-        gridColGap: 18,
-      });
-    } finally {
-      await page.evaluate(() => {
-        document.documentElement.style.removeProperty("--s4u");
-        document.documentElement.style.removeProperty("--s3u");
-      });
+    const grid = page.getByTestId("starter-examples-grid");
+    await expect(grid.getByRole("button")).toHaveCount(3);
+    await expect(grid).toHaveCSS("column-gap", "12px");
+    await expect(grid).toHaveCSS("width", "780px");
+    for (const id of ["project_structure", "recent_changes", "release_checks"]) {
+      const card = page.getByTestId(`starter-card-${id}`);
+      await expect(card).toHaveCSS("height", "130px");
+      await expect(card).toHaveCSS("width", "252px");
+      await expect(card).toHaveCSS("padding", "17px 18px");
     }
-
-    for (const id of [
-      "starter-card-guide",
-      "starter-card-run_project",
-      "starter-card-plan_change",
-    ]) {
+    for (const id of ["starter-card-guide", "starter-hide"]) {
       const box = await page.getByTestId(id).boundingBox();
       expect(box?.height ?? 0, id).toBeGreaterThanOrEqual(43.5);
     }
@@ -193,7 +153,7 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
     await expect(guide).toBeHidden();
     await expect(page.getByTestId("starter-card-guide")).toBeFocused();
 
-    const runCard = page.getByTestId("starter-card-run_project");
+    const runCard = page.getByTestId("starter-card-project_structure");
     await runCard.dblclick();
     const filledText = await input.inputValue();
     expect(filledText.length).toBeGreaterThan(20);
@@ -215,7 +175,7 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
     await expect(page.getByTestId("new-session-starters-collapsed")).toBeVisible();
 
     await page.getByTestId("starter-reopen").click();
-    await page.getByTestId("starter-card-plan_change").click();
+    await page.getByTestId("starter-card-recent_changes").click();
     const overwriteDialog = page.getByTestId("starter-overwrite-dialog");
     await expect(overwriteDialog).toBeVisible();
     await expect(input).toHaveValue(filledText);
@@ -229,7 +189,7 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
     await expect(page.getByTestId("new-session-starters-collapsed")).toBeVisible();
 
     await page.getByTestId("starter-reopen").click();
-    await page.getByTestId("starter-card-plan_change").click();
+    await page.getByTestId("starter-card-recent_changes").click();
     await page.getByTestId("starter-overwrite-replace").click();
     await expect(page.getByTestId("starter-undo-replace")).toBeVisible();
     await input.fill(`${await input.inputValue()} edited`);
@@ -251,7 +211,7 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
       const blocked = page.getByTestId("starter-blocked-note");
       await expect(blocked).toBeVisible();
       await expect(blocked).toHaveAttribute("data-block-kind", "policy_blocked");
-      await expect(page.getByTestId("starter-card-run_project")).toBeDisabled();
+      await expect(page.getByTestId("starter-card-project_structure")).toBeDisabled();
       await expect(page.getByTestId("starter-card-guide")).toBeEnabled();
       await page.getByTestId("starter-card-guide").click();
       await expect(page.getByTestId("new-session-guide")).toBeVisible();
@@ -360,7 +320,7 @@ test("github-kind project with an explicitly issue-linked session: zero unapprov
     await page.getByTestId("starter-card-guide").click();
     await expect(page.getByTestId("new-session-guide")).toBeVisible();
     await page.getByTestId("starter-guide-close").click();
-    await page.getByTestId("starter-card-run_project").click();
+    await page.getByTestId("starter-card-project_structure").click();
     await expect(page.getByTestId("new-session-starters-collapsed")).toBeVisible();
 
     expect(githubIssueCalls).toEqual([]);
@@ -423,16 +383,18 @@ test("local project touch web (390x844, hasTouch: true): compact priority view, 
     const expandBtn = page.getByTestId("starter-expand-mobile");
     await expect(expandBtn).toBeVisible();
     expect((await expandBtn.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(43.5);
-    await expect(page.getByTestId("starter-card-plan_change")).toBeHidden();
+    await expect(page.getByTestId("starter-card-recent_changes")).toBeVisible();
+    await expect(page.getByTestId("starter-card-release_checks")).toBeHidden();
 
     await expandBtn.tap();
-    await expect(page.getByTestId("starter-card-plan_change")).toBeVisible();
+    await expect(page.getByTestId("starter-card-release_checks")).toBeVisible();
     await expectNoHorizontalScroll(page, "touch 390x844 expanded");
 
     for (const id of [
       "starter-card-guide",
-      "starter-card-run_project",
-      "starter-card-plan_change",
+      "starter-card-project_structure",
+      "starter-card-recent_changes",
+      "starter-card-release_checks",
     ]) {
       const box = await page.getByTestId(id).boundingBox();
       expect(box?.height ?? 0, id).toBeGreaterThanOrEqual(43.5);
@@ -443,7 +405,7 @@ test("local project touch web (390x844, hasTouch: true): compact priority view, 
     await page.getByTestId("starter-guide-close").tap();
     await expect(page.getByTestId("new-session-guide")).toBeHidden();
 
-    await page.getByTestId("starter-card-run_project").tap();
+    await page.getByTestId("starter-card-project_structure").tap();
     expect((await input.inputValue()).length).toBeGreaterThan(20);
     await expect(page.getByTestId("new-session-starters-collapsed")).toBeVisible();
     expect(sessionPosts).toEqual([]);

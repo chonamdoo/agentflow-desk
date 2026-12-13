@@ -7,24 +7,12 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { useI18n } from "@/lib/i18n";
 
-/**
- * Top bar of the New session draft, laid out like a session's: the project, "New session", and
- * a ⋯ control for the optional work key, which is sent with the first message. A key that is set
- * shows as a chip.
- */
-export function NewSessionHeader({
-  project,
-  workKey,
-  onWorkKey,
-}: {
-  project: Project;
-  workKey: string;
-  onWorkKey: (key: string) => void;
-}) {
-  const key = workKey.trim();
+export function NewSessionHeader({ project }: { project: Project }) {
+  const { t } = useI18n();
   return (
-    <header className="ph @container h-[52px] shrink-0 bg-[color-mix(in_oklch,var(--bg)_82%,transparent)] px-4 backdrop-blur-md sm:px-6">
+    <header className="ph @container h-14 shrink-0 bg-[var(--bg)] px-4 md:hidden">
       <MobileNavButton />
       <span className="pi shrink-0">
         <ProjectTile project={project} />
@@ -33,13 +21,26 @@ export function NewSessionHeader({
         <Link
           to="/projects/$projectId"
           params={{ projectId: project.id }}
-          className="hidden shrink-0 text-[13px] text-[var(--fg3)] hover:text-[var(--fg)] @[36rem]:inline"
+          className="min-w-0 truncate text-[15px] font-semibold text-[var(--fg)] hover:text-[var(--e810-accent)]"
         >
-          {project.name} <span className="text-[var(--fg4)]">/</span>
+          {project.name}
         </Link>
-        <h1 className="t min-w-0 truncate text-[var(--fg)]">New session</h1>
-        <span className="m shrink-0">Not started</span>
+        <h1 className="shrink-0 text-sm text-[var(--fg3)]">{t("newSession.title")}</h1>
       </div>
+    </header>
+  );
+}
+
+export function NewSessionOptions({
+  workKey,
+  onWorkKey,
+}: {
+  workKey: string;
+  onWorkKey: (key: string) => void;
+}) {
+  const key = workKey.trim();
+  return (
+    <>
       {key && (
         <span
           title="Work key: sessions with the same key are flagged as duplicates"
@@ -50,13 +51,13 @@ export function NewSessionHeader({
           <span className="truncate">{key}</span>
         </span>
       )}
-      <div className="ml-auto flex shrink-0 items-center">
+      <div className="flex shrink-0 items-center">
         <Popover>
           <PopoverTrigger asChild>
             <Button
               variant="ghost"
-              size="icon-sm"
-              className="text-[var(--fg3)] hover:text-[var(--fg)]"
+              size="icon-lg"
+              className="size-11 text-[var(--fg3)] hover:text-[var(--fg)]"
               aria-label="Session options"
             >
               <MoreHorizontal />
@@ -96,6 +97,6 @@ export function NewSessionHeader({
           </PopoverContent>
         </Popover>
       </div>
-    </header>
+    </>
   );
 }

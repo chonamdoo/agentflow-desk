@@ -1,5 +1,5 @@
 import type { AutonomyLevel, UserInputInit } from "@codeden/contracts";
-import { FolderX, MessageSquareDashed } from "lucide-react";
+import { FolderX } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "@/components/common/bits";
 import { Composer } from "@/components/composer/composer";
@@ -7,7 +7,7 @@ import { canSendDraft } from "@/components/composer/composer-box";
 import { DraftOptions } from "@/components/composer/draft-options";
 import { NewSessionStarters } from "@/components/new-session-starters";
 import { ConflictCard } from "@/components/project/conflict-card";
-import { NewSessionHeader } from "@/components/project/new-session-header";
+import { NewSessionHeader, NewSessionOptions } from "@/components/project/new-session-header";
 import { useDraftPolicy } from "@/components/project/use-draft-policy";
 import { useStartDraft } from "@/components/project/use-start-draft";
 import { useI18n } from "@/lib/i18n";
@@ -158,27 +158,23 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
       onCompositionStart={() => setComposingProjectId(projectId)}
       onCompositionEnd={() => setComposingProjectId(null)}
     >
-      <NewSessionHeader
-        project={project}
-        workKey={draft.workKey}
-        onWorkKey={(key) => setWorkKey(projectId, key)}
-      />
+      <NewSessionHeader project={project} />
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-[var(--s4u)] py-[var(--s6u)] scroll-pb-[var(--s6u)] scroll-thin sm:px-[var(--s6u)]">
-        <div className="mx-auto mt-auto flex w-full max-w-[860px] flex-col items-center py-[var(--s4u)] text-center">
-          <div className="card mb-4 flex size-12 items-center justify-center text-[var(--fg3)]">
-            <MessageSquareDashed className="size-5" />
-          </div>
-          <h2 className="t-display text-[var(--fg)]">{t("newSession.title")}</h2>
-          <p className="t-body ink2 mt-2.5 max-w-[52ch]">
-            {project.isGitRepo === false
-              ? t("newSession.descRepoRoot")
-              : resolved.workspace === "repo_root"
-                ? t("newSession.descProjectFolder")
-                : t("newSession.descWorktree")}
-          </p>
+        <div className="request-guide">
+          <NewSessionStarters
+            key={project.id}
+            project={project}
+            lang={lang}
+            supportsSlashCommands={resolved.provider !== null}
+            isComposing={activeComposing}
+            hasConflict={Boolean(start.conflict)}
+            sending={start.sending}
+            blockKind={blockKind}
+            permissionGeneration={capturedGeneration}
+          />
           <div
             data-testid="new-session-preflight"
-            className="mt-5 flex flex-wrap items-center justify-center gap-2"
+            className="mt-2 flex flex-wrap items-center justify-center gap-2"
           >
             <span className="chip t-3xs font-mono" data-preflight="location">
               {resolved.workspace === "repo_root"
@@ -217,18 +213,18 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                 ? t("newSession.checksCount", { rounds: resolved.checkRounds })
                 : t("newSession.checksOff")}
             </span>
+            <NewSessionOptions
+              workKey={draft.workKey}
+              onWorkKey={(key) => setWorkKey(projectId, key)}
+            />
           </div>
-          <NewSessionStarters
-            key={project.id}
-            project={project}
-            lang={lang}
-            supportsSlashCommands={resolved.provider !== null}
-            isComposing={activeComposing}
-            hasConflict={Boolean(start.conflict)}
-            sending={start.sending}
-            blockKind={blockKind}
-            permissionGeneration={capturedGeneration}
-          />
+          <p className="mx-auto max-w-[64ch] text-center text-xs text-[var(--fg3)]">
+            {project.isGitRepo === false
+              ? t("newSession.descRepoRoot")
+              : resolved.workspace === "repo_root"
+                ? t("newSession.descProjectFolder")
+                : t("newSession.descWorktree")}
+          </p>
         </div>
       </div>
       {start.conflict && (

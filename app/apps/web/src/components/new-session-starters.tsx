@@ -1,12 +1,14 @@
-import type { Project, UiLanguage } from "@codeden/contracts";
+import type { Project, Session, UiLanguage } from "@codeden/contracts";
+import { Link } from "@tanstack/react-router";
 import {
   AlertCircle,
   BookOpen,
   ChevronDown,
   ChevronUp,
-  Compass,
+  ClipboardCheck,
   EyeOff,
-  FileText,
+  FileDiff,
+  Folder,
   Lock,
   RotateCcw,
   Sparkles,
@@ -36,6 +38,7 @@ import {
   type StarterUndoSnapshot,
   shouldAutoCollapseStarters,
 } from "@/lib/new-session-starters";
+import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { getDraft, newSessionDraftKey, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
@@ -303,14 +306,14 @@ export function NewSessionStarters({
         ? copy.statusSc1Pending
         : null;
 
-  const remainingMobileCount = Math.max(0, copy.examples.length - 1);
+  const remainingMobileCount = Math.max(0, copy.examples.length - 2);
 
   return (
     <section
       ref={mountRef}
       data-testid="new-session-starters"
       aria-label={copy.heading}
-      className="mt-[var(--s6u)] w-full text-left"
+      className="w-full text-left"
     >
       {canUndo && (
         <div
@@ -372,26 +375,13 @@ export function NewSessionStarters({
           </div>
         </div>
       ) : (
-        <div
-          data-testid="new-session-starters-panel"
-          className="rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s4u)] shadow-[var(--lift-1)]"
-        >
-          <div className="flex flex-wrap items-start justify-between gap-[var(--s3u)]">
-            <div className="flex min-w-0 flex-1 flex-col gap-[var(--s1u)]">
-              <h3 className="t-title text-[var(--fg)]">{copy.heading}</h3>
-              <p className="text-xs text-[var(--fg3)]">{copy.subheading}</p>
-            </div>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              data-testid="starter-hide"
-              className="h-11 min-h-11 shrink-0 text-xs text-[var(--fg3)] hover:text-[var(--fg)]"
-              onClick={() => {
-                setHidden(true);
-                setExpandedSignature(null);
-                setGuideOpen(false);
-              }}
+        <div data-testid="new-session-starters-panel">
+          <RequestHeading title={copy.heading} />
+          {lastFailure && (
+            <Link
+              to="/sessions/$sessionId"
+              params={{ sessionId: lastFailure.id }}
+              className="mt-4 flex min-h-11 items-center gap-3 rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s1)] px-4 py-3"
             >
               <EyeOff className="size-3.5" />
               {copy.hideStarters}
@@ -525,6 +515,35 @@ export function NewSessionStarters({
                 </Button>
               </div>
             )}
+          </div>
+          <div className="flex flex-wrap items-center justify-center text-[var(--fg3)]">
+            <Button
+              ref={guideTriggerRef}
+              variant="ghost"
+              type="button"
+              data-testid="starter-card-guide"
+              title={copy.guideCardSummary}
+              aria-expanded={guideOpen}
+              onClick={() => setGuideOpen((open) => !open)}
+              className="h-11 min-h-11 text-xs"
+            >
+              <BookOpen className="size-3.5" />
+              {guideOpen ? copy.guideClose : copy.guideCardTitle}
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              data-testid="starter-hide"
+              className="h-11 min-h-11 text-xs"
+              onClick={() => {
+                setHidden(true);
+                setExpandedSignature(null);
+                setGuideOpen(false);
+              }}
+            >
+              <EyeOff className="size-3.5" />
+              {copy.hideStarters}
+            </Button>
           </div>
         </div>
       )}

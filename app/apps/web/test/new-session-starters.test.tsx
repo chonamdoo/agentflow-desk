@@ -289,7 +289,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     fireEvent.click(screen.getByTestId("starter-guide-close"));
     expect(screen.queryByTestId("new-session-guide")).toBeNull();
 
-    const runCard = screen.getByTestId("starter-card-run_project");
+    const runCard = screen.getByTestId("starter-card-project_structure");
     fireEvent.click(runCard);
     fireEvent.click(runCard);
 
@@ -313,7 +313,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     await screen.findByRole("button", { name: "Remove image.png" });
 
     fireEvent.click(screen.getByTestId("starter-reopen"));
-    fireEvent.click(screen.getByTestId("starter-card-plan_change"));
+    fireEvent.click(screen.getByTestId("starter-card-recent_changes"));
 
     const dialog = await screen.findByTestId("starter-overwrite-dialog");
     expect(box.value).toBe("기존 사용자 메모");
@@ -324,7 +324,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
       getDraft(useComposerStore.getState(), newSessionDraftKey(LOCAL_PROJECT)).attachments,
     ).toHaveLength(1);
 
-    fireEvent.click(screen.getByTestId("starter-card-plan_change"));
+    fireEvent.click(screen.getByTestId("starter-card-recent_changes"));
     const dialog2 = await screen.findByTestId("starter-overwrite-dialog");
     fireEvent.click(within(dialog2).getByTestId("starter-overwrite-append"));
 
@@ -350,7 +350,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "원래 초안" } });
     fireEvent.click(screen.getByTestId("starter-reopen"));
-    fireEvent.click(screen.getByTestId("starter-card-plan_change"));
+    fireEvent.click(screen.getByTestId("starter-card-recent_changes"));
     const dialog = await screen.findByTestId("starter-overwrite-dialog");
     fireEvent.click(within(dialog).getByTestId("starter-overwrite-replace"));
 
@@ -367,7 +367,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
 
     fireEvent.change(box, { target: { value: "두 번째 초안" } });
     fireEvent.click(screen.getByTestId("starter-reopen"));
-    fireEvent.click(screen.getByTestId("starter-card-run_project"));
+    fireEvent.click(screen.getByTestId("starter-card-project_structure"));
     const dialog2 = await screen.findByTestId("starter-overwrite-dialog");
     fireEvent.click(within(dialog2).getByTestId("starter-overwrite-replace"));
 
@@ -385,7 +385,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "보존할 초안" } });
     fireEvent.click(screen.getByTestId("starter-reopen"));
-    fireEvent.click(screen.getByTestId("starter-card-plan_change"));
+    fireEvent.click(screen.getByTestId("starter-card-recent_changes"));
 
     const dialog = await screen.findByTestId("starter-overwrite-dialog");
     const replaceBtn = within(dialog).getByTestId("starter-overwrite-replace");
@@ -520,7 +520,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "전송 직전 초안" } });
     fireEvent.click(screen.getByTestId("starter-reopen"));
-    fireEvent.click(screen.getByTestId("starter-card-plan_change"));
+    fireEvent.click(screen.getByTestId("starter-card-recent_changes"));
     await screen.findByTestId("starter-overwrite-dialog");
 
     const sendHandler = capturedSendHandlers.at(-1);
@@ -598,7 +598,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     pasteImage(box);
     await screen.findByRole("button", { name: "Remove image.png" });
     fireEvent.click(screen.getByTestId("starter-reopen"));
-    fireEvent.click(screen.getByTestId("starter-card-run_project"));
+    fireEvent.click(screen.getByTestId("starter-card-project_structure"));
 
     const dialog = await screen.findByTestId("starter-overwrite-dialog");
     expect(within(dialog).queryByTestId("starter-overwrite-append")).toBeNull();

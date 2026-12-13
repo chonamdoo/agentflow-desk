@@ -1,12 +1,10 @@
 import type { Project, UiLanguage } from "@codeden/contracts";
 import type { Draft } from "@/stores/composer";
 
-export type StarterExampleId = "run_project" | "plan_change";
+export type StarterExampleId = "project_structure" | "recent_changes" | "release_checks";
 
 export interface StarterExample {
   readonly id: StarterExampleId;
-  readonly title: string;
-  readonly summary: string;
   readonly prompt: string;
 }
 
@@ -64,14 +62,13 @@ export interface StarterCopy {
   readonly overwriteKeep: string;
   readonly overwriteAppend: string;
   readonly overwriteReplace: string;
-  readonly actionKindDraft: string;
-  readonly actionKindGuide: string;
+  readonly previousFailure: string;
 }
 
 const KO_COPY: StarterCopy = {
-  heading: "무엇을 도와드릴까요?",
-  subheading: "카드를 고르면 초안이 채워져요. 내용을 바꾸고 직접 보내세요.",
-  examplesSectionTitle: "사용법과 예시",
+  heading: "무엇을 맡길까요?",
+  subheading: "예시를 누르면 입력창에서 내용을 수정할 수 있어요.",
+  examplesSectionTitle: "새 요청 예시",
   guideCardTitle: "사용법 보기",
   guideCardSummary: "입력, 예시 선택, 수정, 보내기 순서를 바로 확인해요.",
   guideTitle: "새 작업 사용법",
@@ -86,19 +83,9 @@ const KO_COPY: StarterCopy = {
   guideSlashUnavailable: "프로바이더를 선택하면 / 명령어와 스킬 안내를 함께 쓸 수 있어요.",
   guideClose: "사용법 닫기",
   examples: [
-    {
-      id: "run_project",
-      title: "이 프로젝트는 어떻게 실행해요?",
-      summary: "실행 방법과 준비 사항을 먼저 정리하도록 초안을 채워요.",
-      prompt:
-        "프로젝트 실행 방법과 필요한 준비를 찾아서 순서대로 알려줘. 아직 실행하거나 파일을 바꾸지는 마.",
-    },
-    {
-      id: "plan_change",
-      title: "첫 변경을 계획하고 싶어요",
-      summary: "수정할 위치와 확인할 테스트부터 제안받도록 초안을 채워요.",
-      prompt: "수정할 위치와 확인할 테스트를 먼저 제안해 줘. 작업을 시작하기 전에 내 확인을 받아.",
-    },
+    { id: "project_structure", prompt: "프로젝트 구조를 처음 보는 사람에게 설명해 줘" },
+    { id: "recent_changes", prompt: "최근 변경에서 확인할 부분을 짚어 줘" },
+    { id: "release_checks", prompt: "배포 전 꼭 확인할 테스트와 예상 결과를 알려 줘" },
   ],
   statusSc1Pending:
     "이전 작업의 열린 이슈 추천은 서버 최소 조회 기능이 승인·연결된 뒤 제공됩니다. 지금은 사용법과 예시만 바로 쓸 수 있어요.",
@@ -129,13 +116,12 @@ const KO_COPY: StarterCopy = {
   overwriteKeep: "기존 입력 유지",
   overwriteAppend: "기존 글 뒤에 추가",
   overwriteReplace: "초안 바꾸기 (첨부 유지)",
-  actionKindDraft: "초안 채우기",
-  actionKindGuide: "도움말",
+  previousFailure: "이전 작업 실패 · 대화 열기",
 };
 
 const EN_COPY: StarterCopy = {
   heading: "How can I help?",
-  subheading: "Picking a card fills the draft. Edit it and send when ready.",
+  subheading: "Choose an example to edit it in the message box before sending.",
   examplesSectionTitle: "Guide & examples",
   guideCardTitle: "See how it works",
   guideCardSummary: "Review the type, pick, edit, and send flow in place.",
@@ -151,20 +137,9 @@ const EN_COPY: StarterCopy = {
   guideSlashUnavailable: "Select an available provider to use / commands and skills.",
   guideClose: "Close guide",
   examples: [
-    {
-      id: "run_project",
-      title: "How do I run this project?",
-      summary: "Fill a draft asking for run steps and prerequisites without making changes.",
-      prompt:
-        "Find how to run this project and the prerequisites, and list them in order. Do not run commands or edit files yet.",
-    },
-    {
-      id: "plan_change",
-      title: "Help me plan my first change",
-      summary: "Fill a draft asking for files to edit and tests to check before starting.",
-      prompt:
-        "Suggest the files to change and the tests to check first. Ask for my confirmation before starting work.",
-    },
+    { id: "project_structure", prompt: "Explain this project’s structure to a newcomer" },
+    { id: "recent_changes", prompt: "Point out what to review in recent changes" },
+    { id: "release_checks", prompt: "List essential pre-release tests and the expected results" },
   ],
   statusSc1Pending:
     "Linked open issue recommendations will appear once the server minimal query contract is approved and connected. Guide and examples stay ready.",
@@ -195,8 +170,7 @@ const EN_COPY: StarterCopy = {
   overwriteKeep: "Keep existing draft",
   overwriteAppend: "Append to draft",
   overwriteReplace: "Replace text (keep attachments)",
-  actionKindDraft: "Fill draft",
-  actionKindGuide: "Guide",
+  previousFailure: "Previous task failed · Open conversation",
 };
 
 export function getStarterCopy(lang: UiLanguage): StarterCopy {

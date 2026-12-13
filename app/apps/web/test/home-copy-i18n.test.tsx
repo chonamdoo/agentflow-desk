@@ -84,7 +84,6 @@ describe("G-29: Home empty-state and capability-aware suggestions", () => {
     expect(screen.getByRole("button", { name: MESSAGES.en["home.emptySuggestion1"] })).toBeTruthy();
     expect(screen.getByRole("button", { name: MESSAGES.en["home.emptySuggestion2"] })).toBeTruthy();
     expect(screen.getByRole("button", { name: MESSAGES.en["home.emptySuggestion3"] })).toBeTruthy();
-    expect(screen.getByRole("button", { name: MESSAGES.en["home.emptySuggestion4"] })).toBeTruthy();
     expect(screen.queryByText(/Run a security audit/i)).toBeNull();
     expect(screen.queryByText(/pull requests are waiting/i)).toBeNull();
     expect(screen.queryByText(/Triage the open issues/i)).toBeNull();
@@ -94,6 +93,9 @@ describe("G-29: Home empty-state and capability-aware suggestions", () => {
 
     fireEvent.click(screen.getByRole("button", { name: MESSAGES.en["home.emptySuggestion1"] }));
     expect(enBox.value).toBe(MESSAGES.en["home.emptySuggestion1"]);
+    fireEvent.change(enBox, { target: { value: "Draft I want to keep" } });
+    fireEvent.click(screen.getByRole("button", { name: MESSAGES.en["home.emptySuggestion2"] }));
+    expect(enBox.value).toBe("Draft I want to keep");
     enView.unmount();
 
     useComposerStore.setState({ drafts: {} });
@@ -102,7 +104,7 @@ describe("G-29: Home empty-state and capability-aware suggestions", () => {
 
     expect(await screen.findByText(MESSAGES.ko["home.subtitleEmpty"])).toBeTruthy();
     expect(screen.getByRole("button", { name: MESSAGES.ko["home.emptySuggestion1"] })).toBeTruthy();
-    expect(screen.getByRole("button", { name: MESSAGES.ko["home.emptySuggestion4"] })).toBeTruthy();
+    expect(screen.getByRole("button", { name: MESSAGES.ko["home.emptySuggestion3"] })).toBeTruthy();
     expect(screen.queryByText(/보안 감사/)).toBeNull();
     expect(screen.queryByText(/풀 리퀘스트/)).toBeNull();
 
@@ -125,7 +127,6 @@ describe("G-29: Home empty-state and capability-aware suggestions", () => {
       ),
     ).toBeTruthy();
     expect(screen.getByRole("button", { name: MESSAGES.en["home.suggestion1"] })).toBeTruthy();
-    expect(screen.getByRole("button", { name: MESSAGES.en["home.suggestion2"] })).toBeTruthy();
     expect(screen.getByRole("button", { name: MESSAGES.en["home.suggestion3"] })).toBeTruthy();
     expect(screen.getByRole("button", { name: MESSAGES.en["home.suggestion4"] })).toBeTruthy();
     expect(screen.queryByText(MESSAGES.en["home.suggestion4Github"])).toBeNull();

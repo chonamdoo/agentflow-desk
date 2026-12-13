@@ -32,7 +32,7 @@ import { PROVIDER_NAMES } from "@/components/usage/format";
 import { isMockMode, serverOrigin, useClient } from "@/lib/api";
 import { statusTone, until } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
-import { useSession, useSnapshot } from "@/lib/queries";
+import { useProject, useSession, useSnapshot } from "@/lib/queries";
 import { onLiveEvent } from "@/lib/realtime";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
@@ -58,7 +58,8 @@ export function AmbientTopBar({
 }: {
   enableLiveEstopStatus?: boolean;
 }) {
-  const params = useParams({ strict: false }) as { sessionId?: string };
+  const params = useParams({ strict: false }) as { sessionId?: string; projectId?: string };
+  const project = useProject(params.projectId);
   const routeSession = useSession(params.sessionId);
   const shellRoute = useShellRoute(routeSession);
   const { data: snapshot } = useSnapshot();
@@ -140,7 +141,7 @@ export function AmbientTopBar({
         <div className="flex min-w-0 flex-1 items-center gap-3 overflow-hidden">
           <span
             data-testid="ambient-route-title"
-            className="shrink-0 truncate text-[16px] font-bold tracking-[-0.02em] text-[var(--fg)]"
+            className="min-w-0 truncate text-[16px] font-bold tracking-[-0.02em] text-[var(--fg)]"
           >
             {routeTitle}
           </span>

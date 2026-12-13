@@ -2,19 +2,17 @@ import type { enPages } from "./en-pages";
 
 export const koPages: Record<keyof typeof enPages, string> = {
   "home.readonlyBadge": "읽기 전용 홈",
-  "home.heading": "무엇을 만들어 볼까요?",
+  "home.heading": "무엇을 맡길까요?",
   "home.subtitle": "프로젝트 진행 상황, 미완료 작업, 최근 실행 결과를 물어보세요.",
   "home.subtitleEmpty":
     "아직 등록된 프로젝트가 없습니다. 아래에서 프로젝트 폴더를 추가하거나, 이곳에서 읽기 전용 대화로 작업 계획을 세우고 사용법을 물어보세요.",
   "home.suggestion1": "내 프로젝트들에서 지금 어떤 작업이 진행 중인가요?",
-  "home.suggestion2": "프로젝트의 미완료 항목과 확인이 필요한 작업을 정리해 주세요",
   "home.suggestion3": "최근 실행 기록과 QA 상태, 검증 결과를 요약해 주세요",
   "home.suggestion4": "각 프로젝트 요약을 확인하고 다음으로 진행할 작업을 추천해 주세요",
   "home.suggestion4Github": "내 확인을 기다리는 풀 리퀘스트가 어떤 것인가요?",
   "home.emptySuggestion1": "새 기능 아이디어를 단계별 작업 계획으로 정리해 주세요",
   "home.emptySuggestion2": "저장소를 추가하기 전에 구현 방향과 선택지를 비교해 주세요",
   "home.emptySuggestion3": "읽기 전용 홈과 격리된 코딩 작업이 각각 무엇을 하는지 알려 주세요",
-  "home.emptySuggestion4": "다음 프로젝트에 적용할 체크리스트와 수락 기준 초안을 써 주세요",
   "home.addProject": "프로젝트 추가",
   "home.kbdPalette": "명령 팔레트",
   "home.kbdSkills": "명령 및 스킬",
@@ -153,7 +151,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "search.archived": "보관됨",
   "newSession.notFoundTitle": "프로젝트를 찾을 수 없습니다",
   "newSession.notFoundBody": "보관되었을 수 있습니다.",
-  "newSession.title": "새 작업 시작",
+  "newSession.title": "새 대화",
   "newSession.descRepoRoot":
     "작업을 설명해 주세요. git 저장소가 아니므로 워크트리 없이 프로젝트 폴더에서 직접 작업합니다. 메시지를 보내기 전까지는 생성되지 않습니다.",
   "newSession.descProjectFolder":

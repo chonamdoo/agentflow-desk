@@ -1,28 +1,25 @@
 import { capabilityState } from "@codeden/contracts";
-import { Link } from "@tanstack/react-router";
 import {
   type Bot,
   ClipboardCheck,
   Compass,
   FolderPlus,
   GitPullRequest,
-  ListChecks,
   Lock,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
 import { RoleChat } from "@/components/orchestration/role-chat";
-import { ProjectTile } from "@/components/shell/sidebar/project-group";
-import { BotCharacter, Kbd } from "@/components/ui/design-system";
+import { RequestExample, RequestHeading } from "@/components/request-example";
+import { Kbd } from "@/components/ui/design-system";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
-import { useComposerStore } from "@/stores/composer";
+import { getDraft, useComposerStore } from "@/stores/composer";
 import { useUiStore } from "@/stores/ui";
 
 const activeSuggestionKeys: { icon: typeof Bot; key: MessageKey }[] = [
   { icon: Sparkles, key: "home.suggestion1" },
-  { icon: ListChecks, key: "home.suggestion2" },
   { icon: ClipboardCheck, key: "home.suggestion3" },
 ];
 
@@ -30,7 +27,6 @@ const emptySuggestionKeys: { icon: typeof Bot; key: MessageKey }[] = [
   { icon: Sparkles, key: "home.emptySuggestion1" },
   { icon: Compass, key: "home.emptySuggestion2" },
   { icon: ShieldCheck, key: "home.emptySuggestion3" },
-  { icon: ListChecks, key: "home.emptySuggestion4" },
 ];
 
 /** Suggestions that fill the composer; shared by the orchestrator and PM empty states. */
@@ -41,56 +37,31 @@ export function SuggestionGrid({
   draftKey: string;
   items: { icon: typeof Bot; text: string }[];
 }) {
-  const setText = useComposerStore((s) => s.setText);
-  const focus = useComposerStore((s) => s.focus);
+  const hasText = useComposerStore((s) => getDraft(s, draftKey).text.length > 0);
   return (
-    <div className="relative mt-8 grid w-full max-w-2xl grid-cols-1 gap-2.5 sm:grid-cols-2">
-      {items.map((s) => (
-        <button
-          key={s.text}
-          type="button"
+    <div className="request-grid">
+      {items.map(({ icon, text }, index) => (
+        <RequestExample
+          key={text}
+          icon={icon}
+          disabled={hasText}
+          className={index >= 2 && items.length === 3 ? "hidden sm:flex" : undefined}
           onClick={() => {
-            setText(draftKey, s.text);
-            focus();
+            const store = useComposerStore.getState();
+            if (getDraft(store, draftKey).text.length > 0) return;
+            store.setText(draftKey, text);
+            store.focus();
           }}
-          className="flex items-center gap-3 rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-4 py-3.5 text-left text-[12.5px] font-medium text-foreground/90 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),var(--lift-1,0_1px_2px_oklch(0_0_0/22%))] transition-[background-color,transform,box-shadow] hover:-translate-y-px hover:bg-[var(--s2,var(--accent))] hover:text-foreground"
         >
-          <s.icon className="size-4 shrink-0 text-[var(--fg3,var(--muted-foreground))]" />
-          <span>{s.text}</span>
-        </button>
+          {text}
+        </RequestExample>
       ))}
-    </div>
-  );
-}
-
-function ProjectsStrip() {
-  const projects = useSnapshotData((s) => s.projects, []);
-  const setAddProject = useUiStore((s) => s.setAddProjectOpen);
-  const { t } = useI18n();
-  return (
-    <div className="relative mt-6 flex max-w-2xl flex-wrap items-center justify-center gap-2">
-      {projects.map((p) => (
-        <Link
-          key={p.id}
-          to="/projects/$projectId"
-          params={{ projectId: p.id }}
-          className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--s2,var(--secondary))] px-3 text-2xs font-medium text-foreground/85 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border))] transition-colors hover:bg-[var(--s3,var(--accent))] hover:text-foreground"
-        >
-          <ProjectTile project={p} /> {p.name}
-        </Link>
-      ))}
-      <button
-        type="button"
-        onClick={() => setAddProject(true)}
-        className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md,9px)] bg-[var(--s2,var(--secondary))] px-3 text-2xs font-semibold text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line-2,var(--border))] transition-colors hover:bg-[var(--s3,var(--accent))]"
-      >
-        <FolderPlus className="size-3.5 text-muted-foreground" /> {t("home.addProject")}
-      </button>
     </div>
   );
 }
 
 function OrchestratorEmpty({ draftKey }: { draftKey: string }) {
+  const setAddProject = useUiStore((s) => s.setAddProjectOpen);
   const { t } = useI18n();
   const projects = useSnapshotData((s) => s.projects, []);
   const capabilities = useSnapshotData((s) => s.capabilities, undefined);
