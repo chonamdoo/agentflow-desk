@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
@@ -3186,107 +3186,6 @@ impl ThreadOwners {
     }
 }
 
-enum OwnerWork {
-    Decompose(Vec<usize>),
-    ResolveScc(Vec<usize>),
-}
-
-struct TarjanScratch {
-    active_gen: Vec<usize>,
-    next_gen: usize,
-    index: Vec<usize>,
-    lowlink: Vec<usize>,
-    on_stack: Vec<bool>,
-    comp_pos: Vec<usize>,
-    tarjan_stack: Vec<usize>,
-    dfs_stack: Vec<(usize, usize)>,
-}
-
-impl TarjanScratch {
-    fn new(n: usize) -> Self {
-        Self {
-            active_gen: vec![0; n],
-            next_gen: 1,
-            index: vec![usize::MAX; n],
-            lowlink: vec![0; n],
-            on_stack: vec![false; n],
-            comp_pos: vec![usize::MAX; n],
-            tarjan_stack: Vec::new(),
-            dfs_stack: Vec::new(),
-        }
-    }
-}
-
-fn run_tarjan_on_subset(
-    nodes: &[usize],
-    adj: &[Vec<OwnerEdge<'_>>],
-    scratch: &mut TarjanScratch,
-    edge_visits: &mut usize,
-) -> Vec<Vec<usize>> {
-    let my_gen = scratch.next_gen;
-    scratch.next_gen += 1;
-    for &u in nodes {
-        scratch.active_gen[u] = my_gen;
-        scratch.index[u] = usize::MAX;
-        scratch.on_stack[u] = false;
-    }
-
-    let mut next_index = 0usize;
-    let mut sccs = Vec::new();
-    for &start in nodes {
-        if scratch.index[start] != usize::MAX {
-            continue;
-        }
-        scratch.index[start] = next_index;
-        scratch.lowlink[start] = next_index;
-        next_index += 1;
-        scratch.tarjan_stack.push(start);
-        scratch.on_stack[start] = true;
-        scratch.dfs_stack.push((start, 0));
-
-        while let Some((v, edge_idx)) = scratch.dfs_stack.last_mut() {
-            let v = *v;
-            let edges = &adj[v];
-            if *edge_idx < edges.len() {
-                let target = edges[*edge_idx].target;
-                *edge_idx += 1;
-                *edge_visits += 1;
-                if let OwnerEdgeTarget::Node(w) = target
-                    && scratch.active_gen[w] == my_gen
-                {
-                    if scratch.index[w] == usize::MAX {
-                        scratch.index[w] = next_index;
-                        scratch.lowlink[w] = next_index;
-                        next_index += 1;
-                        scratch.tarjan_stack.push(w);
-                        scratch.on_stack[w] = true;
-                        scratch.dfs_stack.push((w, 0));
-                    } else if scratch.on_stack[w] {
-                        scratch.lowlink[v] = scratch.lowlink[v].min(scratch.index[w]);
-                    }
-                }
-            } else {
-                scratch.dfs_stack.pop();
-                if scratch.lowlink[v] == scratch.index[v] {
-                    let mut comp = Vec::new();
-                    while let Some(w) = scratch.tarjan_stack.pop() {
-                        scratch.on_stack[w] = false;
-                        comp.push(w);
-                        if w == v {
-                            break;
-                        }
-                    }
-                    sccs.push(comp);
-                }
-                if let Some(&(parent, _)) = scratch.dfs_stack.last() {
-                    scratch.lowlink[parent] = scratch.lowlink[parent].min(scratch.lowlink[v]);
-                }
-            }
-        }
-    }
-    sccs
-}
-
 fn resolve_thread_owners(
     root: &str,
     thread_order: &[String],
@@ -3316,7 +3215,12 @@ fn resolve_thread_owners_with_metrics(
     }
 
     let mut adj: Vec<Vec<OwnerEdge<'_>>> = Vec::with_capacity(n);
-    for &id in &node_ids {
+    let mut rev: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut reachable = vec![false; n];
+    let mut queue = VecDeque::new();
+    let mut edge_visits: usize = 0;
+
+    for (u, &id) in node_ids.iter().enumerate() {
         let mut edges = Vec::new();
         if let Some(raw_edges) = candidates.get(id) {
             edges.reserve(raw_edges.len());
@@ -3326,40 +3230,90 @@ fn resolve_thread_owners_with_metrics(
                         target: OwnerEdgeTarget::Root,
                         item: edge,
                     });
+                    if !reachable[u] {
+                        reachable[u] = true;
+                        queue.push_back(u);
+                    }
                 } else if let Some(&target_idx) = id_to_idx.get(edge.thread.as_str()) {
                     edges.push(OwnerEdge {
                         target: OwnerEdgeTarget::Node(target_idx),
                         item: edge,
                     });
+                    rev[target_idx].push(u);
                 }
             }
         }
         adj.push(edges);
     }
 
-    let mut scratch = TarjanScratch::new(n);
-    let mut resolved_by_idx: Vec<Option<ParentItem>> = vec![None; n];
-    let mut edge_visits: usize = 0;
-    let mut work_stack: Vec<OwnerWork> = vec![OwnerWork::Decompose((0..n).collect())];
+    while let Some(parent) = queue.pop_front() {
+        for &child in &rev[parent] {
+            edge_visits += 1;
+            if !reachable[child] {
+                reachable[child] = true;
+                queue.push_back(child);
+            }
+        }
+    }
 
-    while let Some(work) = work_stack.pop() {
-        match work {
-            OwnerWork::Decompose(nodes) => {
-                let sccs = run_tarjan_on_subset(&nodes, &adj, &mut scratch, &mut edge_visits);
-                for comp in sccs.into_iter().rev() {
-                    work_stack.push(OwnerWork::ResolveScc(comp));
+    let mut resolved_by_idx: Vec<Option<ParentItem>> = vec![None; n];
+    let mut seen = vec![false; n];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut visited_component: Vec<usize> = Vec::new();
+
+    for start in 0..n {
+        if !reachable[start] || resolved_by_idx[start].is_some() {
+            continue;
+        }
+        stack.clear();
+        visited_component.clear();
+        seen[start] = true;
+        stack.push((start, 0));
+        visited_component.push(start);
+        let mut found: Option<ParentItem> = None;
+
+        while let Some((node, next_idx)) = stack.last_mut() {
+            let node = *node;
+            let edges = &adj[node];
+            let mut pushed = false;
+            while *next_idx < edges.len() {
+                let edge = &edges[*next_idx];
+                *next_idx += 1;
+                edge_visits += 1;
+                match edge.target {
+                    OwnerEdgeTarget::Root => {
+                        found = Some(edge.item.clone());
+                        break;
+                    }
+                    OwnerEdgeTarget::Node(w) => {
+                        if !reachable[w] {
+                            continue;
+                        }
+                        if let Some(owner) = &resolved_by_idx[w] {
+                            found = Some(owner.clone());
+                            break;
+                        }
+                        if !seen[w] {
+                            seen[w] = true;
+                            stack.push((w, 0));
+                            visited_component.push(w);
+                            pushed = true;
+                            break;
+                        }
+                    }
                 }
             }
-            OwnerWork::ResolveScc(comp) => {
-                if let Some(remaining) = resolve_owner_scc(
-                    &comp,
-                    &adj,
-                    &mut scratch.comp_pos,
-                    &mut resolved_by_idx,
-                    &mut edge_visits,
-                ) {
-                    work_stack.push(OwnerWork::Decompose(remaining));
-                }
+            if found.is_some() {
+                break;
+            }
+            if !pushed {
+                stack.pop();
+            }
+        }
+
+        if let Some(owner) = found {
+            for &node in &visited_component {
+                resolved_by_idx[node] = Some(owner.clone());
             }
         }
     }
@@ -3371,146 +3325,6 @@ fn resolve_thread_owners_with_metrics(
         }
     }
     (resolved, edge_visits)
-}
-
-fn resolve_owner_scc(
-    comp: &[usize],
-    adj: &[Vec<OwnerEdge<'_>>],
-    comp_pos: &mut [usize],
-    resolved: &mut [Option<ParentItem>],
-    edge_visits: &mut usize,
-) -> Option<Vec<usize>> {
-    if comp.len() == 1 {
-        let u = comp[0];
-        for edge in &adj[u] {
-            *edge_visits += 1;
-            match edge.target {
-                OwnerEdgeTarget::Root => {
-                    resolved[u] = Some(edge.item.clone());
-                    break;
-                }
-                OwnerEdgeTarget::Node(w) if w != u => {
-                    if let Some(owner) = &resolved[w] {
-                        resolved[u] = Some(owner.clone());
-                        break;
-                    }
-                }
-                OwnerEdgeTarget::Node(_) => {}
-            }
-        }
-        return None;
-    }
-
-    for (pos, &u) in comp.iter().enumerate() {
-        comp_pos[u] = pos;
-    }
-
-    let mut direct_seeds: Vec<(usize, ParentItem)> = Vec::new();
-    let mut unique_external_owner: Option<Option<ParentItem>> = None;
-
-    for &u in comp {
-        let mut saw_internal = false;
-        for edge in &adj[u] {
-            *edge_visits += 1;
-            let external_owner = match edge.target {
-                OwnerEdgeTarget::Root => Some(edge.item),
-                OwnerEdgeTarget::Node(w) if w == u => None,
-                OwnerEdgeTarget::Node(w) if comp_pos[w] != usize::MAX => {
-                    saw_internal = true;
-                    None
-                }
-                OwnerEdgeTarget::Node(w) => resolved[w].as_ref(),
-            };
-            if let Some(owner) = external_owner {
-                match &mut unique_external_owner {
-                    None => unique_external_owner = Some(Some(owner.clone())),
-                    Some(Some(existing)) if existing == owner => {}
-                    Some(slot) => *slot = None,
-                }
-                if !saw_internal {
-                    direct_seeds.push((u, owner.clone()));
-                }
-                break;
-            }
-        }
-    }
-
-    let mut remaining_nodes: Option<Vec<usize>> = None;
-    match unique_external_owner {
-        None => {}
-        Some(Some(single_owner)) => {
-            for &u in comp {
-                resolved[u] = Some(single_owner.clone());
-            }
-        }
-        Some(None) => {
-            if !direct_seeds.is_empty() {
-                for (u, owner) in direct_seeds {
-                    resolved[u] = Some(owner);
-                }
-            } else if let Some(&start_u) = comp.iter().min() {
-                let mut path_stack: Vec<(usize, usize)> = vec![(start_u, 0)];
-                let mut seen = vec![false; comp.len()];
-                seen[comp_pos[start_u]] = true;
-                let mut found: Option<ParentItem> = None;
-                while let Some((node, next_idx)) = path_stack.last_mut() {
-                    let node = *node;
-                    let edges = &adj[node];
-                    let mut pushed = false;
-                    while *next_idx < edges.len() {
-                        let edge = &edges[*next_idx];
-                        *next_idx += 1;
-                        *edge_visits += 1;
-                        match edge.target {
-                            OwnerEdgeTarget::Root => {
-                                found = Some(edge.item.clone());
-                                break;
-                            }
-                            OwnerEdgeTarget::Node(w) if comp_pos[w] == usize::MAX => {
-                                if let Some(owner) = &resolved[w] {
-                                    found = Some(owner.clone());
-                                    break;
-                                }
-                            }
-                            OwnerEdgeTarget::Node(w) => {
-                                let pos = comp_pos[w];
-                                if !seen[pos] {
-                                    seen[pos] = true;
-                                    path_stack.push((w, 0));
-                                    pushed = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if found.is_some() {
-                        break;
-                    }
-                    if !pushed {
-                        path_stack.pop();
-                    }
-                }
-                if let Some(owner) = found {
-                    for (node, _) in path_stack {
-                        resolved[node] = Some(owner.clone());
-                    }
-                }
-            }
-            let remaining: Vec<usize> = comp
-                .iter()
-                .copied()
-                .filter(|&u| resolved[u].is_none())
-                .collect();
-            if !remaining.is_empty() {
-                remaining_nodes = Some(remaining);
-            }
-        }
-    }
-
-    for &u in comp {
-        comp_pos[u] = usize::MAX;
-    }
-    remaining_nodes
 }
 
 fn build_search_snippet(text: &str, query: &str, max_chars: usize) -> String {
@@ -7044,11 +6858,11 @@ mod tests {
         assert_eq!(
             measured,
             vec![
-                (64, 127, 254),
-                (128, 255, 510),
-                (256, 511, 1022),
-                (512, 1023, 2046),
-                (1000, 1999, 3998),
+                (64, 127, 253),
+                (128, 255, 509),
+                (256, 511, 1021),
+                (512, 1023, 2045),
+                (1000, 1999, 3997),
             ]
         );
 
@@ -7079,7 +6893,8 @@ mod tests {
         let (dead_resolved, dead_visits) =
             resolve_thread_owners_with_metrics("root", &dead_order, &dead_candidates);
         assert!(dead_resolved.is_empty());
-        assert_eq!(dead_visits, 2 * dead_edges);
+        assert!(dead_visits <= 2 * dead_edges);
+        assert_eq!(dead_visits, 0);
     }
 
     #[test]
@@ -7425,10 +7240,219 @@ mod tests {
         );
         assert!(direct_tail_ref_visits > 200_000);
         assert!(
-            direct_tail_visits <= 4 * direct_tail_edges,
+            direct_tail_visits <= 2 * direct_tail_edges,
             "expected linear O(V+E) visits for direct-seed + tail cycle, got {direct_tail_visits} > {}",
-            4 * direct_tail_edges
+            2 * direct_tail_edges
         );
+
+        let mut min_a_candidates: HashMap<String, Vec<ParentItem>> = HashMap::new();
+        min_a_candidates.insert(
+            "A".to_string(),
+            vec![node_edge("C".to_string(), "c-to-a", "tu-c")],
+        );
+        min_a_candidates.insert(
+            "B".to_string(),
+            vec![
+                node_edge("C".to_string(), "c-to-b", "tu-c"),
+                root_edge("root1", "tu1"),
+            ],
+        );
+        min_a_candidates.insert(
+            "C".to_string(),
+            vec![
+                node_edge("B".to_string(), "b-to-c", "tu-b"),
+                root_edge("root2", "tu2"),
+            ],
+        );
+        let (min_a_res, _) =
+            resolve_thread_owners_with_metrics("root", &trio_order, &min_a_candidates);
+        let (min_a_ref, _) = reference_dfs_resolve("root", &trio_order, &min_a_candidates);
+        assert_eq!(min_a_res, min_a_ref);
+        assert_eq!(min_a_res.get("A"), Some(&root_edge("root1", "tu1")));
+        assert_eq!(min_a_res.get("B"), Some(&root_edge("root1", "tu1")));
+        assert_eq!(min_a_res.get("C"), Some(&root_edge("root1", "tu1")));
+
+        let mut min_b_candidates = min_a_candidates.clone();
+        min_b_candidates.get_mut("C").expect("C").push(node_edge(
+            "D".to_string(),
+            "d-to-c",
+            "tu-d",
+        ));
+        min_b_candidates.insert(
+            "D".to_string(),
+            vec![
+                root_edge("root3", "tu3"),
+                node_edge("A".to_string(), "a-to-d", "tu-a"),
+            ],
+        );
+        let quad_order = vec![
+            "A".to_string(),
+            "B".to_string(),
+            "C".to_string(),
+            "D".to_string(),
+        ];
+        let (min_b_res, _) =
+            resolve_thread_owners_with_metrics("root", &quad_order, &min_b_candidates);
+        let (min_b_ref, _) = reference_dfs_resolve("root", &quad_order, &min_b_candidates);
+        assert_eq!(min_b_res, min_b_ref);
+        assert_eq!(min_b_res.get("A"), Some(&root_edge("root1", "tu1")));
+        assert_eq!(min_b_res.get("B"), Some(&root_edge("root1", "tu1")));
+        assert_eq!(min_b_res.get("C"), Some(&root_edge("root1", "tu1")));
+        assert_eq!(min_b_res.get("D"), Some(&root_edge("root3", "tu3")));
+
+        let n_adv = 1000usize;
+        let mut adv_a_order = Vec::with_capacity(n_adv);
+        let mut adv_a_candidates: HashMap<String, Vec<ParentItem>> = HashMap::with_capacity(n_adv);
+        for i in 0..n_adv {
+            let id = format!("AA{i}");
+            adv_a_order.push(id.clone());
+            let mut edges = Vec::new();
+            if i == 0 {
+                edges.push(root_edge("adv-a-root1", "tu-adv-1"));
+                edges.push(node_edge("AA1".to_string(), "aa-1-0", "tu-aa-1"));
+            } else if i + 1 < n_adv {
+                edges.push(node_edge(
+                    format!("AA{}", i - 1),
+                    &format!("aa-prev-{i}"),
+                    &format!("tu-aa-prev-{i}"),
+                ));
+                edges.push(node_edge(
+                    format!("AA{}", i + 1),
+                    &format!("aa-next-{i}"),
+                    &format!("tu-aa-next-{i}"),
+                ));
+                edges.push(root_edge("adv-a-root2", "tu-adv-2"));
+            } else {
+                edges.push(node_edge(
+                    format!("AA{}", i - 1),
+                    &format!("aa-prev-{i}"),
+                    &format!("tu-aa-prev-{i}"),
+                ));
+                edges.push(root_edge("adv-a-root2", "tu-adv-2"));
+            }
+            adv_a_candidates.insert(id, edges);
+        }
+        let adv_a_edges: usize = adv_a_candidates.values().map(Vec::len).sum();
+        assert_eq!(adv_a_edges, 2998);
+        let (adv_a_res, adv_a_visits) =
+            resolve_thread_owners_with_metrics("root", &adv_a_order, &adv_a_candidates);
+        let (adv_a_ref, _) = reference_dfs_resolve("root", &adv_a_order, &adv_a_candidates);
+        assert_eq!(adv_a_res, adv_a_ref);
+        assert_eq!(
+            adv_a_res.get("AA999"),
+            Some(&root_edge("adv-a-root1", "tu-adv-1"))
+        );
+        assert_eq!(adv_a_visits, 2998);
+        assert!(adv_a_visits <= 2 * adv_a_edges);
+
+        let m_adv = n_adv / 2;
+        let mut adv_b_order = Vec::with_capacity(n_adv);
+        let mut adv_b_candidates: HashMap<String, Vec<ParentItem>> = HashMap::with_capacity(n_adv);
+        for i in 0..m_adv {
+            let a_id = format!("BA{i}");
+            let b_id = format!("BB{i}");
+            adv_b_order.push(a_id.clone());
+            adv_b_order.push(b_id.clone());
+            let mut a_edges = vec![
+                node_edge(
+                    b_id.clone(),
+                    &format!("bb-to-ba-{i}"),
+                    &format!("tu-bb-{i}"),
+                ),
+                root_edge(
+                    if i % 2 == 0 {
+                        "adv-b-root0"
+                    } else {
+                        "adv-b-root1"
+                    },
+                    if i % 2 == 0 { "tu-b0" } else { "tu-b1" },
+                ),
+            ];
+            if i + 1 < m_adv {
+                a_edges.push(node_edge(
+                    format!("BA{}", i + 1),
+                    &format!("ba-next-{i}"),
+                    &format!("tu-ba-next-{i}"),
+                ));
+            }
+            if i > 0 {
+                a_edges.push(node_edge(
+                    format!("BA{}", i - 1),
+                    &format!("ba-prev-{i}"),
+                    &format!("tu-ba-prev-{i}"),
+                ));
+            }
+            adv_b_candidates.insert(a_id.clone(), a_edges);
+            adv_b_candidates.insert(
+                b_id,
+                vec![node_edge(
+                    a_id,
+                    &format!("ba-to-bb-{i}"),
+                    &format!("tu-ba-{i}"),
+                )],
+            );
+        }
+        let adv_b_edges: usize = adv_b_candidates.values().map(Vec::len).sum();
+        assert_eq!(adv_b_edges, 2498);
+        let (adv_b_res, adv_b_visits) =
+            resolve_thread_owners_with_metrics("root", &adv_b_order, &adv_b_candidates);
+        let (adv_b_ref, _) = reference_dfs_resolve("root", &adv_b_order, &adv_b_candidates);
+        assert_eq!(adv_b_res, adv_b_ref);
+        assert_eq!(adv_b_visits, 3498);
+        assert!(adv_b_visits <= 2 * adv_b_edges);
+
+        let mut rng_state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || -> u64 {
+            rng_state = rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = rng_state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        for case_idx in 0..5000usize {
+            let n_rand = 3 + (next_u64() as usize % 5);
+            let order: Vec<String> = (0..n_rand).map(|i| format!("N{i}")).collect();
+            let mut cands: HashMap<String, Vec<ParentItem>> = HashMap::with_capacity(n_rand);
+            for (u, u_id) in order.iter().enumerate() {
+                let deg = next_u64() as usize % 5;
+                let mut edges = Vec::with_capacity(deg);
+                for e_idx in 0..deg {
+                    let pick = next_u64() as usize % (n_rand + 4);
+                    if pick < n_rand {
+                        edges.push(node_edge(
+                            order[pick].clone(),
+                            &format!("e-{case_idx}-{u}-{e_idx}"),
+                            &format!("t-{u}-{e_idx}"),
+                        ));
+                    } else if pick < n_rand + 3 {
+                        let root_idx = pick - n_rand;
+                        edges.push(root_edge(
+                            &format!("r-{root_idx}"),
+                            &format!("rtu-{root_idx}"),
+                        ));
+                    } else {
+                        edges.push(node_edge(
+                            "ghost".to_string(),
+                            &format!("g-{u}-{e_idx}"),
+                            "tu-ghost",
+                        ));
+                    }
+                }
+                cands.insert(u_id.clone(), edges);
+            }
+            let total_edges: usize = cands.values().map(Vec::len).sum();
+            let (got, visits) = resolve_thread_owners_with_metrics("root", &order, &cands);
+            let (expected_ref, _) = reference_dfs_resolve("root", &order, &cands);
+            assert_eq!(
+                got, expected_ref,
+                "mismatch on random graph case {case_idx}"
+            );
+            assert!(
+                visits <= 2 * total_edges,
+                "non-linear visits on random graph case {case_idx}: {visits} > {}",
+                2 * total_edges
+            );
+        }
     }
 
     #[test]
