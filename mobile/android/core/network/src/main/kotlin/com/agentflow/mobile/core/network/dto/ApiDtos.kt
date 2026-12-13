@@ -353,6 +353,40 @@ data class AfActionDto(
 )
 
 @Serializable
+data class AfBoardRunReviewSlotDto(
+    val id: String? = null,
+    @SerialName("slot_id") val slotId: String? = null,
+    val reviewer: String = "",
+    val provider: String? = null,
+    @SerialName("account_id") val accountId: String? = null,
+    @SerialName("model_requested") val modelRequested: String? = null,
+    @SerialName("model_observed") val modelObserved: String? = null,
+    val effort: String? = null,
+    val status: String? = null,
+    val verdict: String? = null,
+    val sha: String? = null,
+    @SerialName("head_sha") val headSha: String? = null,
+    val reason: String? = null,
+    @SerialName("retry_at") val retryAt: String? = null,
+    @SerialName("next_check_at") val nextCheckAt: String? = null,
+    val invalidated: Boolean = false,
+    val seq: Int? = null,
+)
+
+@Serializable
+data class AfBoardRunReviewDto(
+    val floor: String? = null,
+    val required: Int? = null,
+    @SerialName("max_parallel") val maxParallel: Int? = null,
+    val independence: String? = null,
+    val round: Int? = null,
+    @SerialName("max_rounds") val maxRounds: Int? = null,
+    val sha: String? = null,
+    @SerialName("head_sha") val headSha: String? = null,
+    val slots: List<AfBoardRunReviewSlotDto> = emptyList(),
+)
+
+@Serializable
 data class AfRunDto(
     val run: String,
     val project: String? = null,
@@ -361,6 +395,7 @@ data class AfRunDto(
     val attempt: AfAttemptDto? = null,
     val actions: List<AfActionDto> = emptyList(),
     val waiting: AfWaitingDto? = null,
+    val review: AfBoardRunReviewDto? = null,
 )
 
 @Serializable
@@ -446,6 +481,18 @@ data class ProviderAccountsResponseDto(
 )
 
 @Serializable
+data class CapabilityEntryDto(
+    val state: String = "",
+    val reason: String? = null,
+)
+
+@Serializable
+data class CapabilitiesSnapshotDto(
+    val schema: Int = 0,
+    val items: Map<String, CapabilityEntryDto> = emptyMap(),
+)
+
+@Serializable
 data class SnapshotResponseDto(
     val seq: Long = 0L,
     val serverVersion: String = "",
@@ -457,6 +504,7 @@ data class SnapshotResponseDto(
     val roleSessions: RoleSessionsDto? = null,
     val af: AfStateDto? = null,
     val hostMode: String? = null,
+    val capabilities: CapabilitiesSnapshotDto? = null,
 )
 
 @Serializable

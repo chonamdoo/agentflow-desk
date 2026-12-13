@@ -1,0 +1,139 @@
+package com.agentflow.mobile.data.mapper
+
+import com.agentflow.mobile.core.model.ParallelReviewSlotStatus
+import com.agentflow.mobile.core.network.dto.AfBoardRunReviewDto
+import com.agentflow.mobile.core.network.dto.AfBoardRunReviewSlotDto
+import com.agentflow.mobile.core.network.dto.AfPrDto
+import com.agentflow.mobile.core.network.dto.AfProjectStateDto
+import com.agentflow.mobile.core.network.dto.AfRunDto
+import com.agentflow.mobile.core.network.dto.AfStateDto
+import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
+import com.agentflow.mobile.core.network.dto.CapabilityEntryDto
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ParallelReviewMapperTest {
+
+    private fun sampleAfState(review: AfBoardRunReviewDto, prSha: String = "abc1234"): AfStateDto = AfStateDto(
+        projects = listOf(
+            AfProjectStateDto(
+                id = "proj-1",
+                runs = listOf(AfRunDto(run = "run-c24", project = "proj-1", cardState = "PR_OPEN", review = review)),
+                prs = listOf(AfPrDto(run = "run-c24", sha = prSha, url = "https://example.test/pr/1")),
+            ),
+        ),
+    )
+
+    @Test
+    fun hidesParallelReviewWhenCapabilityUnavailableOrAbsent() {
+        assertFalse(ParallelReviewMapper.isParallelReviewAvailable(null))
+        assertFalse(
+            ParallelReviewMapper.isParallelReviewAvailable(
+                CapabilitiesSnapshotDto(
+                    schema = 1,
+                    items = mapOf("af.parallel_review" to CapabilityEntryDto(state = "unavailable", reason = "disabled")),
+                ),
+            ),
+        )
+        assertTrue(
+            ParallelReviewMapper.isParallelReviewAvailable(
+                CapabilitiesSnapshotDto(
+                    schema = 1,
+                    items = mapOf("af.parallel_review" to CapabilityEntryDto(state = "available")),
+                ),
+            ),
+        )
+
+        val reviewDto = AfBoardRunReviewDto(
+            floor = "cross_provider",
+            required = 2,
+            maxParallel = 2,
+            slots = listOf(
+                AfBoardRunReviewSlotDto(reviewer = "claude", verdict = "pass", sha = "abc1234"),
+                AfBoardRunReviewSlotDto(reviewer = "codex", verdict = "pass", sha = "abc1234"),
+            ),
+        )
+        val af = sampleAfState(reviewDto)
+
+        val hiddenCards = DeskMappers.mapBoard(af, emptyList(), nowMs = 1_000L, parallelReviewAvailable = false)
+        assertNull(hiddenCards.single().parallelReview)
+        val hiddenTargets = DeskMappers.mapEvidenceTargets(af, emptyList(), parallelReviewAvailable = false)
+        assertNull(hiddenTargets.single().parallelReview)
+
+        val visibleCards = DeskMappers.mapBoard(af, emptyList(), nowMs = 1_000L, parallelReviewAvailable = true)
+        assertNotNull(visibleCards.single().parallelReview)
+        assertTrue(visibleCards.single().parallelReview!!.isQuorumSatisfied)
+    }
+
+    @Test
+    fun enforcesThreeProviderSeparationSameProviderDedupStaleShaAndQuotaNeverAutoApprove() {
+        val mixed = ParallelReviewMapper.mapRunReview(
+            runId = "run-1",
+            projectId = "proj-1",
+            headSha = "new9999",
+            dto = AfBoardRunReviewDto(
+                floor = "cross_provider",
+                required = 2,
+                maxParallel = 3,
+                round = 2,
+                maxRounds = 3,
+                slots = listOf(
+                    AfBoardRunReviewSlotDto(reviewer = "claude", accountId = "acct-c1", modelRequested = "opus-5.5", verdict = "pass", sha = "old1111"),
+                    AfBoardRunReviewSlotDto(reviewer = "codex", accountId = "acct-x1", modelRequested = "gpt-5.4", status = "quota_exhausted", reason = "5h_limit", nextCheckAt = "14:00"),
+                    AfBoardRunReviewSlotDto(reviewer = "agy", accountId = "acct-a1", modelRequested = "gemini-4-neon", status = "in_progress"),
+                ),
+            ),
+            parallelReviewAvailable = true,
+        )!!
+
+        assertEquals(3, mixed.slots.size)
+        assertEquals(ParallelReviewSlotStatus.INVALIDATED_STALE_SHA, mixed.slots[0].effectiveStatus(mixed.headSha))
+        assertEquals(ParallelReviewSlotStatus.QUOTA_EXHAUSTED, mixed.slots[1].effectiveStatus(mixed.headSha))
+        assertEquals(ParallelReviewSlotStatus.IN_PROGRESS, mixed.slots[2].effectiveStatus(mixed.headSha))
+        assertEquals(0, mixed.distinctApprovedProviders)
+        assertTrue(mixed.hasStaleShaInvalidation)
+        assertTrue(mixed.hasQuotaExhaustion)
+        assertFalse(mixed.isQuorumSatisfied)
+
+        val sameProviderTwice = ParallelReviewMapper.mapRunReview(
+            runId = "run-2",
+            projectId = "proj-1",
+            headSha = "sha2222",
+            dto = AfBoardRunReviewDto(
+                floor = "cross_provider",
+                required = 2,
+                maxParallel = 2,
+                slots = listOf(
+                    AfBoardRunReviewSlotDto(reviewer = "claude", accountId = "acct-1", verdict = "pass", sha = "sha2222"),
+                    AfBoardRunReviewSlotDto(reviewer = "claude", accountId = "acct-2", verdict = "pass", sha = "sha2222"),
+                ),
+            ),
+            parallelReviewAvailable = true,
+        )!!
+        assertEquals(1, sameProviderTwice.distinctApprovedProviders)
+        assertFalse(sameProviderTwice.isQuorumSatisfied)
+
+        val revokedAndUnavailable = ParallelReviewMapper.mapRunReview(
+            runId = "run-3",
+            projectId = "proj-1",
+            headSha = "sha3333",
+            dto = AfBoardRunReviewDto(
+                floor = "cross_provider",
+                required = 2,
+                slots = listOf(
+                    AfBoardRunReviewSlotDto(reviewer = "claude", verdict = "pass", sha = "sha3333", invalidated = true, reason = "auth_revoked"),
+                    AfBoardRunReviewSlotDto(reviewer = "codex", status = "unavailable"),
+                ),
+            ),
+            parallelReviewAvailable = true,
+        )!!
+        assertEquals(ParallelReviewSlotStatus.INVALIDATED_AUTH_REVOKED, revokedAndUnavailable.slots[0].effectiveStatus("sha3333"))
+        assertEquals(ParallelReviewSlotStatus.UNAVAILABLE, revokedAndUnavailable.slots[1].effectiveStatus("sha3333"))
+        assertEquals(0, revokedAndUnavailable.distinctApprovedProviders)
+        assertFalse(revokedAndUnavailable.isQuorumSatisfied)
+    }
+}

@@ -53,6 +53,8 @@ import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.DiffLineKind
 import com.agentflow.mobile.core.model.EvidenceDetail
 import com.agentflow.mobile.core.model.EvidenceTarget
+import com.agentflow.mobile.core.model.ParallelReviewProgress
+import com.agentflow.mobile.core.model.ParallelReviewSlotStatus
 import com.agentflow.mobile.core.model.PrimaryUiLabels
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
@@ -243,6 +245,12 @@ fun EvidenceListScreen(
                         target.headSha?.let { MonoTag(it.take(7)) }
                         target.actions.firstOrNull()?.let { MonoTag(it.label) }
                     }
+                    target.parallelReview?.let { review ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            MonoTag(review.quorumSummaryLabel())
+                            if (review.isSingleIndependence) MonoTag("단일 리뷰")
+                        }
+                    }
                 }
             }
         }
@@ -257,6 +265,12 @@ fun EvidenceListScreen(
                         CardStateBadge(target.cardState)
                         target.headSha?.let { MonoTag(it.take(7)) }
                         target.actions.firstOrNull()?.let { MonoTag(it.label) }
+                    }
+                    target.parallelReview?.let { review ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            MonoTag(review.quorumSummaryLabel())
+                            if (review.isSingleIndependence) MonoTag("단일 리뷰")
+                        }
                     }
                 }
             }
@@ -291,6 +305,11 @@ fun EvidenceDetailScreen(
                     CardStateBadge(target.cardState)
                     target.headSha?.let { MonoTag(it.take(7)) }
                 }
+            }
+        }
+        target.parallelReview?.let { review ->
+            item(key = "parallel-review-${review.runId}") {
+                ParallelReviewProgressCard(review)
             }
         }
         if (!unlocked) {
@@ -533,3 +552,90 @@ private fun DiffLineRow(line: RunDiffLine?, width: Int? = null) {
 }
 
 private fun Modifier.androidxWidth(dp: Int): Modifier = this.then(Modifier.width(dp.dp))
+
+@Composable
+private fun ParallelReviewProgressCard(review: ParallelReviewProgress) {
+    val tokens = AgentFlowTokens.colors
+    DsCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("병렬 리뷰 · 정족수", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+            StatusPill(
+                text = review.quorumSummaryLabel(),
+                tone = when {
+                    review.isQuorumSatisfied -> StatusTone.DONE
+                    review.hasChangesRequested || review.hasStaleShaInvalidation || review.hasAuthRevocation -> StatusTone.FAILED
+                    else -> StatusTone.NEEDS
+                },
+            )
+        }
+        Text(
+            review.concurrencyLabel(),
+            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+            color = tokens.fg3,
+        )
+        if (review.isSingleIndependence) {
+            MonoTag("단일 리뷰")
+        }
+        if (review.hasStaleShaInvalidation) {
+            NoticeBox(
+                title = "커밋 변경으로 이전 리뷰 무효",
+                body = "최신 SHA(${review.headSha?.take(7).orEmpty()})와 다른 커밋의 이전 승인은 정족수에 반영되지 않습니다.",
+                tone = NoticeTone.WARN,
+            )
+        }
+        if (review.hasQuotaExhaustion) {
+            NoticeBox(
+                title = "사용량 소진 슬롯 보류",
+                body = "사용량 소진·미응답은 자동 승인으로 바뀌지 않습니다.",
+                tone = NoticeTone.WARN,
+            )
+        }
+        if (review.slots.isEmpty()) {
+            Text("기록된 리뷰 슬롯이 없습니다", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+        } else {
+            review.slots.forEach { slot ->
+                val eff = slot.effectiveStatus(review.headSha)
+                val tone = when (eff) {
+                    ParallelReviewSlotStatus.APPROVED -> StatusTone.DONE
+                    ParallelReviewSlotStatus.CHANGES_REQUESTED,
+                    ParallelReviewSlotStatus.INVALIDATED_STALE_SHA,
+                    ParallelReviewSlotStatus.INVALIDATED_AUTH_REVOKED,
+                    ParallelReviewSlotStatus.FAILED,
+                    -> StatusTone.FAILED
+                    else -> StatusTone.NEEDS
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            slot.displayChipLabel(review.headSha),
+                            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                            color = tokens.fg,
+                        )
+                        StatusPill(eff.labelKo, tone)
+                    }
+                    val detailParts = listOfNotNull(
+                        slot.accountId?.let { "계정 $it" },
+                        slot.reviewedSha?.let { "SHA ${it.take(7)}" },
+                        slot.reason,
+                        slot.nextCheckAt?.let { "다음 확인 $it" },
+                    )
+                    if (detailParts.isNotEmpty()) {
+                        Text(
+                            detailParts.joinToString(" · "),
+                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                            color = tokens.fg3,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
