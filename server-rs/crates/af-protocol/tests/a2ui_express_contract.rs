@@ -1285,3 +1285,61 @@ fn legacy_flat_block_checks_top_level_and_content_fields_independently() {
         A2UiRejectionCode::AuthorityMimicry
     );
 }
+
+const HOST_PRIVILEGED_SRC: &str = "$/serverId = \"rust-analyzer\"\nroot = Card(Button(Text(\"설치 요청\"), action=Event(\"lsp.install.request\", { serverId: $/serverId })))";
+
+fn host_privileged_surface(template: &str) -> af_protocol::A2UiCompiledSurface {
+    let opts = A2UiCompileOptions::for_host_template("ls3-card", template).expect("host template");
+    compile_a2ui_express(HOST_PRIVILEGED_SRC, &opts).expect("host template compiles")
+}
+
+fn server_id_update() -> A2UiDataModelUpdate {
+    A2UiDataModelUpdate::SetPath {
+        path: "/serverId".to_string(),
+        value: json!("clangd"),
+    }
+}
+
+#[test]
+fn revalidate_cannot_downgrade_host_template_issuer_through_options() {
+    let surface = host_privileged_surface("ls3_install_proposal");
+    let untrusted = A2UiCompileOptions::for_untrusted_model("ls3-card");
+    let other_host = A2UiCompileOptions::for_host_template("ls3-card", "other_template")
+        .expect("other host template");
+
+    for options in [&untrusted, &other_host] {
+        let updated = surface
+            .revalidate_with_data_update(&server_id_update(), options)
+            .expect("host surface keeps its issuer and stays valid");
+        assert_eq!(updated.issuer, surface.issuer);
+        assert_eq!(
+            updated.issuer,
+            A2UiSurfaceIssuer::host_template("ls3_install_proposal").expect("tpl")
+        );
+        assert_eq!(updated.data_model["serverId"], json!("clangd"));
+    }
+}
+
+#[test]
+fn revalidate_cannot_elevate_untrusted_surface_through_host_options() {
+    let mut surface = host_privileged_surface("ls3_install_proposal");
+    surface.issuer = A2UiSurfaceIssuer::UntrustedModel;
+    let host_options = A2UiCompileOptions::for_host_template("ls3-card", "ls3_install_proposal")
+        .expect("host template");
+
+    let err = surface
+        .revalidate_with_data_update(&server_id_update(), &host_options)
+        .expect_err("host options must not lift an untrusted surface to privileged actions");
+    assert_eq!(err.code, A2UiRejectionCode::PrivilegedActionForbidden);
+
+    let merge = A2UiDataModelUpdate::MergeRoot(
+        json!({ "serverId": "clangd" })
+            .as_object()
+            .cloned()
+            .expect("object"),
+    );
+    let err = surface
+        .revalidate_with_data_update(&merge, &host_options)
+        .expect_err("merge update path also binds the surface issuer");
+    assert_eq!(err.code, A2UiRejectionCode::PrivilegedActionForbidden);
+}
