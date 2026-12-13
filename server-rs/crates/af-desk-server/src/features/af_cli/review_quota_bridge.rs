@@ -5,8 +5,8 @@ use af_protocol::review_policy::{
     ReviewCandidateProbe, ReviewCandidateRuntimeSignal, ReviewFallbackTrigger, ReviewFloor,
     ReviewPolicy, ReviewPolicyError, ReviewPolicyErrorCode, ReviewQuotaTelemetryState,
     ReviewQuotaWindow, ReviewSlot, ReviewSupportCatalog, RoundSlotAssignment,
-    SlotReviewerSelection, SlotReviewerSelectionInput, classify_quota_window_id,
-    parse_quota_window_status, select_slot_reviewer_candidate,
+    SlotReviewerSelection, SlotReviewerSelectionInput, canonical_account_key,
+    classify_quota_window_id, parse_quota_window_status, select_slot_reviewer_candidate,
 };
 use chrono::DateTime;
 use serde_json::Value;
@@ -95,22 +95,35 @@ fn find_db_account<'a>(
     provider: &str,
     account_id: &str,
 ) -> Option<&'a Value> {
-    let norm_provider = normalize_provider_key(provider);
-    let target_id = account_id.trim();
+    let target_key = canonical_account_key(provider, account_id);
     accounts.iter().find(|acc| {
-        let acc_provider = acc
+        let Some(acc_provider) = acc
             .get("providerKind")
             .or_else(|| acc.get("provider"))
             .and_then(Value::as_str)
-            .map(normalize_provider_key);
-        let acc_id = acc.get("id").and_then(Value::as_str).map(str::trim);
-        acc_provider.as_deref() == Some(norm_provider.as_str()) && acc_id == Some(target_id)
+        else {
+            return false;
+        };
+        let Some(acc_id) = acc.get("id").and_then(Value::as_str) else {
+            return false;
+        };
+        canonical_account_key(acc_provider, acc_id) == target_key
     })
+}
+
+fn is_archived_field(val: Option<&Value>) -> bool {
+    match val {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Bool(b)) => *b,
+        Some(_) => true,
+    }
 }
 
 fn is_db_account_inactive(acc: &Value) -> bool {
     let disabled = acc.get("enabled").and_then(Value::as_bool) == Some(false);
-    let archived = acc.get("archivedAt").is_some_and(|v| !v.is_null());
+    let archived =
+        is_archived_field(acc.get("archivedAt")) || is_archived_field(acc.get("archived_at"));
     disabled || archived
 }
 
@@ -121,9 +134,6 @@ pub fn resolve_candidate_billing_mode(
     unit_credential: Option<&str>,
 ) -> ReviewCandidateBillingMode {
     if let Some(acc) = find_db_account(accounts, provider, account_id) {
-        if is_db_account_inactive(acc) {
-            return ReviewCandidateBillingMode::Unknown;
-        }
         return acc
             .get("authMode")
             .or_else(|| acc.get("auth_mode"))
@@ -132,7 +142,7 @@ pub fn resolve_candidate_billing_mode(
             .unwrap_or(ReviewCandidateBillingMode::Unknown);
     }
 
-    if account_id.trim() == DEFAULT_ACCOUNT_ID {
+    if canonical_account_key(provider, account_id).1 == DEFAULT_ACCOUNT_ID {
         return unit_credential
             .map(ReviewCandidateBillingMode::from_auth_mode)
             .unwrap_or(ReviewCandidateBillingMode::Unknown);
@@ -155,13 +165,16 @@ pub fn resolve_candidate_access_state(
         if unit_logged_in == Some(false) {
             return ReviewCandidateAccessState::Revoked;
         }
+        if unit_usable == Some(false) {
+            return ReviewCandidateAccessState::Unknown;
+        }
         if unit_logged_in == Some(true) || unit_usable == Some(true) {
             return ReviewCandidateAccessState::Active;
         }
         return ReviewCandidateAccessState::Unknown;
     }
 
-    if account_id.trim() == DEFAULT_ACCOUNT_ID {
+    if canonical_account_key(provider, account_id).1 == DEFAULT_ACCOUNT_ID {
         if unit_logged_in == Some(false) {
             return ReviewCandidateAccessState::Revoked;
         }
@@ -187,8 +200,7 @@ fn find_live_override<'a>(
     overrides: &'a [ReviewCandidateLiveOverride],
     candidate: &ReviewCandidate,
 ) -> Option<&'a ReviewCandidateLiveOverride> {
-    let norm_provider = normalize_provider_key(&candidate.provider);
-    let target_account = candidate.account_id.trim();
+    let target_key = canonical_account_key(&candidate.provider, &candidate.account_id);
     let cand_model = candidate
         .model
         .as_deref()
@@ -197,9 +209,7 @@ fn find_live_override<'a>(
 
     let mut account_fallback: Option<&'a ReviewCandidateLiveOverride> = None;
     for ov in overrides {
-        if normalize_provider_key(&ov.provider) != norm_provider
-            || ov.account_id.trim() != target_account
-        {
+        if canonical_account_key(&ov.provider, &ov.account_id) != target_key {
             continue;
         }
         let ov_model = ov.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -854,6 +864,295 @@ mod tests {
             snap["items"]["af.parallel_review"],
             json!({ "state": "unavailable", "reason": "disabled" }),
             "af.parallel_review must remain disabled during RP2: {snap}"
+        );
+    }
+
+    #[test]
+    fn default_provider_prefixed_account_id_canonicalizes_for_override_and_inactive_db() {
+        let now_ms = 1_765_000_000_000i64;
+        let mut catalog = catalog_all();
+        for p in &mut catalog.providers {
+            p.allowed_accounts.push("default".to_string());
+        }
+
+        let accounts = vec![json!({
+            "id": "default:agy",
+            "providerKind": "agy",
+            "label": "Default Agy",
+            "authMode": "subscription_cli",
+            "enabled": false
+        })];
+
+        assert_eq!(
+            resolve_candidate_billing_mode(&[], "claude", "default:claude", Some("host_session")),
+            ReviewCandidateBillingMode::Subscription
+        );
+        assert_eq!(
+            resolve_candidate_access_state(&[], "claude", "default:claude", Some(true), Some(true)),
+            ReviewCandidateAccessState::Active
+        );
+        assert_eq!(
+            resolve_candidate_access_state(&accounts, "agy", "default", Some(true), Some(true)),
+            ReviewCandidateAccessState::Revoked
+        );
+
+        let claude_default_policy = ReviewPolicy {
+            revision: Some("rev-def-1".to_string()),
+            parallel: false,
+            max_rounds: 2,
+            slots: vec![ReviewSlot {
+                id: "slot-default-claude".to_string(),
+                primary: ReviewCandidate {
+                    provider: "claude".to_string(),
+                    account_id: "default".to_string(),
+                    model: Some("claude-opus-5-5".to_string()),
+                    effort: Some("high".to_string()),
+                },
+                backups: vec![ReviewCandidate {
+                    provider: "codex".to_string(),
+                    account_id: "default".to_string(),
+                    model: Some("gpt-6-3-astra".to_string()),
+                    effort: Some("high".to_string()),
+                }],
+            }],
+        };
+
+        let override_sel = select_review_slot_candidate_from_db(&DbReviewSlotSelectionInput {
+            policy: &claude_default_policy,
+            slot_id: "slot-default-claude",
+            floor: ReviewFloor::Single,
+            min_approvals: 1,
+            catalog: &catalog,
+            accounts: &[],
+            unit_hints: &default_unit_hints(),
+            live_overrides: &[ReviewCandidateLiveOverride {
+                provider: "claude".to_string(),
+                account_id: "default:claude".to_string(),
+                model: None,
+                access: Some(ReviewCandidateAccessState::Active),
+                billing_mode: None,
+                telemetry: None,
+                signal: Some(ReviewCandidateRuntimeSignal::RateLimited429 {
+                    retry_after_ms: Some(now_ms + 10_000),
+                }),
+                resolved_model: None,
+            }],
+            db_windows: &[],
+            attempted_candidates: &[],
+            other_slot_assignments: &[],
+            trigger: ReviewFallbackTrigger::Initial,
+            now_ms,
+            max_cache_age_ms: DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+        })
+        .expect("select default claude override");
+        assert_eq!(
+            override_sel.decision,
+            SlotReviewerDecision::Hold {
+                reason: ReviewQuotaHoldReason::RateLimited429
+            }
+        );
+
+        let agy_default_policy = ReviewPolicy {
+            revision: Some("rev-def-2".to_string()),
+            parallel: false,
+            max_rounds: 2,
+            slots: vec![ReviewSlot {
+                id: "slot-default-agy".to_string(),
+                primary: ReviewCandidate {
+                    provider: "agy".to_string(),
+                    account_id: "default".to_string(),
+                    model: Some("gemini-4-neon".to_string()),
+                    effort: Some("high".to_string()),
+                },
+                backups: vec![ReviewCandidate {
+                    provider: "codex".to_string(),
+                    account_id: "default".to_string(),
+                    model: Some("gpt-6-3-astra".to_string()),
+                    effort: Some("high".to_string()),
+                }],
+            }],
+        };
+
+        let agy_sel = select_review_slot_candidate_from_db(&DbReviewSlotSelectionInput {
+            policy: &agy_default_policy,
+            slot_id: "slot-default-agy",
+            floor: ReviewFloor::Single,
+            min_approvals: 1,
+            catalog: &catalog,
+            accounts: &accounts,
+            unit_hints: &default_unit_hints(),
+            live_overrides: &[ReviewCandidateLiveOverride {
+                provider: "agy".to_string(),
+                account_id: "default".to_string(),
+                model: None,
+                access: Some(ReviewCandidateAccessState::Active),
+                billing_mode: None,
+                telemetry: None,
+                signal: None,
+                resolved_model: None,
+            }],
+            db_windows: &[],
+            attempted_candidates: &[],
+            other_slot_assignments: &[],
+            trigger: ReviewFallbackTrigger::Initial,
+            now_ms,
+            max_cache_age_ms: DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+        })
+        .expect("select inactive default agy");
+        assert_eq!(
+            agy_sel.decision,
+            SlotReviewerDecision::UseBackup {
+                backup_index: 0,
+                candidate: ReviewCandidate {
+                    provider: "codex".to_string(),
+                    account_id: "default".to_string(),
+                    model: Some("gpt-6-3-astra".to_string()),
+                    effort: Some("high".to_string()),
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn inactive_db_account_preserves_billing_mode_for_entitlement_fallback_and_blocks_spoofing() {
+        let now_ms = 1_765_000_000_000i64;
+        let accounts = vec![
+            json!({
+                "id": "acc-c1",
+                "providerKind": "claude",
+                "label": "Claude 1 Disabled",
+                "authMode": "subscription_cli",
+                "enabled": false
+            }),
+            json!({
+                "id": "acc-c-api",
+                "providerKind": "claude",
+                "label": "Claude API Disabled",
+                "authMode": "api_key",
+                "enabled": false
+            }),
+            json!({
+                "id": "acc-c2",
+                "providerKind": "claude",
+                "label": "Claude 2 Active",
+                "authMode": "subscription_cli",
+                "enabled": true
+            }),
+        ];
+
+        assert_eq!(
+            resolve_candidate_billing_mode(&accounts, "claude", "acc-c1", None),
+            ReviewCandidateBillingMode::Subscription
+        );
+        assert_eq!(
+            resolve_candidate_billing_mode(&accounts, "claude", "acc-c-api", None),
+            ReviewCandidateBillingMode::PaidApi
+        );
+
+        let policy = ReviewPolicy {
+            revision: Some("rev-inact-1".to_string()),
+            parallel: false,
+            max_rounds: 2,
+            slots: vec![ReviewSlot {
+                id: "slot-a".to_string(),
+                primary: ReviewCandidate {
+                    provider: "claude".to_string(),
+                    account_id: "acc-c1".to_string(),
+                    model: Some("claude-opus-5-5".to_string()),
+                    effort: Some("high".to_string()),
+                },
+                backups: vec![
+                    ReviewCandidate {
+                        provider: "claude".to_string(),
+                        account_id: "acc-c-api".to_string(),
+                        model: Some("claude-opus-5-5".to_string()),
+                        effort: Some("high".to_string()),
+                    },
+                    ReviewCandidate {
+                        provider: "claude".to_string(),
+                        account_id: "acc-c2".to_string(),
+                        model: Some("claude-opus-5-5".to_string()),
+                        effort: Some("high".to_string()),
+                    },
+                ],
+            }],
+        };
+
+        let sel = select_review_slot_candidate_from_db(&DbReviewSlotSelectionInput {
+            policy: &policy,
+            slot_id: "slot-a",
+            floor: ReviewFloor::Single,
+            min_approvals: 1,
+            catalog: &catalog_all(),
+            accounts: &accounts,
+            unit_hints: &default_unit_hints(),
+            live_overrides: &[ReviewCandidateLiveOverride {
+                provider: "claude".to_string(),
+                account_id: "acc-c-api".to_string(),
+                model: None,
+                access: Some(ReviewCandidateAccessState::Active),
+                billing_mode: Some(ReviewCandidateBillingMode::Subscription),
+                telemetry: None,
+                signal: None,
+                resolved_model: None,
+            }],
+            db_windows: &[],
+            attempted_candidates: &[],
+            other_slot_assignments: &[],
+            trigger: ReviewFallbackTrigger::Initial,
+            now_ms,
+            max_cache_age_ms: DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+        })
+        .expect("select after inactive primary");
+
+        assert_eq!(
+            sel.skipped_backups[0].reason,
+            BackupSkipReason::UnauthorizedPaidSwitch
+        );
+        assert_eq!(
+            sel.decision,
+            SlotReviewerDecision::UseBackup {
+                backup_index: 1,
+                candidate: ReviewCandidate {
+                    provider: "claude".to_string(),
+                    account_id: "acc-c2".to_string(),
+                    model: Some("claude-opus-5-5".to_string()),
+                    effort: Some("high".to_string()),
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn unit_unusable_prevents_active_and_archived_at_variants_are_consistent() {
+        let accounts = vec![
+            json!({
+                "id": "acc-c1",
+                "providerKind": "claude",
+                "authMode": "subscription_cli",
+                "enabled": true,
+                "archivedAt": "   "
+            }),
+            json!({
+                "id": "acc-c2",
+                "providerKind": "claude",
+                "authMode": "subscription_cli",
+                "enabled": true,
+                "archived_at": "2026-12-13T00:00:00Z"
+            }),
+        ];
+
+        assert_eq!(
+            resolve_candidate_access_state(&accounts, "claude", "acc-c1", Some(true), Some(true)),
+            ReviewCandidateAccessState::Active
+        );
+        assert_eq!(
+            resolve_candidate_access_state(&accounts, "claude", "acc-c1", Some(false), Some(true)),
+            ReviewCandidateAccessState::Unknown
+        );
+        assert_eq!(
+            resolve_candidate_access_state(&accounts, "claude", "acc-c2", Some(true), Some(true)),
+            ReviewCandidateAccessState::Revoked
         );
     }
 }

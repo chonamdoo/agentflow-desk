@@ -144,6 +144,7 @@ pub enum ReviewQuotaHoldReason {
     UnknownWindowStatus,
     CandidateNotInCatalog,
     DuplicateReviewerAccount,
+    CrossProviderCollapse,
     AllCandidatesExhausted,
     NoEligibleBackup,
 }
@@ -325,6 +326,7 @@ struct ReconciledWindow<'a> {
     reset_time_changed: bool,
     conflicting_reset_time: bool,
     status_override: Option<ReviewQuotaWindowStatus>,
+    stale_override: bool,
 }
 
 pub fn classify_quota_window_id(
@@ -385,7 +387,7 @@ pub fn parse_quota_window_status(raw: &str) -> ReviewQuotaWindowStatus {
     }
 }
 
-fn canonical_account_key(provider: &str, account_id: &str) -> (String, String) {
+pub fn canonical_account_key(provider: &str, account_id: &str) -> (String, String) {
     let norm_provider = normalize_provider_key(provider);
     let trimmed = account_id.trim();
     let default_prefixed_match = trimmed
@@ -429,13 +431,17 @@ fn match_model_scope(
     candidate_model: Option<&str>,
     resolved_model: Option<&str>,
 ) -> ModelScopeMatch {
+    let scope_trimmed = scope.trim();
+    if scope_trimmed.is_empty() {
+        return ModelScopeMatch::Indeterminate;
+    }
     let cand_m = candidate_model.map(str::trim).filter(|s| !s.is_empty());
     let res_m = resolved_model.map(str::trim).filter(|s| !s.is_empty());
     if cand_m.is_none() && res_m.is_none() {
         return ModelScopeMatch::Indeterminate;
     }
-    if cand_m.is_some_and(|m| model_token_matches_scope(m, scope))
-        || res_m.is_some_and(|m| model_token_matches_scope(m, scope))
+    if cand_m.is_some_and(|m| model_token_matches_scope(m, scope_trimmed))
+        || res_m.is_some_and(|m| model_token_matches_scope(m, scope_trimmed))
     {
         ModelScopeMatch::Matched
     } else {
@@ -519,6 +525,7 @@ fn reconcile_matching_windows<'a>(
                         reset_time_changed: false,
                         conflicting_reset_time: false,
                         status_override: None,
+                        stale_override: window.stale,
                     },
                 );
             }
@@ -536,6 +543,7 @@ fn reconcile_matching_windows<'a>(
                             reset_time_changed: changed,
                             conflicting_reset_time: false,
                             status_override: None,
+                            stale_override: window.stale,
                         };
                     }
                     (Some(old_t), Some(new_t)) if new_t < old_t => {
@@ -550,6 +558,7 @@ fn reconcile_matching_windows<'a>(
                             reset_time_changed: changed,
                             conflicting_reset_time: false,
                             status_override: None,
+                            stale_override: window.stale,
                         };
                     }
                     (Some(_), None) => {
@@ -562,11 +571,10 @@ fn reconcile_matching_windows<'a>(
                             existing.reset_time_changed = true;
                             existing.conflicting_reset_time = true;
                         }
+                        existing.stale_override |= window.stale;
                         let cur_status = existing.status_override.unwrap_or(existing.window.status);
                         if status_severity_rank(window.status) > status_severity_rank(cur_status) {
                             existing.status_override = Some(window.status);
-                            existing.window = window;
-                        } else if window.stale && !existing.window.stale {
                             existing.window = window;
                         }
                     }
@@ -612,8 +620,16 @@ fn find_candidate_probe<'a>(
     account_fallback
 }
 
-fn is_window_cache_stale(window: &ReviewQuotaWindow, now_ms: i64, max_cache_age_ms: i64) -> bool {
-    if window.stale || window.status == ReviewQuotaWindowStatus::Stale {
+fn is_window_cache_stale(
+    window: &ReviewQuotaWindow,
+    stale_override: bool,
+    now_ms: i64,
+    max_cache_age_ms: i64,
+) -> bool {
+    if window.stale || stale_override || window.status == ReviewQuotaWindowStatus::Stale {
+        return true;
+    }
+    if max_cache_age_ms < 0 {
         return true;
     }
     let Some(observed_ms) = window.observed_at_ms else {
@@ -622,7 +638,7 @@ fn is_window_cache_stale(window: &ReviewQuotaWindow, now_ms: i64, max_cache_age_
     if observed_ms > now_ms {
         return true;
     }
-    max_cache_age_ms >= 0 && now_ms.saturating_sub(observed_ms) > max_cache_age_ms
+    now_ms.saturating_sub(observed_ms) > max_cache_age_ms
 }
 
 fn merge_earliest_recheck(
@@ -672,8 +688,9 @@ fn hold_priority(reason: ReviewQuotaHoldReason) -> u8 {
         ReviewQuotaHoldReason::UnknownWindowStatus => 9,
         ReviewQuotaHoldReason::CandidateNotInCatalog => 10,
         ReviewQuotaHoldReason::DuplicateReviewerAccount => 11,
-        ReviewQuotaHoldReason::AllCandidatesExhausted => 12,
-        ReviewQuotaHoldReason::NoEligibleBackup => 13,
+        ReviewQuotaHoldReason::CrossProviderCollapse => 12,
+        ReviewQuotaHoldReason::AllCandidatesExhausted => 13,
+        ReviewQuotaHoldReason::NoEligibleBackup => 14,
     }
 }
 
@@ -740,7 +757,12 @@ pub fn evaluate_candidate_quota(input: &CandidateQuotaInput<'_>) -> CandidateQuo
             let eff_status = entry.status_override.unwrap_or(w.status);
 
             let scope_match = match w.kind {
-                ReviewQuotaWindowKind::ModelScoped => match w.model_scope.as_deref() {
+                ReviewQuotaWindowKind::ModelScoped => match w
+                    .model_scope
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     Some(scope) => match_model_scope(
                         scope,
                         normalized_candidate.model.as_deref(),
@@ -757,7 +779,12 @@ pub fn evaluate_candidate_quota(input: &CandidateQuotaInput<'_>) -> CandidateQuo
                 continue;
             }
 
-            let cache_stale = is_window_cache_stale(w, input.now_ms, input.max_cache_age_ms);
+            let cache_stale = is_window_cache_stale(
+                w,
+                entry.stale_override,
+                input.now_ms,
+                input.max_cache_age_ms,
+            );
 
             if scope_match == ModelScopeMatch::Indeterminate {
                 if eff_status != ReviewQuotaWindowStatus::Available || cache_stale {
@@ -1300,6 +1327,25 @@ pub fn select_slot_reviewer_candidate(
                                 slot_id,
                                 decision: SlotReviewerDecision::Hold {
                                     reason: ReviewQuotaHoldReason::DuplicateReviewerAccount,
+                                },
+                                selected_evaluation: None,
+                                primary_evaluation: Some(primary_eval),
+                                skipped_backups: Vec::new(),
+                                recheck_evidence: Some(evidence),
+                            };
+                        }
+                        if would_collapse_cross_provider_floor(
+                            &slot_id,
+                            &validated_primary.provider,
+                            input.floor,
+                            input.min_approvals,
+                            input.total_policy_slots,
+                            input.other_slot_assignments,
+                        ) {
+                            return SlotReviewerSelection {
+                                slot_id,
+                                decision: SlotReviewerDecision::Hold {
+                                    reason: ReviewQuotaHoldReason::CrossProviderCollapse,
                                 },
                                 selected_evaluation: None,
                                 primary_evaluation: Some(primary_eval),
@@ -2291,5 +2337,172 @@ mod tests {
                 reason: FallbackRefusalReason::ChangesVerdictCannotFallback
             }
         );
+    }
+
+    #[test]
+    fn same_timestamp_stale_or_merge_is_symmetric_and_preserves_higher_severity() {
+        let target = cand("claude", "acc-c1", Some("claude-opus-5-5"));
+        let probe = active_sub_probe("claude", "acc-c1");
+        let obs_ts = T0 - 1_000;
+        let reset_ts = T0 + FIVE_H_MS;
+
+        let exhausted_fresh = window(
+            "claude",
+            "acc-c1",
+            "5h",
+            ReviewQuotaWindowStatus::Exhausted,
+            Some(reset_ts),
+            Some(obs_ts),
+        );
+        let mut available_stale = window(
+            "claude",
+            "acc-c1",
+            "5h",
+            ReviewQuotaWindowStatus::Available,
+            Some(reset_ts),
+            Some(obs_ts),
+        );
+        available_stale.stale = true;
+
+        let forward = evaluate_candidate_quota(&CandidateQuotaInput {
+            candidate: &target,
+            probe: Some(&probe),
+            windows: &[exhausted_fresh.clone(), available_stale.clone()],
+            now_ms: T0,
+            max_cache_age_ms: DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+        });
+        let reverse = evaluate_candidate_quota(&CandidateQuotaInput {
+            candidate: &target,
+            probe: Some(&probe),
+            windows: &[available_stale, exhausted_fresh],
+            now_ms: T0,
+            max_cache_age_ms: DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+        });
+
+        assert_eq!(forward, reverse);
+        assert_eq!(
+            forward.availability,
+            CandidateAvailability::Held(ReviewQuotaHoldReason::StaleCache)
+        );
+        assert_eq!(forward.blocking_windows.len(), 1);
+        assert_eq!(
+            forward.blocking_windows[0].status,
+            ReviewQuotaWindowStatus::Exhausted
+        );
+        assert_eq!(forward.blocking_windows[0].resets_at_ms, Some(reset_ts));
+    }
+
+    #[test]
+    fn use_primary_blocks_cross_provider_collapse_in_two_slot_round() {
+        let catalog = sample_catalog();
+        let slot = ReviewSlot {
+            id: "slot-a".to_string(),
+            primary: cand("claude", "acc-c1", Some("claude-opus-5-5")),
+            backups: vec![cand("agy", "acc-g1", Some("gemini-4-neon"))],
+        };
+        let probes = vec![
+            active_sub_probe("claude", "acc-c1"),
+            active_sub_probe("agy", "acc-g1"),
+        ];
+        let other_slot_same_provider = vec![RoundSlotAssignment {
+            slot_id: "slot-b".to_string(),
+            provider: "claude".to_string(),
+            account_id: "acc-c2".to_string(),
+        }];
+
+        let cross = select_slot_reviewer_candidate(&SlotReviewerSelectionInput {
+            slot: &slot,
+            floor: ReviewFloor::CrossProvider,
+            min_approvals: 2,
+            total_policy_slots: 2,
+            catalog: &catalog,
+            probes: &probes,
+            windows: &[],
+            attempted_candidates: &[],
+            other_slot_assignments: &other_slot_same_provider,
+            trigger: ReviewFallbackTrigger::Initial,
+            now_ms: T0,
+            max_cache_age_ms: DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+        });
+        assert_eq!(
+            cross.decision,
+            SlotReviewerDecision::Hold {
+                reason: ReviewQuotaHoldReason::CrossProviderCollapse
+            }
+        );
+
+        let single = select_slot_reviewer_candidate(&SlotReviewerSelectionInput {
+            slot: &slot,
+            floor: ReviewFloor::Single,
+            min_approvals: 1,
+            total_policy_slots: 2,
+            catalog: &catalog,
+            probes: &probes,
+            windows: &[],
+            attempted_candidates: &[],
+            other_slot_assignments: &other_slot_same_provider,
+            trigger: ReviewFallbackTrigger::Initial,
+            now_ms: T0,
+            max_cache_age_ms: DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+        });
+        assert_eq!(
+            single.decision,
+            SlotReviewerDecision::UsePrimary {
+                candidate: cand("claude", "acc-c1", Some("claude-opus-5-5"))
+            }
+        );
+    }
+
+    #[test]
+    fn whitespace_model_scope_and_negative_max_cache_age_fail_closed() {
+        let target = cand("claude", "acc-c1", Some("claude-opus-5-5"));
+        let probe = active_sub_probe("claude", "acc-c1");
+
+        let blank_scope_window = ReviewQuotaWindow {
+            provider: "claude".to_string(),
+            account_id: "acc-c1".to_string(),
+            window_id: "model-blank".to_string(),
+            kind: ReviewQuotaWindowKind::ModelScoped,
+            model_scope: Some("   ".to_string()),
+            status: ReviewQuotaWindowStatus::Exhausted,
+            resets_at_ms: Some(T0 + FIVE_H_MS),
+            resets_at_raw: None,
+            resets_at_invalid: false,
+            observed_at_ms: Some(T0 - 500),
+            stale: false,
+        };
+        let blank_eval = evaluate_candidate_quota(&CandidateQuotaInput {
+            candidate: &target,
+            probe: Some(&probe),
+            windows: &[blank_scope_window],
+            now_ms: T0,
+            max_cache_age_ms: DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+        });
+        assert_eq!(
+            blank_eval.availability,
+            CandidateAvailability::Held(ReviewQuotaHoldReason::UncertainModelScope)
+        );
+        assert!(!blank_eval.permits_fallback);
+
+        let fresh_ok = window(
+            "claude",
+            "acc-c1",
+            "5h",
+            ReviewQuotaWindowStatus::Available,
+            None,
+            Some(T0),
+        );
+        let negative_age_eval = evaluate_candidate_quota(&CandidateQuotaInput {
+            candidate: &target,
+            probe: Some(&probe),
+            windows: &[fresh_ok],
+            now_ms: T0,
+            max_cache_age_ms: -1,
+        });
+        assert_eq!(
+            negative_age_eval.availability,
+            CandidateAvailability::Held(ReviewQuotaHoldReason::StaleCache)
+        );
+        assert!(!negative_age_eval.permits_fallback);
     }
 }
