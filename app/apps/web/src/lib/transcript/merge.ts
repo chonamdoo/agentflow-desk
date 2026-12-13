@@ -96,6 +96,15 @@ export function mergeTranscripts(have: TranscriptState, next: TranscriptState): 
       continue;
     }
     const ownerTurn = turns[entry.turnId];
+    if (
+      ownerTurn?.status === "interrupted" &&
+      sameSeq &&
+      prev?.item.status === "cancelled" &&
+      entry.item.status !== "cancelled"
+    ) {
+      items[id] = position === undefined ? prev : { ...prev, position };
+      continue;
+    }
     const resolvedItem =
       ownerTurn?.status === "interrupted" && entry.item.status === "in_progress"
         ? { ...entry.item, status: "cancelled" as const }
@@ -103,6 +112,11 @@ export function mergeTranscripts(have: TranscriptState, next: TranscriptState): 
     const nextEntry: ItemEntry =
       resolvedItem === entry.item ? entry : { ...entry, item: resolvedItem };
     items[id] = position === undefined ? nextEntry : { ...nextEntry, position };
+  }
+  for (const [id, entry] of Object.entries(items)) {
+    if (turns[entry.turnId]?.status === "interrupted" && entry.item.status === "in_progress") {
+      items[id] = { ...entry, item: { ...entry.item, status: "cancelled" } };
+    }
   }
   const threads: Record<string, ThreadState> = {};
   for (const id of new Set([...Object.keys(back.threads), ...Object.keys(front.threads)])) {

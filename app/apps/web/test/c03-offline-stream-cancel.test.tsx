@@ -5,8 +5,9 @@ import type {
   SessionSnapshot,
   TranscriptMessage,
 } from "@codeden/contracts";
-import { onlineManager } from "@tanstack/react-query";
+import { onlineManager, QueryClient } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionComposer } from "@/components/composer/composer";
@@ -16,6 +17,8 @@ import { QueuedMessages } from "@/components/thread/queued-messages";
 import type { CodeDenClient } from "@/lib/api/client";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
+import { startHostHeartbeat } from "@/lib/host-connection";
+import { isClientDisconnected } from "@/lib/offline-guard";
 import { applyTranscriptMessage } from "@/lib/transcript/apply-transcript";
 import { coversTranscript, mergeTranscripts } from "@/lib/transcript/merge";
 import {
@@ -31,6 +34,18 @@ import { getDraft, newSessionDraftKey, useComposerStore } from "@/stores/compose
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { renderWithClient } from "./utils";
+
+function ProjectSwitchStartHarness() {
+  const [projectId, setProjectId] = useState("p-alpha");
+  return (
+    <div>
+      <button type="button" data-testid="switch-project" onClick={() => setProjectId("p-beta")}>
+        Switch
+      </button>
+      <StartComposer kind="pm" projectId={projectId} />
+    </div>
+  );
+}
 
 function setBrowserOnline(online: boolean): void {
   Object.defineProperty(window.navigator, "onLine", {
@@ -547,5 +562,194 @@ describe("C03 #822 disconnected stream cancel and late chunk / completion guards
     const afterStale = applyTranscriptMessage(merged, staleRunningMsg);
     expect(afterStale.turns.u1?.status).toBe("interrupted");
     expect(afterStale.items.a1?.item.status).toBe("cancelled");
+  });
+
+  it("keeps same-seq cancelled item from being overwritten by completed and cancels leftover in_progress items in mergeTranscripts and applyTranscriptMessage", () => {
+    const session = makeSession({ id: "s-r2-merge", rootThreadId: "t1" });
+    const baseTurn: SessionSnapshot["turns"][number] = {
+      id: "u1",
+      threadId: "t1",
+      sessionId: session.id,
+      status: "running",
+      startedAt: "2026-12-13T00:00:01.000Z",
+      completedAt: null,
+      error: null,
+    };
+    const runningItem: SessionSnapshot["items"][number] = {
+      sessionId: session.id,
+      threadId: "t1",
+      turnId: "u1",
+      position: 1,
+      item: { id: "a1", kind: "assistant_message", status: "in_progress", text: "partial" },
+      createdAt: "2026-12-13T00:00:01.000Z",
+      updatedAt: "2026-12-13T00:00:01.000Z",
+    };
+    const baseSnap: SessionSnapshot = {
+      seq: 10,
+      session,
+      threads: [
+        {
+          id: "t1",
+          sessionId: session.id,
+          parentThreadId: null,
+          parentItemId: null,
+          title: null,
+          agentType: null,
+          createdAt: "2026-12-13T00:00:00.000Z",
+        },
+      ],
+      turns: [baseTurn],
+      items: [runningItem],
+      earlierTurns: 0,
+    };
+
+    const cancelledState = transcriptFromSnapshot({
+      ...baseSnap,
+      seq: 10,
+      turns: [{ ...baseTurn, status: "interrupted", completedAt: "2026-12-13T00:00:05.000Z" }],
+      items: [
+        {
+          ...runningItem,
+          item: { id: "a1", kind: "assistant_message", status: "cancelled", text: "partial" },
+        },
+      ],
+    });
+    const lateCompletedSameSeq = transcriptFromSnapshot({
+      ...baseSnap,
+      seq: 10,
+      turns: [{ ...baseTurn, status: "completed", completedAt: "2026-12-13T00:00:06.000Z" }],
+      items: [
+        {
+          ...runningItem,
+          item: {
+            id: "a1",
+            kind: "assistant_message",
+            status: "completed",
+            text: "late completed",
+          },
+        },
+      ],
+    });
+    const mergedSameSeq = mergeTranscripts(cancelledState, lateCompletedSameSeq);
+    expect(mergedSameSeq.turns.u1?.status).toBe("interrupted");
+    expect(mergedSameSeq.items.a1?.item).toMatchObject({ status: "cancelled", text: "partial" });
+
+    const runningOlder = transcriptFromSnapshot(baseSnap);
+    const interruptedWithoutItems = transcriptFromSnapshot({
+      ...baseSnap,
+      seq: 11,
+      turns: [{ ...baseTurn, status: "interrupted", completedAt: "2026-12-13T00:00:07.000Z" }],
+      items: [],
+    });
+    const mergedOlderItem = mergeTranscripts(runningOlder, interruptedWithoutItems);
+    expect(mergedOlderItem.turns.u1?.status).toBe("interrupted");
+    expect(mergedOlderItem.items.a1?.item.status).toBe("cancelled");
+
+    const appliedWithoutItems = applyTranscriptMessage(runningOlder, {
+      type: "transcript",
+      sessionId: session.id,
+      seq: 11,
+      threads: [],
+      turns: [{ ...baseTurn, status: "interrupted", completedAt: "2026-12-13T00:00:07.000Z" }],
+      items: [],
+    });
+    expect(appliedWithoutItems.turns.u1?.status).toBe("interrupted");
+    expect(appliedWithoutItems.items.a1?.item.status).toBe("cancelled");
+  });
+
+  it("immediately probes health and clears disconnected on socket open and window online after prolonged offline misses, and cleans up listener on stop", async () => {
+    const base = createMockClient();
+    const listeners = new Set<(state: "connecting" | "open" | "closed") => void>();
+    let healthy = false;
+    const getHealth = vi.fn(async () => {
+      if (!healthy) throw new Error("offline");
+      return base.getHealth();
+    });
+    const client: CodeDenClient = {
+      ...base,
+      getHealth,
+      onConnectionChange: (listener) => {
+        listeners.add(listener);
+        listener("open");
+        return () => listeners.delete(listener);
+      },
+    };
+    const emitSocket = (state: "connecting" | "open" | "closed") => {
+      for (const listener of listeners) listener(state);
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const stop = startHostHeartbeat(client, queryClient, {
+      intervalMs: 60_000,
+      timeoutMs: 1_000,
+      missThreshold: 2,
+    });
+
+    try {
+      useConnectionStore.getState().recordHeartbeatMiss(1_000, 2);
+      useConnectionStore.getState().recordHeartbeatMiss(2_000, 2);
+      expect(useConnectionStore.getState().disconnected).toBe(true);
+      expect(isClientDisconnected()).toBe(true);
+
+      healthy = true;
+      emitSocket("closed");
+      emitSocket("open");
+      await waitFor(() => expect(useConnectionStore.getState().disconnected).toBe(false));
+      expect(isClientDisconnected()).toBe(false);
+
+      healthy = false;
+      useConnectionStore.getState().recordHeartbeatMiss(3_000, 2);
+      useConnectionStore.getState().recordHeartbeatMiss(4_000, 2);
+      expect(useConnectionStore.getState().disconnected).toBe(true);
+
+      healthy = true;
+      window.dispatchEvent(new Event("online"));
+      await waitFor(() => expect(useConnectionStore.getState().disconnected).toBe(false));
+      expect(isClientDisconnected()).toBe(false);
+    } finally {
+      stop();
+    }
+
+    const callsAfterStop = getHealth.mock.calls.length;
+    useConnectionStore.getState().recordHeartbeatMiss(5_000, 2);
+    useConnectionStore.getState().recordHeartbeatMiss(6_000, 2);
+    window.dispatchEvent(new Event("online"));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(getHealth.mock.calls.length).toBe(callsAfterStop);
+  });
+
+  it("restores StartComposer failed draft only to its originating project draft key after switching project", async () => {
+    const deferred = Promise.withResolvers<{ sessionId: string; status: "sent" }>();
+    const base = createMockClient();
+    const orchSend = vi.fn<CodeDenClient["orchestration"]["send"]>(() => deferred.promise);
+    const client: CodeDenClient = {
+      ...base,
+      orchestration: { ...base.orchestration, send: orchSend },
+    };
+
+    renderWithClient(<ProjectSwitchStartHarness />, client);
+
+    const textarea = screen.getByLabelText("Message") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "alpha draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    await waitFor(() => expect(orchSend).toHaveBeenCalledTimes(1));
+    expect(getDraft(useComposerStore.getState(), roleDraftKey("pm", "p-alpha")).text).toBe("");
+
+    fireEvent.click(screen.getByTestId("switch-project"));
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "beta draft" } });
+
+    await act(async () => {
+      deferred.reject(new ApiRequestError(500, "internal", "boom"));
+      await deferred.promise.catch(() => undefined);
+    });
+
+    await waitFor(() =>
+      expect(getDraft(useComposerStore.getState(), roleDraftKey("pm", "p-alpha")).text).toBe(
+        "alpha draft",
+      ),
+    );
+    expect(getDraft(useComposerStore.getState(), roleDraftKey("pm", "p-beta")).text).toBe(
+      "beta draft",
+    );
   });
 });

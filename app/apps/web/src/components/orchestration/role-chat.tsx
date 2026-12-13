@@ -113,31 +113,32 @@ export function StartComposer({
   const activeItem = suggestions.items[suggestions.active];
   const [startedAt, setStartedAt] = useState<number | null>(null);
   const restoreFailedDraft = (
+    targetDraftKey: string,
     fallbackText: string,
     snapshot: ReturnType<typeof getDraft> | undefined,
   ) => {
-    const live = getDraft(useComposerStore.getState(), key);
+    const live = getDraft(useComposerStore.getState(), targetDraftKey);
     if (!live.text) {
-      setText(key, snapshot?.text ?? fallbackText);
+      setText(targetDraftKey, snapshot?.text ?? fallbackText);
     }
     if (live.attachments.length === 0 && snapshot?.attachments.length) {
-      addAttachments(key, snapshot.attachments);
+      addAttachments(targetDraftKey, snapshot.attachments);
     }
   };
   const send = useMutation({
     networkMode: "always",
     retry: false,
-    mutationFn: ({ input }: { input: UserInputInit; token: number }) => {
+    mutationFn: ({ input }: { input: UserInputInit; token: number; draftKey: string }) => {
       if (isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
       return client.orchestration.send(role, projectId, input);
     },
-    onMutate: () => {
-      const snapshot = getDraft(useComposerStore.getState(), key);
+    onMutate: ({ draftKey: targetDraftKey }) => {
+      const snapshot = getDraft(useComposerStore.getState(), targetDraftKey);
       setStartedAt(Date.now());
-      clear(key);
-      return { snapshot };
+      clear(targetDraftKey);
+      return { snapshot, draftKey: targetDraftKey };
     },
     onSettled: (_d, _e, { token }) => {
       if (sendInFlightRef.current === token) {
@@ -145,15 +146,15 @@ export function StartComposer({
       }
       setStartedAt(null);
     },
-    onError: (e, { input }, context) => {
-      restoreFailedDraft(input.text, context?.snapshot);
+    onError: (e, { input, draftKey: targetDraftKey }, context) => {
+      restoreFailedDraft(context?.draftKey ?? targetDraftKey, input.text, context?.snapshot);
       toast.error(t("role.sendError"), { description: e.message });
     },
   });
   const sendHomeProject = useMutation({
     networkMode: "always",
     retry: false,
-    mutationFn: ({ input }: { input: UserInputInit; token: number }) => {
+    mutationFn: ({ input }: { input: UserInputInit; token: number; draftKey: string }) => {
       if (isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
@@ -161,18 +162,18 @@ export function StartComposer({
         ? activeHomeController.sendTargeted(input)
         : Promise.resolve(null);
     },
-    onMutate: () => {
-      const snapshot = getDraft(useComposerStore.getState(), key);
-      clear(key);
-      return { snapshot };
+    onMutate: ({ draftKey: targetDraftKey }) => {
+      const snapshot = getDraft(useComposerStore.getState(), targetDraftKey);
+      clear(targetDraftKey);
+      return { snapshot, draftKey: targetDraftKey };
     },
     onSettled: (_d, _e, { token }) => {
       if (sendInFlightRef.current === token) {
         sendInFlightRef.current = 0;
       }
     },
-    onError: (e, { input }, context) => {
-      restoreFailedDraft(input.text, context?.snapshot);
+    onError: (e, { input, draftKey: targetDraftKey }, context) => {
+      restoreFailedDraft(context?.draftKey ?? targetDraftKey, input.text, context?.snapshot);
       toast.error(t("role.sendError"), { description: formatHomeProjectRequestError(e) });
     },
   });
@@ -199,13 +200,14 @@ export function StartComposer({
       toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
       return;
     }
+    const targetDraftKey = key;
     const token = ++sendTokenRef.current;
     sendInFlightRef.current = token;
     if (decision?.kind === "send") {
-      sendHomeProject.mutate({ input, token });
+      sendHomeProject.mutate({ input, token, draftKey: targetDraftKey });
       return;
     }
-    send.mutate({ input, token });
+    send.mutate({ input, token, draftKey: targetDraftKey });
   };
   const pick = (insert: string) => {
     if (!suggestions.trigger) return;

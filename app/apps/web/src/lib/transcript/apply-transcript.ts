@@ -218,6 +218,14 @@ export function applyTranscriptMessage(
       else t.itemIds.splice(at, 0, r.item.id);
     }
   }
+  for (const [id, entry] of Object.entries(state.items)) {
+    if (
+      state.turns[entry.turnId]?.status === "interrupted" &&
+      entry.item.status === "in_progress"
+    ) {
+      state.items[id] = { ...entry, item: { ...entry.item, status: "cancelled" } };
+    }
+  }
   if (msg.usage) state.usage = msg.usage;
   return state;
 }
