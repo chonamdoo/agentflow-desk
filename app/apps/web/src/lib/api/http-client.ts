@@ -514,12 +514,17 @@ export function rankMentions(list: SessionFileList, query: string): MentionCandi
 
 /** `POST /api/sessions` answers 409 for a conflict; that body is a result, not an error. */
 async function fetchStart(origin: string, input: unknown): Promise<StartSessionResponse> {
-  const res = await fetch(`${origin}/api/sessions`, {
-    method: "POST",
-    credentials: "include",
-    headers: { "content-type": "application/json", accept: "application/json" },
-    body: JSON.stringify(input),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${origin}/api/sessions`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify(input),
+    });
+  } catch {
+    throw new ApiRequestError(0, "network", "Can't reach the AgentFlow server");
+  }
   const json: unknown = await res.json().catch(() => null);
   const parsed = StartSessionResponse.safeParse(json);
   if (parsed.success) return parsed.data;

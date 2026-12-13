@@ -1,7 +1,7 @@
 import type { Attachment, QueuedMessage, Session } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { FileText, ListOrdered, Pencil, SendHorizontal, Trash2 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ImageGallery, ImageThumbnail } from "@/components/common/image-viewer";
 import { useNow } from "@/components/factory-view/hooks";
@@ -11,6 +11,11 @@ import { useClient } from "@/lib/api";
 import { attachmentGallery } from "@/lib/attachments";
 import { ageShort } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
+import {
+  createOfflineApiError,
+  isClientDisconnected,
+  offlineActionErrorMessage,
+} from "@/lib/offline-guard";
 import { useSnapshotData } from "@/lib/queries";
 import { queueKey, queuePosition, senderLabel, useQueuedMessages } from "@/lib/queue";
 import { cn } from "@/lib/utils";
@@ -67,32 +72,62 @@ function QueuedRow({
   const client = useClient();
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState<string | null>(null);
+  const actionInFlightRef = useRef(false);
   const refresh = () => queryClient.invalidateQueries({ queryKey: queueKey(session.id) });
-  // A 409 means delivery took the message first: say so and let the list catch up.
   const onError = (e: Error) => {
     toast.error(e.message || "Couldn't change the queued message");
     void refresh();
   };
   const edit = useMutation({
-    mutationFn: (text: string) => client.queue.edit(session.id, message.id, text),
+    networkMode: "always",
+    retry: false,
+    mutationFn: (text: string) => {
+      if (isClientDisconnected()) {
+        return Promise.reject(createOfflineApiError());
+      }
+      return client.queue.edit(session.id, message.id, text);
+    },
     onSuccess: () => {
       setDraft(null);
       void refresh();
     },
     onError,
+    onSettled: () => {
+      actionInFlightRef.current = false;
+    },
   });
   const remove = useMutation({
-    mutationFn: () => client.queue.remove(session.id, message.id),
+    networkMode: "always",
+    retry: false,
+    mutationFn: () => {
+      if (isClientDisconnected()) {
+        return Promise.reject(createOfflineApiError());
+      }
+      return client.queue.remove(session.id, message.id);
+    },
     onSuccess: () => void refresh(),
     onError,
+    onSettled: () => {
+      actionInFlightRef.current = false;
+    },
   });
   const sendNow = useMutation({
-    mutationFn: () => client.queue.sendNow(session.id, message.id),
+    networkMode: "always",
+    retry: false,
+    mutationFn: () => {
+      if (isClientDisconnected()) {
+        return Promise.reject(createOfflineApiError());
+      }
+      return client.queue.sendNow(session.id, message.id);
+    },
     onSuccess: () => {
       toast("Sent to the running turn");
       void refresh();
     },
     onError,
+    onSettled: () => {
+      actionInFlightRef.current = false;
+    },
   });
   const gallery = useMemo(
     () => attachmentGallery(message.input.attachments, client.artifactUrl),
@@ -101,9 +136,35 @@ function QueuedRow({
   const busy = edit.isPending || remove.isPending || sendNow.isPending;
   const from = senderLabel(message.from);
   const save = () => {
-    if (draft === null) return;
-    if (draft.trim() === message.input.text.trim()) setDraft(null);
-    else edit.mutate(draft.trim());
+    if (draft === null || busy || actionInFlightRef.current) return;
+    if (draft.trim() === message.input.text.trim()) {
+      setDraft(null);
+      return;
+    }
+    if (isClientDisconnected()) {
+      toast.error(offlineActionErrorMessage());
+      return;
+    }
+    actionInFlightRef.current = true;
+    edit.mutate(draft.trim());
+  };
+  const handleSendNow = () => {
+    if (busy || actionInFlightRef.current) return;
+    if (isClientDisconnected()) {
+      toast.error(offlineActionErrorMessage());
+      return;
+    }
+    actionInFlightRef.current = true;
+    sendNow.mutate();
+  };
+  const handleRemove = () => {
+    if (busy || actionInFlightRef.current) return;
+    if (isClientDisconnected()) {
+      toast.error(offlineActionErrorMessage());
+      return;
+    }
+    actionInFlightRef.current = true;
+    remove.mutate();
   };
 
   return (
@@ -179,7 +240,7 @@ function QueuedRow({
               aria-label="Send now"
               title="Send now, into the running turn"
               disabled={busy}
-              onClick={() => sendNow.mutate()}
+              onClick={handleSendNow}
             >
               <SendHorizontal />
             </Button>
@@ -200,7 +261,7 @@ function QueuedRow({
             aria-label="Delete"
             title="Delete"
             disabled={busy}
-            onClick={() => remove.mutate()}
+            onClick={handleRemove}
           >
             <Trash2 />
           </Button>

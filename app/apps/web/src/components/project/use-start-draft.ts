@@ -26,6 +26,11 @@ import {
   localConflict,
   type ResolvedDraft,
 } from "@/lib/new-session";
+import {
+  createOfflineApiError,
+  isClientDisconnected,
+  offlineActionErrorMessage,
+} from "@/lib/offline-guard";
 import { snapshotKey } from "@/lib/queries";
 import { getDraft, newSessionDraftKey, useComposerStore } from "@/stores/composer";
 import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
@@ -43,8 +48,8 @@ async function ensureInSnapshot(client: CodeDenClient, queryClient: QueryClient,
     queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
       s && !has(s) ? { ...s, sessions: [...s.sessions, session] } : s,
     );
-  } catch {
-    // The realtime event brings it; the view shows the first message meanwhile.
+  } catch (error) {
+    console.debug("ensureInSnapshot deferred to realtime event", error);
   }
 }
 
@@ -96,6 +101,7 @@ export function useStartDraft(
     options: getNewSessionDraft(useNewSessionStore.getState(), projectId),
   });
   const decided = useRef<ReturnType<typeof capture> | null>(null);
+  const sendInFlightRef = useRef(false);
   const complete = (submitted: ReturnType<typeof capture>, sessionId: string) => {
     const current = capture();
     const unchanged = current.draft === submitted.draft && current.options === submitted.options;
@@ -122,20 +128,23 @@ export function useStartDraft(
 
   const start = useMutation({
     mutationKey,
+    networkMode: "always",
+    retry: false,
     mutationFn: async ({
       input,
     }: {
       input: UserInputInit;
       submitted: ReturnType<typeof capture>;
     }) => {
-      // Sent again while the card is up: the server closes the conflict this replaces.
+      if (isClientDisconnected()) {
+        throw createOfflineApiError();
+      }
       const replaced = conflict && isPersisted(conflict.record) ? conflict.record.id : undefined;
       const request = buildStartRequest(projectId, input, resolved, workKey);
       const result = await client.startSession(
         replaced ? { ...request, replacesConflict: replaced } : request,
       );
       if (result.status === "conflict") {
-        // The server persisted the conflict (409 with `conflictId`); show that record.
         const persisted = result.conflictId
           ? (await client.listConflicts({ projectId })).find((c) => c.id === result.conflictId)
           : undefined;
@@ -168,6 +177,9 @@ export function useStartDraft(
     onError: (e) => {
       policy.refresh();
       toast.error("Couldn't start the session", { description: e.message });
+    },
+    onSettled: () => {
+      sendInFlightRef.current = false;
     },
   });
 
@@ -234,7 +246,14 @@ export function useStartDraft(
 
   return {
     send: (input: UserInputInit) => {
-      if (policy.message || queryClient.isMutating({ mutationKey })) return;
+      if (policy.message || sendInFlightRef.current || queryClient.isMutating({ mutationKey })) {
+        return;
+      }
+      if (isClientDisconnected()) {
+        toast.error("Couldn't start the session", { description: offlineActionErrorMessage() });
+        return;
+      }
+      sendInFlightRef.current = true;
       start.mutate({ input, submitted: capture() });
     },
     sending,
