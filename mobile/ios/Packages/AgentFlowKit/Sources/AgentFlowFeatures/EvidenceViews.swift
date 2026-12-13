@@ -21,6 +21,7 @@ public struct EvidenceListView: View {
     @State private var page = ProjectPage.overview
     @State private var choosing = false
     @State private var searching = false
+    @State private var searchQuery = ""
 
     public init(
         board: BoardStore,
@@ -64,181 +65,271 @@ public struct EvidenceListView: View {
             allRuns.filter { $0.projectId == selected }
         } ?? allRuns
         let issues = projects?.state.issues.filter { $0.projectId == activeSelection } ?? []
+        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filteredProjects = trimmedQuery.isEmpty
+            ? projectItems
+            : projectItems.filter { project in
+                project.name.localizedCaseInsensitiveContains(trimmedQuery)
+                    || project.sessions.contains { $0.title.localizedCaseInsensitiveContains(trimmedQuery) }
+            }
+        let totalSessionCount = projectItems.reduce(0) { $0 + $1.sessions.count }
 
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                if connection.state.activeProfile == nil {
-                    EmptyStateCard(
-                        title: "연결된 Desk가 없습니다",
-                        detail: "기기를 연결하면 등록된 프로젝트와 작업 · PR 변경 내용을 볼 수 있습니다.",
-                        actionTitle: "기기 연결",
-                        action: onPair
-                    )
-                } else {
-                    if let projError = projects?.state.errorMessage {
-                        RefusalNoticeBanner(title: "프로젝트를 불러오지 못했습니다", detail: projError)
-                    }
-
-                    if let projects {
-                        HStack {
-                            Button { choosing = true } label: {
-                                Label(activeSelection == nil ? "프로젝트 선택 · \(projectItems.count)개" : "프로젝트 전환", systemImage: "folder")
-                                    .frame(minHeight: 44)
-                            }
-                            if activeSelection != nil {
-                                Button("전체 목록") { select(nil) }.frame(minHeight: 44)
-                            }
-                            Spacer()
-                            if let onOpenSession {
-                                Button { searching = true } label: {
-                                    Label("전체 검색", systemImage: "magnifyingglass").frame(minHeight: 44)
-                                }
-                                .keyboardShortcut("k")
-                                .sheet(isPresented: $searching) {
-                                    TranscriptSearch(store: projects, connection: connection) { session, project in
-                                        searching = false
-                                        onOpenSession(session, project)
-                                    }
-                                }
-                            }
+        VStack(spacing: 0) {
+            AgentFlowMobileHeader(
+                title: selectedProject?.name ?? "프로젝트 목록",
+                leading: {
+                    if activeSelection != nil {
+                        AgentFlowCircleIconButton(systemName: "arrow.left", accessibilityLabel: "전체 목록") {
+                            select(nil)
                         }
-                        .sheet(isPresented: $choosing) {
-                            ProjectChooser(store: projects, connection: connection, selected: activeSelection, home: false) { project in
-                                select(project)
-                            }
+                    } else if projects != nil {
+                        AgentFlowCircleIconButton(
+                            systemName: "folder",
+                            accessibilityLabel: "프로젝트 선택 · \(projectItems.count)개"
+                        ) {
+                            choosing = true
                         }
+                    } else {
+                        Color.clear.frame(width: 44, height: 44)
                     }
-
-                    if let onOpenQa, activeSelection == nil {
-                        Button(action: onOpenQa) {
-                            NavRowLabel(
-                                title: "모바일 QA",
-                                subtitle: qaPendingCount > 0 ? "승인 대기 \(qaPendingCount)건 · 결과 및 증거 확인" : "요청 조회·승인·결과 확인"
-                            )
-                            .agentFlowCard()
+                },
+                trailing: {
+                    if onOpenSession != nil, projects != nil {
+                        AgentFlowCircleIconButton(systemName: "clock", accessibilityLabel: "전체 검색") {
+                            searching = true
                         }
-                        .buttonStyle(TactileCardButtonStyle())
+                        .keyboardShortcut("k")
+                    } else {
+                        Color.clear.frame(width: 44, height: 44)
                     }
-
-                    if (activeSelection == nil ? projectItems.isEmpty : selectedProject == nil) && visibleRuns.isEmpty {
+                }
+            )
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    if connection.state.activeProfile == nil {
                         EmptyStateCard(
-                            title: "등록된 프로젝트나 진행 중인 작업이 없습니다",
-                            detail: "프로젝트 선택에서 추가를 누르면 연결된 Desk의 저장소를 등록할 수 있습니다."
+                            title: "연결된 Desk가 없습니다",
+                            detail: "기기를 연결하면 등록된 프로젝트와 작업 · PR 변경 내용을 볼 수 있습니다.",
+                            actionTitle: "기기 연결",
+                            action: onPair
                         )
-                    }
+                    } else {
+                        if let projError = projects?.state.errorMessage {
+                            RefusalNoticeBanner(title: "프로젝트를 불러오지 못했습니다", detail: projError)
+                        }
 
-                    if activeSelection == nil, projects != nil {
-                        let directory = ProjectDirectory(projectItems)
-                        projectRows("고정", directory.pinned)
-                        projectRows("최근 대화", directory.recent)
-                        projectRows("프로젝트", directory.other)
-                    }
-                    if let project = selectedProject {
-                        let projectRuns = page == .tasks ? visibleRuns.filter { $0.projectId == project.id } : []
-                        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                            SectionHeading(text: project.name)
-                            if !project.path.isEmpty {
-                                Text(project.path)
-                                    .font(AgentFlowFont.monoXxs)
-                                    .foregroundStyle(palette.fg4)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-                            if let projects {
-                                ProjectWorkspace(project: project, store: projects, connection: connection, open: onOpenSession, page: $page)
-                            }
-                            if page == .tasks && projectRuns.isEmpty && issues.isEmpty {
-                                Text("표시할 작업이나 PR이 없습니다.").foregroundStyle(.secondary)
-                            }
-                            if page == .overview && project.sessions.isEmpty {
-                                Text("아직 시작된 대화나 작업이 없습니다")
-                                    .font(AgentFlowFont.xxs)
+                        if activeSelection == nil, projects != nil {
+                            HStack(spacing: AgentFlowSpace.u3) {
+                                Image(systemName: "list.bullet")
+                                    .font(.system(size: 16, weight: .medium))
                                     .foregroundStyle(palette.fg3)
-                                    .padding(AgentFlowSpace.u3)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .agentFlowCard()
+                                TextField("프로젝트 또는 대화 제목", text: $searchQuery)
+                                    .font(AgentFlowFont.body)
+                                    .foregroundStyle(palette.fg)
+                                if !searchQuery.isEmpty {
+                                    Button {
+                                        searchQuery = ""
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .foregroundStyle(palette.fg4)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("검색어 지우기")
+                                }
                             }
-                            ForEach(page == .overview ? project.sessions : []) { session in
-                                Button {
-                                    onOpenSession?(session, project)
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        Text(session.title)
-                                            .font(AgentFlowFont.ui.weight(.semibold))
-                                            .foregroundStyle(palette.fg)
-                                            .multilineTextAlignment(.leading)
-                                        AgentFlowWrapLayout(spacing: 7) {
-                                            StatusPill(text: session.statusLabelKo, tone: session.statusTone)
-                                            if let linkedCardState = session.linkedCardState {
-                                                CardStateBadge(state: linkedCardState)
-                                            }
-                                            KindTag("대화")
-                                            if let provider = session.provider {
-                                                KindTag(provider)
-                                            }
-                                            if let model = session.model {
-                                                KindTag(model)
+                            .padding(.horizontal, AgentFlowSpace.u4)
+                            .frame(minHeight: 47)
+                            .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s1))
+                            .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+                        }
+
+                        if projects != nil {
+                            HStack(spacing: AgentFlowSpace.u3) {
+                                if activeSelection != nil {
+                                    Button("프로젝트 전환") { choosing = true }
+                                        .font(AgentFlowFont.ui.weight(.medium))
+                                        .foregroundStyle(palette.accent)
+                                        .frame(minHeight: 44)
+                                        .contentShape(Rectangle())
+                                } else if onOpenSession != nil {
+                                    Button { searching = true } label: {
+                                        HStack(spacing: AgentFlowSpace.u1) {
+                                            Text(totalSessionCount > 0 ? "대화 \(totalSessionCount)개에서 찾기" : "전체 검색")
+                                            Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold))
+                                        }
+                                        .font(AgentFlowFont.ui.weight(.medium))
+                                        .foregroundStyle(palette.accent)
+                                        .frame(minHeight: 44)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                                }
+                                Spacer(minLength: 0)
+                            }
+                        }
+
+                        if (activeSelection == nil ? projectItems.isEmpty : selectedProject == nil) && visibleRuns.isEmpty {
+                            EmptyStateCard(
+                                title: "등록된 프로젝트나 진행 중인 작업이 없습니다",
+                                detail: "프로젝트 선택에서 추가를 누르면 연결된 Desk의 저장소를 등록할 수 있습니다."
+                            )
+                        }
+
+                        if activeSelection == nil, projects != nil {
+                            if !trimmedQuery.isEmpty {
+                                if filteredProjects.isEmpty {
+                                    EmptyStateCard(
+                                        title: "일치하는 프로젝트가 없습니다",
+                                        detail: "다른 프로젝트 이름이나 대화 제목으로 검색해 보세요."
+                                    )
+                                } else {
+                                    projectRows("프로젝트 \(filteredProjects.count)개", filteredProjects, activeId: activeSelection, palette: palette)
+                                }
+                            } else {
+                                let directory = ProjectDirectory(projectItems)
+                                projectRows("고정", directory.pinned, activeId: activeSelection, palette: palette)
+                                projectRows("프로젝트 \(directory.recent.count + directory.other.count)개", directory.recent + directory.other, activeId: activeSelection, palette: palette)
+                            }
+                        }
+                        if let project = selectedProject {
+                            let projectRuns = page == .tasks ? visibleRuns.filter { $0.projectId == project.id } : []
+                            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                                SectionHeading(text: project.name)
+                                if !project.path.isEmpty {
+                                    Text(project.path)
+                                        .font(AgentFlowFont.monoXxs)
+                                        .foregroundStyle(palette.fg4)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                if let projects {
+                                    ProjectWorkspace(project: project, store: projects, connection: connection, open: onOpenSession, page: $page)
+                                }
+                                if page == .tasks && projectRuns.isEmpty && issues.isEmpty {
+                                    Text("표시할 작업이나 PR이 없습니다.").foregroundStyle(.secondary)
+                                }
+                                if page == .overview && project.sessions.isEmpty {
+                                    Text("아직 시작된 대화나 작업이 없습니다")
+                                        .font(AgentFlowFont.xxs)
+                                        .foregroundStyle(palette.fg3)
+                                        .padding(AgentFlowSpace.u3)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .agentFlowCard()
+                                }
+                                ForEach(page == .overview ? project.sessions : []) { session in
+                                    Button {
+                                        onOpenSession?(session, project)
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                                            Text(session.title)
+                                                .font(AgentFlowFont.ui.weight(.semibold))
+                                                .foregroundStyle(palette.fg)
+                                                .multilineTextAlignment(.leading)
+                                            AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
+                                                StatusPill(text: session.statusLabelKo, tone: session.statusTone)
+                                                if let linkedCardState = session.linkedCardState {
+                                                    CardStateBadge(state: linkedCardState)
+                                                }
+                                                KindTag("대화")
+                                                if let provider = session.provider {
+                                                    KindTag(provider)
+                                                }
+                                                if let model = session.model {
+                                                    KindTag(model)
+                                                }
                                             }
                                         }
+                                        .padding(AgentFlowSpace.u3)
+                                        .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                                        .agentFlowCard()
                                     }
-                                    .padding(13)
-                                    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-                                    .agentFlowCard()
+                                    .buttonStyle(TactileCardButtonStyle())
+                                    if let projects {
+                                        SessionActions(session: session, connection: connection) { projects.send(.load) }
+                                    }
                                 }
-                                .buttonStyle(TactileCardButtonStyle())
-                                if let projects {
-                                    SessionActions(session: session, connection: connection) { projects.send(.load) }
+                                ForEach(projectRuns) { card in
+                                    runRowButton(card, palette: palette)
                                 }
                             }
-                            ForEach(projectRuns) { card in
+                            .id("workspace-detail-\(project.id)")
+                        }
+
+                        if !orphanRuns.isEmpty {
+                            SectionHeading(text: UserFacingCopy.projectWorkPrSectionTitle)
+                            ForEach(orphanRuns) { card in
                                 runRowButton(card, palette: palette)
                             }
                         }
-                        .id("workspace-detail-\(project.id)")
-                    }
 
-                    if !orphanRuns.isEmpty {
-                        SectionHeading(text: UserFacingCopy.projectWorkPrSectionTitle)
-                        ForEach(orphanRuns) { card in
-                            runRowButton(card, palette: palette)
-                        }
-                    }
-
-                    if page == .tasks && !issues.isEmpty {
-                        SectionHeading(text: "열린 이슈")
-                        ForEach(issues) { issue in
-                            HStack(spacing: AgentFlowSpace.u3) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("#\(issue.number) \(issue.title)")
-                                        .font(AgentFlowFont.ui.weight(.semibold))
-                                        .foregroundStyle(palette.fg)
-                                        .multilineTextAlignment(.leading)
-                                    if let assignee = issue.assignee, !assignee.isEmpty {
-                                        Text(assignee)
-                                            .font(AgentFlowFont.xxs)
-                                            .foregroundStyle(palette.fg3)
+                        if page == .tasks && !issues.isEmpty {
+                            SectionHeading(text: "열린 이슈")
+                            ForEach(issues) { issue in
+                                HStack(spacing: AgentFlowSpace.u3) {
+                                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                                        Text("#\(issue.number) \(issue.title)")
+                                            .font(AgentFlowFont.ui.weight(.semibold))
+                                            .foregroundStyle(palette.fg)
+                                            .multilineTextAlignment(.leading)
+                                        if let assignee = issue.assignee, !assignee.isEmpty {
+                                            Text(assignee)
+                                                .font(AgentFlowFont.xxs)
+                                                .foregroundStyle(palette.fg3)
+                                        }
                                     }
+                                    Spacer(minLength: 0)
+                                    CardStateBadge(state: issue.cardState)
                                 }
-                                Spacer(minLength: 0)
-                                CardStateBadge(state: issue.cardState)
+                                .padding(AgentFlowSpace.u3)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .agentFlowCard()
                             }
-                            .padding(AgentFlowSpace.u3)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .agentFlowCard()
+                        }
+
+                        if let onOpenQa, activeSelection == nil {
+                            SectionHeading(text: "도구")
+                            AgentFlowGroupedBox {
+                                Button(action: onOpenQa) {
+                                    NavRowLabel(
+                                        title: "모바일 QA",
+                                        subtitle: qaPendingCount > 0 ? "승인 대기 \(qaPendingCount)건 · 결과 및 증거 확인" : "요청 조회·승인·결과 확인"
+                                    )
+                                }
+                                .buttonStyle(TactileCardButtonStyle())
+                            }
                         }
                     }
                 }
+                .padding(.horizontal, AgentFlowLayout.screenHorizontalPadding)
+                .padding(.top, AgentFlowSpace.u1)
+                .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
             }
-            .padding(.horizontal, AgentFlowSpace.u4)
-            .padding(.top, AgentFlowSpace.u2)
-            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
-        }
-        .refreshable {
-            board.send(.load)
-            projects?.send(.load)
+            .refreshable {
+                board.send(.load)
+                projects?.send(.load)
+            }
         }
         .screenBackground(palette)
-        .navigationTitle(UserFacingCopy.projectsTitle)
+        #if os(iOS)
+        .toolbar(.hidden, for: .navigationBar)
+        #endif
+        .sheet(isPresented: $choosing) {
+            if let projects {
+                ProjectChooser(store: projects, connection: connection, selected: activeSelection, home: false) { project in
+                    select(project)
+                }
+            }
+        }
+        .sheet(isPresented: $searching) {
+            if let projects, let onOpenSession {
+                TranscriptSearch(store: projects, connection: connection) { session, project in
+                    searching = false
+                    onOpenSession(session, project)
+                }
+            }
+        }
         .onChange(of: connection.state.activeProfile?.id) { _, _ in select(nil) }
         .onChange(of: projectItems) { _, items in
             if let selectedProjectId, !items.contains(where: { $0.id == selectedProjectId }) { select(nil) }
@@ -251,25 +342,66 @@ public struct EvidenceListView: View {
         if let project { projects?.send(.selectProject(project.id)) }
     }
 
-    @ViewBuilder private func projectRows(_ title: String, _ rows: [ProjectSummary]) -> some View {
+    @ViewBuilder private func projectRows(
+        _ title: String,
+        _ rows: [ProjectSummary],
+        activeId: String?,
+        palette: AgentFlowPalette
+    ) -> some View {
         if !rows.isEmpty {
             SectionHeading(text: title)
-            ForEach(rows) { project in
-                Button { select(project) } label: {
-                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                        Label(project.name, systemImage: project.pinned == true ? "pin" : "folder")
-                            .font(.headline)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Text(project.path).font(.caption).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
-                        Text("대화 \(project.sessions.count)개 · 확인 필요 \(project.needsYouCount)개").font(.footnote)
+            AgentFlowGroupedBox {
+                ForEach(Array(rows.enumerated()), id: \.element.id) { index, project in
+                    if index > 0 {
+                        AgentFlowGroupedRowDivider()
                     }
-                    .padding(AgentFlowSpace.u3)
-                    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-                    .multilineTextAlignment(.leading)
-                    .agentFlowCard()
+                    let isSelected = project.id == activeId
+                    Button { select(project) } label: {
+                        HStack(spacing: AgentFlowSpace.u3) {
+                            Image(systemName: project.pinned == true ? "pin" : "folder")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(isSelected ? palette.accent : palette.fg2)
+                                .frame(width: 34, height: 34)
+                                .background(
+                                    RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
+                                        .fill(isSelected ? palette.accentTint : palette.s2)
+                                )
+                            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                                Text(project.name)
+                                    .font(AgentFlowFont.ui.weight(.semibold))
+                                    .foregroundStyle(palette.fg)
+                                    .lineLimit(1)
+                                Text(
+                                    project.needsYouCount > 0
+                                        ? "대화 \(project.sessions.count)개 · 확인 필요 \(project.needsYouCount)개"
+                                        : "대화 \(project.sessions.count)개"
+                                )
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg3)
+                                .lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
+                            if isSelected {
+                                Text("선택됨")
+                                    .font(AgentFlowFont.xxxs)
+                                    .foregroundStyle(palette.accentTintInk)
+                                    .padding(.horizontal, AgentFlowSpace.u2)
+                                    .padding(.vertical, AgentFlowSpace.u1)
+                                    .background(RoundedRectangle(cornerRadius: AgentFlowRadius.xs, style: .continuous).fill(palette.accentTint))
+                            } else {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(palette.fg4)
+                            }
+                        }
+                        .padding(.horizontal, AgentFlowSpace.u3)
+                        .padding(.vertical, AgentFlowSpace.u3)
+                        .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(TactileCardButtonStyle())
+                    .accessibilityIdentifier("workspace-project-\(project.id)")
                 }
-                .buttonStyle(TactileCardButtonStyle())
-                .accessibilityIdentifier("workspace-project-\(project.id)")
             }
         }
     }

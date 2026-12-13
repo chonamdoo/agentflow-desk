@@ -40,98 +40,89 @@ public struct BoardView: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = board.state
-        ScrollView {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                header(palette: palette)
-                Text("\(UserFacingCopy.needsConfirmationLabel) \(state.titleCount)")
-                    .font(AgentFlowFont.display)
-                    .foregroundStyle(palette.fg)
-                    .accessibilityAddTraits(.isHeader)
-                chips(state: state)
-
-                if connection.state.activeProfile == nil {
-                    EmptyStateCard(
-                        title: "연결된 Desk가 없습니다",
-                        detail: "같은 Tailnet의 Desk 데스크톱과 기기를 연결하면 확인 항목이 표시됩니다.",
-                        actionTitle: "기기 연결",
-                        action: onPair
-                    )
-                } else if let error = state.errorMessage {
-                    RefusalNoticeBanner(title: "확인 목록을 불러오지 못했습니다", detail: error)
-                } else if state.hasLoaded && state.cards.isEmpty {
-                    EmptyStateCard(title: "처리할 항목이 없습니다", detail: "확인이 필요한 요청이나 작업이 생기면 여기에 올라옵니다.")
-                }
-
-                ForEach(state.visibleAttention) { card in
-                    cardRow(card, palette: palette)
-                }
-
-                if !state.visibleNotFailure.isEmpty {
-                    SectionHeading(text: "실패가 아닌 것")
-                    ForEach(state.visibleNotFailure) { card in
-                        cardRow(card, palette: palette)
+        VStack(spacing: 0) {
+            AgentFlowMobileHeader(
+                title: "\(UserFacingCopy.needsConfirmationLabel) \(state.titleCount)",
+                leading: {
+                    AgentFlowCircleIconButton(systemName: "gearshape", accessibilityLabel: "설정", action: onOpenSettings)
+                },
+                trailing: {
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        AgentFlowCircleIconButton(
+                            systemName: "bell",
+                            accessibilityLabel: unreadCount > 0 ? "알림함, 안 읽음 \(unreadCount)" : "알림함",
+                            action: onOpenNotifications
+                        )
+                        Button(action: onOpenHalt) {
+                            HStack(spacing: AgentFlowSpace.u1) {
+                                Image(systemName: "stop.fill").font(.system(size: 11))
+                                Text(estopActive ? "정지 중" : "정지").font(AgentFlowFont.xxs.weight(.bold))
+                            }
+                            .foregroundStyle(estopActive ? Color.white : palette.stopFg)
+                            .padding(.horizontal, AgentFlowSpace.u3)
+                            .frame(minHeight: 44)
+                            .background(Capsule(style: .continuous).fill(estopActive ? palette.failed : palette.stopBg))
+                            .overlay(Capsule(style: .continuous).strokeBorder(palette.failed.opacity(0.32), lineWidth: 1))
+                        }
+                        .buttonStyle(TactilePillButtonStyle())
+                        .accessibilityLabel(estopActive ? "전체 봇 멈춤 중" : "전체 봇 멈춤")
                     }
-                    Text("프로바이더 한도는 실패가 아니라 재시도 대기입니다. 빨간색 대신 재개 시각을 보여 줍니다.")
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg3)
                 }
+            )
+            ScrollView {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    chips(state: state)
+
+                    if connection.state.activeProfile == nil {
+                        EmptyStateCard(
+                            title: "연결된 Desk가 없습니다",
+                            detail: "같은 Tailnet의 Desk 데스크톱과 기기를 연결하면 확인 항목이 표시됩니다.",
+                            actionTitle: "기기 연결",
+                            action: onPair
+                        )
+                    } else if let error = state.errorMessage {
+                        RefusalNoticeBanner(title: "확인 목록을 불러오지 못했습니다", detail: error)
+                    } else if state.hasLoaded && state.cards.isEmpty {
+                        EmptyStateCard(title: "처리할 항목이 없습니다", detail: "확인이 필요한 요청이나 작업이 생기면 여기에 올라옵니다.")
+                    }
+
+                    if !state.visibleAttention.isEmpty {
+                        AgentFlowGroupedBox {
+                            ForEach(Array(state.visibleAttention.enumerated()), id: \.element.id) { index, card in
+                                if index > 0 {
+                                    AgentFlowGroupedRowDivider()
+                                }
+                                cardRow(card, palette: palette)
+                            }
+                        }
+                    }
+
+                    if !state.visibleNotFailure.isEmpty {
+                        SectionHeading(text: "실패가 아닌 것")
+                        AgentFlowGroupedBox {
+                            ForEach(Array(state.visibleNotFailure.enumerated()), id: \.element.id) { index, card in
+                                if index > 0 {
+                                    AgentFlowGroupedRowDivider()
+                                }
+                                cardRow(card, palette: palette)
+                            }
+                        }
+                        Text("프로바이더 한도는 실패가 아니라 재시도 대기입니다. 빨간색 대신 재개 시각을 보여 줍니다.")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                    }
+                }
+                .padding(.horizontal, AgentFlowLayout.screenHorizontalPadding)
+                .padding(.top, AgentFlowSpace.u1)
+                .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
+                .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: state.filter)
             }
-            .padding(.horizontal, AgentFlowSpace.u4)
-            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
-            .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: state.filter)
+            .refreshable { board.send(.load) }
         }
-        .refreshable { board.send(.load) }
         .screenBackground(palette)
         #if os(iOS)
         .toolbar(.hidden, for: .navigationBar)
         #endif
-    }
-
-    private func header(palette: AgentFlowPalette) -> some View {
-        HStack(spacing: AgentFlowSpace.u2) {
-            BrandLogoView(size: 28, showTile: true)
-            Spacer(minLength: 0)
-            Button(action: onOpenSettings) {
-                Image(systemName: "gearshape")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(palette.fg2)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(TactilePillButtonStyle())
-            .accessibilityLabel("설정")
-            Button(action: onOpenNotifications) {
-                HStack(spacing: 5) {
-                    Image(systemName: "bell")
-                    if unreadCount > 0 {
-                        Text("\(unreadCount)").font(AgentFlowFont.xxs.weight(.bold))
-                    }
-                }
-                .foregroundStyle(palette.fg)
-                .padding(.horizontal, 12)
-                .frame(minHeight: 44)
-                .background(Capsule(style: .continuous).fill(palette.s2))
-                .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
-                .overlay(Capsule(style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
-            }
-            .buttonStyle(TactilePillButtonStyle())
-            .accessibilityLabel(unreadCount > 0 ? "알림함, 안 읽음 \(unreadCount)" : "알림함")
-
-            Button(action: onOpenHalt) {
-                HStack(spacing: 5) {
-                    Image(systemName: "stop.fill").font(.system(size: 11))
-                    Text(estopActive ? "정지 중" : "정지").font(AgentFlowFont.xxs.weight(.bold))
-                }
-                .foregroundStyle(estopActive ? Color.white : palette.failed)
-                .padding(.horizontal, 12)
-                .frame(minHeight: 44)
-                .background(Capsule(style: .continuous).fill(estopActive ? palette.failed : palette.failed.opacity(0.14)))
-                .overlay(Capsule(style: .continuous).strokeBorder(palette.failed.opacity(0.38), lineWidth: 1))
-            }
-            .buttonStyle(TactilePillButtonStyle())
-            .accessibilityLabel(estopActive ? "전체 봇 멈춤 중" : "전체 봇 멈춤")
-        }
-        .padding(.top, AgentFlowSpace.u2)
     }
 
     private func chips(state: BoardState) -> some View {
@@ -167,10 +158,10 @@ public struct BoardView: View {
                     BotCharacterView(
                         seed: card.characterSeed,
                         state: estopActive ? .estopped : card.botCharacterState,
-                        size: 32,
+                        size: 34,
                         groundColor: palette.s1
                     )
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                         Text(card.title)
                             .font(AgentFlowFont.ui.weight(.semibold))
                             .foregroundStyle(palette.fg)
@@ -191,7 +182,7 @@ public struct BoardView: View {
                     Spacer(minLength: 0)
                     KindTag(card.primaryCategoryLabelKo)
                 }
-                AgentFlowWrapLayout(spacing: 7) {
+                AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
                     CardStateBadge(state: card.cardState, rawLabel: card.rawState)
                     if card.waitingKind != .none {
                         WaitingKindChip(
@@ -204,9 +195,10 @@ public struct BoardView: View {
                     }
                 }
             }
-            .padding(13)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .agentFlowCard()
+            .padding(.horizontal, AgentFlowSpace.u3)
+            .padding(.vertical, AgentFlowSpace.u3)
+            .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
+            .contentShape(Rectangle())
         }
         .buttonStyle(TactileCardButtonStyle())
         .accessibilityElement(children: .combine)
