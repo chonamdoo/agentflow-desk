@@ -3640,6 +3640,7 @@ impl BotCliTurn {
                 usage_sink: Some(Arc::clone(&usage_sink)),
                 file_sink: self.file_sink.clone(),
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: Some(acp_cancel_rx),
             };
             let evidence_for_turn = Arc::clone(&evidence_sink);
@@ -10912,6 +10913,7 @@ done
                 usage_sink: None,
                 file_sink: None,
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: None,
             },
             |_| {},

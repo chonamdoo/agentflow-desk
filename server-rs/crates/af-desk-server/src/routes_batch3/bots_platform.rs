@@ -2346,6 +2346,52 @@ fn room_sender(ctx: &Batch3Context<'_>, room: &str) -> Option<RoomSender> {
     })
 }
 
+fn room_send_error_response(
+    err: af_desk_db::DbError,
+    ctx: &Batch3Context<'_>,
+    b1: &crate::routes_batch1::Batch1Context<'_>,
+) -> Response<Full<Bytes>> {
+    match err {
+        af_desk_db::DbError::Conflict { code, message }
+            if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
+        {
+            crate::providers::agy_read_only_unavailable_response_with_message(
+                Some(ctx.data_dir),
+                &message,
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
+        af_desk_db::DbError::Conflict { code, message }
+            if matches!(
+                code,
+                "room_queue_launch_uncertain" | "room_queue_launch_reserved"
+            ) =>
+        {
+            let launch_state = if code == "room_queue_launch_uncertain" {
+                "unknown"
+            } else {
+                "reserved"
+            };
+            json_response_opts(
+                StatusCode::CONFLICT,
+                &json!({
+                    "error": {
+                        "code": code,
+                        "message": message,
+                        "state": launch_state,
+                    },
+                    "state": launch_state,
+                    "launchState": launch_state,
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
+        other => db_error_response(other, b1),
+    }
+}
+
 async fn handle_rooms_route(
     method: &Method,
     sub: &str,
@@ -2627,7 +2673,7 @@ async fn handle_rooms_route(
                         ));
                     }
                     Ok((None, key)) => Some(key),
-                    Err(err) => return Some(db_error_response(err, &b1)),
+                    Err(err) => return Some(room_send_error_response(err, ctx, &b1)),
                 }
             } else {
                 None
@@ -2807,17 +2853,7 @@ async fn handle_rooms_route(
             .unwrap_or_else(|err| Err(af_desk_db::DbError::Io(std::io::Error::other(err))));
             Some(match res {
                 Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-                Err(af_desk_db::DbError::Conflict { code, message })
-                    if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
-                {
-                    crate::providers::agy_read_only_unavailable_response_with_message(
-                        Some(ctx.data_dir),
-                        &message,
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    )
-                }
-                Err(err) => db_error_response(err, &b1),
+                Err(err) => room_send_error_response(err, ctx, &b1),
             })
         }
         "advance" => {

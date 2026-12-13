@@ -1069,3 +1069,418 @@ fn a_failed_grant_write_rolls_back_the_queued_item_and_the_steer_message() {
         before["messages"].as_array().map(Vec::len)
     );
 }
+
+#[test]
+fn room_queue_holds_excluded_bot_on_pop_without_exposing_content() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+    af_desk_db::test_support::seed_room_bots(&db, &["bot-a", "bot-b"]);
+    db.create_or_upsert_p4_room(&json!({
+        "roomId": "r-excl",
+        "name": "Excl",
+        "mode": "coordinator",
+        "memberBotIds": ["bot-a", "bot-b"]
+    }))
+    .expect("create room");
+    let queued = db
+        .enqueue_p4_room_queue(
+            "r-excl",
+            &json!({
+                "content": "SECRET_NEXT_B",
+                "replyTarget": { "mode": "bot", "botId": "bot-b" }
+            }),
+        )
+        .expect("enqueue");
+    assert!(
+        queued["queueItem"]["requestId"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    let current = db.get_p4_room("r-excl").expect("room");
+    db.update_p4_room(
+        "r-excl",
+        &json!({ "memberBotIds": ["bot-a"], "turnSeq": current["turnSeq"] }),
+    )
+    .expect("remove bot-b");
+    let popped = db
+        .pop_next_p4_room_queued_item_and_open_turn("r-excl")
+        .expect("pop");
+    assert!(popped.is_none());
+    let after = db.get_p4_room("r-excl").expect("after");
+    assert_eq!(after["state"], "HALTED_LOOP");
+    assert_eq!(after["haltReason"], "room_target_unavailable");
+    assert_eq!(after["queuedCount"], 1);
+    assert!(!after["messages"].to_string().contains("SECRET_NEXT_B"));
+}
+
+#[test]
+fn room_queue_busy_contention_across_two_connections_runs_once_with_same_request_id() {
+    use af_desk_db::room_summary::QueueLaunchState;
+
+    let dir = std::env::temp_dir().join(format!(
+        "af-db-room-busy-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let db_path = dir.join("desk.sqlite");
+    let db1 = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db1");
+    let db2 = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db2");
+    db1.with_conn(|conn| {
+        conn.execute_batch("PRAGMA busy_timeout = 50;")?;
+        Ok(())
+    })
+    .expect("short busy timeout");
+    af_desk_db::test_support::seed_room_bots(&db1, &["bot-a", "bot-b"]);
+    db1.create_or_upsert_p4_room(&json!({
+        "roomId": "r-busy",
+        "name": "Busy",
+        "mode": "coordinator",
+        "memberBotIds": ["bot-a", "bot-b"]
+    }))
+    .expect("create room");
+    let queued = db1
+        .enqueue_p4_room_queue(
+            "r-busy",
+            &json!({
+                "content": "BUSY_ONCE",
+                "replyTarget": { "mode": "bot", "botId": "bot-b" }
+            }),
+        )
+        .expect("enqueue");
+    let qid = queued["queueItem"]["queueId"].as_str().expect("qid");
+    let req_id = queued["queueItem"]["requestId"]
+        .as_str()
+        .expect("req_id")
+        .to_owned();
+    let (_, claim) = db1
+        .pop_next_p4_room_queued_item_and_open_turn("r-busy")
+        .expect("pop")
+        .expect("claimed");
+    let cid = claim["room"]["activeChainId"].as_str().expect("cid");
+    assert_eq!(claim["message"]["requestId"], req_id);
+    assert_eq!(
+        db1.get_room_queue_launch_record("r-busy", qid)
+            .expect("record")
+            .expect("reserved")
+            .state,
+        QueueLaunchState::Reserved
+    );
+
+    let mut launches = 0usize;
+    let busy_res = db2
+        .with_conn(|conn2| {
+            conn2.execute_batch(
+                "BEGIN IMMEDIATE; UPDATE p4_rooms SET updated_at = updated_at WHERE room_id = 'r-busy';",
+            )?;
+            let attempt = db1.with_room_bot_launch(
+                "r-busy",
+                Some(cid),
+                "bot-b",
+                |_| true,
+                |_| {
+                    launches += 1;
+                    Ok(())
+                },
+            );
+            conn2.execute_batch("ROLLBACK;")?;
+            Ok(attempt)
+        })
+        .expect("lock test");
+    assert!(
+        matches!(busy_res, Err(DbError::Sqlite(_))),
+        "expected SQLITE_BUSY error, got {busy_res:?}"
+    );
+    assert_eq!(launches, 0);
+
+    let after_busy = db1
+        .get_room_queue_launch_record("r-busy", qid)
+        .expect("record after busy")
+        .expect("still reserved");
+    assert_eq!(after_busy.state, QueueLaunchState::Reserved);
+    assert_eq!(after_busy.request_id, req_id);
+    assert_eq!(db1.get_p4_room("r-busy").expect("room")["queuedCount"], 1);
+
+    assert!(
+        db1.recover_p4_room_to_idle_on_commit_failure("r-busy", Some(cid), "busy")
+            .expect("recover")
+    );
+    let (_, second_claim) = db1
+        .pop_next_p4_room_queued_item_and_open_turn("r-busy")
+        .expect("re-pop")
+        .expect("re-claimed");
+    let cid2 = second_claim["room"]["activeChainId"]
+        .as_str()
+        .expect("cid2");
+    assert_eq!(second_claim["message"]["requestId"], req_id);
+
+    let mut delivered_req = None;
+    let ok = db1
+        .with_room_bot_launch(
+            "r-busy",
+            Some(cid2),
+            "bot-b",
+            |_| true,
+            |rid| {
+                launches += 1;
+                delivered_req = rid.map(ToOwned::to_owned);
+                Ok(())
+            },
+        )
+        .expect("launch after lock release");
+    assert_eq!(ok, Some(()));
+    assert_eq!(launches, 1);
+    assert_eq!(delivered_req.as_deref(), Some(req_id.as_str()));
+
+    let dispatched = db1
+        .get_room_queue_launch_by_request_id("r-busy", &req_id)
+        .expect("by req")
+        .expect("dispatched record");
+    assert_eq!(dispatched.state, QueueLaunchState::Accepted);
+    assert_eq!(
+        db1.get_p4_room("r-busy").expect("final room")["queuedCount"],
+        0
+    );
+
+    drop(db1);
+    drop(db2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn room_queue_unknown_blocks_auto_retry_and_requires_recheck_before_retry_with_same_request_id() {
+    use af_desk_db::room_summary::{QueueLaunchCheckResult, QueueLaunchState};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "af-db-room-unknown-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let db_path = dir.join("desk.sqlite");
+
+    for outcome_case in ["confirmed_executed", "confirmed_not_executed"] {
+        let room_id = format!("r-{outcome_case}");
+        let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+        if outcome_case == "confirmed_executed" {
+            af_desk_db::test_support::seed_room_bots(&db, &["bot-a", "bot-b"]);
+        }
+        db.create_or_upsert_p4_room(&json!({
+            "roomId": room_id,
+            "name": "Unknown",
+            "mode": "coordinator",
+            "memberBotIds": ["bot-a", "bot-b"]
+        }))
+        .expect("create room");
+        let queued = db
+            .enqueue_p4_room_queue(
+                &room_id,
+                &json!({
+                    "content": "PRIVATE_UNKNOWN",
+                    "replyTarget": { "mode": "bot", "botId": "bot-b" }
+                }),
+            )
+            .expect("enqueue");
+        let qid = queued["queueItem"]["queueId"]
+            .as_str()
+            .expect("qid")
+            .to_owned();
+        let req_id = queued["queueItem"]["requestId"]
+            .as_str()
+            .expect("req_id")
+            .to_owned();
+        let (_, claim) = db
+            .pop_next_p4_room_queued_item_and_open_turn(&room_id)
+            .expect("pop")
+            .expect("claim");
+        let cid = claim["room"]["activeChainId"]
+            .as_str()
+            .expect("cid")
+            .to_owned();
+        let launched = Arc::new(AtomicBool::new(false));
+        let armed = Arc::clone(&launched);
+        db.with_conn(|conn| {
+            let _ = conn.commit_hook(Some(move || armed.load(Ordering::SeqCst)));
+            Ok(())
+        })
+        .expect("install commit hook");
+
+        let mut external_calls = 0usize;
+        let err = db.with_room_bot_launch(
+            &room_id,
+            Some(&cid),
+            "bot-b",
+            |_| true,
+            |rid| {
+                assert_eq!(rid, Some(req_id.as_str()));
+                external_calls += 1;
+                launched.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert!(matches!(err, Err(DbError::Sqlite(_))), "{err:?}");
+        assert_eq!(external_calls, 1);
+        drop(db);
+
+        let reopened = DeskDb::open(&db_path, Some(&migrations_dir())).expect("reopen");
+        let unknown_rec = reopened
+            .get_room_queue_launch_by_request_id(&room_id, &req_id)
+            .expect("get unknown")
+            .expect("unknown record");
+        assert_eq!(unknown_rec.state, QueueLaunchState::Unknown);
+
+        let direct_retry = reopened.with_room_bot_launch(
+            &room_id,
+            Some(&cid),
+            "bot-b",
+            |_| true,
+            |_| {
+                external_calls += 1;
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            direct_retry,
+            Err(DbError::Conflict {
+                code: "room_queue_launch_uncertain",
+                ..
+            })
+        ));
+        assert_eq!(external_calls, 1);
+
+        assert!(
+            reopened
+                .recover_p4_room_to_idle_on_commit_failure(&room_id, Some(&cid), "interrupted")
+                .expect("recover")
+        );
+        assert!(
+            reopened
+                .pop_next_p4_room_queued_item_and_open_turn(&room_id)
+                .expect("auto pop blocked")
+                .is_none()
+        );
+        let held = reopened.get_p4_room(&room_id).expect("held");
+        assert_eq!(held["state"], "HALTED_LOOP");
+        assert_eq!(held["haltReason"], "room_queue_launch_uncertain");
+        assert_eq!(held["queuedCount"], 1);
+        assert_eq!(external_calls, 1);
+
+        let wrong_id = reopened.recheck_room_queue_launch_status(
+            &room_id,
+            &qid,
+            "rql_wrong",
+            QueueLaunchCheckResult::ConfirmedNotExecuted,
+        );
+        assert!(matches!(
+            wrong_id,
+            Err(DbError::Conflict {
+                code: "room_queue_request_id_mismatch",
+                ..
+            })
+        ));
+
+        let still = reopened
+            .recheck_room_queue_launch_status(
+                &room_id,
+                &qid,
+                &req_id,
+                QueueLaunchCheckResult::StillUnknown,
+            )
+            .expect("still unknown");
+        assert_eq!(still.state, QueueLaunchState::Unknown);
+
+        reopened
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE p4_rooms SET state = 'IDLE' WHERE room_id = ?1",
+                    [&room_id],
+                )?;
+                Ok(())
+            })
+            .expect("idle for still unknown check");
+        assert!(
+            reopened
+                .pop_next_p4_room_queued_item_and_open_turn(&room_id)
+                .expect("still blocked")
+                .is_none()
+        );
+        assert_eq!(external_calls, 1);
+
+        if outcome_case == "confirmed_executed" {
+            let settled = reopened
+                .recheck_room_queue_launch_status(
+                    &room_id,
+                    &qid,
+                    &req_id,
+                    QueueLaunchCheckResult::ConfirmedExecuted {
+                        external_pid: Some(4242),
+                    },
+                )
+                .expect("confirmed executed");
+            assert_eq!(settled.state, QueueLaunchState::Accepted);
+            assert_eq!(settled.external_pid, Some(4242));
+            let room_after = reopened.get_p4_room(&room_id).expect("after settled");
+            assert_eq!(room_after["queuedCount"], 0);
+            assert_eq!(external_calls, 1);
+        } else {
+            let rearmed = reopened
+                .recheck_room_queue_launch_status(
+                    &room_id,
+                    &qid,
+                    &req_id,
+                    QueueLaunchCheckResult::ConfirmedNotExecuted,
+                )
+                .expect("confirmed not executed");
+            assert_eq!(rearmed.state, QueueLaunchState::Reserved);
+            assert_eq!(rearmed.request_id, req_id);
+            reopened
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE p4_rooms SET state = 'IDLE' WHERE room_id = ?1",
+                        [&room_id],
+                    )?;
+                    Ok(())
+                })
+                .expect("idle after confirmed not executed");
+            let (_, retry_claim) = reopened
+                .pop_next_p4_room_queued_item_and_open_turn(&room_id)
+                .expect("pop after confirmed not executed")
+                .expect("claimed");
+            let retry_cid = retry_claim["room"]["activeChainId"]
+                .as_str()
+                .expect("retry cid");
+            assert_eq!(retry_claim["message"]["requestId"], req_id);
+            let mut retried_req = None;
+            let retried = reopened
+                .with_room_bot_launch(
+                    &room_id,
+                    Some(retry_cid),
+                    "bot-b",
+                    |_| true,
+                    |rid| {
+                        external_calls += 1;
+                        retried_req = rid.map(ToOwned::to_owned);
+                        Ok(())
+                    },
+                )
+                .expect("retry after confirmed not executed");
+            assert_eq!(retried, Some(()));
+            assert_eq!(retried_req.as_deref(), Some(req_id.as_str()));
+            assert_eq!(external_calls, 2);
+            let final_rec = reopened
+                .get_room_queue_launch_by_request_id(&room_id, &req_id)
+                .expect("final rec")
+                .expect("dispatched");
+            assert_eq!(final_rec.state, QueueLaunchState::Accepted);
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

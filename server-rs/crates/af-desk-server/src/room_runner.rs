@@ -2192,6 +2192,79 @@ async fn run_room_cli_pass(
             });
         }
     };
+    let launch =
+        |mut cmd: tokio::process::Command| -> crate::providers::drivers::LaunchGateFuture<'_> {
+            Box::pin(async move {
+                let room_id = params.snapshot.room_id.clone();
+                let chain_id = params.snapshot.active_chain_id.clone();
+                let bot_id = params.bot_id.to_owned();
+                let write_mode = params.write_mode;
+                let tool_profile = params.tool_profile;
+                let admission = run_db(&params.runtime.db, move |db| {
+                    db.begin_room_bot_launch(&room_id, chain_id.as_deref(), &bot_id, |bot| {
+                        (write_mode == BotWriteMode::ReadOnly
+                            || BotWriteMode::from_bot(bot) == write_mode)
+                            && (tool_profile == ToolProfile::NoTools
+                                || tool_profile_for_bot(bot) == tool_profile)
+                    })
+                })
+                .await
+                .map_err(|err| match err {
+                    DbError::Conflict {
+                        code: "room_queue_launch_uncertain",
+                        message,
+                    } => CliTurnError::new("room_queue_launch_uncertain", message),
+                    other => CliTurnError::new("room_admission_failed", other.to_string()),
+                })?;
+                let ticket = match admission {
+                    af_desk_db::room_summary::RoomBotLaunchAdmission::Denied => {
+                        return Err(CliTurnError::new(
+                            "room_target_unavailable",
+                            "Room recipient is no longer authorized",
+                        ));
+                    }
+                    af_desk_db::room_summary::RoomBotLaunchAdmission::Direct => None,
+                    af_desk_db::room_summary::RoomBotLaunchAdmission::Queued(ticket) => {
+                        cmd.env("AF_ROOM_LAUNCH_REQUEST_ID", &ticket.request_id);
+                        Some(ticket)
+                    }
+                };
+                let mut child = match cmd.spawn() {
+                    Ok(child) => child,
+                    Err(err) => {
+                        if let Some(ticket) = ticket {
+                            let room_id = params.snapshot.room_id.clone();
+                            let _ = run_db(&params.runtime.db, move |db| {
+                                db.abort_unstarted_room_queue_launch(
+                                    &room_id,
+                                    &ticket.queue_id,
+                                    &ticket.request_id,
+                                )
+                            })
+                            .await;
+                        }
+                        return Err(CliTurnError::new("cli_spawn_failed", err.to_string()));
+                    }
+                };
+                if let Some(ticket) = ticket {
+                    let room_id = params.snapshot.room_id.clone();
+                    let pid = child.id();
+                    if let Err(err) = run_db(&params.runtime.db, move |db| {
+                        db.commit_room_queue_launch_dispatched(&room_id, &ticket, pid)
+                    })
+                    .await
+                    {
+                        let _ = child.start_kill();
+                        return Err(CliTurnError::new(
+                            "room_queue_launch_uncertain",
+                            err.to_string(),
+                        ));
+                    }
+                    sync_db_events_and_notify(&params.runtime.db, &params.runtime.realtime).await;
+                }
+                Ok(child)
+            })
+        };
     let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
     let mut acp_cancel_tx = Some(acp_cancel_tx);
     let pass_outcome = {
@@ -2208,6 +2281,7 @@ async fn run_room_cli_pass(
                 usage_sink: Some(Arc::clone(&usage_sink)),
                 file_sink: Some(Arc::clone(&file_sink)),
                 activity_sink: Some(Arc::clone(&activity_sink)),
+                launch_gate: Some(&launch),
                 cancel_rx: Some(acp_cancel_rx),
             },
             |signal| {
@@ -2303,6 +2377,28 @@ async fn run_room_cli_pass(
             }
         }
         RoomPassOutcome::Finished(output) => match *output {
+            Err(err)
+                if matches!(
+                    err.code,
+                    "room_target_unavailable"
+                        | "room_admission_failed"
+                        | "room_queue_launch_uncertain"
+                ) =>
+            {
+                halt_room_with_guard(
+                    params.runtime,
+                    &params.snapshot.room_id,
+                    json!({
+                        "reason": err.code,
+                        "expectedChainId": params.snapshot.active_chain_id,
+                    }),
+                )
+                .await;
+                TurnExecutionResult::Stopped {
+                    trigger: StopTrigger::RoomInactive,
+                    unsettled_tokens: 0,
+                }
+            }
             Ok(mut out) => {
                 if let Some(server) = native_routing {
                     out.routing_call = server.close_and_take().map(Box::new);
@@ -3368,10 +3464,11 @@ async fn execute_room_chain(
         .clone()
         .or_else(|| initial_snapshot.active_chain_id.clone());
     let mut trigger_message_id = req.trigger_message_id.clone();
+    let mut pending_queue_seq = None;
     let mut loaded_message_id: Option<String> = None;
     let mut attachments = Vec::new();
 
-    let (active_members, active_bots, bots_by_id) =
+    let (mut active_members, mut active_bots, mut bots_by_id) =
         load_active_member_bots(runtime, &initial_snapshot.members).await;
     if matches!(req.reply_target, RoomReplyTarget::All)
         && active_members.len() != initial_snapshot.members.len()
@@ -4162,6 +4259,7 @@ async fn execute_room_chain(
                                         .unwrap_or(&[]),
                                     expected_chain_id.as_deref(),
                                     pre_turn_max_seq,
+                                    pending_queue_seq,
                                 )
                         {
                             let rid_reopen = req.room_id.clone();
@@ -4188,6 +4286,7 @@ async fn execute_room_chain(
                                     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
                                     expected_chain_id =
                                         reopened["activeChainId"].as_str().map(ToString::to_string);
+                                    pending_queue_seq = None;
                                     let steered_reply_target = parse_persisted_reply_target(
                                         steered_reply_target_val.as_ref(),
                                     );
@@ -4288,16 +4387,23 @@ async fn execute_room_chain(
                         .await
                         {
                             let rid_q_grant = req.room_id.clone();
+                            let pending = reopened
+                                .pointer("/message/pendingQueueId")
+                                .and_then(Value::as_str);
+                            pending_queue_seq =
+                                pending.and_then(|_| reopened["message"]["turnSeq"].as_i64());
+                            let pending_launch = pending.is_some();
                             let qid_for_grant = queued_item
                                 .get("queueId")
                                 .and_then(Value::as_str)
                                 .map(ToString::to_string);
                             active_elevation_grant = match qid_for_grant {
                                 Some(qid) => run_db(&runtime.db, move |db| {
-                                    Ok(crate::policy_shadow::take_room_queue_grant_db(
+                                    Ok(crate::policy_shadow::room_queue_grant_db(
                                         db,
                                         &rid_q_grant,
                                         &qid,
+                                        pending_launch,
                                     ))
                                 })
                                 .await
@@ -4310,24 +4416,58 @@ async fn execute_room_chain(
                                 .pointer("/room/activeChainId")
                                 .and_then(Value::as_str)
                                 .map(ToString::to_string);
-                            trigger_message_id = reopened
-                                .pointer("/message/messageId")
-                                .and_then(Value::as_str)
+                            trigger_message_id = pending
+                                .or_else(|| {
+                                    reopened
+                                        .pointer("/message/messageId")
+                                        .and_then(Value::as_str)
+                                })
                                 .map(ToString::to_string);
                             let q_content = queued_item
                                 .get("content")
                                 .and_then(Value::as_str)
                                 .unwrap_or("Continue the discussion.")
                                 .to_string();
-                            let q_target = queued_item
-                                .get("targetBotId")
-                                .and_then(Value::as_str)
-                                .map(ToString::to_string);
+                            let members: Vec<_> = reopened["room"]["members"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect();
+                            (active_members, active_bots, bots_by_id) =
+                                load_active_member_bots(runtime, &members).await;
                             let q_rt = parse_persisted_reply_target(queued_item.get("replyTarget"));
+                            if matches!(&q_rt, RoomReplyTarget::All)
+                                && active_members.len() != members.len()
+                            {
+                                halt_room_with_guard(
+                                    runtime,
+                                    &req.room_id,
+                                    json!({
+                                        "reason": "room_member_unavailable",
+                                        "expectedChainId": expected_chain_id,
+                                    }),
+                                )
+                                .await;
+                                return;
+                            }
+                            if active_members.is_empty()
+                                || matches!(&q_rt, RoomReplyTarget::Bot(id) if !bots_by_id.contains_key(id))
+                            {
+                                halt_room_with_guard(
+                                    runtime,
+                                    &req.room_id,
+                                    json!({
+                                        "reason": "room_target_unavailable",
+                                        "expectedChainId": expected_chain_id,
+                                    }),
+                                )
+                                .await;
+                                return;
+                            }
                             match q_rt {
-                                RoomReplyTarget::Bot(target_id)
-                                    if active_members.iter().any(|id| id == &target_id) =>
-                                {
+                                RoomReplyTarget::Bot(target_id) => {
                                     targeted_single = true;
                                     sequential_targets = None;
                                     current_bot_id = target_id;
@@ -4373,19 +4513,16 @@ async fn execute_room_chain(
                                     } else {
                                         targeted_single = false;
                                         sequential_targets = None;
-                                        current_bot_id = q_target
-                                            .filter(|id| active_members.iter().any(|m| m == id))
-                                            .unwrap_or_else(|| {
-                                                if snapshot.mode == "coordinator"
-                                                    && let Some(coord) =
-                                                        snapshot.coordinator_bot_id.as_deref()
-                                                    && active_members.iter().any(|id| id == coord)
-                                                {
-                                                    coord.to_string()
-                                                } else {
-                                                    active_members[0].clone()
-                                                }
-                                            });
+                                        current_bot_id = if reopened["room"]["mode"]
+                                            == "coordinator"
+                                            && let Some(coord) =
+                                                reopened["room"]["coordinatorBotId"].as_str()
+                                            && bots_by_id.contains_key(coord)
+                                        {
+                                            coord.to_string()
+                                        } else {
+                                            active_members[0].clone()
+                                        };
                                         initial_task_prompt = q_content;
                                         effective_max_hops =
                                             usize::try_from(initial_snapshot.max_hops)
@@ -4398,6 +4535,7 @@ async fn execute_room_chain(
                             local_visits.clear();
                             continue;
                         }
+                        sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
                         return;
                     }
                 }
@@ -4474,11 +4612,13 @@ fn latest_unhandled_steer_after_seq(
     messages: &[Value],
     chain_id: Option<&str>,
     pre_turn_max_seq: i64,
+    pending_queue_seq: Option<i64>,
 ) -> Option<(String, String, Option<Value>)> {
     let cid = chain_id?;
     let msg = messages.iter().rev().find(|msg| {
         msg["senderRole"].as_str() == Some("user")
             && msg["chainId"].as_str() == Some(cid)
+            && pending_queue_seq.is_none_or(|seq| msg["turnSeq"] != seq)
             && msg["seqOrder"]
                 .as_i64()
                 .is_some_and(|seq| seq > pre_turn_max_seq)
@@ -6127,7 +6267,7 @@ mod tests {
                 "replyTarget": { "mode": "all" },
             }),
         ];
-        let found = latest_unhandled_steer_after_seq(&msgs, Some("c-1"), 1)
+        let found = latest_unhandled_steer_after_seq(&msgs, Some("c-1"), 1, None)
             .expect("steered message should be detected");
         assert_eq!(found.0, "m-2");
         assert_eq!(found.1, "@beta 참고해서 모두 답변해줘");
