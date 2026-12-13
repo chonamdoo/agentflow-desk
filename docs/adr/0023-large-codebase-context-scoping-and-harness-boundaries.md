@@ -54,7 +54,7 @@
 | **3. Skills** (경로 스코프·점진적 공개) | `providers/mod.rs:931-955` `isolation_binding_args`(`--disable-slash-commands`, `--disable skill_search`, `--enable skip_host_skill_discovery`, `skills.config`), `ADR-0010` `skills.lock.json` SHA-256 digest 불변 배포(Ed25519 서명은 계획, 미구현 — §5) | CLI 네이티브 온디맨드 스킬 로딩 메커니즘 | ① `ADR-0015 §2.2` PR-5 Claude system 층 auto-skills 제거 + `prompt_dispatched` 후 영수증 기록 + `channel: "user_message"` + `compact_boundary`/`/compact` 영수증 리셋<br>② Desk 24 KiB 예산 일치 및 `truncated_by_budget` 정직화(`af-skill-bundle` 64 KiB `verify.rs` 보존)<br>③ `skill_scan_dir` `session.cwd` 분리<br>④ `comment-authoring-discipline` 기본 자동 주입 Unship(`auto_resolve.rs`, 키워드 온디맨드 유지) | 호스트 24 KiB 선제 스킬 덤프·75개 정적 `AFFINITIES`(`auto_resolve.rs:247-1148`) 축소/Unship |
 | **4. Plugins / 조직 배포** | 무인 `af` run용 서명 불변 스킬 배포(`ADR-0010`), 내장 확장 경계(`ADR-0002 §2.2`), Codex 세션 격리(`plugins={}`) | 범용 독자 플러그인 마켓플레이스·매니저(Claude·Codex·Agy 3종 모두 네이티브 `plugin` CLI 보유) | — | — |
 | **5. MCP 서버** | 내부 스코프 MCP(`afdesk_work_items` `ADR-0022 §1.7`, 봇 `afdesk_ro` `ADR-0016`) 및 외부 `sess.mcp_servers` 차단 보안 불변식(`--strict-mcp-config`, `mcp_servers={}`, `session_runner.rs:7895-7985` 부정 시험) | 외부 MCP 프로토콜 런타임(`claude mcp`, `codex mcp`, `agy mcp`) | `agent-config` MCP 탭 보안 격리 정직성 배너(`MCP_SESSION_ISOLATION_NOTICE`, `agent_config_pane.rs:39, 3135-3142`) · `afdesk_ro`/`afdesk_pm` `_meta["com.agentflow.desk/budget"]` 읽기 예산/경과 시간 힌트 | 외부 MCP 명시 허용목록 패스스루(Class A 보안 불변식 변경이므로 별도 ADR 개정·소유자 승인 필수) · 프로바이더 런타임이 네이티브 턴 예산·경과 시간 텔레메트리를 모델에 직접 노출하면 `_meta` 예산 힌트 Unship |
-| **6. LSP** (언어 서버 통합) | 언어 중립 호스트 경계(`ADR-0014 §1.2`; `server-rs/` 내 LSP 참조 0건) | 다국어 LSP 데몬 내장 및 실행(프로바이더 CLI·플러그인 계층 위임) | — | — |
+| **6. LSP** (언어 서버 통합) | 언어 중립 호스트 경계(`ADR-0014 §1.2`: 언어별 파서·바이너리 서버 내장 금지, `af` 원장·`run.done` 불간섭) | 언어별 LSP 서버·파서 내장 및 무인 자동 설치 금지(기설치 외부 LSP 우선, CLI 네이티브 위임 원칙 유지) | — | **승인 예외 (`#1015` LS0, `CONTRACTS.md §36`)**: 언어 중립 외부 LSP 수퍼바이저 + 삭제 가능 Class B 읽기 전용 브리지(`afdesk_lsp`, `AFDESK_B_OFF=1`·`AFDESK_LSP_OFF=1` 격리, 사용자 명시 승인 후 SHA-256 검증 설치만 허용) |
 | **7. Subagents** | 봇 하위 에이전트 read-only 경계(`SUBAGENT_MAX_SLOTS=3`, `SUBAGENT_EXECUTION_BOUNDARY`), Claude 사이드체인 사용량 분리 집계(`providers/claude.rs`) | 세션 내부 탐색 서브에이전트(Claude `--agents`, Codex `multi_agent_v2`, Agy `--agent`) | 은퇴 확정 `LegacySubagentHarness::Gemini` Unship(`bot_chat_runner.rs:163-305`, `LegacySubagentHarness::Cursor`·`SupportedProvider::Agy` 유지) | 교차 프로바이더 격리 read-only child 세션(`ADR-0022 §2` `R2-1 본체` 보류) |
 | **8. 패턴 1: 컨텍스트 스코핑** | 심볼릭 링크·`..`·프로젝트 경계 이탈 차단(`session_runner.rs:2457-2554`), API 명시 `cwd` 전달 | `.ignore`, `.claude/settings.json` `permissions.deny`, 루트 코드베이스 맵(대상 저장소 Git 관리) | `skill_scan_dir`(작업 `cwd`)과 `instructions_dir`(`proj_path`) 분리(`session_runner.rs:2451-2615`) | GPUI/워크트리 하위 `subdir` 선택 UI(`StartSessionRequest` 상대 `subdir` 보류) |
 | **9. 패턴 2: 주기적 하네스 정리 (Unship)** | `ADR-0002 §2.3` Class A/B 분리 규율, `AFDESK_B_OFF=1` 게이트 | 프로바이더별 기능 수명주기(`claude plugin eval`, `codex features list`) | `LegacySubagentHarness::Gemini` 삭제 및 `ADR-0015` PR-5 중복 제거 | 3~6개월 또는 메이저 모델·CLI 출시 시 `auto_mode_fallback`·`turn_context_dedup`·선제 스킬 덤프·`/sync-cli`·`work_items` 컴팩션 재주입 재평가 |
@@ -78,7 +78,7 @@
 1. **하위 디렉터리 `CLAUDE.md`/`AGENTS.md` 계층 탐색**: 대상 저장소 하위 디렉터리 지침의 탐색·병합은 각 프로바이더 CLI 네이티브 로직에 맡긴다.
 2. **런타임 훅 실행기**: Desk 호스트는 결정론적 린트·CI 게이트와 Claude 설정 읽기 전용 인스펙터(`POST`는 `501 read_only_config`, `routes_batch2/network_mobile_config.rs:1135-1150`)만 유지하고, 별도 런타임 훅 실행 엔진을 만들지 않는다.
 3. **독자 플러그인 마켓플레이스**: Claude(`claude plugin`), Codex(`codex plugin`), Antigravity(`agy plugin`) 모두 네이티브 플러그인 관리 CLI를 제공하므로 4번째 범용 플러그인 매니저를 호스트에 추가하지 않는다.
-4. **다국어 LSP 데몬 내장**: `ADR-0014 §1.2`의 언어 중립 원칙에 따라 Desk 호스트에 언어별 LSP 서버나 파서를 내장하지 않는다(`server-rs/` 내 LSP 참조 0건 유지).
+4. **다국어 LSP 데몬 내장**: `ADR-0014 §1.2`의 언어 중립 원칙에 따라 Desk 호스트(`server-rs/`)에 언어별 LSP 서버 바이너리나 언어 파서를 내장하거나 무인 자동 설치하지 않는다. 단, Class A 세션 격리(`--strict-mcp-config`, `--disable plugins`, `plugins={}`, `mcp_servers={}`) 하에서 3프로바이더 균일 CLI 위임이 성립하지 않는 문제를 해소하기 위한 승인 예외(`#1015` LS0, `#797#issuecomment-7665281267`)로, **언어 중립 외부 LSP 수퍼바이저와 삭제 가능 Class B 읽기 전용 브리지(`afdesk_lsp`)**에 한해 `CONTRACTS.md §7.6·§28·§36` 경계 안에서 허용한다(기설치 우선, 사용자 명시 승인 후 SHA-256 검증 설치, 유휴·RSS·동시 상한 실측 적용, `AFDESK_B_OFF=1`/`AFDESK_LSP_OFF=1` 단일 격리).
 5. **`.ignore`·`permissions.deny`·코드베이스 맵**: 탐색 노이즈 차단 파일과 저장소별 디렉터리 지도는 대상 저장소의 Git 버전 관리 설정 계층에 위임해 Desk 비침습 원칙(`ADR-0012`)을 지킨다.
 
 ### 2.4 (c) 3프로바이더 공통 채택 수정 (Wave-4 적용 완료: `dd4b7fbbf`, `0519dae3a`, `254a42775`)
@@ -103,7 +103,7 @@
 
 ### 2.5 (d) 보류 및 주기적 Unship 검토 대상 (3~6개월 주기 또는 메이저 모델·CLI 출시 시 재평가)
 
-아래 4개 항목은 현재 보류하거나 정량 트리거 도달 시 단일 diff로 삭제(Unship)한다.
+아래 5개 항목은 현재 보류하거나 정량 트리거 도달 시 단일 diff로 삭제(Unship)한다.
 
 | 대상 | 분류 및 현황 | 보류 근거 또는 Unship 트리거 |
 |---|---|---|
@@ -111,6 +111,7 @@
 | **2. 외부 MCP 명시 허용목록 패스스루** | **보류 (소유자 승인 게이트)** (`providers/{claude,codex,agy}.rs`, `session_runner.rs:7895-7985`) | 외부 `sess.mcp_servers` 차단은 `ADR-0010`·`ADR-0016`·`ADR-0022 G9`와 부정 시험으로 고정된 **Class A 보안 불변식**이다. 허용목록 패스스루로 전환하려면 별도 ADR 개정, 비밀 분리·미승인 `.mcp.json` 차단 설계, 소유자 사전 승인이 모두 선행되어야 한다. |
 | **3. 24 KiB 선제 스킬 덤프·75개 정적 `AFFINITIES` 축소/Unship** | **Class B 재평가 대상** (`af-skill-bundle/src/auto_resolve.rs:247-1148`, `agent_instructions.rs:47, 104-354`, 고유 78개 스킬/79개 릴리스) | **Unship 트리거**: ① 3프로바이더(`claude -p` 포함)가 Class A 세션 격리 경계 안에서 읽기 전용 온디맨드 스킬 로드를 네이티브 지원하거나, ② 메이저 모델 출시 후 오프라인 회귀 평가에서 선제 스킬 덤프 유무 간 품질 차이가 사라질 때 일반 대화형 세션 기본값을 `off` 또는 필수 1종·명시 핀 전용으로 축소한다. 이때 `ADR-0010` 무인 `af` run 고정 주입과 `providers/mod.rs:931-955` Class A 격리 인자는 유지한다. |
 | **4. `/sync-cli` 쓰기 경로·`turn_context_dedup`·`auto_mode_fallback`·`com.agentflow.desk/budget` `_meta`·대용량 창 압축 스케일링** | **Class B 재평가 대상** (`agent_instructions.rs:980-1204`, `session_runner.rs:2758-3000`, `providers/claude.rs:61-744`, `readonly_brief_mcp.rs`, `orchestration/pm_mcp.rs`, `bot_chat_runner.rs:1591-1629`) | • **`/sync-cli` 쓰기 경로**: 외부 터미널 동기화 수요 대비 기본 프로필 중복 혼동이 크면 `ADR-0012 §1 결정 3항`을 개정해 쓰기 경로를 폐기한다.<br>• **`turn_context_dedup`**: PM 턴당 실측 절감은 `20 B`에 불과하므로, 다수 프로젝트 등록 Orchestrator 실측 후 절감 실익이 무시 가능하거나 CLI 턴 메타데이터 델타 API가 제공되면 단일 diff로 삭제한다.<br>• **`auto_mode_fallback`**: 업스트림 Claude CLI가 대상 플랜 전반에서 `--permission-mode auto`를 정식 지원하거나 사전 capability 판별을 제공하고 연속 관찰 기간 발동 `0건`이면 삭제한다(`ADR-0022 §1.5`).<br>• **`com.agentflow.desk/budget` `_meta`**: 프로바이더 CLI/런타임이 네이티브 턴 예산·경과 시간 텔레메트리를 모델에 직접 노출하면 `readonly_brief_mcp.rs`·`pm_mcp.rs` `_meta` 주입을 단일 diff로 제거한다.<br>• **`> 200K` 창 비례 압축 스케일링 (`gemini`, `[1m]`, `-1m`)**: 프로바이더 네이티브 컴팩션·컨텍스트 손실 실측 데이터나 런타임 창 크기 조회가 확보되면 `compaction_token_threshold_for_window`를 재조정하거나 제거한다. |
+| **5. 외부 LSP 수퍼바이저 및 읽기 전용 브리지 (`afdesk_lsp`, `#1015` LS0)** | **Class B 승인 예외 (`CONTRACTS.md §36`)** (`AFDESK_B_OFF=1` · `AFDESK_LSP_OFF=1` 격리, `lsp.manager` · `lsp.bridge` 기능 표지) | **Unship 트리거**: ① 3프로바이더(`claude`·`codex`·`agy`)가 모두 Class A 세션 격리 안에서 호스트 제어 가능한 네이티브 LSP를 제공하거나, ② 3~6개월 또는 200턴 이상 실측 평가에서 품질·지연·토큰 효용이 미미할 때 외부 LSP 수퍼바이저와 `afdesk_lsp` 브리지를 단일 diff로 삭제한다. 언어별 파서·바이너리 내장 금지(`ADR-0014 §1.2`)와 `af` 원장·`run.done` 불간섭(`CONTRACTS.md §7.5`)은 영구 유지한다. |
 
 ### 2.6 주기적 Unship 실행 이력 (Unship Log)
 
@@ -128,7 +129,7 @@
 1. **루트 지침은 얇게, 전문 워크플로는 온디맨드 스킬로 분리한다.**
    루트 `AGENTS.md`, `CLAUDE.md`, 전역 `INSTRUCTIONS.md`에는 핵심 불변식과 문서 포인터만 두고, 긴 절차·도메인 규칙은 작업 유형별 읽기 전용 스킬로 분리해 컨텍스트 비대화를 막는다.
 2. **프로바이더 CLI가 네이티브로 제공하는 기능은 호스트에 중복 구현하지 않는다.**
-   하위 지침 탐색, 런타임 훅 실행기, 범용 플러그인 매니저, 다국어 LSP 데몬, `.ignore`/`permissions.deny`/코드베이스 맵은 Claude·Codex·Antigravity CLI 및 대상 저장소 설정 계층에 위임한다.
+   하위 지침 탐색, 런타임 훅 실행기, 범용 플러그인 매니저, 언어별 LSP 파서·바이너리 내장, `.ignore`/`permissions.deny`/코드베이스 맵은 Claude·Codex·Antigravity CLI 및 대상 저장소 설정 계층에 위임한다. 단, `#1015`(LS0) 승인 예외에 따른 언어 중립 외부 LSP 수퍼바이저와 Class B 읽기 전용 브리지(`afdesk_lsp`)는 `CONTRACTS.md §36`과 §2.5 Unship 조건 아래에서만 허용한다.
 3. **결정적 규칙은 프롬프트가 아니라 코드·훅·CI·원장으로 강제한다.**
    주석·린트 억제 금지, 외부 경쟁 제품명 0건, 권한·세션 격리, `run.done`·`evidence_ref` 기반 완료 검증, 3라운드 리뷰 상한은 프롬프트 당부에 의존하지 않고 `check-adr-ci.sh`, `lint-diff.sh`, `af-arch-lint`, SQLite 제약, 부정 시험으로 강제한다.
 4. **모노레포 스택 감지와 스킬 스캔은 작업 `cwd` 기준으로 수행한다.**
@@ -165,3 +166,6 @@
   - `skills/skills.lock.json`에 `signature` 필드는 0건이다.
   - Ed25519 서명 코드는 중앙 스킬 스토어(`server-rs/crates/af-skill-bundle/src/store/signing.rs:1-12`, `server-rs/crates/af-skills-mcp/src/admin.rs:6`)에만 있고, 내장 락·스테이징 경로에는 연결되지 않았다.
   - 서명 검증을 이 경로에 붙이기 전까지 이 항목은 digest 무결성만 Class A로 본다. 문서는 지우지 않았다(#669 결정 3).
+- **2026-12-13 ([#1015](https://github.com/chonamdoo/agentflow-desk/issues/1015) LS0, 소유자 승인 [#797#issuecomment-7665281267](https://github.com/chonamdoo/agentflow-desk/issues/797#issuecomment-7665281267))**: §2.1 표(6번 축), §2.3 4항, §2.5 Unship 표(5번 행), §3 2항을 부분 개정했다.
+  - `ADR-0014 §1.2`(언어별 파서·바이너리 내장 금지)와 `CONTRACTS.md §7.5`(`af` 원장·`run.done` 불간섭)를 유지하되, Class A 세션 격리(`--strict-mcp-config`, `--disable plugins`, `plugins={}`, `mcp_servers={}`) 하에서 3프로바이더 균일 LSP 위임이 성립하지 않는 문제를 풀기 위해 **언어 중립 외부 LSP 수퍼바이저 + 삭제 가능 Class B 읽기 전용 브리지(`afdesk_lsp`)**를 승인 예외로 편입했다.
+  - 기설치 외부 LSP 우선, 무인 자동 설치 금지, 사용자 명시 승인 + SHA-256 검증 설치, 유휴·RSS·동시 상한 실측, `AfWorker` 연결의 선행 모델 검토(`swarm_board_model`), `AFDESK_B_OFF=1`/`AFDESK_LSP_OFF=1` 격리와 Unship 조건을 고정했다(세부 계약: `CONTRACTS.md §7.6·§28·§36`).
