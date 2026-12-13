@@ -119,7 +119,9 @@ internal object IncidentOverviewParser {
     ): RawIncidentRecord {
         val nested = record.nestedDataObject()
         val id = resolveIdentity(record, nested, mapKey)
-        val visibility = if (forcePrivate || record.isRestrictedObject() || nested?.isRestrictedObject() == true) {
+        val recordRestricted = record.isRestrictedObject()
+        val nestedRestricted = nested?.isRestrictedObject() == true
+        val visibility = if (forcePrivate || recordRestricted || nestedRestricted) {
             IncidentVisibility.PRIVATE
         } else {
             IncidentVisibility.SHAREABLE
@@ -153,9 +155,10 @@ internal object IncidentOverviewParser {
         var resolved: String? = null
         fun accept(candidate: String?) {
             if (candidate == null) return
-            require(candidate.isNotBlank()) { "초안 식별자 공백 오류" }
-            require(resolved == null || resolved == candidate) { "초안 식별자 불일치" }
-            resolved = candidate
+            val normalized = candidate.trim()
+            require(normalized.isNotEmpty()) { "초안 식별자 공백 오류" }
+            require(resolved == null || resolved == normalized) { "초안 식별자 불일치" }
+            resolved = normalized
         }
         accept(mapKey)
         fun inspect(obj: JsonObject) {
@@ -172,20 +175,27 @@ internal object IncidentOverviewParser {
     }
 
     private fun JsonObject.isRestrictedObject(): Boolean {
+        var restricted = false
         if ("visibility" in this) {
             val raw = this["visibility"]
-            if (raw == null || raw is JsonNull) return true
-            require(raw is JsonPrimitive && raw.isString) { "공개 범위 형식 오류" }
-            if (raw.content.trim() != "shareable") return true
+            if (raw == null || raw is JsonNull) {
+                restricted = true
+            } else {
+                require(raw is JsonPrimitive && raw.isString) { "공개 범위 형식 오류" }
+                if (raw.content.trim() != "shareable") restricted = true
+            }
         }
         for (field in PRIVATE_FLAG_FIELDS) {
             if (field !in this) continue
             val raw = this[field]
-            if (raw == null || raw is JsonNull) return true
-            require(raw is JsonPrimitive && !raw.isString && raw.booleanOrNull != null) { "비공개 플래그 형식 오류" }
-            if (raw.booleanOrNull == true) return true
+            if (raw == null || raw is JsonNull) {
+                restricted = true
+            } else {
+                require(raw is JsonPrimitive && !raw.isString && raw.booleanOrNull != null) { "비공개 플래그 형식 오류" }
+                if (raw.booleanOrNull == true) restricted = true
+            }
         }
-        return false
+        return restricted
     }
 
     private fun optionalText(
@@ -259,12 +269,11 @@ internal object IncidentOverviewParser {
             contractId = merged.contractId.orEmpty(),
             reasonCode = displayReason,
             ownerRepoLabel = ownerLabel,
-            occurrenceCount = merged.occurrenceCount ?: 0,
+            occurrenceCount = merged.occurrenceCount,
             statusLabel = statusLabel,
             linkedIssue = merged.linkedIssue,
             isPrivate = merged.visibility == IncidentVisibility.PRIVATE,
             visibility = merged.visibility,
-            observedOccurrenceCount = merged.occurrenceCount,
             explicitReasonCode = explicitReason,
             title = merged.title,
             summary = merged.summary,

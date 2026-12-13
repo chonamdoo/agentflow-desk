@@ -51,12 +51,11 @@ data class IncidentDraftRow(
     val contractId: String,
     val reasonCode: String,
     val ownerRepoLabel: String,
-    val occurrenceCount: Int,
+    val occurrenceCount: Int?,
     val statusLabel: String,
     val linkedIssue: String?,
     val isPrivate: Boolean,
     val visibility: IncidentVisibility = if (isPrivate) IncidentVisibility.PRIVATE else IncidentVisibility.SHAREABLE,
-    val observedOccurrenceCount: Int? = occurrenceCount,
     val explicitReasonCode: String? = null,
     val title: String? = null,
     val summary: String? = null,
@@ -65,7 +64,7 @@ data class IncidentDraftRow(
         listOf(contractId, reasonCode).filter { it.isNotBlank() }.joinToString(" · ")
 
     fun formatMetaLabel(): String {
-        val countLabel = observedOccurrenceCount?.let { "발생 ${it}건" } ?: "발생 횟수 미확인"
+        val countLabel = occurrenceCount?.let { "발생 ${it}건" } ?: "발생 횟수 미확인"
         return if (ownerRepoLabel.isBlank()) countLabel else "$ownerRepoLabel · $countLabel"
     }
 }

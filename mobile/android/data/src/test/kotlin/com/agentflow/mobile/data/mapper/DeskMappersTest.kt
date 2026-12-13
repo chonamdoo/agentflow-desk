@@ -212,7 +212,7 @@ class DeskMappersTest {
         assertEquals("PRIVATE_TOKEN_LEAK", r3Row.explicitReasonCode)
         assertEquals("제목만 있는 비공개 초안", r3Row.title)
         assertEquals("C26A", r3Row.contractId)
-        assertEquals(4, r3Row.observedOccurrenceCount)
+        assertEquals(4, r3Row.occurrenceCount)
 
         val crossAuthorityOverlap = incidents(
             """{"drafts":{"inc-cross":{"id":"inc-cross","title":"공개 초안 제목만 있음","owner_repo":"desk"}},
@@ -228,7 +228,7 @@ class DeskMappersTest {
         assertEquals("공개 초안 제목만 있음", crossRow.title)
         assertEquals("agentflow-desk", crossRow.ownerRepoLabel)
         assertEquals("확인됨", crossRow.statusLabel)
-        assertEquals(2, crossRow.observedOccurrenceCount)
+        assertEquals(2, crossRow.occurrenceCount)
     }
 
     @Test
@@ -274,9 +274,8 @@ class DeskMappersTest {
         assertEquals("timeout", draft.reasonCode)
         assertEquals("agentflow-desk", draft.ownerRepoLabel)
         assertEquals(3, draft.occurrenceCount)
-        assertEquals(3, draft.observedOccurrenceCount)
         assertEquals(listOf("b", "c"), overview.privateDrafts.map { it.draftId })
-        assertNull(overview.privateDrafts.first().observedOccurrenceCount)
+        assertNull(overview.privateDrafts.first().occurrenceCount)
         assertEquals("발생 횟수 미확인", overview.privateDrafts.first().formatMetaLabel())
     }
 
@@ -325,7 +324,7 @@ class DeskMappersTest {
             val row = overview.privateDrafts.single()
             assertEquals("x", row.draftId)
             assertTrue(row.isPrivate)
-            assertEquals(3, row.observedOccurrenceCount)
+            assertEquals(3, row.occurrenceCount)
             assertEquals("desk#12", row.linkedIssue)
             assertEquals("이슈 연결", row.statusLabel)
             assertEquals("agentflow-desk", row.ownerRepoLabel)
@@ -346,26 +345,60 @@ class DeskMappersTest {
         assertEquals("확인됨", x.statusLabel)
         assertEquals("C26", x.contractId)
         assertEquals("E", x.reasonCode)
-        assertEquals(3, x.observedOccurrenceCount)
+        assertEquals(3, x.occurrenceCount)
         val y = overview.privateDrafts.single { it.draftId == "y" }
         assertEquals("agentflow-desk", y.ownerRepoLabel)
-        assertEquals(5, y.observedOccurrenceCount)
+        assertEquals(5, y.occurrenceCount)
         assertEquals("확인됨", y.statusLabel)
     }
 
     @Test
     fun nullDraftFieldsRemainUnknownDistinctFromZeroAndConflictingIdentitiesFailClosed() {
         val unknown = incidents("""{"drafts":{"x":{"data":null,"unique_occurrence_count":null}}}""").shareable.single()
-        assertNull(unknown.observedOccurrenceCount)
-        assertEquals(0, unknown.occurrenceCount)
+        assertNull(unknown.occurrenceCount)
         assertEquals("발생 횟수 미확인", unknown.formatMetaLabel())
 
         val zero = incidents("""{"drafts":{"z":{"unique_occurrence_count":0}}}""").shareable.single()
-        assertEquals(0, zero.observedOccurrenceCount)
+        assertEquals(0, zero.occurrenceCount)
         assertEquals("발생 0건", zero.formatMetaLabel())
 
         for (other in listOf("""{"id":"i","draft_id":"x","private":true}""", """{"id":"x","data":{"draftId":"i"}}""", """{"id":"x","unique_occurrence_count":"3"}""")) {
             assertTrue(runCatching { incidents("""{"drafts":{"x":{}},"incidents":[$other]}""") }.exceptionOrNull() is IllegalArgumentException)
+        }
+    }
+
+    @Test
+    fun trimsWhitespacePaddedIdentitiesWithoutPublicLeak() {
+        val paddedOverlap = incidents(
+            """{"drafts":{"inc-1":{"id":"inc-1","title":"제목만 있는 초안"}},
+                "incidents":[{"id":" inc-1 ","private":true,"reason_code":"TRIM_PRIVACY_GUARD"}]}""",
+        )
+        assertTrue(paddedOverlap.shareable.isEmpty())
+        val row = paddedOverlap.privateDrafts.single()
+        assertEquals("inc-1", row.draftId)
+        assertTrue(row.isPrivate)
+        assertEquals("TRIM_PRIVACY_GUARD", row.reasonCode)
+
+        val paddedServerRecord = incidents(
+            """{"drafts":{"  inc-2  ":{"id":"inc-2","data":{"draftId":" inc-2 ","reason_code":"SERVER_TRIM_OK"}}}}""",
+        )
+        assertEquals("inc-2", paddedServerRecord.shareable.single().draftId)
+        assertEquals("SERVER_TRIM_OK", paddedServerRecord.shareable.single().reasonCode)
+    }
+
+    @Test
+    fun rejectsMalformedPrivacyFieldsEvenWhenEarlierFlagOrContainerAlreadyMarksPrivate() {
+        val shortCircuitPayloads = listOf(
+            """{"privateDrafts":[{"id":"p1","visibility":123}]}""",
+            """{"privateDrafts":[{"id":"p2","data":{"private":"false"}}]}""",
+            """{"drafts":{"p3":{"visibility":"private","private":"false"}}}""",
+            """{"drafts":{"p4":{"private":true,"data":{"visibility":999}}}}""",
+        )
+        for (body in shortCircuitPayloads) {
+            assertTrue(
+                "Expected fail-closed rejection for $body",
+                runCatching { incidents(body) }.exceptionOrNull() is IllegalArgumentException,
+            )
         }
     }
 

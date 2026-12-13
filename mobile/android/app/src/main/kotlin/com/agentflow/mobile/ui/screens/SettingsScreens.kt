@@ -683,8 +683,11 @@ private fun IncidentCard(row: IncidentDraftRow) {
             Text(row.draftId, style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace), color = tokens.fg2)
             if (row.isPrivate) StatusPill(row.statusLabel, StatusTone.FAILED) else StatusPill(row.statusLabel, tokens.fg2)
         }
-        Text("${row.contractId} · ${row.reasonCode}", style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg)
-        Text("${row.ownerRepoLabel} · 발생 ${row.occurrenceCount}건", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+        val headline = row.formatHeadline()
+        if (headline.isNotEmpty()) {
+            Text(headline, style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg)
+        }
+        Text(row.formatMetaLabel(), style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
         row.linkedIssue?.let { Text(it, style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg3) }
     }
 }

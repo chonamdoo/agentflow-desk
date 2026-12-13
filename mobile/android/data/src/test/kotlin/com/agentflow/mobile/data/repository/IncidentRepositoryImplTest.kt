@@ -83,7 +83,7 @@ class IncidentRepositoryImplTest {
         assertEquals("PRIVATE_LEAK_GUARD", row.reasonCode)
         assertEquals("PRIVATE_LEAK_GUARD", row.explicitReasonCode)
         assertEquals("agentflow-desk", row.ownerRepoLabel)
-        assertEquals(3, row.observedOccurrenceCount)
+        assertEquals(3, row.occurrenceCount)
     }
 
     @Test
