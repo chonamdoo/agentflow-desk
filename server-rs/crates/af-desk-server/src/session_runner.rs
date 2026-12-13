@@ -842,7 +842,8 @@ fn resumed_core_instructions_section(
         (Some(Some(prev)), Some(body), Some(curr)) if prev == curr => {
             compacted.then(|| format!("{ACTIVE_INSTRUCTIONS_SECTION_HEADER}\n{body}"))
         }
-        (Some(Some(_)), None, _) => Some(format!(
+        (Some(None), None, _) if !compacted => None,
+        (_, None, _) => Some(format!(
             "{ACTIVE_INSTRUCTIONS_SECTION_HEADER}\n{ACTIVE_INSTRUCTIONS_CLEARED_LINE}"
         )),
         (_, Some(body), Some(_)) => Some(format!(
@@ -850,6 +851,19 @@ fn resumed_core_instructions_section(
         )),
         _ => None,
     }
+}
+
+fn resolve_delivered_resume_token<'a>(
+    parsed_resume_token: Option<&'a str>,
+    session_resume_token: Option<&'a str>,
+    stale_resume_cleared: bool,
+    model_downgrade_clear_stale_resume: bool,
+) -> Option<&'a str> {
+    parsed_resume_token.or_else(|| {
+        (!model_downgrade_clear_stale_resume && !stale_resume_cleared)
+            .then_some(session_resume_token)
+            .flatten()
+    })
 }
 
 fn resumed_skill_reminder_section(
@@ -9339,11 +9353,12 @@ pub fn spawn_session_turn_with_provenance(
         }
         match outcome {
             Ok(output) => {
-                let delivered_resume_token = output
-                    .parsed
-                    .resume_token
-                    .as_deref()
-                    .or(session.resume_token.as_deref());
+                let delivered_resume_token = resolve_delivered_resume_token(
+                    output.parsed.resume_token.as_deref(),
+                    session.resume_token.as_deref(),
+                    stale_resume_cleared,
+                    model_downgrade_clear_stale_resume,
+                );
 
                 if let Some(ts_delivery) = token_saver_delivery {
                     ts_delivery.commit_delivered(delivered_resume_token);
@@ -17783,5 +17798,104 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resumed_core_instructions_section_matches_response_style_clear_parity() {
+        use crate::agent_instructions::{
+            ACTIVE_INSTRUCTIONS_CLEARED_LINE, ACTIVE_INSTRUCTIONS_SECTION_HEADER,
+            ACTIVE_INSTRUCTIONS_SUPERSEDES_LINE,
+        };
+        let expected_clear =
+            format!("{ACTIVE_INSTRUCTIONS_SECTION_HEADER}\n{ACTIVE_INSTRUCTIONS_CLEARED_LINE}");
+        let expected_repeat = format!("{ACTIVE_INSTRUCTIONS_SECTION_HEADER}\nRULE_BODY");
+        let expected_supersede = format!(
+            "{ACTIVE_INSTRUCTIONS_SECTION_HEADER}\n{ACTIVE_INSTRUCTIONS_SUPERSEDES_LINE}\n\nRULE_BODY"
+        );
+
+        assert_eq!(
+            super::resumed_core_instructions_section(None, None, None, false),
+            Some(expected_clear.clone())
+        );
+        assert_eq!(
+            super::resumed_core_instructions_section(None, None, None, true),
+            Some(expected_clear.clone())
+        );
+        assert_eq!(
+            super::resumed_core_instructions_section(Some(Some("sha-1")), None, None, false),
+            Some(expected_clear.clone())
+        );
+        assert_eq!(
+            super::resumed_core_instructions_section(Some(Some("sha-1")), None, None, true),
+            Some(expected_clear.clone())
+        );
+        assert_eq!(
+            super::resumed_core_instructions_section(Some(None), None, None, true),
+            Some(expected_clear)
+        );
+        assert_eq!(
+            super::resumed_core_instructions_section(Some(None), None, None, false),
+            None
+        );
+        assert_eq!(
+            super::resumed_core_instructions_section(
+                Some(Some("sha-1")),
+                Some("RULE_BODY"),
+                Some("sha-1"),
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            super::resumed_core_instructions_section(
+                Some(Some("sha-1")),
+                Some("RULE_BODY"),
+                Some("sha-1"),
+                true,
+            ),
+            Some(expected_repeat)
+        );
+        assert_eq!(
+            super::resumed_core_instructions_section(
+                Some(Some("sha-1")),
+                Some("RULE_BODY"),
+                Some("sha-2"),
+                false,
+            ),
+            Some(expected_supersede.clone())
+        );
+        assert_eq!(
+            super::resumed_core_instructions_section(None, Some("RULE_BODY"), Some("sha-2"), false,),
+            Some(expected_supersede.clone())
+        );
+        assert_eq!(
+            super::resumed_core_instructions_section(
+                Some(None),
+                Some("RULE_BODY"),
+                Some("sha-2"),
+                false,
+            ),
+            Some(expected_supersede)
+        );
+    }
+
+    #[test]
+    fn resolve_delivered_resume_token_blocks_stale_cleared_token_leak() {
+        assert_eq!(
+            super::resolve_delivered_resume_token(Some("new-tok"), Some("old-tok"), true, false),
+            Some("new-tok")
+        );
+        assert_eq!(
+            super::resolve_delivered_resume_token(None, Some("old-tok"), true, false),
+            None
+        );
+        assert_eq!(
+            super::resolve_delivered_resume_token(None, Some("old-tok"), false, true),
+            None
+        );
+        assert_eq!(
+            super::resolve_delivered_resume_token(None, Some("live-tok"), false, false),
+            Some("live-tok")
+        );
     }
 }

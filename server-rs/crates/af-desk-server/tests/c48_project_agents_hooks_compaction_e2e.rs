@@ -1055,6 +1055,15 @@ async fn compaction_model_change_cancel_and_resume_preserve_instructions_permiss
                 turn3.contains("Finish parser recovery"),
                 "{provider}: post-auto-compaction turn must preserve open work items: {turn3}"
             );
+        } else {
+            assert!(
+                turn3.contains("agy-c48-1") && turn3.contains(model_v2),
+                "agy resumed turn 3 must preserve session and updated model: {turn3}"
+            );
+            assert!(
+                turn3.matches("[User Message]\n").count() <= 1,
+                "agy resumed turn 3 must not duplicate [User Message]: {turn3}"
+            );
         }
 
         let (st, _) = http_req(
@@ -1464,5 +1473,355 @@ async fn readonly_permission_revoke_offline_and_symlink_hooks_count_zero_uninten
         "offline/missing binary must fail cleanly and never mark completed: {offline_snap}"
     );
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn post_compaction_and_restart_deleted_instructions_emit_clear_directive_once() {
+    let root = unique_temp_dir("post-compact-delete-clear");
+    let home = root.join("home");
+    let proj = root.join("proj");
+    let calls_dir = root.join("calls");
+    fs::create_dir_all(&home).expect("home");
+    fs::create_dir_all(proj.join(".agent-flow")).expect("af");
+    fs::create_dir_all(&calls_dir).expect("calls");
+
+    fs::write(
+        proj.join(".agent-flow/INSTRUCTIONS.md"),
+        "COMPACT_DELETE_RULE_8801\n",
+    )
+    .expect("proj inst");
+
+    let mode_file = root.join("mode.txt");
+    fs::write(&mode_file, "normal").expect("mode");
+    let fake_cli = root.join("fake-codex");
+    write_fake_provider("codex", &fake_cli, &calls_dir, &mode_file);
+
+    let srv = spawn_isolated_server(&root, &home, Some(&fake_cli), None).await;
+
+    let (st, proj_resp) = http_req(
+        srv.port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "CompactClearProj", "path": proj.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj_resp}");
+    let pid = proj_resp["project"]["id"].as_str().unwrap().to_string();
+
+    let (st, created) = http_req(
+        srv.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": pid,
+            "provider": "codex",
+            "role": "agent",
+            "text": "Turn 1 establish instructions",
+            "cwd": proj.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().unwrap().to_string();
+    wait_for_turns_settled(srv.port, &sid, 1).await;
+
+    let turn1 = read_captured_turn_text("codex", &calls_dir.join("call-1.txt"));
+    assert!(
+        turn1.contains("COMPACT_DELETE_RULE_8801"),
+        "turn 1 must carry instructions: {turn1}"
+    );
+
+    fs::write(&mode_file, "auto_compact_boundary").expect("compact mode");
+    let (st, _) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Turn 2 triggers auto compaction" })),
+    )
+    .await;
+    assert!(st.is_success());
+    wait_for_turns_settled(srv.port, &sid, 2).await;
+
+    let (st, del_resp) = http_req(
+        srv.port,
+        Method::DELETE,
+        &format!("/api/agent-config/file?root=agentflow&path=INSTRUCTIONS.md&projectId={pid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_resp}");
+    assert_eq!(del_resp["deleted"], true);
+
+    fs::write(&mode_file, "normal").expect("normal mode");
+    let (st, _) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Turn 3 after auto compaction and delete" })),
+    )
+    .await;
+    assert!(st.is_success());
+    wait_for_turns_settled(srv.port, &sid, 3).await;
+
+    let turn3 = read_captured_turn_text("codex", &calls_dir.join("call-3.txt"));
+    assert!(
+        !turn3.contains("COMPACT_DELETE_RULE_8801"),
+        "deleted instructions must never return on post-compaction turn 3: {turn3}"
+    );
+    assert!(
+        turn3.contains(ACTIVE_INSTRUCTIONS_SECTION_HEADER)
+            && turn3.contains(ACTIVE_INSTRUCTIONS_CLEARED_LINE),
+        "post-compaction resumed turn with deleted instructions must emit clear directive: {turn3}"
+    );
+
+    let (st, _) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Turn 4 steady resumed" })),
+    )
+    .await;
+    assert!(st.is_success());
+    wait_for_turns_settled(srv.port, &sid, 4).await;
+
+    let turn4 = read_captured_turn_text("codex", &calls_dir.join("call-4.txt"));
+    assert!(
+        !turn4.contains(ACTIVE_INSTRUCTIONS_CLEARED_LINE),
+        "steady resumed turn after clear must omit clear directive: {turn4}"
+    );
+
+    let (st, _) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Turn 5 follow up after /compact" })),
+    )
+    .await;
+    assert!(st.is_success());
+    wait_for_turns_settled(srv.port, &sid, 5).await;
+
+    let turn5 = read_captured_turn_text("codex", &calls_dir.join("call-5.txt"));
+    assert!(
+        turn5.contains(ACTIVE_INSTRUCTIONS_SECTION_HEADER)
+            && turn5.contains(ACTIVE_INSTRUCTIONS_CLEARED_LINE),
+        "explicit /compact turn with no instructions must emit clear directive: {turn5}"
+    );
+
+    drop(srv);
+    let restarted = spawn_isolated_server(&root, &home, Some(&fake_cli), None).await;
+
+    let (st, _) = http_req(
+        restarted.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Turn 6 after server restart" })),
+    )
+    .await;
+    assert!(st.is_success());
+    wait_for_turns_settled(restarted.port, &sid, 6).await;
+
+    let turn6 = read_captured_turn_text("codex", &calls_dir.join("call-6.txt"));
+    assert!(
+        !turn6.contains("COMPACT_DELETE_RULE_8801"),
+        "restarted server must never replay deleted instructions: {turn6}"
+    );
+    assert!(
+        turn6.contains(ACTIVE_INSTRUCTIONS_SECTION_HEADER)
+            && turn6.contains(ACTIVE_INSTRUCTIONS_CLEARED_LINE),
+        "first resumed turn after server restart with no instructions must emit clear directive: {turn6}"
+    );
+
+    let (st, _) = http_req(
+        restarted.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Turn 7 steady after restart" })),
+    )
+    .await;
+    assert!(st.is_success());
+    wait_for_turns_settled(restarted.port, &sid, 7).await;
+
+    let turn7 = read_captured_turn_text("codex", &calls_dir.join("call-7.txt"));
+    assert!(
+        !turn7.contains(ACTIVE_INSTRUCTIONS_CLEARED_LINE),
+        "second resumed turn after restart must omit clear directive: {turn7}"
+    );
+
+    drop(restarted);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn agy_resume_fallback_starting_with_active_instructions_emits_single_user_message_marker() {
+    let root = unique_temp_dir("agy-fallback-active-inst");
+    let home = root.join("home");
+    let proj = root.join("proj");
+    let calls_dir = root.join("calls");
+    fs::create_dir_all(&home).expect("home");
+    fs::create_dir_all(proj.join(".agent-flow")).expect("af");
+    fs::create_dir_all(&calls_dir).expect("calls");
+
+    fs::write(
+        proj.join(".agent-flow/INSTRUCTIONS.md"),
+        "AGY_FALLBACK_RULE_V1\n",
+    )
+    .expect("proj inst");
+
+    let fake_cli = root.join("fake-agy-fallback");
+    let script = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         CALLS_DIR=\"{dir}\"\n\
+         COUNT_FILE=\"$CALLS_DIR/count\"\n\
+         SEQ=1\n\
+         if [ -f \"$COUNT_FILE\" ]; then\n\
+           SEQ=$(( $(cat \"$COUNT_FILE\") + 1 ))\n\
+         fi\n\
+         echo \"$SEQ\" > \"$COUNT_FILE\"\n\
+         CALL_FILE=\"$CALLS_DIR/call-$SEQ.txt\"\n\
+         : > \"$CALL_FILE\"\n\
+         while IFS= read -r line; do\n\
+           id=$(printf '%s' \"$line\" | sed -n 's/^{{\"jsonrpc\":\"2.0\",\"id\":\\([0-9]*\\),.*/\\1/p')\n\
+           case \"$line\" in\n\
+             *'\"method\":\"initialize\"'*)\n\
+               printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"protocolVersion\":1}}}}\\n' \"$id\" ;;\n\
+             *'\"method\":\"session/new\"'*)\n\
+               printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"sessionId\":\"agy-fb-1\"}}}}\\n' \"$id\" ;;\n\
+             *'\"method\":\"session/prompt\"'*)\n\
+               printf '%s\\n' \"$line\" >> \"$CALL_FILE\"\n\
+               printf '{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"agy-fb-1\",\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{{\"type\":\"text\",\"text\":\"ok\"}}}}}}}}\\n'\n\
+               printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"stopReason\":\"end_turn\"}}}}\\n' \"$id\" ;;\n\
+             *'\"method\":\"session/close\"'*)\n\
+               printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{}}}}\\n' \"$id\"\n\
+               exit 0 ;;\n\
+           esac\n\
+         done\n",
+        dir = calls_dir.display()
+    );
+    write_executable(&fake_cli, &script);
+
+    let srv = spawn_isolated_server(&root, &home, Some(&fake_cli), None).await;
+
+    let (st, style_resp) = http_req(
+        srv.port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "responseStyle": { "preset": "none" } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{style_resp}");
+
+    let (st, proj_resp) = http_req(
+        srv.port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "AgyFallbackProj", "path": proj.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj_resp}");
+    let pid = proj_resp["project"]["id"].as_str().unwrap().to_string();
+
+    let (st, created) = http_req(
+        srv.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": pid,
+            "provider": "agy",
+            "role": "agent",
+            "text": "Turn 1 establish agy session",
+            "cwd": proj.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().unwrap().to_string();
+    wait_for_turns_settled(srv.port, &sid, 1).await;
+
+    let (st, _) = http_req(
+        srv.port,
+        Method::PUT,
+        "/api/agent-config/file",
+        Some(json!({
+            "root": "agentflow",
+            "path": "INSTRUCTIONS.md",
+            "projectId": pid,
+            "content": "AGY_FALLBACK_RULE_V2\n"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Fallback turn with updated instructions" })),
+    )
+    .await;
+    assert!(st.is_success());
+    wait_for_turns_settled(srv.port, &sid, 2).await;
+
+    let turn2 = read_captured_turn_text("agy", &calls_dir.join("call-2.txt"));
+    assert!(
+        turn2.contains("[Previous Conversation Handoff]"),
+        "turn 2 must take agy resume fallback path: {turn2}"
+    );
+    assert!(
+        turn2.contains(ACTIVE_INSTRUCTIONS_SECTION_HEADER)
+            && turn2.contains(ACTIVE_INSTRUCTIONS_SUPERSEDES_LINE)
+            && turn2.contains("AGY_FALLBACK_RULE_V2")
+            && !turn2.contains("AGY_FALLBACK_RULE_V1"),
+        "turn 2 fallback must carry updated active instructions: {turn2}"
+    );
+    assert_eq!(
+        turn2.matches("[User Message]\n").count(),
+        1,
+        "agy fallback prompt starting with [Active Instructions] must emit [User Message] once: {turn2}"
+    );
+    assert!(
+        turn2.ends_with("[User Message]\nFallback turn with updated instructions"),
+        "{turn2}"
+    );
+
+    let (st, del_resp) = http_req(
+        srv.port,
+        Method::DELETE,
+        &format!("/api/agent-config/file?root=agentflow&path=INSTRUCTIONS.md&projectId={pid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_resp}");
+
+    let (st, _) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Fallback turn after delete" })),
+    )
+    .await;
+    assert!(st.is_success());
+    wait_for_turns_settled(srv.port, &sid, 3).await;
+
+    let turn3 = read_captured_turn_text("agy", &calls_dir.join("call-3.txt"));
+    assert!(
+        turn3.contains("[Previous Conversation Handoff]")
+            && turn3.contains(ACTIVE_INSTRUCTIONS_SECTION_HEADER)
+            && turn3.contains(ACTIVE_INSTRUCTIONS_CLEARED_LINE)
+            && !turn3.contains("AGY_FALLBACK_RULE_V2"),
+        "turn 3 fallback must emit clear directive without old rule: {turn3}"
+    );
+    assert_eq!(
+        turn3.matches("[User Message]\n").count(),
+        1,
+        "agy fallback prompt starting with cleared [Active Instructions] must emit [User Message] once: {turn3}"
+    );
+    assert!(
+        turn3.ends_with("[User Message]\nFallback turn after delete"),
+        "{turn3}"
+    );
+
+    drop(srv);
     let _ = fs::remove_dir_all(&root);
 }
