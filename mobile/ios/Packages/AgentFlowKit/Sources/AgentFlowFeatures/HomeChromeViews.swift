@@ -4,6 +4,7 @@ import SwiftUI
 
 struct HomeTopChrome: View {
     @Environment(\.colorScheme) private var colorScheme
+    let title: String
     let pillState: HomeConnectionPillState
     let hasAttentionDot: Bool
     let estopActive: Bool
@@ -18,7 +19,7 @@ struct HomeTopChrome: View {
             ? palette.fg2
             : palette.badgeTextColor(for: pillState.tone, isDark: isDark)
 
-        HStack(spacing: AgentFlowSpace.u2) {
+        AgentFlowMobileHeader(title: title) {
             Button(action: onOpenDrawer) {
                 ZStack(alignment: .topTrailing) {
                     Circle()
@@ -50,9 +51,7 @@ struct HomeTopChrome: View {
             .buttonStyle(TactilePillButtonStyle())
             .accessibilityLabel("빠른 메뉴 열기")
             .accessibilityIdentifier("home-drawer-button")
-
-            Spacer(minLength: 0)
-
+        } trailing: {
             Button(action: onTapPill) {
                 HStack(spacing: 6) {
                     Circle()
@@ -89,17 +88,7 @@ struct HomeTopChrome: View {
             .accessibilityLabel(pillState.accessibilityLabel)
             .accessibilityIdentifier("home-status-pill")
         }
-        .padding(.horizontal, AgentFlowSpace.u4)
-        .padding(.top, AgentFlowSpace.u1)
-        .padding(.bottom, AgentFlowSpace.u1)
-        .background(
-            LinearGradient(
-                colors: [palette.bg.opacity(0.92), palette.bg.opacity(0)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .ignoresSafeArea(edges: .top)
-        )
+        .background(palette.bg.ignoresSafeArea(edges: .top))
     }
 }
 
