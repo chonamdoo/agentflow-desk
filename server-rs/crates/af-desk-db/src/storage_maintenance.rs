@@ -507,17 +507,22 @@ pub fn read_live_memory_restore_snapshot(
     }
 
     if table_exists(&conn, "bot_memory_generation_floors")? {
-        let mut stmt =
-            conn.prepare("SELECT bot_id, min_generation FROM bot_memory_generation_floors")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut stmt = conn.prepare(
+            "SELECT bot_id, min_generation, updated_at FROM bot_memory_generation_floors",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
         for row in rows {
-            let (bot_id, generation) = row?;
-            if generation < 1 {
+            let (bot_id, generation, updated_at) = row?;
+            if generation < 1 || updated_at < 0 {
                 return Err(DbError::Conflict {
                     code: "backup_verification_failed",
-                    message: format!(
-                        "Invalid live bot_memory_generation_floors.min_generation for {bot_id}"
-                    ),
+                    message: format!("Invalid live bot_memory_generation_floors row for {bot_id}"),
                 });
             }
             let entry = snapshot.memory_generations.entry(bot_id).or_insert(0);
@@ -562,16 +567,22 @@ pub fn read_live_memory_restore_snapshot(
 
     if table_exists(&conn, "bot_conversation_resume_floors")? {
         let mut stmt = conn.prepare(
-            "SELECT conversation_id, min_resume_epoch FROM bot_conversation_resume_floors",
+            "SELECT conversation_id, min_resume_epoch, updated_at FROM bot_conversation_resume_floors",
         )?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
         for row in rows {
-            let (conv_id, epoch) = row?;
-            if epoch < 0 {
+            let (conv_id, epoch, updated_at) = row?;
+            if epoch < 0 || updated_at < 0 {
                 return Err(DbError::Conflict {
                     code: "backup_verification_failed",
                     message: format!(
-                        "Invalid live bot_conversation_resume_floors.min_resume_epoch for {conv_id}"
+                        "Invalid live bot_conversation_resume_floors row for {conv_id}"
                     ),
                 });
             }
@@ -638,21 +649,30 @@ pub fn reconcile_staged_memory_tombstones(
             };
 
             let mut merged_gen_floors: BTreeMap<String, i64> = BTreeMap::new();
+            let mut merged_gen_updated_at: BTreeMap<String, i64> = BTreeMap::new();
             {
-                let mut stmt =
-                    tx.prepare("SELECT bot_id, min_generation FROM bot_memory_generation_floors")?;
-                let rows =
-                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+                let mut stmt = tx.prepare(
+                    "SELECT bot_id, min_generation, updated_at FROM bot_memory_generation_floors",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })?;
                 for row in rows {
-                    let (bot_id, generation) = row?;
-                    if generation < 1 {
+                    let (bot_id, generation, updated_at) = row?;
+                    if generation < 1 || updated_at < 0 {
                         return Err(DbError::Conflict {
                             code: "backup_verification_failed",
                             message: format!(
-                                "Invalid backup bot_memory_generation_floors.min_generation for {bot_id}"
+                                "Invalid backup bot_memory_generation_floors row for {bot_id}"
                             ),
                         });
                     }
+                    let ts_entry = merged_gen_updated_at.entry(bot_id.clone()).or_insert(0);
+                    *ts_entry = (*ts_entry).max(updated_at);
                     let entry = merged_gen_floors.entry(bot_id).or_insert(0);
                     *entry = (*entry).max(generation);
                 }
@@ -723,28 +743,41 @@ pub fn reconcile_staged_memory_tombstones(
                 )?;
                 for (bot_id, &min_gen) in &merged_gen_floors {
                     if min_gen >= 1 {
-                        upsert_gen.execute(params![bot_id, min_gen, now])?;
+                        let floor_ts = merged_gen_updated_at
+                            .get(bot_id)
+                            .copied()
+                            .unwrap_or(0)
+                            .max(now);
+                        upsert_gen.execute(params![bot_id, min_gen, floor_ts])?;
                     }
                 }
             }
 
             let mut merged_resume_floors: BTreeMap<String, i64> = BTreeMap::new();
+            let mut merged_resume_updated_at: BTreeMap<String, i64> = BTreeMap::new();
             {
                 let mut stmt = tx.prepare(
-                    "SELECT conversation_id, min_resume_epoch FROM bot_conversation_resume_floors",
+                    "SELECT conversation_id, min_resume_epoch, updated_at FROM bot_conversation_resume_floors",
                 )?;
-                let rows =
-                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })?;
                 for row in rows {
-                    let (conv_id, epoch) = row?;
-                    if epoch < 0 {
+                    let (conv_id, epoch, updated_at) = row?;
+                    if epoch < 0 || updated_at < 0 {
                         return Err(DbError::Conflict {
                             code: "backup_verification_failed",
                             message: format!(
-                                "Invalid backup bot_conversation_resume_floors.min_resume_epoch for {conv_id}"
+                                "Invalid backup bot_conversation_resume_floors row for {conv_id}"
                             ),
                         });
                     }
+                    let ts_entry = merged_resume_updated_at.entry(conv_id.clone()).or_insert(0);
+                    *ts_entry = (*ts_entry).max(updated_at);
                     let entry = merged_resume_floors.entry(conv_id).or_insert(0);
                     *entry = (*entry).max(epoch);
                 }
@@ -827,7 +860,12 @@ pub fn reconcile_staged_memory_tombstones(
                 )?;
                 for (conv_id, &min_epoch) in &merged_resume_floors {
                     if min_epoch >= 0 {
-                        upsert_resume.execute(params![conv_id, min_epoch, now])?;
+                        let floor_ts = merged_resume_updated_at
+                            .get(conv_id)
+                            .copied()
+                            .unwrap_or(0)
+                            .max(now);
+                        upsert_resume.execute(params![conv_id, min_epoch, floor_ts])?;
                     }
                 }
             }
