@@ -74,12 +74,75 @@ export function useRoomOutbox({
     ? !outboxes.has(activeRoomScope)
     : hasRefreshRoom && !hasCustomSend;
 
+  const markOutboxUnavailable = useCallback((draftKey: string) => {
+    outboxesRef.current.set(draftKey, null);
+    setOutboxes((prev) => new Map(prev).set(draftKey, null));
+  }, []);
+
   const composerFormRef = useCallback(
     (form: HTMLFormElement | null) => {
-      if (!form || !activeRoomScope || !restoring) return;
-      if (outboxesRef.current.has(activeRoomScope)) return;
-      let cancelled = false;
+      if (!form || !activeRoomScope) return;
       const scope = activeRoomScope;
+      const existing = outboxesRef.current.get(scope);
+      if (existing !== undefined) {
+        if (!existing?.onResume) return;
+        let disposed = false;
+        const unsubscribe = existing.onResume(() => {
+          const syncAfterResume = async () => {
+            const currentRetry = roomRetriesRef.current.get(scope);
+            if (currentRetry) {
+              const status = await existing.preSendCheck(currentRetry.clientMessageId);
+              if (disposed) return;
+              if (!status.ok) {
+                markOutboxUnavailable(scope);
+                return;
+              }
+              let needsResave = status.keyLost;
+              if (!needsResave) {
+                const check = await existing.read();
+                if (disposed) return;
+                needsResave =
+                  !check.payload || check.payload.clientMessageId !== currentRetry.clientMessageId;
+              }
+              if (needsResave) {
+                try {
+                  await existing.save(currentRetry);
+                } catch {
+                  if (!disposed) markOutboxUnavailable(scope);
+                }
+              }
+              return;
+            }
+            try {
+              const refreshed = await existing.read();
+              if (disposed) return;
+              if (refreshed.payload) {
+                const restoredPayload = refreshed.payload;
+                const attachments = restoredAttachments(restoredPayload);
+                roomRetriesRef.current.set(scope, restoredPayload);
+                setRoomRetries((prev) => new Map(prev).set(scope, restoredPayload));
+                onRestoredRef.current(scope, restoredPayload, attachments);
+              } else if (refreshed.recoveryLost) {
+                setRecoveryNoticeByScope((prev) =>
+                  new Map(prev).set(
+                    scope,
+                    "이전 전송 키가 유실되어 미확인 요청을 복원하지 못했어요. 중복 전송을 피하려면 대화 내역을 먼저 확인하세요.",
+                  ),
+                );
+              }
+            } catch {
+              if (!disposed) markOutboxUnavailable(scope);
+            }
+          };
+          void syncAfterResume();
+        });
+        return () => {
+          disposed = true;
+          unsubscribe();
+        };
+      }
+      if (!restoring) return;
+      let cancelled = false;
       let pending = hydratingRef.current.get(scope);
       if (!pending) {
         pending = (async (): Promise<HydrateOutcome> => {
@@ -127,13 +190,8 @@ export function useRoomOutbox({
         cancelled = true;
       };
     },
-    [activeRoomScope, restoring],
+    [activeRoomScope, restoring, markOutboxUnavailable],
   );
-
-  const markOutboxUnavailable = useCallback((draftKey: string) => {
-    outboxesRef.current.set(draftKey, null);
-    setOutboxes((prev) => new Map(prev).set(draftKey, null));
-  }, []);
 
   const dismissRecoveryNotice = useCallback((draftKey: string) => {
     setRecoveryNoticeByScope((prev) => {

@@ -101,6 +101,10 @@ export interface RoomOutboxStorageLike {
   removeItem(key: string): void;
 }
 
+export interface RoomOutboxPageTransitionEvent {
+  readonly persisted?: boolean;
+}
+
 export interface RoomOutboxEnv {
   readonly crypto?: Crypto;
   readonly indexedDB?: IDBFactory;
@@ -108,7 +112,12 @@ export interface RoomOutboxEnv {
   readonly locks?: RoomOutboxLocksLike;
   readonly windowName?: RoomOutboxWindowNameLike;
   readonly now?: () => number;
-  readonly addPagehideListener?: (listener: () => void) => void;
+  readonly addPagehideListener?: (
+    listener: (event?: RoomOutboxPageTransitionEvent) => void,
+  ) => void;
+  readonly addPageshowListener?: (
+    listener: (event?: RoomOutboxPageTransitionEvent) => void,
+  ) => void;
   readonly reloadLockRetryMs?: number;
   readonly deadTabGraceMs?: number;
   readonly maxRecordAgeMs?: number;
@@ -133,12 +142,14 @@ export interface RoomOutbox {
   preSendCheck(pendingClientMessageId?: string): Promise<RoomOutboxPreSendStatus>;
   save(payload: PostBotRoomMessagePayload): Promise<void>;
   clear(clientMessageId: string): Promise<void>;
+  onResume?: (listener: () => void) => () => void;
 }
 
 export interface RoomOutboxRuntime {
   open(scope: string): Promise<RoomOutbox>;
   sweepOrphans(): Promise<number>;
   releaseTabLock(): void;
+  resumeFromBfcache(): Promise<void>;
 }
 
 function bytesToHex(bytes: Uint8Array): string {
@@ -215,8 +226,19 @@ function defaultEnv(): RoomOutboxEnv {
     addPagehideListener:
       typeof globalThis.window !== "undefined" &&
       typeof globalThis.window.addEventListener === "function"
-        ? (listener: () => void) => {
-            globalThis.window.addEventListener("pagehide", listener);
+        ? (listener: (event?: RoomOutboxPageTransitionEvent) => void) => {
+            globalThis.window.addEventListener("pagehide", (event) => {
+              listener({ persisted: event.persisted });
+            });
+          }
+        : undefined,
+    addPageshowListener:
+      typeof globalThis.window !== "undefined" &&
+      typeof globalThis.window.addEventListener === "function"
+        ? (listener: (event?: RoomOutboxPageTransitionEvent) => void) => {
+            globalThis.window.addEventListener("pageshow", (event) => {
+              listener({ persisted: event.persisted });
+            });
           }
         : undefined,
   };
@@ -253,8 +275,11 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
   const getEnv = (): RoomOutboxEnv => customEnv ?? defaultEnv();
   let activeSession: ActiveTabSession | null = null;
   let pendingInit: Promise<ActiveTabSession> | null = null;
-  let pagehideBound = false;
+  let pendingResume: Promise<void> | null = null;
+  let lifecycleBound = false;
+  let suspendedInBfcache = false;
   const inFlightRecordIds = new Set<string>();
+  const resumeListeners = new Set<() => void>();
 
   const requireCrypto = (): Crypto => {
     const api = getEnv().crypto;
@@ -480,17 +505,72 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
     return acquireLockOnce(locks, tabId);
   };
 
-  const bindPagehide = (): void => {
-    if (pagehideBound) return;
-    const addListener = getEnv().addPagehideListener;
-    if (!addListener) return;
-    pagehideBound = true;
-    addListener(() => {
-      if (activeSession) {
-        activeSession.releaseLock();
-        activeSession = null;
+  const isLockCurrentlyHeld = async (tabId: string): Promise<boolean> => {
+    const locks = getEnv().locks;
+    if (!locks || typeof locks.query !== "function") return true;
+    try {
+      const snapshot = await locks.query();
+      const targetName = `${LOCK_PREFIX}${tabId}`;
+      return (snapshot.held ?? []).some((held) => held.name === targetName);
+    } catch {
+      return true;
+    }
+  };
+
+  const resumeFromBfcache = async (): Promise<void> => {
+    if (pendingResume) return pendingResume;
+    const run = (async () => {
+      suspendedInBfcache = false;
+      try {
+        const current = activeSession;
+        if (current) {
+          const stillHeld = await isLockCurrentlyHeld(current.tabId);
+          if (!stillHeld && activeSession === current) {
+            current.releaseLock();
+            activeSession = null;
+          }
+        }
+        await ensureOwnedTabSession();
+      } catch (resumeError) {
+        console.debug("room-outbox bfcache resume skipped", resumeError);
       }
-    });
+      for (const listener of Array.from(resumeListeners)) {
+        listener();
+      }
+    })();
+    pendingResume = run;
+    try {
+      await run;
+    } finally {
+      if (pendingResume === run) pendingResume = null;
+    }
+  };
+
+  const bindLifecycleListeners = (): void => {
+    if (lifecycleBound) return;
+    lifecycleBound = true;
+    const addPagehide = getEnv().addPagehideListener;
+    if (addPagehide) {
+      addPagehide((event) => {
+        if (event?.persisted) {
+          suspendedInBfcache = true;
+          return;
+        }
+        suspendedInBfcache = false;
+        if (activeSession) {
+          activeSession.releaseLock();
+          activeSession = null;
+        }
+      });
+    }
+    const addPageshow = getEnv().addPageshowListener;
+    if (addPageshow) {
+      addPageshow((event) => {
+        if (event?.persisted || suspendedInBfcache) {
+          void resumeFromBfcache();
+        }
+      });
+    }
   };
 
   const createFreshSession = async (
@@ -503,7 +583,7 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
     const lock = await tryAcquireTabLock(tabId, false);
     storage.setItem(TAB_STORAGE_KEY, JSON.stringify({ v: 2, tabId, secret }));
     stampWindowName(tabId);
-    bindPagehide();
+    bindLifecycleListeners();
     return {
       tabId,
       secret,
@@ -549,7 +629,7 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
           return rotated;
         }
         stampWindowName(stored.tabId);
-        bindPagehide();
+        bindLifecycleListeners();
         const resumed: ActiveTabSession = {
           tabId: stored.tabId,
           secret: stored.secret,
@@ -927,10 +1007,18 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
           await deleteRecord(id);
         }
       },
+
+      onResume(listener: () => void): () => void {
+        resumeListeners.add(listener);
+        return () => {
+          resumeListeners.delete(listener);
+        };
+      },
     };
   };
 
   const releaseTabLock = (): void => {
+    suspendedInBfcache = false;
     if (activeSession) {
       activeSession.releaseLock();
       activeSession = null;
@@ -941,6 +1029,7 @@ export function createRoomOutboxRuntime(customEnv?: RoomOutboxEnv): RoomOutboxRu
     open,
     sweepOrphans,
     releaseTabLock,
+    resumeFromBfcache,
   };
 }
 

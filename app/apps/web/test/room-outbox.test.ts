@@ -58,8 +58,8 @@ function createWindowName(initial = ""): RoomOutboxWindowNameLike {
   };
 }
 
-function createMemoryLocks(): RoomOutboxLocksLike & { readonly held: Set<string> } {
-  const held = new Set<string>();
+function createMemoryLocks(): RoomOutboxLocksLike & { readonly held: Map<string, symbol> } {
+  const held = new Map<string, symbol>();
   return {
     held,
     async request(name, _options, callback) {
@@ -67,16 +67,17 @@ function createMemoryLocks(): RoomOutboxLocksLike & { readonly held: Set<string>
         await callback(null);
         return;
       }
-      held.add(name);
+      const token = Symbol(name);
+      held.set(name, token);
       try {
         await callback({ name });
       } finally {
-        held.delete(name);
+        if (held.get(name) === token) held.delete(name);
       }
     },
     async query() {
       return {
-        held: Array.from(held, (name) => ({ name })),
+        held: Array.from(held.keys(), (name) => ({ name })),
       };
     },
   };
@@ -758,5 +759,92 @@ describe("room-outbox redesigned per-tab secret, cloned-tab isolation, and zero-
     tabA.releaseTabLock();
     tabMissing.releaseTabLock();
     tabCorrupt.releaseTabLock();
+  });
+
+  it("preserves ownership across bfcache pagehide, reacquires dropped lock on pageshow, and releases on real unload", async () => {
+    const fakeIdb = createFakeIdb();
+    const locks = createMemoryLocks();
+    let clock = 2_000_000;
+    const storageA = createMemoryStorage();
+    const windowNameA = createWindowName();
+
+    let firePagehide: ((event?: { readonly persisted?: boolean }) => void) | null = null;
+    let firePageshow: ((event?: { readonly persisted?: boolean }) => void) | null = null;
+
+    const tabA = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: storageA,
+      locks,
+      windowName: windowNameA,
+      now: () => clock,
+      deadTabGraceMs: 60_000,
+      addPagehideListener: (listener) => {
+        firePagehide = listener;
+      },
+      addPageshowListener: (listener) => {
+        firePageshow = listener;
+      },
+    });
+    const boxA = await tabA.open(SCOPE_A);
+    const payloadA = samplePayload(SCOPE_A, "bfcache 보류 요청");
+    await boxA.save(payloadA);
+    expect(locks.held.size).toBe(1);
+    expect(fakeIdb.stores.get("entries")?.size).toBe(1);
+
+    let resumeCount = 0;
+    const unsub = boxA.onResume?.(() => {
+      resumeCount += 1;
+    });
+
+    const pagehideHandler = firePagehide as
+      | ((event?: { readonly persisted?: boolean }) => void)
+      | null;
+    const pageshowHandler = firePageshow as
+      | ((event?: { readonly persisted?: boolean }) => void)
+      | null;
+    expect(pagehideHandler).not.toBeNull();
+    expect(pageshowHandler).not.toBeNull();
+
+    pagehideHandler?.({ persisted: true });
+    expect(locks.held.size).toBe(1);
+
+    clock += 120_000;
+    const tabB = createRoomOutboxRuntime({
+      crypto: TEST_CRYPTO,
+      indexedDB: fakeIdb.idb,
+      sessionStorage: createMemoryStorage(),
+      locks,
+      windowName: createWindowName(),
+      now: () => clock,
+      deadTabGraceMs: 60_000,
+    });
+    await tabB.open(SCOPE_A);
+    expect(await tabB.sweepOrphans()).toBe(0);
+    expect(fakeIdb.stores.get("entries")?.size).toBe(1);
+
+    const [tabALockName] = Array.from(locks.held.keys()).filter((name) =>
+      name.startsWith("af-room-outbox-tab:"),
+    );
+    expect(tabALockName).toBeTruthy();
+    if (tabALockName) locks.held.delete(tabALockName);
+    expect(locks.held.has(tabALockName ?? "")).toBe(false);
+
+    pageshowHandler?.({ persisted: true });
+    await tabA.resumeFromBfcache();
+    expect(locks.held.has(tabALockName ?? "")).toBe(true);
+    expect(resumeCount).toBeGreaterThanOrEqual(1);
+    expect((await boxA.read()).payload).toEqual(payloadA);
+
+    clock += 120_000;
+    expect(await tabB.sweepOrphans()).toBe(0);
+    expect(fakeIdb.stores.get("entries")?.size).toBe(1);
+
+    pagehideHandler?.({ persisted: false });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(locks.held.has(tabALockName ?? "")).toBe(false);
+
+    unsub?.();
+    tabB.releaseTabLock();
   });
 });

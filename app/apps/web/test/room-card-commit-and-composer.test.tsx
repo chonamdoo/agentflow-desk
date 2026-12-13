@@ -1624,52 +1624,72 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     expect(new Set(send.mock.calls.map(([, payload]) => payload.clientMessageId)).size).toBe(3);
   });
 
-  it("deduplicates outbox hydration under React StrictMode so recoveryLost notice is preserved", async () => {
+  it("re-persists an active pending retry on bfcache resume when storage entry was swept while suspended", async () => {
+    let resumeCallback: (() => void) | null = null;
+    const save = vi.fn().mockResolvedValue(undefined);
     const read = vi
       .fn()
-      .mockResolvedValueOnce({ payload: null, recoveryLost: true, clonedFromParent: false })
-      .mockResolvedValue({ payload: null, recoveryLost: false, clonedFromParent: false });
-    const openSpy = vi.spyOn(roomOutboxModule, "openRoomOutbox").mockResolvedValue({
+      .mockResolvedValueOnce({ payload: null, recoveryLost: false, clonedFromParent: false })
+      .mockResolvedValueOnce({ payload: null, recoveryLost: true, clonedFromParent: false });
+    const preSendCheck = vi
+      .fn()
+      .mockResolvedValue({ ok: true, clonedFromParent: false, keyLost: false });
+    vi.spyOn(roomOutboxModule, "openRoomOutbox").mockResolvedValue({
       clonedFromParent: false,
       read,
-      preSendCheck: vi
-        .fn()
-        .mockResolvedValue({ ok: true, clonedFromParent: false, keyLost: false }),
-      save: vi.fn().mockResolvedValue(undefined),
+      preSendCheck,
+      save,
       clear: vi.fn().mockResolvedValue(undefined),
+      onResume: (listener) => {
+        resumeCallback = listener;
+        return () => {
+          resumeCallback = null;
+        };
+      },
     });
-    const scope = "c".repeat(64);
+    const send = vi.fn().mockResolvedValueOnce({ ok: false, error: "offline" });
+    const scope = "d".repeat(64);
     const client = createMockClient();
 
     render(
-      <StrictMode>
-        <ClientProvider client={client}>
-          <BotWorkspace
-            bots={SAMPLE_BOTS}
-            rooms={[
-              {
-                roomId: "strict-room",
-                name: "strict-room",
-                memberCount: 1,
-                activeChainStatus: "idle",
-                roomSendScope: scope,
-              },
-            ]}
-            needsYouCards={[]}
-            studios={[]}
-            afProjects={[]}
-            selectedRoomId="strict-room"
-            onSendRoomMessage={vi.fn()}
-            onDispatchTicket={vi.fn()}
-          />
-        </ClientProvider>
-      </StrictMode>,
+      <ClientProvider client={client}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[
+            {
+              roomId: "bfcache-room",
+              name: "bfcache-room",
+              memberCount: 1,
+              activeChainStatus: "idle",
+              roomSendScope: scope,
+            },
+          ]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="bfcache-room"
+          onSendRoomMessage={send}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
     );
 
-    const notice = await screen.findByTestId("room-outbox-recovery-lost-notice");
-    expect(notice.textContent).toContain("이전 전송 키가 유실되어");
-    expect(openSpy).toHaveBeenCalledTimes(1);
-    expect(read).toHaveBeenCalledTimes(1);
+    const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
+    const form = screen.getByTestId("room-composer-form");
+    await waitFor(() => expect(input.disabled).toBe(false));
+    fireEvent.change(input, { target: { value: "bfcache 재저장 검증" } });
+    fireEvent.submit(form);
+    await screen.findByText("같은 요청 다시 보내기");
+    expect(save).toHaveBeenCalledTimes(1);
+
+    const triggerResume = resumeCallback as (() => void) | null;
+    expect(triggerResume).not.toBeNull();
+    triggerResume?.();
+
+    await waitFor(() => {
+      expect(save).toHaveBeenCalledTimes(2);
+    });
+    expect(save.mock.calls[1]?.[0]).toEqual(save.mock.calls[0]?.[0]);
   });
 
   it("unifies Group Room Stop into the composer only and omits Stop buttons on WorkingRoom", async () => {
