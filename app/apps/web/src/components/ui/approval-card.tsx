@@ -94,9 +94,12 @@ export function DsApprovalCard({
     <article
       data-slot="ds-approval-card"
       data-high-risk={isHighRisk ? "true" : undefined}
-      className={cn("ds-amber-rim ds-card-enter rounded-[var(--r-xl)] bg-s1 p-4", className)}
+      className={cn(
+        "ds-amber-rim ds-card-enter rounded-[var(--r-xl)] bg-s1 p-[var(--s4u)]",
+        className,
+      )}
     >
-      <header className="mb-4 flex items-center gap-2.5">
+      <header className="mb-[var(--s4u)] flex items-center gap-2.5">
         <BotCharacter
           seed={botSeed ?? botName}
           silhouette={botSilhouette}
@@ -117,19 +120,19 @@ export function DsApprovalCard({
       <AuthoritySummary items={fields} />
 
       {botProse && (
-        <div className="mt-3">
+        <div className="mt-[var(--s3u)]">
           <BotProse text={botProse} />
         </div>
       )}
 
       {isHighRisk && (
-        <p className="mt-4 flex items-center gap-[7px] t-2xs text-failed">
+        <p className="mt-[var(--s4u)] flex items-center gap-[7px] t-2xs text-failed">
           <DsIcon name="face" size={14} />
           <span>생체 인증 필수 — financial / destructive</span>
         </p>
       )}
 
-      <ul className="mt-4 flex flex-col gap-[11px]">
+      <ul className="mt-[var(--s4u)] flex flex-col gap-[11px]">
         <li>
           <Button
             variant="action"
@@ -186,7 +189,7 @@ export function DsApprovalCard({
         </li>
       </ul>
 
-      <p className="mt-4 t-3xs ink4">
+      <p className="mt-[var(--s4u)] t-3xs ink4">
         거절을 고르면 이유를 적을 수 있고, 그 글이 재작업 지시로 전달됩니다.
       </p>
     </article>

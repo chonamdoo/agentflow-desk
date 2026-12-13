@@ -253,7 +253,7 @@ export function CoreChoiceSurface({
                 disabled={!canPick}
                 onClick={() => setSelected(option.id)}
                 className={cn(
-                  "flex w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-[var(--r-md)] border-0 px-3 py-2 text-left transition-colors disabled:cursor-default",
+                  "flex w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-[var(--r-md)] border-0 px-[var(--s3u)] py-[var(--s2u)] text-left transition-colors disabled:cursor-default",
                   active
                     ? "bg-s2 shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--genui-hue,var(--agent-2))_50%,transparent)]"
                     : "bg-transparent hover:bg-s2/60",
@@ -270,7 +270,7 @@ export function CoreChoiceSurface({
                 </span>
               </button>
               {(option.lines.length > 0 || option.chips.length > 0) && (
-                <div className="flex min-w-0 flex-col gap-1 pl-3">
+                <div className="flex min-w-0 flex-col gap-[var(--s1u)] pl-[var(--s3u)]">
                   {option.lines.map((line) => (
                     <p key={line} className="m-0 break-words t-ui text-fg2">
                       {line}
@@ -283,7 +283,7 @@ export function CoreChoiceSurface({
           );
         })}
         {view.recommendation && (
-          <div className="flex min-w-0 flex-col gap-1">
+          <div className="flex min-w-0 flex-col gap-[var(--s1u)]">
             <p className="m-0 break-words t-ui text-fg2">{view.recommendation}</p>
             {evidence.recommendation && <EvidenceList items={evidence.recommendation.evidence} />}
           </div>
@@ -308,7 +308,7 @@ export function CoreChoiceSurface({
           ))}
         <DecisionGroundingSkipped count={decision.skipped} />
         {view.options.length > 0 && (
-          <div className="flex min-w-0 flex-wrap items-center gap-2 pt-1">
+          <div className="flex min-w-0 flex-wrap items-center gap-[var(--s2u)] pt-[var(--s1u)]">
             <Button
               type="button"
               variant="action"

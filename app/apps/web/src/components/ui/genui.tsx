@@ -797,12 +797,12 @@ function GenUiFormRenderer({
       data-slot="genui-form"
       noValidate={hasFieldChecks || undefined}
       onSubmit={handleSubmit}
-      className="flex flex-col gap-3"
+      className="flex flex-col gap-[var(--s3u)]"
     >
       {liveTitle && <p className="t-ui text-fg">{liveTitle}</p>}
       {block.subtitle && <p className="t-2xs text-fg3">{block.subtitle}</p>}
       {hasDecisionData && (
-        <div data-slot="genui-decision-evidence" className="flex flex-col gap-2">
+        <div data-slot="genui-decision-evidence" className="flex flex-col gap-[var(--s2u)]">
           <DecisionCardHeader
             evidence={evidence}
             optionLabelsById={emptyOptionLabels}
@@ -854,7 +854,7 @@ function GenUiFormRenderer({
           </label>
         );
       })}
-      <div className="mt-1 flex items-center gap-3">
+      <div className="mt-[var(--s1u)] flex items-center gap-[var(--s3u)]">
         <span className="flex-1 t-3xs text-fg4">
           {block.reviewNote ??
             (locale === "en"
@@ -943,7 +943,7 @@ function GenUiChoiceListRenderer({
               }
             }}
             className={cn(
-              "flex w-full cursor-pointer items-center gap-2.5 rounded-[var(--r-md)] border-0 px-3 py-2 text-left transition-colors",
+              "flex w-full cursor-pointer items-center gap-2.5 rounded-[var(--r-md)] border-0 px-[var(--s3u)] py-[var(--s2u)] text-left transition-colors",
               active
                 ? "bg-s2 shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--genui-hue,var(--agent-2))_50%,transparent)]"
                 : "bg-transparent hover:bg-s2/60",
@@ -1002,7 +1002,7 @@ function GenUiProgressGroupRenderer({
   return (
     <div data-slot="genui-progress-group">
       {(block.title || block.timestamp) && (
-        <div className="mb-2.5 flex items-center gap-2">
+        <div className="mb-2.5 flex items-center gap-[var(--s2u)]">
           {block.title && <p className="flex-1 t-ui text-fg">{block.title}</p>}
           {block.timestamp && <span className="t-3xs text-fg4">{block.timestamp}</span>}
         </div>
@@ -1097,14 +1097,17 @@ function GenUiPreviewCardRenderer({ block }: { block: GenUiPreviewCardBlock }) {
       <div className="genui-preview-media">
         <DsIcon name="files" size={20} />
       </div>
-      <div className="p-3">
-        <div className="flex items-center gap-2">
+      <div className="p-[var(--s3u)]">
+        <div className="flex items-center gap-[var(--s2u)]">
           <span className="flex-1 t-ui text-fg">{title}</span>
           {block.statusText && <span className="t-3xs text-fg3">{block.statusText}</span>}
         </div>
         {description && <p className="mt-1.5 t-2xs text-fg3">{description}</p>}
         {rawUrl && (
-          <p className="mt-2 t-2xs" style={{ color: "var(--genui-hue, var(--agent-2))" }}>
+          <p
+            className="mt-[var(--s2u)] t-2xs"
+            style={{ color: "var(--genui-hue, var(--agent-2))" }}
+          >
             {safeHref ? (
               <a href={safeHref} target="_blank" rel="noopener noreferrer" className="underline">
                 {rawUrl}
@@ -1144,7 +1147,7 @@ function GenUiToggleGroupRenderer({
   return (
     <div data-slot="genui-toggle-group">
       {liveTitle && (
-        <div className="mb-1.5 flex items-center gap-2">
+        <div className="mb-1.5 flex items-center gap-[var(--s2u)]">
           <span className="flex-1 t-ui text-fg">{liveTitle}</span>
           <span className="t-3xs text-fg4">
             {locale === "en" ? `${enabledCount} on` : `${enabledCount}개 켜짐`}

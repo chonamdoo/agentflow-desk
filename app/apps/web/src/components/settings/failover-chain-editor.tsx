@@ -196,7 +196,7 @@ export function FailoverChainEditor() {
             : "기본값 꺼짐 · 한도 오류 시에만 등록된 백업 계정 순서로 전환합니다. 자동 전환은 각 프로바이더의 이용 정책과 충돌할 수 있으며, 계정 제한 위험은 사용자 본인 계정에 귀속됩니다."
         }
       >
-        <div className="space-y-3 p-[17px]">
+        <div className="space-y-[var(--s3u)] p-[17px]">
           {ACCOUNT_FAILOVER_PROVIDERS.map((providerId) => {
             const policy = accountFailover[providerId];
             const providerDisabled = disabledProviders.some(
@@ -236,7 +236,7 @@ export function FailoverChainEditor() {
                 data-testid={`account-failover-provider-${providerId}`}
                 className="space-y-2.5 rounded-lg border border-border bg-card p-3.5"
               >
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)]">
                   <div className="min-w-0">
                     <div className="text-sm font-semibold text-foreground">
                       {ACCOUNT_FAILOVER_PROVIDER_LABELS[providerId]}
@@ -244,7 +244,7 @@ export function FailoverChainEditor() {
                     <div className="text-xs text-muted-foreground">{summary}</div>
                   </div>
                   {!isBOff && (
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-[var(--s2u)]">
                       <span className="text-xs text-muted-foreground">
                         {policy.autoSwitchOnLimit ? "자동 전환 켜짐" : "자동 전환 꺼짐"}
                       </span>
@@ -280,9 +280,9 @@ export function FailoverChainEditor() {
                         <li
                           key={row.id}
                           data-testid={`account-failover-backup-${providerId}-${row.id}`}
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-background px-3 py-1.5 text-xs"
+                          className="flex flex-wrap items-center justify-between gap-[var(--s2u)] rounded-md border border-border bg-background px-[var(--s3u)] py-1.5 text-xs"
                         >
-                          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-[var(--s2u)]">
                             <span className="truncate font-medium text-foreground">
                               <span className="mr-1.5 font-mono text-muted-foreground">
                                 #{idx + 1}
@@ -301,7 +301,7 @@ export function FailoverChainEditor() {
                               </span>
                             )}
                           </div>
-                          <div className="flex items-center gap-1">
+                          <div className="flex items-center gap-[var(--s1u)]">
                             <Button
                               type="button"
                               variant="ghost"
@@ -383,7 +383,7 @@ export function FailoverChainEditor() {
                               })
                             }
                           >
-                            <Plus className="mr-1 size-3" />
+                            <Plus className="mr-[var(--s1u)] size-3" />
                             {label}
                           </Button>
                         );
@@ -408,7 +408,7 @@ export function FailoverChainEditor() {
         >
           <div className="space-y-2.5">
             {!autoSwitchOnLimit && (
-              <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+              <p className="rounded-md border border-border bg-muted/40 px-[var(--s3u)] py-[var(--s2u)] text-xs text-muted-foreground">
                 자동 전환 스위치가 꺼져 있어 현재는 한도 도달 시 바로 대기합니다.
               </p>
             )}
@@ -421,13 +421,15 @@ export function FailoverChainEditor() {
                 {chain.map((entry, idx) => (
                   <li
                     key={`${entry.accountId ?? entry.provider}:${entry.model}:${entry.effort ?? "default"}`}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs"
+                    className="flex items-center justify-between gap-[var(--s2u)] rounded-lg border border-border bg-card px-[var(--s3u)] py-[var(--s2u)] text-xs"
                   >
                     <div className="min-w-0 flex-1 truncate font-medium text-foreground">
-                      <span className="mr-2 font-mono text-muted-foreground">#{idx + 1}</span>
+                      <span className="mr-[var(--s2u)] font-mono text-muted-foreground">
+                        #{idx + 1}
+                      </span>
                       {resolveAccountLabel(entry)}
                     </div>
-                    <div className="flex items-center gap-1">
+                    <div className="flex items-center gap-[var(--s1u)]">
                       <Button
                         type="button"
                         variant="ghost"
@@ -466,7 +468,7 @@ export function FailoverChainEditor() {
               </ul>
             )}
             {eligible.length > 0 && chain.length < 8 && (
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-[var(--s2u)]">
                 <select
                   aria-label="추가할 계정 선택"
                   value={selectedAccountId || eligible[0]?.account.id || ""}
@@ -480,7 +482,7 @@ export function FailoverChainEditor() {
                   ))}
                 </select>
                 <Button type="button" variant="outline" size="sm" onClick={handleAdd}>
-                  <Plus className="mr-1 size-3.5" />
+                  <Plus className="mr-[var(--s1u)] size-3.5" />
                   체인에 추가
                 </Button>
               </div>
