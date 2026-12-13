@@ -1434,9 +1434,28 @@ private fun RoomReplyTargetPicker(
 }
 
 private val INTERNAL_ROOM_ID_REGEX = Regex(
-    "^(?:room[_-]?)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$|^room_[0-9a-f]{16,}$",
+    "^(?:room[_-]?)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$|^room[_-][0-9a-f]{16,}$",
     RegexOption.IGNORE_CASE,
 )
+
+private val SANITIZED_HEX_SUFFIX_REGEX = Regex("^[0-9a-f]{8}$", RegexOption.IGNORE_CASE)
+
+private fun isSanitizedRoomIdSegment(candidate: String, roomId: String): Boolean {
+    val cleaned = roomId
+        .filter { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '_' }
+        .take(48)
+    if (cleaned.isEmpty()) {
+        return candidate.equals("default", ignoreCase = true)
+    }
+    if (cleaned.equals(roomId, ignoreCase = true)) {
+        return candidate.equals(cleaned, ignoreCase = true)
+    }
+    val prefix = "$cleaned-"
+    if (!candidate.startsWith(prefix, ignoreCase = true)) {
+        return false
+    }
+    return SANITIZED_HEX_SUFFIX_REGEX.matches(candidate.substring(prefix.length))
+}
 
 internal fun resolveUserFacingRoomWorkspaceLabel(
     workspaceLabel: String?,
@@ -1444,7 +1463,11 @@ internal fun resolveUserFacingRoomWorkspaceLabel(
 ): String? {
     val trimmed = workspaceLabel?.trim()?.takeIf { it.isNotEmpty() } ?: return null
     val normalizedRoomId = roomId?.trim()?.takeIf { it.isNotEmpty() }
-    if (normalizedRoomId != null && trimmed.equals(normalizedRoomId, ignoreCase = true)) {
+    if (normalizedRoomId != null && (
+            trimmed.equals(normalizedRoomId, ignoreCase = true) ||
+                isSanitizedRoomIdSegment(trimmed, normalizedRoomId)
+        )
+    ) {
         return null
     }
     if (INTERNAL_ROOM_ID_REGEX.matches(trimmed)) {
@@ -1462,6 +1485,9 @@ internal fun RoomWorkspaceFooter(
     Row(
         modifier = modifier
             .fillMaxWidth()
+            .semantics(mergeDescendants = true) {
+                contentDescription = "작업 공간: $workspaceLabel"
+            }
             .padding(horizontal = AgentFlowSpacing.s2u),
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         verticalAlignment = Alignment.CenterVertically,

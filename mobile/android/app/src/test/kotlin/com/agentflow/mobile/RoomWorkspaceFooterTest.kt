@@ -8,7 +8,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.unit.dp
@@ -38,7 +40,7 @@ class RoomWorkspaceFooterTest {
     val composeRule = createComposeRule()
 
     @Test
-    fun resolverSuppressesInternalRoomIdsAndUuidsAndPreservesReadableLabels() {
+    fun resolverSuppressesInternalRoomIdsUuidsAndSanitizedSegmentsAndPreservesReadableLabels() {
         val sampleRoomId = "room_67259066-b818-45cf-9899-a0091ee6cd84"
         assertNull(resolveUserFacingRoomWorkspaceLabel(null, sampleRoomId))
         assertNull(resolveUserFacingRoomWorkspaceLabel("   ", sampleRoomId))
@@ -48,20 +50,29 @@ class RoomWorkspaceFooterTest {
         assertNull(resolveUserFacingRoomWorkspaceLabel("room-cd9f9d34-98f3-41b5-bf1c-340b022e74ba", null))
         assertNull(resolveUserFacingRoomWorkspaceLabel("cd9f9d34-98f3-41b5-bf1c-340b022e74ba", null))
         assertNull(resolveUserFacingRoomWorkspaceLabel("room_0123456789abcdef0123", null))
+        assertNull(resolveUserFacingRoomWorkspaceLabel("room-0123456789abcdef0123", null))
         assertNull(resolveUserFacingRoomWorkspaceLabel("custom-room-key", "custom-room-key"))
+        assertNull(resolveUserFacingRoomWorkspaceLabel("roomalphabeta-a1b2c3d4", "room:alpha/beta"))
+        assertNull(resolveUserFacingRoomWorkspaceLabel("default", "그룹/테스트"))
+        val overlongRoomId = "room_" + "a".repeat(60)
+        val overlongSanitized = overlongRoomId.take(48) + "-deadbeef"
+        assertNull(resolveUserFacingRoomWorkspaceLabel(overlongSanitized, overlongRoomId))
 
         assertEquals("agentflow-desk", resolveUserFacingRoomWorkspaceLabel("  agentflow-desk  ", sampleRoomId))
         assertEquals("room-p2", resolveUserFacingRoomWorkspaceLabel("room-p2", sampleRoomId))
         assertEquals("agentflow-room-1", resolveUserFacingRoomWorkspaceLabel("agentflow-room-1", sampleRoomId))
+        assertEquals("default", resolveUserFacingRoomWorkspaceLabel("default", sampleRoomId))
     }
 
     @Test
-    fun roomWorkspaceFooterRendersVectorIconWithoutEmojiInDarkAndLight() {
+    fun roomWorkspaceFooterRendersVectorIconAccessibilityContextAndLongLabelWithinWidthBounds() {
         var darkTheme by mutableStateOf(true)
+        val longLabel = "agentflow-desk-mobile-android-very-long-workspace-directory-name-exceeding-eighty-characters-for-ellipsis-check"
+        var label by mutableStateOf("agentflow-desk")
         composeRule.setContent {
             AgentFlowTheme(darkTheme = darkTheme) {
                 RoomWorkspaceFooter(
-                    workspaceLabel = "agentflow-desk",
+                    workspaceLabel = label,
                     modifier = Modifier.testTag("room-workspace-footer"),
                 )
             }
@@ -69,23 +80,34 @@ class RoomWorkspaceFooterTest {
 
         listOf(true, false).forEach { isDark ->
             darkTheme = isDark
+            label = "agentflow-desk"
             composeRule.waitForIdle()
-            composeRule.onNodeWithText("agentflow-desk").assertIsDisplayed()
+            composeRule.onNodeWithText("agentflow-desk", useUnmergedTree = true).assertIsDisplayed()
+            composeRule.onNodeWithContentDescription("작업 공간: agentflow-desk").assertIsDisplayed()
             assertEquals(
                 0,
-                composeRule.onAllNodesWithText("📁", substring = true).fetchSemanticsNodes().size,
+                composeRule.onAllNodesWithText("📁", substring = true, useUnmergedTree = true).fetchSemanticsNodes().size,
             )
             val footerBounds = composeRule.onNodeWithTag("room-workspace-footer").getUnclippedBoundsInRoot()
-            val textBounds = composeRule.onNodeWithText("agentflow-desk").getUnclippedBoundsInRoot()
+            val textBounds = composeRule.onNodeWithText("agentflow-desk", useUnmergedTree = true).getUnclippedBoundsInRoot()
             assertTrue(textBounds.left >= footerBounds.left + AgentFlowSpacing.s2u)
             assertTrue(textBounds.right <= footerBounds.right - AgentFlowSpacing.s2u + 1.dp)
+
+            label = longLabel
+            composeRule.waitForIdle()
+            composeRule.onNodeWithContentDescription("작업 공간: $longLabel").assertIsDisplayed()
+            val longFooterBounds = composeRule.onNodeWithTag("room-workspace-footer").getUnclippedBoundsInRoot()
+            val longTextBounds = composeRule.onNodeWithText(longLabel, useUnmergedTree = true).getUnclippedBoundsInRoot()
+            assertTrue(longFooterBounds.right <= 360.dp + 1.dp)
+            assertTrue(longTextBounds.right <= longFooterBounds.right - AgentFlowSpacing.s2u + 1.dp)
+            assertTrue((longTextBounds.bottom - longTextBounds.top) <= 24.dp)
         }
     }
 
     @Test
-    fun roomThreadScreenHidesInternalRoomUuidFooterAndShowsHumanWorkspaceLabel() {
+    fun roomThreadScreenHidesNullBlankAndInternalRoomUuidFooterAndShowsHumanWorkspaceLabel() {
         val rawRoomId = "room_67259066-b818-45cf-9899-a0091ee6cd84"
-        var workspaceLabel by mutableStateOf<String?>(rawRoomId)
+        var workspaceLabel by mutableStateOf<String?>(null)
         composeRule.setContent {
             AgentFlowTheme(darkTheme = true) {
                 RoomThreadScreen(
@@ -120,22 +142,30 @@ class RoomWorkspaceFooterTest {
             }
         }
 
-        composeRule.waitForIdle()
-        assertEquals(
-            0,
-            composeRule.onAllNodesWithText("room_67259066", substring = true).fetchSemanticsNodes().size,
-        )
-        assertEquals(
-            0,
-            composeRule.onAllNodesWithText("📁", substring = true).fetchSemanticsNodes().size,
-        )
+        listOf(null, "   ", rawRoomId, "room-0123456789abcdef0123").forEach { hidden ->
+            workspaceLabel = hidden
+            composeRule.waitForIdle()
+            assertEquals(
+                0,
+                composeRule.onAllNodesWithContentDescription("작업 공간:", substring = true).fetchSemanticsNodes().size,
+            )
+            assertEquals(
+                0,
+                composeRule.onAllNodesWithText("room_67259066", substring = true, useUnmergedTree = true).fetchSemanticsNodes().size,
+            )
+            assertEquals(
+                0,
+                composeRule.onAllNodesWithText("📁", substring = true, useUnmergedTree = true).fetchSemanticsNodes().size,
+            )
+        }
 
         workspaceLabel = "agentflow-desk"
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("agentflow-desk").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("작업 공간: agentflow-desk").assertIsDisplayed()
+        composeRule.onNodeWithText("agentflow-desk", useUnmergedTree = true).assertIsDisplayed()
         assertEquals(
             0,
-            composeRule.onAllNodesWithText("📁", substring = true).fetchSemanticsNodes().size,
+            composeRule.onAllNodesWithText("📁", substring = true, useUnmergedTree = true).fetchSemanticsNodes().size,
         )
     }
 }
