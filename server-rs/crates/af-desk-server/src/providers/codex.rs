@@ -249,6 +249,8 @@ impl ProviderAdapter for CodexAdapter {
             supports_isolated_bot_resume: false,
             read_only: crate::providers::ReadOnlySupport::Native,
             usage_mode: UsageMode::CumulativeThread,
+            live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
+            live_subagent_stream: crate::providers::StructuredProgressSupport::Supported,
         },
         cli_update: CliUpdateSpec {
             update_argv: &["update"],

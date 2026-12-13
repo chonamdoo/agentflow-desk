@@ -29,6 +29,7 @@ use crate::providers::codex::{
     codex_object_has_assistant_message, ingest_codex_value, is_codex_archived_thread_error,
     matches_codex_session_not_found_signature, parse_codex_output, unarchive_codex_thread,
 };
+use crate::providers::live_progress::{LiveProgressParser, NormalizedProgressEvent};
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, ClaudeControlStdioSpec, ProcessSpec,
     ProviderError, StartupTimeout, StreamDialect, SupportedProvider, TurnExecutionEvidence,
@@ -439,6 +440,8 @@ pub(crate) struct OneShotControlOptions<'a> {
     pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
     pub(crate) interactive_control: Option<&'a ClaudeControlStdioSpec>,
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
+    pub(crate) live_progress_tx:
+        Option<tokio::sync::mpsc::UnboundedSender<NormalizedProgressEvent>>,
 }
 
 fn extract_codex_resume_token(args: &[String]) -> Option<&str> {
@@ -458,6 +461,30 @@ pub(crate) async fn run_turn_with_evidence_and_approval<F>(
     handles: TurnHandles<'_>,
     evidence_sink: Option<TurnExecutionEvidenceSink>,
     tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
+    on_progress: F,
+) -> Result<ProviderCliOutput, CliTurnError>
+where
+    F: FnMut(CliProgressSignal),
+{
+    run_turn_with_live_progress(
+        cli,
+        transport,
+        handles,
+        evidence_sink,
+        tool_approval,
+        None,
+        on_progress,
+    )
+    .await
+}
+
+pub(crate) async fn run_turn_with_live_progress<F>(
+    cli: &ProviderCli,
+    transport: &TurnTransport,
+    handles: TurnHandles<'_>,
+    evidence_sink: Option<TurnExecutionEvidenceSink>,
+    tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
+    live_progress_tx: Option<tokio::sync::mpsc::UnboundedSender<NormalizedProgressEvent>>,
     mut on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
 where
@@ -477,6 +504,7 @@ where
             let retry_activity = handles.activity_sink.clone();
             let retry_evidence = evidence_sink.clone();
             let retry_approval = tool_approval.clone();
+            let retry_live_progress = live_progress_tx.clone();
             let first = run_one_shot_with_evidence_and_approval(
                 cli,
                 spawn,
@@ -487,6 +515,7 @@ where
                     evidence_sink: evidence_sink.clone(),
                     interactive_control: interactive_control.as_ref(),
                     tool_approval,
+                    live_progress_tx,
                 },
                 &mut on_progress,
             )
@@ -528,6 +557,7 @@ where
                             evidence_sink: retry_evidence,
                             interactive_control: interactive_control.as_ref(),
                             tool_approval: retry_approval,
+                            live_progress_tx: retry_live_progress,
                         },
                         &mut on_progress,
                     )
@@ -616,6 +646,7 @@ where
             evidence_sink,
             interactive_control: None,
             tool_approval: None,
+            live_progress_tx: None,
         },
         on_progress,
     )
@@ -635,6 +666,7 @@ where
     F: FnMut(CliProgressSignal),
 {
     let evidence_sink = control.evidence_sink.take();
+    let live_progress_tx = control.live_progress_tx.take();
     let mut cmd = cli.command_from_spec(spawn);
     if control.interactive_control.is_some() {
         cmd.stdin(Stdio::piped());
@@ -665,6 +697,7 @@ where
     tracker.file_sink = handles.file_sink.clone();
     tracker.activity_sink = handles.activity_sink.clone();
     tracker.evidence_sink = evidence_sink;
+    tracker.live_progress_tx = live_progress_tx;
     enum CollectRaceOutcome {
         Cancelled,
         Collected(
@@ -835,6 +868,7 @@ where
             evidence_sink,
             interactive_control: None,
             tool_approval: None,
+            live_progress_tx: None,
         },
         on_progress,
     )
@@ -1227,8 +1261,17 @@ fn observe_codex_value_evidence(val: &Value, evidence: &mut TurnExecutionEvidenc
                     }
                 }
                 Some(
-                    "command_execution" | "file_change" | "web_search" | "mcp_tool_call"
-                    | "tool_call" | "function_call" | "custom_tool_call",
+                    "command_execution"
+                    | "file_change"
+                    | "web_search"
+                    | "mcp_tool_call"
+                    | "tool_call"
+                    | "function_call"
+                    | "custom_tool_call"
+                    | "collab_agent_tool_call"
+                    | "collabAgentToolCall"
+                    | "subagent"
+                    | "sub_agent",
                 ) => {
                     evidence.tool_use_count = evidence.tool_use_count.saturating_add(1);
                 }
@@ -1820,13 +1863,18 @@ pub(crate) struct StreamingUsageTracker {
     pub(crate) file_sink: Option<FileEvidenceSink>,
     pub(crate) activity_sink: Option<ActivityLabelSink>,
     pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
+    pub(crate) live_progress_tx:
+        Option<tokio::sync::mpsc::UnboundedSender<NormalizedProgressEvent>>,
+    live_progress_parser: Option<LiveProgressParser>,
     last_activity_label: Option<String>,
     activity_dirty: bool,
 }
 
 impl StreamingUsageTracker {
     pub(crate) fn new(dialect: StreamDialect, sink: Option<UsageSnapshotSink>) -> Self {
-        Self::with_ingestor(Box::new(OfficialStreamIngestor::new(dialect)), sink)
+        let mut tracker = Self::with_ingestor(Box::new(OfficialStreamIngestor::new(dialect)), sink);
+        tracker.live_progress_parser = Some(LiveProgressParser::new(dialect));
+        tracker
     }
 
     pub(crate) fn with_ingestor(
@@ -1845,6 +1893,8 @@ impl StreamingUsageTracker {
             file_sink: None,
             activity_sink: None,
             evidence_sink: None,
+            live_progress_tx: None,
+            live_progress_parser: None,
             last_activity_label: None,
             activity_dirty: false,
         }
@@ -1979,6 +2029,7 @@ impl StreamingUsageTracker {
         self.observe_file_record(&value);
         self.observe_evidence_record(&value);
         self.observe_activity_record(&value);
+        self.observe_live_progress_record(&value);
         self.ingest_parsed_json(&value);
         self.sync_evidence_usage();
         self.observe_stream_terminal(&value);
@@ -2034,6 +2085,18 @@ impl StreamingUsageTracker {
             && let Ok(mut guard) = sink.lock()
         {
             *guard = Some(label);
+        }
+    }
+
+    fn observe_live_progress_record(&mut self, value: &Value) {
+        let Some(tx) = self.live_progress_tx.as_ref() else {
+            return;
+        };
+        let Some(parser) = self.live_progress_parser.as_mut() else {
+            return;
+        };
+        for event in parser.observe_value(value) {
+            let _ = tx.send(event);
         }
     }
 
@@ -2702,6 +2765,7 @@ where
             evidence_sink: None,
             interactive_control: None,
             tool_approval: None,
+            live_progress_tx: None,
         },
         on_progress,
     )
@@ -3063,6 +3127,9 @@ fn codex_item_activity_label(item: &serde_json::Map<String, Value>) -> Option<St
         Some("reasoning") => Some("생각 중…".to_string()),
         Some("todo_list") => Some("할 일 정리 중…".to_string()),
         Some("plan") => Some("계획 정리 중…".to_string()),
+        Some("collab_agent_tool_call" | "collabAgentToolCall" | "subagent" | "sub_agent") => {
+            Some("하위 작업 실행 중…".to_string())
+        }
         Some("agent_message" | "assistant_message") => Some("답변 작성 중…".to_string()),
         _ => None,
     }

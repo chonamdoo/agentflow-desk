@@ -8,6 +8,7 @@ pub mod claude;
 pub mod claude_isolation;
 pub mod codex;
 pub mod drivers;
+pub mod live_progress;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -30,6 +31,7 @@ use crate::setup_status::{SetupCheck, SetupProbeEnv};
 use self::agy::AgyAdapter;
 use self::claude::ClaudeAdapter;
 use self::codex::CodexAdapter;
+pub use self::live_progress::StructuredProgressSupport;
 
 macro_rules! supported_providers {
     ($($variant:ident => $adapter:ident),+ $(,)?) => {
@@ -1002,6 +1004,8 @@ pub struct Capabilities {
     pub supports_isolated_bot_resume: bool,
     pub read_only: ReadOnlySupport,
     pub usage_mode: UsageMode,
+    pub live_todo_stream: StructuredProgressSupport,
+    pub live_subagent_stream: StructuredProgressSupport,
 }
 
 /// Bot/room routing communication mechanism used by a provider.
@@ -2089,6 +2093,14 @@ impl SupportedProvider {
 
     pub const fn supports_isolated_bot_resume(self) -> bool {
         self.descriptor().capabilities.supports_isolated_bot_resume
+    }
+
+    pub const fn live_todo_stream_support(self) -> StructuredProgressSupport {
+        self.descriptor().capabilities.live_todo_stream
+    }
+
+    pub const fn live_subagent_stream_support(self) -> StructuredProgressSupport {
+        self.descriptor().capabilities.live_subagent_stream
     }
 
     /// Resolves a provider id or official alias, failing fast for unsupported or legacy identifiers.
