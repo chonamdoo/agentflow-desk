@@ -273,7 +273,7 @@ fn bot_genui_rejects_tampered_values_hash_and_supports_cancel() {
             "owner",
         )
         .expect("submit sanitized");
-    for bad_decision in ["reject", "cancel", "", "bogus"] {
+    for bad_decision in ["reject", "cancel", "", "bogus", " approve ", " deny "] {
         let err = db
             .consume_bot_approval_cas(af_desk_db::write_bots::ConsumeBotApprovalInput {
                 bot_id: "bot-genui-2",

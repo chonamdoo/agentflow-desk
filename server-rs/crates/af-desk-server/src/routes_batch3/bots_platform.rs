@@ -4830,11 +4830,17 @@ async fn handle_bot_subroute(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let decision = body
-            .get("decision")
-            .and_then(Value::as_str)
-            .unwrap_or("approve")
-            .to_string();
+        let decision = match body.get("decision") {
+            None => "approve".to_string(),
+            Some(Value::String(s)) if matches!(s.as_str(), "approve" | "deny") => s.clone(),
+            Some(_) => {
+                return Some(ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_decision",
+                    "decision must be 'approve' or 'deny'",
+                ));
+            }
+        };
         let run_id = body
             .get("runId")
             .and_then(Value::as_str)

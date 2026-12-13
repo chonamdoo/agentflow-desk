@@ -2962,7 +2962,7 @@ impl DeskDb {
         }
         let aid = input.approval_id.to_string();
         let bid_input = input.bot_id.to_string();
-        let dec = input.decision.trim().to_string();
+        let dec = input.decision.to_string();
         if !matches!(dec.as_str(), "approve" | "deny") {
             return Err(DbError::InvalidInput {
                 code: "invalid_decision",

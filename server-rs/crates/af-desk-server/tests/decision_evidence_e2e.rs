@@ -907,6 +907,25 @@ mod c18_grounding_and_replay {
                 Some("quote_not_found")
             );
             assert_eq!(code_for("Absolute path escape"), Some("invalid_evidence"));
+            #[cfg(unix)]
+            {
+                assert_eq!(code_for("Symlink escape citation"), Some("file_not_found"));
+                assert_eq!(
+                    code_for("Path traversal and forbidden file"),
+                    Some("file_not_found")
+                );
+            }
+            #[cfg(not(unix))]
+            {
+                assert_eq!(
+                    code_for("Forbidden env path citation"),
+                    Some("file_not_found")
+                );
+                assert_eq!(
+                    code_for("Path traversal parent escape"),
+                    Some("invalid_evidence")
+                );
+            }
             assert!(
                 unverified
                     .iter()
@@ -1140,7 +1159,7 @@ mod c18_grounding_and_replay {
             "file_not_found"
         );
 
-        drop(srv);
+        srv.shutdown().await;
     }
 
     #[tokio::test]
@@ -1362,16 +1381,43 @@ mod c18_grounding_and_replay {
             .expect("count genui approvals");
         assert_eq!(approval_rows, 1);
 
-        let (st, bad_decision_resp) = http_req(
-            port,
-            Some(OWNER_TOKEN),
-            Method::POST,
-            &format!("/api/bots/{bot_id}/approvals/{approval_id}/execute"),
-            Some(json!({ "decision": "reject" })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_decision_resp}");
-        assert_eq!(bad_decision_resp["error"]["code"], "invalid_decision");
+        for bad_decision in [
+            json!("reject"),
+            json!(" approve "),
+            json!(" deny "),
+            json!(false),
+            json!(null),
+            json!(0),
+            json!(["deny"]),
+        ] {
+            let (st, bad_decision_resp) = http_req(
+                port,
+                Some(OWNER_TOKEN),
+                Method::POST,
+                &format!("/api/bots/{bot_id}/approvals/{approval_id}/execute"),
+                Some(json!({ "decision": bad_decision })),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::BAD_REQUEST,
+                "bad decision {bad_decision}: {bad_decision_resp}"
+            );
+            assert_eq!(
+                bad_decision_resp["error"]["code"], "invalid_decision",
+                "bad decision {bad_decision}: {bad_decision_resp}"
+            );
+        }
+        let status_after_bad_decisions: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+                    params![approval_id],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("read approval status after bad decisions");
+        assert_eq!(status_after_bad_decisions, "pending");
 
         let mut exec_tasks = JoinSet::new();
         for _ in 0..6 {
@@ -1511,7 +1557,7 @@ mod c18_grounding_and_replay {
             .expect("count denied deliveries");
         assert_eq!(denied_deliveries, 0);
 
-        drop(srv);
+        srv.shutdown().await;
     }
 
     #[tokio::test]
@@ -1782,6 +1828,6 @@ mod c18_grounding_and_replay {
             .expect("read approved_by");
         assert_eq!(recorded_actor.as_deref(), Some("mobile:standard"));
 
-        drop(srv);
+        srv.shutdown().await;
     }
 }
