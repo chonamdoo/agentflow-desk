@@ -7,7 +7,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -188,7 +190,7 @@ internal fun WorkspaceScreen(
                             }
                             val chipScroll = rememberScrollState()
                             val tokens = AgentFlowTokens.colors
-                            Box(modifier = Modifier.fillMaxWidth()) {
+                            Box(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -204,7 +206,7 @@ internal fun WorkspaceScreen(
                                         modifier = Modifier
                                             .align(Alignment.CenterEnd)
                                             .width(AgentFlowSpacing.s6u)
-                                            .height(44.dp)
+                                            .fillMaxHeight()
                                             .background(Brush.horizontalGradient(listOf(Color.Transparent, tokens.bg)))
                                             .testTag("project-detail-chip-fade"),
                                     )

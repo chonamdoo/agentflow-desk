@@ -51,6 +51,8 @@ import com.agentflow.mobile.core.model.BoardProjection
 import com.agentflow.mobile.core.model.WaitingKind
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
+import com.agentflow.mobile.domain.mvi.formatUserFacingUnreachableBody
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.AgentFlowTopBar
 import com.agentflow.mobile.ui.components.BotAvatar
@@ -193,7 +195,7 @@ fun BoardScreen(
             item {
                 EmptyStateCard(
                     title = "확인 목록을 불러오지 못했습니다",
-                    body = "${state.errorMessage}\n데스크톱이 켜져 있는지 확인하거나 기기를 다시 연결하세요.",
+                    body = formatUserFacingUnreachableBody(state.errorMessage.orEmpty()),
                     actionLabel = "다시 시도",
                     onAction = onRetry,
                     secondaryActionLabel = "기기 연결",
@@ -222,7 +224,14 @@ fun BoardScreen(
         }
 
         if (state.errorMessage != null) {
-            item { NoticeBox("최신 상태를 받지 못했습니다", state.errorMessage.orEmpty(), tone = NoticeTone.WARN, emphasized = false) }
+            item {
+                NoticeBox(
+                    "최신 상태를 받지 못했습니다",
+                    formatUserFacingNetworkError(state.errorMessage.orEmpty()),
+                    tone = NoticeTone.WARN,
+                    emphasized = false,
+                )
+            }
         }
 
         (snapshot.approvalFeedState as? ApprovalFeedState.Error)?.let { feedError ->

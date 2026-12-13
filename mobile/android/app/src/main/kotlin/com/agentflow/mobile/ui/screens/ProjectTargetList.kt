@@ -3,6 +3,7 @@ package com.agentflow.mobile.ui.screens
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
@@ -84,7 +85,14 @@ internal fun SearchInput(
             unfocusedPlaceholderColor = tokens.fg3,
             cursorColor = tokens.accent,
         ),
-        trailingIcon = if (query.isEmpty()) null else ({ TextButton({ onChange("") }) { Text("지우기") } }),
+        trailingIcon = if (query.isEmpty()) null else ({
+            TextButton(
+                onClick = { onChange("") },
+                modifier = Modifier.defaultMinSize(minWidth = 44.dp, minHeight = 44.dp),
+            ) {
+                Text("지우기")
+            }
+        }),
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
         keyboardActions = KeyboardActions(onSearch = { onSearch?.invoke() ?: defaultKeyboardAction(ImeAction.Search) }),
         modifier = modifier

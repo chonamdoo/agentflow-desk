@@ -15,14 +15,18 @@ import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.DeskSnapshot
+import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.ThreadBot
@@ -31,8 +35,10 @@ import com.agentflow.mobile.domain.mvi.BriefingUiState
 import com.agentflow.mobile.domain.mvi.HomeContentState
 import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
+import com.agentflow.mobile.domain.mvi.formatUserFacingUnreachableBody
 import com.agentflow.mobile.ui.components.tabTopBarMinHeight
 import com.agentflow.mobile.ui.screens.BoardHeader
+import com.agentflow.mobile.ui.screens.BoardScreen
 import com.agentflow.mobile.ui.screens.SearchInput
 import com.agentflow.mobile.ui.screens.ThreadsScreen
 import kotlinx.collections.immutable.persistentListOf
@@ -83,6 +89,7 @@ class FourTabShellPolishTest {
 
         for (isDark in listOf(true, false)) {
             dark = isDark
+            query = ""
             composeRule.waitForIdle()
 
             val topBar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
@@ -97,6 +104,16 @@ class FourTabShellPolishTest {
                 .assertIsDisplayed()
                 .getUnclippedBoundsInRoot()
             assertTrue("SearchInput height >= 48dp (isDark=$isDark)", (searchBounds.bottom - searchBounds.top).value >= 47.5f)
+            composeRule.onAllNodesWithText("지우기").assertCountEquals(0)
+
+            query = "로그인"
+            composeRule.waitForIdle()
+            val clearBounds = composeRule.onNodeWithText("지우기").assertIsDisplayed().getUnclippedBoundsInRoot()
+            assertTrue("Clear button width >= 44dp (isDark=$isDark)", (clearBounds.right - clearBounds.left).value >= 44f)
+            assertTrue("Clear button height >= 44dp (isDark=$isDark)", (clearBounds.bottom - clearBounds.top).value >= 44f)
+            composeRule.onNodeWithText("지우기").performClick()
+            composeRule.waitForIdle()
+            assertEquals("", query)
         }
     }
 
@@ -152,37 +169,138 @@ class FourTabShellPolishTest {
     }
 
     @Test
-    fun formatsRawEnglishNetworkExceptionsIntoKoreanRecoveryCopyAndPreservesKoreanErrors() {
-        val rawOkHttp = "unexpected end of stream on http://127.0.0.1:19133/..."
-        val formatted = formatUserFacingNetworkError(rawOkHttp)
-        assertEquals("호스트에 연결할 수 없습니다. 데스크톱 상태를 확인한 뒤 다시 시도해 주세요.", formatted)
-        assertFalse(formatted.contains("unexpected end of stream", ignoreCase = true))
+    fun formatsRawEnglishNetworkExceptionsIntoKoreanRecoveryCopyAndPreservesAuthAndServerErrors() {
+        val expectedKo = "호스트에 연결할 수 없습니다. 데스크톱 상태를 확인한 뒤 다시 시도해 주세요."
+        val rawSamples = listOf(
+            "unexpected end of stream on http://127.0.0.1:19133/...",
+            "Failed to connect to /127.0.0.1:19133",
+            "Socket closed",
+            "No route to host",
+            "ECONNREFUSED",
+            "EHOSTUNREACH",
+            "ENETUNREACH",
+            "Socket timeout while reading",
+        )
+        for (raw in rawSamples) {
+            val formatted = formatUserFacingNetworkError(raw)
+            assertEquals(expectedKo, formatted)
+            assertFalse(formatted.contains(raw, ignoreCase = true))
+            assertEquals(expectedKo, formatUserFacingUnreachableBody(raw))
+        }
 
+        assertEquals("권한이 부족합니다.", formatUserFacingNetworkError("권한이 부족합니다."))
         assertEquals(
-            "호스트에 연결할 수 없습니다. 데스크톱 상태를 확인한 뒤 다시 시도해 주세요.",
-            formatUserFacingNetworkError("Failed to connect to /127.0.0.1:19133"),
+            "서버 내부 오류 (500)\n데스크톱이 켜져 있는지 확인하거나 기기를 다시 연결하세요.",
+            formatUserFacingUnreachableBody("서버 내부 오류 (500)"),
         )
-        assertEquals(
-            "권한이 부족합니다.",
-            formatUserFacingNetworkError("권한이 부족합니다."),
+
+        val host = HostProfile(
+            id = "h1",
+            displayName = "Studio Mac",
+            baseUrl = "http://127.0.0.1:19133",
+            transportKind = TailscaleTransportKind.LAN_FALLBACK,
+            scope = "mobile:standard",
         )
+        val authExpired = HomeContentState.from(
+            HomeUiState(activeHost = host, authExpired = true, errorMessage = "401 Unauthorized — 기기 인증 만료"),
+        )
+        assertTrue(authExpired is HomeContentState.AuthExpired)
+        assertEquals("401 Unauthorized — 기기 인증 만료", (authExpired as HomeContentState.AuthExpired).message)
+
+        val forbidden = HomeContentState.from(
+            HomeUiState(activeHost = host, errorMessage = "403 Forbidden — 읽기 전용 권한입니다."),
+        )
+        assertTrue(forbidden is HomeContentState.Unreachable)
+        assertEquals("403 Forbidden — 읽기 전용 권한입니다.", (forbidden as HomeContentState.Unreachable).message)
+
+        val serverError = HomeContentState.from(
+            HomeUiState(activeHost = host, errorMessage = "HTTP 500 Internal Server Error"),
+        )
+        assertTrue(serverError is HomeContentState.Unreachable)
+        assertEquals("HTTP 500 Internal Server Error", (serverError as HomeContentState.Unreachable).message)
 
         val unreachable = HomeContentState.from(
-            HomeUiState(
-                activeHost = HostProfile(
-                    id = "h1",
-                    displayName = "Studio Mac",
-                    baseUrl = "http://127.0.0.1:19133",
-                    transportKind = TailscaleTransportKind.LAN_FALLBACK,
-                    scope = "mobile:standard",
-                ),
-                errorMessage = rawOkHttp,
-            ),
+            HomeUiState(activeHost = host, errorMessage = rawSamples.first()),
         )
         assertTrue(unreachable is HomeContentState.Unreachable)
-        assertEquals(formatted, (unreachable as HomeContentState.Unreachable).message)
+        assertEquals(expectedKo, (unreachable as HomeContentState.Unreachable).message)
 
-        val failedBriefing = BriefingReducer.failed(BriefingUiState(), rawOkHttp, connectionLost = true)
-        assertEquals(formatted, failedBriefing.resultMessage)
+        val failedBriefing = BriefingReducer.failed(BriefingUiState(), rawSamples.first(), connectionLost = true)
+        assertEquals(expectedKo, failedBriefing.resultMessage)
+    }
+
+    @Test
+    fun boardAndThreadsScreensLocalizeRawOfflineErrorsWithoutDuplicatingGuidance() {
+        val rawSocket = "unexpected end of stream on http://127.0.0.1:19133/api/snapshot"
+        val expectedKo = "호스트에 연결할 수 없습니다. 데스크톱 상태를 확인한 뒤 다시 시도해 주세요."
+        val host = HostProfile(
+            id = "h1",
+            displayName = "Studio Mac",
+            baseUrl = "http://127.0.0.1:19133",
+            transportKind = TailscaleTransportKind.LAN_FALLBACK,
+            scope = "mobile:standard",
+        )
+        val emptySnapshot = DeskSnapshot(
+            serverVersion = "0.7.14",
+            generatedAt = "2026-12-13T00:00:00Z",
+            estop = EstopState(active = false),
+            bots = emptyList(),
+            approvals = emptyList(),
+            rooms = emptyList(),
+            boardCards = emptyList(),
+            notifications = emptyList(),
+            evidence = emptyList(),
+            orchestratorSessionId = "sess-orch-1",
+        )
+        var mode by mutableStateOf("board-offline")
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(modifier = Modifier.width(360.dp).height(740.dp)) {
+                    when (mode) {
+                        "board-offline" -> BoardScreen(
+                            state = HomeUiState(activeHost = host, snapshot = null, errorMessage = rawSocket),
+                            unreadCount = 0,
+                            estopActive = false,
+                            nowMs = 1_734_000_000_000L,
+                            onSelectFilter = {},
+                            onOpenSettings = {},
+                            onOpenNotifications = {},
+                            onOpenHalt = {},
+                            onOpenCard = {},
+                            onRetry = {},
+                            onOpenPairing = {},
+                        )
+                        "board-stale" -> BoardScreen(
+                            state = HomeUiState(activeHost = host, snapshot = emptySnapshot, errorMessage = rawSocket),
+                            unreadCount = 0,
+                            estopActive = false,
+                            nowMs = 1_734_000_000_000L,
+                            onSelectFilter = {},
+                            onOpenSettings = {},
+                            onOpenNotifications = {},
+                            onOpenHalt = {},
+                            onOpenCard = {},
+                            onRetry = {},
+                            onOpenPairing = {},
+                        )
+                        else -> ThreadsScreen(
+                            bots = persistentListOf(),
+                            rooms = persistentListOf(),
+                            connected = true,
+                            errorMessage = rawSocket,
+                            onOpenBot = {},
+                        )
+                    }
+                }
+            }
+        }
+
+        for (step in listOf("board-offline", "board-stale", "threads-offline")) {
+            mode = step
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText(expectedKo).assertIsDisplayed()
+            composeRule.onAllNodesWithText(rawSocket, substring = true).assertCountEquals(0)
+        }
     }
 }
