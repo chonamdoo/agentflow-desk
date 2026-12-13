@@ -201,9 +201,13 @@ fn proposal_payload_and_update_redact_nested_sensitive_keys_while_preserving_mul
         .update_self_improvement_proposal(
             "proj-prop-sec",
             "prop_nested_sec",
-            None,
-            Some("Updated:\n  Avoid Bearer updatedSecretToken999"),
-            Some("Retire after:\n  machine repo.example\n  password netrc_update_secret"),
+            &af_desk_db::self_improvement::ProposalAuditUpdate {
+                lesson: Some("Updated:\n  Avoid Bearer updatedSecretToken999"),
+                remove_when: Some(
+                    "Retire after:\n  machine repo.example\n  password netrc_update_secret",
+                ),
+                ..Default::default()
+            },
         )
         .expect("update proposal");
     assert_eq!(updated["lesson"], "Updated:\n  Avoid Bearer [REDACTED]");
