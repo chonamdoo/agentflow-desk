@@ -19,6 +19,7 @@ export function useDraftPolicy(
   const provider = resolved.provider?.id;
   const selection = {
     projectId,
+    role: "agent" as const,
     provider,
     model: resolved.model ?? undefined,
     accountId: resolved.accountId ?? undefined,
