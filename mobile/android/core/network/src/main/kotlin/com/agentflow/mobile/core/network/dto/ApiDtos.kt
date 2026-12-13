@@ -179,6 +179,9 @@ data class IssueBotTicketRequestDto(
 data class ApiErrorDetailDto(
     val code: String? = null,
     val message: String? = null,
+    val capability: String? = null,
+    val reason: String? = null,
+    val deferReason: String? = null,
 )
 
 @Serializable

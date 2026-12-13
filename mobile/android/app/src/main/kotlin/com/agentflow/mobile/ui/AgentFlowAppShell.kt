@@ -114,6 +114,7 @@ import com.agentflow.mobile.viewmodel.QaAndHostViewModel
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
 import com.agentflow.mobile.viewmodel.SessionRecoveryViewModel
 import com.agentflow.mobile.viewmodel.SettingsViewModel
+import com.agentflow.mobile.viewmodel.UpdatesViewModel
 import com.agentflow.mobile.viewmodel.UsageViewModel
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.delay
@@ -154,6 +155,7 @@ fun AgentFlowAppShell(
     val usageViewModel: UsageViewModel = hiltViewModel()
     val incidentsViewModel: IncidentsViewModel = hiltViewModel()
     val settingsViewModel: SettingsViewModel = hiltViewModel()
+    val updatesViewModel: UpdatesViewModel = hiltViewModel()
     val workspace: WorkspaceViewModel = hiltViewModel()
     val devicesViewModel: DevicesViewModel = hiltViewModel()
     val qaViewModel: QaAndHostViewModel = hiltViewModel()
@@ -180,6 +182,7 @@ fun AgentFlowAppShell(
     val usageState by usageViewModel.state.collectAsStateWithLifecycle()
     val incidentsState by incidentsViewModel.state.collectAsStateWithLifecycle()
     val prefs by settingsViewModel.prefs.collectAsStateWithLifecycle()
+    val updatesState by updatesViewModel.state.collectAsStateWithLifecycle()
     val accountFailoverState by settingsViewModel.accountFailover.collectAsStateWithLifecycle()
     val activeFailoverToast by settingsViewModel.activeFailoverToast.collectAsStateWithLifecycle()
     val activeLimitNotice by settingsViewModel.activeLimitNotice.collectAsStateWithLifecycle()
@@ -405,6 +408,7 @@ fun AgentFlowAppShell(
     LaunchedEffect(activeHost?.id, activeHost?.baseUrl, homeState.authExpired) {
         settingsViewModel.resetAccountFailoverForConnectionChange()
         settingsViewModel.syncRealtime(realtimeConnected)
+        updatesViewModel.resetForConnectionChange()
     }
     val effectiveHostStatus = qaState.hostStatus ?: snapshot?.hostMode
         ?.takeIf { it != com.agentflow.mobile.core.model.HostMode.NORMAL }
@@ -1085,6 +1089,7 @@ fun AgentFlowAppShell(
                             connectionViewModel.probeActiveHost()
                             connectorsViewModel.load()
                             settingsViewModel.loadAccountFailover()
+                            updatesViewModel.load(refresh = false)
                         }
                     }
                     val reachable = (snapshot != null && homeState.errorMessage == null) ||
@@ -1129,6 +1134,9 @@ fun AgentFlowAppShell(
                         onMoveBackupAccount = settingsViewModel::moveBackupAccount,
                         onAddBackupAccount = settingsViewModel::addBackupAccount,
                         onRemoveBackupAccount = settingsViewModel::removeBackupAccount,
+                        updatesState = updatesState,
+                        onRefreshUpdates = updatesViewModel::refreshCheck,
+                        onRequestProviderCliUpdate = updatesViewModel::requestProviderCliUpdate,
                     )
                 }
                 entry<AppDestination.Reference> { key ->

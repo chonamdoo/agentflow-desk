@@ -53,7 +53,9 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.AccountFailoverUiState
+import com.agentflow.mobile.core.model.AndroidAppUpdateInfo
 import com.agentflow.mobile.core.model.BudgetLevel
+import com.agentflow.mobile.core.model.CliProviderId
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.IncidentDraftRow
@@ -61,6 +63,8 @@ import com.agentflow.mobile.core.model.IncidentOverview
 import com.agentflow.mobile.core.model.LimitLevel
 import com.agentflow.mobile.core.model.PrimaryUiLabels
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.core.model.UpdateAccessPolicy
+import com.agentflow.mobile.core.model.UpdatesUiState
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.domain.mvi.Loadable
 import androidx.activity.compose.BackHandler
@@ -113,6 +117,14 @@ fun SettingsScreen(
     onMoveBackupAccount: (AccountFailoverProvider, String, Int) -> Unit = { _, _, _ -> },
     onAddBackupAccount: (AccountFailoverProvider, String) -> Unit = { _, _ -> },
     onRemoveBackupAccount: (AccountFailoverProvider, String) -> Unit = { _, _ -> },
+    updatesState: UpdatesUiState = UpdatesUiState(
+        androidApp = AndroidAppUpdateInfo(
+            installedVersion = BuildConfig.VERSION_NAME,
+            versionCode = BuildConfig.VERSION_CODE,
+        ),
+    ),
+    onRefreshUpdates: () -> Unit = {},
+    onRequestProviderCliUpdate: (CliProviderId) -> Unit = {},
 ) {
     val tokens = AgentFlowTokens.colors
     val context = LocalContext.current
@@ -263,6 +275,15 @@ fun SettingsScreen(
             }
         }
         if (host != null) item { DevicesSection(devices, nowMs, onLoadDevices, onRevokeCurrentDevice) }
+        item {
+            UpdateStatusSection(
+                host = host,
+                fallbackServerVersion = serverVersion,
+                updatesState = updatesState,
+                onRefreshUpdates = onRefreshUpdates,
+                onRequestProviderCliUpdate = onRequestProviderCliUpdate,
+            )
+        }
         item { SettingsRow("기기 페어링", onClick = onOpenPairing) }
         item { SettingsRow("앱 정보", subtitle = BuildConfig.VERSION_NAME, onClick = { page = SettingsPage.ABOUT }) }
         }
@@ -355,8 +376,20 @@ fun SettingsScreen(
         item { SectionLabel("정보") }
         item {
             DsCard {
-                KeyValueRow("앱", "AgentFlow Mobile ${BuildConfig.VERSION_NAME}")
-                serverVersion?.let { KeyValueRow("서버", it) }
+                KeyValueRow("Android 앱", "AgentFlow Mobile ${updatesState.androidApp.installedVersion.ifBlank { BuildConfig.VERSION_NAME }}")
+                KeyValueRow("앱 업데이트", updatesState.androidApp.channelLabel)
+                KeyValueRow(
+                    "원격 Desk 서버",
+                    UpdateAccessPolicy.serverDiagnosticsSummary(
+                        fallbackServerVersion = serverVersion,
+                        status = updatesState.overview.serverUpdate,
+                        error = updatesState.overview.serverUpdateError,
+                    ),
+                )
+                KeyValueRow(
+                    "원격 서버 CLI",
+                    UpdateAccessPolicy.cliDiagnosticsSummary(updatesState.overview.providerCliTools),
+                )
                 Text(
                     "계정도 원격 수집도 없습니다. MIT 라이선스.",
                     style = MaterialTheme.typography.bodyMedium,
@@ -369,13 +402,37 @@ fun SettingsScreen(
         item {
             CollapsibleDiagnosticsCard(
                 title = "문제 해결 정보",
-                subtitle = "버전, 화면 크기, 권한과 연결 상태",
+                subtitle = "앱·서버·CLI 버전, 화면 크기, 권한과 연결 상태",
                 entries = buildList {
-                    add(AuthorityEntry("앱", BuildConfig.VERSION_NAME))
+                    add(AuthorityEntry("Android 앱 (스토어)", updatesState.androidApp.installedVersion.ifBlank { BuildConfig.VERSION_NAME }))
                     add(AuthorityEntry("화면 크기", "${configuration.screenWidthDp} × ${configuration.screenHeightDp} dp"))
                     add(AuthorityEntry("연결", if (reachable) "연결됨" else "응답 없음"))
                     host?.let { add(AuthorityEntry("권한", PrimaryUiLabels.mobileScopeLabelKo(it.scope))) }
-                    serverVersion?.takeIf { it.matches(Regex("""[0-9]+(?:\.[0-9]+){1,3}""")) }?.let { add(AuthorityEntry("서버", it)) }
+                    add(
+                        AuthorityEntry(
+                            "Desk 서버",
+                            UpdateAccessPolicy.serverDiagnosticsSummary(
+                                fallbackServerVersion = serverVersion?.takeIf { it.matches(Regex("""[0-9]+(?:\.[0-9]+){1,3}""")) },
+                                status = updatesState.overview.serverUpdate,
+                                error = updatesState.overview.serverUpdateError,
+                            ),
+                        ),
+                    )
+                    add(
+                        AuthorityEntry(
+                            "원격 CLI",
+                            UpdateAccessPolicy.cliDiagnosticsSummary(updatesState.overview.providerCliTools),
+                        ),
+                    )
+                    add(
+                        AuthorityEntry(
+                            "원격 설치 경계",
+                            UpdateAccessPolicy.remoteInstallBoundarySummary(
+                                scope = host?.scope ?: updatesState.activeScope,
+                                overview = updatesState.overview,
+                            ),
+                        ),
+                    )
                 },
                 footer = {
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
