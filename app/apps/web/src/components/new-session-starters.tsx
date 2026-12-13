@@ -90,6 +90,12 @@ export function NewSessionStarters({
 }) {
   const copy = useMemo(() => getStarterCopy(lang), [lang]);
   const lastFailure = useSnapshotData((snapshot) => {
+    if (
+      blockKind === "auth_locked" ||
+      blockKind === "policy_blocked" ||
+      project.archivedAt !== null
+    )
+      return undefined;
     let latest: Session | undefined;
     let latestTime = -Infinity;
     for (const session of snapshot.sessions) {
