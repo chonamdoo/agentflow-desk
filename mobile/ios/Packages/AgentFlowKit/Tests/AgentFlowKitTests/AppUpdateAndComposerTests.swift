@@ -651,6 +651,24 @@ final class AppUpdateAndComposerTests: XCTestCase {
 
     #if os(macOS)
     @MainActor
+    func testComposerFallbackKeepsExactLineHeights() {
+        for sample in ["첫 번째 줄", "First line"] {
+            let heights = (1...5).map { count in
+                let text = Array(repeating: sample, count: count).joined(separator: "\n")
+                let view = Text(text)
+                    .lineLimit(ComposerLayoutMetrics.visibleLines)
+                    .font(.system(size: ComposerLayoutMetrics.inputFontSize, weight: .regular))
+                    .modifier(ComposerFallbackTypography())
+                    .frame(minHeight: ComposerLayoutMetrics.inputMinHeight, maxHeight: ComposerLayoutMetrics.inputMaxHeight)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(width: 360)
+                return NSHostingView(rootView: view).fittingSize.height
+            }
+            XCTAssertEqual(heights, [24, 48, 72, 96, 96], sample)
+        }
+    }
+
+    @MainActor
     private static func measureComposerFrames(
         text: String,
         attachments: [ChatAttachmentDraft],

@@ -77,15 +77,26 @@ private struct ComposerTypography: ViewModifier {
         if #available(iOS 26, macOS 26, *) {
             field.lineHeight(.exact(points: ComposerLayoutMetrics.inputMinHeight))
         } else {
-            #if os(iOS)
-            let natural = UIFont.systemFont(ofSize: ComposerLayoutMetrics.inputFontSize).lineHeight
-            #else
-            let font = NSFont.systemFont(ofSize: ComposerLayoutMetrics.inputFontSize)
-            let natural = NSLayoutManager().defaultLineHeight(for: font)
-            #endif
-            let leading = max(0, ComposerLayoutMetrics.inputMinHeight - natural)
-            field.lineSpacing(leading).padding(.vertical, leading / 2)
+            field.modifier(ComposerFallbackTypography())
         }
+    }
+}
+
+struct ComposerFallbackTypography: ViewModifier {
+    #if os(macOS)
+    private static let naturalHeight = NSHostingView(
+        rootView: Text("Ag").font(.system(size: ComposerLayoutMetrics.inputFontSize, weight: .regular)).fixedSize()
+    ).fittingSize.height
+    #endif
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        let natural = UIFont.systemFont(ofSize: ComposerLayoutMetrics.inputFontSize).lineHeight
+        #else
+        let natural = Self.naturalHeight
+        #endif
+        let leading = max(0, ComposerLayoutMetrics.inputMinHeight - natural)
+        content.lineSpacing(leading).padding(.vertical, leading / 2)
     }
 }
 
