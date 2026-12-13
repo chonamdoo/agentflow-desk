@@ -1796,7 +1796,15 @@ pub fn collect_due_routine_slots(
             .get("state")
             .and_then(Value::as_str)
             .unwrap_or("enabled");
-        if paused || watch_disabled || routine_state == "paused" {
+        let bot_state = routine
+            .get("botState")
+            .and_then(Value::as_str)
+            .unwrap_or("active");
+        if paused
+            || watch_disabled
+            || routine_state == "paused"
+            || matches!(bot_state, "paused" | "estopped" | "archived")
+        {
             continue;
         }
         let Some(bot_id) = routine.get("botId").and_then(Value::as_str) else {
@@ -2247,6 +2255,7 @@ pub fn evaluate_bot_routine_dry_run_at(
     let (global_estop, _) = db.get_estop()?;
     let estop_active = global_estop || bot_state == "estopped";
     let bot_archived = bot_state == "archived";
+    let bot_paused = bot_state == "paused";
     let paused = routine
         .get("paused")
         .and_then(Value::as_bool)
@@ -2267,6 +2276,9 @@ pub fn evaluate_bot_routine_dry_run_at(
     }
     if bot_archived {
         push_unique_code(&mut warnings, "bot_archived");
+    }
+    if bot_paused {
+        push_unique_code(&mut warnings, "bot_paused");
     }
     if paused {
         push_unique_code(&mut warnings, "routine_paused");
@@ -2462,6 +2474,11 @@ pub fn evaluate_bot_routine_dry_run_at(
         valid = false;
     }
 
+    let in_quiet_hours_now =
+        !critical && quiet_hours_valid && slot_in_quiet_hours(now_ms, &quiet_hours, offset);
+    if in_quiet_hours_now {
+        push_unique_code(&mut warnings, "currently_in_quiet_hours");
+    }
     if !critical
         && quiet_hours_valid
         && let Some(slot_ms) = next_scheduled_slot_ms
@@ -2470,7 +2487,19 @@ pub fn evaluate_bot_routine_dry_run_at(
         push_unique_code(&mut warnings, "next_slot_in_quiet_hours");
     }
 
-    let next_run_at_ms = if paused || estop_active || bot_archived {
+    let (first_chat_pending, first_chat_triggered) = if schedule_mode == "first_chat" {
+        let (pending, triggered) = db.get_first_chat_routine_status(&bid, &resolved_rid)?;
+        if triggered {
+            push_unique_code(&mut warnings, "first_chat_already_triggered");
+        } else if !pending {
+            push_unique_code(&mut warnings, "awaiting_first_chat");
+        }
+        (pending, triggered)
+    } else {
+        (false, false)
+    };
+
+    let next_run_at_ms = if paused || bot_paused || estop_active || bot_archived {
         None
     } else {
         next_scheduled_slot_ms
@@ -2505,7 +2534,8 @@ pub fn evaluate_bot_routine_dry_run_at(
     let prompt_preview = af_desk_db::validation::truncate_preview_ellipsis(&prompt, 240);
     let schedule_summary = format_schedule_summary(&meta);
     let blocked_by_overlap = active_run_exists && overlap_policy == "skip";
-    let would_execute = valid && !estop_active && !bot_archived && !paused && !blocked_by_overlap;
+    let would_execute =
+        valid && !estop_active && !bot_archived && !bot_paused && !paused && !blocked_by_overlap;
     let state = if !valid {
         "FAILED"
     } else if estop_active {
@@ -2519,7 +2549,7 @@ pub fn evaluate_bot_routine_dry_run_at(
         valid,
         estop_active,
         bot_archived,
-        paused,
+        paused: paused || bot_paused,
         active_run_exists: blocked_by_overlap,
         schedule_summary: &schedule_summary,
         next_run_label: next_run_label.as_deref(),
@@ -2530,7 +2560,7 @@ pub fn evaluate_bot_routine_dry_run_at(
         "ok": valid,
         "botId": bid,
         "routineId": resolved_rid,
-        "routineRemainedPaused": paused,
+        "routineRemainedPaused": paused || bot_paused,
         "externalWritesAttempted": 0,
         "state": state,
         "summary": result_label,
@@ -2543,8 +2573,12 @@ pub fn evaluate_bot_routine_dry_run_at(
             "providerInvoked": false,
             "estopActive": estop_active,
             "botArchived": bot_archived,
+            "botPaused": bot_paused,
             "paused": paused,
             "activeRunExists": active_run_exists,
+            "inQuietHoursNow": in_quiet_hours_now,
+            "firstChatPending": first_chat_pending,
+            "firstChatTriggered": first_chat_triggered,
             "scheduleMode": schedule_mode,
             "scheduleSummary": schedule_summary,
             "cron": effective_cron,
@@ -2805,18 +2839,22 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
         .to_string();
     let initially_queued = run.get("state").and_then(Value::as_str) == Some("QUEUED");
     if !run_id.is_empty() {
-        tokio::spawn(execute_dispatched_routine_run(DispatchedRoutineRun {
-            runtime,
-            bot_id: bid,
-            routine_id: resolved_rid,
-            run_id,
-            prompt,
-            deep_drill,
-            workflow_id,
-            workflow_run_id,
-            initially_queued,
-            gate,
-        }));
+        let active_guard = ActiveRoutineRunGuard::register(&runtime.state, &run_id);
+        tokio::spawn(execute_dispatched_routine_run(
+            DispatchedRoutineRun {
+                runtime,
+                bot_id: bid,
+                routine_id: resolved_rid,
+                run_id,
+                prompt,
+                deep_drill,
+                workflow_id,
+                workflow_run_id,
+                initially_queued,
+                gate,
+            },
+            active_guard,
+        ));
     }
 
     Ok(run)
@@ -2897,6 +2935,12 @@ async fn wait_for_queued_routine_promotion(
                     "bot_archived".to_string(),
                 ));
             }
+            if bot_state == "paused" {
+                return Ok(QueuedPromotionStep::Cancel(
+                    "CANCELLED",
+                    "bot_paused".to_string(),
+                ));
+            }
             let Ok(routine) = find_owned_bot_routine(d, &bid, &rid) else {
                 return Ok(QueuedPromotionStep::Cancel(
                     "CANCELLED",
@@ -2955,7 +2999,39 @@ async fn wait_for_queued_routine_promotion(
     }
 }
 
-async fn execute_dispatched_routine_run(spec: DispatchedRoutineRun) {
+struct ActiveRoutineRunGuard {
+    state: Arc<crate::routes_batch3::Batch3State>,
+    run_id: String,
+}
+
+impl ActiveRoutineRunGuard {
+    fn register(state: &Arc<crate::routes_batch3::Batch3State>, run_id: &str) -> Self {
+        state
+            .active_routine_run_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(run_id.to_string());
+        Self {
+            state: Arc::clone(state),
+            run_id: run_id.to_string(),
+        }
+    }
+}
+
+impl Drop for ActiveRoutineRunGuard {
+    fn drop(&mut self) {
+        self.state
+            .active_routine_run_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.run_id);
+    }
+}
+
+async fn execute_dispatched_routine_run(
+    spec: DispatchedRoutineRun,
+    _active_run_guard: ActiveRoutineRunGuard,
+) {
     if spec.initially_queued {
         match wait_for_queued_routine_promotion(&spec).await {
             Ok(true) => {}
@@ -3097,6 +3173,69 @@ pub async fn run_routine_scheduler_tick(
     routine_queue_notify().notify_waiters();
     scheduler_state.host_mode = runtime.state.current_host_mode();
     let initial_epoch = power.current_epoch();
+    let live_ids: std::collections::HashSet<String> = runtime
+        .state
+        .active_routine_run_ids
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let promo_db = Arc::clone(&runtime.db);
+    let promo_host_mode = scheduler_state.host_mode;
+    if let Ok(Ok(promoted_runs)) = tokio::task::spawn_blocking(move || {
+        if crate::policy_shadow::enforce_stop_policy(&promo_db, promo_host_mode, false, false)
+            .is_err()
+        {
+            return Ok(Vec::new());
+        }
+        promo_db.promote_ready_queued_routine_runs_excluding(&live_ids)
+    })
+    .await
+    {
+        for promoted in promoted_runs {
+            let Some(run_id) = promoted.get("runId").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(bot_id) = promoted.get("botId").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(routine_id) = promoted.get("routineId").and_then(Value::as_str) else {
+                continue;
+            };
+            let meta = promoted.get("meta").cloned().unwrap_or_else(|| json!({}));
+            let prompt = resolve_routine_prompt(routine_id, &meta);
+            let deep_drill = meta
+                .get("deepDrill")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let workflow_id = extract_workflow_id(&meta);
+            let workflow_run_id = promoted
+                .get("workflowRunId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let rt = BotChatRuntime {
+                db: Arc::clone(&runtime.db),
+                state: Arc::clone(&runtime.state),
+                realtime: Arc::clone(&runtime.realtime),
+                data_dir: runtime.data_dir.clone(),
+            };
+            let active_guard = ActiveRoutineRunGuard::register(&runtime.state, run_id);
+            tokio::spawn(execute_dispatched_routine_run(
+                DispatchedRoutineRun {
+                    runtime: rt,
+                    bot_id: bot_id.to_string(),
+                    routine_id: routine_id.to_string(),
+                    run_id: run_id.to_string(),
+                    prompt,
+                    deep_drill,
+                    workflow_id,
+                    workflow_run_id,
+                    initially_queued: false,
+                    gate: None,
+                },
+                active_guard,
+            ));
+        }
+    }
     let prev_state = scheduler_state.clone();
     let tick_db = Arc::clone(&runtime.db);
     let tick_data_dir = runtime.data_dir.clone();
@@ -3242,6 +3381,11 @@ pub fn spawn_routine_scheduler(
         data_dir,
     };
     tokio::spawn(async move {
+        let boot_db = Arc::clone(&runtime.db);
+        let _ = tokio::task::spawn_blocking(move || {
+            boot_db.reconcile_orphaned_bot_routine_runs_on_boot()
+        })
+        .await;
         let mut sched_state = RoutineSchedulerState::new(now_millis());
         let mut last_worktree_cleanup_ms = now_millis();
         let mut ticker = tokio::time::interval(Duration::from_secs(SCHEDULER_TICK_SECS));
@@ -3267,7 +3411,7 @@ pub fn spawn_routine_scheduler(
                     }
                     match ev_res {
                         Ok(ev) => {
-                            if ev.event_type == "bot.chat.message" {
+                            if matches!(ev.event_type.as_str(), "bot.chat.message" | "bot.routine.updated") {
                                 run_routine_scheduler_tick(&runtime, &power_gate, &mut sched_state, now_millis(), &shutdown_rx).await;
                             } else if matches!(ev.event_type.as_str(), "bot.run.completed" | "bot.run.failed" | "bot.run.cancelled") {
                                 routine_queue_notify().notify_waiters();
@@ -4877,23 +5021,27 @@ mod tests {
         db.patch_bot_routine(&bot_id, "rt-pause-cancel", &json!({ "paused": true }))
             .expect("pause routine");
 
-        execute_dispatched_routine_run(DispatchedRoutineRun {
-            runtime: BotChatRuntime {
-                db: Arc::clone(&db),
-                state: Arc::clone(&state),
-                realtime: Arc::clone(&realtime),
-                data_dir: dir.clone(),
+        let guard1 = ActiveRoutineRunGuard::register(&state, &r2_id);
+        execute_dispatched_routine_run(
+            DispatchedRoutineRun {
+                runtime: BotChatRuntime {
+                    db: Arc::clone(&db),
+                    state: Arc::clone(&state),
+                    realtime: Arc::clone(&realtime),
+                    data_dir: dir.clone(),
+                },
+                bot_id: bot_id.clone(),
+                routine_id: rid.clone(),
+                run_id: r2_id.clone(),
+                prompt: "queued".to_string(),
+                deep_drill: false,
+                workflow_id: None,
+                workflow_run_id: None,
+                initially_queued: true,
+                gate: Some(BeforeDeliveryGate::new(Arc::clone(&power_gate), lease)),
             },
-            bot_id: bot_id.clone(),
-            routine_id: rid.clone(),
-            run_id: r2_id.clone(),
-            prompt: "queued".to_string(),
-            deep_drill: false,
-            workflow_id: None,
-            workflow_run_id: None,
-            initially_queued: true,
-            gate: Some(BeforeDeliveryGate::new(Arc::clone(&power_gate), lease)),
-        })
+            guard1,
+        )
         .await;
 
         assert_eq!(
@@ -4920,23 +5068,27 @@ mod tests {
         assert_eq!(fake.stats().active_holds, 1);
         db.archive_bot(&bot_id).expect("archive bot");
 
-        let wait_fut = execute_dispatched_routine_run(DispatchedRoutineRun {
-            runtime: BotChatRuntime {
-                db: Arc::clone(&db),
-                state: Arc::clone(&state),
-                realtime: Arc::clone(&realtime),
-                data_dir: dir.clone(),
+        let guard2 = ActiveRoutineRunGuard::register(&state, &r3_id);
+        let wait_fut = execute_dispatched_routine_run(
+            DispatchedRoutineRun {
+                runtime: BotChatRuntime {
+                    db: Arc::clone(&db),
+                    state: Arc::clone(&state),
+                    realtime: Arc::clone(&realtime),
+                    data_dir: dir.clone(),
+                },
+                bot_id: bot_id.clone(),
+                routine_id: rid,
+                run_id: r3_id.clone(),
+                prompt: "queued".to_string(),
+                deep_drill: false,
+                workflow_id: None,
+                workflow_run_id: None,
+                initially_queued: true,
+                gate: Some(BeforeDeliveryGate::new(Arc::clone(&power_gate), lease2)),
             },
-            bot_id: bot_id.clone(),
-            routine_id: rid,
-            run_id: r3_id.clone(),
-            prompt: "queued".to_string(),
-            deep_drill: false,
-            workflow_id: None,
-            workflow_run_id: None,
-            initially_queued: true,
-            gate: Some(BeforeDeliveryGate::new(Arc::clone(&power_gate), lease2)),
-        });
+            guard2,
+        );
         tokio::time::timeout(Duration::from_secs(2), wait_fut)
             .await
             .expect("archived bot queued run must cancel immediately");

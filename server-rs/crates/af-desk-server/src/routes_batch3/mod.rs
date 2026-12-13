@@ -128,6 +128,7 @@ pub struct Batch3State {
     pub orchestration: crate::orchestration::fleet_runtime::OrchestrationRuntime,
     pub estop_sweep: EstopSweepSignal,
     pub provider_update: Arc<crate::provider_update::ProviderUpdateManager>,
+    pub active_routine_run_ids: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Batch3State {

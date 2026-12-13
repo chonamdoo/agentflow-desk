@@ -6154,6 +6154,82 @@ impl DeskDb {
         })
     }
 
+    pub fn get_first_chat_routine_status(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+    ) -> Result<(bool, bool), DbError> {
+        let pending = self.has_pending_first_chat_trigger(bot_id, routine_id)?;
+        let triggered = self.with_conn(|conn| {
+            let Some((_, wm, _, baseline_recorded)) =
+                load_routine_cursor_meta_on_conn(conn, bot_id, routine_id)?
+            else {
+                return Ok(false);
+            };
+            Ok(baseline_recorded != 0
+                || wm.get("firstChatTriggeredAt").is_some_and(|v| !v.is_null()))
+        })?;
+        Ok((pending, triggered))
+    }
+
+    pub fn reconcile_orphaned_bot_routine_runs_on_boot(&self) -> Result<usize, DbError> {
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut stmt = tx.prepare(
+                    "SELECT run_id, bot_id, routine_id FROM bot_runs \
+                     WHERE routine_id IS NOT NULL AND finished_at IS NULL \
+                       AND state IN ('RUNNING', 'WAITING_APPROVAL')",
+                )?;
+                let orphaned: Vec<(String, String, String)> = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+                let mut count = 0usize;
+                for (run_id, bot_id, routine_id) in orphaned {
+                    let changed = tx.execute(
+                        "UPDATE bot_runs SET state = 'FAILED', finished_at = ?2, updated_at = ?2 \
+                         WHERE run_id = ?1 AND finished_at IS NULL",
+                        params![run_id, now],
+                    )?;
+                    if changed > 0 {
+                        count += 1;
+                        tx.execute(
+                            "UPDATE workflow_runs SET status = 'FAILED', updated_at = ?3 \
+                             WHERE bot_id = ?1 AND json_extract(state_json, '$.botRunId') = ?2 \
+                               AND status IN ('RUNNING', 'PENDING')",
+                            params![bot_id, run_id, now],
+                        )?;
+                        append_bot_run_event_on_conn(
+                            tx,
+                            &run_id,
+                            "bot.run.failed",
+                            &json!({
+                                "runId": run_id,
+                                "botId": bot_id,
+                                "routineId": routine_id,
+                                "reason": "interrupted_by_restart"
+                            }),
+                            Some(now),
+                        )?;
+                        append_schedule_updated_on_conn(
+                            tx,
+                            &ScheduleUpdatedEvent {
+                                action: "routine_run_failed",
+                                bot_id: Some(&bot_id),
+                                routine_id: Some(&routine_id),
+                                run_id: Some(&run_id),
+                                paused: None,
+                                estop: None,
+                            },
+                        )?;
+                    }
+                }
+                Ok(count)
+            })
+        })
+    }
+
     pub fn try_promote_queued_bot_run(
         &self,
         bot_id: &str,
@@ -6166,7 +6242,7 @@ impl DeskDb {
                 ensure_not_estopped_on_conn(tx)?;
                 let bot = get_bot_on_conn(tx, bot_id)?;
                 let bot_state = bot.get("state").and_then(Value::as_str).unwrap_or("active");
-                if bot_state == "estopped" || bot_state == "archived" {
+                if matches!(bot_state, "estopped" | "archived" | "paused") {
                     return Ok(false);
                 }
                 let Some((canonical_rid, _, watch_disabled, _)) =
@@ -6211,6 +6287,13 @@ impl DeskDb {
     }
 
     pub fn promote_ready_queued_routine_runs(&self) -> Result<Vec<Value>, DbError> {
+        self.promote_ready_queued_routine_runs_excluding(&HashSet::new())
+    }
+
+    pub fn promote_ready_queued_routine_runs_excluding(
+        &self,
+        excluded_run_ids: &HashSet<String>,
+    ) -> Result<Vec<Value>, DbError> {
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -6224,7 +6307,7 @@ impl DeskDb {
                      WHERE r.routine_id IS NOT NULL \
                        AND r.finished_at IS NULL \
                        AND r.state = 'QUEUED' \
-                       AND b.state NOT IN ('archived', 'estopped') \
+                       AND b.state NOT IN ('archived', 'estopped', 'paused') \
                        AND NOT EXISTS ( \
                            SELECT 1 FROM bot_runs a \
                            WHERE a.bot_id = r.bot_id AND a.routine_id = r.routine_id \
@@ -6240,6 +6323,9 @@ impl DeskDb {
                 let mut promoted = Vec::new();
                 let mut seen_routines: HashSet<(String, String)> = HashSet::new();
                 for (run_id, bot_id, routine_id) in candidates {
+                    if excluded_run_ids.contains(&run_id) {
+                        continue;
+                    }
                     if !seen_routines.insert((bot_id.clone(), routine_id.clone())) {
                         continue;
                     }
@@ -6254,11 +6340,20 @@ impl DeskDb {
                     if !promote_queued_run_on_conn(tx, &bot_id, &canonical_rid, &run_id, now)? {
                         continue;
                     }
+                    let workflow_run_id: Option<String> = tx
+                        .query_row(
+                            "SELECT workflow_run_id FROM workflow_runs \
+                             WHERE bot_id = ?1 AND json_extract(state_json, '$.botRunId') = ?2 LIMIT 1",
+                            params![bot_id, run_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
                     let meta = wm.get("routineMeta").cloned().unwrap_or_else(|| json!({}));
                     promoted.push(json!({
                         "runId": run_id,
                         "botId": bot_id,
                         "routineId": canonical_rid,
+                        "workflowRunId": workflow_run_id,
                         "meta": meta,
                     }));
                 }
