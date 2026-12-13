@@ -1572,6 +1572,16 @@ pub fn select_slot_reviewer_candidate(
                     reason: BackupSkipReason::Held(hold_reason),
                     evaluation: Some(backup_eval),
                 });
+                return SlotReviewerSelection {
+                    slot_id,
+                    decision: SlotReviewerDecision::Hold {
+                        reason: hold_reason,
+                    },
+                    selected_evaluation: None,
+                    primary_evaluation: Some(primary_eval),
+                    skipped_backups,
+                    recheck_evidence: Some(evidence),
+                };
             }
         }
     }
@@ -2504,5 +2514,162 @@ mod tests {
             CandidateAvailability::Held(ReviewQuotaHoldReason::StaleCache)
         );
         assert!(!negative_age_eval.permits_fallback);
+    }
+
+    #[test]
+    fn backup_hold_signals_return_hold_immediately_without_advancing_to_later_backup() {
+        let catalog = sample_catalog();
+        let slot = ReviewSlot {
+            id: "slot-a".to_string(),
+            primary: cand("claude", "acc-c1", Some("claude-opus-5-5")),
+            backups: vec![
+                cand("codex", "acc-x1", Some("gpt-6-3-astra")),
+                cand("agy", "acc-g1", Some("gemini-4-neon")),
+            ],
+        };
+        let primary_exhausted = window(
+            "claude",
+            "acc-c1",
+            "5h",
+            ReviewQuotaWindowStatus::Exhausted,
+            Some(T0 + FIVE_H_MS),
+            Some(T0 - 1_000),
+        );
+
+        let signal_cases = [
+            (
+                ReviewCandidateRuntimeSignal::RateLimited429 {
+                    retry_after_ms: Some(T0 + 30_000),
+                },
+                ReviewQuotaHoldReason::RateLimited429,
+                Some(T0 + 30_000),
+                false,
+                1usize,
+            ),
+            (
+                ReviewCandidateRuntimeSignal::TransientFailure,
+                ReviewQuotaHoldReason::TransientFailure,
+                Some(T0 + FIVE_H_MS),
+                true,
+                1usize,
+            ),
+            (
+                ReviewCandidateRuntimeSignal::NoResponse,
+                ReviewQuotaHoldReason::NoResponse,
+                Some(T0 + FIVE_H_MS),
+                true,
+                1usize,
+            ),
+        ];
+
+        for (signal, expected_reason, expected_recheck_ms, expected_due_now, expected_wins) in
+            signal_cases
+        {
+            let mut backup0_probe = active_sub_probe("codex", "acc-x1");
+            backup0_probe.signal = signal;
+            let probes = vec![
+                active_sub_probe("claude", "acc-c1"),
+                backup0_probe,
+                active_sub_probe("agy", "acc-g1"),
+            ];
+            let selection = select_slot_reviewer_candidate(&SlotReviewerSelectionInput {
+                slot: &slot,
+                floor: ReviewFloor::Single,
+                min_approvals: 1,
+                total_policy_slots: 1,
+                catalog: &catalog,
+                probes: &probes,
+                windows: core::slice::from_ref(&primary_exhausted),
+                attempted_candidates: &[],
+                other_slot_assignments: &[],
+                trigger: ReviewFallbackTrigger::Initial,
+                now_ms: T0,
+                max_cache_age_ms: DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+            });
+            assert_eq!(
+                selection.decision,
+                SlotReviewerDecision::Hold {
+                    reason: expected_reason
+                }
+            );
+            assert_eq!(selection.skipped_backups.len(), 1);
+            assert_eq!(selection.skipped_backups[0].backup_index, 0);
+            assert_eq!(
+                selection.skipped_backups[0].reason,
+                BackupSkipReason::Held(expected_reason)
+            );
+            let ev = selection.recheck_evidence.expect("recheck evidence");
+            assert_eq!(ev.earliest_recheck_at_ms, expected_recheck_ms);
+            assert_eq!(ev.recheck_due_now, expected_due_now);
+            assert!(!ev.recheck_confirms_availability);
+            assert_eq!(ev.blocking_windows.len(), expected_wins);
+        }
+
+        let backup_reset_due = window(
+            "codex",
+            "acc-x1",
+            "5h",
+            ReviewQuotaWindowStatus::Exhausted,
+            Some(T0),
+            Some(T0 - 1_000),
+        );
+        let mut backup_stale = window(
+            "codex",
+            "acc-x1",
+            "5h",
+            ReviewQuotaWindowStatus::Available,
+            None,
+            Some(T0 - 1_000),
+        );
+        backup_stale.stale = true;
+
+        for (backup_win, expected_reason, expected_recheck_ms) in [
+            (
+                backup_reset_due,
+                ReviewQuotaHoldReason::ResetRecheckRequired,
+                Some(T0),
+            ),
+            (
+                backup_stale,
+                ReviewQuotaHoldReason::StaleCache,
+                Some(T0 + FIVE_H_MS),
+            ),
+        ] {
+            let probes = vec![
+                active_sub_probe("claude", "acc-c1"),
+                active_sub_probe("codex", "acc-x1"),
+                active_sub_probe("agy", "acc-g1"),
+            ];
+            let selection = select_slot_reviewer_candidate(&SlotReviewerSelectionInput {
+                slot: &slot,
+                floor: ReviewFloor::Single,
+                min_approvals: 1,
+                total_policy_slots: 1,
+                catalog: &catalog,
+                probes: &probes,
+                windows: &[primary_exhausted.clone(), backup_win],
+                attempted_candidates: &[],
+                other_slot_assignments: &[],
+                trigger: ReviewFallbackTrigger::Initial,
+                now_ms: T0,
+                max_cache_age_ms: DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+            });
+            assert_eq!(
+                selection.decision,
+                SlotReviewerDecision::Hold {
+                    reason: expected_reason
+                }
+            );
+            assert_eq!(selection.skipped_backups.len(), 1);
+            assert_eq!(
+                selection.skipped_backups[0].reason,
+                BackupSkipReason::Held(expected_reason)
+            );
+            let ev = selection.recheck_evidence.expect("recheck evidence");
+            assert_eq!(ev.earliest_recheck_at_ms, expected_recheck_ms);
+            assert!(ev.recheck_due_now);
+            assert!(!ev.recheck_confirms_availability);
+            assert_eq!(ev.blocking_windows.len(), 2);
+        }
     }
 }
