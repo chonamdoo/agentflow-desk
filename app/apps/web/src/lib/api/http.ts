@@ -8,9 +8,9 @@ export interface ApiRequestErrorDetails {
   readonly diagnostic?: AfStartRefusalDiagnostic;
   readonly currentSha256?: string | null;
   readonly deferReason?: string;
+  readonly conflictBody?: unknown;
 }
 
-/** A failed API call, with the server's error code when it sent one. */
 export class ApiRequestError extends Error {
   readonly exitCode?: number;
   readonly stdout?: string;
@@ -19,6 +19,7 @@ export class ApiRequestError extends Error {
   readonly diagnostic?: AfStartRefusalDiagnostic;
   readonly currentSha256?: string | null;
   readonly deferReason?: string;
+  readonly conflictBody?: unknown;
 
   constructor(
     readonly status: number,
@@ -40,6 +41,9 @@ export class ApiRequestError extends Error {
       if (details.deferReason !== undefined) {
         this.deferReason = details.deferReason;
       }
+      if ("conflictBody" in details) {
+        this.conflictBody = details.conflictBody;
+      }
     }
   }
 }
@@ -58,22 +62,33 @@ function formatAfErrorMessage(
   return `${withExit}: ${detail}`;
 }
 
+export interface FetcherCallOptions {
+  readonly headers?: Record<string, string>;
+  readonly signal?: AbortSignal;
+}
+
 export interface Fetcher {
-  call<T>(method: string, path: string, body?: unknown, parse?: (v: unknown) => T): Promise<T>;
-  get<T>(path: string, parse?: (v: unknown) => T): Promise<T>;
-  post<T = void>(path: string, body?: unknown, parse?: (v: unknown) => T): Promise<T>;
-  /** Non-JSON request (audio in or out); errors are raised like `call`. */
+  call<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    parse?: (v: unknown) => T,
+    opts?: FetcherCallOptions,
+  ): Promise<T>;
+  get<T>(path: string, parse?: (v: unknown) => T, opts?: FetcherCallOptions): Promise<T>;
+  post<T = void>(
+    path: string,
+    body?: unknown,
+    parse?: (v: unknown) => T,
+    opts?: FetcherCallOptions,
+  ): Promise<T>;
   raw(
     method: string,
     path: string,
-    init?: { body?: BodyInit; contentType?: string },
+    init?: { body?: BodyInit; contentType?: string; signal?: AbortSignal },
   ): Promise<Response>;
 }
 
-/**
- * JSON fetch against `<origin>/api`. Auth rides on the HttpOnly cookie set by the launch URL
- * (§15); a 401 calls `onUnauthorized` so the app can show the "open from the terminal" screen.
- */
 export function createFetcher(origin: string, onUnauthorized: (code: string) => void): Fetcher {
   const base = `${origin}/api`;
   async function send(
@@ -81,11 +96,19 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
     path: string,
     headers: Record<string, string>,
     body: BodyInit | undefined,
+    signal?: AbortSignal,
   ): Promise<Response> {
     let res: Response;
     try {
-      res = await fetch(`${base}${path}`, { method, credentials: "include", headers, body });
-    } catch {
+      res = await fetch(`${base}${path}`, {
+        method,
+        credentials: "include",
+        headers,
+        body,
+        ...(signal ? { signal } : {}),
+      });
+    } catch (err) {
+      if (signal?.aborted) throw err;
       throw new ApiRequestError(0, "network", "Can't reach the AgentFlow server");
     }
     if (!res.ok) {
@@ -116,6 +139,7 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
         typeof payload.error.deferReason === "string"
           ? payload.error.deferReason
           : undefined;
+      const conflictBody = res.status === 409 && payload !== null ? payload : undefined;
       const errCode = typeof payload?.error === "string" ? payload.error : payload?.error?.code;
       const errMessage =
         typeof payload?.error === "string"
@@ -141,12 +165,17 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
             ...(diagnostic !== undefined ? { diagnostic } : {}),
             ...(currentSha256 !== undefined ? { currentSha256 } : {}),
             ...(deferReason !== undefined ? { deferReason } : {}),
+            ...(conflictBody !== undefined ? { conflictBody } : {}),
           }
-        : diagnostic !== undefined || currentSha256 !== undefined || deferReason !== undefined
+        : diagnostic !== undefined ||
+            currentSha256 !== undefined ||
+            deferReason !== undefined ||
+            conflictBody !== undefined
           ? {
               ...(diagnostic !== undefined ? { diagnostic } : {}),
               ...(currentSha256 !== undefined ? { currentSha256 } : {}),
               ...(deferReason !== undefined ? { deferReason } : {}),
+              ...(conflictBody !== undefined ? { conflictBody } : {}),
             }
           : undefined;
       const finalMessage =
@@ -170,14 +199,19 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
     path: string,
     body?: unknown,
     parse?: (v: unknown) => T,
+    opts?: FetcherCallOptions,
   ): Promise<T> {
+    const baseHeaders: Record<string, string> =
+      body === undefined
+        ? { accept: "application/json" }
+        : { accept: "application/json", "content-type": "application/json" };
+    const headers = opts?.headers ? { ...baseHeaders, ...opts.headers } : baseHeaders;
     const res = await send(
       method,
       path,
-      body === undefined
-        ? { accept: "application/json" }
-        : { accept: "application/json", "content-type": "application/json" },
+      headers,
       body === undefined ? undefined : JSON.stringify(body),
+      opts?.signal,
     );
     if (res.status === 204) return undefined as T;
     const json: unknown = await res.json();
@@ -185,10 +219,16 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
   }
   return {
     call,
-    get: (path, parse) => call("GET", path, undefined, parse),
-    post: (path, body, parse) => call("POST", path, body ?? {}, parse),
+    get: (path, parse, opts) => call("GET", path, undefined, parse, opts),
+    post: (path, body, parse, opts) => call("POST", path, body ?? {}, parse, opts),
     raw: (method, path, init) =>
-      send(method, path, init?.contentType ? { "content-type": init.contentType } : {}, init?.body),
+      send(
+        method,
+        path,
+        init?.contentType ? { "content-type": init.contentType } : {},
+        init?.body,
+        init?.signal,
+      ),
   };
 }
 
