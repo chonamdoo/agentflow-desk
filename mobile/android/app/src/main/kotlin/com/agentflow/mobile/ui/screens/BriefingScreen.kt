@@ -82,6 +82,7 @@ import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BoardCard
 import com.agentflow.mobile.core.model.ChatModelOption
@@ -404,7 +405,7 @@ private fun HomeTopChrome(
         FloatingDrawerButton(onClick = onOpenDrawer)
         Text(
             title,
-            modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+            modifier = Modifier.weight(1f).padding(horizontal = AgentFlowSpacing.s2u),
             fontSize = 19.sp,
             fontWeight = FontWeight.Bold,
             textAlign = TextAlign.Center,
@@ -554,8 +555,8 @@ private fun HomeIdleCanvas(
         modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s1u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
     ) {
         if (hostStatus != null && hostStatus.mode != HostMode.NORMAL) {
             HostModeBanner(
@@ -653,7 +654,7 @@ private fun HomeRequestGuide(
     }
     val failed = recent?.statusTone == StatusTone.FAILED
     val heading = MaterialTheme.typography.titleMedium.copy(fontSize = 17.sp, lineHeight = 25.sp, fontWeight = FontWeight.SemiBold)
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(7.dp)) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
         Text("무엇을 맡길까요?", color = tokens.fg, style = MaterialTheme.typography.headlineSmall, fontSize = 25.sp, lineHeight = 31.sp, fontWeight = FontWeight.Bold)
         if (hostName.isNotBlank()) Text("$hostName · 연결됨", color = tokens.fg3, fontSize = 15.sp)
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -668,9 +669,9 @@ private fun HomeRequestGuide(
             Row(
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(tokens.s1)
                     .clickable(role = Role.Button) { onOpenSession(project.projectId, project.name, recent.sessionId) }
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s3u),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             ) {
                 Icon(if (failed) DsIcons.Warning else DsIcons.TabThreads, null, tint = if (failed) tokens.needs else tokens.accent)
                 Column(Modifier.weight(1f)) {
@@ -681,8 +682,8 @@ private fun HomeRequestGuide(
             }
         }
         if (showExamples) {
-            Text("새 요청 예시", style = heading, color = tokens.fg, modifier = Modifier.padding(top = 5.dp))
-            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+            Text("새 요청 예시", style = heading, color = tokens.fg, modifier = Modifier.padding(top = AgentFlowSpacing.s1u))
+            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                 RequestExample("주요 폴더와 처음 읽을 파일을 알려 줘", DsIcons.Folder, tokens.accent, onEdit, Modifier.weight(1f))
                 RequestExample("최근 변경에서 주의할 부분을 짚어 줘", DsIcons.TabBoard, tokens.running, onEdit, Modifier.weight(1f))
             }
@@ -703,10 +704,10 @@ private fun RequestExample(
     val shape = RoundedCornerShape(18.dp)
     Column(
         modifier = modifier.fillMaxHeight().clip(shape).background(tokens.s1).border(1.dp, tokens.line, shape)
-            .clickable(role = Role.Button) { onEdit(prompt) }.padding(13.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .clickable(role = Role.Button) { onEdit(prompt) }.padding(AgentFlowSpacing.s3u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
-        Icon(icon, null, Modifier.size(36.dp).background(tint.copy(alpha = 0.12f), RoundedCornerShape(11.dp)).padding(8.dp), tint = tint)
+        Icon(icon, null, Modifier.size(36.dp).background(tint.copy(alpha = 0.12f), RoundedCornerShape(11.dp)).padding(AgentFlowSpacing.s2u), tint = tint)
         Text(prompt, color = tokens.fg, fontSize = 15.sp, lineHeight = 22.sp, fontWeight = FontWeight.Medium)
     }
 }
