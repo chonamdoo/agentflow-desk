@@ -115,10 +115,15 @@ test("e810 web shell v2: exact 360x740 & 390x844 4-tab geometry, short-viewport 
 
   await page.setViewportSize({ width: 360, height: 740 });
   await expect(nav).toBeVisible();
-  await page.getByTestId("mobile-nav-button").first().click();
+  const menu = page.getByTestId("mobile-nav-button").first();
+  const triggerBox = await requireBox(menu, "open drawer");
+  expect(Math.min(triggerBox.width, triggerBox.height)).toBeGreaterThanOrEqual(44);
+  await menu.click();
   const drawer = page.getByTestId("mobile-nav");
   await expect(drawer).toBeVisible();
   await expect(drawer).toHaveAttribute("data-e810-shell", "true");
+  const searchBox = await requireBox(drawer.getByTestId("sidebar-search-btn"), "search");
+  expect(Math.min(searchBox.width, searchBox.height)).toBeGreaterThanOrEqual(44);
   await expect(drawer.getByTestId("sidebar-settings-link")).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(drawer).toBeHidden();
@@ -230,7 +235,7 @@ test("e810 web shell v2: 0 bottom tabs on phone conversation/session/update rout
 }) => {
   await authenticateAndCompleteSetup(page);
   const projectId = await ensureProject(page);
-  const purpose = `Shell v2 route title ${Date.now()}`;
+  const purpose = `Shell v2 ${"긴 대화 제목 ".repeat(18)}${Date.now()}`;
   const created = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
     projectId,
     role: "agent",
@@ -310,4 +315,28 @@ test("e810 web shell v2: 0 bottom tabs on phone conversation/session/update rout
 
   const sidebarBox = await requireBox(page.getByTestId("app-sidebar"), "sidebar@1280");
   expect(sidebarBox.width).toBe(230.390625);
+  const title = page.getByTestId("ambient-route-title");
+  await expect(title).toHaveAttribute("title", purpose);
+  expect(await title.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
+  const actions = page.getByTestId("ambient-actions");
+  await actions.click();
+  await page.getByTestId("ambient-estop-btn").click();
+  const dialog = page.getByTestId("ambient-estop-dialog");
+  await dialog.getByTestId("ambient-estop-confirm").click();
+  await expect(dialog).toHaveCount(0);
+  const status = page.getByTestId("ambient-estop-latched");
+  try {
+    await expect(status).toBeInViewport({ ratio: 1 });
+    const badge = await requireBox(status, "active stop badge");
+    const palette = await requireBox(page.getByTestId("ambient-palette-trigger"), "palette");
+    expect(badge.x + badge.width).toBeLessThanOrEqual(palette.x);
+  } finally {
+    await actions.click();
+    await page.getByTestId("ambient-estop-btn").click();
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByTestId("ambient-estop-step2")).toBeDisabled();
+    await page.getByTestId("ambient-estop-step1").click();
+    await page.getByTestId("ambient-estop-step2").click();
+    await expect(status).toBeHidden();
+  }
 });

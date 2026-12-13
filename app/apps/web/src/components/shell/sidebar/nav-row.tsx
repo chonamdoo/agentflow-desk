@@ -3,7 +3,7 @@ import type { MouseEvent, ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
 export const rowBase =
-  "group/row relative flex min-h-[39px] pointer-coarse:min-h-11 w-full min-w-0 items-center gap-[13px] rounded-[11px] px-3 text-[14px] font-medium text-[var(--fg3)] outline-none transition-[background-color,color] duration-[var(--dur-1)] hover:bg-[var(--s2)] hover:text-[var(--fg)] focus-visible:outline-2 focus-visible:outline-[var(--ring)] focus-visible:outline-offset-2";
+  "group/row relative flex min-h-[39px] pointer-coarse:min-h-11 w-full min-w-0 items-center gap-[calc(var(--s3u)+var(--shell-stroke))] rounded-[11px] px-3 text-[14px] font-medium text-[var(--fg3)] outline-none transition-[background-color,color] duration-[var(--dur-1)] hover:bg-[var(--s2)] hover:text-[var(--fg)] focus-visible:outline-2 focus-visible:outline-[var(--ring)] focus-visible:outline-offset-2";
 export const rowActive = "bg-[var(--wash)] font-semibold text-[var(--on-wash)]";
 
 /**

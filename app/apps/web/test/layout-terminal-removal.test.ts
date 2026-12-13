@@ -12,6 +12,16 @@ describe("web terminal UI removal", () => {
     expect(combos).not.toContain("alt+4");
   });
 
+  it("migrates the legacy default once without overwriting a new user resize", async () => {
+    const { migrate, merge } = useLayoutStore.persist.getOptions();
+    const current = useLayoutStore.getState();
+    const legacy = await migrate?.({ sidebarWidth: 268, sidebarCollapsed: true }, 0);
+    expect(merge?.(legacy, current)).toMatchObject({ sidebarWidth: null, sidebarCollapsed: true });
+    expect(merge?.(await migrate?.({ sidebarWidth: 313 }, 0), current)?.sidebarWidth).toBe(313);
+    expect(merge?.({ sidebarWidth: 268 }, current)?.sidebarWidth).toBe(268);
+    expect(merge?.({ sidebarWidth: 0 }, current)?.sidebarWidth).toBeNull();
+  });
+
   it("coerces legacy persisted terminal rightTab to diff and drops drawer fields", () => {
     const persistApi = useLayoutStore.persist;
     const options = persistApi.getOptions();

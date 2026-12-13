@@ -140,20 +140,21 @@ export function AmbientTopBar({
         <div className="flex min-w-0 flex-1 items-center gap-3 overflow-hidden">
           <span
             data-testid="ambient-route-title"
-            className="shrink-0 truncate text-[16px] font-bold tracking-[-0.02em] text-[var(--fg)]"
+            className="min-w-0 truncate text-[16px] font-bold tracking-[-0.02em] text-[var(--fg)]"
+            title={routeTitle}
           >
             {routeTitle}
           </span>
           {estopActive ? (
             <span
               data-testid="ambient-estop-latched"
-              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--halt-line)] bg-[var(--halt-bg)] px-2.5 py-0.5 text-[12px] font-semibold text-[var(--halt-ink)]"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--halt-line)] bg-[var(--halt-bg)] px-2.5 py-0.5 text-[12px] font-semibold text-[var(--halt-ink)]"
             >
               <AlertTriangle className="size-3.5 shrink-0" />
               <span>{t("ambient.estopLatched")}</span>
             </span>
           ) : (
-            <span className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--fg3)] tabular-nums">
+            <span className="inline-flex shrink-0 items-center gap-1.5 text-[13px] font-medium text-[var(--fg3)] tabular-nums">
               <span
                 className="size-[7px] rounded-full"
                 style={{
@@ -172,7 +173,7 @@ export function AmbientTopBar({
             <Link
               to="/inbox"
               data-testid="ambient-needs-you"
-              className="ds-press inline-flex items-center gap-1.5 rounded-full border border-[var(--warn-line)] bg-[var(--warn-bg)] px-2.5 py-0.5 text-[12px] font-semibold text-[var(--warn)] tabular-nums"
+              className="ds-press inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--warn-line)] bg-[var(--warn-bg)] px-2.5 py-0.5 text-[12px] font-semibold text-[var(--warn)] tabular-nums"
             >
               <AlertCircle className="size-3 shrink-0" />
               <span>{t("ambient.needsYou", { count: openInbox.length })}</span>
@@ -182,7 +183,7 @@ export function AmbientTopBar({
           {afHold && (
             <span
               data-testid="ambient-hold-chip"
-              className="inline-flex items-center gap-1 rounded-full border border-[var(--warn-line)] bg-[var(--warn-bg)] px-2.5 py-0.5 font-mono text-[11px] font-medium text-[var(--warn)]"
+              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--warn-line)] bg-[var(--warn-bg)] px-2.5 py-0.5 font-mono text-[11px] font-medium text-[var(--warn)]"
             >
               {t("ambient.hold", { mode: afHold.mode })}
             </span>
@@ -218,6 +219,7 @@ export function AmbientTopBar({
                 type="button"
                 data-testid="ambient-actions"
                 aria-label={t("ambient.actions")}
+                className="pointer-coarse:size-11"
                 variant="ghost"
                 size="icon"
               >
@@ -231,7 +233,7 @@ export function AmbientTopBar({
                 data-testid="ambient-estop-btn"
                 onClick={openEstopDialog}
                 disabled={estopBusy}
-                className="text-[var(--halt-ink)]"
+                className="text-[var(--halt-ink)] pointer-coarse:min-h-11"
               >
                 <Square className="size-3 fill-current" />
                 {estopActive ? t("ambient.releaseEstop") : t("ambient.estop")}

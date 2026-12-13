@@ -103,8 +103,9 @@ export function SortableProjectGroup({
   };
 
   const onDragEnd = ({ active, over }: DragEndEvent) => {
-    if (!over || active.id === over.id) return;
-    void actions.moveTo(String(active.id), ids.indexOf(String(over.id)));
+    if (fixedOrder || !over || active.id === over.id || !ids.includes(String(active.id))) return;
+    const target = ids.indexOf(String(over.id));
+    if (target >= 0) void actions.moveTo(String(active.id), target);
   };
 
   return (

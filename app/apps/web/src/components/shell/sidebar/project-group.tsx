@@ -174,7 +174,7 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
   const settled = task.tone === "done" || task.tone === "idle";
   const rowClassName = cn(
     rowBase,
-    "min-h-9 shrink-0 gap-[9px] rounded-lg pr-2 pl-[15px] text-[13px] leading-[1.45]",
+    "min-h-9 shrink-0 gap-[var(--shell-child-gap)] rounded-lg pr-2 pl-[calc(var(--s4u)-var(--shell-stroke))] text-[13px] leading-[1.45]",
     active && rowActive,
   );
 
@@ -251,7 +251,7 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
           title={task.tooltip}
           data-testid={`sidebar-project-task-${task.id}`}
           data-active={active ? "true" : undefined}
-          className="flex min-w-0 flex-1 items-center gap-[9px] self-stretch rounded-lg focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--ring)]"
+          className="flex min-w-0 flex-1 items-center gap-[var(--shell-child-gap)] self-stretch rounded-lg focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--ring)]"
         >
           <StatusDot tone={task.tone} />
           <span className={cn("min-w-0 flex-1 truncate", settled && "text-sidebar-foreground/60")}>
@@ -574,7 +574,7 @@ export function ProjectGroup({
           onScroll={(event) => {
             scrollTop.current = event.currentTarget.scrollTop;
           }}
-          className="scroll-thin mt-[3px] mr-[3px] mb-[7px] ml-3 flex max-h-[180px] flex-col overflow-y-auto border-l border-line pr-[3px] pl-[9px]"
+          className="scroll-thin mt-[var(--shell-inset)] mr-[var(--shell-inset)] mb-[calc(var(--s2u)-var(--shell-stroke))] ml-3 flex max-h-[180px] flex-col overflow-y-auto border-l border-line pr-[var(--shell-inset)] pl-[var(--shell-child-gap)]"
         >
           {childTasks.map((task) => (
             <ChildTaskRow key={task.id} task={task} />

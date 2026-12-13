@@ -100,7 +100,7 @@ interface LayoutState {
 
 /** Shell layout: panel sizes, open state and tabs. Persisted per browser. */
 export const useLayoutStore = create<LayoutState>()(
-  persist(
+  persist<LayoutState, [], [], Partial<LayoutState>>(
     (set) => ({
       sidebarWidth: null,
       sidebarCollapsed: false,
@@ -167,6 +167,14 @@ export const useLayoutStore = create<LayoutState>()(
     }),
     {
       name: "codeden.layout",
+      version: 1,
+      migrate: (state, version) => {
+        const layout = state as Partial<LayoutState> | null;
+        if (version === 0 && layout?.sidebarWidth === 268) {
+          return { ...layout, sidebarWidth: null };
+        }
+        return layout ?? {};
+      },
       partialize: ({
         childThread: _c,
         sideChat: _sc,
@@ -180,6 +188,11 @@ export const useLayoutStore = create<LayoutState>()(
         }
         const raw = persistedState as Record<string, unknown>;
         const { drawerOpen: _drawerOpen, drawerHeight: _drawerHeight, ...rest } = raw;
+        const width = rest.sidebarWidth;
+        const sidebarWidth =
+          typeof width === "number" && Number.isFinite(width) && width > 0
+            ? clamp(width, SIDEBAR.min, SIDEBAR.max)
+            : null;
         const candidateTab = rest.rightTab;
         const rightTab: RightTab =
           typeof candidateTab === "string" && PERSISTABLE_RIGHT_TABS.has(candidateTab as RightTab)
@@ -188,6 +201,7 @@ export const useLayoutStore = create<LayoutState>()(
         return {
           ...currentState,
           ...(rest as Partial<LayoutState>),
+          sidebarWidth,
           rightTab,
         };
       },

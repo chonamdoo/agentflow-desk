@@ -21,7 +21,7 @@ export function MobileNavButton({ className }: { className?: string }) {
     <Button
       variant="ghost"
       size="icon"
-      className={cn("-ml-2 shrink-0 text-muted-foreground", className)}
+      className={cn("-ml-2 min-h-11 min-w-11 shrink-0 text-muted-foreground", className)}
       onClick={() => setNavOpen(true)}
       aria-label={t("nav.openMenu")}
       data-testid="mobile-nav-button"

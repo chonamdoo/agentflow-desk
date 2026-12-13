@@ -295,12 +295,16 @@ export function Sidebar({
     data?.inbox.filter((i) => i.status === "open" && !NON_ACTIONABLE_INBOX_KINDS.has(i.kind)) ?? [];
   const totalConfirmCount = actionableInbox.length + (botsQuery.data?.pendingApprovals ?? 0);
   const fixedOrder = Boolean(data?.af?.projects.length);
-  const projects = data?.projects ?? [];
+  const term = filter.trim().toLowerCase();
+  const allProjects = data?.projects ?? [];
+  const projects = term
+    ? allProjects.filter((project) => project.name.toLowerCase().includes(term))
+    : allProjects;
   const { pinned, others } = fixedOrder ? { pinned: [], others: projects } : splitPinned(projects);
   const bots = botsQuery.data?.bots ?? [];
   const rooms = botsQuery.data?.rooms ?? [];
-  const term = filter.trim().toLowerCase();
   const compact = others.length > 5 && !term;
+  const folded = compact && !showProjects;
   const selectedProjectId =
     projectId ?? (sessionId && data?.sessions.find((session) => session.id === sessionId)?.projectId);
 
@@ -319,7 +323,7 @@ export function Sidebar({
           <Button
             variant="ghost"
             size="icon-sm"
-            className="ml-auto shrink-0 text-muted-foreground"
+            className="ml-auto min-h-11 min-w-11 shrink-0 text-muted-foreground"
             onClick={onClose}
             aria-label={t("nav.closeMenu")}
           >
@@ -350,7 +354,7 @@ export function Sidebar({
           type="button"
           data-testid="sidebar-search-btn"
           onClick={() => openPalette(true)}
-          className="grid size-9 shrink-0 place-items-center rounded-lg"
+          className="grid size-9 shrink-0 place-items-center rounded-lg outline-none focus-visible:bg-[var(--s2)] max-md:size-11 pointer-coarse:size-11"
           aria-label={t("nav.search")}
           title={t("nav.searchTip", { shortcut: formatCombo(shortcut("palette").combo) })}
         >
@@ -413,7 +417,7 @@ export function Sidebar({
         data-testid="sidebar-projects"
         className="mt-2 min-h-0 flex-1 [&_[data-slot=scroll-area-viewport]]:scroll-pb-10 [&_[data-slot=scroll-area-viewport]>div]:block!"
       >
-        <div className="flex min-w-0 flex-col gap-3 px-2.5 pb-10">
+        <div className="flex min-w-0 flex-col gap-3 px-2.5 pb-[calc(var(--s7u)+var(--s2u))]">
           {pinned.length > 0 && (
             <section aria-label={t("nav.pinnedProjects")} className="flex flex-col gap-0.5">
               <div className="flex h-7 items-center gap-1.5 pt-1 pl-2">
@@ -424,7 +428,6 @@ export function Sidebar({
                 projects={pinned}
                 sessions={data?.sessions ?? []}
                 label={t("nav.pinned")}
-                visible={term ? (project) => project.name.toLowerCase().includes(term) : undefined}
                 fixedOrder={Boolean(term)}
               />
             </section>

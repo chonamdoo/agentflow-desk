@@ -116,7 +116,7 @@ export function AppShell() {
           direction={1}
           onResize={layout.setSidebarWidth}
           onReset={() => layout.setSidebarWidth(null)}
-          className="-ml-px bg-sidebar-border"
+          className="-ml-[var(--shell-stroke)] bg-sidebar-border"
         />
       ) : (
         <div key="shell-sidebar-divider" className="w-px shrink-0 bg-sidebar-border" />
