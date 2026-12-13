@@ -114,32 +114,17 @@ describe("G-29: Home empty-state and capability-aware suggestions", () => {
     expect(koBox.placeholder).toBe(MESSAGES.ko["composer.placeholder.orchestratorEmpty"]);
   });
 
-  it("omits GitHub PR suggestion when github.sync is unavailable and shows it only when available", async () => {
-    const unavailableClient = makeHomeClient({
-      emptyProjects: false,
-      capabilities: makeCapabilities("unavailable"),
-    });
-    const first = renderWithClient(<HomePage />, unavailableClient, { withRouter: true });
-
-    expect(
-      await screen.findByText(
-        "Ask about project progress, unfinished work, and recent run results.",
-      ),
-    ).toBeTruthy();
-    expect(screen.getByRole("button", { name: MESSAGES.en["home.suggestion1"] })).toBeTruthy();
-    expect(screen.getByRole("button", { name: MESSAGES.en["home.suggestion3"] })).toBeTruthy();
-    expect(screen.getByRole("button", { name: MESSAGES.en["home.suggestion4"] })).toBeTruthy();
-    expect(screen.queryByText(MESSAGES.en["home.suggestion4Github"])).toBeNull();
-    first.unmount();
-
-    const availableClient = makeHomeClient({
+  it("renders canonical 3 Home starter cards with mobile expand/collapse toggle", async () => {
+    const client = makeHomeClient({
       emptyProjects: false,
       capabilities: makeCapabilities("available"),
     });
-    renderWithClient(<HomePage />, availableClient, { withRouter: true });
-    const third = await screen.findByRole("button", {
-      name: MESSAGES.en["home.suggestion4Github"],
-    });
+    renderWithClient(<HomePage />, client, { withRouter: true });
+
+    expect(await screen.findByText(MESSAGES.en["home.subtitle"])).toBeTruthy();
+    expect(screen.getByRole("button", { name: MESSAGES.en["home.suggestion1"] })).toBeTruthy();
+    expect(screen.getByRole("button", { name: MESSAGES.en["home.suggestion2"] })).toBeTruthy();
+    const third = screen.getByRole("button", { name: MESSAGES.en["home.suggestion3"] });
     const more = screen.getByRole("button", { name: "Show 1 more" });
     expect(more.getAttribute("aria-expanded")).toBe("false");
     expect(third.classList.contains("hidden")).toBe(true);
@@ -148,7 +133,6 @@ describe("G-29: Home empty-state and capability-aware suggestions", () => {
     expect(third.classList.contains("hidden")).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "Show fewer" }));
     expect(third.classList.contains("hidden")).toBe(true);
-    expect(screen.queryByText(MESSAGES.en["home.suggestion4"])).toBeNull();
   });
 });
 

@@ -3,11 +3,18 @@ import type { enPages } from "./en-pages";
 export const koPages: Record<keyof typeof enPages, string> = {
   "home.readonlyBadge": "읽기 전용 홈",
   "home.heading": "무엇을 맡길까요?",
-  "home.subtitle": "프로젝트 진행 상황, 미완료 작업, 최근 실행 결과를 물어보세요.",
+  "home.subtitle": "예시를 누르면 입력창에서 내용을 수정할 수 있어요",
   "home.subtitleEmpty":
     "아직 등록된 프로젝트가 없습니다. 아래에서 프로젝트 폴더를 추가하거나, 이곳에서 읽기 전용 대화로 작업 계획을 세우고 사용법을 물어보세요.",
-  "home.suggestion1": "내 프로젝트들에서 지금 어떤 작업이 진행 중인가요?",
-  "home.suggestion3": "최근 실행 기록과 QA 상태, 검증 결과를 요약해 주세요",
+  "home.suggestion1": "지난주 작업을 프로젝트별로 정리해 줘",
+  "home.suggestion1Draft":
+    "지난주 작업을 프로젝트별로 묶고, 아직 끝나지 않은 일을 먼저 보여 줘.",
+  "home.suggestion2": "작업에 맞는 봇을 추천해 줘",
+  "home.suggestion2Draft":
+    "문서와 코드를 함께 검토하려고 해. 내 봇 중 누구에게 어떤 일을 부탁하면 좋을까?",
+  "home.suggestion3": "내 확인을 기다리는 일을 찾아 줘",
+  "home.suggestion3Draft":
+    "내가 확인할 일을 모아서, 오늘 결정할 것과 나중에 볼 것으로 나눠 줘.",
   "home.suggestion4": "각 프로젝트 요약을 확인하고 다음으로 진행할 작업을 추천해 주세요",
   "home.suggestion4Github": "내 확인을 기다리는 풀 리퀘스트가 어떤 것인가요?",
   "home.emptySuggestion1": "새 기능 아이디어를 단계별 작업 계획으로 정리해 주세요",
@@ -289,8 +296,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "thread.archiveSession": "세션 보관",
   "thread.stopSession": "작업 끝내기",
   "composer.filesTitle": "파일",
-  "composer.placeholder.orchestrator":
-    "홈에 프로젝트 진행 상황을 묻거나 다음 작업을 계획해 보세요…",
+  "composer.placeholder.orchestrator": "홈 에이전트에게 요청하세요",
   "composer.placeholder.orchestratorEmpty":
     "홈에 작업 계획을 세우거나 AgentFlow 사용법을 물어보세요…",
   "composer.placeholder.pm": "프로젝트 대화에 메시지를 입력하세요…",

@@ -1,82 +1,242 @@
-import { capabilityState } from "@codeden/contracts";
 import {
-  type Bot,
+  Bot,
   ChevronDown,
   ChevronUp,
-  ClipboardCheck,
+  Clock,
   Compass,
   FolderPlus,
-  GitPullRequest,
   Lock,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
 import { useState } from "react";
 import { RoleChat } from "@/components/orchestration/role-chat";
 import { RequestExample, RequestHeading } from "@/components/request-example";
+import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/design-system";
 import { type MessageKey, useI18n } from "@/lib/i18n";
-import { getStarterCopy } from "@/lib/new-session-starters";
+import {
+  applySuggestionDraftText,
+  attachmentIdsOf,
+  getStarterCopy,
+  hasExistingDraftContent,
+  sameAttachmentIds,
+} from "@/lib/new-session-starters";
 import { useSnapshotData } from "@/lib/queries";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import { useUiStore } from "@/stores/ui";
 
-const activeSuggestionKeys: { icon: typeof Bot; key: MessageKey }[] = [
-  { icon: Sparkles, key: "home.suggestion1" },
-  { icon: ClipboardCheck, key: "home.suggestion3" },
+interface HomeSuggestionDef {
+  readonly icon: typeof Bot;
+  readonly key: MessageKey;
+  readonly draftKey: MessageKey;
+  readonly testId: string;
+}
+
+const activeSuggestionDefs: readonly HomeSuggestionDef[] = [
+  {
+    icon: Clock,
+    key: "home.suggestion1",
+    draftKey: "home.suggestion1Draft",
+    testId: "home-starter-weekly",
+  },
+  {
+    icon: Bot,
+    key: "home.suggestion2",
+    draftKey: "home.suggestion2Draft",
+    testId: "home-starter-bot",
+  },
+  {
+    icon: ShieldCheck,
+    key: "home.suggestion3",
+    draftKey: "home.suggestion3Draft",
+    testId: "home-starter-review",
+  },
 ];
 
-const emptySuggestionKeys: { icon: typeof Bot; key: MessageKey }[] = [
+const emptySuggestionKeys: readonly { readonly icon: typeof Bot; readonly key: MessageKey }[] = [
   { icon: Sparkles, key: "home.emptySuggestion1" },
   { icon: Compass, key: "home.emptySuggestion2" },
   { icon: ShieldCheck, key: "home.emptySuggestion3" },
 ];
 
-/** Suggestions that fill the composer; shared by the orchestrator and PM empty states. */
+export interface SuggestionItem {
+  readonly icon: typeof Bot;
+  readonly text: string;
+  readonly draft?: string;
+  readonly testId?: string;
+}
+
+interface PendingSuggestionChoice {
+  readonly prompt: string;
+  readonly hasText: boolean;
+  readonly existingText: string;
+  readonly attachmentCount: number;
+  readonly triggerEl: HTMLButtonElement | null;
+}
+
+interface SuggestionUndoSnapshot {
+  readonly draftKey: string;
+  readonly previousText: string;
+  readonly appliedText: string;
+  readonly appliedAttachmentIds: readonly string[];
+}
+
 export function SuggestionGrid({
   draftKey,
   items,
 }: {
   draftKey: string;
-  items: { icon: typeof Bot; text: string }[];
+  items: readonly SuggestionItem[];
 }) {
   const { lang } = useI18n();
   const copy = getStarterCopy(lang);
   const [expanded, setExpanded] = useState(false);
-  const hasText = useComposerStore((s) => getDraft(s, draftKey).text.length > 0);
+  const [pendingChoice, setPendingChoice] = useState<PendingSuggestionChoice | null>(null);
+  const [undoSnapshot, setUndoSnapshot] = useState<SuggestionUndoSnapshot | null>(null);
+  const draft = useComposerStore((s) => getDraft(s, draftKey));
+
+  const canUndo =
+    undoSnapshot !== null &&
+    undoSnapshot.draftKey === draftKey &&
+    draft.text === undoSnapshot.appliedText &&
+    sameAttachmentIds(draft.attachments, undoSnapshot.appliedAttachmentIds);
+
+  const restoreTriggerFocus = (triggerEl: HTMLButtonElement | null) => {
+    if (!triggerEl) return;
+    requestAnimationFrame(() => {
+      if (triggerEl.isConnected) triggerEl.focus();
+    });
+  };
+
+  const applyDraftNow = (prompt: string, mode: "fill" | "append" | "replace") => {
+    const store = useComposerStore.getState();
+    const liveDraft = getDraft(store, draftKey);
+    const nextText = applySuggestionDraftText(liveDraft.text, prompt, mode);
+    if (mode === "append" || mode === "replace") {
+      setUndoSnapshot({
+        draftKey,
+        previousText: liveDraft.text,
+        appliedText: nextText,
+        appliedAttachmentIds: attachmentIdsOf(liveDraft),
+      });
+    } else {
+      setUndoSnapshot(null);
+    }
+    store.setText(draftKey, nextText);
+    store.focus();
+  };
+
+  const handleSelect = (prompt: string, triggerEl: HTMLButtonElement | null) => {
+    const store = useComposerStore.getState();
+    const liveDraft = getDraft(store, draftKey);
+    if (hasExistingDraftContent(liveDraft)) {
+      setPendingChoice({
+        prompt,
+        hasText: liveDraft.text.length > 0,
+        existingText: liveDraft.text,
+        attachmentCount: liveDraft.attachments.length,
+        triggerEl,
+      });
+      return;
+    }
+    applyDraftNow(prompt, "fill");
+  };
+
+  const handleConfirmPending = (mode: "append" | "replace") => {
+    const choice = pendingChoice;
+    setPendingChoice(null);
+    if (!choice) return;
+    applyDraftNow(choice.prompt, mode);
+  };
+
+  const handleCancelPending = () => {
+    const triggerEl = pendingChoice?.triggerEl ?? null;
+    setPendingChoice(null);
+    restoreTriggerFocus(triggerEl);
+  };
+
+  const handleUndo = () => {
+    const snap = undoSnapshot;
+    setUndoSnapshot(null);
+    if (!snap || snap.draftKey !== draftKey) return;
+    const store = useComposerStore.getState();
+    const liveDraft = getDraft(store, draftKey);
+    if (
+      liveDraft.text !== snap.appliedText ||
+      !sameAttachmentIds(liveDraft.attachments, snap.appliedAttachmentIds)
+    ) {
+      return;
+    }
+    store.setText(draftKey, snap.previousText);
+    store.focus();
+  };
+
   return (
-    <div className="request-grid">
-      {items.map(({ icon, text }, index) => (
-        <RequestExample
-          key={text}
-          icon={icon}
-          disabled={hasText}
-          className={!expanded && index >= 2 && items.length === 3 ? "hidden sm:flex" : undefined}
-          onClick={() => {
-            const store = useComposerStore.getState();
-            if (getDraft(store, draftKey).text.length > 0) return;
-            store.setText(draftKey, text);
-            store.focus();
-          }}
+    <>
+      {canUndo && (
+        <div
+          role="status"
+          data-testid="starter-undo-banner"
+          className="mb-[var(--s3u)] flex flex-wrap items-center justify-between gap-[var(--s2u)] rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s2)] px-[var(--s4u)] py-[var(--s3u)] text-left text-xs text-[var(--fg2)]"
         >
-          {text}
-        </RequestExample>
-      ))}
-      {items.length === 3 && (
-        <Button
-          type="button"
-          variant="outline"
-          className="col-span-full min-h-11 sm:hidden"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((value) => !value)}
-        >
-          {expanded ? <ChevronUp aria-hidden /> : <ChevronDown aria-hidden />}
-          {expanded ? copy.showLessCards : copy.showMoreCards(items.length - 2)}
-        </Button>
+          <span>{copy.undoAppliedNotice}</span>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="starter-undo-replace"
+            className="h-11 min-h-11"
+            onClick={handleUndo}
+          >
+            <RotateCcw className="size-3.5" />
+            {copy.undoReplace}
+          </Button>
+        </div>
       )}
-    </div>
+      <div className="request-grid">
+        {items.map(({ icon, text, draft: itemDraft, testId }, index) => (
+          <RequestExample
+            key={testId ?? text}
+            icon={icon}
+            data-testid={testId}
+            className={!expanded && index >= 2 && items.length === 3 ? "hidden sm:flex" : undefined}
+            onClick={(event) => handleSelect(itemDraft ?? text, event.currentTarget)}
+          >
+            {text}
+          </RequestExample>
+        ))}
+        {items.length === 3 && (
+          <Button
+            type="button"
+            variant="outline"
+            className="col-span-full min-h-11 sm:hidden"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((value) => !value)}
+          >
+            {expanded ? <ChevronUp aria-hidden /> : <ChevronDown aria-hidden />}
+            {expanded ? copy.showLessCards : copy.showMoreCards(items.length - 2)}
+          </Button>
+        )}
+      </div>
+      <StarterOverwriteDialog
+        open={pendingChoice !== null}
+        copy={copy}
+        lang={lang}
+        hasText={Boolean(pendingChoice?.hasText)}
+        existingText={pendingChoice?.existingText ?? ""}
+        attachmentCount={pendingChoice?.attachmentCount ?? 0}
+        onOpenChange={(open) => {
+          if (!open) handleCancelPending();
+        }}
+        onAppend={() => handleConfirmPending("append")}
+        onReplace={() => handleConfirmPending("replace")}
+        onKeep={handleCancelPending}
+      />
+    </>
   );
 }
 
@@ -84,18 +244,15 @@ function OrchestratorEmpty({ draftKey }: { draftKey: string }) {
   const setAddProject = useUiStore((s) => s.setAddProjectOpen);
   const { t } = useI18n();
   const projects = useSnapshotData((s) => s.projects, []);
-  const capabilities = useSnapshotData((s) => s.capabilities, undefined);
   const hasProjects = projects.length > 0;
-  const githubSyncAvailable = capabilityState(capabilities, "github.sync").state === "available";
-  const resolvedKeys = hasProjects
-    ? [
-        ...activeSuggestionKeys,
-        githubSyncAvailable
-          ? { icon: GitPullRequest, key: "home.suggestion4Github" as const }
-          : { icon: Compass, key: "home.suggestion4" as const },
-      ]
-    : emptySuggestionKeys;
-  const suggestions = resolvedKeys.map((s) => ({ icon: s.icon, text: t(s.key) }));
+  const suggestions: SuggestionItem[] = hasProjects
+    ? activeSuggestionDefs.map((s) => ({
+        icon: s.icon,
+        text: t(s.key),
+        draft: t(s.draftKey),
+        testId: s.testId,
+      }))
+    : emptySuggestionKeys.map((s) => ({ icon: s.icon, text: t(s.key) }));
   return (
     <div className="my-auto w-full px-4 py-6 sm:px-6">
       <div className="request-guide">
@@ -133,7 +290,6 @@ function OrchestratorEmpty({ draftKey }: { draftKey: string }) {
   );
 }
 
-/** The orchestrator chat, pinned at the top of the sidebar (§8.1). */
 export function HomePage() {
   return (
     <RoleChat

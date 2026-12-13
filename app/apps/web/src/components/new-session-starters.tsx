@@ -16,16 +16,7 @@ import {
 } from "lucide-react";
 import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { RequestExample, RequestHeading } from "@/components/request-example";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Button } from "@/components/ui/button";
 import {
   applyStarterDraftText,
@@ -48,7 +39,8 @@ interface PendingDraftChoice {
   readonly projectId: string;
   readonly prompt: string;
   readonly hasText: boolean;
-  readonly hasAttachments: boolean;
+  readonly existingText: string;
+  readonly attachmentCount: number;
   readonly generation: number;
 }
 
@@ -251,7 +243,8 @@ export function NewSessionStarters({
         projectId: capturedProjectId,
         prompt,
         hasText: liveDraft.text.length > 0,
-        hasAttachments: liveDraft.attachments.length > 0,
+        existingText: liveDraft.text,
+        attachmentCount: liveDraft.attachments.length,
         generation: capturedGeneration,
       });
       return;
@@ -558,52 +551,20 @@ export function NewSessionStarters({
         </section>
       )}
 
-      <AlertDialog
+      <StarterOverwriteDialog
         open={visiblePendingChoice !== null}
+        copy={copy}
+        lang={lang}
+        hasText={Boolean(visiblePendingChoice?.hasText)}
+        existingText={visiblePendingChoice?.existingText ?? ""}
+        attachmentCount={visiblePendingChoice?.attachmentCount ?? 0}
         onOpenChange={(open) => {
           if (!open) setPendingChoice(null);
         }}
-      >
-        <AlertDialogContent data-testid="starter-overwrite-dialog">
-          <AlertDialogHeader>
-            <AlertDialogTitle>{copy.overwriteTitle}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {visiblePendingChoice?.hasText
-                ? copy.overwriteDescriptionText
-                : copy.overwriteDescriptionAttachments}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter className="flex-col gap-[var(--s2u)] sm:flex-col">
-            {visiblePendingChoice?.hasText && (
-              <AlertDialogAction
-                type="button"
-                variant="outline"
-                data-testid="starter-overwrite-append"
-                className="h-11 min-h-11 w-full"
-                onClick={() => handleConfirmPending("append")}
-              >
-                {copy.overwriteAppend}
-              </AlertDialogAction>
-            )}
-            <AlertDialogAction
-              type="button"
-              data-testid="starter-overwrite-replace"
-              className="h-11 min-h-11 w-full"
-              onClick={() => handleConfirmPending("replace")}
-            >
-              {copy.overwriteReplace}
-            </AlertDialogAction>
-            <AlertDialogCancel
-              type="button"
-              data-testid="starter-overwrite-keep"
-              className="h-11 min-h-11 w-full"
-              onClick={handleCancelPending}
-            >
-              {copy.overwriteKeep}
-            </AlertDialogCancel>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        onAppend={() => handleConfirmPending("append")}
+        onReplace={() => handleConfirmPending("replace")}
+        onKeep={handleCancelPending}
+      />
     </section>
   );
 }

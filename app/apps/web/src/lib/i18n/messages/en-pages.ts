@@ -1,11 +1,18 @@
 export const enPages = {
   "home.readonlyBadge": "Read-only home",
   "home.heading": "What should we build?",
-  "home.subtitle": "Ask about project progress, unfinished work, and recent run results.",
+  "home.subtitle": "Click an example to edit it in the composer.",
   "home.subtitleEmpty":
     "No projects are registered yet. Add a project folder below, or start a read-only chat here to plan your next task or ask how AgentFlow works.",
-  "home.suggestion1": "What's going on across my projects?",
-  "home.suggestion3": "Summarize recent runs, QA status, and verification results",
+  "home.suggestion1": "Summarize last week's work by project",
+  "home.suggestion1Draft":
+    "Group last week's work by project and show unfinished items first.",
+  "home.suggestion2": "Recommend the right bot for this task",
+  "home.suggestion2Draft":
+    "I want to review docs and code together. Which of my bots should handle what?",
+  "home.suggestion3": "Find items waiting for my review",
+  "home.suggestion3Draft":
+    "Gather items waiting for my confirmation and split them into decisions for today vs. later.",
   "home.suggestion4": "Check each project's summary and recommend what to work on next",
   "home.suggestion4Github": "Which pull requests are waiting on me?",
   "home.emptySuggestion1": "Help me break down a feature idea into clear tasks",
@@ -285,8 +292,7 @@ export const enPages = {
   "thread.archiveSession": "Archive session",
   "thread.stopSession": "Stop session",
   "composer.filesTitle": "Files",
-  "composer.placeholder.orchestrator":
-    "Ask Home to check project progress, review status, or plan work…",
+  "composer.placeholder.orchestrator": "Ask the Home agent",
   "composer.placeholder.orchestratorEmpty":
     "Ask Home to plan an idea or explain how AgentFlow works…",
   "composer.placeholder.pm": "Message the project chat…",

@@ -230,6 +230,17 @@ export function applyStarterDraftText(
   return prompt;
 }
 
+export function applySuggestionDraftText(
+  currentText: string,
+  prompt: string,
+  mode: "fill" | "append" | "replace",
+): string {
+  if (mode === "append") {
+    return currentText.length === 0 ? prompt : `${currentText}\n${prompt}`;
+  }
+  return prompt;
+}
+
 export function attachmentIdsOf(draft: Draft): string[] {
   return draft.attachments.map((item) => item.id);
 }
