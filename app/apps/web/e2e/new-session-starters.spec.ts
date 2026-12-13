@@ -101,9 +101,13 @@ test("project examples stay aligned with the composer and keep the draft across 
 
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(cards).toHaveCount(2);
-  await page.getByTestId("starter-card-recent_changes").click();
+  const recent = page.getByTestId("starter-card-recent_changes");
+  const title = (await recent.textContent())?.trim();
+  expect(title).toBeTruthy();
+  await recent.click();
   await expect(draft).not.toHaveValue("");
   const text = await draft.inputValue();
+  expect(text.trim()).not.toBe(title);
   await page.setViewportSize({ width: 1280, height: 800 });
   await expect(page.getByTestId("new-session-starters-collapsed")).toBeVisible();
   await expect(draft).toHaveValue(text);
@@ -148,13 +152,23 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
     await expectSymmetricPadding(page, "new-session-starters-panel");
     await expectSymmetricPadding(page, "starter-card-project_structure");
 
-    const gridCols = await page
-      .getByTestId("starter-examples-grid")
-      .evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(" ").length);
-    expect(gridCols).toBe(3);
-
     const grid = page.getByTestId("starter-examples-grid");
-    await expect(grid.getByRole("button")).toHaveCount(3);
+    const cards = grid.getByRole("button");
+    await expect(cards).toHaveCount(3);
+    const positions = await cards.evaluateAll((els) => {
+      const [first] = els;
+      if (!first) throw new Error("No visible starter cards");
+      const { x, y } = first.getBoundingClientRect();
+      return els.map((el) => {
+        const rect = el.getBoundingClientRect();
+        return [rect.x - x, rect.y - y];
+      });
+    });
+    expect(positions).toEqual([
+      [0, 0],
+      [264, 0],
+      [528, 0],
+    ]);
     await expect(grid).toHaveCSS("column-gap", "12px");
     await expect(grid).toHaveCSS("width", "780px");
     for (const id of ["project_structure", "recent_changes", "release_checks"]) {
@@ -183,6 +197,7 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
     await page.getByTestId("starter-card-guide").click();
     const guide = page.getByTestId("new-session-guide");
     await expect(guide).toBeVisible();
+    await expect(guide).toHaveCSS("width", "780px");
     await expect(page.getByTestId("starter-guide-at")).toBeVisible();
     await expect(page.getByTestId("starter-guide-slash")).toBeVisible();
     await page.getByTestId("starter-guide-close").click();

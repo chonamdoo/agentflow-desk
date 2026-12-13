@@ -3063,6 +3063,7 @@ html[data-theme="light"] {
   --soft: #efeff5;
   --ink: #222031;
   --e810-accent: #6442ba;
+  --guide-info: #245eaa;
   --wash: #ebe5fd;
   --on-wash: #4c2e86;
   --good: #116e4d;
@@ -3201,6 +3202,7 @@ html[data-theme="dark"] {
   --soft: #353440;
   --ink: #f4f2fa;
   --e810-accent: #c5adff;
+  --guide-info: #93baf9;
   --wash: #42365e;
   --on-wash: #e5d9ff;
   --good: #5cd9a3;
@@ -3606,6 +3608,8 @@ html[data-theme="dark"] {
 
 @layer components {
   .request-guide {
+    --example-stroke: 1px;
+    --example-inset: calc(var(--s4u) + var(--example-stroke));
     width: min(100%, 780px);
     margin: auto;
     text-align: center;
@@ -3631,7 +3635,7 @@ html[data-theme="dark"] {
     align-items: center;
     justify-content: center;
     min-height: min-content;
-    column-gap: var(--s2u);
+    gap: var(--s2u);
   }
   .request-heading {
     display: flex;
@@ -3640,8 +3644,8 @@ html[data-theme="dark"] {
     text-align: center;
   }
   .request-heading > span {
-    margin: 0 auto 15px;
-    border-radius: 12px;
+    margin: 0 auto calc(var(--s4u) - var(--example-stroke));
+    border-radius: var(--r-lg);
   }
 
   .request-heading h2 {
@@ -3655,7 +3659,8 @@ html[data-theme="dark"] {
 
   .request-grid {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    --example-width: calc((100cqi - 2 * var(--s3u)) / 3);
+    grid-template-columns: repeat(2, var(--example-width)) minmax(0, 1fr);
     gap: var(--s3u);
     margin-top: var(--s7u);
   }
@@ -3664,12 +3669,12 @@ html[data-theme="dark"] {
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    gap: 15px;
+    gap: calc(var(--s4u) - var(--example-stroke));
     min-height: 130px;
-    padding: 17px 18px;
+    padding: var(--example-inset) calc(var(--s9u) / 4);
     color: var(--fg);
-    border: 1px solid var(--line);
-    border-radius: 17px;
+    border: var(--example-stroke) solid var(--line);
+    border-radius: var(--example-inset);
     background: color-mix(in srgb, var(--s1) 78%, var(--paper));
     font-size: 15px;
     font-weight: 515;
@@ -3709,29 +3714,35 @@ html[data-theme="dark"] {
     background: color-mix(in srgb, currentColor 12%, transparent);
   }
   .request-example:nth-child(2) > span:first-child {
-    color: light-dark(#245eaa, #93baf9);
+    color: var(--guide-info);
   }
   .request-example:nth-child(3) > span:first-child {
     color: var(--good);
   }
 
   .request-hint {
-    margin-top: 18px;
+    margin-top: calc(var(--s9u) / 4);
     text-align: center;
     font-size: 13px;
     line-height: 1.55;
     color: var(--fg3);
   }
 
+  @media (width < 40rem) {
+    .request-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
   @container (width < 570px) {
     .request-grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 9px;
+      gap: calc(var(--s2u) + var(--example-stroke));
       margin-top: var(--s4u);
     }
     .request-example {
-      padding: 14px;
-      gap: 11px;
+      padding: calc((var(--s3u) + var(--s4u)) / 2);
+      gap: calc(var(--s3u) - var(--example-stroke));
       min-height: 0;
       line-height: 1.45;
     }

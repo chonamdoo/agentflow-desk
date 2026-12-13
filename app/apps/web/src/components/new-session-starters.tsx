@@ -531,7 +531,7 @@ export function NewSessionStarters({
           <section
             data-testid="new-session-guide"
             aria-label={copy.guideTitle}
-            className="mt-[var(--s3u)] rounded-[var(--r-xl)] border border-[var(--line-2)] bg-[var(--s2)] p-[var(--s4u)] text-left shadow-[var(--lift-1)]"
+            className="w-full min-w-0 basis-full rounded-[var(--r-xl)] border border-[var(--line-2)] bg-[var(--s2)] p-[var(--s4u)] text-left shadow-[var(--lift-1)]"
           >
             <div className="flex items-center justify-between gap-[var(--s2u)]">
               <h4 className="t-title text-[var(--fg)]">{copy.guideTitle}</h4>
