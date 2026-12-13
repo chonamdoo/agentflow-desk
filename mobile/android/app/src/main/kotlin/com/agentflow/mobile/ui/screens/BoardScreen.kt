@@ -43,6 +43,7 @@ import com.agentflow.mobile.core.designsystem.components.WaitingKindChip
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.components.waitingKindIcon
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ApprovalFeedState
 import com.agentflow.mobile.core.model.ApprovalScreenReadState
@@ -251,7 +252,7 @@ fun BoardScreen(
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 ) {
                     view.chips.forEach { chip ->
                         FilterPill(
