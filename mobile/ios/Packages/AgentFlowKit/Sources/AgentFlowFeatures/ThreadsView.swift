@@ -803,6 +803,14 @@ public struct BotLiveRunView: View {
         return currentDraft
     }
 
+    public nonisolated static func shouldAnchorToBottom(
+        persistedCount: Int,
+        streamCount: Int,
+        isRunning: Bool
+    ) -> Bool {
+        persistedCount > 0 || streamCount > 0 || isRunning
+    }
+
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = viewModel.sessionState
@@ -1122,7 +1130,15 @@ public struct BotLiveRunView: View {
             .padding(.top, AgentFlowSpace.u4)
             .padding(.bottom, AgentFlowSpace.u3)
             #if os(iOS)
-            .background(ChatBottomAnchor())
+            .background(
+                ChatBottomAnchor(
+                    isEnabled: Self.shouldAnchorToBottom(
+                        persistedCount: chatMessages.count,
+                        streamCount: state.messages.count,
+                        isRunning: state.isRunning
+                    )
+                )
+            )
             #endif
         }
         .refreshable {
