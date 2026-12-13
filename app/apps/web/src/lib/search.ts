@@ -4,8 +4,9 @@ import {
   TRANSCRIPT_SEARCH_MIN_TERM,
   type TranscriptSearchHit,
 } from "@codeden/contracts";
-import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { onlineManager, useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { useConnectionStore } from "@/stores/connection";
 import { useClient } from "./api";
 
 /** True when the query has a term long enough to search transcripts with (3+ characters). */
@@ -38,30 +39,41 @@ export interface TranscriptSearchFilters {
   includeArchived?: boolean;
 }
 
-/**
- * Search transcripts as the user types (§13), one page of the newest matches: waits
- * `debounceMs` after the last keystroke, keeps the previous hits on screen while the next
- * search runs, and does nothing until the query has a term of 3+ characters.
- */
+const subscribeOnline = (notify: () => void) => onlineManager.subscribe(notify);
+const isOnline = () => onlineManager.isOnline();
+
+function useSearchOnline() {
+  const online = useSyncExternalStore(subscribeOnline, isOnline, isOnline);
+  const disconnected = useConnectionStore((s) => s.disconnected || s.auth === "unauthorized");
+  return online && !disconnected;
+}
+
+const searchFreshness = {
+  gcTime: 0,
+  staleTime: 0,
+  refetchOnWindowFocus: true,
+  refetchOnReconnect: true,
+};
 export function useTranscriptSearch(
   q: string,
   opts: TranscriptSearchFilters & { limit?: number; debounceMs?: number } = {},
 ) {
   const client = useClient();
   const settled = useDebouncedValue(q.trim(), opts.debounceMs ?? 200);
-  const enabled = canSearchTranscripts(settled);
+  const online = useSearchOnline();
+  const enabled = online && q.trim() === settled && canSearchTranscripts(settled);
   const { limit, projectId, role, includeArchived } = opts;
   const query = useQuery({
     queryKey: ["search", "transcripts", settled, limit, projectId, role, includeArchived],
     queryFn: () =>
       client.searchTranscripts({ q: settled, limit, projectId, role, includeArchived }),
     enabled,
-    placeholderData: keepPreviousData,
-    staleTime: 10_000,
+    ...searchFreshness,
   });
   return {
-    data: enabled ? query.data : undefined,
-    error: query.error,
+    data: enabled && query.isSuccess && query.fetchStatus === "idle" ? query.data : undefined,
+    offline: !online,
+    error: enabled ? query.error : null,
     /** Typing hasn't settled, or a search is running. */
     searching: canSearchTranscripts(q) && (q.trim() !== settled || query.isFetching),
   };
@@ -77,7 +89,8 @@ export function useTranscriptSearchPages(
 ) {
   const client = useClient();
   const settled = q.trim();
-  const enabled = canSearchTranscripts(settled);
+  const online = useSearchOnline();
+  const enabled = online && canSearchTranscripts(settled);
   const { limit, projectId, role, includeArchived } = opts;
   const query = useInfiniteQuery({
     queryKey: ["search", "transcripts", "pages", settled, limit, projectId, role, includeArchived],
@@ -93,15 +106,18 @@ export function useTranscriptSearchPages(
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.nextCursor ?? undefined,
     enabled,
-    placeholderData: keepPreviousData,
-    staleTime: 10_000,
+    ...searchFreshness,
   });
-  const pages = enabled ? query.data?.pages : undefined;
+  const pages =
+    enabled && query.isSuccess && (query.fetchStatus === "idle" || query.isFetchingNextPage)
+      ? query.data.pages
+      : undefined;
   return {
     /** Undefined until the first page arrives. */
     hits: pages?.flatMap((p) => p.hits),
     query: pages?.[0]?.query ?? settled,
-    error: query.error,
+    offline: !online,
+    error: enabled ? query.error : null,
     searching: query.isFetching && !query.isFetchingNextPage,
     hasMore: Boolean(query.hasNextPage),
     loadingMore: query.isFetchingNextPage,
@@ -143,7 +159,9 @@ export function hitKindLabel(hit: Pick<TranscriptSearchHit, "kind" | "toolKind">
     case "error":
       return "Error";
     case "tool_call":
-      return TOOL_LABELS[hit.toolKind ?? "other"] ?? "Tool";
+      return hit.toolKind && Object.hasOwn(TOOL_LABELS, hit.toolKind)
+        ? (TOOL_LABELS[hit.toolKind] ?? "Tool")
+        : "Tool";
     default:
       return "Item";
   }
@@ -151,6 +169,7 @@ export function hitKindLabel(hit: Pick<TranscriptSearchHit, "kind" | "toolKind">
 
 const TOOL_LABELS: Record<string, string> = {
   command: "Command",
+  bash: "Command",
   file_edit: "Edit",
   file_read: "Read",
   search: "Search",

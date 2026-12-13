@@ -2,7 +2,7 @@ import { TranscriptSearchResponse } from "@codeden/contracts";
 import { waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMockClient } from "@/lib/api/mock";
-import { hitLinkSearch } from "@/lib/search";
+import { hitKindLabel, hitLinkSearch } from "@/lib/search";
 import { SessionPage } from "@/routes/session";
 import { useLayoutStore } from "@/stores/layout";
 import { renderWithClient } from "./utils";
@@ -18,6 +18,13 @@ afterEach(() => {
 });
 
 describe("opening a transcript search hit", () => {
+  it.each(["constructor", "__proto__", "toString", "unknown-provider-tool"])(
+    "renders an unfamiliar tool kind %s as text",
+    (toolKind) => {
+      expect(hitKindLabel({ kind: "tool_call", toolKind })).toBe("Tool");
+    },
+  );
+
   it("links a match in a subagent's thread to its card and to the item in the thread", async () => {
     vi.useFakeTimers();
     const client = createMockClient();
