@@ -218,28 +218,49 @@ struct UnifiedChatComposer: View {
                     }
                 }
 
-                TextField(placeholder, text: $text, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .focusEffectDisabled(true)
-                    .focused(isFocused)
-                    .lineLimit(1...4)
-                    .submitLabel(.send)
-                    .onSubmit {
-                        submitWithVoiceStop()
-                    }
-                    .onChange(of: text) { _, updated in
-                        voiceController.handleManualEdit(updatedText: updated)
-                    }
-                    .composerDisabled(isInputDisabled)
+                Text(text.isEmpty ? " " : text)
                     .font(.system(size: ComposerLayoutMetrics.inputFontSize, weight: .regular))
-                    .foregroundStyle(palette.fg)
+                    .lineLimit(4)
                     .padding(.horizontal, AgentFlowSpace.u1)
                     .padding(.vertical, AgentFlowSpace.u1)
                     .frame(
+                        maxWidth: .infinity,
                         minHeight: ComposerLayoutMetrics.inputMinHeight,
                         alignment: .topLeading
                     )
-                    .fixedSize(horizontal: false, vertical: true)
+                    .opacity(0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .overlay(alignment: .topLeading) {
+                        TextField(placeholder, text: $text, axis: .vertical)
+                            .textFieldStyle(.plain)
+                            .focusEffectDisabled(true)
+                            .focused(isFocused)
+                            #if os(iOS)
+                            .lineLimit(1...4)
+                            #else
+                            .lineLimit(1...5)
+                            #endif
+                            .submitLabel(.send)
+                            .onSubmit {
+                                submitWithVoiceStop()
+                            }
+                            .onChange(of: text) { _, updated in
+                                voiceController.handleManualEdit(updatedText: updated)
+                            }
+                            .composerDisabled(isInputDisabled)
+                            .font(.system(size: ComposerLayoutMetrics.inputFontSize, weight: .regular))
+                            .foregroundStyle(palette.fg)
+                            .padding(.horizontal, AgentFlowSpace.u1)
+                            .padding(.vertical, AgentFlowSpace.u1)
+                            .frame(
+                                maxWidth: .infinity,
+                                maxHeight: .infinity,
+                                alignment: .topLeading
+                            )
+                            .clipped()
+                            .accessibilityIdentifier(textFieldIdentifier)
+                    }
                     .background(
                         GeometryReader { proxy in
                             Color.clear.preference(
@@ -248,7 +269,6 @@ struct UnifiedChatComposer: View {
                             )
                         }
                     )
-                    .accessibilityIdentifier(textFieldIdentifier)
 
                 HStack(alignment: .center, spacing: ComposerLayoutMetrics.buttonTextGap) {
                     if (!quickActions.isEmpty && onQuickAction != nil) || (attachments != nil && !isInputDisabled) {
@@ -439,6 +459,14 @@ struct UnifiedChatComposer: View {
                                 voiceController.toggleListening(currentText: text) { updated in
                                     text = updated
                                 }
+                            }
+                        )
+                        .background(
+                            GeometryReader { proxy in
+                                Color.clear.preference(
+                                    key: ComposerActionFramePreferenceKey.self,
+                                    value: [voiceButtonIdentifier: proxy.frame(in: .global)]
+                                )
                             }
                         )
 

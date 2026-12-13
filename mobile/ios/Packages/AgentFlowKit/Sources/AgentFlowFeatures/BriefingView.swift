@@ -26,9 +26,16 @@ public struct BriefingView: View {
     private let onOpenAppUpdates: () -> Void
     private let onPair: () -> Void
 
+    private enum PendingDeviceUpdateAction {
+        case openUpdates
+        case openPair
+        case openSettings
+    }
+
     @FocusState private var composerFocused: Bool
     @State private var quickAccessPresented = false
     @State private var deviceUpdateMenuPresented = false
+    @State private var pendingDeviceUpdateAction: PendingDeviceUpdateAction?
     @State private var pendingOpenUpdatesAfterQuickAccess = false
     @State private var choosingTarget = false
     @State private var searching = false
@@ -229,6 +236,7 @@ public struct BriefingView: View {
             needsTarget = false
             quickAccessPresented = false
             deviceUpdateMenuPresented = false
+            pendingDeviceUpdateAction = nil
             choosingTarget = false
             searching = false
         }
@@ -279,25 +287,26 @@ public struct BriefingView: View {
             .presentationDragIndicator(.visible)
             .presentationCornerRadius(AgentFlowRadius.xl2)
         }
-        .sheet(isPresented: $deviceUpdateMenuPresented) {
+        .sheet(isPresented: $deviceUpdateMenuPresented, onDismiss: executePendingDeviceUpdateAction) {
             DeviceUpdateMenuSheet(
                 installed: appUpdates?.state.installed ?? InstalledAppIdentity.current(),
                 availableVersion: appUpdates?.state.availableSnapshot?.latestVersion,
                 activeHostLabel: connection.state.activeProfile?.label,
                 isConnected: isConnected,
                 onOpenUpdates: {
+                    pendingDeviceUpdateAction = .openUpdates
                     deviceUpdateMenuPresented = false
-                    onOpenAppUpdates()
                 },
                 onOpenPair: {
+                    pendingDeviceUpdateAction = .openPair
                     deviceUpdateMenuPresented = false
-                    onPair()
                 },
                 onOpenSettings: {
+                    pendingDeviceUpdateAction = .openSettings
                     deviceUpdateMenuPresented = false
-                    onOpenSettings()
                 },
                 onClose: {
+                    pendingDeviceUpdateAction = nil
                     deviceUpdateMenuPresented = false
                 }
             )
@@ -498,6 +507,19 @@ public struct BriefingView: View {
             onOpenConfirmations()
         case .openSettings:
             deviceUpdateMenuPresented = true
+        }
+    }
+
+    private func executePendingDeviceUpdateAction() {
+        guard let action = pendingDeviceUpdateAction else { return }
+        pendingDeviceUpdateAction = nil
+        switch action {
+        case .openUpdates:
+            onOpenAppUpdates()
+        case .openPair:
+            onPair()
+        case .openSettings:
+            onOpenSettings()
         }
     }
 

@@ -45,6 +45,7 @@ public final class AppStores {
     public let healthStudio: HealthStudioStore
     public let accountFailover: AccountFailoverStore
     public let appUpdates: AppUpdateStore
+    public let networkReachability: NetworkReachabilityObserver
 
     public var onQaPushNavigation: ((QaPushNotificationPayload) -> Void)?
 
@@ -145,6 +146,7 @@ public final class AppStores {
         self.pushRepo = pushRepo
         self.qaRepo = qaRepo
         self.appUpdates = AppUpdateStoreFactory.make()
+        self.networkReachability = NetworkReachabilityObserver()
         let readStore = ReadNotificationStore()
         let qaAnchorStore = QaResumeAnchorStore()
         let approvalAlerts = ApprovalAlertService()

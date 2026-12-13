@@ -565,6 +565,7 @@ public struct RootView: View {
         case .appUpdates:
             AppUpdateView(
                 store: stores.appUpdates,
+                isOnline: stores.networkReachability.isOnline,
                 onDismissAfterDefer: {
                     switch router.selectedTab {
                     case .home: if !router.homePath.isEmpty { router.homePath.removeLast() }

@@ -1,5 +1,6 @@
 import AgentFlowDomain
 import Foundation
+import Network
 import Observation
 
 public enum AppDistributionChannel: String, Codable, Sendable, Equatable, CaseIterable {
@@ -101,25 +102,45 @@ public struct InstalledAppIdentity: Sendable, Equatable {
         )
     }
 
+    public static func detectChannel(
+        isSimulator: Bool,
+        isIOS: Bool,
+        isDebug: Bool,
+        receiptFilename: String?
+    ) -> AppDistributionChannel {
+        if isSimulator || !isIOS || isDebug {
+            return .development
+        }
+        if receiptFilename == "sandboxReceipt" {
+            return .testFlight
+        }
+        if receiptFilename == "receipt" {
+            return .appStore
+        }
+        return .appStore
+    }
+
     public static func detectChannel(bundle: Bundle = .main) -> AppDistributionChannel {
         #if targetEnvironment(simulator)
-        return .development
+        return detectChannel(isSimulator: true, isIOS: true, isDebug: true, receiptFilename: nil)
         #elseif os(iOS)
-        if let receiptName = bundle.appStoreReceiptURL?.lastPathComponent {
-            if receiptName == "sandboxReceipt" {
-                return .testFlight
-            }
-            if receiptName == "receipt" {
-                return .appStore
-            }
-        }
         #if DEBUG
-        return .development
+        return detectChannel(
+            isSimulator: false,
+            isIOS: true,
+            isDebug: true,
+            receiptFilename: bundle.appStoreReceiptURL?.lastPathComponent
+        )
         #else
-        return .appStore
+        return detectChannel(
+            isSimulator: false,
+            isIOS: true,
+            isDebug: false,
+            receiptFilename: bundle.appStoreReceiptURL?.lastPathComponent
+        )
         #endif
         #else
-        return .development
+        return detectChannel(isSimulator: false, isIOS: false, isDebug: true, receiptFilename: nil)
         #endif
     }
 }
@@ -189,24 +210,152 @@ public struct OfficialReleaseMetadata: Sendable, Equatable {
     }
 }
 
+public enum AppUpdateFeedDecoder {
+    private struct WirePayload: Decodable {
+        let productId: String?
+        let platform: String?
+        let channel: String?
+        let latestVersion: String?
+        let latestBuild: String?
+        let summary: String?
+        let releaseNotes: [String]?
+        let storeAvailability: String?
+    }
+
+    public static func decodeOfficialRelease(
+        from data: Data,
+        installed: InstalledAppIdentity,
+        now: Date = Date()
+    ) -> Result<OfficialReleaseMetadata, AppUpdateFailure> {
+        guard let payload = try? JSONDecoder().decode(WirePayload.self, from: data) else {
+            return .failure(.requestFailed("배포 정보 형식을 해석하지 못했어요."))
+        }
+        guard let rawProduct = payload.productId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawProduct.isEmpty,
+              let rawPlatform = payload.platform?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawPlatform.isEmpty,
+              let rawChannel = payload.channel?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let channel = AppDistributionChannel(rawValue: rawChannel) else {
+            return .failure(
+                .targetMismatch(
+                    expected: "\(installed.productId)/\(installed.platform)/\(installed.channel.rawValue)",
+                    actual: "\(payload.productId ?? "unknown")/\(payload.platform ?? "unknown")/\(payload.channel ?? "unknown")"
+                )
+            )
+        }
+        guard let latestVersion = payload.latestVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !latestVersion.isEmpty else {
+            return .failure(.unconfiguredFeed)
+        }
+        let availability = payload.storeAvailability
+            .flatMap(StoreAvailabilityStatus.init(rawValue:)) ?? .unverified
+        let metadata = OfficialReleaseMetadata(
+            productId: rawProduct,
+            platform: rawPlatform,
+            channel: channel,
+            latestVersion: latestVersion,
+            latestBuild: payload.latestBuild,
+            summary: payload.summary ?? "",
+            releaseNotes: payload.releaseNotes ?? [],
+            storeAvailability: availability,
+            checkedAt: now
+        )
+        guard metadata.matches(installed: installed) else {
+            return .failure(
+                .targetMismatch(
+                    expected: "\(installed.productId)/\(installed.platform)/\(installed.channel.rawValue)",
+                    actual: "\(metadata.productId)/\(metadata.platform)/\(metadata.channel.rawValue)"
+                )
+            )
+        }
+        return .success(metadata)
+    }
+}
+
 public enum SemanticVersionComparator {
-    public static func parseCore(_ raw: String) -> [Int]? {
+    public enum PrereleaseIdentifier: Sendable, Equatable {
+        case numeric(Int)
+        case alphanumeric(String)
+    }
+
+    public struct ParsedVersion: Sendable, Equatable {
+        public let core: [Int]
+        public let prerelease: [PrereleaseIdentifier]
+    }
+
+    private static func isAsciiDigit(_ scalar: UnicodeScalar) -> Bool {
+        scalar.value >= 48 && scalar.value <= 57
+    }
+
+    private static func isValidPrereleaseChar(_ scalar: UnicodeScalar) -> Bool {
+        isAsciiDigit(scalar)
+            || (scalar.value >= 65 && scalar.value <= 90)
+            || (scalar.value >= 97 && scalar.value <= 122)
+            || scalar.value == 45
+    }
+
+    private static func parseUnsignedStrict(_ segment: Substring) -> Int? {
+        guard !segment.isEmpty else { return nil }
+        if segment.count > 1 && segment.first == "0" {
+            return nil
+        }
+        guard segment.unicodeScalars.allSatisfy(isAsciiDigit) else { return nil }
+        return Int(segment)
+    }
+
+    public static func parse(_ raw: String) -> ParsedVersion? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let withoutPrefix = trimmed.hasPrefix("v") || trimmed.hasPrefix("V")
             ? String(trimmed.dropFirst())
             : trimmed
-        let mainPart = withoutPrefix.split(separator: "-", maxSplits: 1).first.map(String.init) ?? withoutPrefix
-        let withoutMeta = mainPart.split(separator: "+", maxSplits: 1).first.map(String.init) ?? mainPart
-        let parts = withoutMeta.split(separator: ".")
-        guard !parts.isEmpty else { return nil }
-        var numbers: [Int] = []
-        numbers.reserveCapacity(parts.count)
-        for part in parts {
-            guard let value = Int(part), value >= 0 else { return nil }
-            numbers.append(value)
+        guard !withoutPrefix.isEmpty else { return nil }
+
+        let metaSplit = withoutPrefix.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false)
+        if metaSplit.count == 2 {
+            let metaParts = metaSplit[1].split(separator: ".", omittingEmptySubsequences: false)
+            guard !metaParts.isEmpty else { return nil }
+            for part in metaParts {
+                guard !part.isEmpty, part.unicodeScalars.allSatisfy(isValidPrereleaseChar) else {
+                    return nil
+                }
+            }
         }
-        return numbers
+        let beforeMeta = metaSplit[0]
+        let preSplit = beforeMeta.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        let corePart = preSplit[0]
+        let coreSegments = corePart.split(separator: ".", omittingEmptySubsequences: false)
+        guard !coreSegments.isEmpty else { return nil }
+
+        var coreNumbers: [Int] = []
+        coreNumbers.reserveCapacity(coreSegments.count)
+        for seg in coreSegments {
+            guard let num = parseUnsignedStrict(seg) else { return nil }
+            coreNumbers.append(num)
+        }
+
+        var prereleaseIds: [PrereleaseIdentifier] = []
+        if preSplit.count == 2 {
+            let preParts = preSplit[1].split(separator: ".", omittingEmptySubsequences: false)
+            guard !preParts.isEmpty else { return nil }
+            for part in preParts {
+                guard !part.isEmpty, part.unicodeScalars.allSatisfy(isValidPrereleaseChar) else {
+                    return nil
+                }
+                if part.unicodeScalars.allSatisfy(isAsciiDigit) {
+                    guard let num = parseUnsignedStrict(part) else { return nil }
+                    prereleaseIds.append(.numeric(num))
+                } else {
+                    prereleaseIds.append(.alphanumeric(String(part)))
+                }
+            }
+        }
+
+        return ParsedVersion(core: coreNumbers, prerelease: prereleaseIds)
+    }
+
+    public static func parseCore(_ raw: String) -> [Int]? {
+        parse(raw)?.core
     }
 
     public static func compare(
@@ -215,17 +364,47 @@ public enum SemanticVersionComparator {
         latestBuild: String? = nil,
         currentBuild: String? = nil
     ) -> ComparisonResult? {
-        guard let lhs = parseCore(latest), let rhs = parseCore(current) else {
+        guard let lhs = parse(latest), let rhs = parse(current) else {
             return nil
         }
-        let maxCount = max(lhs.count, rhs.count)
+        let maxCount = max(lhs.core.count, rhs.core.count)
         for index in 0..<maxCount {
-            let lVal = index < lhs.count ? lhs[index] : 0
-            let rVal = index < rhs.count ? rhs[index] : 0
+            let lVal = index < lhs.core.count ? lhs.core[index] : 0
+            let rVal = index < rhs.core.count ? rhs.core[index] : 0
             if lVal != rVal {
                 return lVal > rVal ? .orderedDescending : .orderedAscending
             }
         }
+
+        switch (lhs.prerelease.isEmpty, rhs.prerelease.isEmpty) {
+        case (true, false):
+            return .orderedDescending
+        case (false, true):
+            return .orderedAscending
+        case (false, false):
+            let minPre = min(lhs.prerelease.count, rhs.prerelease.count)
+            for idx in 0..<minPre {
+                let lPre = lhs.prerelease[idx]
+                let rPre = rhs.prerelease[idx]
+                if lPre == rPre { continue }
+                switch (lPre, rPre) {
+                case (.numeric(let a), .numeric(let b)):
+                    return a > b ? .orderedDescending : .orderedAscending
+                case (.numeric, .alphanumeric):
+                    return .orderedAscending
+                case (.alphanumeric, .numeric):
+                    return .orderedDescending
+                case (.alphanumeric(let a), .alphanumeric(let b)):
+                    return a > b ? .orderedDescending : .orderedAscending
+                }
+            }
+            if lhs.prerelease.count != rhs.prerelease.count {
+                return lhs.prerelease.count > rhs.prerelease.count ? .orderedDescending : .orderedAscending
+            }
+        case (true, true):
+            break
+        }
+
         if let latestBuild, let currentBuild,
            let lBuild = Int(latestBuild.trimmingCharacters(in: .whitespacesAndNewlines)),
            let rBuild = Int(currentBuild.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -315,6 +494,10 @@ public struct AppUpdateSnapshot: Sendable, Equatable {
         self.storeAvailability = storeAvailability
         self.checkedAt = checkedAt
     }
+
+    public var releaseKey: String {
+        "\(latestVersion)+\(latestBuild ?? "")"
+    }
 }
 
 public enum AppUpdatePhase: Sendable, Equatable {
@@ -363,13 +546,13 @@ public struct AppUpdateState: Sendable, Equatable {
     }
 
     public var isDeferredForAvailableVersion: Bool {
-        guard let latest = availableSnapshot?.latestVersion else { return false }
-        return deferredVersion == latest
+        guard let releaseKey = availableSnapshot?.releaseKey else { return false }
+        return deferredVersion == releaseKey
     }
 
     public var showsHomeNotice: Bool {
         guard alertsEnabled, let snapshot = availableSnapshot else { return false }
-        return deferredVersion != snapshot.latestVersion
+        return deferredVersion != snapshot.releaseKey
     }
 
     public var canStartCheck: Bool {
@@ -423,7 +606,7 @@ public struct AppUpdateReducer: MviReducer {
             )
 
         case .received(let result, let generation):
-            guard generation == state.activeGeneration else {
+            guard case .checking = state.phase, generation == state.activeGeneration else {
                 return ReduceResult(state: state)
             }
             switch result {
@@ -468,7 +651,7 @@ public struct AppUpdateReducer: MviReducer {
                 )
                 next.lastSuccessfulCheck = snapshot
                 if newer {
-                    if next.deferredVersion != snapshot.latestVersion {
+                    if next.deferredVersion != snapshot.releaseKey {
                         next.deferredVersion = nil
                     }
                     next.phase = .available(snapshot)
@@ -500,13 +683,13 @@ public struct AppUpdateReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .toggleDeferCurrentVersion:
-            guard let latest = state.availableSnapshot?.latestVersion else {
+            guard let releaseKey = state.availableSnapshot?.releaseKey else {
                 return ReduceResult(state: state)
             }
-            if state.deferredVersion == latest {
+            if state.deferredVersion == releaseKey {
                 next.deferredVersion = nil
             } else {
-                next.deferredVersion = latest
+                next.deferredVersion = releaseKey
                 next.guideSheetPresented = false
             }
             return ReduceResult(state: next)
@@ -545,6 +728,28 @@ public enum AppUpdatePreferences {
 
     public static func saveAlertsEnabled(_ enabled: Bool, defaults: UserDefaults = .standard) {
         defaults.set(enabled, forKey: alertsEnabledKey)
+    }
+}
+
+@MainActor
+@Observable
+public final class NetworkReachabilityObserver {
+    public private(set) var isOnline: Bool = true
+    private let monitor = NWPathMonitor()
+    private let queue = DispatchQueue(label: "app.agentflow.reachability")
+
+    public init() {
+        monitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = path.status == .satisfied
+            Task { @MainActor [weak self] in
+                self?.isOnline = satisfied
+            }
+        }
+        monitor.start(queue: queue)
+    }
+
+    deinit {
+        monitor.cancel()
     }
 }
 
