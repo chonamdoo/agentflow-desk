@@ -1433,22 +1433,55 @@ private fun RoomReplyTargetPicker(
     }
 }
 
+private val INTERNAL_ROOM_ID_REGEX = Regex(
+    "^(?:room[_-]?)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$|^room_[0-9a-f]{16,}$",
+    RegexOption.IGNORE_CASE,
+)
+
+internal fun resolveUserFacingRoomWorkspaceLabel(
+    workspaceLabel: String?,
+    roomId: String? = null,
+): String? {
+    val trimmed = workspaceLabel?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val normalizedRoomId = roomId?.trim()?.takeIf { it.isNotEmpty() }
+    if (normalizedRoomId != null && trimmed.equals(normalizedRoomId, ignoreCase = true)) {
+        return null
+    }
+    if (INTERNAL_ROOM_ID_REGEX.matches(trimmed)) {
+        return null
+    }
+    return trimmed
+}
+
 @Composable
-private fun RoomWorkspaceFooter(
+internal fun RoomWorkspaceFooter(
     workspaceLabel: String,
+    modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    Text(
-        text = "📁 $workspaceLabel",
-        style = MaterialTheme.typography.labelSmall,
-        color = tokens.fg3,
-        maxLines = 1,
-        softWrap = false,
-        overflow = TextOverflow.Ellipsis,
-        modifier = Modifier
+    Row(
+        modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 6.dp),
-    )
+            .padding(horizontal = AgentFlowSpacing.s2u),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = DsIcons.Folder,
+            contentDescription = null,
+            tint = tokens.fg3,
+            modifier = Modifier.size(14.dp),
+        )
+        Text(
+            text = workspaceLabel,
+            style = MaterialTheme.typography.labelSmall,
+            color = tokens.fg3,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+    }
 }
 
 @Composable
@@ -1541,7 +1574,12 @@ private fun RoomComposerBar(
                 )
             }
         }
-        val cleanWorkspaceLabel = workspaceLabel?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanWorkspaceLabel = remember(workspaceLabel, roomKey) {
+            resolveUserFacingRoomWorkspaceLabel(
+                workspaceLabel = workspaceLabel,
+                roomId = roomKey,
+            )
+        }
         UnifiedChatComposer(
             value = input,
             placeholder = when {
