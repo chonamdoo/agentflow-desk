@@ -5,6 +5,7 @@ extern crate alloc;
 
 mod host_mode;
 pub mod review_policy;
+pub mod review_quota;
 mod scalars;
 pub use host_mode::{HostMode, ParseHostModeError};
 pub use scalars::{policy_scalars, swarm_scalars};
