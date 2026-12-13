@@ -396,11 +396,54 @@ async fn n02_https_probe_never_succeeds_on_raw_tcp_connect_and_contracts_endpoin
     .await;
     assert_eq!(plaintext_remote_state, "error");
 
+    let (userinfo_http_state, _) = probe_http_endpoint_auth_state(
+        "openai_compat",
+        "api_key",
+        Some("http://user:pass@remote.example.invalid:8080"),
+        None,
+    )
+    .await;
+    assert_eq!(userinfo_http_state, "error");
+
+    let (userinfo_https_state, _) = probe_http_endpoint_auth_state(
+        "openai_compat",
+        "api_key",
+        Some("https://user:pass@127.0.0.1:443"),
+        Some("sk-valid-token"),
+    )
+    .await;
+    assert_eq!(userinfo_https_state, "error");
+
     let root = temp_dir("contracts-api");
+    let injected_trace = root.join("curl-injected-trace.txt");
+    let injected_key = format!("sk-bad\"\ntrace = \"{}\"\n", injected_trace.display());
+    let (injected_state, _) = probe_http_endpoint_auth_state(
+        "openai_compat",
+        "api_key",
+        Some("https://127.0.0.1:1"),
+        Some(&injected_key),
+    )
+    .await;
+    assert_eq!(injected_state, "error");
+    assert!(
+        !injected_trace.exists(),
+        "newline/quote in API key must never inject curl -K directives"
+    );
+
+    let (crlf_state, _) = probe_http_endpoint_auth_state(
+        "openai_compat",
+        "api_key",
+        Some("https://127.0.0.1:1"),
+        Some("sk-bad\r\nX-Injected: 1"),
+    )
+    .await;
+    assert_eq!(crlf_state, "error");
+
     let server = spawn_test_server(&root).await;
     let (st, body) = get_json(server.port(), "/api/providers/contracts").await;
     assert_eq!(st, StatusCode::OK, "{body}");
     let items = body["contracts"].as_array().expect("contracts array");
+    assert!(body["knownProviderIds"].is_array());
     assert!(
         items
             .iter()
@@ -437,12 +480,32 @@ async fn n02_https_probe_never_succeeds_on_raw_tcp_connect_and_contracts_endpoin
             .any(|c| c["id"] == "http-media" && c["class"] == "external_http")
     );
     for c in items {
+        assert_eq!(c["invariantsValid"], true);
         assert_eq!(c["auth"]["allowsCredentialForwarding"], false);
         assert_eq!(c["auth"]["forbidsTcpOnlyProbe"], true);
         assert_eq!(c["modelEffort"]["forbidsImplicitSubstitution"], true);
         assert_eq!(c["events"]["forbidsCompletionSpoofing"], true);
         assert_eq!(c["usage"]["unknownDistinctFromZero"], true);
     }
+
+    let (prov_st, prov_body) = get_json(server.port(), "/api/providers").await;
+    assert_eq!(prov_st, StatusCode::OK, "{prov_body}");
+    let prov_items = prov_body["providers"].as_array().expect("providers array");
+    assert!(
+        prov_items
+            .iter()
+            .any(|p| p["id"] == "claude" && p["contractRegistered"] == true)
+    );
+    assert!(
+        prov_items
+            .iter()
+            .any(|p| p["id"] == "cursor" && p["contractRegistered"] == false)
+    );
+    assert!(
+        prov_items
+            .iter()
+            .any(|p| p["id"] == "gemini" && p["contractRegistered"] == false)
+    );
 
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);

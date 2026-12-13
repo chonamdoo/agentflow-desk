@@ -803,15 +803,46 @@ pub async fn handle(
                     crate::providers::contract::ProviderClass::ExternalHttp => "external_http",
                     crate::providers::contract::ProviderClass::ExternalBridge => "external_bridge",
                 };
-                let read_only_ok = SupportedProvider::from_id(spec.id)
-                    .ok()
-                    .is_some_and(|p| crate::providers::read_only_supported(Some(ctx.data_dir), p));
+                let invariants_valid = crate::providers::contract::contract_invariants_valid(&spec);
+                let chat_turn_allowed =
+                    crate::providers::contract::evaluate_provider_contract_action(
+                        Some(ctx.data_dir),
+                        &disabled_list,
+                        &crate::providers::contract::ProviderContractAction {
+                            provider_id: spec.id,
+                            feature: crate::providers::contract::ContractFeature::ChatTurn,
+                            requested_permission: None,
+                            parent_permission_ceiling: None,
+                            requested_owner_id: None,
+                            actual_parent_owner_id: None,
+                            forwards_credentials: false,
+                            claims_coding_done_from_provider_signal: false,
+                        },
+                    )
+                    .is_ok();
+                let read_only_ok = crate::providers::contract::evaluate_provider_contract_action(
+                    Some(ctx.data_dir),
+                    &disabled_list,
+                    &crate::providers::contract::ProviderContractAction {
+                        provider_id: spec.id,
+                        feature: crate::providers::contract::ContractFeature::ReadOnlyPermission,
+                        requested_permission: None,
+                        parent_permission_ceiling: None,
+                        requested_owner_id: None,
+                        actual_parent_owner_id: None,
+                        forwards_credentials: false,
+                        claims_coding_done_from_provider_signal: false,
+                    },
+                )
+                .is_ok();
                 json!({
                     "id": spec.id,
                     "aliases": spec.aliases,
                     "class": class_str,
                     "enabled": !disabled,
                     "disabled": disabled,
+                    "invariantsValid": invariants_valid,
+                    "chatTurnAllowed": chat_turn_allowed,
                     "supportsChatTurns": spec.supports_chat_turns,
                     "readOnlySupported": read_only_ok,
                     "auth": {
@@ -859,7 +890,10 @@ pub async fn handle(
             .collect();
         return Some(json_response_opts(
             StatusCode::OK,
-            &json!({ "contracts": contracts }),
+            &json!({
+                "contracts": contracts,
+                "knownProviderIds": KNOWN_PROVIDER_IDS,
+            }),
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -871,10 +905,19 @@ pub async fn handle(
             .iter()
             .map(|id| {
                 let is_disabled = is_provider_disabled(id, &disabled_list);
+                let contract = crate::providers::contract::lookup_provider_contract(id);
+                let contract_class = contract.map(|spec| match spec.class {
+                    crate::providers::contract::ProviderClass::OfficialCli => "official_cli",
+                    crate::providers::contract::ProviderClass::LocalHttp => "local_http",
+                    crate::providers::contract::ProviderClass::ExternalHttp => "external_http",
+                    crate::providers::contract::ProviderClass::ExternalBridge => "external_bridge",
+                });
                 json!({
                     "id": id,
                     "enabled": !is_disabled,
                     "disabled": is_disabled,
+                    "contractRegistered": contract.is_some(),
+                    "contractClass": contract_class,
                 })
             })
             .collect();
@@ -2353,6 +2396,22 @@ fn build_endpoint_probe_path(provider_kind: &str, url: &Url) -> String {
     }
 }
 
+fn escape_curl_probe_config_value(raw: &str) -> Result<String, &'static str> {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c if c.is_control() => return Err("control_char_forbidden"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    Ok(out)
+}
+
+#[cfg(any(test, feature = "test-support"))]
 pub async fn probe_http_endpoint_auth_state(
     provider_kind: &str,
     auth_mode: &str,
@@ -2383,6 +2442,11 @@ pub(crate) async fn probe_http_endpoint_account(
     if scheme != "http" && scheme != "https" {
         return AccountProbeSnapshot::error("http 또는 https 엔드포인트만 지원합니다".to_string());
     }
+    if !url.username().is_empty() || url.password().is_some() {
+        return AccountProbeSnapshot::error(
+            "엔드포인트 URL에 사용자 정보(userinfo)를 포함할 수 없습니다".to_string(),
+        );
+    }
     let Some(host) = url.host_str() else {
         return AccountProbeSnapshot::error("엔드포인트 호스트가 비어 있습니다".to_string());
     };
@@ -2394,6 +2458,14 @@ pub(crate) async fn probe_http_endpoint_account(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+
+    if let Some(ref key) = key_owned
+        && key.chars().any(char::is_control)
+    {
+        return AccountProbeSnapshot::error(
+            "API 키에 제어 문자나 개행을 포함할 수 없습니다".to_string(),
+        );
+    }
 
     if auth_mode == "api_key" && key_owned.is_none() {
         return AccountProbeSnapshot {
@@ -2426,10 +2498,40 @@ pub(crate) async fn probe_http_endpoint_account(
         probe_url.set_path(&target_path);
         probe_url.set_query(None);
         probe_url.set_fragment(None);
-        let url_str = probe_url.as_str().to_string();
+        let Ok(escaped_url) = escape_curl_probe_config_value(probe_url.as_str()) else {
+            return AccountProbeSnapshot::error("올바르지 않은 엔드포인트 URL입니다".to_string());
+        };
+        let mut curl_cfg = format!("url = {escaped_url}\n");
+        if let Some(ref key) = key_owned {
+            let header_val = format!("Authorization: Bearer {key}");
+            let Ok(escaped_header) = escape_curl_probe_config_value(&header_val) else {
+                return AccountProbeSnapshot::error(
+                    "API 키에 제어 문자나 개행을 포함할 수 없습니다".to_string(),
+                );
+            };
+            curl_cfg.push_str("header = ");
+            curl_cfg.push_str(&escaped_header);
+            curl_cfg.push('\n');
+        }
+        let curl_cfg = crate::vault::Zeroizing::new(curl_cfg);
         let probe_res = tokio::time::timeout(HTTP_PROBE_TIMEOUT, async {
             let mut cmd = tokio::process::Command::new("curl");
+            cmd.env_clear();
+            for env_key in [
+                "PATH",
+                "SYSTEMROOT",
+                "SSL_CERT_FILE",
+                "SSL_CERT_DIR",
+                "CURL_CA_BUNDLE",
+            ] {
+                if let Some(val) = std::env::var_os(env_key) {
+                    cmd.env(env_key, val);
+                }
+            }
+            crate::vault::scrub_child_command_env(&mut cmd);
+            cmd.env_remove(crate::config::TOKEN_ENV_VAR);
             cmd.args([
+                "-q",
                 "--silent",
                 "--show-error",
                 "--max-time",
@@ -2442,23 +2544,22 @@ pub(crate) async fn probe_http_endpoint_account(
                 "/dev/null",
                 "-w",
                 "%{http_code}",
+                "-K",
+                "-",
             ]);
-            if key_owned.is_some() {
-                cmd.args(["-K", "-"]);
-            }
-            cmd.arg(&url_str);
             cmd.stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
             let mut child = cmd
                 .spawn()
                 .map_err(|err| format!("HTTPS 프로브 실행 실패: {err}"))?;
-            if let Some(ref key) = key_owned
-                && let Some(mut stdin) = child.stdin.take()
-            {
+            if let Some(mut stdin) = child.stdin.take() {
                 use tokio::io::AsyncWriteExt;
-                let header_line = format!("header = \"Authorization: Bearer {key}\"\n");
-                let _ = stdin.write_all(header_line.as_bytes()).await;
+                stdin
+                    .write_all(curl_cfg.as_bytes())
+                    .await
+                    .map_err(|err| format!("HTTPS 프로브 설정 전달 실패: {err}"))?;
                 let _ = stdin.shutdown().await;
             }
             let out = child
@@ -2681,6 +2782,7 @@ fn build_account_quota_snapshot(
         return json!({
             "windows": [],
             "worstRemainingPercent": Value::Null,
+            "worstRemainingMetric": crate::providers::contract::normalize_usage_metric(None),
             "status": fallback_status.unwrap_or("unknown"),
             "resetsAt": Value::Null,
         });
@@ -2729,6 +2831,7 @@ fn build_account_quota_snapshot(
     json!({
         "windows": list,
         "worstRemainingPercent": worst_remaining,
+        "worstRemainingMetric": crate::providers::contract::normalize_usage_metric(worst_remaining),
         "status": status,
         "resetsAt": resets_at,
     })
