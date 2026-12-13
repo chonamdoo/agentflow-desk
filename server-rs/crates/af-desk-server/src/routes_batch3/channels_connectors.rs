@@ -478,6 +478,9 @@ async fn handle_channels(
             }
             let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &provider);
             let _conn_guard = conn_lock.lock().await;
+            if let Err(resp) = require_connector_gate_open(ctx).await {
+                return Some(resp);
+            }
             let vault = resolve_vault(ctx);
             let prov_del = provider.clone();
             let res = run_db(ctx.db, move |db| {
@@ -751,6 +754,9 @@ async fn handle_connectors(
             let owner_only = explicit_owner_only.or(allowlist_owner_only).unwrap_or(true);
             let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &cid);
             let _conn_guard = conn_lock.lock().await;
+            if let Err(resp) = require_connector_gate_open(ctx).await {
+                return Some(resp);
+            }
             let res = run_db(ctx.db, move |db| {
                 db.upsert_bot_channel_binding_atomic(&bid, &cid, &mode, owner_only, &allowlist)
             })
@@ -774,6 +780,9 @@ async fn handle_connectors(
             let cid = segs[2].to_string();
             let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &cid);
             let _conn_guard = conn_lock.lock().await;
+            if let Err(resp) = require_connector_gate_open(ctx).await {
+                return Some(resp);
+            }
             let res = run_db(ctx.db, move |db| {
                 db.delete_bot_channel_binding_atomic(&bid, &cid)
             })
@@ -815,6 +824,9 @@ async fn handle_connectors(
             }
             let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &cid);
             let _conn_guard = conn_lock.lock().await;
+            if let Err(resp) = require_connector_gate_open(ctx).await {
+                return Some(resp);
+            }
             let vault = resolve_vault(ctx);
             let cid_del = cid.clone();
             let res = run_db(ctx.db, move |db| db.delete_connector_atomic(&cid_del, None)).await;

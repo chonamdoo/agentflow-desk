@@ -662,6 +662,24 @@ impl DeskDb {
         let attempt_id = format!("dlv_{}", new_uuid());
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let estop_raw: Option<String> = tx
+                    .query_row(
+                        "SELECT value FROM desk_flags WHERE key = 'estop' LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if estop_raw
+                    .as_deref()
+                    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+                    .unwrap_or(false)
+                {
+                    return Err(DbError::Conflict {
+                        code: "estop_active",
+                        message: "Global E-Stop is active; connector mutations and deliveries are blocked"
+                            .to_string(),
+                    });
+                }
                 let row: Option<(ChannelActionTicketRecord, String)> = tx
                     .query_row(
                         "SELECT action_id, record_id, provider, channel_id, project, run, action_key, \
@@ -718,14 +736,22 @@ impl DeskDb {
                         |r| r.get(0),
                     )
                     .optional()?;
-                if let Some(bound) = bound_cid
-                    && bound != connector_id
-                {
-                    return Err(DbError::Conflict {
-                        code: "ticket_connector_mismatch",
-                        message: "Channel action ticket is bound to a different connector"
-                            .to_string(),
-                    });
+                match bound_cid {
+                    Some(bound) if bound != connector_id => {
+                        return Err(DbError::Conflict {
+                            code: "ticket_connector_mismatch",
+                            message: "Channel action ticket is bound to a different connector"
+                                .to_string(),
+                        });
+                    }
+                    None if !connector_id.eq_ignore_ascii_case(provider) => {
+                        return Err(DbError::Conflict {
+                            code: "ticket_connector_unbound",
+                            message: "Channel action ticket was issued without a bound connector and cannot deliver through a custom connector"
+                                .to_string(),
+                        });
+                    }
+                    _ => {}
                 }
 
                 let conn_row: Option<(String, String)> = tx
@@ -771,12 +797,12 @@ impl DeskDb {
                         },
                         "failed" => DbError::Conflict {
                             code: "ticket_delivery_failed",
-                            message: "Channel action ticket delivery previously failed; issue a new ticket to retry"
+                            message: "Channel action ticket delivery failed before external dispatch; issue a new ticket to retry"
                                 .to_string(),
                         },
                         _ => DbError::Conflict {
                             code: "ticket_delivery_indeterminate",
-                            message: "Channel action ticket delivery outcome is indeterminate; inspect delivery receipt before issuing a new ticket"
+                            message: "Channel action ticket delivery outcome is indeterminate; inspect delivery receipt before deciding next steps"
                                 .to_string(),
                         },
                     });
@@ -823,29 +849,38 @@ impl DeskDb {
         action_id: &str,
         connector_id: &str,
         delivery_attempt_id: &str,
-        succeeded: bool,
+        final_state: &str,
         external_message_id: Option<&str>,
         error_code: Option<&str>,
     ) -> Result<(), DbError> {
         let now_ms = now_millis();
         let flag_key = format!("{CHANNEL_TICKET_DELIVERY_PREFIX}{action_id}");
-        let state = if succeeded { "delivered" } else { "failed" };
-        let event_type = if succeeded {
-            "channel_ticket.delivered"
-        } else {
-            "channel_ticket.delivery_failed"
+        let (state, event_type) = match final_state {
+            "delivered" => ("delivered", "channel_ticket.delivered"),
+            "failed" => ("failed", "channel_ticket.delivery_failed"),
+            _ => ("indeterminate", "channel_ticket.delivery_indeterminate"),
         };
-        let receipt = json!({
-            "state": state,
-            "connectorId": connector_id,
-            "deliveryAttemptId": delivery_attempt_id,
-            "externalMessageId": external_message_id,
-            "errorCode": error_code,
-            "finalizedAt": now_ms,
-        })
-        .to_string();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let claimed_at: Option<i64> = tx
+                    .query_row(
+                        "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+                        [&flag_key],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|v| v.get("claimedAt").and_then(Value::as_i64));
+                let receipt = json!({
+                    "state": state,
+                    "connectorId": connector_id,
+                    "deliveryAttemptId": delivery_attempt_id,
+                    "claimedAt": claimed_at,
+                    "externalMessageId": external_message_id,
+                    "errorCode": error_code,
+                    "finalizedAt": now_ms,
+                })
+                .to_string();
                 tx.execute(
                     "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
@@ -873,28 +908,55 @@ impl DeskDb {
         provider: &str,
         connector_id: &str,
         envelope_digest: &str,
+        body_digest: &str,
         explicit_delivery_id: Option<&str>,
         body_event_id: Option<&str>,
         ttl_ms: i64,
     ) -> Result<bool, DbError> {
         let now_ms = now_millis();
         let expires_at = now_ms + ttl_ms.max(60_000);
-        let mut keys = Vec::with_capacity(3);
-        keys.push(format!(
-            "{WEBHOOK_DEDUP_PREFIX}{provider}:{connector_id}:env:{envelope_digest}"
-        ));
-        if let Some(deliv) = explicit_delivery_id {
+        let env_key =
+            format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{connector_id}:env:{envelope_digest}");
+        let body_key =
+            format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{connector_id}:body:{body_digest}");
+        let nohdr_body_key =
+            format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{connector_id}:nohdr:{body_digest}");
+        let id_key = explicit_delivery_id.map(|deliv| {
             let digest = sha256_lower_hex(deliv.as_bytes());
-            keys.push(format!(
-                "{WEBHOOK_DEDUP_PREFIX}{provider}:{connector_id}:id:{digest}"
-            ));
-        }
-        if let Some(body_id) = body_event_id {
+            format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{connector_id}:id:{digest}")
+        });
+        let body_id_key = body_event_id.map(|body_id| {
             let digest = sha256_lower_hex(body_id.as_bytes());
-            keys.push(format!(
-                "{WEBHOOK_DEDUP_PREFIX}{provider}:{connector_id}:body:{digest}"
-            ));
+            format!("{WEBHOOK_DEDUP_PREFIX}{provider}:{connector_id}:bodyid:{digest}")
+        });
+
+        let mut check_keys = Vec::with_capacity(4);
+        check_keys.push(env_key.clone());
+        if let Some(ref k) = id_key {
+            check_keys.push(k.clone());
+            check_keys.push(nohdr_body_key.clone());
+        } else {
+            check_keys.push(body_key.clone());
+            if let Some(ref k) = body_id_key {
+                check_keys.push(k.clone());
+            }
         }
+
+        let mut primary_keys = Vec::with_capacity(2);
+        primary_keys.push(env_key);
+        if let Some(ref k) = id_key {
+            primary_keys.push(k.clone());
+        }
+
+        let mut secondary_keys = Vec::with_capacity(3);
+        secondary_keys.push(body_key);
+        if id_key.is_none() {
+            secondary_keys.push(nohdr_body_key);
+        }
+        if let Some(k) = body_id_key {
+            secondary_keys.push(k);
+        }
+
         let reported_delivery_id = explicit_delivery_id.unwrap_or(envelope_digest);
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -903,7 +965,7 @@ impl DeskDb {
                      WHERE key >= ?1 AND key < ?2 AND CAST(value AS INTEGER) <= ?3",
                     params![WEBHOOK_DEDUP_PREFIX, WEBHOOK_DEDUP_UPPER, now_ms],
                 )?;
-                for key in &keys {
+                for key in &check_keys {
                     let existing: Option<String> = tx
                         .query_row(
                             "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
@@ -915,19 +977,20 @@ impl DeskDb {
                         return Ok(false);
                     }
                 }
-                let active_count: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM desk_flags WHERE key >= ?1 AND key < ?2",
+                let active_events: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM desk_flags \
+                     WHERE key >= ?1 AND key < ?2 AND key LIKE '%:env:%'",
                     params![WEBHOOK_DEDUP_PREFIX, WEBHOOK_DEDUP_UPPER],
                     |r| r.get(0),
                 )?;
-                if active_count + (keys.len() as i64) > MAX_WEBHOOK_DEDUP_ENTRIES {
+                if active_events >= MAX_WEBHOOK_DEDUP_ENTRIES {
                     return Err(DbError::Conflict {
                         code: "webhook_dedup_capacity_exceeded",
                         message: "Signed webhook deduplication window is at capacity".to_string(),
                     });
                 }
                 let exp_str = expires_at.to_string();
-                for key in &keys {
+                for key in &primary_keys {
                     let inserted = tx.execute(
                         "INSERT OR IGNORE INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)",
                         params![key, &exp_str, now_ms],
@@ -935,6 +998,13 @@ impl DeskDb {
                     if inserted != 1 {
                         return Ok(false);
                     }
+                }
+                for key in &secondary_keys {
+                    tx.execute(
+                        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                        params![key, &exp_str, now_ms],
+                    )?;
                 }
                 append_event_on_conn(
                     tx,
@@ -969,7 +1039,11 @@ impl DeskDb {
                 let Some(kind) = stored_kind else {
                     return Ok(false);
                 };
-                let resolved_provider = provider_hint.unwrap_or(kind.as_str());
+                let resolved_provider = if kind.trim().is_empty() {
+                    provider_hint.unwrap_or("")
+                } else {
+                    kind.as_str()
+                };
 
                 tx.execute(
                     "UPDATE action_tickets SET status = 'void' \

@@ -2015,6 +2015,42 @@ async fn c16_revocation_readonly_disconnect_and_offline_retry_zero_side_effects(
 
     db.with_conn(|conn| {
         conn.execute_batch(
+            "CREATE TRIGGER fail_void_on_downgrade BEFORE UPDATE ON outbound_send_approvals \
+             WHEN NEW.status = 'void' \
+             BEGIN SELECT RAISE(ABORT, 'injected_void_failure'); END;",
+        )?;
+        Ok(())
+    })
+    .expect("install downgrade fail trigger");
+    let (st_fail_down, _, _) = http_req(
+        srv.port(),
+        Method::PUT,
+        "/api/connectors/bots/bot-c16-slug-distinct/bindings/slack-c16",
+        Some(json!({ "mode": "read_only", "ownerOnlyChat": true })),
+    )
+    .await;
+    assert_eq!(st_fail_down, StatusCode::INTERNAL_SERVER_ERROR);
+    db.with_conn(|conn| {
+        conn.execute_batch("DROP TRIGGER fail_void_on_downgrade;")?;
+        Ok(())
+    })
+    .expect("drop downgrade fail trigger");
+
+    let rolled_back_mode: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT mode FROM bot_channel_bindings \
+                 WHERE bot_id = 'bot-c16-id-distinct' AND connector_id = 'slack-c16'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("read binding mode after rolled back downgrade");
+    assert_eq!(rolled_back_mode, "send_with_approval");
+
+    db.with_conn(|conn| {
+        conn.execute_batch(
             "CREATE TRIGGER fail_conn_del BEFORE DELETE ON external_connectors \
              WHEN OLD.id = 'slack-c16' \
              BEGIN SELECT RAISE(ABORT, 'injected_delete_failure'); END;",

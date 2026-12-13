@@ -309,6 +309,10 @@ fn revoking_pairing_revokes_pending_tickets_and_webhook_dedup_persists_across_re
             })
             .expect("ticket by pairing id");
 
+        let body_1 = br#"{"id":"evt-1"}"#;
+        let body_2 = br#"{"id":"evt-2"}"#;
+        let body_1_digest = sha256_lower_hex(body_1);
+        let body_2_digest = sha256_lower_hex(body_2);
         let env_1 = sha256_lower_hex(b"1700000001.{\"id\":\"evt-1\"}");
         let env_1_ts2 = sha256_lower_hex(b"1700000002.{\"id\":\"evt-1\"}");
         let env_2 = sha256_lower_hex(b"1700000003.{\"id\":\"evt-2\"}");
@@ -317,8 +321,9 @@ fn revoking_pairing_revokes_pending_tickets_and_webhook_dedup_persists_across_re
                 "slack",
                 "slack-conn-1",
                 &env_1,
+                &body_1_digest,
                 Some("deliv-persist-1"),
-                Some("evt-1"),
+                Some("id:str:evt-1"),
                 660_000,
             )
             .expect("first delivery")
@@ -328,8 +333,9 @@ fn revoking_pairing_revokes_pending_tickets_and_webhook_dedup_persists_across_re
                 "slack",
                 "slack-conn-1",
                 &env_1,
+                &body_1_digest,
                 None,
-                Some("evt-1"),
+                Some("id:str:evt-1"),
                 660_000,
             )
             .expect("same envelope without delivery-id header must dedup")
@@ -339,8 +345,9 @@ fn revoking_pairing_revokes_pending_tickets_and_webhook_dedup_persists_across_re
                 "slack",
                 "slack-conn-1",
                 &env_1_ts2,
+                &body_1_digest,
                 Some("deliv-persist-1"),
-                Some("evt-1"),
+                Some("id:str:evt-1"),
                 660_000,
             )
             .expect("same delivery-id with new timestamp must dedup")
@@ -350,12 +357,77 @@ fn revoking_pairing_revokes_pending_tickets_and_webhook_dedup_persists_across_re
                 "slack",
                 "slack-conn-1",
                 &env_2,
+                &body_2_digest,
                 None,
-                Some("evt-2"),
+                Some("id:str:evt-2"),
                 660_000,
             )
             .expect("distinct event must be accepted")
         );
+
+        let shared_open_body = br#"{"id":"ent-42","action":"opened"}"#;
+        let shared_close_body = br#"{"id":"ent-42","action":"closed"}"#;
+        let open_digest = sha256_lower_hex(shared_open_body);
+        let close_digest = sha256_lower_hex(shared_close_body);
+        let open_env = sha256_lower_hex(b"1700000010.{\"id\":\"ent-42\",\"action\":\"opened\"}");
+        let close_env = sha256_lower_hex(b"1700000011.{\"id\":\"ent-42\",\"action\":\"closed\"}");
+        assert!(
+            db.record_signed_webhook_delivery(
+                "slack",
+                "slack-conn-1",
+                &open_env,
+                &open_digest,
+                Some("deliv-shared-open"),
+                Some("id:str:ent-42"),
+                660_000,
+            )
+            .expect("first shared-id event with explicit delivery header")
+        );
+        assert!(
+            db.record_signed_webhook_delivery(
+                "slack",
+                "slack-conn-1",
+                &close_env,
+                &close_digest,
+                Some("deliv-shared-close"),
+                Some("id:str:ent-42"),
+                660_000,
+            )
+            .expect("second distinct shared-id event with different explicit delivery header must not be dropped")
+        );
+
+        let ns_cases = [
+            (br#"{"id":42}"#.as_slice(), "id:num:42", "1700000020"),
+            (br#"{"id":"42"}"#.as_slice(), "id:str:42", "1700000021"),
+            (
+                br#"{"event_id":"42"}"#.as_slice(),
+                "event_id:str:42",
+                "1700000022",
+            ),
+            (
+                br#"{"update_id":42}"#.as_slice(),
+                "update_id:num:42",
+                "1700000023",
+            ),
+        ];
+        for (payload, body_id, ts) in ns_cases {
+            let env =
+                sha256_lower_hex(format!("{ts}.{}", String::from_utf8_lossy(payload)).as_bytes());
+            let bdig = sha256_lower_hex(payload);
+            assert!(
+                db.record_signed_webhook_delivery(
+                    "slack",
+                    "slack-conn-1",
+                    &env,
+                    &bdig,
+                    None,
+                    Some(body_id),
+                    660_000,
+                )
+                .expect("typed/namespaced body id must not collide"),
+                "collision for {body_id}"
+            );
+        }
 
         assert!(db.revoke_channel_pairing(&confirmed.id).expect("revoke"));
         db.close().expect("close");
@@ -363,14 +435,16 @@ fn revoking_pairing_revokes_pending_tickets_and_webhook_dedup_persists_across_re
     };
 
     let db = DeskDb::open(&db_path, Some(&mig_dir)).expect("reopen db");
+    let body_1_reopen = sha256_lower_hex(br#"{"id":"evt-1"}"#);
     let env_1_reopen = sha256_lower_hex(b"1700000001.{\"id\":\"evt-1\"}");
     assert!(
         !db.record_signed_webhook_delivery(
             "slack",
             "slack-conn-1",
             &env_1_reopen,
+            &body_1_reopen,
             Some("deliv-persist-1"),
-            Some("evt-1"),
+            Some("id:str:evt-1"),
             660_000,
         )
         .expect("duplicate persists across reopen")
@@ -380,8 +454,9 @@ fn revoking_pairing_revokes_pending_tickets_and_webhook_dedup_persists_across_re
             "slack",
             "slack-conn-1",
             &env_1_reopen,
+            &body_1_reopen,
             None,
-            Some("evt-1"),
+            Some("id:str:evt-1"),
             660_000,
         )
         .expect("headerless duplicate persists across reopen")
