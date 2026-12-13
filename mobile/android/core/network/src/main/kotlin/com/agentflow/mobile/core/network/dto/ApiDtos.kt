@@ -446,6 +446,18 @@ data class ProviderAccountsResponseDto(
 )
 
 @Serializable
+data class CapabilityEntryDto(
+    val state: String = "",
+    val reason: String? = null,
+)
+
+@Serializable
+data class CapabilitiesSnapshotDto(
+    val schema: Int = 0,
+    val items: Map<String, CapabilityEntryDto> = emptyMap(),
+)
+
+@Serializable
 data class SnapshotResponseDto(
     val seq: Long = 0L,
     val serverVersion: String = "",
@@ -457,6 +469,7 @@ data class SnapshotResponseDto(
     val roleSessions: RoleSessionsDto? = null,
     val af: AfStateDto? = null,
     val hostMode: String? = null,
+    val capabilities: CapabilitiesSnapshotDto? = null,
 )
 
 @Serializable

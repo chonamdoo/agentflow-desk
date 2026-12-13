@@ -1,6 +1,8 @@
 package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.BrokenCliExecutable
+import com.agentflow.mobile.core.model.CapabilityAvailability
+import com.agentflow.mobile.core.model.CapabilityDecision
 import com.agentflow.mobile.core.model.CliInstallState
 import com.agentflow.mobile.core.model.CliProviderId
 import com.agentflow.mobile.core.model.CliUpdateOutcome
@@ -22,6 +24,7 @@ import com.agentflow.mobile.core.model.UpdateRemoteBlockReason
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.ApiErrorDetailDto
 import com.agentflow.mobile.core.network.dto.BrokenExecutableDto
+import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
 import com.agentflow.mobile.core.network.dto.ProviderCliUpdateRecordDto
 import com.agentflow.mobile.core.network.dto.ProviderCliUpdateStatusDto
 import com.agentflow.mobile.core.network.dto.ServerUpdateInstallRequestDto
@@ -35,23 +38,49 @@ import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.cancellation.CancellationException
-import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.serialization.SerializationException
 import retrofit2.Response
 
 internal object UpdatesMapper {
+    const val CAPABILITY_APP_SELF_UPDATE = "app.self_update"
+    const val CAPABILITY_PROVIDERS_CLI_UPDATE = "providers.cli_update"
+
+    fun parseCapability(
+        capabilities: CapabilitiesSnapshotDto?,
+        capabilityId: String,
+    ): CapabilityDecision {
+        if (capabilities == null || capabilities.schema != 1) {
+            return CapabilityDecision(CapabilityAvailability.UNKNOWN)
+        }
+        val entry = capabilities.items[capabilityId]
+            ?: return CapabilityDecision(CapabilityAvailability.UNAVAILABLE, "absent")
+        return when (entry.state.trim().lowercase()) {
+            "available" -> CapabilityDecision(CapabilityAvailability.AVAILABLE)
+            "unavailable" -> CapabilityDecision(
+                availability = CapabilityAvailability.UNAVAILABLE,
+                reason = entry.reason?.trim()?.takeIf { it.isNotEmpty() },
+            )
+            else -> CapabilityDecision(CapabilityAvailability.UNKNOWN)
+        }
+    }
+
     fun mapServerUpdateStatus(
         dto: ServerUpdateStatusDto,
         scope: String?,
-        blockedReason: UpdateRemoteBlockReason? = null,
+        appSelfUpdateCapability: CapabilityDecision = CapabilityDecision(),
+        hostMode: String? = null,
+        estopActive: Boolean? = null,
+        runtimeBlockedReason: UpdateRemoteBlockReason? = null,
     ): ServerDeskUpdateStatus {
         val effectiveCurrent = dto.current.trim().ifEmpty { dto.currentVersion?.trim().orEmpty() }
-        val effectiveBlocked = blockedReason ?: if (UpdateAccessPolicy.isReadOnlyScope(scope)) {
-            UpdateRemoteBlockReason.READ_ONLY_SCOPE
-        } else {
-            null
-        }
+        val resolvedBlock = UpdateAccessPolicy.resolveServerRemoteInstallBlock(
+            scope = scope,
+            capability = appSelfUpdateCapability,
+            hostMode = hostMode,
+            estopActive = estopActive,
+            runtimeBlock = runtimeBlockedReason,
+        )
         return ServerDeskUpdateStatus(
             currentVersion = effectiveCurrent,
             latestVersion = dto.latest?.trim()?.takeIf { it.isNotEmpty() },
@@ -78,7 +107,7 @@ internal object UpdatesMapper {
             rollbackTo = dto.rollbackTo?.trim()?.takeIf { it.isNotEmpty() },
             canRollback = dto.canRollback,
             warning = dto.warning?.trim()?.takeIf { it.isNotEmpty() },
-            remoteInstallBlockedReason = effectiveBlocked,
+            remoteInstallBlockedReason = resolvedBlock,
         )
     }
 
@@ -118,31 +147,46 @@ internal object UpdatesMapper {
 
     fun mapProviderCliTool(
         provider: CliProviderId,
+        scope: String?,
+        cliUpdateCapability: CapabilityDecision,
         setupCheck: SetupCheckDto?,
         updateDto: ProviderCliUpdateStatusDto?,
-        remoteUpdateAccess: RemoteUpdateAccess,
-        remoteBlockMessage: String?,
+        probeAccess: RemoteUpdateAccess,
+        probeMessage: String?,
     ): ProviderCliToolStatus {
         val broken = mapBrokenExecutables(setupCheck?.broken.orEmpty()).toImmutableList()
         val lastUpdate = mapLastUpdate(updateDto?.lastUpdate)
-        val installed = setupCheck?.installed ?: updateDto?.installed ?: false
+        val installed = when {
+            setupCheck != null -> setupCheck.installed
+            updateDto != null -> updateDto.installed
+            else -> false
+        }
         val installState = when {
             setupCheck != null -> mapInstallState(setupCheck)
             updateDto == null -> CliInstallState.UNKNOWN
             updateDto.installed -> CliInstallState.READY
             else -> CliInstallState.MISSING
         }
-        val resolvedCurrentVersion = updateDto?.currentVersion?.trim()?.takeIf { it.isNotEmpty() }
-            ?: setupCheck?.version?.trim()?.takeIf { it.isNotEmpty() }
-            ?: lastUpdate?.beforeVersion?.takeIf { it.isNotEmpty() }
+        val runnable = installed && installState != CliInstallState.BROKEN && installState != CliInstallState.MISSING
+        val resolvedCurrentVersion = if (runnable) {
+            updateDto?.currentVersion?.trim()?.takeIf { it.isNotEmpty() }
+                ?: setupCheck?.version?.trim()?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        val (resolvedAccess, policyMsg) = UpdateAccessPolicy.resolveProviderCliRemoteAccess(
+            scope = scope,
+            capability = cliUpdateCapability,
+            probeAccess = probeAccess,
+        )
         return ProviderCliToolStatus(
             provider = provider,
             label = setupCheck?.label?.trim()?.takeIf { it.isNotEmpty() } ?: provider.displayName,
             installState = installState,
             installed = installed,
             currentVersion = resolvedCurrentVersion,
-            executablePath = setupCheck?.executablePath?.trim()?.takeIf { it.isNotEmpty() },
-            loggedIn = setupCheck?.loggedIn,
+            executablePath = if (runnable) setupCheck?.executablePath?.trim()?.takeIf { it.isNotEmpty() } else null,
+            loggedIn = if (runnable) setupCheck?.loggedIn else null,
             setupMessage = setupCheck?.message?.trim().orEmpty(),
             setupDetail = setupCheck?.detail?.trim()?.takeIf { it.isNotEmpty() },
             brokenExecutables = broken,
@@ -152,8 +196,8 @@ internal object UpdatesMapper {
             lastUpdate = lastUpdate,
             afReinstallNeeded = updateDto?.afReinstallNeeded ?: false,
             afReinstallRoots = updateDto?.afReinstallRoots?.toImmutableList(),
-            remoteUpdateAccess = remoteUpdateAccess,
-            remoteBlockMessage = remoteBlockMessage,
+            remoteUpdateAccess = resolvedAccess,
+            remoteBlockMessage = policyMsg ?: probeMessage,
         )
     }
 
@@ -163,7 +207,7 @@ internal object UpdatesMapper {
             label = check.label.trim().ifEmpty { check.id.trim() },
             installState = mapInstallState(check),
             installed = check.installed,
-            version = check.version?.trim()?.takeIf { it.isNotEmpty() },
+            version = if (check.installed) check.version?.trim()?.takeIf { it.isNotEmpty() } else null,
             message = check.message.trim(),
             brokenExecutables = mapBrokenExecutables(check.broken).toImmutableList(),
         )
@@ -176,6 +220,7 @@ internal object UpdatesMapper {
         val code = detail?.code?.trim()?.lowercase()
         val serverMessage = detail?.message?.trim()?.takeIf { it.isNotEmpty() }
         val capability = detail?.capability?.trim()?.takeIf { it.isNotEmpty() }
+        val reason = detail?.reason?.trim()?.takeIf { it.isNotEmpty() }
         val deferReason = detail?.deferReason?.trim()?.takeIf { it.isNotEmpty() }
 
         return when {
@@ -185,22 +230,23 @@ internal object UpdatesMapper {
                 httpStatus = httpStatus,
                 message = "전체 정지가 켜져 있어 업데이트를 시작할 수 없습니다.",
             )
+            code == "capability_unavailable" -> UpdateActionException(
+                kind = UpdateActionFailureKind.CAPABILITY_UNAVAILABLE,
+                code = code,
+                httpStatus = httpStatus,
+                capability = capability,
+                reason = reason,
+                message = if (capability != null) {
+                    "서버에서 원격 업데이트 기능($capability)이 비활성화되어 있습니다 (HTTP $httpStatus)."
+                } else {
+                    UpdateRemoteBlockReason.CAPABILITY_DISABLED.detailKo
+                },
+            )
             httpStatus == 403 || code == "forbidden" -> UpdateActionException(
                 kind = UpdateActionFailureKind.FORBIDDEN_MOBILE_SCOPE,
                 code = code ?: "forbidden",
                 httpStatus = httpStatus,
                 message = UpdateRemoteBlockReason.MOBILE_SESSION_FORBIDDEN.detailKo,
-            )
-            httpStatus == 503 || code == "capability_unavailable" -> UpdateActionException(
-                kind = UpdateActionFailureKind.CAPABILITY_UNAVAILABLE,
-                code = code ?: "capability_unavailable",
-                httpStatus = httpStatus,
-                capability = capability,
-                message = if (capability != null) {
-                    "서버에서 원격 업데이트 기능($capability)이 비활성화되어 있습니다 (HTTP 503)."
-                } else {
-                    UpdateRemoteBlockReason.CAPABILITY_DISABLED.detailKo
-                },
             )
             code == "host_boot_hold" -> UpdateActionException(
                 kind = UpdateActionFailureKind.HOST_BOOT_HOLD,
@@ -260,14 +306,82 @@ class UpdatesRepositoryImpl @Inject constructor(
         val refreshParam = if (refresh) 1 else null
         val scope = host.scope
 
+        var appSelfUpdateCap = CapabilityDecision()
+        var providersCliUpdateCap = CapabilityDecision()
+        var capabilitiesError: String? = null
+        var hostMode: String? = null
+        var estopActive: Boolean? = null
+        var snapshotSucceeded = false
+        var sawIoError = false
+
+        try {
+            val snapRes = api.getSnapshot()
+            if (snapRes.code() == 401) throw UnauthorizedSessionException()
+            val body = snapRes.body()
+            if (snapRes.isSuccessful && body != null) {
+                snapshotSucceeded = true
+                hostMode = body.hostMode?.trim()?.takeIf { it.isNotEmpty() }
+                appSelfUpdateCap = UpdatesMapper.parseCapability(
+                    body.capabilities,
+                    UpdatesMapper.CAPABILITY_APP_SELF_UPDATE,
+                )
+                providersCliUpdateCap = UpdatesMapper.parseCapability(
+                    body.capabilities,
+                    UpdatesMapper.CAPABILITY_PROVIDERS_CLI_UPDATE,
+                )
+            } else {
+                val err = parseApiError(snapRes.errorBody()?.string())
+                if (err?.code.equals("unauthorized", ignoreCase = true)) {
+                    throw UnauthorizedSessionException()
+                }
+                capabilitiesError = UpdatesMapper.translateHttpError(
+                    httpStatus = snapRes.code(),
+                    detail = err,
+                    fallbackMessage = "서버 기능 표지를 불러오지 못했습니다",
+                ).message
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (unauth: UnauthorizedSessionException) {
+            throw unauth
+        } catch (_: IOException) {
+            sawIoError = true
+            capabilitiesError = "호스트에 연결하지 못해 기능 표지를 확인하지 못했습니다."
+        } catch (_: SerializationException) {
+            capabilitiesError = "서버 기능 표지 응답 형식이 올바르지 않습니다."
+        }
+
+        try {
+            val botsStatusRes = api.getBotsStatus()
+            if (botsStatusRes.code() == 401) throw UnauthorizedSessionException()
+            if (botsStatusRes.isSuccessful) {
+                estopActive = botsStatusRes.body()?.estop
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (unauth: UnauthorizedSessionException) {
+            throw unauth
+        } catch (_: IOException) {
+            sawIoError = true
+        } catch (_: SerializationException) {
+        }
+
         var serverUpdate: ServerDeskUpdateStatus? = null
         var serverUpdateError: String? = null
+        var updatesSucceeded = false
         try {
             val updatesResponse = api.getServerUpdates(refresh = refreshParam)
             if (updatesResponse.code() == 401) throw UnauthorizedSessionException()
             val body = updatesResponse.body()
             if (updatesResponse.isSuccessful && body != null) {
-                serverUpdate = UpdatesMapper.mapServerUpdateStatus(body, scope)
+                updatesSucceeded = true
+                serverUpdate = UpdatesMapper.mapServerUpdateStatus(
+                    dto = body,
+                    scope = scope,
+                    appSelfUpdateCapability = appSelfUpdateCap,
+                    hostMode = hostMode,
+                    estopActive = estopActive,
+                )
             } else {
                 val err = parseApiError(updatesResponse.errorBody()?.string())
                 if (err?.code.equals("unauthorized", ignoreCase = true)) {
@@ -284,6 +398,7 @@ class UpdatesRepositoryImpl @Inject constructor(
         } catch (unauth: UnauthorizedSessionException) {
             throw unauth
         } catch (_: IOException) {
+            sawIoError = true
             serverUpdateError = "호스트에 연결하지 못했습니다. 네트워크 상태를 확인한 뒤 다시 시도해 주세요."
         } catch (_: SerializationException) {
             serverUpdateError = "서버 업데이트 응답 형식이 올바르지 않습니다."
@@ -292,6 +407,7 @@ class UpdatesRepositoryImpl @Inject constructor(
         var setupCheckedAt: String? = null
         var setupReady: Boolean? = null
         var setupError: String? = null
+        var setupSucceeded = false
         val setupByProvider = mutableMapOf<CliProviderId, SetupCheckDto>()
         val systemTools = mutableListOf<SystemCliToolStatus>()
         val setupWarnings = mutableListOf<String>()
@@ -301,6 +417,7 @@ class UpdatesRepositoryImpl @Inject constructor(
             if (setupResponse.code() == 401) throw UnauthorizedSessionException()
             val body = setupResponse.body()
             if (setupResponse.isSuccessful && body != null) {
+                setupSucceeded = true
                 setupCheckedAt = body.checkedAt.trim().takeIf { it.isNotEmpty() }
                 setupReady = body.ready
                 body.checks.forEach { check ->
@@ -331,15 +448,28 @@ class UpdatesRepositoryImpl @Inject constructor(
         } catch (unauth: UnauthorizedSessionException) {
             throw unauth
         } catch (_: IOException) {
+            sawIoError = true
             setupError = "CLI 설치 진단 응답을 받지 못했습니다. 연결 상태를 확인하세요."
         } catch (_: SerializationException) {
             setupError = "CLI 설치 진단 응답 형식이 올바르지 않습니다."
+        }
+
+        if (!updatesSucceeded && !setupSucceeded && !snapshotSucceeded) {
+            throw UpdateActionException(
+                kind = if (sawIoError) UpdateActionFailureKind.OFFLINE else UpdateActionFailureKind.SERVER_ERROR,
+                code = if (sawIoError) "network_error" else "load_failed",
+                message = serverUpdateError
+                    ?: setupError
+                    ?: capabilitiesError
+                    ?: "호스트에 연결하지 못했습니다. 네트워크 상태를 확인한 뒤 다시 시도해 주세요.",
+            )
         }
 
         val providerTools = CliProviderId.entries.map { provider ->
             fetchProviderToolStatus(
                 provider = provider,
                 scope = scope,
+                cliUpdateCapability = providersCliUpdateCap,
                 setupCheck = setupByProvider[provider],
             )
         }.toImmutableList()
@@ -347,12 +477,19 @@ class UpdatesRepositoryImpl @Inject constructor(
         HostUpdatesOverview(
             serverUpdate = serverUpdate,
             serverUpdateError = serverUpdateError,
+            serverUpdateCached = false,
             setupCheckedAt = setupCheckedAt,
             setupReady = setupReady,
             providerCliTools = providerTools,
             systemCliTools = systemTools.toImmutableList(),
             setupWarnings = setupWarnings.toImmutableList(),
             setupError = setupError,
+            setupCached = false,
+            appSelfUpdateCapability = appSelfUpdateCap,
+            providersCliUpdateCapability = providersCliUpdateCap,
+            capabilitiesError = capabilitiesError,
+            hostMode = hostMode,
+            estopActive = estopActive,
         )
     }
 
@@ -365,21 +502,33 @@ class UpdatesRepositoryImpl @Inject constructor(
             ServerUpdateInstallRequestDto(version = version, restart = restart),
         )
         val body = requireSuccessBody(response, "서버 원격 설치를 실행하지 못했습니다")
-        UpdatesMapper.mapServerUpdateStatus(body, host.scope)
+        UpdatesMapper.mapServerUpdateStatus(
+            dto = body,
+            scope = host.scope,
+            appSelfUpdateCapability = CapabilityDecision(CapabilityAvailability.AVAILABLE),
+        )
     }
 
     override suspend fun restartServerUpdate(): Result<ServerDeskUpdateStatus> = executeGuarded { host ->
         guardWritableScope(host.scope)
         val response = api.restartServerUpdate()
         val body = requireSuccessBody(response, "서버 원격 재시작을 실행하지 못했습니다")
-        UpdatesMapper.mapServerUpdateStatus(body, host.scope)
+        UpdatesMapper.mapServerUpdateStatus(
+            dto = body,
+            scope = host.scope,
+            appSelfUpdateCapability = CapabilityDecision(CapabilityAvailability.AVAILABLE),
+        )
     }
 
     override suspend fun rollbackServerUpdate(): Result<ServerDeskUpdateStatus> = executeGuarded { host ->
         guardWritableScope(host.scope)
         val response = api.rollbackServerUpdate()
         val body = requireSuccessBody(response, "서버 이전 버전 복원을 실행하지 못했습니다")
-        UpdatesMapper.mapServerUpdateStatus(body, host.scope)
+        UpdatesMapper.mapServerUpdateStatus(
+            dto = body,
+            scope = host.scope,
+            appSelfUpdateCapability = CapabilityDecision(CapabilityAvailability.AVAILABLE),
+        )
     }
 
     override suspend fun triggerProviderCliUpdate(
@@ -390,16 +539,19 @@ class UpdatesRepositoryImpl @Inject constructor(
         val body = requireSuccessBody(response, "${provider.displayName} 원격 업데이트를 시작하지 못했습니다")
         UpdatesMapper.mapProviderCliTool(
             provider = provider,
+            scope = host.scope,
+            cliUpdateCapability = CapabilityDecision(CapabilityAvailability.AVAILABLE),
             setupCheck = null,
             updateDto = body,
-            remoteUpdateAccess = RemoteUpdateAccess.AVAILABLE,
-            remoteBlockMessage = null,
+            probeAccess = RemoteUpdateAccess.AVAILABLE,
+            probeMessage = null,
         )
     }
 
     private suspend fun fetchProviderToolStatus(
         provider: CliProviderId,
         scope: String?,
+        cliUpdateCapability: CapabilityDecision,
         setupCheck: SetupCheckDto?,
     ): ProviderCliToolStatus {
         return try {
@@ -407,21 +559,25 @@ class UpdatesRepositoryImpl @Inject constructor(
             if (response.code() == 401) throw UnauthorizedSessionException()
             val body = response.body()
             if (response.isSuccessful && body != null) {
-                val readOnly = UpdateAccessPolicy.isReadOnlyScope(scope)
                 UpdatesMapper.mapProviderCliTool(
                     provider = provider,
+                    scope = scope,
+                    cliUpdateCapability = cliUpdateCapability,
                     setupCheck = setupCheck,
                     updateDto = body,
-                    remoteUpdateAccess = if (readOnly) RemoteUpdateAccess.READ_ONLY_BLOCKED else RemoteUpdateAccess.AVAILABLE,
-                    remoteBlockMessage = if (readOnly) UpdateRemoteBlockReason.READ_ONLY_SCOPE.detailKo else null,
+                    probeAccess = RemoteUpdateAccess.AVAILABLE,
+                    probeMessage = null,
                 )
             } else {
                 val detail = parseApiError(response.errorBody()?.string())
                 if (detail?.code.equals("unauthorized", ignoreCase = true)) {
                     throw UnauthorizedSessionException()
                 }
-                val (access, blockMsg) = when {
-                    response.code() == 403 -> {
+                val (probeAccess, probeMsg) = when {
+                    detail?.code.equals("capability_unavailable", ignoreCase = true) -> {
+                        RemoteUpdateAccess.CAPABILITY_UNAVAILABLE to UpdateRemoteBlockReason.CAPABILITY_DISABLED.detailKo
+                    }
+                    response.code() == 403 || detail?.code.equals("forbidden", ignoreCase = true) -> {
                         val readOnly = UpdateAccessPolicy.isReadOnlyScope(scope)
                         val kind = if (readOnly) RemoteUpdateAccess.READ_ONLY_BLOCKED else RemoteUpdateAccess.DESKTOP_ONLY_BLOCKED
                         val msg = if (readOnly) {
@@ -430,9 +586,6 @@ class UpdatesRepositoryImpl @Inject constructor(
                             UpdateRemoteBlockReason.MOBILE_SESSION_FORBIDDEN.detailKo
                         }
                         kind to msg
-                    }
-                    response.code() == 503 || detail?.code.equals("capability_unavailable", ignoreCase = true) -> {
-                        RemoteUpdateAccess.CAPABILITY_UNAVAILABLE to UpdateRemoteBlockReason.CAPABILITY_DISABLED.detailKo
                     }
                     else -> {
                         val translated = UpdatesMapper.translateHttpError(
@@ -445,10 +598,12 @@ class UpdatesRepositoryImpl @Inject constructor(
                 }
                 UpdatesMapper.mapProviderCliTool(
                     provider = provider,
+                    scope = scope,
+                    cliUpdateCapability = cliUpdateCapability,
                     setupCheck = setupCheck,
                     updateDto = null,
-                    remoteUpdateAccess = access,
-                    remoteBlockMessage = blockMsg,
+                    probeAccess = probeAccess,
+                    probeMessage = probeMsg,
                 )
             }
         } catch (ce: CancellationException) {
@@ -458,18 +613,22 @@ class UpdatesRepositoryImpl @Inject constructor(
         } catch (_: IOException) {
             UpdatesMapper.mapProviderCliTool(
                 provider = provider,
+                scope = scope,
+                cliUpdateCapability = cliUpdateCapability,
                 setupCheck = setupCheck,
                 updateDto = null,
-                remoteUpdateAccess = RemoteUpdateAccess.OFFLINE_OR_ERROR,
-                remoteBlockMessage = "CLI 업데이트 상태 연결에 실패했습니다.",
+                probeAccess = RemoteUpdateAccess.OFFLINE_OR_ERROR,
+                probeMessage = "CLI 업데이트 상태 연결에 실패했습니다.",
             )
         } catch (_: SerializationException) {
             UpdatesMapper.mapProviderCliTool(
                 provider = provider,
+                scope = scope,
+                cliUpdateCapability = cliUpdateCapability,
                 setupCheck = setupCheck,
                 updateDto = null,
-                remoteUpdateAccess = RemoteUpdateAccess.OFFLINE_OR_ERROR,
-                remoteBlockMessage = "CLI 업데이트 상태 응답 형식이 올바르지 않습니다.",
+                probeAccess = RemoteUpdateAccess.OFFLINE_OR_ERROR,
+                probeMessage = "CLI 업데이트 상태 응답 형식이 올바르지 않습니다.",
             )
         }
     }

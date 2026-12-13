@@ -388,7 +388,10 @@ fun SettingsScreen(
                 )
                 KeyValueRow(
                     "원격 서버 CLI",
-                    UpdateAccessPolicy.cliDiagnosticsSummary(updatesState.overview.providerCliTools),
+                    UpdateAccessPolicy.cliDiagnosticsSummary(
+                        tools = updatesState.overview.providerCliTools,
+                        setupError = updatesState.overview.setupError,
+                    ),
                 )
                 Text(
                     "계정도 원격 수집도 없습니다. MIT 라이선스.",
@@ -421,7 +424,10 @@ fun SettingsScreen(
                     add(
                         AuthorityEntry(
                             "원격 CLI",
-                            UpdateAccessPolicy.cliDiagnosticsSummary(updatesState.overview.providerCliTools),
+                            UpdateAccessPolicy.cliDiagnosticsSummary(
+                                tools = updatesState.overview.providerCliTools,
+                                setupError = updatesState.overview.setupError,
+                            ),
                         ),
                     )
                     add(

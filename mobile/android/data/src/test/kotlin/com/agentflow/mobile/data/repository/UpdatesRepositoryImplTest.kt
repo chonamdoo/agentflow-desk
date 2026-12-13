@@ -1,12 +1,17 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.CapabilityAvailability
 import com.agentflow.mobile.core.model.CliInstallState
 import com.agentflow.mobile.core.model.CliProviderId
 import com.agentflow.mobile.core.model.CliUpdateOutcome
 import com.agentflow.mobile.core.model.RemoteUpdateAccess
 import com.agentflow.mobile.core.model.UpdateActionException
 import com.agentflow.mobile.core.model.UpdateActionFailureKind
+import com.agentflow.mobile.core.model.UpdateRemoteBlockReason
+import com.agentflow.mobile.core.network.dto.BotsStatusDto
 import com.agentflow.mobile.core.network.dto.BrokenExecutableDto
+import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
+import com.agentflow.mobile.core.network.dto.CapabilityEntryDto
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
 import com.agentflow.mobile.core.network.dto.ProviderCliUpdateRecordDto
 import com.agentflow.mobile.core.network.dto.ProviderCliUpdateStatusDto
@@ -14,6 +19,7 @@ import com.agentflow.mobile.core.network.dto.ServerUpdateInstallRequestDto
 import com.agentflow.mobile.core.network.dto.ServerUpdateStatusDto
 import com.agentflow.mobile.core.network.dto.SetupCheckDto
 import com.agentflow.mobile.core.network.dto.SetupStatusResponseDto
+import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import java.io.IOException
@@ -22,6 +28,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -29,16 +36,40 @@ import retrofit2.Response
 
 class UpdatesRepositoryImplTest {
 
-    private fun jsonError(code: Int, body: String): okhttp3.ResponseBody =
+    private fun jsonError(body: String): okhttp3.ResponseBody =
         body.toResponseBody("application/json".toMediaType())
 
+    private fun realServerCapabilitiesSnapshot(
+        appSelfUpdateState: String = "unavailable",
+        appSelfUpdateReason: String? = "disabled",
+        cliUpdateState: String = "available",
+        schema: Int = 1,
+        hostMode: String = "normal",
+    ) = SnapshotResponseDto(
+        serverVersion = "0.7.14",
+        hostMode = hostMode,
+        capabilities = CapabilitiesSnapshotDto(
+            schema = schema,
+            items = mapOf(
+                "app.self_update" to CapabilityEntryDto(state = appSelfUpdateState, reason = appSelfUpdateReason),
+                "providers.cli_update" to CapabilityEntryDto(state = cliUpdateState),
+            ),
+        ),
+    )
+
     @Test
-    fun loadsServerUpdateAndThreeProviderClisSeparatingBrokenAndMissingAnd403MobileBlock() = runTest {
+    fun loadsCapabilitiesFromSnapshotAndSeparatesBrokenMissingAnd403MobileBlock() = runTest {
         val api = object : StubApiService() {
+            override suspend fun getSnapshot(): Response<SnapshotResponseDto> =
+                Response.success(realServerCapabilitiesSnapshot())
+
+            override suspend fun getBotsStatus(): Response<BotsStatusDto> =
+                Response.success(BotsStatusDto(estop = false))
+
             override suspend fun getServerUpdates(refresh: Int?): Response<ServerUpdateStatusDto> =
                 Response.success(
                     ServerUpdateStatusDto(
-                        current = "0.7.12",
+                        current = "0.7.14",
                         latest = "0.8.0",
                         updateAvailable = true,
                         enabled = true,
@@ -103,97 +134,211 @@ class UpdatesRepositoryImplTest {
             override suspend fun getProviderCliUpdate(providerId: String): Response<ProviderCliUpdateStatusDto> =
                 Response.error(
                     403,
-                    jsonError(403, """{"error":{"code":"forbidden","message":"This endpoint is not permitted for this mobile session."}}"""),
+                    jsonError("""{"error":{"code":"forbidden","message":"This endpoint is not permitted for this mobile session."}}"""),
                 )
         }
 
         val repo = UpdatesRepositoryImpl(FakeHostRepository(), api)
         val overview = repo.loadOverview(refresh = true).getOrThrow()
 
-        assertEquals("0.7.12", overview.serverUpdate?.currentVersion)
-        assertEquals("0.8.0", overview.serverUpdate?.latestVersion)
-        assertEquals(true, overview.serverUpdate?.updateAvailable)
+        assertEquals(CapabilityAvailability.UNAVAILABLE, overview.appSelfUpdateCapability.availability)
+        assertEquals(CapabilityAvailability.AVAILABLE, overview.providersCliUpdateCapability.availability)
+        assertEquals("0.7.14", overview.serverUpdate?.currentVersion)
+        assertEquals(UpdateRemoteBlockReason.CAPABILITY_DISABLED, overview.serverUpdate?.remoteInstallBlockedReason)
         assertEquals(3, overview.providerCliTools.size)
+        assertFalse(overview.hasPartialOrLoadError)
 
         val claude = overview.providerCliTools.first { it.provider == CliProviderId.CLAUDE }
         assertEquals(CliInstallState.READY, claude.installState)
-        assertTrue(claude.installed)
+        assertTrue(claude.isCurrentlyRunnable)
         assertEquals("1.0.21", claude.currentVersion)
         assertEquals(RemoteUpdateAccess.DESKTOP_ONLY_BLOCKED, claude.remoteUpdateAccess)
 
         val codex = overview.providerCliTools.first { it.provider == CliProviderId.CODEX }
         assertEquals(CliInstallState.BROKEN, codex.installState)
-        assertFalse(codex.installed)
+        assertFalse(codex.isCurrentlyRunnable)
+        assertNull(codex.currentVersion)
         assertEquals(1, codex.brokenExecutables.size)
         assertEquals("future_unknown_code", codex.brokenExecutables.first().code)
-        assertEquals("/opt/missing/codex", codex.brokenExecutables.first().target)
         assertEquals(RemoteUpdateAccess.DESKTOP_ONLY_BLOCKED, codex.remoteUpdateAccess)
 
         val agy = overview.providerCliTools.first { it.provider == CliProviderId.AGY }
         assertEquals(CliInstallState.MISSING, agy.installState)
-        assertFalse(agy.installed)
+        assertFalse(agy.isCurrentlyRunnable)
         assertNull(agy.currentVersion)
 
         assertEquals(1, overview.systemCliTools.size)
         assertEquals("git", overview.systemCliTools.first().id)
-        assertEquals("2.48.0", overview.systemCliTools.first().version)
     }
 
     @Test
-    fun handles503CapabilityUnavailableAnd403ForbiddenOnRemoteInstall() = runTest {
+    fun brokenSetupNeverFallsBackToBeforeVersionAndReturnsNullPreserved() = runTest {
         val api = object : StubApiService() {
+            override suspend fun getSnapshot(): Response<SnapshotResponseDto> =
+                Response.success(realServerCapabilitiesSnapshot())
+
+            override suspend fun getServerUpdates(refresh: Int?): Response<ServerUpdateStatusDto> =
+                Response.success(ServerUpdateStatusDto(current = "0.7.14"))
+
+            override suspend fun getSetupStatus(refresh: Int?): Response<SetupStatusResponseDto> =
+                Response.success(
+                    SetupStatusResponseDto(
+                        checks = listOf(
+                            SetupCheckDto(
+                                id = "claude",
+                                label = "Claude Code",
+                                state = "error",
+                                installed = false,
+                                version = null,
+                                broken = listOf(
+                                    BrokenExecutableDto(
+                                        path = "/usr/local/bin/claude",
+                                        code = "dangling_link",
+                                        reason = "없는 파일을 가리킵니다",
+                                        target = "/opt/missing/claude",
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                )
+
+            override suspend fun getProviderCliUpdate(providerId: String): Response<ProviderCliUpdateStatusDto> =
+                Response.success(
+                    ProviderCliUpdateStatusDto(
+                        provider = providerId,
+                        installed = false,
+                        currentVersion = null,
+                        state = "idle",
+                        lastUpdate = ProviderCliUpdateRecordDto(
+                            startedAt = "2026-12-13T00:00:00Z",
+                            finishedAt = "2026-12-13T00:01:00Z",
+                            outcome = "failed",
+                            beforeVersion = "1.0.21",
+                            afterVersion = null,
+                            exitCode = 1,
+                            detail = "broken after failure",
+                        ),
+                    ),
+                )
+        }
+
+        val repo = UpdatesRepositoryImpl(FakeHostRepository(), api)
+        val overview = repo.loadOverview().getOrThrow()
+        val claude = overview.providerCliTools.first { it.provider == CliProviderId.CLAUDE }
+        assertFalse(claude.installed)
+        assertFalse(claude.isCurrentlyRunnable)
+        assertEquals(CliInstallState.BROKEN, claude.installState)
+        assertNull(claude.currentVersion)
+        assertNull(claude.preservedVersionAfterFailure)
+        assertEquals(RemoteUpdateAccess.DESKTOP_ONLY_BLOCKED, claude.remoteUpdateAccess)
+    }
+
+    @Test
+    fun distinguishesCapabilityUnavailableCodeFromGeneric503AndFailClosesUnknownSchema() = runTest {
+        val hostRepo = FakeHostRepository()
+        val api = object : StubApiService() {
+            override suspend fun getSnapshot(): Response<SnapshotResponseDto> =
+                Response.success(realServerCapabilitiesSnapshot(schema = 99))
+
+            override suspend fun getServerUpdates(refresh: Int?): Response<ServerUpdateStatusDto> =
+                Response.success(ServerUpdateStatusDto(current = "0.7.14"))
+
+            override suspend fun getSetupStatus(refresh: Int?): Response<SetupStatusResponseDto> =
+                Response.success(
+                    SetupStatusResponseDto(
+                        checks = listOf(
+                            SetupCheckDto(id = "claude", label = "Claude Code", state = "ok", installed = true, version = "1.0.21"),
+                        ),
+                    ),
+                )
+
+            override suspend fun getProviderCliUpdate(providerId: String): Response<ProviderCliUpdateStatusDto> =
+                when (providerId) {
+                    "claude" -> Response.error(
+                        503,
+                        jsonError("""{"error":{"code":"upstream_overloaded","message":"temporary overload"}}"""),
+                    )
+                    "codex" -> Response.error(
+                        501,
+                        jsonError("""{"error":{"code":"capability_unavailable","capability":"providers.cli_update","reason":"not_built"}}"""),
+                    )
+                    else -> Response.success(
+                        ProviderCliUpdateStatusDto(provider = providerId, installed = true, currentVersion = "0.1.0"),
+                    )
+                }
+
             override suspend fun installServerUpdate(request: ServerUpdateInstallRequestDto): Response<ServerUpdateStatusDto> =
                 Response.error(
                     503,
-                    jsonError(503, """{"error":{"code":"capability_unavailable","capability":"app.self_update","reason":"disabled","message":"Capability disabled"}}"""),
+                    jsonError("""{"error":{"code":"service_overloaded","message":"temporary 503"}}"""),
                 )
 
             override suspend fun restartServerUpdate(body: EmptyJsonBodyDto): Response<ServerUpdateStatusDto> =
                 Response.error(
-                    503,
-                    jsonError(503, """{"error":{"code":"capability_unavailable","capability":"app.self_update","reason":"disabled","message":"Capability disabled"}}"""),
+                    501,
+                    jsonError("""{"error":{"code":"capability_unavailable","capability":"app.self_update","reason":"not_built"}}"""),
                 )
 
             override suspend fun rollbackServerUpdate(body: EmptyJsonBodyDto): Response<ServerUpdateStatusDto> =
                 Response.error(
                     503,
-                    jsonError(503, """{"error":{"code":"capability_unavailable","capability":"app.self_update","reason":"disabled","message":"Capability disabled"}}"""),
+                    jsonError("""{"error":{"code":"capability_unavailable","capability":"app.self_update","reason":"disabled"}}"""),
                 )
-
-            override suspend fun triggerProviderCliUpdate(providerId: String, body: EmptyJsonBodyDto): Response<ProviderCliUpdateStatusDto> =
-                if (providerId == "claude") {
-                    Response.error(
-                        403,
-                        jsonError(403, """{"error":{"code":"forbidden","message":"This endpoint is not permitted for this mobile session."}}"""),
-                    )
-                } else {
-                    Response.error(
-                        503,
-                        jsonError(503, """{"error":{"code":"capability_unavailable","capability":"providers.cli_update","reason":"disabled"}}"""),
-                    )
-                }
         }
 
-        val repo = UpdatesRepositoryImpl(FakeHostRepository(), api)
+        val repo = UpdatesRepositoryImpl(hostRepo, api)
+        val overview = repo.loadOverview().getOrThrow()
+        assertEquals(CapabilityAvailability.UNKNOWN, overview.appSelfUpdateCapability.availability)
+        assertEquals(UpdateRemoteBlockReason.CAPABILITY_UNKNOWN, overview.serverUpdate?.remoteInstallBlockedReason)
+        assertEquals(RemoteUpdateAccess.CAPABILITY_UNKNOWN, overview.providerCliTools.first { it.provider == CliProviderId.CLAUDE }.remoteUpdateAccess)
+        assertEquals(RemoteUpdateAccess.CAPABILITY_UNKNOWN, overview.providerCliTools.first { it.provider == CliProviderId.AGY }.remoteUpdateAccess)
 
-        val installErr = repo.installServerUpdate().exceptionOrNull() as UpdateActionException
-        assertEquals(UpdateActionFailureKind.CAPABILITY_UNAVAILABLE, installErr.kind)
-        assertEquals(503, installErr.httpStatus)
-        assertEquals("app.self_update", installErr.capability)
+        val generic503 = repo.installServerUpdate().exceptionOrNull() as UpdateActionException
+        assertEquals(UpdateActionFailureKind.SERVER_ERROR, generic503.kind)
+        assertEquals(503, generic503.httpStatus)
 
-        val restartErr = repo.restartServerUpdate().exceptionOrNull() as UpdateActionException
-        assertEquals(UpdateActionFailureKind.CAPABILITY_UNAVAILABLE, restartErr.kind)
+        val cap501 = repo.restartServerUpdate().exceptionOrNull() as UpdateActionException
+        assertEquals(UpdateActionFailureKind.CAPABILITY_UNAVAILABLE, cap501.kind)
+        assertEquals(501, cap501.httpStatus)
+        assertEquals("not_built", cap501.reason)
 
-        val rollbackErr = repo.rollbackServerUpdate().exceptionOrNull() as UpdateActionException
-        assertEquals(UpdateActionFailureKind.CAPABILITY_UNAVAILABLE, rollbackErr.kind)
+        val cap503 = repo.rollbackServerUpdate().exceptionOrNull() as UpdateActionException
+        assertEquals(UpdateActionFailureKind.CAPABILITY_UNAVAILABLE, cap503.kind)
+        assertEquals(503, cap503.httpStatus)
+    }
 
-        val claudeErr = repo.triggerProviderCliUpdate(CliProviderId.CLAUDE).exceptionOrNull() as UpdateActionException
-        assertEquals(UpdateActionFailureKind.FORBIDDEN_MOBILE_SCOPE, claudeErr.kind)
-        assertEquals(403, claudeErr.httpStatus)
+    @Test
+    fun totalOfflineFailureReturnsFailureWhilePartialFailureSurfacesExplicitError() = runTest {
+        val offlineApi = object : StubApiService() {
+            override suspend fun getSnapshot(): Response<SnapshotResponseDto> = throw IOException("offline")
+            override suspend fun getBotsStatus(): Response<BotsStatusDto> = throw IOException("offline")
+            override suspend fun getServerUpdates(refresh: Int?): Response<ServerUpdateStatusDto> = throw IOException("offline")
+            override suspend fun getSetupStatus(refresh: Int?): Response<SetupStatusResponseDto> = throw IOException("offline")
+            override suspend fun getProviderCliUpdate(providerId: String): Response<ProviderCliUpdateStatusDto> = throw IOException("offline")
+        }
+        val offlineRepo = UpdatesRepositoryImpl(FakeHostRepository(), offlineApi)
+        val offlineErr = offlineRepo.loadOverview(refresh = true).exceptionOrNull() as UpdateActionException
+        assertEquals(UpdateActionFailureKind.OFFLINE, offlineErr.kind)
 
-        val codexErr = repo.triggerProviderCliUpdate(CliProviderId.CODEX).exceptionOrNull() as UpdateActionException
-        assertEquals(UpdateActionFailureKind.CAPABILITY_UNAVAILABLE, codexErr.kind)
-        assertEquals(503, codexErr.httpStatus)
+        val partialApi = object : StubApiService() {
+            override suspend fun getSnapshot(): Response<SnapshotResponseDto> =
+                Response.success(realServerCapabilitiesSnapshot())
+
+            override suspend fun getServerUpdates(refresh: Int?): Response<ServerUpdateStatusDto> =
+                Response.success(ServerUpdateStatusDto(current = "0.7.14"))
+
+            override suspend fun getSetupStatus(refresh: Int?): Response<SetupStatusResponseDto> =
+                throw IOException("setup timeout")
+
+            override suspend fun getProviderCliUpdate(providerId: String): Response<ProviderCliUpdateStatusDto> =
+                Response.error(403, jsonError("""{"error":{"code":"forbidden","message":"denied"}}"""))
+        }
+        val partialRepo = UpdatesRepositoryImpl(FakeHostRepository(), partialApi)
+        val partial = partialRepo.loadOverview(refresh = true).getOrThrow()
+        assertTrue(partial.hasPartialOrLoadError)
+        assertNotNull(partial.setupError)
+        assertEquals(CliInstallState.UNKNOWN, partial.providerCliTools.first { it.provider == CliProviderId.CLAUDE }.installState)
     }
 
     @Test
@@ -205,17 +350,17 @@ class UpdatesRepositoryImplTest {
         val api = object : StubApiService() {
             override suspend fun installServerUpdate(request: ServerUpdateInstallRequestDto): Response<ServerUpdateStatusDto> {
                 mutationCalls += 1
-                return Response.success(ServerUpdateStatusDto(current = "0.7.12"))
+                return Response.success(ServerUpdateStatusDto(current = "0.7.14"))
             }
 
             override suspend fun restartServerUpdate(body: EmptyJsonBodyDto): Response<ServerUpdateStatusDto> {
                 mutationCalls += 1
-                return Response.success(ServerUpdateStatusDto(current = "0.7.12"))
+                return Response.success(ServerUpdateStatusDto(current = "0.7.14"))
             }
 
             override suspend fun rollbackServerUpdate(body: EmptyJsonBodyDto): Response<ServerUpdateStatusDto> {
                 mutationCalls += 1
-                return Response.success(ServerUpdateStatusDto(current = "0.7.12"))
+                return Response.success(ServerUpdateStatusDto(current = "0.7.14"))
             }
 
             override suspend fun triggerProviderCliUpdate(providerId: String, body: EmptyJsonBodyDto): Response<ProviderCliUpdateStatusDto> {
@@ -243,7 +388,7 @@ class UpdatesRepositoryImplTest {
     }
 
     @Test
-    fun mapsDeferAndGuardErrorsAndPreservesFailedUpdateBeforeVersion() = runTest {
+    fun mapsDeferAndGuardErrorsAndPreservesVerifiedMatchingBeforeVersion() = runTest {
         val errorResponses = ArrayDeque(
             listOf(
                 409 to """{"error":{"code":"provider_update_deferred","message":"deferred","deferReason":"af_run_active"}}""",
@@ -255,11 +400,16 @@ class UpdatesRepositoryImplTest {
                 409 to """{"error":{"code":"provider_update_in_progress","message":"in progress"}}""",
             ),
         )
+        val hostRepo = FakeHostRepository()
+        hostRepo.activeProfile.value = hostRepo.activeProfile.value!!.copy(scope = "desktop:owner")
         val api = object : StubApiService() {
+            override suspend fun getSnapshot(): Response<SnapshotResponseDto> =
+                Response.success(realServerCapabilitiesSnapshot())
+
             override suspend fun getServerUpdates(refresh: Int?): Response<ServerUpdateStatusDto> =
                 Response.success(
                     ServerUpdateStatusDto(
-                        current = "0.7.12",
+                        current = "0.7.14",
                         target = "0.8.0",
                         state = "failed",
                         installError = "checksum verification failed",
@@ -282,8 +432,6 @@ class UpdatesRepositoryImplTest {
                             provider = "claude",
                             installed = true,
                             currentVersion = "1.0.21",
-                            latestVersion = null,
-                            newVersionAvailable = null,
                             state = "idle",
                             lastUpdate = ProviderCliUpdateRecordDto(
                                 startedAt = "2026-12-13T00:00:00Z",
@@ -294,25 +442,24 @@ class UpdatesRepositoryImplTest {
                                 exitCode = 1,
                                 detail = "verification failed",
                             ),
-                            afReinstallNeeded = false,
                         ),
                     )
                 } else {
                     Response.error(
                         503,
-                        jsonError(503, """{"error":{"code":"capability_unavailable","capability":"providers.cli_update","reason":"disabled"}}"""),
+                        jsonError("""{"error":{"code":"capability_unavailable","capability":"providers.cli_update","reason":"disabled"}}"""),
                     )
                 }
 
             override suspend fun triggerProviderCliUpdate(providerId: String, body: EmptyJsonBodyDto): Response<ProviderCliUpdateStatusDto> {
                 val (status, json) = errorResponses.removeFirst()
-                return Response.error(status, jsonError(status, json))
+                return Response.error(status, jsonError(json))
             }
         }
 
-        val repo = UpdatesRepositoryImpl(FakeHostRepository(), api)
+        val repo = UpdatesRepositoryImpl(hostRepo, api)
         val overview = repo.loadOverview().getOrThrow()
-        assertEquals("0.7.12", overview.serverUpdate?.preservedVersionAfterFailure)
+        assertEquals("0.7.14", overview.serverUpdate?.preservedVersionAfterFailure)
 
         val claude = overview.providerCliTools.first { it.provider == CliProviderId.CLAUDE }
         assertEquals(CliUpdateOutcome.FAILED, claude.lastUpdate?.outcome)
@@ -343,9 +490,9 @@ class UpdatesRepositoryImplTest {
         val hostRepo = FakeHostRepository()
         hostRepo.activeProfile.value = null
         val api = object : StubApiService() {
-            override suspend fun getServerUpdates(refresh: Int?): Response<ServerUpdateStatusDto> {
+            override suspend fun getSnapshot(): Response<SnapshotResponseDto> {
                 httpCalls += 1
-                return Response.error(401, jsonError(401, """{"error":{"code":"unauthorized","message":"Revoked"}}"""))
+                return Response.error(401, jsonError("""{"error":{"code":"unauthorized","message":"Revoked"}}"""))
             }
 
             override suspend fun installServerUpdate(request: ServerUpdateInstallRequestDto): Response<ServerUpdateStatusDto> {

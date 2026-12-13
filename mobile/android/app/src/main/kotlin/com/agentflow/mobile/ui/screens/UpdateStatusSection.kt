@@ -22,11 +22,13 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.CapabilityDecision
 import com.agentflow.mobile.core.model.CliInstallState
 import com.agentflow.mobile.core.model.CliProviderId
 import com.agentflow.mobile.core.model.CliUpdateOutcome
 import com.agentflow.mobile.core.model.CliUpdatePhase
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.HostUpdatesOverview
 import com.agentflow.mobile.core.model.ProviderCliToolStatus
 import com.agentflow.mobile.core.model.RemoteUpdateAccess
 import com.agentflow.mobile.core.model.ServerDeskUpdateStatus
@@ -46,7 +48,9 @@ fun UpdateStatusSection(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    val readOnly = UpdateAccessPolicy.isReadOnlyScope(host?.scope ?: updatesState.activeScope)
+    val effectiveScope = host?.scope ?: updatesState.activeScope
+    val readOnly = UpdateAccessPolicy.isReadOnlyScope(effectiveScope)
+    val overview = updatesState.overview
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -86,70 +90,77 @@ fun UpdateStatusSection(
         } else {
             ServerUpdateCard(
                 fallbackServerVersion = fallbackServerVersion,
-                status = updatesState.overview.serverUpdate,
-                loadError = updatesState.overview.serverUpdateError,
+                overview = overview,
+                scope = effectiveScope,
                 isLoading = updatesState.isLoading,
                 isRefreshing = updatesState.isRefreshing,
-                readOnly = readOnly,
                 onRefreshUpdates = onRefreshUpdates,
             )
         }
 
         if (host != null) {
             SectionLabel("원격 서버 CLI 도구 상태")
-            updatesState.overview.setupError?.let { setupError ->
+            overview.setupError?.let { setupError ->
                 NoticeBox(
-                    title = "CLI 설치 진단을 불러오지 못했습니다",
+                    title = if (overview.setupCached) {
+                        "CLI 설치 진단을 다시 불러오지 못했습니다 (마지막 정상 관측 표시 중)"
+                    } else {
+                        "CLI 설치 진단을 불러오지 못했습니다"
+                    },
                     body = setupError,
                     tone = NoticeTone.WARN,
                     modifier = Modifier.testTag("update-setup-error-notice"),
                 )
             }
-            updatesState.overview.setupWarnings.forEach { warning ->
+            overview.setupWarnings.forEach { warning ->
                 NoticeBox(
                     title = "CLI 진단 경고",
                     body = warning,
                     tone = NoticeTone.WARN,
                 )
             }
-            if (updatesState.isLoading && updatesState.overview.providerCliTools.isEmpty()) {
+            if (updatesState.isLoading && overview.providerCliTools.isEmpty()) {
                 Text(
                     text = "서버 CLI 상태를 불러오는 중입니다.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = tokens.fg3,
                 )
             } else {
-                val tools = if (updatesState.overview.providerCliTools.isNotEmpty()) {
-                    updatesState.overview.providerCliTools
+                val tools = if (overview.providerCliTools.isNotEmpty()) {
+                    overview.providerCliTools
                 } else {
                     CliProviderId.entries.map { provider ->
+                        val (access, msg) = UpdateAccessPolicy.resolveProviderCliRemoteAccess(
+                            scope = effectiveScope,
+                            capability = overview.providersCliUpdateCapability,
+                            probeAccess = if (readOnly) RemoteUpdateAccess.READ_ONLY_BLOCKED else RemoteUpdateAccess.CAPABILITY_UNKNOWN,
+                        )
                         ProviderCliToolStatus(
                             provider = provider,
-                            remoteUpdateAccess = if (readOnly) {
-                                RemoteUpdateAccess.READ_ONLY_BLOCKED
-                            } else {
-                                RemoteUpdateAccess.DESKTOP_ONLY_BLOCKED
-                            },
+                            installState = CliInstallState.UNKNOWN,
+                            remoteUpdateAccess = access,
+                            remoteBlockMessage = msg,
                         )
                     }
                 }
                 tools.forEach { tool ->
                     ProviderCliUpdateCard(
                         tool = tool,
-                        readOnly = readOnly,
+                        scope = effectiveScope,
+                        cliUpdateCapability = overview.providersCliUpdateCapability,
                         isMutating = updatesState.isMutating,
                         onRequestUpdate = { onRequestProviderCliUpdate(tool.provider) },
                     )
                 }
             }
-            if (updatesState.overview.systemCliTools.isNotEmpty()) {
+            if (overview.systemCliTools.isNotEmpty()) {
                 DsCard(modifier = Modifier.testTag("update-system-cli-card")) {
                     Text(
                         text = "호스트 기본 도구",
                         style = MaterialTheme.typography.titleMedium,
                         color = tokens.fg,
                     )
-                    updatesState.overview.systemCliTools.forEachIndexed { idx, tool ->
+                    overview.systemCliTools.forEachIndexed { idx, tool ->
                         if (idx > 0) HorizontalDivider(color = tokens.line)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -197,17 +208,18 @@ fun UpdateStatusSection(
 @Composable
 private fun ServerUpdateCard(
     fallbackServerVersion: String?,
-    status: ServerDeskUpdateStatus?,
-    loadError: String?,
+    overview: HostUpdatesOverview,
+    scope: String?,
     isLoading: Boolean,
     isRefreshing: Boolean,
-    readOnly: Boolean,
     onRefreshUpdates: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
+    val status: ServerDeskUpdateStatus? = overview.serverUpdate
+    val loadError: String? = overview.serverUpdateError
     val runningVersion = status?.currentVersion?.takeIf { it.isNotBlank() }
         ?: fallbackServerVersion?.takeIf { it.isNotBlank() }
-        ?: "미확인"
+        ?: "확인 불가"
 
     DsCard(modifier = Modifier.testTag("update-server-card")) {
         Row(
@@ -222,11 +234,11 @@ private fun ServerUpdateCard(
             )
             val (pillText, pillTone) = when {
                 status == null && isLoading -> "확인 중" to StatusTone.IDLE
-                status == null && !loadError.isNullOrBlank() -> "확인 실패" to StatusTone.FAILED
+                !loadError.isNullOrBlank() -> "확인 실패" to StatusTone.FAILED
                 status?.phase == ServerUpdatePhase.FAILED || !status?.installError.isNullOrBlank() ->
                     "설치 실패" to StatusTone.FAILED
-                status?.phase == ServerUpdatePhase.INSTALLING -> "다운로드 · 설치 중" to StatusTone.NEEDS
-                status?.phase == ServerUpdatePhase.INSTALLED -> "재시작 대기" to StatusTone.NEEDS
+                status?.phase == ServerUpdatePhase.INSTALLING -> "설치 중" to StatusTone.NEEDS
+                status?.phase == ServerUpdatePhase.INSTALLED -> "설치 완료" to StatusTone.NEEDS
                 status?.phase == ServerUpdatePhase.RESTARTING -> "재시작 중" to StatusTone.NEEDS
                 status?.updateAvailable == true -> "새 버전 있음" to StatusTone.NEEDS
                 status?.checkEnabled == false -> "확인 꺼짐" to StatusTone.IDLE
@@ -234,6 +246,19 @@ private fun ServerUpdateCard(
                 else -> "확인 대기" to StatusTone.IDLE
             }
             StatusPill(pillText, pillTone)
+        }
+
+        if (!loadError.isNullOrBlank()) {
+            NoticeBox(
+                title = if (overview.serverUpdateCached && status != null) {
+                    "최신 서버 업데이트 확인 실패 (마지막 정상 관측 표시 중)"
+                } else {
+                    "서버 업데이트 상태를 불러오지 못했습니다"
+                },
+                body = loadError,
+                tone = NoticeTone.WARN,
+                modifier = Modifier.testTag("update-server-load-error"),
+            )
         }
 
         KeyValueRow("실행 버전", runningVersion)
@@ -245,18 +270,28 @@ private fun ServerUpdateCard(
                     !s.checkEnabled -> "꺼짐 (${s.mode.labelKo})"
                     !latestVersion.isNullOrBlank() -> latestVersion
                     !s.checkError.isNullOrBlank() -> "확인 실패"
-                    else -> "미확인"
+                    else -> "확인 불가"
                 },
             )
-            KeyValueRow("단계 분리", "${s.phase.labelKo} · ${s.source.labelKo}")
+            KeyValueRow("설치 출처", s.source.labelKo)
+            KeyValueRow("진행 상태", s.phase.labelKo)
+            s.progressMessage?.let { KeyValueRow("진행 정보", it) }
             s.targetVersion?.let { KeyValueRow("대상 버전", it) }
             s.rollbackTo?.let { KeyValueRow("복원 대상", it) }
-            s.preservedVersionAfterFailure?.let { kept ->
+            val preserved = s.preservedVersionAfterFailure
+            if (preserved != null) {
                 NoticeBox(
-                    title = "기존 버전 유지: $kept",
+                    title = "기존 버전 유지: $preserved",
                     body = s.installError ?: "설치 또는 검증이 실패해 기존 실행 버전을 그대로 유지합니다.",
                     tone = NoticeTone.DANGER,
                     modifier = Modifier.testTag("update-server-preserved-version"),
+                )
+            } else if (s.phase == ServerUpdatePhase.FAILED || !s.installError.isNullOrBlank()) {
+                NoticeBox(
+                    title = "서버 업데이트 실패",
+                    body = s.installError ?: "설치 또는 검증에 실패했습니다.",
+                    tone = NoticeTone.DANGER,
+                    modifier = Modifier.testTag("update-server-failed-unpreserved"),
                 )
             }
             s.checkError?.let { err ->
@@ -276,21 +311,22 @@ private fun ServerUpdateCard(
             if (s.manualUpdateCommand.isNotBlank()) {
                 KeyValueRow("수동 명령", s.manualUpdateCommand)
             }
-            val blockReason = s.remoteInstallBlockedReason
-                ?: if (readOnly) UpdateRemoteBlockReason.READ_ONLY_SCOPE else UpdateRemoteBlockReason.CAPABILITY_DISABLED
-            NoticeBox(
-                title = "원격 설치 차단 · ${blockReason.labelKo}",
-                body = blockReason.detailKo,
-                icon = DsIcons.Lock,
-                emphasized = false,
-                modifier = Modifier.testTag("update-server-remote-blocked"),
+            val blockReason = UpdateAccessPolicy.resolveServerRemoteInstallBlock(
+                scope = scope,
+                capability = overview.appSelfUpdateCapability,
+                hostMode = overview.hostMode,
+                estopActive = overview.estopActive,
+                runtimeBlock = s.remoteInstallBlockedReason,
             )
-        } ?: loadError?.let { err ->
-            NoticeBox(
-                title = "서버 업데이트 상태를 불러오지 못했습니다",
-                body = err,
-                tone = NoticeTone.WARN,
-            )
+            if (blockReason != null) {
+                NoticeBox(
+                    title = "원격 설치 차단 · ${blockReason.labelKo}",
+                    body = blockReason.detailKo,
+                    icon = DsIcons.Lock,
+                    emphasized = false,
+                    modifier = Modifier.testTag("update-server-remote-blocked"),
+                )
+            }
         }
 
         SecondaryActionButton(
@@ -308,11 +344,17 @@ private fun ServerUpdateCard(
 @Composable
 private fun ProviderCliUpdateCard(
     tool: ProviderCliToolStatus,
-    readOnly: Boolean,
+    scope: String?,
+    cliUpdateCapability: CapabilityDecision,
     isMutating: Boolean,
     onRequestUpdate: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
+    val (resolvedAccess, policyBlockMsg) = UpdateAccessPolicy.resolveProviderCliRemoteAccess(
+        scope = scope,
+        capability = cliUpdateCapability,
+        probeAccess = tool.remoteUpdateAccess,
+    )
     DsCard(modifier = Modifier.testTag("update-cli-card-${tool.provider.wire}")) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -327,22 +369,23 @@ private fun ProviderCliUpdateCard(
             StatusPill(tool.installState.labelKo, tool.installState.tone)
         }
 
-        KeyValueRow(
-            "현재 버전",
-            tool.currentVersion?.takeIf { it.isNotBlank() }
-                ?: if (tool.installState == CliInstallState.BROKEN) "실행 불가 (깨진 설치)" else "미설치",
-        )
+        val currentVer = tool.currentVersion
+        val currentVersionText = when {
+            tool.isCurrentlyRunnable && !currentVer.isNullOrBlank() -> currentVer
+            tool.installState == CliInstallState.BROKEN -> "실행 불가 (깨진 설치)"
+            tool.installState == CliInstallState.MISSING -> "미설치"
+            else -> "확인 불가"
+        }
+        KeyValueRow("현재 버전", currentVersionText)
+        val prevObserved = tool.previousObservedVersion
+        if (!tool.isCurrentlyRunnable && !prevObserved.isNullOrBlank()) {
+            KeyValueRow("이전 관측", "$prevObserved (현재 실행 불가)")
+        }
         KeyValueRow(
             "새 판 확인",
             tool.latestVersion?.takeIf { it.isNotBlank() } ?: "새 판 확인 불가",
         )
-        KeyValueRow(
-            "원격 갱신 경계",
-            when {
-                readOnly -> RemoteUpdateAccess.READ_ONLY_BLOCKED.labelKo
-                else -> tool.remoteUpdateAccess.labelKo
-            },
-        )
+        KeyValueRow("원격 갱신 경계", resolvedAccess.labelKo)
 
         if (tool.updatePhase == CliUpdatePhase.UPDATING) {
             StatusPill("업데이트 중", StatusTone.NEEDS)
@@ -369,12 +412,26 @@ private fun ProviderCliUpdateCard(
                 }
                 if (record.outcome == CliUpdateOutcome.FAILED) {
                     val kept = tool.preservedVersionAfterFailure
-                    NoticeBox(
-                        title = if (kept != null) "기존 버전 유지: $kept" else "업데이트 실패",
-                        body = record.detail.ifBlank { "CLI 업데이트가 실패해 기존 실행 파일과 버전을 유지합니다." },
-                        tone = NoticeTone.DANGER,
-                        modifier = Modifier.testTag("update-cli-preserved-${tool.provider.wire}"),
-                    )
+                    if (kept != null) {
+                        NoticeBox(
+                            title = "기존 버전 유지: $kept",
+                            body = record.detail.ifBlank { "CLI 업데이트가 실패해 기존 실행 파일과 버전을 유지합니다." },
+                            tone = NoticeTone.DANGER,
+                            modifier = Modifier.testTag("update-cli-preserved-${tool.provider.wire}"),
+                        )
+                    } else {
+                        val failTitle = if (!tool.isCurrentlyRunnable) {
+                            "업데이트 실패 · 현재 실행 불가"
+                        } else {
+                            "업데이트 실패 · 기존 버전 일치 미확인"
+                        }
+                        NoticeBox(
+                            title = failTitle,
+                            body = record.detail.ifBlank { "현재 실행 가능한 기존 버전이 확인되지 않았습니다." },
+                            tone = NoticeTone.DANGER,
+                            modifier = Modifier.testTag("update-cli-unpreserved-${tool.provider.wire}"),
+                        )
+                    }
                 }
             }
         }
@@ -414,8 +471,9 @@ private fun ProviderCliUpdateCard(
         }
 
         if (UpdateAccessPolicy.canRequestProviderCliUpdate(
-                scope = if (readOnly) "mobile:readonly" else "mobile:standard",
-                tool = tool,
+                scope = scope,
+                capability = cliUpdateCapability,
+                tool = tool.copy(remoteUpdateAccess = resolvedAccess),
             )
         ) {
             SecondaryActionButton(
@@ -427,12 +485,9 @@ private fun ProviderCliUpdateCard(
                     .testTag("update-cli-trigger-${tool.provider.wire}"),
             )
         } else {
-            val blockText = tool.remoteBlockMessage ?: when {
-                readOnly -> UpdateRemoteBlockReason.READ_ONLY_SCOPE.detailKo
-                tool.remoteUpdateAccess == RemoteUpdateAccess.CAPABILITY_UNAVAILABLE ->
-                    UpdateRemoteBlockReason.CAPABILITY_DISABLED.detailKo
-                !tool.installed -> "설치되지 않았거나 깨진 CLI는 원격으로 설치하지 않습니다. 데스크톱에서 직접 설치하세요."
-                else -> UpdateRemoteBlockReason.MOBILE_SESSION_FORBIDDEN.detailKo
+            val blockText = policyBlockMsg ?: tool.remoteBlockMessage ?: when {
+                !tool.isCurrentlyRunnable -> "설치되지 않았거나 깨진 CLI는 원격으로 설치하지 않습니다. 데스크톱에서 직접 설치하세요."
+                else -> UpdateRemoteBlockReason.CAPABILITY_UNKNOWN.detailKo
             }
             Text(
                 text = blockText,
