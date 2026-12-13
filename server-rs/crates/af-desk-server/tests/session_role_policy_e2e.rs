@@ -657,17 +657,25 @@ async fn single_session_role_policy_enforced_across_read_write_ws_and_sse() {
 
     db.with_conn(|conn| {
         let now = "2026-12-13T10:00:00.000Z";
-        for (sid, tid, iid, text) in [
-            (&web_id, "t-search-web", "i-search-web", "ROLE_POLICY_SEARCH_NEEDLE web"),
+        for (sid, tid, turn_id, iid, text) in [
+            (
+                &web_id,
+                "t-search-web",
+                "turn-search-web",
+                "i-search-web",
+                "ROLE_POLICY_SEARCH_NEEDLE web",
+            ),
             (
                 &worker_seed_id,
                 "t-search-worker",
+                "turn-search-worker",
                 "i-search-worker",
                 "ROLE_POLICY_SEARCH_NEEDLE worker",
             ),
             (
                 &legacy_id,
                 "t-search-legacy",
+                "turn-search-legacy",
                 "i-search-legacy",
                 "ROLE_POLICY_SEARCH_NEEDLE legacy",
             ),
@@ -675,6 +683,11 @@ async fn single_session_role_policy_enforced_across_read_write_ws_and_sse() {
             conn.execute(
                 "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
                 af_desk_db::rusqlite::params![sid, tid, now],
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO turns (session_id, id, thread_id, status, started_at, kind)
+                 VALUES (?1, ?2, ?3, 'completed', ?4, 'user')",
+                af_desk_db::rusqlite::params![sid, turn_id, tid, now],
             )?;
             let data = json!({
                 "id": iid,
@@ -685,8 +698,8 @@ async fn single_session_role_policy_enforced_across_read_write_ws_and_sse() {
             .to_string();
             conn.execute(
                 "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at)
-                 VALUES (?1, ?2, ?3, NULL, 1, 'assistant_message', 'completed', ?4, ?5)",
-                af_desk_db::rusqlite::params![sid, iid, tid, data, now],
+                 VALUES (?1, ?2, ?3, ?4, 1, 'assistant_message', 'completed', ?5, ?6)",
+                af_desk_db::rusqlite::params![sid, iid, tid, turn_id, data, now],
             )?;
             conn.execute(
                 "INSERT INTO item_search (session_id, item_id, text) VALUES (?1, ?2, ?3)",
