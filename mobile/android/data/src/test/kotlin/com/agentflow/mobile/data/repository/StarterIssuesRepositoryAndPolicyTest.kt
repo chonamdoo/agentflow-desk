@@ -36,6 +36,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.runBlocking
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -100,6 +102,7 @@ class StarterIssuesRepositoryAndPolicyTest {
         scope: String = MobileScope.MOBILE_STANDARD.wire,
         token: String = "cds_starter_tok",
         withActiveHost: Boolean = true,
+        beforeIntercept: (() -> Unit)? = null,
     ): Triple<StarterIssuesRepositoryImpl, ActiveHostRegistry, SessionExpiry> {
         val registry = ActiveHostRegistry()
         val expiry = SessionExpiry()
@@ -118,7 +121,18 @@ class StarterIssuesRepositoryAndPolicyTest {
         }
         val hostRepo = FakeHostRepo(host, if (withActiveHost) token else null, registry)
         hostRepoRef = hostRepo
-        val okHttp = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+        val dynamicHostInterceptor = DynamicHostInterceptor(registry)
+        val okHttp = if (beforeIntercept == null) {
+            NetworkModule.provideOkHttpClient(dynamicHostInterceptor)
+        } else {
+            OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    beforeIntercept()
+                    chain.proceed(chain.request())
+                })
+                .addInterceptor(dynamicHostInterceptor)
+                .build()
+        }
         val json = NetworkModule.provideJson()
         val retrofit = NetworkModule.provideRetrofit(okHttp, json)
         val api = StarterIssuesNetworkModule.provideStarterIssuesApiService(retrofit)
@@ -550,5 +564,258 @@ class StarterIssuesRepositoryAndPolicyTest {
         assertTrue(guard.isCurrent(gen2, "proj-2", "host-1:100"))
         guard.invalidate()
         assertFalse(guard.isCurrent(gen2, "proj-2", "host-1:100"))
+    }
+
+    @Test
+    fun missingOrMismatchedRegistryEndpointFailsClosedWithZeroNetworkRequests() = runBlocking(Dispatchers.Default) {
+        MockWebServer().use { serverA ->
+            MockWebServer().use { serverB ->
+                val urlA = serverA.url("/").toString().trimEnd('/')
+                val urlB = serverB.url("/").toString().trimEnd('/')
+                val (repo, registry, _) = buildRepo(urlA)
+
+                registry.update(null, null)
+                val nullList = repo.listStarterIssues("proj-1")
+                assertEquals(StarterIssuesStatus.OFFLINE, nullList.status)
+                assertEquals("host_changed", nullList.errorCode)
+                assertTrue(nullList.safeItems.isEmpty())
+
+                val nullReval = repo.revalidateStarterIssue("proj-1", 42L, expectedRepo = "org/app", forSend = true)
+                assertFalse(nullReval.valid)
+                assertEquals(StarterIssueRevalidationStatus.OFFLINE, nullReval.status)
+                assertEquals("host_changed", nullReval.errorCode)
+                assertNull(nullReval.item)
+
+                registry.update(urlB, "cds_other_tok", hostId = "host-other", pairedAtEpochMs = 2_000L)
+                val mismatchList = repo.listStarterIssues("proj-1")
+                assertEquals(StarterIssuesStatus.OFFLINE, mismatchList.status)
+                assertEquals("host_changed", mismatchList.errorCode)
+                assertTrue(mismatchList.safeItems.isEmpty())
+
+                val mismatchReval = repo.revalidateStarterIssue("proj-1", 42L, expectedRepo = "org/app", forSend = true)
+                assertFalse(mismatchReval.valid)
+                assertEquals(StarterIssueRevalidationStatus.OFFLINE, mismatchReval.status)
+                assertEquals("host_changed", mismatchReval.errorCode)
+                assertNull(mismatchReval.item)
+
+                assertEquals(0, serverA.requestCount)
+                assertEquals(0, serverB.requestCount)
+            }
+        }
+    }
+
+    @Test
+    fun hostSwitchBetweenSnapshotAndInterceptAbortsBeforeWireWithZeroHttpRequests() = runBlocking(Dispatchers.Default) {
+        MockWebServer().use { serverA ->
+            MockWebServer().use { serverB ->
+                val urlA = serverA.url("/").toString().trimEnd('/')
+                val urlB = serverB.url("/").toString().trimEnd('/')
+                var onBeforeIntercept: () -> Unit = {}
+                val (repo, _, _) = buildRepo(
+                    baseUrl = urlA,
+                    beforeIntercept = { onBeforeIntercept() },
+                )
+                val hosts = requireNotNull(hostRepoRef)
+                val hostA = requireNotNull(hosts.activeProfile.value)
+                val hostB = hostA.copy(id = "host-other", baseUrl = urlB, pairedAtEpochMs = 2_000L)
+
+                onBeforeIntercept = { hosts.setActive(hostB, "cds_other_tok") }
+                val listAB = repo.listStarterIssues("proj-1")
+                assertEquals(StarterIssuesStatus.OFFLINE, listAB.status)
+                assertEquals("host_changed", listAB.errorCode)
+                assertTrue(listAB.safeItems.isEmpty())
+
+                hosts.setActive(hostA, "cds_starter_tok")
+                onBeforeIntercept = { hosts.setActive(hostB, "cds_other_tok") }
+                val revalAB = repo.revalidateStarterIssue("proj-1", 42L, expectedRepo = "org/app", forSend = true)
+                assertFalse(revalAB.valid)
+                assertEquals(StarterIssueRevalidationStatus.OFFLINE, revalAB.status)
+                assertEquals("host_changed", revalAB.errorCode)
+                assertNull(revalAB.item)
+
+                hosts.setActive(hostA, "cds_starter_tok")
+                onBeforeIntercept = {
+                    hosts.setActive(hostB, "cds_other_tok")
+                    hosts.setActive(hostA, "cds_starter_tok")
+                }
+                val listABA = repo.listStarterIssues("proj-1")
+                assertEquals(StarterIssuesStatus.OFFLINE, listABA.status)
+                assertEquals("host_changed", listABA.errorCode)
+                assertTrue(listABA.safeItems.isEmpty())
+
+                val revalABA = repo.revalidateStarterIssue("proj-1", 42L, expectedRepo = "org/app", forSend = true)
+                assertFalse(revalABA.valid)
+                assertEquals(StarterIssueRevalidationStatus.OFFLINE, revalABA.status)
+                assertEquals("host_changed", revalABA.errorCode)
+                assertNull(revalABA.item)
+
+                assertEquals(0, serverA.requestCount)
+                assertEquals(0, serverB.requestCount)
+            }
+        }
+    }
+
+    @Test
+    fun emptyBodyAndUnknownStatusResponsesFlowThroughHostChangeGuard() = runBlocking(Dispatchers.Default) {
+        MockWebServer().use { server ->
+            val (repo, _, _) = buildRepo(server.url("/").toString().trimEnd('/'))
+            val hosts = requireNotNull(hostRepoRef)
+            val hostA = requireNotNull(hosts.activeProfile.value)
+            val hostB = hostA.copy(id = "host-other", baseUrl = "http://127.0.0.1:9", pairedAtEpochMs = 2_000L)
+            var nextAction: () -> MockResponse = { MockResponse().setResponseCode(204) }
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = nextAction()
+            }
+
+            nextAction = {
+                hosts.setActive(hostB, "cds_other_tok")
+                MockResponse().setResponseCode(204)
+            }
+            val listEmptyAB = repo.listStarterIssues("proj-1")
+            assertEquals(StarterIssuesStatus.OFFLINE, listEmptyAB.status)
+            assertEquals("host_changed", listEmptyAB.errorCode)
+
+            hosts.setActive(hostA, "cds_starter_tok")
+            nextAction = {
+                hosts.setActive(hostB, "cds_other_tok")
+                hosts.setActive(hostA, "cds_starter_tok")
+                MockResponse().setResponseCode(204)
+            }
+            val listEmptyABA = repo.listStarterIssues("proj-1")
+            assertEquals(StarterIssuesStatus.OFFLINE, listEmptyABA.status)
+            assertEquals("host_changed", listEmptyABA.errorCode)
+
+            nextAction = {
+                hosts.setActive(hostB, "cds_other_tok")
+                MockResponse().setResponseCode(200).setBody("""{"status":"future_status","items":[]}""")
+            }
+            val listUnknownAB = repo.listStarterIssues("proj-1")
+            assertEquals(StarterIssuesStatus.OFFLINE, listUnknownAB.status)
+            assertEquals("host_changed", listUnknownAB.errorCode)
+
+            hosts.setActive(hostA, "cds_starter_tok")
+            nextAction = {
+                hosts.setActive(hostB, "cds_other_tok")
+                hosts.setActive(hostA, "cds_starter_tok")
+                MockResponse().setResponseCode(200).setBody("""{"status":"future_status","items":[]}""")
+            }
+            val listUnknownABA = repo.listStarterIssues("proj-1")
+            assertEquals(StarterIssuesStatus.OFFLINE, listUnknownABA.status)
+            assertEquals("host_changed", listUnknownABA.errorCode)
+
+            nextAction = {
+                hosts.setActive(hostB, "cds_other_tok")
+                MockResponse().setResponseCode(204)
+            }
+            val revalEmptyAB = repo.revalidateStarterIssue("proj-1", 42L, expectedRepo = "org/app", forSend = true)
+            assertFalse(revalEmptyAB.valid)
+            assertEquals(StarterIssueRevalidationStatus.OFFLINE, revalEmptyAB.status)
+            assertEquals("host_changed", revalEmptyAB.errorCode)
+
+            hosts.setActive(hostA, "cds_starter_tok")
+            nextAction = {
+                hosts.setActive(hostB, "cds_other_tok")
+                hosts.setActive(hostA, "cds_starter_tok")
+                MockResponse().setResponseCode(204)
+            }
+            val revalEmptyABA = repo.revalidateStarterIssue("proj-1", 42L, expectedRepo = "org/app", forSend = true)
+            assertFalse(revalEmptyABA.valid)
+            assertEquals(StarterIssueRevalidationStatus.OFFLINE, revalEmptyABA.status)
+            assertEquals("host_changed", revalEmptyABA.errorCode)
+
+            nextAction = {
+                hosts.setActive(hostB, "cds_other_tok")
+                MockResponse().setResponseCode(200).setBody("""{"valid":false,"status":"future_status","number":42}""")
+            }
+            val revalUnknownAB = repo.revalidateStarterIssue("proj-1", 42L, expectedRepo = "org/app", forSend = true)
+            assertFalse(revalUnknownAB.valid)
+            assertEquals(StarterIssueRevalidationStatus.OFFLINE, revalUnknownAB.status)
+            assertEquals("host_changed", revalUnknownAB.errorCode)
+
+            hosts.setActive(hostA, "cds_starter_tok")
+            nextAction = {
+                hosts.setActive(hostB, "cds_other_tok")
+                hosts.setActive(hostA, "cds_starter_tok")
+                MockResponse().setResponseCode(200).setBody("""{"valid":false,"status":"future_status","number":42}""")
+            }
+            val revalUnknownABA = repo.revalidateStarterIssue("proj-1", 42L, expectedRepo = "org/app", forSend = true)
+            assertFalse(revalUnknownABA.valid)
+            assertEquals(StarterIssueRevalidationStatus.OFFLINE, revalUnknownABA.status)
+            assertEquals("host_changed", revalUnknownABA.errorCode)
+
+            nextAction = { MockResponse().setResponseCode(204) }
+            val controlListEmpty = repo.listStarterIssues("proj-1")
+            assertEquals(StarterIssuesStatus.SYNC_FAILED, controlListEmpty.status)
+            assertEquals("empty_body", controlListEmpty.errorCode)
+            val controlRevalEmpty = repo.revalidateStarterIssue("proj-1", 42L, expectedRepo = "org/app", forSend = true)
+            assertFalse(controlRevalEmpty.valid)
+            assertEquals(StarterIssueRevalidationStatus.SYNC_FAILED, controlRevalEmpty.status)
+            assertEquals("empty_body", controlRevalEmpty.errorCode)
+
+            nextAction = { MockResponse().setResponseCode(200).setBody("""{"status":"future_status","items":[],"valid":false,"number":42}""") }
+            val controlListUnknown = repo.listStarterIssues("proj-1")
+            assertEquals(StarterIssuesStatus.UNSUPPORTED, controlListUnknown.status)
+            assertEquals("unknown_status", controlListUnknown.errorCode)
+            val controlRevalUnknown = repo.revalidateStarterIssue("proj-1", 42L, expectedRepo = "org/app", forSend = true)
+            assertFalse(controlRevalUnknown.valid)
+            assertEquals(StarterIssueRevalidationStatus.UNSUPPORTED, controlRevalUnknown.status)
+            assertEquals("unknown_status", controlRevalUnknown.errorCode)
+        }
+    }
+
+    @Test
+    fun http404DistinguishesProjectOrResourceNotFoundFromUnsupportedRouteForListAndRevalidation() = runBlocking(Dispatchers.Default) {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"project_not_found","message":"No project proj-1"}}"""))
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"not_found","message":"Missing"}}"""))
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"route_not_found","message":"Unknown route"}}"""))
+            server.enqueue(MockResponse().setResponseCode(404).setBody(""))
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"project_not_found","message":"No project proj-1"}}"""))
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"not_found","message":"Missing"}}"""))
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"code":"route_not_found","message":"Unknown route"}}"""))
+            server.enqueue(MockResponse().setResponseCode(404).setBody(""))
+
+            val (repo, _, _) = buildRepo(server.url("/").toString().trimEnd('/'))
+
+            val listProjectNotFound = repo.listStarterIssues("proj-1")
+            assertEquals(StarterIssuesStatus.NOT_FOUND, listProjectNotFound.status)
+            assertEquals("project_not_found", listProjectNotFound.errorCode)
+            assertTrue(listProjectNotFound.safeItems.isEmpty())
+
+            val listNotFound = repo.listStarterIssues("proj-1")
+            assertEquals(StarterIssuesStatus.NOT_FOUND, listNotFound.status)
+            assertEquals("not_found", listNotFound.errorCode)
+            assertTrue(listNotFound.safeItems.isEmpty())
+
+            val listRouteNotFound = repo.listStarterIssues("proj-1")
+            assertEquals(StarterIssuesStatus.UNSUPPORTED, listRouteNotFound.status)
+            assertEquals("route_not_found", listRouteNotFound.errorCode)
+            assertTrue(listRouteNotFound.safeItems.isEmpty())
+
+            val listEmpty404 = repo.listStarterIssues("proj-1")
+            assertEquals(StarterIssuesStatus.UNSUPPORTED, listEmpty404.status)
+            assertEquals("http_404", listEmpty404.errorCode)
+            assertTrue(listEmpty404.safeItems.isEmpty())
+
+            val revalProjectNotFound = repo.revalidateStarterIssue("proj-1", 42L, expectedRepo = "org/app", forSend = true)
+            assertFalse(revalProjectNotFound.valid)
+            assertEquals(StarterIssueRevalidationStatus.NOT_FOUND, revalProjectNotFound.status)
+            assertEquals("project_not_found", revalProjectNotFound.errorCode)
+
+            val revalNotFound = repo.revalidateStarterIssue("proj-1", 42L, expectedRepo = "org/app", forSend = true)
+            assertFalse(revalNotFound.valid)
+            assertEquals(StarterIssueRevalidationStatus.NOT_FOUND, revalNotFound.status)
+            assertEquals("not_found", revalNotFound.errorCode)
+
+            val revalRouteNotFound = repo.revalidateStarterIssue("proj-1", 42L, expectedRepo = "org/app", forSend = true)
+            assertFalse(revalRouteNotFound.valid)
+            assertEquals(StarterIssueRevalidationStatus.UNSUPPORTED, revalRouteNotFound.status)
+            assertEquals("route_not_found", revalRouteNotFound.errorCode)
+
+            val revalEmpty404 = repo.revalidateStarterIssue("proj-1", 42L, expectedRepo = "org/app", forSend = true)
+            assertFalse(revalEmpty404.valid)
+            assertEquals(StarterIssueRevalidationStatus.UNSUPPORTED, revalEmpty404.status)
+            assertEquals("http_404", revalEmpty404.errorCode)
+        }
     }
 }

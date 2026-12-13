@@ -8,6 +8,7 @@ enum class StarterIssuesStatus {
     UNLINKED,
     SYNC_FAILED,
     NEVER_SYNCED,
+    NOT_FOUND,
     UNSUPPORTED,
     OFFLINE,
     FORBIDDEN,

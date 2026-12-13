@@ -56,8 +56,12 @@ class StarterIssuesRepositoryImpl @Inject constructor(
             items = emptyList(),
             errorCode = "no_active_host",
         )
-        val endpoint = registry.snapshot()?.takeIf { it.baseUrl == active.baseUrl }
-        if (sessionExpiry.isExpired(active) || endpoint?.isRevoked == true) {
+        val endpoint = registry.snapshot()?.takeIf { it.baseUrl == active.baseUrl } ?: return StarterIssuesListResult(
+            status = StarterIssuesStatus.OFFLINE,
+            items = emptyList(),
+            errorCode = "host_changed",
+        )
+        if (sessionExpiry.isExpired(active) || endpoint.isRevoked) {
             return StarterIssuesListResult(
                 status = StarterIssuesStatus.UNAUTHORIZED,
                 items = emptyList(),
@@ -66,32 +70,42 @@ class StarterIssuesRepositoryImpl @Inject constructor(
         }
         val clampedLimit = limit.coerceIn(1, StarterIssuesListResult.MAX_LIMIT)
         val result = try {
-            val response = api.listStarterIssues(projectId = cleanProjectId, limit = clampedLimit)
+            val response = api.listStarterIssues(
+                projectId = cleanProjectId,
+                limit = clampedLimit,
+                binding = endpoint.binding,
+            )
             if (response.isSuccessful) {
-                val body = response.body() ?: return StarterIssuesListResult(
-                    status = StarterIssuesStatus.SYNC_FAILED,
-                    items = emptyList(),
-                    errorCode = "empty_body",
-                )
-                val status = parseListStatus(body.status) ?: return StarterIssuesListResult(
-                    status = StarterIssuesStatus.UNSUPPORTED,
-                    items = emptyList(),
-                    errorCode = "unknown_status",
-                )
-                val sanitizedItems = if (status == StarterIssuesStatus.OK) {
-                    body.items
-                        .mapNotNull(::mapItem)
-                        .take(clampedLimit)
-                } else {
-                    emptyList()
+                val body = response.body()
+                val status = body?.let { parseListStatus(it.status) }
+                when {
+                    body == null -> StarterIssuesListResult(
+                        status = StarterIssuesStatus.SYNC_FAILED,
+                        items = emptyList(),
+                        errorCode = "empty_body",
+                    )
+                    status == null -> StarterIssuesListResult(
+                        status = StarterIssuesStatus.UNSUPPORTED,
+                        items = emptyList(),
+                        errorCode = "unknown_status",
+                    )
+                    else -> {
+                        val sanitizedItems = if (status == StarterIssuesStatus.OK) {
+                            body.items
+                                .mapNotNull(::mapItem)
+                                .take(clampedLimit)
+                        } else {
+                            emptyList()
+                        }
+                        StarterIssuesListResult(
+                            status = status,
+                            repo = body.repo?.trim()?.takeIf { it.isNotEmpty() },
+                            syncedAt = body.syncedAt?.trim()?.takeIf { it.isNotEmpty() },
+                            staleAfterSec = body.staleAfterSec.coerceAtLeast(1L),
+                            items = sanitizedItems,
+                        )
+                    }
                 }
-                StarterIssuesListResult(
-                    status = status,
-                    repo = body.repo?.trim()?.takeIf { it.isNotEmpty() },
-                    syncedAt = body.syncedAt?.trim()?.takeIf { it.isNotEmpty() },
-                    staleAfterSec = body.staleAfterSec.coerceAtLeast(1L),
-                    items = sanitizedItems,
-                )
             } else {
                 mapListHttpFailure(
                     httpCode = response.code(),
@@ -152,8 +166,13 @@ class StarterIssuesRepositoryImpl @Inject constructor(
             number = number,
             errorCode = "no_active_host",
         )
-        val endpoint = registry.snapshot()?.takeIf { it.baseUrl == active.baseUrl }
-        if (sessionExpiry.isExpired(active) || endpoint?.isRevoked == true) {
+        val endpoint = registry.snapshot()?.takeIf { it.baseUrl == active.baseUrl } ?: return StarterIssueRevalidationResult(
+            valid = false,
+            status = StarterIssueRevalidationStatus.OFFLINE,
+            number = number,
+            errorCode = "host_changed",
+        )
+        if (sessionExpiry.isExpired(active) || endpoint.isRevoked) {
             return StarterIssueRevalidationResult(
                 valid = false,
                 status = StarterIssueRevalidationStatus.UNAUTHORIZED,
@@ -178,49 +197,56 @@ class StarterIssuesRepositoryImpl @Inject constructor(
                 number = number,
                 repo = cleanRepo,
                 forSend = if (forSend) true else null,
+                binding = endpoint.binding,
             )
             if (response.isSuccessful) {
-                val body = response.body() ?: return StarterIssueRevalidationResult(
-                    valid = false,
-                    status = StarterIssueRevalidationStatus.SYNC_FAILED,
-                    number = number,
-                    errorCode = "empty_body",
-                )
-                val status = parseRevalidationStatus(body.status) ?: return StarterIssueRevalidationResult(
-                    valid = false,
-                    status = StarterIssueRevalidationStatus.UNSUPPORTED,
-                    number = number,
-                    errorCode = "unknown_status",
-                )
-                val mappedItem = body.item?.let(::mapItem)
-                val responseRepo = body.repo?.trim()?.takeIf { it.isNotEmpty() }
-                val repoMatchesExpected = cleanRepo == null || (
-                    mappedItem != null &&
-                        mappedItem.repo.equals(cleanRepo, ignoreCase = true) &&
-                        (responseRepo == null || responseRepo.equals(cleanRepo, ignoreCase = true))
+                val body = response.body()
+                val status = body?.let { parseRevalidationStatus(it.status) }
+                when {
+                    body == null -> StarterIssueRevalidationResult(
+                        valid = false,
+                        status = StarterIssueRevalidationStatus.SYNC_FAILED,
+                        number = number,
+                        errorCode = "empty_body",
                     )
-                val isValid = body.valid &&
-                    status == StarterIssueRevalidationStatus.OK &&
-                    mappedItem != null &&
-                    mappedItem.number == number &&
-                    repoMatchesExpected
-                StarterIssueRevalidationResult(
-                    valid = isValid,
-                    status = if (status == StarterIssueRevalidationStatus.OK && !isValid) {
-                        if (!repoMatchesExpected) {
-                            StarterIssueRevalidationStatus.REPO_MISMATCH
-                        } else {
-                            StarterIssueRevalidationStatus.NOT_FOUND
-                        }
-                    } else {
-                        status
-                    },
-                    repo = responseRepo,
-                    number = if (body.number > 0L) body.number else number,
-                    syncedAt = body.syncedAt?.trim()?.takeIf { it.isNotEmpty() },
-                    staleAfterSec = body.staleAfterSec.coerceAtLeast(1L),
-                    item = if (isValid) mappedItem else null,
-                )
+                    status == null -> StarterIssueRevalidationResult(
+                        valid = false,
+                        status = StarterIssueRevalidationStatus.UNSUPPORTED,
+                        number = number,
+                        errorCode = "unknown_status",
+                    )
+                    else -> {
+                        val mappedItem = body.item?.let(::mapItem)
+                        val responseRepo = body.repo?.trim()?.takeIf { it.isNotEmpty() }
+                        val repoMatchesExpected = cleanRepo == null || (
+                            mappedItem != null &&
+                                mappedItem.repo.equals(cleanRepo, ignoreCase = true) &&
+                                (responseRepo == null || responseRepo.equals(cleanRepo, ignoreCase = true))
+                            )
+                        val isValid = body.valid &&
+                            status == StarterIssueRevalidationStatus.OK &&
+                            mappedItem != null &&
+                            mappedItem.number == number &&
+                            repoMatchesExpected
+                        StarterIssueRevalidationResult(
+                            valid = isValid,
+                            status = if (status == StarterIssueRevalidationStatus.OK && !isValid) {
+                                if (!repoMatchesExpected) {
+                                    StarterIssueRevalidationStatus.REPO_MISMATCH
+                                } else {
+                                    StarterIssueRevalidationStatus.NOT_FOUND
+                                }
+                            } else {
+                                status
+                            },
+                            repo = responseRepo,
+                            number = if (body.number > 0L) body.number else number,
+                            syncedAt = body.syncedAt?.trim()?.takeIf { it.isNotEmpty() },
+                            staleAfterSec = body.staleAfterSec.coerceAtLeast(1L),
+                            item = if (isValid) mappedItem else null,
+                        )
+                    }
+                }
             } else {
                 mapRevalidationHttpFailure(
                     httpCode = response.code(),
@@ -263,7 +289,7 @@ class StarterIssuesRepositoryImpl @Inject constructor(
         httpCode: Int,
         errorRaw: String?,
         host: HostProfile,
-        endpoint: ActiveHostEndpoint?,
+        endpoint: ActiveHostEndpoint,
     ): StarterIssuesListResult {
         val (code, message) = parseErrorEnvelope(errorRaw)
         return when (httpCode) {
@@ -290,7 +316,17 @@ class StarterIssuesRepositoryImpl @Inject constructor(
                 errorMessage = message,
                 conflictKind = classifyConflict(code),
             )
-            404, 501, 503 -> StarterIssuesListResult(
+            404 -> StarterIssuesListResult(
+                status = if (code == "not_found" || code == "project_not_found") {
+                    StarterIssuesStatus.NOT_FOUND
+                } else {
+                    StarterIssuesStatus.UNSUPPORTED
+                },
+                items = emptyList(),
+                errorCode = code ?: "http_404",
+                errorMessage = message,
+            )
+            501, 503 -> StarterIssuesListResult(
                 status = if (httpCode == 503 && code != null && code != "capability_unavailable") {
                     StarterIssuesStatus.OFFLINE
                 } else {
@@ -314,7 +350,7 @@ class StarterIssuesRepositoryImpl @Inject constructor(
         number: Long,
         errorRaw: String?,
         host: HostProfile,
-        endpoint: ActiveHostEndpoint?,
+        endpoint: ActiveHostEndpoint,
     ): StarterIssueRevalidationResult {
         val (code, message) = parseErrorEnvelope(errorRaw)
         return when (httpCode) {
@@ -376,20 +412,19 @@ class StarterIssuesRepositoryImpl @Inject constructor(
         }
     }
 
-    private fun isSameHost(host: HostProfile, endpoint: ActiveHostEndpoint?): Boolean {
+    private fun isSameHost(host: HostProfile, endpoint: ActiveHostEndpoint): Boolean {
         val current = hostRepository.activeProfile.value
         return current != null &&
             current.id == host.id &&
             current.baseUrl == host.baseUrl &&
             current.pairedAtEpochMs == host.pairedAtEpochMs &&
             current.scope == host.scope &&
-            endpoint != null &&
             registry.snapshot() === endpoint
     }
 
-    private fun expireIfCurrent(host: HostProfile, endpoint: ActiveHostEndpoint?) {
+    private fun expireIfCurrent(host: HostProfile, endpoint: ActiveHostEndpoint) {
         if (isSameHost(host, endpoint)) {
-            endpoint?.let(registry::notifyUnauthorized)
+            registry.notifyUnauthorized(endpoint)
             sessionExpiry.expire(host)
         }
     }

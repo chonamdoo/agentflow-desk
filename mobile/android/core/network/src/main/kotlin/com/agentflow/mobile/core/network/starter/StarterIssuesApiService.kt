@@ -1,5 +1,6 @@
 package com.agentflow.mobile.core.network.starter
 
+import com.agentflow.mobile.core.network.interceptor.HostBinding
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -11,6 +12,7 @@ import retrofit2.Retrofit
 import retrofit2.http.GET
 import retrofit2.http.Path
 import retrofit2.http.Query
+import retrofit2.http.Tag
 
 @Serializable
 data class StarterIssueItemDto(
@@ -51,6 +53,7 @@ interface StarterIssuesApiService {
     suspend fun listStarterIssues(
         @Path("projectId") projectId: String,
         @Query("limit") limit: Int = 3,
+        @Tag binding: HostBinding,
     ): Response<StarterIssuesListResponseDto>
 
     @GET("api/projects/{projectId}/starter-issues/{number}")
@@ -59,6 +62,7 @@ interface StarterIssuesApiService {
         @Path("number") number: Long,
         @Query("repo") repo: String? = null,
         @Query("forSend") forSend: Boolean? = null,
+        @Tag binding: HostBinding,
     ): Response<StarterIssueRevalidationResponseDto>
 }
 
