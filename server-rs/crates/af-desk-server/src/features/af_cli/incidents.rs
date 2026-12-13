@@ -1237,9 +1237,7 @@ fn normalize_incidents_store(mut val: Value) -> Value {
     if !obj.get("signalsLedger").is_some_and(Value::is_object) {
         obj.insert("signalsLedger".to_string(), json!({}));
     }
-    if !obj.get("publishSupported").is_some_and(Value::is_boolean) {
-        obj.insert("publishSupported".to_string(), json!(true));
-    }
+    obj.insert("publishSupported".to_string(), json!(false));
     let draft_entries: Vec<(String, Value)> = obj
         .get("drafts")
         .and_then(Value::as_object)
@@ -1267,7 +1265,7 @@ fn empty_incidents_store() -> Value {
         "publishConfig": IncidentPublishConfig::default(),
         "dispatchLedger": IncidentDispatchLedger::default(),
         "signalsLedger": {},
-        "publishSupported": true,
+        "publishSupported": false,
     })
 }
 
@@ -1384,7 +1382,13 @@ fn build_incidents_overview_from_store(store: &Value) -> Value {
     }
 
     let publish_config = load_publish_config(&store);
-    let dispatch_ledger = load_dispatch_ledger(&store);
+    let mut dispatch_ledger = load_dispatch_ledger(&store);
+    if dispatch_ledger.records.len() > MAX_DISPATCH_RECORDS {
+        let excess = dispatch_ledger.records.len() - MAX_DISPATCH_RECORDS;
+        dispatch_ledger.records.drain(..excess);
+        dispatch_ledger.dropped_count = dispatch_ledger.dropped_count.saturating_add(excess as u64);
+    }
+    prune_delivery_keys(&mut dispatch_ledger, "");
     let approvals_by_id = load_approvals(&store);
     let mut approvals_by_draft: BTreeMap<String, IncidentApprovalRecord> = BTreeMap::new();
     for appr in approvals_by_id.values() {
@@ -1414,7 +1418,7 @@ fn build_incidents_overview_from_store(store: &Value) -> Value {
         "privateDrafts": private_drafts,
         "unobserved": [],
         "envOnly": [],
-        "publishSupported": true,
+        "publishSupported": false,
         "publishConfig": publish_config,
         "dispatchLedger": dispatch_ledger,
         "approvals": approvals_by_draft,
@@ -1570,14 +1574,6 @@ fn prune_delivery_keys(ledger: &mut IncidentDispatchLedger, keep_key: &str) {
             break;
         };
         ledger.delivery_keys.remove(&first_key);
-    }
-}
-
-fn store_dispatch_ledger(store: &mut Value, ledger: &IncidentDispatchLedger) {
-    if let Some(obj) = store.as_object_mut()
-        && let Ok(val) = serde_json::to_value(ledger)
-    {
-        obj.insert("dispatchLedger".to_string(), val);
     }
 }
 
@@ -1742,10 +1738,14 @@ fn resolve_target_repo(body: &Value, draft: Option<&Value>) -> Result<String, In
 }
 
 fn resolve_issue_number(
+    action: &str,
     body: &Value,
     draft: Option<&Value>,
     tracking: &IncidentTrackingRecord,
 ) -> Option<u64> {
+    if action == "create" {
+        return None;
+    }
     body.get("issueNumber")
         .or_else(|| body.get("issue_number"))
         .and_then(Value::as_u64)
@@ -3480,7 +3480,7 @@ pub fn execute_incident_action(
                     "action must be one of create, update, reopen, repro_execute",
                 ));
             }
-            let issue_number = resolve_issue_number(body, Some(draft), &tracking);
+            let issue_number = resolve_issue_number(&publish_action, body, Some(draft), &tracking);
             if publish_action == "reopen" && issue_number.is_none() {
                 return Err(IncidentHttpError::new(
                     StatusCode::BAD_REQUEST,
@@ -3596,8 +3596,8 @@ pub fn execute_incident_action(
                     }),
                 ));
             }
-            let mut approvals = load_approvals(&store);
-            let Some(approval) = approvals.get(approval_id).cloned() else {
+            let approvals = load_approvals(&store);
+            let Some(approval) = approvals.get(approval_id) else {
                 return Err(IncidentHttpError::with_extra(
                     StatusCode::FORBIDDEN,
                     "approval_not_found",
@@ -3624,7 +3624,7 @@ pub fn execute_incident_action(
                     }),
                 ));
             }
-            let issue_number = resolve_issue_number(body, Some(draft), &tracking);
+            let issue_number = resolve_issue_number(&publish_action, body, Some(draft), &tracking);
             if approval.draft_id != id
                 || approval.target_repo != target_repo
                 || approval.action != publish_action
@@ -3670,20 +3670,23 @@ pub fn execute_incident_action(
             );
             let delivery_key = explicit_delivery_key.unwrap_or_else(|| request_marker.clone());
 
-            let mut ledger = load_dispatch_ledger(&store);
+            let ledger = load_dispatch_ledger(&store);
             if let Some(existing_marker) = ledger.delivery_keys.get(&delivery_key).cloned() {
                 let matching_record = ledger.records.iter().rev().find(|rec| {
-                    rec.delivery_key == delivery_key || rec.request_marker == existing_marker
+                    rec.delivery_key == delivery_key && rec.request_marker == existing_marker
                 });
-                if let Some(rec) = matching_record
-                    && (rec.draft_id != id
+                if matching_record.is_none_or(|rec| {
+                    rec.draft_id != id
                         || rec.target_repo != target_repo
-                        || rec.action != publish_action)
-                {
+                        || rec.action != publish_action
+                        || rec.issue_number != issue_number
+                        || rec.state != "confirmed"
+                        || rec.external_requests_sent != 1
+                }) {
                     return Err(IncidentHttpError::with_extra(
                         StatusCode::CONFLICT,
                         "delivery_key_conflict",
-                        "webhookDeliveryId was already used for a different draft, targetRepo, or action.",
+                        "No matching confirmed delivery for this key and issue target.",
                         json!({
                             "realWorkCreated": false,
                             "sideEffectCount": 0,
@@ -3751,70 +3754,18 @@ pub fn execute_incident_action(
                 ));
             }
 
-            let mut used_approval = approval;
-            used_approval.used = true;
-            approvals.insert(used_approval.approval_id.clone(), used_approval.clone());
-            store_approval(&mut store, &used_approval);
-
-            let fingerprint = non_empty_json_str(draft.get("fingerprint"))
-                .unwrap_or(id.as_str())
-                .to_string();
-            let dispatch_record = IncidentDispatchRecord {
-                request_marker: request_marker.clone(),
-                delivery_key: delivery_key.clone(),
-                target_repo: target_repo.clone(),
-                draft_id: id.clone(),
-                fingerprint,
-                approval_id: approval_id.to_string(),
-                action: publish_action,
-                issue_number,
-                occurrence_ids: Vec::new(),
-                state: json!("confirmed"),
-                body_sha256,
-                external_requests_sent: 1,
-                created_at: now.clone(),
-                updated_at: now.clone(),
-            };
-            ledger.records.push(dispatch_record);
-            if ledger.records.len() > MAX_DISPATCH_RECORDS {
-                let excess = ledger.records.len() - MAX_DISPATCH_RECORDS;
-                ledger.records.drain(..excess);
-                ledger.dropped_count = ledger.dropped_count.saturating_add(excess as u64);
-            }
-            ledger
-                .delivery_keys
-                .insert(delivery_key.clone(), request_marker.clone());
-            prune_delivery_keys(&mut ledger, &delivery_key);
-            ledger.total_external_requests_sent =
-                ledger.total_external_requests_sent.saturating_add(1);
-            store_dispatch_ledger(&mut store, &ledger);
-
-            let record =
-                build_incident_record(&id, action, body, existing.as_ref(), Some(&tracking), &now);
-            if let Some(drafts) = store.get_mut("drafts").and_then(Value::as_object_mut) {
-                drafts.insert(id.clone(), record.clone());
-            }
-            if let Some(incidents) = store.get_mut("incidents").and_then(Value::as_array_mut) {
-                upsert_incident_list_entry(incidents, &id, &record);
-            }
-            persist_store(data_dir, &store)?;
-            Ok((
-                StatusCode::OK,
+            Err(IncidentHttpError::with_extra(
+                StatusCode::NOT_IMPLEMENTED,
+                "publish_unsupported",
+                "No external issue publisher is connected. The approval remains unused.",
                 json!({
-                    "ok": true,
-                    "id": id,
-                    "outcome": "published",
+                    "realWorkCreated": false,
+                    "sideEffectCount": 0,
+                    "outcome": "unsupported",
                     "target_repo": target_repo,
                     "draft_id": id,
-                    "request_marker": request_marker,
-                    "delivery_key": delivery_key,
                     "issue_number": issue_number,
-                    "state": "confirmed",
-                    "external_requests_sent": 1,
-                    "duplicate": false,
-                    "deliveriesForKey": 1,
-                    "totalExternalRequestsSent": ledger.total_external_requests_sent,
-                    "record": record,
+                    "external_requests_sent": 0,
                 }),
             ))
         }
@@ -4990,8 +4941,30 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    fn seed_historical_delivery(root: &std::path::Path, aid: &str, key: &str) {
+        let dir = root.join("data");
+        let mut snapshot = super::read_incidents_store(&dir);
+        let approval = &mut snapshot["approvals"][aid];
+        assert_eq!(approval["used"], false);
+        approval["used"] = json!(true);
+        let delivery_key = format!("webhook:{key}");
+        snapshot["dispatchLedger"] = json!({
+            "delivery_keys": { (delivery_key.clone()): "prior-request" },
+            "total_external_requests_sent": 1,
+            "records": [{
+                "request_marker": "prior-request", "delivery_key": delivery_key,
+                "target_repo": approval["target_repo"], "draft_id": approval["draft_id"],
+                "approval_id": aid, "action": approval["action"],
+                "issue_number": approval["existing_issue_number"], "state": "confirmed",
+                "body_sha256": approval["body_sha256"], "external_requests_sent": 1,
+                "created_at": approval["approved_at"], "updated_at": approval["approved_at"]
+            }]
+        });
+        super::persist_store(&dir, &snapshot).unwrap();
+    }
+
     #[tokio::test]
-    async fn explicit_approval_gate_and_single_delivery_webhook_dedup_on_publish() {
+    async fn explicit_approval_gate_and_historical_webhook_dedup_on_publish() {
         let (root, port, _state, task) = spawn_server("publish-gate", HostMode::Normal).await;
 
         let (st, rep) = send_request(
@@ -5059,6 +5032,37 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK, "publish-config failed: {cfg_resp}");
         assert_eq!(cfg_resp["publishConfig"]["enabled"], true);
+
+        let create = json!({
+            "draftId": draft_id,
+            "targetRepo": "chonamdoo/agentflow-desk",
+            "action": "create",
+            "issueNumber": null
+        });
+        let (st, approved) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/approve",
+            Some(TEST_TOKEN),
+            Some(&create),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(approved["existing_issue_number"], Value::Null);
+        let mut retry = create;
+        retry["approvalId"] = approved["approvalId"].clone();
+        retry["offline"] = json!(true);
+        let (st, blocked) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/publish",
+            Some(TEST_TOKEN),
+            Some(&retry),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(blocked["error"]["code"], "publish_offline");
+        assert_eq!(blocked["issue_number"], Value::Null);
 
         let (st, no_appr) = send_request(
             port,
@@ -5225,12 +5229,11 @@ mod tests {
             })),
         )
         .await;
-        assert_eq!(st, StatusCode::OK, "first approved publish failed: {pub1}");
-        assert_eq!(pub1["duplicate"], false);
-        assert_eq!(pub1["outcome"], "published");
-        assert_eq!(pub1["state"], "confirmed");
-        assert_eq!(pub1["external_requests_sent"], 1);
-        assert_eq!(pub1["totalExternalRequestsSent"], 1);
+        assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(pub1["error"]["code"], "publish_unsupported");
+        assert_eq!(pub1["external_requests_sent"], 0);
+        assert_eq!(pub1["sideEffectCount"], 0);
+        seed_historical_delivery(&root, &approval_id_2, "wh-reopen-844-once");
 
         let (st, pub_dup_same_appr) = send_request(
             port,
@@ -5540,14 +5543,17 @@ mod tests {
             })),
         )
         .await;
+        assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(online_pub["error"]["code"], "publish_unsupported");
+        assert_eq!(online_pub["external_requests_sent"], 0);
+        let (st, after_retry) =
+            send_request(port, "GET", "/api/af/incidents", Some(TEST_TOKEN), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(after_retry["approvals"][&draft_id]["used"], false);
         assert_eq!(
-            st,
-            StatusCode::OK,
-            "online retry after offline should succeed: {online_pub}"
+            after_retry["dispatchLedger"],
+            store_before_online["dispatchLedger"]
         );
-        assert_eq!(online_pub["outcome"], "published");
-        assert_eq!(online_pub["external_requests_sent"], 1);
-        assert_eq!(online_pub["totalExternalRequestsSent"], 1);
 
         let (hold_root, hold_port, _hold_state, hold_task) =
             spawn_server("boot-hold", HostMode::BootHold).await;
@@ -5587,7 +5593,7 @@ mod tests {
         assert!(empty_overview["unobserved"].is_array());
         assert!(empty_overview["envOnly"].is_array());
         assert!(empty_overview["diagnosticDrafts"].is_array());
-        assert_eq!(empty_overview["publishSupported"], true);
+        assert_eq!(empty_overview["publishSupported"], false);
         assert_eq!(empty_overview["publishConfig"]["schema"], 1);
         assert_eq!(empty_overview["publishConfig"]["enabled"], false);
         assert_eq!(
@@ -5779,13 +5785,13 @@ mod tests {
             })),
         )
         .await;
-        assert_eq!(st, StatusCode::OK, "publish failed: {pub_resp}");
-        assert_eq!(pub_resp["outcome"], "published");
+        assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(pub_resp["outcome"], "unsupported");
         assert_eq!(pub_resp["target_repo"], "chonamdoo/agentflow-desk");
         assert_eq!(pub_resp["draft_id"], share_id);
         assert_eq!(pub_resp["issue_number"], 844);
-        assert_eq!(pub_resp["state"], "confirmed");
-        assert_eq!(pub_resp["external_requests_sent"], 1);
+        assert!(pub_resp.get("state").is_none());
+        assert_eq!(pub_resp["external_requests_sent"], 0);
 
         let (st, full_overview) =
             send_request(port, "GET", "/api/af/incidents", Some(TEST_TOKEN), None).await;
@@ -5811,15 +5817,13 @@ mod tests {
         assert_eq!(priv_drafts[0]["visibility"], "private");
 
         assert_eq!(full_overview["approvals"][&share_id]["action"], "reopen");
-        assert_eq!(full_overview["approvals"][&share_id]["used"], true);
+        assert_eq!(full_overview["approvals"][&share_id]["used"], false);
         assert_eq!(full_overview["tracking"][&share_id]["draftId"], share_id);
         let ledger_records = full_overview["dispatchLedger"]["records"]
             .as_array()
             .expect("dispatch records");
-        assert_eq!(ledger_records.len(), 1);
-        assert!(ledger_records[0]["fingerprint"].is_string());
-        assert!(ledger_records[0]["occurrence_ids"].is_array());
-        assert_eq!(ledger_records[0]["state"], "confirmed");
+        assert!(ledger_records.is_empty());
+        assert_eq!(full_overview["dispatchLedger"]["delivery_keys"], json!({}));
 
         let (st, single_draft) = send_request(
             port,
@@ -6456,8 +6460,9 @@ mod tests {
             })),
         )
         .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(pub_a["external_requests_sent"], 1);
+        assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(pub_a["external_requests_sent"], 0);
+        seed_historical_delivery(&root, &aid_a, "wh-cross-draft-collision");
 
         let (st, appr_b) = send_request(
             port,

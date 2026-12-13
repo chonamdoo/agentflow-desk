@@ -4319,19 +4319,22 @@ mod tests {
             }
         }
 
+        let err = crate::features::af_cli::incidents::execute_incident_action(
+            &dir,
+            owner,
+            mode,
+            "publish",
+            &json!({
+                "id": id, "draftId": id, "targetRepo": "chonamdoo/agentflow-desk",
+                "action": "update", "issueNumber": 77, "approvalId": approval_id,
+                "publishedUrl": "https://example.invalid/77"
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "publish_unsupported");
+        assert_eq!(err.extra.unwrap()["external_requests_sent"], 0);
+
         let post_approval_actions = [
-            (
-                "publish",
-                json!({
-                    "id": id,
-                    "draftId": id,
-                    "targetRepo": "chonamdoo/agentflow-desk",
-                    "action": "update",
-                    "issueNumber": 77,
-                    "approvalId": approval_id,
-                    "publishedUrl": "https://example.invalid/77"
-                }),
-            ),
             (
                 "evaluate-reopen",
                 json!({ "id": id, "binaryVersion": "0.2.0", "provenanceVerified": true, "binaryFixIncluded": false }),
