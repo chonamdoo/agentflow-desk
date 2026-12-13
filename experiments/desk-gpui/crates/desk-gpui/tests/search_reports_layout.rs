@@ -335,6 +335,7 @@ fn measure_search_modal(
         project_filter: None,
         provider_filter: None,
         kind_filter: None,
+        include_archived: false,
         hits: &hits,
         selected_index: 0,
         loading: false,
@@ -1735,6 +1736,7 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
                 q: "G21-E2E-MATCH".to_string(),
                 project_id: None,
                 session_id: None,
+                include_archived: None,
                 limit: Some(50),
                 cursor: None,
             }),
@@ -1746,6 +1748,7 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
                 q: "G21-E2E-MATCH".to_string(),
                 project_id: None,
                 session_id: None,
+                include_archived: None,
                 limit: Some(50),
                 cursor: independent_page1.next_cursor.clone(),
             }),
@@ -1928,7 +1931,11 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
         .last()
         .cloned()
         .ok_or_else(|| "page 1 on_search was not triggered".to_string())?;
-    if append1 || q1.cursor.is_some() || q1.q != "G21-E2E-MATCH" {
+    if append1
+        || q1.cursor.is_some()
+        || q1.q != "G21-E2E-MATCH"
+        || q1.include_archived != Some(false)
+    {
         return Err(format!("unexpected page 1 query: append={append1}, {q1:?}"));
     }
 
@@ -2278,6 +2285,150 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
             "expected recovery after same-port restart, got hits={} err={:?}",
             modal.read(cx).visible_hit_count(),
             modal.read(cx).error_kind()
+        ));
+    }
+
+    let archived_sid = expected_52.session_id.clone();
+    rt.block_on(client.archive_session(&archived_sid, false))
+        .map_err(|e| format!("archive session for C02 E2E: {e}"))?;
+    let default_server_resp = rt
+        .block_on(
+            client.search_transcripts_server(&ServerTranscriptSearchQuery::new("G21-E2E-MATCH")),
+        )
+        .map_err(|e| format!("default omitted includeArchived check: {e}"))?;
+    if default_server_resp.hits.is_empty() {
+        return Err(
+            "expected server default (omitted includeArchived) to preserve includeArchived=true"
+                .to_string(),
+        );
+    }
+
+    let _ = e2e_win.update(cx, |_, window, cx| {
+        modal.update(cx, |m, cx| {
+            m.set_snapshot_context(
+                Vec::new(),
+                HashMap::from([(
+                    archived_sid.clone(),
+                    SearchSessionMeta {
+                        id: archived_sid.clone(),
+                        title: "G21 Search Session".to_string(),
+                        project_id: None,
+                        provider: "claude".to_string(),
+                        role: "agent".to_string(),
+                        status: "archived".to_string(),
+                        archived: true,
+                    },
+                )]),
+                cx,
+            );
+        });
+        window.draw(cx).clear();
+    });
+    let (gen_active_after_archive, q_active_after_archive, _) = issued
+        .lock()
+        .expect("lock issued")
+        .last()
+        .cloned()
+        .ok_or_else(|| "missing gen after archiving session".to_string())?;
+    if q_active_after_archive.include_archived != Some(false) {
+        return Err(format!(
+            "expected active search after archive to send includeArchived=false, got {q_active_after_archive:?}"
+        ));
+    }
+    let active_after_archive = rt
+        .block_on(client.search_transcripts_server(&q_active_after_archive))
+        .map_err(|e| format!("active search after archive: {e}"))?;
+    if !active_after_archive.hits.is_empty() {
+        return Err(format!(
+            "expected 0 active hits after archiving session, got {}",
+            active_after_archive.hits.len()
+        ));
+    }
+    let _ = e2e_win.update(cx, |_, window, cx| {
+        modal.update(cx, |m, cx| {
+            m.apply_search_result(
+                gen_active_after_archive,
+                false,
+                Ok(active_after_archive),
+                cx,
+            );
+        });
+        window.draw(cx).clear();
+        if let Some(toggle) = click_probe
+            .borrow()
+            .get("global-search-include-archived")
+            .cloned()
+        {
+            toggle(window, cx);
+        }
+        window.draw(cx).clear();
+    });
+    if !modal.read(cx).include_archived() {
+        return Err(
+            "expected include-archived toggle pill click to enable include_archived".to_string(),
+        );
+    }
+    let (gen_with_archived, q_with_archived, _) = issued
+        .lock()
+        .expect("lock issued")
+        .last()
+        .cloned()
+        .ok_or_else(|| "missing gen after enabling include_archived".to_string())?;
+    if q_with_archived.include_archived != Some(true) {
+        return Err(format!(
+            "expected include_archived toggle ON to send includeArchived=true, got {q_with_archived:?}"
+        ));
+    }
+    let archived_page = rt
+        .block_on(client.search_transcripts_server(&q_with_archived))
+        .map_err(|e| format!("search with includeArchived=true: {e}"))?;
+    let _ = e2e_win.update(cx, |_, window, cx| {
+        modal.update(cx, |m, cx| {
+            m.apply_search_result(gen_with_archived, false, Ok(archived_page), cx);
+        });
+        window.draw(cx).clear();
+    });
+    if modal.read(cx).visible_hit_count() != 50 {
+        return Err(format!(
+            "expected 50 hits when include_archived=true, got {}",
+            modal.read(cx).visible_hit_count()
+        ));
+    }
+    let _ = e2e_win.update(cx, |_, window, cx| {
+        if let Some(toggle) = click_probe
+            .borrow()
+            .get("global-search-include-archived")
+            .cloned()
+        {
+            toggle(window, cx);
+        }
+        window.draw(cx).clear();
+    });
+    let (gen_active_again, q_active_again, _) = issued
+        .lock()
+        .expect("lock issued")
+        .last()
+        .cloned()
+        .ok_or_else(|| "missing gen after disabling include_archived".to_string())?;
+    if modal.read(cx).include_archived() || q_active_again.include_archived != Some(false) {
+        return Err(format!(
+            "expected include_archived toggle OFF to send includeArchived=false, got flag={} q={q_active_again:?}",
+            modal.read(cx).include_archived()
+        ));
+    }
+    let active_again = rt
+        .block_on(client.search_transcripts_server(&q_active_again))
+        .map_err(|e| format!("search after disabling include_archived: {e}"))?;
+    let _ = e2e_win.update(cx, |_, window, cx| {
+        modal.update(cx, |m, cx| {
+            m.apply_search_result(gen_active_again, false, Ok(active_again), cx);
+        });
+        window.draw(cx).clear();
+    });
+    if modal.read(cx).visible_hit_count() != 0 {
+        return Err(format!(
+            "expected 0 hits after toggling include_archived OFF, got {}",
+            modal.read(cx).visible_hit_count()
         ));
     }
 

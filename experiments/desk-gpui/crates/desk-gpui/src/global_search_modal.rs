@@ -182,14 +182,32 @@ pub fn can_submit_search_query(query: &str) -> bool {
 }
 
 /// Filters hits by active provider and location kind without mutating the underlying results.
+#[cfg(test)]
 pub fn filter_search_hits<'a>(
     hits: &'a [ServerTranscriptSearchHit],
     sessions: &HashMap<String, SearchSessionMeta>,
     provider_filter: Option<&str>,
     kind_filter: Option<&str>,
 ) -> Vec<&'a ServerTranscriptSearchHit> {
+    filter_search_hits_with_archived(hits, sessions, provider_filter, kind_filter, true)
+}
+
+pub fn filter_search_hits_with_archived<'a>(
+    hits: &'a [ServerTranscriptSearchHit],
+    sessions: &HashMap<String, SearchSessionMeta>,
+    provider_filter: Option<&str>,
+    kind_filter: Option<&str>,
+    include_archived: bool,
+) -> Vec<&'a ServerTranscriptSearchHit> {
     hits.iter()
         .filter(|hit| {
+            if !include_archived
+                && sessions
+                    .get(&hit.session_id)
+                    .is_some_and(|session| session.archived)
+            {
+                return false;
+            }
             if let Some(provider) = provider_filter
                 && !provider.is_empty()
             {
@@ -212,14 +230,25 @@ pub fn filter_search_hits<'a>(
         .collect()
 }
 
-/// Counts visible location categories across hits matching the current provider filter.
+#[cfg(test)]
 pub fn collect_location_counts(
     hits: &[ServerTranscriptSearchHit],
     sessions: &HashMap<String, SearchSessionMeta>,
     provider_filter: Option<&str>,
 ) -> Vec<(&'static str, usize)> {
+    collect_location_counts_with_archived(hits, sessions, provider_filter, true)
+}
+
+pub fn collect_location_counts_with_archived(
+    hits: &[ServerTranscriptSearchHit],
+    sessions: &HashMap<String, SearchSessionMeta>,
+    provider_filter: Option<&str>,
+    include_archived: bool,
+) -> Vec<(&'static str, usize)> {
     let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-    for hit in filter_search_hits(hits, sessions, provider_filter, None) {
+    for hit in
+        filter_search_hits_with_archived(hits, sessions, provider_filter, None, include_archived)
+    {
         let label = hit_kind_label_ko(&hit.kind, hit.tool_kind.as_deref());
         *counts.entry(label).or_insert(0) += 1;
     }
@@ -546,6 +575,7 @@ pub struct GlobalSearchModal {
     project_filter: Option<String>,
     provider_filter: Option<String>,
     kind_filter: Option<String>,
+    include_archived: bool,
     hits: Vec<ServerTranscriptSearchHit>,
     hit_row_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     executed_query: String,
@@ -580,6 +610,7 @@ impl GlobalSearchModal {
             project_filter: None,
             provider_filter: None,
             kind_filter: None,
+            include_archived: false,
             hits: Vec::new(),
             hit_row_bounds: Rc::new(RefCell::new(Vec::new())),
             executed_query: String::new(),
@@ -712,6 +743,19 @@ impl GlobalSearchModal {
         self.gen_state.highest_auth_ok_gen()
     }
 
+    pub fn include_archived(&self) -> bool {
+        self.include_archived
+    }
+
+    pub fn set_include_archived(&mut self, include_archived: bool, cx: &mut Context<Self>) {
+        if self.include_archived != include_archived {
+            self.include_archived = include_archived;
+            self.prune_unavailable_kind_filter();
+            self.trigger_search(None, false, cx);
+            cx.notify();
+        }
+    }
+
     pub fn set_project_filter(&mut self, project_id: Option<String>, cx: &mut Context<Self>) {
         if self.project_filter != project_id {
             self.project_filter = project_id;
@@ -739,8 +783,12 @@ impl GlobalSearchModal {
         let Some(active_kind) = self.kind_filter.as_deref() else {
             return;
         };
-        let available =
-            collect_location_counts(&self.hits, &self.sessions, self.provider_filter.as_deref());
+        let available = collect_location_counts_with_archived(
+            &self.hits,
+            &self.sessions,
+            self.provider_filter.as_deref(),
+            self.include_archived,
+        );
         if !available.iter().any(|(label, _)| *label == active_kind) {
             self.kind_filter = None;
         }
@@ -829,6 +877,7 @@ impl GlobalSearchModal {
         self.sessions.clear();
         self.project_filter = None;
         self.provider_filter = None;
+        self.include_archived = false;
         self.set_registry(Default::default());
         cx.notify();
     }
@@ -1115,6 +1164,7 @@ impl GlobalSearchModal {
             q,
             project_id: self.project_filter.clone(),
             session_id: None,
+            include_archived: Some(self.include_archived),
             limit: Some(SEARCH_PAGE_LIMIT),
             cursor: effective_cursor,
         };
@@ -1123,11 +1173,12 @@ impl GlobalSearchModal {
     }
 
     fn visible_hits(&self) -> Vec<&ServerTranscriptSearchHit> {
-        filter_search_hits(
+        filter_search_hits_with_archived(
             &self.hits,
             &self.sessions,
             self.provider_filter.as_deref(),
             self.kind_filter.as_deref(),
+            self.include_archived,
         )
     }
 
@@ -1841,6 +1892,7 @@ pub struct GlobalSearchRenderSnapshot<'a> {
     pub project_filter: Option<&'a str>,
     pub provider_filter: Option<&'a str>,
     pub kind_filter: Option<&'a str>,
+    pub include_archived: bool,
     pub hits: &'a [ServerTranscriptSearchHit],
     pub selected_index: usize,
     pub loading: bool,
@@ -1892,6 +1944,17 @@ pub fn build_global_search_card_shell(
         .child(filter_bar)
         .child(body_viewport)
         .child(footer_bar)
+}
+
+fn make_toggle_archived_click_handler(
+    modal: Entity<GlobalSearchModal>,
+) -> GlobalSearchClickHandler {
+    Rc::new(move |_, app| {
+        modal.update(app, |this, cx| {
+            let next = !this.include_archived();
+            this.set_include_archived(next, cx);
+        });
+    })
 }
 
 fn make_load_more_click_handler(
@@ -2142,9 +2205,30 @@ pub fn render_global_search_surface(
         provider_row = provider_row.child(pill);
     }
 
+    let mut archived_pill = render_filter_pill(
+        "global-search-include-archived",
+        "보관 포함",
+        snap.include_archived,
+        palette,
+    );
+    if let Some(m) = modal_entity.clone() {
+        let next_include = !snap.include_archived;
+        archived_pill = archived_pill.on_click(move |_, _, app| {
+            m.update(app, |this, cx| {
+                this.set_include_archived(next_include, cx);
+            });
+        });
+    }
+    provider_row = provider_row.child(archived_pill);
+
     filter_rows = filter_rows.child(project_row).child(provider_row);
 
-    let location_counts = collect_location_counts(snap.hits, snap.sessions, snap.provider_filter);
+    let location_counts = collect_location_counts_with_archived(
+        snap.hits,
+        snap.sessions,
+        snap.provider_filter,
+        snap.include_archived,
+    );
     if !location_counts.is_empty() {
         let total_loc: usize = location_counts.iter().map(|(_, c)| *c).sum();
         let mut kind_all = render_filter_pill(
@@ -2188,11 +2272,12 @@ pub fn render_global_search_surface(
         filter_rows = filter_rows.child(kind_row);
     }
 
-    let visible = filter_search_hits(
+    let visible = filter_search_hits_with_archived(
         snap.hits,
         snap.sessions,
         snap.provider_filter,
         snap.kind_filter,
+        snap.include_archived,
     );
     let clamped_selected = snap.selected_index.min(visible.len().saturating_sub(1));
     let mut results_col = div()
@@ -2576,6 +2661,7 @@ impl Render for GlobalSearchModal {
             project_filter: self.project_filter.as_deref(),
             provider_filter: self.provider_filter.as_deref(),
             kind_filter: self.kind_filter.as_deref(),
+            include_archived: self.include_archived,
             hits: &self.hits,
             selected_index: self.selected_index,
             loading: self.loading,
@@ -2586,6 +2672,10 @@ impl Render for GlobalSearchModal {
 
         if let Some(probe) = &self.click_probe {
             let mut map = probe.borrow_mut();
+            map.insert(
+                "global-search-include-archived",
+                make_toggle_archived_click_handler(cx.entity().clone()),
+            );
             if let Some(cursor) = self.next_cursor.clone() {
                 map.insert(
                     "global-search-load-more",
@@ -2782,6 +2872,7 @@ mod tests {
                 project_filter: None,
                 provider_filter: None,
                 kind_filter: None,
+                include_archived: false,
                 hits: &hits,
                 selected_index: 0,
                 loading: false,
@@ -3065,6 +3156,7 @@ mod tests {
                 project_filter: None,
                 provider_filter: None,
                 kind_filter: None,
+                include_archived: false,
                 hits: &hits,
                 selected_index: 0,
                 loading: false,
@@ -3075,5 +3167,21 @@ mod tests {
             let scroll = ScrollHandle::new();
             let _card = render_global_search_surface(&snap, &scroll, None, palette);
         }
+    }
+
+    #[test]
+    fn archived_filter_excludes_archived_hits_by_default_and_includes_when_enabled() {
+        let hits = sample_hits();
+        let sessions = sample_sessions();
+        let active_only = filter_search_hits_with_archived(&hits, &sessions, None, None, false);
+        assert_eq!(active_only.len(), 1);
+        assert_eq!(active_only[0].session_id, "s-1");
+        let active_counts = collect_location_counts_with_archived(&hits, &sessions, None, false);
+        assert_eq!(active_counts, vec![("명령", 1)]);
+
+        let with_archived = filter_search_hits_with_archived(&hits, &sessions, None, None, true);
+        assert_eq!(with_archived.len(), 2);
+        let all_counts = collect_location_counts_with_archived(&hits, &sessions, None, true);
+        assert_eq!(all_counts, vec![("답변", 1), ("명령", 1)]);
     }
 }
