@@ -1,0 +1,1627 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration as StdDuration, SystemTime, UNIX_EPOCH};
+
+use af_desk_db::DeskDb;
+use af_desk_db::doctor_probe::probe_readonly;
+use af_desk_db::rusqlite::{Connection, params};
+use af_desk_db::write_usage::{
+    CodexCumulativeContext, RecordRateLimitWindowInput, RecordTurnUsageInput,
+};
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::session_runner::extract_cli_usage_snapshot;
+use bytes::Bytes;
+use chrono::{Duration, Utc};
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TOKEN: &str = "c37-usage-unknown-vs-zero-install-token-9876543210abcdef";
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "af-c37-{label}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+struct ServerFixture {
+    server: RunningServer,
+    root: PathBuf,
+    data_dir: PathBuf,
+}
+
+impl ServerFixture {
+    async fn start(label: &str) -> Self {
+        let root = temp_dir(label);
+        let data_dir = root.join("data");
+        let lock_dir = root.join("lock");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        fs::create_dir_all(&lock_dir).expect("mkdir lock");
+        let server = spawn_server(
+            Config {
+                port: 0,
+                host: "127.0.0.1".to_string(),
+                token: TOKEN.to_string(),
+                allowed_origins: Vec::new(),
+                legacy_upstream: None,
+                shadow_log: None,
+                lock_home: lock_dir,
+                data_dir: Some(data_dir.clone()),
+                web_dir: None,
+                migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+                version: "c37-e2e".to_string(),
+                instance_id: format!("inst-{label}"),
+                attach_port: None,
+                headless_host: true,
+                host_mode: HostMode::Normal,
+                resume_cmd: None,
+            },
+            None,
+        )
+        .await
+        .expect("spawn server");
+        Self {
+            server,
+            root,
+            data_dir,
+        }
+    }
+
+    fn open_db(&self) -> DeskDb {
+        DeskDb::open(
+            &self.data_dir.join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db")
+    }
+
+    async fn req_raw(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, String) {
+        let port = self.server.port();
+        let socket = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let payload = body
+            .map(|v| serde_json::to_vec(&v).expect("encode json"))
+            .unwrap_or_default();
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{port}"))
+            .header("authorization", format!("Bearer {TOKEN}"));
+        if !payload.is_empty() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let req = builder
+            .body(Full::new(Bytes::from(payload)))
+            .expect("build request");
+        let resp = sender.send_request(req).await.expect("send request");
+        let status = resp.status();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("read body")
+            .to_bytes();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    async fn req_json(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let (status, raw) = self.req_raw(method, path, body).await;
+        let parsed = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        (status, parsed)
+    }
+
+    async fn wait_session_idle(&self, session_id: &str, min_turns: usize) -> Value {
+        tokio::time::timeout(StdDuration::from_secs(15), async {
+            loop {
+                let (status, snap) = self
+                    .req_json(
+                        Method::GET,
+                        &format!("/api/sessions/{session_id}/snapshot"),
+                        None,
+                    )
+                    .await;
+                assert_eq!(status, StatusCode::OK);
+                let done_turns = snap["turns"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|t| {
+                                t["status"] != "running"
+                                    && t["status"] != "starting"
+                                    && t["status"] != "queued"
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if snap["session"]["status"] == "idle" && done_turns >= min_turns {
+                    return snap;
+                }
+                tokio::time::sleep(StdDuration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("wait session idle")
+    }
+
+    async fn restart(self, label: &str, fake_cli: Option<PathBuf>) -> Self {
+        let root = self.root;
+        let data_dir = self.data_dir;
+        self.server.shutdown().await;
+        let lock_dir = root.join("lock");
+        let server = spawn_server(
+            Config {
+                port: 0,
+                host: "127.0.0.1".to_string(),
+                token: TOKEN.to_string(),
+                allowed_origins: Vec::new(),
+                legacy_upstream: None,
+                shadow_log: None,
+                lock_home: lock_dir,
+                data_dir: Some(data_dir.clone()),
+                web_dir: None,
+                migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+                version: "c37-e2e".to_string(),
+                instance_id: format!("inst-{label}-restarted"),
+                attach_port: None,
+                headless_host: true,
+                host_mode: HostMode::Normal,
+                resume_cmd: None,
+            },
+            None,
+        )
+        .await
+        .expect("respawn server");
+        if let Some(cli) = fake_cli {
+            server.set_test_provider_bin(Some(cli));
+        }
+        Self {
+            server,
+            root,
+            data_dir,
+        }
+    }
+
+    async fn finish(self) {
+        self.server.shutdown().await;
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[tokio::test]
+async fn fresh_db_distinguishes_no_data_from_observed_zero_across_usage_and_budgets() {
+    let fx = ServerFixture::start("fresh-db").await;
+    let (st, _) = fx
+        .req_json(
+            Method::PUT,
+            "/api/usage/settings",
+            Some(json!({
+                "timezone": "UTC",
+                "prices": [],
+                "budgets": [{
+                    "id": "b-daily-fresh",
+                    "projectId": null,
+                    "period": "daily",
+                    "limitUsd": 10.0,
+                    "warnAtPercent": 80,
+                    "enabled": true
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let (st, report) = fx
+        .req_json(
+            Method::GET,
+            &format!("/api/usage/report?from={today}&to={today}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(report["totals"]["turns"], 0);
+    assert_eq!(report["totals"]["costUsd"], 0.0);
+    assert!(report["totals"]["resolvedCostUsd"].is_null());
+    assert_eq!(report["totals"]["costStatus"], "no_data");
+    assert!(report["averages"]["perSessionUsd"].is_null());
+    assert!(report["averages"]["perMergedPrUsd"].is_null());
+    assert_eq!(report["averages"]["costStatus"], "no_data");
+
+    let (st, breakdown) = fx
+        .req_json(
+            Method::GET,
+            &format!("/api/usage/breakdown?groupBy=provider&from={today}&to={today}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(breakdown["totals"]["costUsd"].is_null());
+    assert!(breakdown["totals"]["resolvedCostUsd"].is_null());
+    assert_eq!(breakdown["totals"]["costStatus"], "no_data");
+    assert!(breakdown["afRunSummary"]["costUsd"].is_null());
+
+    let (st, budgets) = fx.req_json(Method::GET, "/api/usage/budgets", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let b0 = &budgets["budgets"][0];
+    assert_eq!(b0["spentUsd"], 0.0);
+    assert_eq!(b0["knownSpentUsd"], 0.0);
+    assert!(b0["resolvedSpentUsd"].is_null());
+    assert!(b0["resolvedPercent"].is_null());
+    assert_eq!(b0["turns"], 0);
+    assert_eq!(b0["unpricedTurns"], 0);
+    assert_eq!(b0["costStatus"], "no_data");
+    assert_eq!(b0["evaluationStatus"], "no_usage");
+    assert_eq!(b0["state"], "ok");
+
+    let (st, sess) = fx
+        .req_json(Method::GET, "/api/usage/sessions/never-ran", None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sess["turns"], 0);
+    assert!(sess["totals"]["resolvedCostUsd"].is_null());
+    assert_eq!(sess["totals"]["costStatus"], "no_data");
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn observed_zero_is_distinct_from_unpriced_and_partial_across_all_three_providers() {
+    let fx = ServerFixture::start("zero-vs-unpriced").await;
+    let db = fx.open_db();
+    let now_ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+
+    let (st, _) = fx
+        .req_json(
+            Method::PUT,
+            "/api/usage/settings",
+            Some(json!({
+                "timezone": "UTC",
+                "prices": [],
+                "budgets": [
+                    {
+                        "id": "b-proj-zero",
+                        "projectId": "p-zero",
+                        "period": "daily",
+                        "limitUsd": 5.0,
+                        "warnAtPercent": 80,
+                        "enabled": true
+                    },
+                    {
+                        "id": "b-proj-unpriced",
+                        "projectId": "p-unpriced",
+                        "period": "daily",
+                        "limitUsd": 5.0,
+                        "warnAtPercent": 80,
+                        "enabled": true
+                    },
+                    {
+                        "id": "b-proj-partial",
+                        "projectId": "p-partial",
+                        "period": "daily",
+                        "limitUsd": 5.0,
+                        "warnAtPercent": 80,
+                        "enabled": true
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    db.with_conn(|conn| {
+        for (pid, name) in [
+            ("p-zero", "Zero Observed"),
+            ("p-unpriced", "Unpriced Only"),
+            ("p-partial", "Partial Priced"),
+        ] {
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, is_git_repo, created_at, updated_at)
+                 VALUES (?1, 'local', ?2, ?1, '/tmp', 1, ?3, ?3)",
+                params![pid, name, now_ts],
+            )?;
+        }
+        conn.execute(
+            "INSERT INTO sessions (id, project_id, role, started_by, purpose, title, work_key, scope, provider, autonomy, status, cwd, pr, created_at, updated_at)
+             VALUES ('s-unpriced-merged', 'p-unpriced', 'agent', '{\"kind\":\"user\"}', 'Unpriced PR', 'Unpriced PR', 'wk-u', '{}', 'agy', 'auto', 'idle', '/tmp', '{\"number\":7,\"url\":\"https://example.invalid/pr/7\",\"state\":\"merged\"}', ?1, ?1)",
+            params![now_ts],
+        )?;
+        conn.execute(
+            "INSERT INTO sessions (id, project_id, role, started_by, purpose, title, work_key, scope, provider, autonomy, status, cwd, pr, created_at, updated_at)
+             VALUES ('s-zero-merged', 'p-zero', 'agent', '{\"kind\":\"user\"}', 'Zero PR', 'Zero PR', 'wk-z', '{}', 'claude', 'auto', 'idle', '/tmp', '{\"number\":8,\"url\":\"https://example.invalid/pr/8\",\"state\":\"merged\"}', ?1, ?1)",
+            params![now_ts],
+        )?;
+        Ok(())
+    })
+    .expect("seed projects and sessions");
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "s-zero-merged".to_string(),
+        turn_id: "t-zero".to_string(),
+        thread_id: "th-zero".to_string(),
+        project_id: Some("p-zero".to_string()),
+        provider: "claude".to_string(),
+        model: "claude-sonnet-5-5".to_string(),
+        role: "agent".to_string(),
+        source: "user".to_string(),
+        input_tokens: 0,
+        output_tokens: 0,
+        reported_cost_usd: Some(0.0),
+        ts: Some(now_ts.clone()),
+        ..Default::default()
+    })
+    .expect("record observed zero");
+
+    for (idx, (provider, model)) in [
+        ("claude", "default"),
+        ("codex", "mystery-codex-99"),
+        ("agy", "mystery-agy-99"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        db.record_turn_usage(RecordTurnUsageInput {
+            session_id: "s-unpriced-merged".to_string(),
+            turn_id: format!("t-unpriced-{idx}"),
+            thread_id: "th-unpriced".to_string(),
+            project_id: Some("p-unpriced".to_string()),
+            provider: (*provider).to_string(),
+            model: (*model).to_string(),
+            role: "agent".to_string(),
+            source: "automation".to_string(),
+            automation_id: Some("auto-unpriced".to_string()),
+            input_tokens: 50_000,
+            output_tokens: 5_000,
+            reported_cost_usd: None,
+            ts: Some(now_ts.clone()),
+            ..Default::default()
+        })
+        .expect("record unpriced");
+    }
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "s-partial".to_string(),
+        turn_id: "t-partial-known".to_string(),
+        thread_id: "th-partial".to_string(),
+        project_id: Some("p-partial".to_string()),
+        provider: "claude".to_string(),
+        model: "claude-sonnet-5-5".to_string(),
+        role: "agent".to_string(),
+        source: "user".to_string(),
+        input_tokens: 1000,
+        output_tokens: 500,
+        reported_cost_usd: Some(1.25),
+        ts: Some(now_ts.clone()),
+        ..Default::default()
+    })
+    .expect("record partial known");
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "s-partial".to_string(),
+        turn_id: "t-partial-unknown".to_string(),
+        thread_id: "th-partial".to_string(),
+        project_id: Some("p-partial".to_string()),
+        provider: "codex".to_string(),
+        model: "mystery-codex-99".to_string(),
+        role: "agent".to_string(),
+        source: "user".to_string(),
+        input_tokens: 20_000,
+        output_tokens: 5_000,
+        reported_cost_usd: None,
+        ts: Some(now_ts.clone()),
+        ..Default::default()
+    })
+    .expect("record partial unknown");
+
+    let (st, zero_report) = fx
+        .req_json(
+            Method::GET,
+            &format!("/api/usage/report?from={today}&to={today}&projectId=p-zero"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(zero_report["totals"]["turns"], 1);
+    assert_eq!(zero_report["totals"]["unpricedTurns"], 0);
+    assert_eq!(zero_report["totals"]["resolvedCostUsd"], 0.0);
+    assert_eq!(zero_report["totals"]["costStatus"], "reported");
+    assert_eq!(zero_report["averages"]["perSessionUsd"], 0.0);
+    assert_eq!(zero_report["averages"]["perMergedPrUsd"], 0.0);
+    assert_eq!(zero_report["topSessions"][0]["resolvedCostUsd"], 0.0);
+    assert_eq!(zero_report["topSessions"][0]["costStatus"], "reported");
+    assert_eq!(zero_report["series"]["provider"][0]["resolvedCostUsd"], 0.0);
+    assert_eq!(
+        zero_report["series"]["provider"][0]["dailyResolvedCostUsd"][0],
+        0.0
+    );
+
+    let (st, unpriced_report) = fx
+        .req_json(
+            Method::GET,
+            &format!("/api/usage/report?from={today}&to={today}&projectId=p-unpriced"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(unpriced_report["totals"]["turns"], 3);
+    assert_eq!(unpriced_report["totals"]["unpricedTurns"], 3);
+    assert!(unpriced_report["totals"]["resolvedCostUsd"].is_null());
+    assert_eq!(unpriced_report["totals"]["costStatus"], "unknown");
+    assert!(unpriced_report["averages"]["perSessionUsd"].is_null());
+    assert!(unpriced_report["averages"]["perMergedPrUsd"].is_null());
+    assert_eq!(unpriced_report["topSessions"][0]["unpricedTurns"], 3);
+    assert!(unpriced_report["topSessions"][0]["resolvedCostUsd"].is_null());
+    assert_eq!(unpriced_report["topSessions"][0]["costStatus"], "unknown");
+    assert!(unpriced_report["automations"]["automationResolvedCostUsd"].is_null());
+    assert_eq!(unpriced_report["automations"]["automationUnpricedTurns"], 3);
+    assert!(unpriced_report["automations"]["byAutomation"][0]["resolvedCostUsd"].is_null());
+    assert_eq!(
+        unpriced_report["automations"]["byAutomation"][0]["costStatus"],
+        "unknown"
+    );
+    for entry in unpriced_report["series"]["provider"]
+        .as_array()
+        .expect("provider series")
+    {
+        assert!(entry["resolvedCostUsd"].is_null());
+        assert_eq!(entry["costStatus"], "unknown");
+        assert_eq!(entry["unpricedTurns"], 1);
+        assert!(entry["dailyResolvedCostUsd"][0].is_null());
+    }
+
+    let (st, budgets) = fx.req_json(Method::GET, "/api/usage/budgets", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let list = budgets["budgets"].as_array().expect("budgets");
+    let find_b = |id: &str| {
+        list.iter()
+            .find(|b| b["budget"]["id"] == id)
+            .unwrap_or_else(|| panic!("missing budget {id}"))
+    };
+    let b_zero = find_b("b-proj-zero");
+    assert_eq!(b_zero["resolvedSpentUsd"], 0.0);
+    assert_eq!(b_zero["resolvedPercent"], 0.0);
+    assert_eq!(b_zero["costStatus"], "reported");
+    assert_eq!(b_zero["evaluationStatus"], "evaluated");
+    assert_eq!(b_zero["unpricedTurns"], 0);
+
+    let b_unpriced = find_b("b-proj-unpriced");
+    assert_eq!(b_unpriced["spentUsd"], 0.0);
+    assert!(b_unpriced["resolvedSpentUsd"].is_null());
+    assert!(b_unpriced["resolvedPercent"].is_null());
+    assert_eq!(b_unpriced["costStatus"], "unknown");
+    assert_eq!(b_unpriced["evaluationStatus"], "unknown_unpriced");
+    assert_eq!(b_unpriced["unpricedTurns"], 3);
+    assert_eq!(b_unpriced["pricedTurns"], 0);
+
+    let b_partial = find_b("b-proj-partial");
+    assert_eq!(b_partial["spentUsd"], 1.25);
+    assert_eq!(b_partial["knownSpentUsd"], 1.25);
+    assert!(b_partial["resolvedSpentUsd"].is_null());
+    assert!(b_partial["resolvedPercent"].is_null());
+    assert_eq!(b_partial["costStatus"], "partial");
+    assert_eq!(b_partial["evaluationStatus"], "partial_unpriced");
+    assert_eq!(b_partial["pricedTurns"], 1);
+    assert_eq!(b_partial["unpricedTurns"], 1);
+
+    let (st, csv) = fx
+        .req_raw(
+            Method::GET,
+            &format!("/api/usage/export.csv?from={today}&to={today}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let zero_line = csv
+        .lines()
+        .find(|line| line.contains(",t-zero,"))
+        .expect("zero csv line");
+    assert!(zero_line.contains(",0.000000,0.000000,reported,"));
+    for idx in 0..3 {
+        let tid = format!(",t-unpriced-{idx},");
+        let line = csv
+            .lines()
+            .find(|line| line.contains(&tid))
+            .expect("unpriced csv line");
+        assert!(line.contains(",,,unpriced,"));
+    }
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn deduplicates_retransmits_respects_month_boundary_model_switch_and_limit_recovery() {
+    let fx = ServerFixture::start("dedup-boundary-limits").await;
+    let db = fx.open_db();
+
+    for _ in 0..3 {
+        db.record_turn_usage(RecordTurnUsageInput {
+            session_id: "s-retransmit".to_string(),
+            turn_id: "t-dup-1".to_string(),
+            thread_id: "th-1".to_string(),
+            provider: "claude".to_string(),
+            model: "claude-sonnet-5-5".to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            input_tokens: 1_000,
+            output_tokens: 200,
+            reported_cost_usd: Some(0.15),
+            ts: Some("2026-11-30T14:59:59Z".to_string()),
+            ..Default::default()
+        })
+        .expect("upsert duplicate claude turn");
+    }
+
+    let codex_ctx = CodexCumulativeContext {
+        codex_thread_id: "codex-retransmit-th".to_string(),
+        is_resumed: false,
+        is_cumulative: true,
+    };
+    for _ in 0..2 {
+        db.record_turn_usage_and_limits(
+            Some(RecordTurnUsageInput {
+                session_id: "s-retransmit".to_string(),
+                turn_id: "t-switch-2".to_string(),
+                thread_id: "th-1".to_string(),
+                provider: "codex".to_string(),
+                model: "mystery-switched-model".to_string(),
+                role: "agent".to_string(),
+                source: "user".to_string(),
+                input_tokens: 500,
+                output_tokens: 100,
+                reported_cost_usd: None,
+                ts: Some("2026-11-30T15:00:00Z".to_string()),
+                ..Default::default()
+            }),
+            Some(codex_ctx.clone()),
+            Vec::new(),
+        )
+        .expect("upsert duplicate codex turn");
+    }
+
+    let (st, nov_kst) = fx
+        .req_json(
+            Method::GET,
+            "/api/usage/report?from=2026-11-01&to=2026-11-30&tzOffsetMinutes=540",
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(nov_kst["totals"]["turns"], 1);
+    assert_eq!(nov_kst["totals"]["inputTokens"], 1_000);
+    assert_eq!(nov_kst["totals"]["resolvedCostUsd"], 0.15);
+    assert_eq!(nov_kst["totals"]["costStatus"], "reported");
+
+    let (st, dec_kst) = fx
+        .req_json(
+            Method::GET,
+            "/api/usage/report?from=2026-12-01&to=2026-12-31&tzOffsetMinutes=540",
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dec_kst["totals"]["turns"], 1);
+    assert_eq!(dec_kst["totals"]["inputTokens"], 500);
+    assert_eq!(dec_kst["totals"]["unpricedTurns"], 1);
+    assert!(dec_kst["totals"]["resolvedCostUsd"].is_null());
+    assert_eq!(dec_kst["totals"]["costStatus"], "unknown");
+
+    let (st, sess) = fx
+        .req_json(Method::GET, "/api/usage/sessions/s-retransmit", None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sess["turns"], 2);
+    assert_eq!(sess["totals"]["unpricedTurns"], 1);
+    assert!(sess["totals"]["resolvedCostUsd"].is_null());
+    assert_eq!(sess["totals"]["costStatus"], "partial");
+
+    let past_reset =
+        (Utc::now() - Duration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let next_reset =
+        (Utc::now() + Duration::hours(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let obs_past =
+        (Utc::now() - Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let obs_now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    db.upsert_rate_limit_window(RecordRateLimitWindowInput {
+        account_id: "acc-claude-rec".to_string(),
+        provider: "claude".to_string(),
+        window_id: "5h".to_string(),
+        status: "limited".to_string(),
+        used_percent: Some(100.0),
+        resets_at: Some(past_reset),
+        observed_at: Some(obs_past),
+        session_id: None,
+    })
+    .expect("seed expired limit");
+
+    let (st, limits_expired) = fx.req_json(Method::GET, "/api/usage/limits", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let w_exp = limits_expired["windows"]
+        .as_array()
+        .expect("windows")
+        .iter()
+        .find(|w| w["accountId"] == "acc-claude-rec")
+        .expect("expired window");
+    assert_eq!(w_exp["status"], "expired");
+    assert_eq!(w_exp["stale"], true);
+    assert_eq!(w_exp["usedPercent"], 100.0);
+
+    db.upsert_rate_limit_window(RecordRateLimitWindowInput {
+        account_id: "acc-claude-rec".to_string(),
+        provider: "claude".to_string(),
+        window_id: "5h".to_string(),
+        status: "ok".to_string(),
+        used_percent: None,
+        resets_at: Some(next_reset.clone()),
+        observed_at: Some(obs_now.clone()),
+        session_id: None,
+    })
+    .expect("recover without percent");
+    db.upsert_rate_limit_window(RecordRateLimitWindowInput {
+        account_id: "acc-codex-zero".to_string(),
+        provider: "codex".to_string(),
+        window_id: "5h".to_string(),
+        status: "ok".to_string(),
+        used_percent: Some(0.0),
+        resets_at: Some(next_reset),
+        observed_at: Some(obs_now),
+        session_id: None,
+    })
+    .expect("recover with observed zero percent");
+
+    let (st, limits_after) = fx.req_json(Method::GET, "/api/usage/limits", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let windows = limits_after["windows"].as_array().expect("windows");
+    let w_unknown_pct = windows
+        .iter()
+        .find(|w| w["accountId"] == "acc-claude-rec")
+        .expect("claude recovered");
+    assert_eq!(w_unknown_pct["status"], "ok");
+    assert_eq!(w_unknown_pct["stale"], false);
+    assert!(w_unknown_pct["usedPercent"].is_null());
+
+    let w_zero_pct = windows
+        .iter()
+        .find(|w| w["accountId"] == "acc-codex-zero")
+        .expect("codex zero pct");
+    assert_eq!(w_zero_pct["status"], "ok");
+    assert_eq!(w_zero_pct["usedPercent"], 0.0);
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn diagnostics_incidents_and_exports_redact_tokens_and_omit_user_input() {
+    let fx = ServerFixture::start("diag-export-redact").await;
+    let db = fx.open_db();
+    let anthropic_secret = format!("{}{}", "sk-ant-api03-", "secret_c37_token_value_1234567890");
+    let github_secret = format!("{}{}", "ghp_", "0123456789abcdef0123456789abcdef0123");
+    let user_prompt = "PRIVATE_USER_INPUT_NEVER_EXPOSE_IN_DIAGNOSTICS";
+
+    let (st, render_resp) = fx
+        .req_json(
+            Method::POST,
+            "/api/af/diagnostics/render",
+            Some(json!({
+                "projectId": "p1",
+                "note": format!("bearer {TOKEN} and {anthropic_secret}"),
+                "apiKey": github_secret,
+                "userInput": user_prompt,
+                "prompt": user_prompt
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let render_text = serde_json::to_string(&render_resp).expect("serialize render");
+    assert!(!render_text.contains(TOKEN));
+    assert!(!render_text.contains(&anthropic_secret));
+    assert!(!render_text.contains(&github_secret));
+    assert!(!render_text.contains(user_prompt));
+
+    let (st, diag_resp) = fx.req_json(Method::GET, "/api/af/diagnostics", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let diag_text = serde_json::to_string(&diag_resp).expect("serialize diag");
+    assert!(!diag_text.contains(TOKEN));
+    assert!(!diag_text.contains(&anthropic_secret));
+    assert!(!diag_text.contains(&github_secret));
+    assert!(!diag_text.contains(user_prompt));
+
+    let (st, inc_resp) = fx
+        .req_json(
+            Method::POST,
+            "/api/af/incidents/report",
+            Some(json!({
+                "title": "Diagnostic incident",
+                "summary": format!("Failed with {anthropic_secret} and {TOKEN}"),
+                "accessToken": github_secret,
+                "userInput": user_prompt
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let inc_text = serde_json::to_string(&inc_resp).expect("serialize incident");
+    assert!(!inc_text.contains(TOKEN));
+    assert!(!inc_text.contains(&anthropic_secret));
+    assert!(!inc_text.contains(&github_secret));
+    assert!(!inc_text.contains(user_prompt));
+
+    let (st, inc_list) = fx.req_json(Method::GET, "/api/af/incidents", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let inc_list_text = serde_json::to_string(&inc_list).expect("serialize incident list");
+    assert!(!inc_list_text.contains(TOKEN));
+    assert!(!inc_list_text.contains(&anthropic_secret));
+    assert!(!inc_list_text.contains(&github_secret));
+    assert!(!inc_list_text.contains(user_prompt));
+
+    let disk_incidents =
+        fs::read_to_string(fx.data_dir.join("af-incidents.json")).expect("read incidents disk");
+    assert!(!disk_incidents.contains(TOKEN));
+    assert!(!disk_incidents.contains(&anthropic_secret));
+    assert!(!disk_incidents.contains(&github_secret));
+    assert!(!disk_incidents.contains(user_prompt));
+
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let now_ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: format!("sess:{anthropic_secret}"),
+        turn_id: "t-secret-meta".to_string(),
+        thread_id: "th-secret".to_string(),
+        provider: "claude".to_string(),
+        model: "default".to_string(),
+        role: "agent".to_string(),
+        source: "user".to_string(),
+        input_tokens: 100,
+        output_tokens: 50,
+        reported_cost_usd: None,
+        ts: Some(now_ts),
+        ..Default::default()
+    })
+    .expect("record turn with secret session id");
+
+    let (st, csv) = fx
+        .req_raw(
+            Method::GET,
+            &format!("/api/usage/export.csv?from={today}&to={today}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!csv.contains(&anthropic_secret));
+
+    db.create_automation(&json!({
+        "id": "auto-sec-1",
+        "name": "Export check",
+        "description": format!("Check release with {github_secret} and {TOKEN}"),
+        "enabled": false,
+        "trigger": { "kind": "manual" },
+        "action": {
+            "kind": "agent",
+            "prompt": format!("Run audit with {github_secret}"),
+            "apiKey": anthropic_secret
+        },
+        "target": {},
+        "guards": {}
+    }))
+    .expect("create automation");
+
+    let (st, auto_export) = fx
+        .req_json(Method::GET, "/api/automations/export", None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let auto_text = serde_json::to_string(&auto_export).expect("serialize auto export");
+    assert!(!auto_text.contains(TOKEN));
+    assert!(!auto_text.contains(&github_secret));
+    assert!(!auto_text.contains(&anthropic_secret));
+
+    fx.finish().await;
+}
+
+#[test]
+fn bot_skill_health_distinguishes_no_data_unknown_and_priced_cost() {
+    let root = temp_dir("bot-health-unknown-vs-zero");
+    let db = DeskDb::open(
+        &root.join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db");
+    let now_ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now_ms = Utc::now().timestamp_millis();
+
+    db.with_conn(|conn| {
+        let soul_sha = "0".repeat(64);
+        for (id, slug, name) in [
+            ("bot-empty", "empty-bot", "Empty Bot"),
+            ("bot-unpriced", "unpriced-bot", "Unpriced Bot"),
+            ("bot-priced", "priced-bot", "Priced Bot"),
+        ] {
+            conn.execute(
+                "INSERT INTO bots (
+                    bot_id, slug, display_name, kind, role, soul_sha256,
+                    autonomy_level, exec_tier, policy_epoch, state, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, 'specialist', 'worker', ?4, 0, 1, 1, 'active', ?5, ?5)",
+                params![id, slug, name, soul_sha, now_ms],
+            )?;
+        }
+        Ok(())
+    })
+    .expect("seed bots");
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "bot:bot-unpriced".to_string(),
+        turn_id: "t-bu-1".to_string(),
+        thread_id: "th-bu".to_string(),
+        provider: "agy".to_string(),
+        model: "mystery-bot-model".to_string(),
+        role: "bot".to_string(),
+        source: "bot".to_string(),
+        input_tokens: 10_000,
+        output_tokens: 1_000,
+        reported_cost_usd: None,
+        ts: Some(now_ts.clone()),
+        ..Default::default()
+    })
+    .expect("record unpriced bot turn");
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "bot:bot-priced".to_string(),
+        turn_id: "t-bp-1".to_string(),
+        thread_id: "th-bp".to_string(),
+        provider: "codex".to_string(),
+        model: "gpt-5.4".to_string(),
+        role: "bot".to_string(),
+        source: "bot".to_string(),
+        input_tokens: 100_000,
+        output_tokens: 10_000,
+        reported_cost_usd: None,
+        ts: Some(now_ts),
+        ..Default::default()
+    })
+    .expect("record priced bot turn");
+
+    let summary = db.bot_skill_health_summary(7).expect("bot skill health");
+    let find_bot = |id: &str| {
+        summary
+            .bots
+            .iter()
+            .find(|b| b.bot_id == id)
+            .unwrap_or_else(|| panic!("missing bot {id}"))
+    };
+    let empty = find_bot("bot-empty");
+    assert_eq!(empty.usage_turns, 0);
+    assert_eq!(empty.unpriced_turns, 0);
+    assert_eq!(empty.resolved_cost_usd, None);
+    assert_eq!(empty.cost_status, "no_data");
+
+    let unpriced = find_bot("bot-unpriced");
+    assert_eq!(unpriced.usage_turns, 1);
+    assert_eq!(unpriced.unpriced_turns, 1);
+    assert_eq!(unpriced.resolved_cost_usd, None);
+    assert_eq!(unpriced.cost_status, "unknown");
+
+    let priced = find_bot("bot-priced");
+    assert_eq!(priced.usage_turns, 1);
+    assert_eq!(priced.unpriced_turns, 0);
+    assert_eq!(priced.resolved_cost_usd, Some(0.4));
+    assert_eq!(priced.cost_status, "estimated");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn doctor_probe_distinguishes_missing_unmigrated_and_empty_migrated_dbs() {
+    let root = temp_dir("doctor-unknown-vs-zero");
+    let mig_dir = af_desk_db::test_support::migrations_dir();
+
+    let missing_path = root.join("missing.db");
+    let missing = probe_readonly(&missing_path, Some(&mig_dir));
+    assert!(!missing.exists);
+    assert_eq!(missing.observed_schema_version, None);
+    assert_eq!(missing.observed_applied_migrations, None);
+    assert_eq!(missing.tables_observed, None);
+    assert_eq!(missing.storage.db_bytes_observed, None);
+
+    let unmigrated_path = root.join("unmigrated.db");
+    let raw_conn = Connection::open(&unmigrated_path).expect("create bare sqlite");
+    raw_conn
+        .execute_batch("CREATE TABLE unrelated_stub (id INTEGER PRIMARY KEY);")
+        .expect("create stub");
+    drop(raw_conn);
+    let unmigrated = probe_readonly(&unmigrated_path, Some(&mig_dir));
+    assert!(unmigrated.exists);
+    assert!(unmigrated.readable);
+    assert_eq!(unmigrated.observed_schema_version, Some(0));
+    assert_eq!(unmigrated.observed_applied_migrations, None);
+    let unmig_tables = unmigrated.tables_observed.expect("observed tables struct");
+    assert_eq!(unmig_tables.bots, None);
+    assert_eq!(unmig_tables.usage_ledger_rows, None);
+    assert!(unmigrated.storage.db_bytes_observed.is_some());
+
+    let empty_migrated_path = root.join("migrated-empty.db");
+    let migrated_db = DeskDb::open(&empty_migrated_path, Some(&mig_dir)).expect("migrate empty");
+    migrated_db.close().expect("close empty migrated db");
+    let empty_migrated = probe_readonly(&empty_migrated_path, Some(&mig_dir));
+    assert!(empty_migrated.exists);
+    assert!(empty_migrated.readable);
+    assert!(
+        empty_migrated
+            .observed_applied_migrations
+            .is_some_and(|n| n > 0)
+    );
+    let mig_tables = empty_migrated
+        .tables_observed
+        .expect("observed tables on migrated db");
+    assert_eq!(mig_tables.bots, Some(0));
+    assert_eq!(mig_tables.usage_ledger_rows, Some(0));
+    assert_eq!(mig_tables.conversations, Some(0));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn write_c58_fake_cli(path: &Path, args_log: &Path) {
+    let log_path = args_log.display();
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+case "$*" in
+  *--output-format\ stream-json*|*--output-format\ json*)
+    flat_args=$(printf '%s' "$*" | tr '\n' ' ')
+    printf 'CALL:%s\n' "$flat_args" >> "{log_path}"
+    case "$*" in
+      *"[USAGE:compact-follow]"*)
+        printf '%s\n' '{{"type":"assistant","message":{{"id":"msg-cf-1","model":"claude-sonnet-4-6","usage":{{"input_tokens":25000,"cache_read_input_tokens":5000,"output_tokens":400}}}}}}'
+        printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"session_id":"cl-c58-2","result":"claude compact follow ok","usage":{{"input_tokens":25000,"cache_read_input_tokens":5000,"output_tokens":400}}}}'
+        ;;
+      *"[USAGE:high]"*)
+        printf '%s\n' '{{"type":"assistant","message":{{"id":"msg-high-1","model":"claude-sonnet-4-6","usage":{{"input_tokens":20000,"cache_read_input_tokens":10000,"output_tokens":500}}}}}}'
+        printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"session_id":"cl-c58-1","result":"claude high reply","usage":{{"input_tokens":20000,"cache_read_input_tokens":10000,"output_tokens":500}}}}'
+        ;;
+      *"[USAGE:unknown]"*)
+        printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"session_id":"cl-c58-1","result":"claude unknown reply"}}'
+        ;;
+      *"[USAGE:zero]"*)
+        printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"session_id":"cl-c58-1","result":"claude zero reply","usage":{{"input_tokens":0,"output_tokens":0}}}}'
+        ;;
+      *)
+        printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"session_id":"cl-c58-1","result":"claude real reply","usage":{{"input_tokens":2400,"output_tokens":600}}}}'
+        ;;
+    esac
+    ;;
+  *exec*)
+    case "$*" in
+      *"[USAGE:unknown]"*)
+        printf '%s\n' '{{"type":"thread.started","thread_id":"cx-c58-1"}}'
+        printf '%s\n' '{{"type":"item.completed","item":{{"id":"cx-u1","type":"agent_message","text":"codex unknown reply"}}}}'
+        printf '%s\n' '{{"type":"turn.completed"}}'
+        ;;
+      *"[USAGE:zero]"*)
+        printf '%s\n' '{{"type":"thread.started","thread_id":"cx-c58-1"}}'
+        printf '%s\n' '{{"type":"item.completed","item":{{"id":"cx-z1","type":"agent_message","text":"codex zero reply"}}}}'
+        printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":0,"output_tokens":0}}}}'
+        ;;
+      *)
+        printf '%s\n' '{{"type":"thread.started","thread_id":"cx-c58-1"}}'
+        printf '%s\n' '{{"type":"item.completed","item":{{"id":"cx-r1","type":"agent_message","text":"codex real reply"}}}}'
+        printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":2400,"output_tokens":600}}}}'
+        ;;
+    esac
+    ;;
+  acp\ --stdio\ --process-per-session*)
+    while IFS= read -r line; do
+      id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+      case "$line" in
+        *'"method":"initialize"'*)
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id" ;;
+        *'"method":"session/new"'*)
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-c58-1","modes":{{"availableModes":[{{"id":"default"}}]}},"models":{{"currentModelId":"gemini-2.5-pro"}}}}}}\n' "$id" ;;
+        *'"method":"session/load"'*|*'"method":"session/resume"'*)
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-c58-1"}}}}\n' "$id" ;;
+        *'"method":"session/set_mode"'*|*'"method":"session/set_config_option"'*|*'"method":"session/set_model"'*)
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id" ;;
+        *'"method":"session/prompt"'*)
+          case "$line" in
+            *"[USAGE:unknown]"*)
+              printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-c58-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"agy unknown reply"}}}}}}}}\n'
+              printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id" ;;
+            *"[USAGE:zero]"*)
+              printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-c58-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"agy zero reply"}}}}}}}}\n'
+              printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":0,"outputTokens":0}}}}}}\n' "$id" ;;
+            *)
+              printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-c58-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"agy real reply"}}}}}}}}\n'
+              printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":2400,"outputTokens":600}}}}}}\n' "$id" ;;
+          esac ;;
+        *'"method":"session/close"'*)
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+          exit 0 ;;
+      esac
+    done
+    ;;
+esac
+"#
+    );
+    fs::write(path, script).expect("write c58 fake cli");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod c58 fake cli");
+}
+
+#[test]
+fn c58_codex_nested_and_zero_clobber_usage_counterexamples() {
+    let nested_turn = concat!(
+        r#"{"type":"thread.started","thread_id":"cx-nested-1"}"#,
+        "\n",
+        r#"{"type":"turn.completed","turn":{"model":"gpt-5.4-mini","usage":{"prompt_tokens":2400,"completion_tokens":600}}}"#
+    );
+    let snap = extract_cli_usage_snapshot("codex", nested_turn).expect("nested turn usage");
+    assert!(snap.usage_observed);
+    assert_eq!(snap.input_tokens, 2400);
+    assert_eq!(snap.output_tokens, 600);
+    assert_eq!(snap.model.as_deref(), Some("gpt-5.4-mini"));
+
+    let response_completed = r#"{"type":"response.completed","response":{"model":"gpt-5.4-mini","usage":{"input_tokens":1800,"output_tokens":450}}}"#;
+    let snap_resp =
+        extract_cli_usage_snapshot("codex", response_completed).expect("response.completed usage");
+    assert!(snap_resp.usage_observed);
+    assert_eq!(snap_resp.input_tokens, 1800);
+    assert_eq!(snap_resp.output_tokens, 450);
+
+    let token_count_then_zero_completed = concat!(
+        r#"{"type":"token_count","info":{"total_token_usage":{"input_tokens":2400,"output_tokens":600}}}"#,
+        "\n",
+        r#"{"type":"turn.completed","usage":{"input_tokens":0,"output_tokens":0}}"#
+    );
+    let snap_keep = extract_cli_usage_snapshot("codex", token_count_then_zero_completed)
+        .expect("keep token_count over zero completed");
+    assert_eq!(snap_keep.input_tokens, 2400);
+    assert_eq!(snap_keep.output_tokens, 600);
+
+    let zero_completed_then_token_count = concat!(
+        r#"{"type":"turn.completed","usage":{"input_tokens":0,"output_tokens":0}}"#,
+        "\n",
+        r#"{"type":"token_count","info":{"last_token_usage":{"input_tokens":2400,"output_tokens":600}}}"#
+    );
+    let snap_late = extract_cli_usage_snapshot("codex", zero_completed_then_token_count)
+        .expect("allow late token_count when completed had zero tokens");
+    assert_eq!(snap_late.input_tokens, 2400);
+    assert_eq!(snap_late.output_tokens, 600);
+
+    let explicit_zero = r#"{"type":"turn.completed","usage":{"input_tokens":0,"output_tokens":0}}"#;
+    let snap_zero = extract_cli_usage_snapshot("codex", explicit_zero).expect("explicit zero");
+    assert!(snap_zero.usage_observed);
+    assert!(snap_zero.has_usage());
+    assert_eq!(snap_zero.input_tokens, 0);
+    assert_eq!(snap_zero.output_tokens, 0);
+
+    let unknown = r#"{"type":"turn.completed"}"#;
+    assert_eq!(extract_cli_usage_snapshot("codex", unknown), None);
+}
+
+#[tokio::test]
+async fn c58_unknown_vs_zero_and_codex_model_switch_real_tokens_across_providers() {
+    let fx = ServerFixture::start("c58-providers").await;
+    let fake_cli = fx.root.join("c58-fake-cli.sh");
+    let args_log = fx.root.join("c58-args.log");
+    write_c58_fake_cli(&fake_cli, &args_log);
+    fx.server.set_test_provider_bin(Some(fake_cli));
+
+    let ws = fx.root.join("ws");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+    let (st, proj) = fx
+        .req_json(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "C58 Proj", "path": ws.to_string_lossy() })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let pid = proj["project"]["id"].as_str().expect("pid").to_string();
+
+    let cases = [
+        ("claude", "claude-sonnet-4-6", "claude-opus-4-6", 200_000i64),
+        ("codex", "gpt-5.4", "gpt-5.4-mini", 272_000i64),
+        ("agy", "gemini-2.5-pro", "gemini-2.5-flash", 1_000_000i64),
+    ];
+
+    for (provider, init_model, switched_model, switched_window) in cases {
+        let (st, sess) = fx
+            .req_json(
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "projectId": pid,
+                    "provider": provider,
+                    "model": init_model,
+                    "role": "worker",
+                    "autonomy": "full",
+                    "cwd": ws.display().to_string()
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "create {provider} session: {sess}");
+        let sid = sess["sessionId"]
+            .as_str()
+            .or_else(|| sess["session"]["id"].as_str())
+            .expect("sid")
+            .to_string();
+
+        let (st, msg1) = fx
+            .req_json(
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                Some(json!({ "text": "[USAGE:unknown] turn 1" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{provider} unknown turn: {msg1}");
+        fx.wait_session_idle(&sid, 1).await;
+
+        let (st, u_unknown) = fx
+            .req_json(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(u_unknown["turns"], 0, "{provider} unknown turns");
+        assert_eq!(
+            u_unknown["totals"]["usageStatus"], "no_data",
+            "{provider} unknown totals.usageStatus"
+        );
+        assert_eq!(
+            u_unknown["contextUsage"]["usageStatus"], "unknown",
+            "{provider} unknown contextUsage.usageStatus"
+        );
+        assert!(
+            u_unknown["contextUsage"]["usedTokens"].is_null(),
+            "{provider} unknown usedTokens must be null"
+        );
+        assert!(
+            u_unknown["contextUsage"]["remainingTokens"].is_null(),
+            "{provider} unknown remainingTokens must be null"
+        );
+
+        let (st, msg2) = fx
+            .req_json(
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                Some(json!({ "text": "[USAGE:zero] turn 2" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{provider} zero turn: {msg2}");
+        fx.wait_session_idle(&sid, 2).await;
+
+        let (st, u_zero) = fx
+            .req_json(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(u_zero["turns"], 1, "{provider} zero turn must be recorded");
+        assert_eq!(
+            u_zero["totals"]["usageStatus"], "observed",
+            "{provider} zero totals.usageStatus"
+        );
+        assert_eq!(u_zero["totals"]["inputTokens"], 0);
+        assert_eq!(u_zero["totals"]["outputTokens"], 0);
+        assert_eq!(
+            u_zero["contextUsage"]["usageStatus"], "observed",
+            "{provider} zero contextUsage.usageStatus"
+        );
+        assert_eq!(u_zero["contextUsage"]["usedTokens"], 0);
+        assert_eq!(
+            u_zero["contextUsage"]["remainingTokens"],
+            u_zero["contextUsage"]["contextWindowTokens"]
+        );
+
+        let (st, _) = fx
+            .req_json(
+                Method::PATCH,
+                &format!("/api/sessions/{sid}"),
+                Some(json!({ "model": switched_model })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{provider} model switch");
+
+        let (st, msg3) = fx
+            .req_json(
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                Some(json!({ "text": "[USAGE:real] turn 3 after model switch" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{provider} real turn: {msg3}");
+        fx.wait_session_idle(&sid, 3).await;
+
+        let (st, u_real) = fx
+            .req_json(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(u_real["turns"], 2, "{provider} real turn count");
+        assert_eq!(
+            u_real["totals"]["inputTokens"], 2400,
+            "{provider} inputTokens after model switch"
+        );
+        assert_eq!(
+            u_real["totals"]["outputTokens"], 600,
+            "{provider} outputTokens after model switch"
+        );
+        assert_eq!(u_real["contextUsage"]["model"], switched_model);
+        assert_eq!(
+            u_real["contextUsage"]["contextWindowTokens"],
+            switched_window
+        );
+        assert_eq!(u_real["contextUsage"]["usedTokens"], 2400);
+        assert_eq!(
+            u_real["contextUsage"]["remainingTokens"],
+            switched_window - 2400
+        );
+
+        if provider == "codex" {
+            let (st, _) = fx
+                .req_json(
+                    Method::PATCH,
+                    &format!("/api/sessions/{sid}"),
+                    Some(json!({ "model": "gpt-5.4" })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK);
+            let (st, msg4) = fx
+                .req_json(
+                    Method::POST,
+                    &format!("/api/sessions/{sid}/messages"),
+                    Some(json!({ "text": "[USAGE:real] turn 4 equal count after switch" })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK, "codex turn 4: {msg4}");
+            fx.wait_session_idle(&sid, 4).await;
+
+            let (st, u_codex_4) = fx
+                .req_json(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
+                .await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(u_codex_4["turns"], 3);
+            assert_eq!(u_codex_4["totals"]["inputTokens"], 4800);
+            assert_eq!(u_codex_4["totals"]["outputTokens"], 1200);
+        }
+    }
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn c58_auto_compaction_threshold_owner_inheritance_override_clear_and_restart_e2e() {
+    let fx = ServerFixture::start("c58-compaction").await;
+    let fake_cli = fx.root.join("c58-compaction-cli.sh");
+    let args_log = fx.root.join("c58-compaction-args.log");
+    write_c58_fake_cli(&fake_cli, &args_log);
+    fx.server.set_test_provider_bin(Some(fake_cli.clone()));
+
+    let ws = fx.root.join("ws");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+    let (st, proj) = fx
+        .req_json(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "C58 Compact Proj", "path": ws.to_string_lossy() })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let pid = proj["project"]["id"].as_str().expect("pid").to_string();
+
+    let (st, sess) = fx
+        .req_json(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": pid,
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "role": "worker",
+                "autonomy": "full",
+                "cwd": ws.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess}");
+    let sid = sess["sessionId"]
+        .as_str()
+        .or_else(|| sess["session"]["id"].as_str())
+        .expect("sid")
+        .to_string();
+
+    let (st, u0) = fx
+        .req_json(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(u0["contextUsage"]["compaction"]["owner"], "provider");
+    assert_eq!(
+        u0["contextUsage"]["compaction"]["source"],
+        "provider_default"
+    );
+    assert_eq!(
+        u0["contextUsage"]["compaction"]["inheritedFrom"],
+        "provider"
+    );
+    assert!(u0["contextUsage"]["compaction"]["thresholdPercent"].is_null());
+    assert_eq!(u0["contextUsage"]["compaction"]["autoCompactCount"], 0);
+    assert_eq!(u0["contextUsage"]["compaction"]["manualCompactCount"], 0);
+    assert_eq!(u0["contextUsage"]["compaction"]["totalCompactCount"], 0);
+
+    let (st, _) = fx
+        .req_json(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "compaction": { "autoCompactThresholdPercent": 50 } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, u_global) = fx
+        .req_json(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(u_global["contextUsage"]["compaction"]["owner"], "user");
+    assert_eq!(
+        u_global["contextUsage"]["compaction"]["source"],
+        "user_setting"
+    );
+    assert_eq!(
+        u_global["contextUsage"]["compaction"]["inheritedFrom"],
+        "global"
+    );
+    assert_eq!(
+        u_global["contextUsage"]["compaction"]["thresholdPercent"],
+        50
+    );
+    assert_eq!(
+        u_global["contextUsage"]["compaction"]["thresholdTokens"],
+        100_000
+    );
+
+    let (st, msg1) = fx
+        .req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "[USAGE:unknown] turn 1" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{msg1}");
+    fx.wait_session_idle(&sid, 1).await;
+
+    let (st, msg2) = fx
+        .req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "[USAGE:high] turn 2 after unknown" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{msg2}");
+    fx.wait_session_idle(&sid, 2).await;
+
+    let lines_after_2 = fs::read_to_string(&args_log).expect("read args log");
+    let calls_2: Vec<&str> = lines_after_2.lines().collect();
+    assert_eq!(calls_2.len(), 2);
+    assert!(
+        calls_2[1].contains("--resume cl-c58-1"),
+        "unknown usage must NOT trigger premature compaction: {}",
+        calls_2[1]
+    );
+
+    let (st, _) = fx
+        .req_json(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "autoCompactThresholdPercent": 10 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, u_override) = fx
+        .req_json(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(u_override["contextUsage"]["compaction"]["owner"], "session");
+    assert_eq!(
+        u_override["contextUsage"]["compaction"]["source"],
+        "session_override"
+    );
+    assert!(u_override["contextUsage"]["compaction"]["inheritedFrom"].is_null());
+    assert_eq!(
+        u_override["contextUsage"]["compaction"]["thresholdPercent"],
+        10
+    );
+    assert_eq!(
+        u_override["contextUsage"]["compaction"]["thresholdTokens"],
+        20_000
+    );
+    assert_eq!(
+        u_override["contextUsage"]["compaction"]["wouldTrigger"],
+        true
+    );
+    assert_eq!(
+        u_override["contextUsage"]["compaction"]["autoCompactCount"],
+        0
+    );
+
+    let (st, msg3) = fx
+        .req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "[USAGE:compact-follow] turn 3 exceeds 10pct" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{msg3}");
+    fx.wait_session_idle(&sid, 3).await;
+
+    let lines_after_3 = fs::read_to_string(&args_log).expect("read args log 3");
+    let calls_3: Vec<&str> = lines_after_3.lines().collect();
+    assert_eq!(calls_3.len(), 3);
+    assert!(
+        !calls_3[2].contains("--resume"),
+        "exceeding session threshold must reseed without --resume: {}",
+        calls_3[2]
+    );
+
+    let (st, u_after_compact) = fx
+        .req_json(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        u_after_compact["contextUsage"]["compaction"]["autoCompactCount"],
+        1
+    );
+    assert_eq!(
+        u_after_compact["contextUsage"]["compaction"]["manualCompactCount"],
+        0
+    );
+    assert_eq!(
+        u_after_compact["contextUsage"]["compaction"]["totalCompactCount"],
+        1
+    );
+
+    let (st, _) = fx
+        .req_json(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "autoCompactThresholdPercent": null })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, u_cleared) = fx
+        .req_json(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(u_cleared["contextUsage"]["compaction"]["owner"], "user");
+    assert_eq!(
+        u_cleared["contextUsage"]["compaction"]["inheritedFrom"],
+        "global"
+    );
+    assert_eq!(
+        u_cleared["contextUsage"]["compaction"]["thresholdPercent"],
+        50
+    );
+    assert_eq!(
+        u_cleared["contextUsage"]["compaction"]["wouldTrigger"],
+        false
+    );
+
+    let (st, msg4) = fx
+        .req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "[USAGE:compact-follow] turn 4 below 50pct" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{msg4}");
+    fx.wait_session_idle(&sid, 4).await;
+
+    let lines_after_4 = fs::read_to_string(&args_log).expect("read args log 4");
+    let calls_4: Vec<&str> = lines_after_4.lines().collect();
+    assert_eq!(calls_4.len(), 4);
+    assert!(
+        calls_4[3].contains("--resume cl-c58-2"),
+        "after clearing override, 30k < 100k must keep --resume: {}",
+        calls_4[3]
+    );
+
+    let (st, _) = fx
+        .req_json(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "autoCompactMode": "provider" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, u_prov) = fx
+        .req_json(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(u_prov["contextUsage"]["compaction"]["owner"], "provider");
+    assert_eq!(
+        u_prov["contextUsage"]["compaction"]["source"],
+        "session_provider_delegation"
+    );
+    assert!(u_prov["contextUsage"]["compaction"]["inheritedFrom"].is_null());
+
+    let (st, _) = fx
+        .req_json(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "compaction": { "autoCompactThresholdPercent": null } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = fx
+        .req_json(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "autoCompactMode": "inherit" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, compact_resp) = fx
+        .req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/compact"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{compact_resp}");
+
+    let fx = fx.restart("c58-compaction", Some(fake_cli)).await;
+    let (st, u_restarted) = fx
+        .req_json(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        u_restarted["contextUsage"]["compaction"]["owner"],
+        "provider"
+    );
+    assert_eq!(
+        u_restarted["contextUsage"]["compaction"]["source"],
+        "provider_default"
+    );
+    assert_eq!(
+        u_restarted["contextUsage"]["compaction"]["inheritedFrom"],
+        "provider"
+    );
+    assert_eq!(
+        u_restarted["contextUsage"]["compaction"]["autoCompactCount"],
+        1
+    );
+    assert_eq!(
+        u_restarted["contextUsage"]["compaction"]["manualCompactCount"],
+        1
+    );
+    assert_eq!(
+        u_restarted["contextUsage"]["compaction"]["totalCompactCount"],
+        2
+    );
+
+    fx.finish().await;
+}

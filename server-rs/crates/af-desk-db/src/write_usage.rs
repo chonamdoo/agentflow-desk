@@ -37,6 +37,7 @@ pub struct RecordTurnUsageInput {
     pub prefix_sha256: Option<String>,
     pub peak_context_tokens: Option<i64>,
     pub started_at: Option<i64>,
+    pub usage_observed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -243,6 +244,8 @@ struct StoredCodexCumulativeState {
     prev: CumulativeTokenCounts,
     last_turn_id: String,
     last: CumulativeTokenCounts,
+    #[serde(default)]
+    last_model: Option<String>,
 }
 
 fn load_codex_cumulative_state(
@@ -307,7 +310,7 @@ fn apply_codex_cumulative_delta(
             + input.cache_read_tokens.max(0)
             + input.cache_write_tokens.max(0)
             + input.reasoning_tokens.max(0);
-        return Ok(total > 0 || input.reported_cost_usd.is_some());
+        return Ok(total > 0 || input.reported_cost_usd.is_some() || input.usage_observed);
     }
     let session_id = input.session_id.trim();
     let turn_id = input.turn_id.trim();
@@ -340,8 +343,28 @@ fn apply_codex_cumulative_delta(
     let (delta_inp, delta_outp, delta_cr, delta_cw, delta_reas, next_last) = if ctx.is_cumulative {
         let cur_raw_in = cur.input_tokens + cur.cache_read_tokens;
         let base_raw_in = baseline.input_tokens + baseline.cache_read_tokens;
+        let cur_model = non_empty_trimmed(Some(&input.model));
+        let model_changed = stored.as_ref().is_some_and(|s| {
+            let prev = s
+                .last_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_ascii_lowercase);
+            let next = cur_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_ascii_lowercase);
+            prev != next
+        });
         if ctx.is_resumed
-            && (cur_raw_in < base_raw_in || cur.output_tokens < baseline.output_tokens)
+            && (cur_raw_in < base_raw_in
+                || cur.output_tokens < baseline.output_tokens
+                || (model_changed
+                    && cur_raw_in == base_raw_in
+                    && cur.output_tokens == baseline.output_tokens
+                    && (cur_raw_in > 0 || cur.output_tokens > 0)))
         {
             baseline = CumulativeTokenCounts::default();
         }
@@ -385,10 +408,16 @@ fn apply_codex_cumulative_delta(
         )
     };
 
+    let base_total = baseline.input_tokens
+        + baseline.output_tokens
+        + baseline.cache_read_tokens
+        + baseline.cache_write_tokens
+        + baseline.reasoning_tokens;
     let next_state = StoredCodexCumulativeState {
         prev: baseline,
         last_turn_id: turn_id.to_string(),
         last: next_last,
+        last_model: non_empty_trimmed(Some(&input.model)),
     };
     let encoded = serde_json::to_string(&next_state)?;
     let updated_ms = Utc::now().timestamp_millis();
@@ -404,7 +433,9 @@ fn apply_codex_cumulative_delta(
     input.cache_write_tokens = delta_cw;
     input.reasoning_tokens = delta_reas;
     let delta_total = delta_inp + delta_outp + delta_cr + delta_cw + delta_reas;
-    Ok(delta_total > 0 || input.reported_cost_usd.is_some())
+    Ok(delta_total > 0
+        || input.reported_cost_usd.is_some()
+        || (input.usage_observed && (!ctx.is_resumed || !ctx.is_cumulative || base_total == 0)))
 }
 
 fn resolve_turn_idle_gap_ms(

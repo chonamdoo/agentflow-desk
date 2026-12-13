@@ -601,6 +601,19 @@ async fn dispatch_session_turn_action_locked(
         }
         if action == "compact" {
             crate::session_runner::invalidate_session_turn_context(&sid);
+            let sid_count = sid.clone();
+            let _ = run_db(env.db, move |db| {
+                let _ = db.record_session_compaction_event(
+                    &sid_count,
+                    true,
+                    "manual_compact",
+                    "manual",
+                    None,
+                    None,
+                );
+                Ok(())
+            })
+            .await;
             let receipt_dir = env.data_dir.to_path_buf();
             let receipt_sid = sid.clone();
             let reset_res = tokio::task::spawn_blocking(move || {

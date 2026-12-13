@@ -11,7 +11,7 @@ use af_desk_db::write::{new_uuid, now_iso, write_json_atomic};
 use af_desk_db::{DeskDb, ProjectionReader, normalize_autonomy_level};
 use af_redact::{
     SecretVerdict, inspect_text_for_persistence, is_sensitive_json_key,
-    redact_text_secrets_untruncated_json, redacted_marker,
+    redact_sensitive_text_untruncated, redact_text_secrets_untruncated_json, redacted_marker,
 };
 use bytes::Bytes;
 use http::{Method, StatusCode};
@@ -155,9 +155,14 @@ pub async fn handle(
 ) -> Option<Response<Full<Bytes>>> {
     if path == "/af/diagnostics" && *method == Method::GET {
         let payload = if let Ok(guard) = ctx.state.diagnostics.lock() {
+            let traces: Vec<Value> = guard
+                .traces
+                .iter()
+                .map(|trace| sanitize_diagnostic_json(trace, ctx.install_token))
+                .collect();
             json!({
                 "enabled": guard.enabled,
-                "traces": guard.traces,
+                "traces": traces,
             })
         } else {
             json!({ "enabled": false, "traces": [] })
@@ -195,10 +200,11 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        let sanitized_body = sanitize_diagnostic_json(&body, ctx.install_token);
         let trace = json!({
             "id": new_uuid(),
             "ts": now_iso(),
-            "payload": body,
+            "payload": sanitized_body,
         });
         if let Ok(mut guard) = ctx.state.diagnostics.lock() {
             if guard.traces.len() >= 200 {
@@ -249,7 +255,8 @@ pub async fn handle(
     }
 
     if path == "/af/incidents" && *method == Method::GET {
-        let store = read_incidents_store(ctx.data_dir);
+        let store =
+            sanitize_diagnostic_json(&read_incidents_store(ctx.data_dir), ctx.install_token);
         return Some(json_response_opts(
             StatusCode::OK,
             &store,
@@ -261,7 +268,8 @@ pub async fn handle(
     if let Some(draft_id) = path.strip_prefix("/af/incidents/drafts/")
         && *method == Method::GET
     {
-        let store = read_incidents_store(ctx.data_dir);
+        let store =
+            sanitize_diagnostic_json(&read_incidents_store(ctx.data_dir), ctx.install_token);
         let found = store.get("drafts").and_then(|d| d.get(draft_id)).cloned();
         return Some(match found {
             Some(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
@@ -296,7 +304,8 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let (id, record) = record_incident_action(ctx.data_dir, action, &body);
+        let sanitized_body = sanitize_diagnostic_json(&body, ctx.install_token);
+        let (id, record) = record_incident_action(ctx.data_dir, action, &sanitized_body);
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({ "ok": true, "id": id, "record": record }),
@@ -3266,13 +3275,64 @@ fn normalize_incidents_store(mut val: Value) -> Value {
     val
 }
 
+fn is_diagnostic_user_input_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "userinput"
+            | "user_input"
+            | "usermessage"
+            | "user_message"
+            | "prompt"
+            | "rawprompt"
+            | "raw_prompt"
+            | "rawinput"
+            | "raw_input"
+    )
+}
+
+fn sanitize_diagnostic_str(raw: &str, install_token: &str) -> String {
+    let scrubbed = if !install_token.is_empty() && raw.contains(install_token) {
+        raw.replace(install_token, "[REDACTED]")
+    } else {
+        raw.to_string()
+    };
+    redact_sensitive_text_untruncated(&scrubbed)
+}
+
+fn sanitize_diagnostic_json(value: &Value, install_token: &str) -> Value {
+    match value {
+        Value::String(s) => Value::String(sanitize_diagnostic_str(s, install_token)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| sanitize_diagnostic_json(v, install_token))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if is_sensitive_json_key(k) {
+                    out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+                } else if is_diagnostic_user_input_key(k) {
+                    out.insert(k.clone(), Value::String("[OMITTED_USER_INPUT]".to_string()));
+                } else {
+                    out.insert(k.clone(), sanitize_diagnostic_json(v, install_token));
+                }
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
 fn record_incident_action(data_dir: &Path, action: &str, body: &Value) -> (String, Value) {
     let _guard = AF_INCIDENTS_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let sanitized_body = sanitize_diagnostic_json(body, "");
     let mut store = read_incidents_store(data_dir);
-    let id = incident_entry_id(body)
+    let id = incident_entry_id(&sanitized_body)
         .map(ToString::to_string)
         .unwrap_or_else(new_uuid);
     let existing_from_drafts = store.get("drafts").and_then(|d| d.get(&id)).cloned();
@@ -3298,7 +3358,7 @@ fn record_incident_action(data_dir: &Path, action: &str, body: &Value) -> (Strin
         .or(existing_from_incidents)
         .or(existing_from_tracking);
     let now = now_iso();
-    let record = build_incident_record(&id, action, body, existing.as_ref(), &now);
+    let record = build_incident_record(&id, action, &sanitized_body, existing.as_ref(), &now);
     if let Some(ref mut trk) = tracking {
         if let Some(obj) = trk.as_object_mut() {
             obj.insert(id.clone(), record.clone());

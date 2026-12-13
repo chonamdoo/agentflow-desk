@@ -1561,6 +1561,197 @@ pub fn is_provider_disabled(id: &str, disabled: &[String]) -> bool {
             .any(|entry| normalize_provider_id(entry) == norm)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionAutoCompactOverride {
+    Inherit,
+    ProviderDelegated,
+    ThresholdPercent(u8),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCompactionThreshold {
+    pub owner: &'static str,
+    pub source: &'static str,
+    pub inherited_from: Option<&'static str>,
+    pub threshold_percent: Option<u8>,
+    pub threshold_tokens: Option<i64>,
+}
+
+fn parse_threshold_percent_value(val: &Value, field: &str) -> Result<Option<u8>, DbError> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(raw) = val.as_i64() else {
+        return Err(DbError::InvalidInput {
+            code: "invalid_compaction_threshold",
+            message: format!("{field} must be an integer between 1 and 100 or null"),
+        });
+    };
+    if !(1..=100).contains(&raw) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_compaction_threshold",
+            message: format!("{field} must be an integer between 1 and 100 or null"),
+        });
+    }
+    Ok(Some(raw as u8))
+}
+
+fn validate_compaction_settings_patch(patch: &Value) -> Result<(), DbError> {
+    if let Some(val) = patch.get("autoCompactThresholdPercent") {
+        let _ = parse_threshold_percent_value(val, "autoCompactThresholdPercent")?;
+    }
+    if let Some(comp) = patch.get("compaction") {
+        if comp.is_null() {
+            return Ok(());
+        }
+        let Some(obj) = comp.as_object() else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_compaction_threshold",
+                message: "compaction must be a JSON object or null".to_string(),
+            });
+        };
+        if let Some(val) = obj.get("autoCompactThresholdPercent") {
+            let _ = parse_threshold_percent_value(val, "compaction.autoCompactThresholdPercent")?;
+        }
+    }
+    Ok(())
+}
+
+pub fn read_global_auto_compact_threshold_percent(data_dir: Option<&Path>) -> Option<u8> {
+    let dir = data_dir?;
+    let settings = read_settings_json(dir);
+    let raw = settings
+        .pointer("/compaction/autoCompactThresholdPercent")
+        .or_else(|| settings.get("autoCompactThresholdPercent"))?;
+    raw.as_i64()
+        .filter(|v| (1..=100).contains(v))
+        .map(|v| v as u8)
+}
+
+pub fn parse_session_auto_compact_override(start_meta: Option<&str>) -> SessionAutoCompactOverride {
+    let Some(val) = start_meta
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+    else {
+        return SessionAutoCompactOverride::Inherit;
+    };
+    if val
+        .get("autoCompactMode")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.eq_ignore_ascii_case("provider"))
+    {
+        return SessionAutoCompactOverride::ProviderDelegated;
+    }
+    if let Some(pct) = val
+        .get("autoCompactThresholdPercent")
+        .and_then(Value::as_i64)
+        .filter(|v| (1..=100).contains(v))
+    {
+        return SessionAutoCompactOverride::ThresholdPercent(pct as u8);
+    }
+    SessionAutoCompactOverride::Inherit
+}
+
+pub fn resolve_known_model_context_window(provider: &str, model: Option<&str>) -> Option<i64> {
+    let raw = model?.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("[1m]") || lower.contains("-1m") || lower.contains("gemini") {
+        return Some(1_000_000);
+    }
+    if lower.starts_with("claude-")
+        || matches!(lower.as_str(), "fable" | "opus" | "sonnet" | "haiku")
+    {
+        return Some(200_000);
+    }
+    if lower.starts_with("gpt-6-astra-mini")
+        || lower.starts_with("gpt-6-nova")
+        || lower.starts_with("gpt-5.6-luna")
+        || lower.starts_with("gpt-5.4-mini")
+    {
+        return Some(272_000);
+    }
+    if lower.starts_with("gpt-5.5-terra") {
+        return Some(200_000);
+    }
+    if lower.starts_with("gpt-6")
+        || lower.starts_with("gpt-5.6")
+        || lower.starts_with("gpt-5.5")
+        || lower.starts_with("gpt-5.4")
+        || lower.starts_with("gpt-5.3")
+        || lower.starts_with("gpt-5.2")
+        || lower.starts_with("gpt-5.1")
+        || lower.starts_with("gpt-5")
+    {
+        return Some(400_000);
+    }
+    if lower.starts_with("gpt-4o")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+    {
+        return Some(128_000);
+    }
+    let _ = provider;
+    None
+}
+
+pub fn resolve_effective_compaction_threshold(
+    role: &str,
+    context_window_tokens: Option<i64>,
+    session_override: SessionAutoCompactOverride,
+    global_threshold_percent: Option<u8>,
+) -> ResolvedCompactionThreshold {
+    let compute_tokens = |pct: u8| {
+        context_window_tokens
+            .filter(|&w| w > 0)
+            .map(|w| (w * i64::from(pct)) / 100)
+    };
+    match session_override {
+        SessionAutoCompactOverride::ThresholdPercent(pct) => ResolvedCompactionThreshold {
+            owner: "session",
+            source: "session_override",
+            inherited_from: None,
+            threshold_percent: Some(pct),
+            threshold_tokens: compute_tokens(pct),
+        },
+        SessionAutoCompactOverride::ProviderDelegated => ResolvedCompactionThreshold {
+            owner: "provider",
+            source: "session_provider_delegation",
+            inherited_from: None,
+            threshold_percent: None,
+            threshold_tokens: None,
+        },
+        SessionAutoCompactOverride::Inherit => {
+            if let Some(pct) = global_threshold_percent {
+                ResolvedCompactionThreshold {
+                    owner: "user",
+                    source: "user_setting",
+                    inherited_from: Some("global"),
+                    threshold_percent: Some(pct),
+                    threshold_tokens: compute_tokens(pct),
+                }
+            } else {
+                let is_pm = matches!(
+                    role.trim().to_ascii_lowercase().as_str(),
+                    "pm" | "orchestrator"
+                );
+                let default_pct = is_pm.then_some(75u8);
+                ResolvedCompactionThreshold {
+                    owner: "provider",
+                    source: "provider_default",
+                    inherited_from: Some("provider"),
+                    threshold_percent: default_pct,
+                    threshold_tokens: default_pct.and_then(compute_tokens),
+                }
+            }
+        }
+    }
+}
+
 pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
     if !patch.is_object()
         || patch.get("factory").is_some_and(|factory| {
@@ -1608,6 +1799,7 @@ pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
     validate_af_attach_patch(patch)?;
     validate_account_failover_patch(patch)?;
     validate_provider_policy_patch(patch)?;
+    validate_compaction_settings_patch(patch)?;
     validate_runtime_settings_sections(patch)?;
     let Some(providers) = patch.get("providers") else {
         return Ok(());

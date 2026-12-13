@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
@@ -11,6 +12,40 @@ use crate::read::{
 };
 use crate::settings::{is_known_provider_id, normalize_provider_id};
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCompactionCounts {
+    #[serde(default)]
+    pub auto_compact_count: u64,
+    #[serde(default)]
+    pub manual_compact_count: u64,
+    #[serde(default)]
+    pub last_reason: Option<String>,
+    #[serde(default)]
+    pub last_threshold_owner: Option<String>,
+    #[serde(default)]
+    pub last_threshold_tokens: Option<i64>,
+    #[serde(default)]
+    pub last_context_tokens: Option<i64>,
+}
+
+pub(crate) fn read_session_compaction_counts_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<SessionCompactionCounts, DbError> {
+    let key = format!("session_compact_counts:{}", session_id.trim());
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+            [key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw
+        .and_then(|s| serde_json::from_str::<SessionCompactionCounts>(&s).ok())
+        .unwrap_or_default())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionModeKind {
@@ -1614,10 +1649,53 @@ impl DeskDb {
                     .as_ref()
                     .and_then(|pm| pm.blackbox)
                     .filter(|bb| *bb);
+                let patched_compact_threshold = patch_clone
+                    .get("autoCompactThresholdPercent")
+                    .or_else(|| patch_clone.get("compactionThresholdPercent"));
+                let patched_compact_mode = patch_clone.get("autoCompactMode");
+                let compact_patch_present =
+                    patched_compact_threshold.is_some() || patched_compact_mode.is_some();
+                let validated_compact_threshold: Option<Option<u8>> =
+                    if let Some(val) = patched_compact_threshold {
+                        if val.is_null() {
+                            Some(None)
+                        } else {
+                            let Some(pct) = val.as_i64().filter(|v| (1..=100).contains(v)) else {
+                                return Err(DbError::InvalidInput {
+                                    code: "invalid_compaction_threshold",
+                                    message: "autoCompactThresholdPercent must be an integer between 1 and 100 or null".to_string(),
+                                });
+                            };
+                            Some(Some(pct as u8))
+                        }
+                    } else {
+                        None
+                    };
+                let validated_compact_mode: Option<Option<&'static str>> =
+                    if let Some(val) = patched_compact_mode {
+                        if val.is_null() {
+                            Some(None)
+                        } else {
+                            match val.as_str().map(str::trim) {
+                                Some("inherit") => Some(Some("inherit")),
+                                Some("provider") => Some(Some("provider")),
+                                Some("custom") => Some(Some("custom")),
+                                _ => {
+                                    return Err(DbError::InvalidInput {
+                                        code: "invalid_compaction_threshold",
+                                        message: "autoCompactMode must be one of inherit, provider, custom, or null".to_string(),
+                                    });
+                                }
+                            }
+                        }
+                    } else {
+                        None
+                    };
                 let start_meta = if patched_autonomy.is_some()
                     || patched_model_selection
                     || patch_start_meta_grant.is_some()
                     || patch_start_meta_blackbox.is_some()
+                    || compact_patch_present
                 {
                     let mut meta = current
                         .start_meta
@@ -1635,7 +1713,10 @@ impl DeskDb {
                             true,
                         ));
                     }
-                    if patch_start_meta_grant.is_some() || patch_start_meta_blackbox.is_some() {
+                    if patch_start_meta_grant.is_some()
+                        || patch_start_meta_blackbox.is_some()
+                        || compact_patch_present
+                    {
                         let mut map = meta
                             .and_then(|v| v.as_object().cloned())
                             .unwrap_or_default();
@@ -1647,6 +1728,52 @@ impl DeskDb {
                         }
                         if patch_start_meta_blackbox == Some(true) {
                             map.insert("blackbox".to_string(), Value::Bool(true));
+                        }
+                        if let Some(mode_opt) = validated_compact_mode {
+                            match mode_opt {
+                                Some("provider") => {
+                                    map.insert(
+                                        "autoCompactMode".to_string(),
+                                        Value::String("provider".to_string()),
+                                    );
+                                    map.remove("autoCompactThresholdPercent");
+                                }
+                                Some("inherit") | None => {
+                                    map.remove("autoCompactMode");
+                                    map.remove("autoCompactThresholdPercent");
+                                }
+                                Some("custom") => {
+                                    map.insert(
+                                        "autoCompactMode".to_string(),
+                                        Value::String("custom".to_string()),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(pct_opt) = validated_compact_threshold {
+                            match pct_opt {
+                                Some(pct) => {
+                                    map.insert(
+                                        "autoCompactMode".to_string(),
+                                        Value::String("custom".to_string()),
+                                    );
+                                    map.insert(
+                                        "autoCompactThresholdPercent".to_string(),
+                                        json!(pct),
+                                    );
+                                }
+                                None => {
+                                    map.remove("autoCompactThresholdPercent");
+                                    if map
+                                        .get("autoCompactMode")
+                                        .and_then(Value::as_str)
+                                        != Some("provider")
+                                    {
+                                        map.remove("autoCompactMode");
+                                    }
+                                }
+                            }
                         }
                         meta = Some(Value::Object(map));
                     }
@@ -1710,6 +1837,50 @@ impl DeskDb {
             })
         })?;
         Ok((self.get_session(id)?, seq))
+    }
+
+    pub fn read_session_compaction_counts(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionCompactionCounts, DbError> {
+        self.with_conn(|conn| read_session_compaction_counts_on_conn(conn, session_id))
+    }
+
+    pub fn record_session_compaction_event(
+        &self,
+        session_id: &str,
+        is_manual: bool,
+        reason: &str,
+        threshold_owner: &str,
+        threshold_tokens: Option<i64>,
+        context_tokens: Option<i64>,
+    ) -> Result<SessionCompactionCounts, DbError> {
+        let sid = session_id.trim().to_string();
+        let reason_str = reason.trim().to_string();
+        let owner_str = threshold_owner.trim().to_string();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut counts = read_session_compaction_counts_on_conn(tx, &sid)?;
+                if is_manual {
+                    counts.manual_compact_count = counts.manual_compact_count.saturating_add(1);
+                } else {
+                    counts.auto_compact_count = counts.auto_compact_count.saturating_add(1);
+                }
+                counts.last_reason = (!reason_str.is_empty()).then_some(reason_str.clone());
+                counts.last_threshold_owner = (!owner_str.is_empty()).then_some(owner_str.clone());
+                counts.last_threshold_tokens = threshold_tokens;
+                counts.last_context_tokens = context_tokens;
+                let key = format!("session_compact_counts:{sid}");
+                let encoded = serde_json::to_string(&counts)?;
+                tx.execute(
+                    "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    params![key, encoded, now_ms],
+                )?;
+                Ok(counts)
+            })
+        })
     }
 
     pub fn set_session_archived(

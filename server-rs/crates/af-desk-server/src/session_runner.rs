@@ -346,6 +346,7 @@ pub struct CliUsageSnapshot {
     pub codex_thread_id: Option<String>,
     pub acp_session_id: Option<String>,
     pub acp_is_resumed: bool,
+    pub usage_observed: bool,
     pub cache_metrics: Option<Box<CliCacheMetrics>>,
 }
 
@@ -400,7 +401,7 @@ impl CliUsageSnapshot {
     }
 
     pub fn has_usage(&self) -> bool {
-        self.has_tokens() || self.reported_cost_usd.is_some()
+        self.has_tokens() || self.reported_cost_usd.is_some() || self.usage_observed
     }
 }
 
@@ -4727,6 +4728,7 @@ async fn resolve_role_prompt_for_session(
 
 async fn resolve_session_resume_decision(
     db: &Arc<DeskDb>,
+    data_dir: &Path,
     session: &SessionRecord,
     turn_id: &str,
     resolved_account_id: Option<&str>,
@@ -4737,6 +4739,11 @@ async fn resolve_session_resume_decision(
     let provider = session.provider.clone();
     let model = session.model.clone();
     let incoming_token = session.resume_token.clone();
+    let start_meta_str = session
+        .start_meta
+        .as_ref()
+        .and_then(|v| serde_json::to_string(v).ok());
+    let data_dir_owned = data_dir.to_path_buf();
     let is_floating_account = session
         .account_id
         .as_deref()
@@ -4756,14 +4763,92 @@ async fn resolve_session_resume_decision(
         let prior_ref = prior_outcome
             .as_ref()
             .map(|(status, err_code)| (status.as_str(), err_code.as_deref()));
-        let mut decision = evaluate_session_resume_policy(
+        let session_override =
+            af_desk_db::parse_session_auto_compact_override(start_meta_str.as_deref());
+        let global_pct =
+            af_desk_db::read_global_auto_compact_threshold_percent(Some(&data_dir_owned));
+        let known_window =
+            af_desk_db::resolve_known_model_context_window(&provider, model.as_deref());
+        let resolved = af_desk_db::resolve_effective_compaction_threshold(
             &role,
-            &provider,
-            model.as_deref(),
-            incoming_token.as_deref(),
-            latest_usage.as_ref(),
-            prior_ref,
+            known_window,
+            session_override,
+            global_pct,
         );
+        let mut decision = if resolved.source == "session_provider_delegation" {
+            evaluate_session_resume_policy(
+                "worker",
+                &provider,
+                model.as_deref(),
+                incoming_token.as_deref(),
+                None,
+                prior_ref,
+            )
+        } else if resolved.owner == "session" || resolved.owner == "user" {
+            let mut base = evaluate_session_resume_policy(
+                "worker",
+                &provider,
+                model.as_deref(),
+                incoming_token.as_deref(),
+                None,
+                prior_ref,
+            );
+            if base.reseed_reason.is_none()
+                && base.effective_resume_token.is_some()
+                && let Some(limit) = resolved.threshold_tokens.filter(|&v| v > 0)
+                && let Some(usage) = latest_usage.as_ref()
+            {
+                let observed_tokens = if usage.last_context_tokens > 0 {
+                    Some(usage.last_context_tokens)
+                } else if usage.peak_context_tokens > 0 {
+                    Some(usage.peak_context_tokens)
+                } else {
+                    let total_in = usage
+                        .input_tokens
+                        .saturating_add(usage.cache_read_tokens)
+                        .saturating_add(usage.cache_write_tokens);
+                    (total_in > 0).then_some(total_in)
+                };
+                if let Some(tokens) = observed_tokens
+                    && tokens >= limit
+                {
+                    base = SessionResumeDecision {
+                        effective_resume_token: None,
+                        reseed_reason: Some(SessionReseedReason::ContextThresholdExceeded),
+                        use_structured_handoff: true,
+                    };
+                    let _ = d.record_session_compaction_event(
+                        &sid,
+                        false,
+                        "threshold_exceeded",
+                        resolved.owner,
+                        Some(limit),
+                        Some(tokens),
+                    );
+                }
+            }
+            base
+        } else {
+            let base = evaluate_session_resume_policy(
+                &role,
+                &provider,
+                model.as_deref(),
+                incoming_token.as_deref(),
+                latest_usage.as_ref(),
+                prior_ref,
+            );
+            if base.reseed_reason == Some(SessionReseedReason::ContextThresholdExceeded) {
+                let _ = d.record_session_compaction_event(
+                    &sid,
+                    false,
+                    "threshold_exceeded",
+                    resolved.owner,
+                    resolved.threshold_tokens,
+                    prev_last_context_tokens,
+                );
+            }
+            base
+        };
         if d.has_session_account_reseed(&sid)? {
             decision = SessionResumeDecision {
                 effective_resume_token: None,
@@ -6015,7 +6100,7 @@ pub(crate) async fn persist_usage_snapshot(
                     (snapshot.reported_cost_usd, None)
                 }
             };
-            let has_usage = snapshot.has_tokens() || reported_cost_usd.is_some();
+            let has_usage = snapshot.has_usage() || reported_cost_usd.is_some();
             let usage_input = has_usage.then(|| RecordTurnUsageInput {
                 session_id: session_id.clone(),
                 turn_id,
@@ -6043,6 +6128,7 @@ pub(crate) async fn persist_usage_snapshot(
                 prefix_sha256: prefix_sha256.clone(),
                 peak_context_tokens: snapshot.peak_context_tokens(),
                 started_at,
+                usage_observed: snapshot.usage_observed,
             });
             let codex_ctx = (matches!(usage_mode, UsageMode::CumulativeThread)
                 && !codex_thread_id.trim().is_empty())
@@ -7944,6 +8030,7 @@ pub fn spawn_session_turn_with_provenance(
 
         let (resume_decision, prev_last_context_tokens) = match resolve_session_resume_decision(
             &db,
+            &data_dir,
             &session,
             &turn_id,
             resolved_account_id.as_deref(),
@@ -9131,6 +9218,24 @@ pub fn spawn_session_turn_with_provenance(
                 if let Some(reason) =
                     auto_compacted.or_else(|| compact_boundary.then_some("compact_boundary"))
                 {
+                    let sid_rec = session.id.clone();
+                    let reason_owned = reason.to_string();
+                    let ctx_tok = output
+                        .usage
+                        .as_ref()
+                        .and_then(CliUsageSnapshot::last_context_tokens);
+                    let _ = run_db(&db, move |d| {
+                        let _ = d.record_session_compaction_event(
+                            &sid_rec,
+                            false,
+                            &reason_owned,
+                            "provider",
+                            None,
+                            ctx_tok,
+                        );
+                        Ok(())
+                    })
+                    .await;
                     instruction_receipts::invalidate_session_turn_context(&session.id);
                     reset_session_skill_receipts_async(&data_dir, &session.id, reason).await;
                 }
