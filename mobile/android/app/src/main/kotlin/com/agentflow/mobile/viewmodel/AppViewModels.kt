@@ -2,6 +2,7 @@ package com.agentflow.mobile.viewmodel
 
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import com.agentflow.mobile.core.model.AccountFailoverProjection
 import com.agentflow.mobile.core.model.AccountFailoverProvider
@@ -1540,7 +1541,13 @@ class BotLiveViewModel @Inject constructor(
 class ConnectionViewModel @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val connectRemoteHost: ConnectRemoteHostUseCase,
+    private val savedStateHandle: SavedStateHandle,
 ) : ViewModel() {
+
+    internal constructor(
+        hostRepository: HostConnectionRepository,
+        connectRemoteHost: ConnectRemoteHostUseCase,
+    ) : this(hostRepository, connectRemoteHost, SavedStateHandle())
 
     private val mutableState = MutableStateFlow(ConnectionUiState())
     val state: StateFlow<ConnectionUiState> = mutableState.asStateFlow()
@@ -1552,6 +1559,11 @@ class ConnectionViewModel @Inject constructor(
     private var previewJob: Job? = null
 
     init {
+        savedStateHandle.get<String>(KEY_PENDING_PAIRING_PAYLOAD)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { savedPayload ->
+                dispatch(ConnectionUiIntent.IncomingPairingDeepLink(savedPayload))
+            }
         viewModelScope.launch {
             combine(
                 hostRepository.profiles,
@@ -1576,6 +1588,7 @@ class ConnectionViewModel @Inject constructor(
         val previousUrl = mutableState.value.pendingPairingConfirmation?.payload?.primaryBaseUrl
         val reduction = ConnectionReducer.reduce(mutableState.value, intent)
         mutableState.value = reduction.state
+        syncPendingPairingSavedState()
         reduction.effects.forEach { effectChannel.trySend(it) }
         val url = reduction.state.pendingPairingConfirmation?.payload?.primaryBaseUrl
         if (url == null) {
@@ -1652,12 +1665,26 @@ class ConnectionViewModel @Inject constructor(
     private fun applyPairingReduction(intent: ConnectionUiIntent, deviceLabel: String) {
         val reduction = ConnectionReducer.reduce(mutableState.value, intent)
         mutableState.value = reduction.state
+        syncPendingPairingSavedState()
         reduction.effects.forEach { effect ->
             when (effect) {
                 is ConnectionUiEffect.ExecutePairing -> executePairing(effect.payload, deviceLabel)
                 is ConnectionUiEffect.Notify -> effectChannel.trySend(effect)
             }
         }
+    }
+
+    private fun syncPendingPairingSavedState() {
+        val rawPayload = mutableState.value.pendingPairingConfirmation?.rawPayload?.takeIf { it.isNotBlank() }
+        if (rawPayload != null) {
+            savedStateHandle[KEY_PENDING_PAIRING_PAYLOAD] = rawPayload
+        } else {
+            savedStateHandle.remove<String>(KEY_PENDING_PAIRING_PAYLOAD)
+        }
+    }
+
+    companion object {
+        internal const val KEY_PENDING_PAIRING_PAYLOAD = "connection_pending_pairing_payload"
     }
 
     private fun executePairing(payload: PairingPayload, deviceLabel: String) {
