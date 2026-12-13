@@ -194,6 +194,8 @@ object StarterIssuesDraftPolicy {
         val verifiedRepo = revalidation.repo
         if (
             currentRef != null &&
+            !state.activeProjectId.isNullOrBlank() &&
+            state.activeProjectId.trim() == currentRef.projectId &&
             revalidation.valid &&
             revalidation.status == StarterIssueRevalidationStatus.OK &&
             verifiedItem != null &&

@@ -115,7 +115,7 @@ class StarterIssuesRepositoryImpl @Inject constructor(
                 errorCode = "parse_error",
             )
         }
-        return if (isSameHost(active)) {
+        return if (isSameHost(active, endpoint)) {
             result
         } else {
             StarterIssuesListResult(
@@ -247,7 +247,7 @@ class StarterIssuesRepositoryImpl @Inject constructor(
                 errorCode = "parse_error",
             )
         }
-        return if (isSameHost(active)) {
+        return if (isSameHost(active, endpoint)) {
             result
         } else {
             StarterIssueRevalidationResult(
@@ -376,18 +376,19 @@ class StarterIssuesRepositoryImpl @Inject constructor(
         }
     }
 
-    private fun isSameHost(host: HostProfile): Boolean {
+    private fun isSameHost(host: HostProfile, endpoint: ActiveHostEndpoint?): Boolean {
         val current = hostRepository.activeProfile.value
         return current != null &&
             current.id == host.id &&
             current.baseUrl == host.baseUrl &&
-            current.pairedAtEpochMs == host.pairedAtEpochMs
+            current.pairedAtEpochMs == host.pairedAtEpochMs &&
+            current.scope == host.scope &&
+            endpoint != null &&
+            registry.snapshot() === endpoint
     }
 
     private fun expireIfCurrent(host: HostProfile, endpoint: ActiveHostEndpoint?) {
-        val matchesHost = isSameHost(host)
-        val matchesEndpoint = endpoint == null || registry.snapshot() === endpoint
-        if (matchesHost && matchesEndpoint) {
+        if (isSameHost(host, endpoint)) {
             endpoint?.let(registry::notifyUnauthorized)
             sessionExpiry.expire(host)
         }

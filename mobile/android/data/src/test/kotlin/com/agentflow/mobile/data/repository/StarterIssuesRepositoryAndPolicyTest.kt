@@ -36,8 +36,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -379,6 +381,33 @@ class StarterIssuesRepositoryAndPolicyTest {
     }
 
     @Test
+    fun returningToTheSameHostDiscardsInFlightIssuesAndSendValidation() = runBlocking(Dispatchers.Default) {
+        MockWebServer().use { server ->
+            val (repo, _, _) = buildRepo(server.url("/").toString().trimEnd('/'))
+            val hosts = requireNotNull(hostRepoRef)
+            val original = requireNotNull(hosts.activeProfile.value)
+            val other = original.copy(id = "other", baseUrl = "http://127.0.0.1:9")
+            val item = """{"repo":"org/app","number":7,"title":"Open","state":"open","reasonKind":"linked_open","lastActivityAt":"2026-12-13T09:00:00Z"}"""
+            val response = """{"status":"ok","repo":"org/app","items":[$item],"valid":true,"number":7,"item":$item}"""
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    hosts.setActive(other, "cds_other_tok")
+                    hosts.setActive(original, "cds_starter_tok")
+                    return MockResponse().setBody(response)
+                }
+            }
+            val list = repo.listStarterIssues("proj-1")
+            val check = repo.revalidateStarterIssue("proj-1", 7L, expectedRepo = "org/app", forSend = true)
+            assertEquals(2, server.requestCount)
+            assertEquals("host_changed", list.errorCode)
+            assertTrue(list.safeItems.isEmpty())
+            assertEquals("host_changed", check.errorCode)
+            assertFalse(check.valid)
+            assertNull(check.item)
+        }
+    }
+
+    @Test
     fun draftOnlyPolicyFillsNumberOnlyNeverAutoSendsAndPreservesDraftOnConflictOrPreSendFailure() {
         val sampleItem = StarterIssueItem(
             repo = "org/app",
@@ -425,6 +454,20 @@ class StarterIssuesRepositoryAndPolicyTest {
             draftText = "#42 Please summarize the failure logs",
             hasAttachments = true,
         )
+        val success = StarterIssueRevalidationResult(
+            valid = true,
+            status = StarterIssueRevalidationStatus.OK,
+            repo = sampleItem.repo,
+            number = sampleItem.number,
+            item = sampleItem,
+        )
+        assertTrue(StarterIssuesDraftPolicy.applyPreSendRevalidation(editedState, success) is StarterPreSendOutcome.Allowed)
+        for (project in listOf("proj-2", null, "  ")) {
+            val switched = editedState.copy(activeProjectId = project)
+            val result = StarterIssuesDraftPolicy.applyPreSendRevalidation(switched, success)
+            assertTrue(result is StarterPreSendOutcome.BlockedPreservingDraft)
+            assertEquals(switched.copy(selectedIssueRef = null), (result as StarterPreSendOutcome.BlockedPreservingDraft).nextState)
+        }
         val closedReval = StarterIssueRevalidationResult(
             valid = false,
             status = StarterIssueRevalidationStatus.CLOSED,
