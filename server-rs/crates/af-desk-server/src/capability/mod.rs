@@ -46,6 +46,7 @@ pub enum State {
 pub enum Verb {
     Get,
     Post,
+    GetPost,
     Any,
 }
 
@@ -55,6 +56,9 @@ impl Verb {
             Verb::Any => true,
             Verb::Get => *method == Method::GET || *method == Method::HEAD,
             Verb::Post => *method == Method::POST,
+            Verb::GetPost => {
+                *method == Method::GET || *method == Method::HEAD || *method == Method::POST
+            }
         }
     }
 }
@@ -418,6 +422,45 @@ mod tests {
             for r in row.routes {
                 assert!(seen.insert(r.pattern), "{}", r.pattern);
             }
+        }
+    }
+
+    #[test]
+    fn providers_cli_update_matches_only_get_head_and_post() {
+        for provider in ["claude", "codex", "agy", "unknown-cap-probe"] {
+            let path = format!("/api/providers/{provider}/update");
+            for method in [Method::GET, Method::HEAD, Method::POST] {
+                assert_eq!(
+                    match_route(&method, &path).map(|row| row.capability),
+                    Some(Capability::ProvidersCliUpdate),
+                    "{method} {path}"
+                );
+                assert!(gate(&method, &path, &ProbeCtx::default(), None, true).is_none());
+            }
+            for method in [
+                Method::PUT,
+                Method::PATCH,
+                Method::DELETE,
+                Method::OPTIONS,
+                Method::TRACE,
+                Method::CONNECT,
+            ] {
+                assert!(
+                    match_route(&method, &path).is_none(),
+                    "{method} {path} must not match any capability row"
+                );
+                assert!(gate(&method, &path, &ProbeCtx::default(), None, true).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn get_post_verb_accepts_exactly_get_head_post() {
+        assert!(Verb::GetPost.accepts(&Method::GET));
+        assert!(Verb::GetPost.accepts(&Method::HEAD));
+        assert!(Verb::GetPost.accepts(&Method::POST));
+        for method in [Method::PUT, Method::PATCH, Method::DELETE, Method::OPTIONS] {
+            assert!(!Verb::GetPost.accepts(&method), "{method}");
         }
     }
 

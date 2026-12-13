@@ -146,7 +146,7 @@ pub(super) const ROWS: &[Row] = &[
     },
     Row {
         capability: Capability::ProvidersCliUpdate,
-        routes: &[route(Verb::Any, "/api/providers/*/update")],
+        routes: &[route(Verb::GetPost, "/api/providers/*/update")],
         state: available,
     },
     Row {
