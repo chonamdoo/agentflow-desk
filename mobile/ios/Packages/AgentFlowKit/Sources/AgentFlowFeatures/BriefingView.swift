@@ -114,6 +114,7 @@ public struct BriefingView: View {
         .screenBackground(palette)
         .safeAreaInset(edge: .top, spacing: 0) {
             HomeTopChrome(
+                title: state.selectedProjectName ?? "홈",
                 pillState: topPill,
                 hasAttentionDot: unreadCount > 0 || qaPendingCount > 0,
                 estopActive: estopActive,
@@ -275,31 +276,24 @@ public struct BriefingView: View {
         orchestratorState: OrchestratorState,
         isConnected: Bool
     ) -> some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
         let idlePill = HomeConnectionPillState.resolveIdleBanner(
             isConnected: isConnected,
             pendingConfirmations: boardState.titleCount
         )
 
         return VStack(spacing: AgentFlowSpace.u4) {
-            Spacer(minLength: AgentFlowSpace.u6)
-
-            HomeIdleHero(
-                greeting: HomeGreeting.greeting(for: Date()),
-                idlePill: idlePill,
-                onTapPill: handlePillAction
-            )
-            if let label = connection.state.activeProfile?.label {
-                Text("요청은 연결된 \(label)에서 처리합니다.")
-                    .font(.footnote).foregroundStyle(palette.fg2)
-                    .frame(maxWidth: .infinity)
+            if !isConnected {
+                Spacer(minLength: AgentFlowSpace.u6)
+                HomeIdleHero(
+                    greeting: HomeGreeting.greeting(for: Date()),
+                    idlePill: idlePill,
+                    onTapPill: handlePillAction
+                )
             }
 
             if let error = orchestratorState.errorMessage {
                 RefusalNoticeBanner(title: "지시를 보내지 못했습니다", detail: error)
             }
-
-            Spacer(minLength: AgentFlowSpace.u6)
 
             if isConnected && !boardState.attentionCards.isEmpty {
                 HomeAttentionCardsSection(
@@ -311,6 +305,23 @@ public struct BriefingView: View {
                     onOpenConfirmations: onOpenConfirmations
                 )
             }
+            if let profile = connection.state.activeProfile {
+                HomeRequestGuide(
+                    host: profile.label,
+                    live: connection.state.health?.ok == true && !connection.state.requiresRepair,
+                    projects: projects?.state.projects ?? [],
+                    selectedProjectId: orchestratorState.selectedProjectId,
+                    showExamples: suggestions && orchestratorState.composerText.isEmpty && !orchestratorState.isSending && !orchestratorState.isAwaitingReply,
+                    onSearch: projects == nil ? nil : { searching = true },
+                    onOpenSession: onOpenProjectSession,
+                    onEdit: { prompt in
+                        guard orchestrator.state.composerText.isEmpty, !orchestrator.state.isSending else { return }
+                        orchestrator.send(.updateComposer(prompt))
+                        composerFocused = true
+                    }
+                )
+            }
+            Spacer(minLength: AgentFlowSpace.u6)
         }
         .padding(.horizontal, AgentFlowSpace.u4)
         .padding(.bottom, AgentFlowSpace.u2)
@@ -488,6 +499,101 @@ public struct BriefingView: View {
                 store.send(.refresh)
             }
         }
+    }
+}
+
+private struct HomeRequestGuide: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @ScaledMetric(relativeTo: .title2) private var titleSize: CGFloat = 25
+    let host: String
+    let live: Bool
+    let projects: [ProjectSummary]
+    let selectedProjectId: String?
+    let showExamples: Bool
+    let onSearch: (() -> Void)?
+    let onOpenSession: (String, String, String) -> Void
+    let onEdit: (String) -> Void
+
+    private var recent: ProjectSessionSummary? {
+        projects.lazy
+            .filter { selectedProjectId == nil || $0.id == selectedProjectId }
+            .flatMap { project in project.sessions.lazy.filter { !$0.isArchived && $0.projectId == project.id } }
+            .max { ($0.updatedAt ?? .distantPast) < ($1.updatedAt ?? .distantPast) }
+    }
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let session = recent
+        let failed = session?.statusTone == .failed
+        VStack(alignment: .leading, spacing: 9) {
+            Text("무엇을 맡길까요?").font(.system(size: titleSize, weight: .bold)).foregroundStyle(palette.fg)
+            Label(live ? "\(host) · 연결됨" : host, systemImage: "laptopcomputer")
+                .font(.subheadline).foregroundStyle(palette.fg3)
+            if let onSearch {
+                HStack {
+                    Text(failed ? "이어서 확인할 일" : "최근 대화").font(.headline)
+                    Spacer()
+                    Button(action: onSearch) {
+                        HStack(spacing: AgentFlowSpace.u1) {
+                            Text("전체 대화")
+                            Image(systemName: "chevron.right").font(.caption)
+                        }.font(.subheadline).frame(minHeight: 44)
+                    }.foregroundStyle(palette.accent)
+                }
+            }
+            if let session, let project = projects.first(where: { $0.id == session.projectId }) {
+                Button {
+                    onOpenSession(project.id, project.name, session.id)
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: failed ? "exclamationmark.triangle" : "clock")
+                            .foregroundStyle(failed ? palette.needs : palette.accent)
+                            .frame(width: 36, height: 36)
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                            Text(session.title).font(.subheadline.weight(.semibold)).lineLimit(2)
+                            Text("\(project.name) · \(session.statusLabelKo) · 이전 대화 열기")
+                                .font(.footnote).foregroundStyle(palette.fg3)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(palette.fg3)
+                    }
+                    .padding(AgentFlowSpace.u3)
+                    .frame(minHeight: 70)
+                    .background(palette.s1, in: RoundedRectangle(cornerRadius: AgentFlowRadius.lg))
+                }.buttonStyle(.plain)
+            }
+            if showExamples {
+                Text("새 요청 예시").font(.headline).padding(.top, 10)
+                HStack(alignment: .top, spacing: 9) {
+                    example("주요 폴더와 처음 읽을 파일을 알려 줘", icon: "folder", tint: palette.accent, palette: palette)
+                    example("최근 변경에서 주의할 부분을 짚어 줘", icon: "list.bullet", tint: palette.running, palette: palette)
+                }.fixedSize(horizontal: false, vertical: true)
+                Text("누르면 입력창에서 수정할 수 있어요.").font(.footnote).foregroundStyle(palette.fg3)
+            }
+        }
+        .foregroundStyle(palette.fg)
+        .multilineTextAlignment(.leading)
+    }
+
+    private func example(_ prompt: String, icon: String, tint: Color, palette: AgentFlowPalette) -> some View {
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg)
+        return Button {
+            onEdit(prompt)
+        } label: {
+            VStack(alignment: .leading, spacing: 11) {
+                Image(systemName: icon).foregroundStyle(tint)
+                    .frame(width: 36, height: 36)
+                    .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: AgentFlowRadius.sm))
+                Text(prompt).font(.subheadline.weight(.medium)).lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(15)
+            .background(palette.s1, in: shape)
+            .overlay(shape.strokeBorder(palette.line, lineWidth: 1))
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("입력창에 초안을 채웁니다. 전송하지 않습니다.")
     }
 }
 

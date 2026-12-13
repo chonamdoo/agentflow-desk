@@ -170,6 +170,7 @@ final class HomeShellUiTests: XCTestCase {
             onClose: {}
         )
         let topChrome = HomeTopChrome(
+            title: "홈",
             pillState: .resolve(isConnected: true, pendingConfirmations: 2),
             hasAttentionDot: true,
             estopActive: false,
