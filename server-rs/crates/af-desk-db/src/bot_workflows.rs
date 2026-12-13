@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 use crate::migrate::{DbError, DeskDb};
 use crate::read_bots::{get_bot_on_conn, row_to_workflow_run_json};
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
+use crate::write_bots::estop_epoch_on_conn;
 
 pub const MAX_WORKFLOW_STEPS: usize = 64;
 pub const MAX_WORKFLOW_SKILLS: usize = 24;
@@ -95,6 +96,11 @@ fn bot_info(c: &Connection, bot_id: &str) -> Result<(String, i64), DbError> {
         jstr(&b, "botId").into(),
         b["policyEpoch"].as_i64().unwrap_or(1).max(1),
     ))
+}
+
+fn effective_policy_epoch(c: &Connection, bot_epoch: i64) -> Result<i64, DbError> {
+    let estop_epoch = estop_epoch_on_conn(c)?.max(0);
+    Ok(bot_epoch.max(1).saturating_add(estop_epoch))
 }
 
 fn opt_str(v: Option<&Value>, l: &str, max: usize, ok0: bool) -> Result<Option<String>, DbError> {
@@ -1111,10 +1117,12 @@ impl DeskDb {
             )?,
             None => format!("wfr_{}", &new_uuid().replace('-', "")[..12]),
         };
-        let (dir, now) = (self.data_dir().map(Path::to_path_buf), now_millis());
+        let dir = self.data_dir().map(Path::to_path_buf);
         self.with_conn(|c| with_write_tx(c, |tx| {
+            let now = now_millis();
             check_estop(tx)?;
-            let (bid, ep) = bot_info(tx, bot_id)?;
+            let (bid, bot_ep) = bot_info(tx, bot_id)?;
+            let ep = effective_policy_epoch(tx, bot_ep)?;
             let def = get_def_json(tx, &bid, wf_id)?;
             let steps = def["definition"]["steps"].as_array().cloned().unwrap_or_default();
             if steps.is_empty() { return Err(bd("workflow has no steps")); }
@@ -1140,6 +1148,24 @@ impl DeskDb {
         handoff_id: &str,
         output: &Value,
     ) -> Result<Value, DbError> {
+        let dir = self.data_dir().map(Path::to_path_buf);
+        self.complete_workflow_handoff_with_now(
+            run_id,
+            handoff_id,
+            output,
+            dir.as_deref(),
+            now_millis,
+        )
+    }
+
+    fn complete_workflow_handoff_with_now<F: Fn() -> i64>(
+        &self,
+        run_id: &str,
+        handoff_id: &str,
+        output: &Value,
+        dir: Option<&Path>,
+        now_fn: F,
+    ) -> Result<Value, DbError> {
         let Some(approved) = output.get("approved").and_then(Value::as_bool) else {
             return Err(DbError::InvalidInput {
                 code: "invalid_workflow_handoff",
@@ -1160,10 +1186,10 @@ impl DeskDb {
             }
         };
         let decision = af_protocol::policy::step_approval_decision(approved);
-        let (now, dir) = (now_millis(), self.data_dir().map(Path::to_path_buf));
         let (capped, _, _) = cap_value(output.clone(), MAX_HANDED_INPUT_BYTES);
         let os = serde_json::to_string(&capped)?;
         self.with_conn(|c| with_write_tx(c, |tx| {
+            let now = now_fn();
             check_estop(tx)?;
             let q = "SELECT state,step_index,generation,kind,deadline_at,created_at FROM workflow_handoffs WHERE handoff_id=?1 AND workflow_run_id=?2 LIMIT 1";
             let row: Option<(String, i64, i64, String, i64, i64)> = tx
@@ -1219,7 +1245,7 @@ impl DeskDb {
                     ));
                 }
             }
-            if deadline_at > 0 && now > deadline_at {
+            if deadline_at <= now {
                 return Err(cf(
                     "handoff_expired",
                     format!("Handoff {handoff_id} expired"),
@@ -1268,17 +1294,21 @@ impl DeskDb {
             if bot_state == "archived" {
                 return Err(cf("bot_archived", format!("Bot {} is archived", rs.bot_id)));
             }
-            let current_epoch = bot["policyEpoch"].as_i64().unwrap_or(1).max(1);
+            if bot_state.eq_ignore_ascii_case("paused") {
+                return Err(cf("scope_paused", format!("Bot {} is paused", rs.bot_id)));
+            }
+            let bot_epoch = bot["policyEpoch"].as_i64().unwrap_or(1).max(1);
+            let current_epoch = effective_policy_epoch(tx, bot_epoch)?;
             if current_epoch != rs.policy_epoch {
                 return Err(cf(
                     "stale_policy_epoch",
                     format!(
-                        "Run {run_id} policy epoch {} does not match bot policy epoch {current_epoch}",
+                        "Run {run_id} policy epoch {} does not match effective policy epoch {current_epoch}",
                         rs.policy_epoch
                     ),
                 ));
             }
-            let uq = "UPDATE workflow_handoffs SET state='consumed',result_json=?3,updated_at=?4 WHERE handoff_id=?1 AND workflow_run_id=?2 AND step_index=?5 AND generation=?6 AND state IN ('queued','dispatched')";
+            let uq = "UPDATE workflow_handoffs SET state='consumed',result_json=?3,updated_at=?4 WHERE handoff_id=?1 AND workflow_run_id=?2 AND step_index=?5 AND generation=?6 AND deadline_at>?4 AND state IN ('queued','dispatched')";
             let updated = tx.execute(uq, params![handoff_id, run_id, os, now, s_idx, gen_n])?;
             if updated != 1 {
                 return Err(cf(
@@ -1324,7 +1354,7 @@ impl DeskDb {
                 let done = ni >= steps.len() && nc == steps.len();
                 rs.save(tx, if done { "SUCCEEDED" } else { "RUNNING" }, nc, ni, now)?;
                 if !done {
-                    execute_steps(tx, dir.as_deref(), run_id, &steps, now)?;
+                    execute_steps(tx, dir, run_id, &steps, now)?;
                 }
             } else {
                 tx.execute(
@@ -1849,6 +1879,218 @@ mod handoff_guard_tests {
                 }
             ),
             "unexpected err: {err_ep:?}"
+        );
+        assert!(!effect_file.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn global_estop_toggle_invalidates_pre_estop_handoff_even_when_bot_epoch_exceeds_estop_epoch() {
+        let (root, db) = open_test_db("estop-epoch");
+        let effect_file = root
+            .join("data")
+            .join("bots")
+            .join("c14-estop-bot")
+            .join("workspace")
+            .join("estop.txt");
+        seed_bot_and_workflow(&db, "c14-estop-bot", "c14-estop-wf", "estop.txt");
+
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE bots SET policy_epoch=4 WHERE bot_id='c14-estop-bot'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("set bot policy_epoch=4");
+
+        let started = db
+            .start_bot_workflow_run(
+                "c14-estop-bot",
+                "c14-estop-wf",
+                &json!({
+                    "workflowRunId": "c14-pre-estop",
+                    "initialState": { "payload": "MUST_NOT_WRITE" }
+                }),
+            )
+            .expect("start pre-estop run");
+        assert_eq!(started["workflowRun"]["policyEpoch"], 4);
+        let hid_pre = started["outcome"]["pendingHandoff"]["handoffId"]
+            .as_str()
+            .expect("hid_pre")
+            .to_string();
+
+        db.set_estop(true).expect("estop on");
+        db.set_estop(false).expect("estop off");
+        assert_eq!(db.get_estop_epoch().expect("estop epoch"), 2);
+
+        let err_pre = db
+            .complete_workflow_handoff_and_advance(
+                "c14-pre-estop",
+                &hid_pre,
+                &json!({ "approved": true }),
+            )
+            .expect_err("pre-estop handoff must fail after estop on->off");
+        assert!(
+            matches!(
+                err_pre,
+                DbError::Conflict {
+                    code: "stale_policy_epoch",
+                    ..
+                }
+            ),
+            "unexpected err: {err_pre:?}"
+        );
+        assert!(!effect_file.exists());
+
+        let post = db
+            .start_bot_workflow_run(
+                "c14-estop-bot",
+                "c14-estop-wf",
+                &json!({
+                    "workflowRunId": "c14-post-estop",
+                    "initialState": { "payload": "POST_ESTOP_OK" }
+                }),
+            )
+            .expect("start post-estop run");
+        assert_eq!(post["workflowRun"]["policyEpoch"], 6);
+        let hid_post = post["outcome"]["pendingHandoff"]["handoffId"]
+            .as_str()
+            .expect("hid_post")
+            .to_string();
+        let done = db
+            .complete_workflow_handoff_and_advance(
+                "c14-post-estop",
+                &hid_post,
+                &json!({ "approved": true }),
+            )
+            .expect("post-estop run must succeed");
+        assert_eq!(done["workflowRun"]["status"], "WAITING_HANDOFF");
+        assert_eq!(done["workflowRun"]["currentStepIndex"], 2);
+        assert_eq!(
+            fs::read_to_string(&effect_file).expect("read effect"),
+            "POST_ESTOP_OK"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deadline_boundaries_and_paused_bot_toctou_guard_block_with_zero_side_effects() {
+        let (root, db) = open_test_db("deadline-paused");
+        let effect_file = root
+            .join("data")
+            .join("bots")
+            .join("c14-bnd-bot")
+            .join("workspace")
+            .join("bnd.txt");
+        seed_bot_and_workflow(&db, "c14-bnd-bot", "c14-bnd-wf", "bnd.txt");
+
+        let s_zero = db
+            .start_bot_workflow_run(
+                "c14-bnd-bot",
+                "c14-bnd-wf",
+                &json!({ "workflowRunId": "c14-dl-zero", "initialState": { "payload": "NO" } }),
+            )
+            .expect("start zero");
+        let hid_zero = s_zero["outcome"]["pendingHandoff"]["handoffId"]
+            .as_str()
+            .expect("hid_zero")
+            .to_string();
+        for bad_dl in [0i64, -10i64] {
+            db.with_conn(|c| {
+                c.execute(
+                    "UPDATE workflow_handoffs SET deadline_at=?1 WHERE handoff_id=?2",
+                    params![bad_dl, hid_zero],
+                )?;
+                Ok(())
+            })
+            .expect("set bad deadline");
+            let err = db
+                .complete_workflow_handoff_and_advance(
+                    "c14-dl-zero",
+                    &hid_zero,
+                    &json!({ "approved": true }),
+                )
+                .expect_err("non-positive deadline must expire");
+            assert!(
+                matches!(
+                    err,
+                    DbError::Conflict {
+                        code: "handoff_expired",
+                        ..
+                    }
+                ),
+                "bad_dl={bad_dl} err={err:?}"
+            );
+        }
+        assert!(!effect_file.exists());
+
+        let exact_dl = 5_000_000_000_000i64;
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE workflow_handoffs SET deadline_at=?1 WHERE handoff_id=?2",
+                params![exact_dl, hid_zero],
+            )?;
+            Ok(())
+        })
+        .expect("set exact deadline");
+        let dir = db.data_dir().map(Path::to_path_buf);
+        let err_eq = db
+            .complete_workflow_handoff_with_now(
+                "c14-dl-zero",
+                &hid_zero,
+                &json!({ "approved": true }),
+                dir.as_deref(),
+                || exact_dl,
+            )
+            .expect_err("deadline_at == now must expire");
+        assert!(
+            matches!(
+                err_eq,
+                DbError::Conflict {
+                    code: "handoff_expired",
+                    ..
+                }
+            ),
+            "unexpected err: {err_eq:?}"
+        );
+        assert!(!effect_file.exists());
+
+        let s_paused = db
+            .start_bot_workflow_run(
+                "c14-bnd-bot",
+                "c14-bnd-wf",
+                &json!({ "workflowRunId": "c14-paused", "initialState": { "payload": "NO" } }),
+            )
+            .expect("start paused");
+        let hid_paused = s_paused["outcome"]["pendingHandoff"]["handoffId"]
+            .as_str()
+            .expect("hid_paused")
+            .to_string();
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE bots SET state='paused' WHERE bot_id='c14-bnd-bot'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("pause bot without epoch bump");
+        let err_paused = db
+            .complete_workflow_handoff_and_advance(
+                "c14-paused",
+                &hid_paused,
+                &json!({ "approved": true }),
+            )
+            .expect_err("paused bot must fail inside write tx");
+        assert!(
+            matches!(
+                err_paused,
+                DbError::Conflict {
+                    code: "scope_paused",
+                    ..
+                }
+            ),
+            "unexpected err: {err_paused:?}"
         );
         assert!(!effect_file.exists());
         let _ = fs::remove_dir_all(&root);

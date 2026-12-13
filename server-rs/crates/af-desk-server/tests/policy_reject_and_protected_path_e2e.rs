@@ -1132,16 +1132,28 @@ async fn c14_workflow_reject_restart_stale_generation_and_auth_guards_e2e() {
         }
         assert!(!gen_effect.exists());
 
-        let (st, wrong_gen) = http_req(
-            port2,
-            Method::POST,
-            &format!("/api/bots/workflows/{gen_run_id}/handoffs/{hid_gen2}/complete"),
-            Some(json!({ "generation": 1, "output": { "approved": true } })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CONFLICT, "{wrong_gen}");
-        assert_eq!(wrong_gen["error"]["code"], "handoff_stale_generation");
-        assert!(!gen_effect.exists());
+        for stale_gen_body in [
+            json!({ "generation": 1, "output": { "approved": true } }),
+            json!({ "generation": 1, "output": { "approved": true, "generation": null } }),
+        ] {
+            let (st, wrong_gen) = http_req(
+                port2,
+                Method::POST,
+                &format!("/api/bots/workflows/{gen_run_id}/handoffs/{hid_gen2}/complete"),
+                Some(stale_gen_body.clone()),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::CONFLICT,
+                "body={stale_gen_body} resp={wrong_gen}"
+            );
+            assert_eq!(
+                wrong_gen["error"]["code"], "handoff_stale_generation",
+                "body={stale_gen_body} resp={wrong_gen}"
+            );
+            assert!(!gen_effect.exists());
+        }
 
         let (st, ok_gen2) = http_req(
             port2,
@@ -1424,6 +1436,109 @@ async fn c14_workflow_reject_restart_stale_generation_and_auth_guards_e2e() {
     assert_eq!(st, StatusCode::CONFLICT, "{stale_ep}");
     assert_eq!(stale_ep["error"]["code"], "stale_policy_epoch");
     assert!(!guard_effect.exists());
+
+    let estop_bot_id = "c14-estop-e2e-bot";
+    let estop_wf_id = "c14-estop-e2e-wf";
+    let estop_run_id = "c14-estop-e2e-run";
+    let estop_effect = data_dir
+        .join("bots")
+        .join(estop_bot_id)
+        .join("workspace")
+        .join("estop-e2e.txt");
+    let (st, _) = http_req(
+        srv_rev.port(),
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "botId": estop_bot_id,
+            "slug": estop_bot_id,
+            "displayName": "C14 EStop Bot",
+            "agentHarness": "claude"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let db_ep =
+        af_desk_db::DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db for estop epoch");
+    db_ep
+        .with_conn(|c| {
+            c.execute(
+                "UPDATE bots SET policy_epoch=4 WHERE bot_id=?1",
+                [estop_bot_id],
+            )?;
+            Ok(())
+        })
+        .expect("set policy_epoch=4");
+    let (st, _) = http_req(
+        srv_rev.port(),
+        Method::POST,
+        &format!("/api/bots/{estop_bot_id}/workflows"),
+        Some(json!({
+            "workflowId": estop_wf_id,
+            "name": "C14 EStop WF",
+            "enabled": true,
+            "steps": [
+                {
+                    "stepName": "gate-1",
+                    "kind": "ask_owner",
+                    "question": "Approve before estop?",
+                    "outputKey": "d1"
+                },
+                {
+                    "stepName": "write-effect",
+                    "kind": "file",
+                    "mode": "write",
+                    "relPath": "estop-e2e.txt",
+                    "contentFromStateKey": "payload",
+                    "outputKey": "wrote"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, estop_started) = http_req(
+        srv_rev.port(),
+        Method::POST,
+        &format!("/api/bots/{estop_bot_id}/workflows/{estop_wf_id}/run"),
+        Some(json!({
+            "workflowRunId": estop_run_id,
+            "initialState": { "payload": "MUST_NOT_WRITE_AFTER_ESTOP" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{estop_started}");
+    let hid_estop = estop_started["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .expect("hid_estop")
+        .to_string();
+    let (st, estop_on) = http_req(
+        srv_rev.port(),
+        Method::POST,
+        "/api/bots/estop",
+        Some(json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{estop_on}");
+    let (st, estop_off) = http_req(
+        srv_rev.port(),
+        Method::POST,
+        "/api/bots/estop",
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{estop_off}");
+    let (st, estop_stale) = http_req(
+        srv_rev.port(),
+        Method::POST,
+        &format!("/api/bots/workflows/{estop_run_id}/handoffs/{hid_estop}/complete"),
+        Some(json!({ "approved": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{estop_stale}");
+    assert_eq!(estop_stale["error"]["code"], "stale_policy_epoch");
+    assert!(!estop_effect.exists());
 
     let (st, final_trace) = http_req(
         srv_rev.port(),

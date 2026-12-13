@@ -376,7 +376,7 @@ pub async fn handle_workflow_handoff_complete(
         );
     }
     if let Some(g) = top_gen
-        && out.get("generation").is_none()
+        && out_gen.is_none()
         && let Some(obj) = out.as_object_mut()
     {
         obj.insert("generation".into(), json!(g));
