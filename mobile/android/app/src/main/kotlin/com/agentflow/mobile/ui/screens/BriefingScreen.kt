@@ -58,6 +58,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -78,6 +79,7 @@ import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BoardCard
 import com.agentflow.mobile.core.model.ChatModelOption
@@ -283,7 +285,7 @@ fun BriefingScreen(
             errorBanner = if (state.resultIsError && !state.resultMessage.isNullOrBlank()) {
                 {
                     NoticeBox(
-                        title = state.resultMessage.orEmpty(),
+                        title = HomeBriefingHelpers.formatUserFacingError(state.resultMessage.orEmpty()),
                         body = "",
                         tone = NoticeTone.DANGER,
                     )
@@ -370,10 +372,13 @@ private fun HomeTopChrome(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
+    val config = LocalConfiguration.current
+    val minHeight = if (config.screenHeightDp <= 760 && config.screenWidthDp <= 760) 62.dp else 74.dp
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .heightIn(min = minHeight)
+            .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -414,15 +419,15 @@ private fun FloatingDrawerButton(
                 role = Role.Button,
                 onClick = onClick,
             ),
-        contentAlignment = Alignment.CenterStart,
+        contentAlignment = Alignment.Center,
     ) {
         Box(
             modifier = Modifier
-                .size(40.dp)
-                .shadow(elevation = 4.dp, shape = CircleShape, ambientColor = shadowColor, spotColor = shadowColor)
+                .size(44.dp)
+                .shadow(elevation = AgentFlowSpacing.s1u, shape = CircleShape, ambientColor = shadowColor, spotColor = shadowColor)
                 .clip(CircleShape)
-                .background(tokens.s2, CircleShape)
-                .innerTopHighlight(highlightColor = tokens.hl, shape = CircleShape, borderColor = tokens.line2),
+                .background(tokens.s1, CircleShape)
+                .innerTopHighlight(highlightColor = tokens.hl, shape = CircleShape, borderColor = tokens.line),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
