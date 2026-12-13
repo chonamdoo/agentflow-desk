@@ -36,6 +36,7 @@ test("Home 1280-dark/light-general canonical geometry, draft protection, and tou
       waitUntil: "domcontentloaded",
     });
     await api(server, seedPage, "POST", "/setup/complete", {});
+    await api(server, seedPage, "PATCH", "/settings", { appearance: { language: "ko" } });
     await api(server, seedPage, "POST", "/projects", {
       source: { type: "local", path: server.repo },
     });
@@ -55,7 +56,9 @@ test("Home 1280-dark/light-general canonical geometry, draft protection, and tou
       page.on("request", (req) => {
         if (
           req.method() === "POST" &&
-          (req.url().includes("/api/sessions") || req.url().includes("/messages"))
+          (req.url().includes("/api/sessions") ||
+            req.url().includes("/messages") ||
+            req.url().includes("/api/orchestration/home/project-request"))
         ) {
           autoSendRequests.push(req.url());
         }
@@ -148,17 +151,24 @@ test("Home 1280-dark/light-general canonical geometry, draft protection, and tou
       const rawDraft = "  초안 공백 유지  ";
       await textarea.fill(rawDraft);
       const fileInput = page.locator('input[type="file"]').first();
-      if ((await fileInput.count()) > 0) {
-        await fileInput.setInputFiles(attachPath);
-      }
+      await expect(fileInput).toHaveCount(1);
+      await fileInput.setInputFiles(attachPath);
+      await expect(page.getByText("draft-note.txt")).toBeVisible();
       await page.getByTestId("home-starter-bot").click();
       await expect(page.getByTestId("starter-overwrite-dialog")).toBeVisible();
+      await expect(page.getByTestId("starter-overwrite-attachments")).toBeVisible();
       await page.getByTestId("starter-overwrite-append").click();
-      await expect(textarea).toHaveValue(
-        `${rawDraft}\n문서와 코드를 함께 검토하려고 해. 내 봇 중 누구에게 어떤 일을 부탁하면 좋을까?`,
-      );
+      const expectedAppended = `${rawDraft}\n문서와 코드를 함께 검토하려고 해. 내 봇 중 누구에게 어떤 일을 부탁하면 좋을까?`;
+      await expect(textarea).toHaveValue(expectedAppended);
+      await expect(page.getByText("draft-note.txt")).toBeVisible();
+      const caretPos = await textarea.evaluate((el) => {
+        const node = el as HTMLTextAreaElement;
+        return [node.selectionStart, node.selectionEnd];
+      });
+      expect(caretPos).toEqual([expectedAppended.length, expectedAppended.length]);
       await page.getByTestId("starter-undo-replace").click();
       await expect(textarea).toHaveValue(rawDraft);
+      await expect(page.getByText("draft-note.txt")).toBeVisible();
       expect(autoSendRequests).toEqual([]);
 
       await ctx.close();
@@ -179,7 +189,9 @@ test("Home 1280-dark/light-general canonical geometry, draft protection, and tou
     touchPage.on("request", (req) => {
       if (
         req.method() === "POST" &&
-        (req.url().includes("/api/sessions") || req.url().includes("/messages"))
+        (req.url().includes("/api/sessions") ||
+          req.url().includes("/messages") ||
+          req.url().includes("/api/orchestration/home/project-request"))
       ) {
         touchAutoSends.push(req.url());
       }
