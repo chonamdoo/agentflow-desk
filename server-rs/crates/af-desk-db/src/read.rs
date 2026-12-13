@@ -1804,17 +1804,18 @@ impl DeskDb {
                     .then_with(|| a.automation_id.cmp(&b.automation_id))
             });
 
-            let per_session_usd = if totals.sessions > 0 && totals.turns > totals.unpriced_turns {
-                Some(round_usd(totals.cost_usd / totals.sessions as f64))
-            } else {
-                None
-            };
-            let per_merged_pr_usd = if merged_prs > 0 && merged_pr_turns > merged_pr_unpriced_turns
-            {
-                Some(round_usd(merged_pr_cost_usd / merged_prs as f64))
-            } else {
-                None
-            };
+            let per_session_usd =
+                if totals.sessions > 0 && totals.turns > 0 && totals.unpriced_turns == 0 {
+                    Some(round_usd(totals.cost_usd / totals.sessions as f64))
+                } else {
+                    None
+                };
+            let per_merged_pr_usd =
+                if merged_prs > 0 && merged_pr_turns > 0 && merged_pr_unpriced_turns == 0 {
+                    Some(round_usd(merged_pr_cost_usd / merged_prs as f64))
+                } else {
+                    None
+                };
 
             let (manual_resolved_cost_usd, _) = manual_acc.classify();
             let (automation_resolved_cost_usd, _) = automation_total_acc.classify();

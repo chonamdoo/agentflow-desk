@@ -467,6 +467,20 @@ async fn observed_zero_is_distinct_from_unpriced_and_partial_across_all_three_pr
         0.0
     );
 
+    let (st, mixed) = fx
+        .req_json(
+            Method::GET,
+            &format!("/api/usage/report?from={today}&to={today}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mixed["totals"]["costStatus"], "partial");
+    assert_eq!(mixed["averages"]["mergedPrs"], 2);
+    for key in ["perSessionUsd", "perMergedPrUsd"] {
+        assert_eq!(mixed["averages"].get(key), Some(&serde_json::Value::Null));
+    }
+
     let (st, unpriced_report) = fx
         .req_json(
             Method::GET,
