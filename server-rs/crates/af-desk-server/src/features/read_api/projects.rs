@@ -751,7 +751,7 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../af-desk-db/migrations")
     }
 
-    fn seed_project_and_session(
+    fn seed_session_row(
         db: &DeskDb,
         project_id: &str,
         project_dir: &Path,
@@ -767,18 +767,6 @@ mod tests {
         };
         let path_str = project_dir.to_string_lossy().to_string();
         db.with_conn(|conn| {
-            conn.execute(
-                "INSERT OR IGNORE INTO projects (
-                    id, kind, name, slug, path, is_git_repo, default_branch, default_provider,
-                    autonomy, autonomy_mode, kill_switch, timezone, agent_ci_env,
-                    execution_backend, pinned, sort_order, created_at, updated_at
-                ) VALUES (
-                    ?1, 'local', ?1, ?1, ?2, 0, 'main', 'codex',
-                    'ask', 'manual', 0, 'UTC', 0,
-                    'local', 0, 0, ?3, ?3
-                )",
-                params![project_id, path_str, now],
-            )?;
             conn.execute(
                 "INSERT INTO sessions (
                     id, project_id, role, started_by, purpose, work_key, scope, title,
@@ -799,7 +787,36 @@ mod tests {
             )?;
             Ok(())
         })
-        .expect("seed project and session");
+        .expect("seed session row");
+    }
+
+    fn seed_project_and_session(
+        db: &DeskDb,
+        project_id: &str,
+        project_dir: &Path,
+        session_id: &str,
+        role: &str,
+        archived_at: Option<&str>,
+    ) {
+        let now = "2026-12-13T06:00:00.000Z";
+        let path_str = project_dir.to_string_lossy().to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO projects (
+                    id, kind, name, slug, path, is_git_repo, default_branch, default_provider,
+                    autonomy, autonomy_mode, kill_switch, timezone, agent_ci_env,
+                    execution_backend, pinned, sort_order, created_at, updated_at
+                ) VALUES (
+                    ?1, 'local', ?1, ?1, ?2, 0, 'main', 'codex',
+                    'ask', 'manual', 0, 'UTC', 0,
+                    'local', 0, 0, ?3, ?3
+                )",
+                params![project_id, path_str, now],
+            )?;
+            Ok(())
+        })
+        .expect("seed project");
+        seed_session_row(db, project_id, project_dir, session_id, role, archived_at);
     }
 
     async fn req_json(
@@ -883,12 +900,52 @@ mod tests {
         );
         seed_project_and_session(
             &db,
+            "p1",
+            &p1_dir,
+            "s-p1-coder-archived",
+            "coder",
+            Some("2026-12-13T09:45:00.000Z"),
+        );
+        seed_project_and_session(
+            &db,
+            "p1",
+            &p1_dir,
+            "s-p1-legacy-archived",
+            "legacy-custom",
+            Some("2026-12-13T08:30:00.000Z"),
+        );
+        seed_project_and_session(
+            &db,
             "p2",
             &p2_dir,
             "s-p2-worker-archived",
             "worker",
             Some("2026-12-13T09:30:00.000Z"),
         );
+        seed_project_and_session(
+            &db,
+            "p2",
+            &p2_dir,
+            "s-p2-coder-archived",
+            "coder",
+            Some("2026-12-13T09:40:00.000Z"),
+        );
+
+        let p1_coder_before = serde_json::to_value(
+            db.get_session("s-p1-coder-archived")
+                .expect("p1 coder before"),
+        )
+        .expect("p1 coder json");
+        let p1_legacy_before = serde_json::to_value(
+            db.get_session("s-p1-legacy-archived")
+                .expect("p1 legacy before"),
+        )
+        .expect("p1 legacy json");
+        let p2_coder_before = serde_json::to_value(
+            db.get_session("s-p2-coder-archived")
+                .expect("p2 coder before"),
+        )
+        .expect("p2 coder json");
 
         let counts = db.archived_session_counts().expect("counts");
         assert_eq!(counts.get("p1").copied(), Some(3));
@@ -919,6 +976,87 @@ mod tests {
         let page2_ids: Vec<&str> = page2.sessions.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(page2_ids, vec!["s-p1-agent-archived"]);
         assert_eq!(page2.next_cursor, None);
+
+        let mut p1_limit1_ids = Vec::new();
+        let mut next_cursor: Option<String> = None;
+        loop {
+            let page = db
+                .archived_sessions_page("p1", 1, next_cursor.as_deref())
+                .expect("p1 limit=1 page");
+            assert_eq!(page.sessions.len(), 1);
+            p1_limit1_ids.push(page.sessions[0].id.clone());
+            next_cursor = page.next_cursor;
+            if next_cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(
+            p1_limit1_ids,
+            vec![
+                "s-p1-worker-archived",
+                "s-p1-pm-archived",
+                "s-p1-agent-archived"
+            ]
+        );
+        assert_eq!(counts.get("p1").copied(), Some(p1_limit1_ids.len() as i64));
+
+        let mut p2_limit1_ids = Vec::new();
+        let mut p2_cursor: Option<String> = None;
+        loop {
+            let page = db
+                .archived_sessions_page("p2", 1, p2_cursor.as_deref())
+                .expect("p2 limit=1 page");
+            assert_eq!(page.sessions.len(), 1);
+            p2_limit1_ids.push(page.sessions[0].id.clone());
+            p2_cursor = page.next_cursor;
+            if p2_cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(p2_limit1_ids, vec!["s-p2-worker-archived"]);
+        assert_eq!(counts.get("p2").copied(), Some(p2_limit1_ids.len() as i64));
+
+        let p1_coder_after = db
+            .get_session("s-p1-coder-archived")
+            .expect("p1 coder after");
+        assert_eq!(p1_coder_after.role, "coder");
+        assert_eq!(p1_coder_after.status, "archived");
+        assert_eq!(
+            p1_coder_after.archived_at.as_deref(),
+            Some("2026-12-13T09:45:00.000Z")
+        );
+        assert_eq!(
+            serde_json::to_value(&p1_coder_after).expect("p1 coder after json"),
+            p1_coder_before
+        );
+
+        let p1_legacy_after = db
+            .get_session("s-p1-legacy-archived")
+            .expect("p1 legacy after");
+        assert_eq!(p1_legacy_after.role, "legacy-custom");
+        assert_eq!(p1_legacy_after.status, "archived");
+        assert_eq!(
+            p1_legacy_after.archived_at.as_deref(),
+            Some("2026-12-13T08:30:00.000Z")
+        );
+        assert_eq!(
+            serde_json::to_value(&p1_legacy_after).expect("p1 legacy after json"),
+            p1_legacy_before
+        );
+
+        let p2_coder_after = db
+            .get_session("s-p2-coder-archived")
+            .expect("p2 coder after");
+        assert_eq!(p2_coder_after.role, "coder");
+        assert_eq!(p2_coder_after.status, "archived");
+        assert_eq!(
+            p2_coder_after.archived_at.as_deref(),
+            Some("2026-12-13T09:40:00.000Z")
+        );
+        assert_eq!(
+            serde_json::to_value(&p2_coder_after).expect("p2 coder after json"),
+            p2_coder_before
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1073,6 +1211,56 @@ mod tests {
             assert_eq!(st, StatusCode::OK, "{arch_resp}");
         }
 
+        let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open server db");
+        seed_session_row(
+            &db,
+            &p1_id,
+            &p1_dir,
+            "s-http-p1-orch-archived",
+            "orchestrator",
+            Some("2099-01-01T00:00:03.000Z"),
+        );
+        seed_session_row(
+            &db,
+            &p1_id,
+            &p1_dir,
+            "s-http-p1-coder-archived",
+            "coder",
+            Some("2099-01-01T00:00:02.000Z"),
+        );
+        seed_session_row(
+            &db,
+            &p1_id,
+            &p1_dir,
+            "s-http-p1-legacy-archived",
+            "legacy-custom",
+            Some("2099-01-01T00:00:01.000Z"),
+        );
+        seed_session_row(
+            &db,
+            &p2_id,
+            &p2_dir,
+            "s-http-p2-coder-archived",
+            "coder",
+            Some("2099-01-01T00:00:04.000Z"),
+        );
+
+        let http_p1_coder_before = serde_json::to_value(
+            db.get_session("s-http-p1-coder-archived")
+                .expect("http p1 coder before"),
+        )
+        .expect("http p1 coder json");
+        let http_p1_legacy_before = serde_json::to_value(
+            db.get_session("s-http-p1-legacy-archived")
+                .expect("http p1 legacy before"),
+        )
+        .expect("http p1 legacy json");
+        let http_p2_coder_before = serde_json::to_value(
+            db.get_session("s-http-p2-coder-archived")
+                .expect("http p2 coder before"),
+        )
+        .expect("http p2 coder json");
+
         let (st, archived_resp) = req_json(
             port,
             "GET",
@@ -1088,6 +1276,9 @@ mod tests {
         assert!(returned_ids.contains(&s_pm_id.as_str()));
         assert!(!returned_ids.contains(&s_active_worker_id.as_str()));
         assert!(!returned_ids.contains(&s_p2_worker_id.as_str()));
+        assert!(!returned_ids.contains(&"s-http-p1-orch-archived"));
+        assert!(!returned_ids.contains(&"s-http-p1-coder-archived"));
+        assert!(!returned_ids.contains(&"s-http-p1-legacy-archived"));
 
         let worker_entry = sessions
             .iter()
@@ -1100,39 +1291,133 @@ mod tests {
             .expect("pm entry");
         assert_eq!(pm_entry["role"], "pm");
 
-        let (st, page1) = req_json(
-            port,
-            "GET",
-            &format!("/api/projects/{p1_id}/sessions/archived?limit=1"),
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK, "{page1}");
-        assert_eq!(page1["sessions"].as_array().expect("p1").len(), 1);
-        let cursor = page1["nextCursor"].as_str().expect("nextCursor");
-        let encoded_cursor: String =
-            url::form_urlencoded::byte_serialize(cursor.as_bytes()).collect();
-        let (st, page2) = req_json(
-            port,
-            "GET",
-            &format!("/api/projects/{p1_id}/sessions/archived?limit=1&cursor={encoded_cursor}"),
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK, "{page2}");
-        assert_eq!(page2["sessions"].as_array().expect("p2").len(), 1);
-        assert!(page2["nextCursor"].is_null());
-        let paged_ids = [
-            page1["sessions"][0]["id"].as_str().expect("p1 id"),
-            page2["sessions"][0]["id"].as_str().expect("p2 id"),
-        ];
-        assert!(paged_ids.contains(&s_worker_id.as_str()));
-        assert!(paged_ids.contains(&s_pm_id.as_str()));
+        let mut paged_p1_ids = Vec::new();
+        let mut cursor_opt: Option<String> = None;
+        loop {
+            let path = match cursor_opt.as_deref() {
+                Some(cursor) => {
+                    let encoded: String =
+                        url::form_urlencoded::byte_serialize(cursor.as_bytes()).collect();
+                    format!("/api/projects/{p1_id}/sessions/archived?limit=1&cursor={encoded}")
+                }
+                None => format!("/api/projects/{p1_id}/sessions/archived?limit=1"),
+            };
+            let (st, page) = req_json(port, "GET", &path, None).await;
+            assert_eq!(st, StatusCode::OK, "{page}");
+            let page_sessions = page["sessions"].as_array().expect("page sessions");
+            assert_eq!(page_sessions.len(), 1, "{page}");
+            paged_p1_ids.push(
+                page_sessions[0]["id"]
+                    .as_str()
+                    .expect("paged session id")
+                    .to_string(),
+            );
+            cursor_opt = page["nextCursor"].as_str().map(ToOwned::to_owned);
+            if cursor_opt.is_none() {
+                assert!(page["nextCursor"].is_null(), "{page}");
+                break;
+            }
+        }
+        assert_eq!(paged_p1_ids.len(), 2);
+        assert!(paged_p1_ids.contains(&s_worker_id));
+        assert!(paged_p1_ids.contains(&s_pm_id));
+        assert!(
+            !paged_p1_ids
+                .iter()
+                .any(|id| id == "s-http-p1-coder-archived")
+        );
+        assert!(
+            !paged_p1_ids
+                .iter()
+                .any(|id| id == "s-http-p1-legacy-archived")
+        );
+        assert!(
+            !paged_p1_ids
+                .iter()
+                .any(|id| id == "s-http-p1-orch-archived")
+        );
+
+        let mut paged_p2_ids = Vec::new();
+        let mut p2_cursor_opt: Option<String> = None;
+        loop {
+            let path = match p2_cursor_opt.as_deref() {
+                Some(cursor) => {
+                    let encoded: String =
+                        url::form_urlencoded::byte_serialize(cursor.as_bytes()).collect();
+                    format!("/api/projects/{p2_id}/sessions/archived?limit=1&cursor={encoded}")
+                }
+                None => format!("/api/projects/{p2_id}/sessions/archived?limit=1"),
+            };
+            let (st, page) = req_json(port, "GET", &path, None).await;
+            assert_eq!(st, StatusCode::OK, "{page}");
+            let page_sessions = page["sessions"].as_array().expect("p2 page sessions");
+            assert_eq!(page_sessions.len(), 1, "{page}");
+            paged_p2_ids.push(
+                page_sessions[0]["id"]
+                    .as_str()
+                    .expect("p2 paged session id")
+                    .to_string(),
+            );
+            p2_cursor_opt = page["nextCursor"].as_str().map(ToOwned::to_owned);
+            if p2_cursor_opt.is_none() {
+                assert!(page["nextCursor"].is_null(), "{page}");
+                break;
+            }
+        }
+        assert_eq!(paged_p2_ids, vec![s_p2_worker_id.clone()]);
 
         let (st, snap) = req_json(port, "GET", "/api/snapshot", None).await;
         assert_eq!(st, StatusCode::OK, "{snap}");
-        assert_eq!(snap["archivedSessionCounts"][&p1_id], 2);
-        assert_eq!(snap["archivedSessionCounts"][&p2_id], 1);
+        assert_eq!(
+            snap["archivedSessionCounts"][&p1_id],
+            paged_p1_ids.len() as i64
+        );
+        assert_eq!(
+            snap["archivedSessionCounts"][&p2_id],
+            paged_p2_ids.len() as i64
+        );
+
+        let http_p1_coder_after = db
+            .get_session("s-http-p1-coder-archived")
+            .expect("http p1 coder after");
+        assert_eq!(http_p1_coder_after.role, "coder");
+        assert_eq!(http_p1_coder_after.status, "archived");
+        assert_eq!(
+            http_p1_coder_after.archived_at.as_deref(),
+            Some("2099-01-01T00:00:02.000Z")
+        );
+        assert_eq!(
+            serde_json::to_value(&http_p1_coder_after).expect("http p1 coder after json"),
+            http_p1_coder_before
+        );
+
+        let http_p1_legacy_after = db
+            .get_session("s-http-p1-legacy-archived")
+            .expect("http p1 legacy after");
+        assert_eq!(http_p1_legacy_after.role, "legacy-custom");
+        assert_eq!(http_p1_legacy_after.status, "archived");
+        assert_eq!(
+            http_p1_legacy_after.archived_at.as_deref(),
+            Some("2099-01-01T00:00:01.000Z")
+        );
+        assert_eq!(
+            serde_json::to_value(&http_p1_legacy_after).expect("http p1 legacy after json"),
+            http_p1_legacy_before
+        );
+
+        let http_p2_coder_after = db
+            .get_session("s-http-p2-coder-archived")
+            .expect("http p2 coder after");
+        assert_eq!(http_p2_coder_after.role, "coder");
+        assert_eq!(http_p2_coder_after.status, "archived");
+        assert_eq!(
+            http_p2_coder_after.archived_at.as_deref(),
+            Some("2099-01-01T00:00:04.000Z")
+        );
+        assert_eq!(
+            serde_json::to_value(&http_p2_coder_after).expect("http p2 coder after json"),
+            http_p2_coder_before
+        );
 
         let (st, not_found) = req_json(
             port,
@@ -1143,6 +1428,7 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::NOT_FOUND, "{not_found}");
 
+        drop(db);
         server.shutdown().await;
         let _ = fs::remove_dir_all(&root);
     }

@@ -510,7 +510,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT project_id, COUNT(*) FROM sessions
-                 WHERE role != 'orchestrator' AND archived_at IS NOT NULL AND project_id IS NOT NULL
+                 WHERE role IN ('agent', 'pm', 'worker') AND archived_at IS NOT NULL AND project_id IS NOT NULL
                  GROUP BY project_id",
             )?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
@@ -565,7 +565,7 @@ impl DeskDb {
             let limit_param = args.len();
             let sql = format!(
                 "{SESSION_SELECT}
-                 WHERE project_id = ?1 AND role != 'orchestrator' AND archived_at IS NOT NULL{cursor_clause}
+                 WHERE project_id = ?1 AND role IN ('agent', 'pm', 'worker') AND archived_at IS NOT NULL{cursor_clause}
                  ORDER BY archived_at DESC, id DESC LIMIT ?{limit_param}"
             );
             let mut stmt = conn.prepare(&sql)?;
