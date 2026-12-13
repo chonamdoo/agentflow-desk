@@ -3752,3 +3752,46 @@ html[data-theme="dark"] {
     }
   }
 }
+
+@layer base {
+  html,
+  html body {
+    font-family:
+      -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", Arial, sans-serif;
+  }
+}
+
+@layer components {
+  [data-e810-shell="true"] [data-testid="ambient-footer"].statusbar {
+    gap: 8px;
+  }
+
+  .request-example {
+    justify-content: flex-start;
+  }
+
+  [data-composer-surface="session"] .message-body {
+    min-height: 72px;
+  }
+}
+
+@layer utilities {
+  @media (width < 48rem) {
+    .message-dock {
+      padding: 8px 14px 12px;
+    }
+
+    .message-box {
+      padding: 8px 10px;
+      gap: 6px;
+      border-radius: 24px;
+    }
+
+    .message-body {
+      min-height: 44px;
+      max-height: 96px;
+      padding: 10px 8px;
+      line-height: 24px;
+    }
+  }
+}
