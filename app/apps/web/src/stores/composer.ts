@@ -156,6 +156,7 @@ export const useComposerStore = create<ComposerState>()(
     }),
     {
       name: COMPOSER_SCOPED_DRAFT_STORAGE_KEY,
+      version: 1,
       storage: unifiedComposerPersistStorage,
       partialize: (s) => ({ drafts: s.drafts }),
       merge: (persisted, current) => {
