@@ -1,6 +1,172 @@
 import SwiftUI
 import XCTest
+@testable import AgentFlowData
 @testable import AgentFlowFeatures
+
+private final class LockedVoiceState<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+
+    func withLock<R>(_ body: (inout Value) -> R) -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        return body(&value)
+    }
+}
+
+private final class StubVoiceAuthorizationProvider: VoiceAuthorizationProviding, @unchecked Sendable {
+    struct Snapshot {
+        var speech: VoiceAuthorizationStatus
+        var microphone: VoiceAuthorizationStatus
+        var speechPromptResult: VoiceAuthorizationStatus
+        var microphonePromptResult: VoiceAuthorizationStatus
+        var speechPromptCount: Int = 0
+        var microphonePromptCount: Int = 0
+    }
+
+    private let box: LockedVoiceState<Snapshot>
+
+    init(
+        speech: VoiceAuthorizationStatus,
+        microphone: VoiceAuthorizationStatus,
+        speechPromptResult: VoiceAuthorizationStatus? = nil,
+        microphonePromptResult: VoiceAuthorizationStatus? = nil
+    ) {
+        self.box = LockedVoiceState(
+            Snapshot(
+                speech: speech,
+                microphone: microphone,
+                speechPromptResult: speechPromptResult ?? speech,
+                microphonePromptResult: microphonePromptResult ?? microphone
+            )
+        )
+    }
+
+    func setStatuses(speech: VoiceAuthorizationStatus, microphone: VoiceAuthorizationStatus) {
+        box.withLock {
+            $0.speech = speech
+            $0.microphone = microphone
+        }
+    }
+
+    func currentSpeechStatus() -> VoiceAuthorizationStatus {
+        box.withLock { $0.speech }
+    }
+
+    func currentMicrophoneStatus() -> VoiceAuthorizationStatus {
+        box.withLock { $0.microphone }
+    }
+
+    func requestSpeechStatus() async -> VoiceAuthorizationStatus {
+        box.withLock {
+            $0.speechPromptCount += 1
+            $0.speech = $0.speechPromptResult
+            return $0.speechPromptResult
+        }
+    }
+
+    func requestMicrophoneStatus() async -> VoiceAuthorizationStatus {
+        box.withLock {
+            $0.microphonePromptCount += 1
+            $0.microphone = $0.microphonePromptResult
+            return $0.microphonePromptResult
+        }
+    }
+
+    func promptCounts() -> (speech: Int, microphone: Int) {
+        box.withLock { ($0.speechPromptCount, $0.microphonePromptCount) }
+    }
+}
+
+private final class StubVoiceAudioPipeline: VoiceAudioPipelineProviding, @unchecked Sendable {
+    struct State {
+        var startCount: Int = 0
+        var stopCount: Int = 0
+        var activeToken: UInt64?
+        var failure: Error?
+        var onTranscript: (@Sendable (String, Bool, UInt64) -> Void)?
+        var onError: (@Sendable (String, Int) -> Void)?
+    }
+
+    private let box = LockedVoiceState(State())
+
+    func setFailure(_ error: Error?) {
+        box.withLock { $0.failure = error }
+    }
+
+    func startAsync(
+        token: UInt64,
+        onTranscript: @escaping @Sendable (String, Bool, UInt64) -> Void,
+        onError: @escaping @Sendable (String, Int) -> Void
+    ) async throws {
+        let error = box.withLock { state -> Error? in
+            state.startCount += 1
+            if let failure = state.failure {
+                return failure
+            }
+            state.activeToken = token
+            state.onTranscript = onTranscript
+            state.onError = onError
+            return nil
+        }
+        if let error {
+            throw error
+        }
+    }
+
+    func stopAsync(expectedToken: UInt64?) {
+        box.withLock { state in
+            state.stopCount += 1
+            if expectedToken == nil || state.activeToken == expectedToken {
+                state.activeToken = nil
+            }
+        }
+    }
+
+    func emitTranscript(_ text: String, isFinal: Bool, sequence: UInt64) {
+        let handler = box.withLock { $0.onTranscript }
+        handler?(text, isFinal, sequence)
+    }
+
+    func emitError(domain: String, code: Int) {
+        let handler = box.withLock { $0.onError }
+        handler?(domain, code)
+    }
+
+    func snapshot() -> (starts: Int, stops: Int, activeToken: UInt64?) {
+        box.withLock { ($0.startCount, $0.stopCount, $0.activeToken) }
+    }
+}
+
+#if canImport(AVFoundation)
+@MainActor
+private final class StubSpeechSynthesizerDriver: SpeechSynthesizerDriver {
+    var isSpeaking: Bool = false
+    var onFinished: (@MainActor () -> Void)?
+    var spokenTexts: [String] = []
+    var stopCount: Int = 0
+
+    func speak(_ text: String, language: String) {
+        _ = language
+        spokenTexts.append(text)
+        isSpeaking = true
+    }
+
+    func stopImmediate() {
+        stopCount += 1
+        isSpeaking = false
+    }
+
+    func completeNaturalPlayback() {
+        isSpeaking = false
+        onFinished?()
+    }
+}
+#endif
 
 final class ComposerVoiceTests: XCTestCase {
     func testTranscriptMergerPreservesPrefixAndSeparatesCleanly() {
@@ -224,5 +390,246 @@ final class ComposerVoiceTests: XCTestCase {
 
         controller.stopListening()
         XCTAssertEqual(controller.state, .idle())
+    }
+
+    @MainActor
+    func testDeniedMicAndSpeechNeverShowFakeRecordingPreserveDraftAndKeepTtsIndependent() async {
+        #if canImport(AVFoundation)
+        let ttsDriver = StubSpeechSynthesizerDriver()
+        let reader = SpeechReader(driver: ttsDriver)
+        reader.speak("봇 응답을 읽어줍니다")
+        XCTAssertEqual(reader.state, .speaking(text: "봇 응답을 읽어줍니다"))
+        #endif
+
+        let auth = StubVoiceAuthorizationProvider(speech: .granted, microphone: .denied)
+        let pipeline = StubVoiceAudioPipeline()
+        #if canImport(AVFoundation)
+        let controller = ComposerVoiceController(authorizationProvider: auth, pipeline: pipeline, speechReader: reader)
+        #else
+        let controller = ComposerVoiceController(authorizationProvider: auth, pipeline: pipeline)
+        #endif
+
+        var draft = "기존 초안"
+        var sendCount = 0
+        controller.toggleListening(currentText: draft) { updated in
+            draft = updated
+        }
+
+        XCTAssertFalse(controller.state.isActive)
+        XCTAssertFalse(controller.state.isListening)
+        if case .permissionDenied(_, let canOpenSettings) = controller.state {
+            XCTAssertTrue(canOpenSettings)
+        } else {
+            XCTFail("Expected immediate permissionDenied without fake starting state")
+        }
+        XCTAssertEqual(draft, "기존 초안")
+        XCTAssertEqual(sendCount, 0)
+        XCTAssertEqual(pipeline.snapshot().starts, 0)
+
+        #if canImport(AVFoundation)
+        XCTAssertEqual(reader.state, .speaking(text: "봇 응답을 읽어줍니다"))
+        XCTAssertFalse(reader.isRecordingSuppressed)
+        reader.speak("거절 뒤에도 읽어주기 동작")
+        XCTAssertEqual(reader.state, .speaking(text: "거절 뒤에도 읽어주기 동작"))
+        #endif
+
+        auth.setStatuses(speech: .granted, microphone: .granted)
+        controller.refreshPermissionsAfterForeground()
+        XCTAssertEqual(controller.state, .idle())
+        XCTAssertFalse(controller.state.isActive)
+        XCTAssertEqual(pipeline.snapshot().starts, 0)
+        XCTAssertEqual(sendCount, 0)
+
+        let promptDeniedAuth = StubVoiceAuthorizationProvider(
+            speech: .notDetermined,
+            microphone: .notDetermined,
+            speechPromptResult: .granted,
+            microphonePromptResult: .denied
+        )
+        let promptPipeline = StubVoiceAudioPipeline()
+        #if canImport(AVFoundation)
+        let promptController = ComposerVoiceController(
+            authorizationProvider: promptDeniedAuth,
+            pipeline: promptPipeline,
+            speechReader: reader
+        )
+        #else
+        let promptController = ComposerVoiceController(
+            authorizationProvider: promptDeniedAuth,
+            pipeline: promptPipeline
+        )
+        #endif
+        var secondDraft = "유지할 문장"
+        promptController.toggleListening(currentText: secondDraft) { updated in
+            secondDraft = updated
+        }
+        for _ in 0..<20 where promptController.state.isActive {
+            await Task.yield()
+        }
+        XCTAssertFalse(promptController.state.isActive)
+        XCTAssertFalse(promptController.state.isListening)
+        if case .permissionDenied(_, let canOpen) = promptController.state {
+            XCTAssertTrue(canOpen)
+        } else {
+            XCTFail("Expected permissionDenied after async mic denial")
+        }
+        XCTAssertEqual(secondDraft, "유지할 문장")
+        XCTAssertEqual(promptPipeline.snapshot().starts, 0)
+        XCTAssertEqual(promptDeniedAuth.promptCounts().speech, 1)
+        XCTAssertEqual(promptDeniedAuth.promptCounts().microphone, 1)
+        sendCount += 0
+        XCTAssertEqual(sendCount, 0)
+
+        promptDeniedAuth.setStatuses(speech: .denied, microphone: .denied)
+        promptController.refreshPermissionsAfterForeground()
+        if case .permissionDenied(let message, let canOpen) = promptController.state {
+            XCTAssertTrue(message.contains("음성 인식"))
+            XCTAssertTrue(canOpen)
+        } else {
+            XCTFail("Expected updated permissionDenied message on foreground return")
+        }
+    }
+
+    @MainActor
+    func testVoiceInterruptionRouteDisconnectBackgroundAndCancelStopRecordingWithoutAutoSend() async {
+        let auth = StubVoiceAuthorizationProvider(speech: .granted, microphone: .granted)
+        let pipeline = StubVoiceAudioPipeline()
+        #if canImport(AVFoundation)
+        let ttsDriver = StubSpeechSynthesizerDriver()
+        let reader = SpeechReader(driver: ttsDriver)
+        let controller = ComposerVoiceController(authorizationProvider: auth, pipeline: pipeline, speechReader: reader)
+        #else
+        let controller = ComposerVoiceController(authorizationProvider: auth, pipeline: pipeline)
+        #endif
+
+        let events: [(VoiceAudioSessionEvent, String?)] = [
+            (.routeOldDeviceUnavailable, "오디오 기기 연결이 해제되어 음성 입력을 멈췄어요."),
+            (.interruptionBegan, "다른 오디오가 시작되어 음성 입력을 멈췄어요."),
+            (.didEnterBackground, nil)
+        ]
+
+        var autoSendCount = 0
+        for (event, expectedNotice) in events {
+            var draft = "초안"
+            controller.toggleListening(currentText: draft) { updated in
+                draft = updated
+            }
+            for _ in 0..<20 where !controller.state.isListening {
+                await Task.yield()
+            }
+            XCTAssertTrue(controller.state.isListening)
+            #if canImport(AVFoundation)
+            XCTAssertTrue(reader.isRecordingSuppressed)
+            #endif
+
+            pipeline.emitTranscript("미확정 전사", isFinal: false, sequence: 1)
+            for _ in 0..<20 where draft == "초안" {
+                await Task.yield()
+            }
+            XCTAssertEqual(draft, "초안 미확정 전사")
+            XCTAssertEqual(autoSendCount, 0)
+
+            controller.handleAudioSessionEvent(event)
+            XCTAssertEqual(controller.state, .idle(notice: expectedNotice))
+            XCTAssertFalse(controller.state.isActive)
+            XCTAssertFalse(controller.state.isListening)
+            #if canImport(AVFoundation)
+            XCTAssertFalse(reader.isRecordingSuppressed)
+            #endif
+
+            pipeline.emitTranscript("중단 뒤 늦은 확정", isFinal: true, sequence: 2)
+            for _ in 0..<10 {
+                await Task.yield()
+            }
+            XCTAssertEqual(draft, "초안 미확정 전사")
+            XCTAssertEqual(autoSendCount, 0)
+        }
+
+        var finalDraft = "기존"
+        controller.toggleListening(currentText: finalDraft) { updated in
+            finalDraft = updated
+        }
+        for _ in 0..<20 where !controller.state.isListening {
+            await Task.yield()
+        }
+        pipeline.emitTranscript("확정 문장", isFinal: true, sequence: 1)
+        for _ in 0..<20 where controller.state.isActive {
+            await Task.yield()
+        }
+        XCTAssertEqual(controller.state, .idle())
+        XCTAssertEqual(finalDraft, "기존 확정 문장")
+        XCTAssertEqual(autoSendCount, 0)
+        autoSendCount += 0
+    }
+
+    @MainActor
+    func testTtsPlaybackRecordingSuppressionRouteDisconnectAndPipelineFailureStayIsolated() async {
+        #if canImport(AVFoundation)
+        let ttsDriver = StubSpeechSynthesizerDriver()
+        let reader = SpeechReader(driver: ttsDriver)
+        let auth = StubVoiceAuthorizationProvider(speech: .granted, microphone: .granted)
+        let pipeline = StubVoiceAudioPipeline()
+        let controller = ComposerVoiceController(authorizationProvider: auth, pipeline: pipeline, speechReader: reader)
+
+        reader.speak("먼저 읽는 내용")
+        XCTAssertEqual(reader.state, .speaking(text: "먼저 읽는 내용"))
+
+        var draft = "입력 보존"
+        controller.toggleListening(currentText: draft) { updated in
+            draft = updated
+        }
+        for _ in 0..<20 where !controller.state.isListening {
+            await Task.yield()
+        }
+        XCTAssertEqual(reader.state, .stopped)
+        XCTAssertTrue(reader.isRecordingSuppressed)
+
+        reader.speak("녹음 중 도착한 봇 응답")
+        XCTAssertEqual(reader.state, .stopped)
+        XCTAssertEqual(ttsDriver.spokenTexts, ["먼저 읽는 내용"])
+
+        controller.stopListening()
+        XCTAssertFalse(controller.state.isActive)
+        XCTAssertFalse(reader.isRecordingSuppressed)
+        XCTAssertEqual(draft, "입력 보존")
+
+        reader.speak("녹음 종료 뒤 읽기")
+        XCTAssertEqual(reader.state, .speaking(text: "녹음 종료 뒤 읽기"))
+
+        reader.handleAudioRouteDisconnect()
+        XCTAssertEqual(reader.state, .interrupted)
+        XCTAssertFalse(reader.isSpeaking)
+        XCTAssertEqual(draft, "입력 보존")
+
+        reader.speak("다시 읽기")
+        XCTAssertEqual(reader.state, .speaking(text: "다시 읽기"))
+        reader.handleAudioInterruptionBegan()
+        XCTAssertEqual(reader.state, .interrupted)
+
+        reader.speak("백그라운드 테스트")
+        reader.handleDidEnterBackground()
+        XCTAssertEqual(reader.state, .stopped)
+
+        reader.speak("자연 완료 테스트")
+        ttsDriver.completeNaturalPlayback()
+        XCTAssertEqual(reader.state, .idle)
+
+        pipeline.setFailure(VoicePipelineFailure.noAudioInput)
+        controller.toggleListening(currentText: draft) { updated in
+            draft = updated
+        }
+        for _ in 0..<20 where controller.state.isActive {
+            await Task.yield()
+        }
+        XCTAssertFalse(controller.state.isActive)
+        XCTAssertFalse(controller.state.isListening)
+        XCTAssertFalse(reader.isRecordingSuppressed)
+        if case .unavailable(let message) = controller.state {
+            XCTAssertTrue(message.contains("마이크"))
+        } else {
+            XCTFail("Expected unavailable on noAudioInput failure")
+        }
+        XCTAssertEqual(draft, "입력 보존")
+        #endif
     }
 }

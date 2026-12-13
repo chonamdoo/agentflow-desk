@@ -1,3 +1,4 @@
+import AgentFlowData
 import AgentFlowDesignSystem
 import Foundation
 import SwiftUI
@@ -235,8 +236,7 @@ public enum ComposerVoiceState: Equatable, Sendable {
     }
 }
 
-#if os(iOS)
-private enum SpeechPipelineFailure: Error, Sendable {
+public enum VoicePipelineFailure: Error, Equatable, Sendable {
     case recognizerUnavailable
     case simulatorAudioUnavailable
     case audioSessionFailed
@@ -244,6 +244,57 @@ private enum SpeechPipelineFailure: Error, Sendable {
     case engineStartFailed
 }
 
+public enum VoiceAudioSessionEvent: Equatable, Sendable {
+    case interruptionBegan
+    case routeOldDeviceUnavailable
+    case routeInputUnavailable
+    case mediaServicesReset
+    case didEnterBackground
+}
+
+public protocol VoiceAuthorizationProviding: Sendable {
+    func currentSpeechStatus() -> VoiceAuthorizationStatus
+    func currentMicrophoneStatus() -> VoiceAuthorizationStatus
+    func requestSpeechStatus() async -> VoiceAuthorizationStatus
+    func requestMicrophoneStatus() async -> VoiceAuthorizationStatus
+}
+
+public protocol VoiceAudioPipelineProviding: Sendable {
+    func startAsync(
+        token: UInt64,
+        onTranscript: @escaping @Sendable (String, Bool, UInt64) -> Void,
+        onError: @escaping @Sendable (String, Int) -> Void
+    ) async throws
+    func stopAsync(expectedToken: UInt64?)
+}
+
+#if !os(iOS)
+private struct UnavailableVoiceAuthorizationProvider: VoiceAuthorizationProviding {
+    func currentSpeechStatus() -> VoiceAuthorizationStatus { .restricted }
+    func currentMicrophoneStatus() -> VoiceAuthorizationStatus { .restricted }
+    func requestSpeechStatus() async -> VoiceAuthorizationStatus { .restricted }
+    func requestMicrophoneStatus() async -> VoiceAuthorizationStatus { .restricted }
+}
+
+private struct UnavailableVoiceAudioPipeline: VoiceAudioPipelineProviding {
+    func startAsync(
+        token: UInt64,
+        onTranscript: @escaping @Sendable (String, Bool, UInt64) -> Void,
+        onError: @escaping @Sendable (String, Int) -> Void
+    ) async throws {
+        _ = token
+        _ = onTranscript
+        _ = onError
+        throw VoicePipelineFailure.recognizerUnavailable
+    }
+
+    func stopAsync(expectedToken: UInt64?) {
+        _ = expectedToken
+    }
+}
+#endif
+
+#if os(iOS)
 private final class AudioBufferSink: @unchecked Sendable {
     let request: SFSpeechAudioBufferRecognitionRequest
 
@@ -265,47 +316,99 @@ private final class MonotonicSequenceCounter: @unchecked Sendable {
     }
 }
 
-private final class InterruptionObserverBox: @unchecked Sendable {
-    private let token: NSObjectProtocol
+private final class VoiceAudioEventObserverBox: @unchecked Sendable {
+    private var tokens: [NSObjectProtocol] = []
 
-    init(onInterruptionBegan: @escaping @Sendable () -> Void) {
-        self.token = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.interruptionNotification,
-            object: nil,
-            queue: .main
-        ) { notification in
-            guard let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-                  let type = AVAudioSession.InterruptionType(rawValue: rawType),
-                  type == .began else {
-                return
+    init(
+        onAudioEvent: @escaping @Sendable (VoiceAudioSessionEvent) -> Void,
+        onDidBecomeActive: @escaping @Sendable () -> Void
+    ) {
+        let center = NotificationCenter.default
+        tokens.append(
+            center.addObserver(
+                forName: AVAudioSession.interruptionNotification,
+                object: nil,
+                queue: .main
+            ) { notification in
+                guard let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      let type = AVAudioSession.InterruptionType(rawValue: rawType),
+                      type == .began else {
+                    return
+                }
+                onAudioEvent(.interruptionBegan)
             }
-            onInterruptionBegan()
-        }
+        )
+        tokens.append(
+            center.addObserver(
+                forName: AVAudioSession.routeChangeNotification,
+                object: nil,
+                queue: .main
+            ) { notification in
+                guard let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                      let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else {
+                    return
+                }
+                if reason == .oldDeviceUnavailable {
+                    onAudioEvent(.routeOldDeviceUnavailable)
+                } else if !AVAudioSession.sharedInstance().isInputAvailable {
+                    onAudioEvent(.routeInputUnavailable)
+                }
+            }
+        )
+        tokens.append(
+            center.addObserver(
+                forName: AVAudioSession.mediaServicesWereResetNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                onAudioEvent(.mediaServicesReset)
+            }
+        )
+        tokens.append(
+            center.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                onAudioEvent(.didEnterBackground)
+            }
+        )
+        tokens.append(
+            center.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                onDidBecomeActive()
+            }
+        )
     }
 
     deinit {
-        NotificationCenter.default.removeObserver(token)
+        for token in tokens {
+            NotificationCenter.default.removeObserver(token)
+        }
     }
 }
 
-private enum VoiceAuthorizationBridge {
-    static func currentSpeechStatus() -> VoiceAuthorizationStatus {
-        mapSpeechStatus(SFSpeechRecognizer.authorizationStatus())
+private struct LiveVoiceAuthorizationProvider: VoiceAuthorizationProviding {
+    func currentSpeechStatus() -> VoiceAuthorizationStatus {
+        Self.mapSpeechStatus(SFSpeechRecognizer.authorizationStatus())
     }
 
-    static func currentMicrophoneStatus() -> VoiceAuthorizationStatus {
-        mapMicrophoneStatus(AVAudioApplication.shared.recordPermission)
+    func currentMicrophoneStatus() -> VoiceAuthorizationStatus {
+        Self.mapMicrophoneStatus(AVAudioApplication.shared.recordPermission)
     }
 
-    static func requestSpeechStatus() async -> VoiceAuthorizationStatus {
+    func requestSpeechStatus() async -> VoiceAuthorizationStatus {
         await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { status in
-                continuation.resume(returning: mapSpeechStatus(status))
+                continuation.resume(returning: Self.mapSpeechStatus(status))
             }
         }
     }
 
-    static func requestMicrophoneStatus() async -> VoiceAuthorizationStatus {
+    func requestMicrophoneStatus() async -> VoiceAuthorizationStatus {
         let granted = await AVAudioApplication.requestRecordPermission()
         return granted ? .granted : .denied
     }
@@ -339,7 +442,7 @@ private enum VoiceAuthorizationBridge {
     }
 }
 
-private final class SpeechAudioPipeline: @unchecked Sendable {
+private final class SpeechAudioPipeline: VoiceAudioPipelineProviding, @unchecked Sendable {
     private let queue = DispatchQueue(label: "app.agentflow.voice.audio", qos: .userInitiated)
     private var activeToken: UInt64?
     private var speechRecognizer: SFSpeechRecognizer?
@@ -389,16 +492,16 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
         let recognizer = SFSpeechRecognizer(locale: Locale.autoupdatingCurrent)
             ?? SFSpeechRecognizer(locale: Locale(identifier: "ko-KR"))
         guard let recognizer, recognizer.isAvailable else {
-            throw SpeechPipelineFailure.recognizerUnavailable
+            throw VoicePipelineFailure.recognizerUnavailable
         }
 
         #if targetEnvironment(simulator)
         _ = token
-        throw SpeechPipelineFailure.simulatorAudioUnavailable
+        throw VoicePipelineFailure.simulatorAudioUnavailable
         #else
         let audioSession = AVAudioSession.sharedInstance()
         guard audioSession.isInputAvailable else {
-            throw SpeechPipelineFailure.noAudioInput
+            throw VoicePipelineFailure.noAudioInput
         }
 
         let savedCategory = audioSession.category
@@ -416,7 +519,7 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                 options: savedOptions,
                 deactivate: false
             )
-            throw SpeechPipelineFailure.audioSessionFailed
+            throw VoicePipelineFailure.audioSessionFailed
         }
 
         let engine = AVAudioEngine()
@@ -430,7 +533,7 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                 options: savedOptions,
                 deactivate: true
             )
-            throw SpeechPipelineFailure.noAudioInput
+            throw VoicePipelineFailure.noAudioInput
         }
 
         let request = SFSpeechAudioBufferRecognitionRequest()
@@ -453,7 +556,7 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                 options: savedOptions,
                 deactivate: true
             )
-            throw SpeechPipelineFailure.engineStartFailed
+            throw VoicePipelineFailure.engineStartFailed
         }
 
         let sequenceCounter = MonotonicSequenceCounter()
@@ -547,24 +650,82 @@ public final class ComposerVoiceController: ObservableObject {
 
     private var sessionGate = VoiceSessionGate()
     private var permissionTask: Task<Void, Never>?
+    private var ownsRecordingSuppression = false
+    private let isVoiceSupported: Bool
+    private let authorizationProvider: any VoiceAuthorizationProviding
+    private let pipeline: any VoiceAudioPipelineProviding
+    #if canImport(AVFoundation)
+    private let speechReader: SpeechReader?
+    #endif
     #if os(iOS)
-    private let pipeline = SpeechAudioPipeline()
-    private var interruptionObserver: InterruptionObserverBox?
+    private var audioEventObserver: VoiceAudioEventObserverBox?
     #endif
 
-    public init() {
+    #if canImport(AVFoundation)
+    public init(
+        authorizationProvider: (any VoiceAuthorizationProviding)? = nil,
+        pipeline: (any VoiceAudioPipelineProviding)? = nil,
+        speechReader: SpeechReader? = nil
+    ) {
         #if os(iOS)
-        self.interruptionObserver = InterruptionObserverBox { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.handleAudioInterruption()
+        self.isVoiceSupported = true
+        self.authorizationProvider = authorizationProvider ?? LiveVoiceAuthorizationProvider()
+        self.pipeline = pipeline ?? SpeechAudioPipeline()
+        self.speechReader = speechReader ?? SpeechReader.shared
+        if authorizationProvider == nil && pipeline == nil {
+            self.audioEventObserver = VoiceAudioEventObserverBox(
+                onAudioEvent: { [weak self] event in
+                    Task { @MainActor [weak self] in
+                        self?.handleAudioSessionEvent(event)
+                    }
+                },
+                onDidBecomeActive: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.refreshPermissionsAfterForeground()
+                    }
+                }
+            )
+        }
+        #else
+        let injected = authorizationProvider != nil && pipeline != nil
+        self.isVoiceSupported = injected
+        self.authorizationProvider = authorizationProvider ?? UnavailableVoiceAuthorizationProvider()
+        self.pipeline = pipeline ?? UnavailableVoiceAudioPipeline()
+        self.speechReader = speechReader ?? (injected ? nil : SpeechReader.shared)
+        #endif
+    }
+    #else
+    public init(
+        authorizationProvider: (any VoiceAuthorizationProviding)? = nil,
+        pipeline: (any VoiceAudioPipelineProviding)? = nil
+    ) {
+        let injected = authorizationProvider != nil && pipeline != nil
+        self.isVoiceSupported = injected
+        self.authorizationProvider = authorizationProvider ?? UnavailableVoiceAuthorizationProvider()
+        self.pipeline = pipeline ?? UnavailableVoiceAudioPipeline()
+    }
+    #endif
+
+    deinit {
+        pipeline.stopAsync(expectedToken: nil)
+        #if canImport(AVFoundation)
+        if ownsRecordingSuppression, let reader = speechReader {
+            Task { @MainActor in
+                reader.setRecordingActive(false)
             }
         }
         #endif
     }
 
-    deinit {
-        #if os(iOS)
-        pipeline.stopAsync(expectedToken: nil)
+    private func setRecordingSuppression(_ active: Bool) {
+        #if canImport(AVFoundation)
+        if active {
+            ownsRecordingSuppression = true
+            speechReader?.setRecordingActive(true)
+        } else if ownsRecordingSuppression {
+            ownsRecordingSuppression = false
+            speechReader?.setRecordingActive(false)
+        }
         #endif
     }
 
@@ -577,28 +738,42 @@ public final class ComposerVoiceController: ObservableObject {
             return
         }
         permissionTask?.cancel()
+        permissionTask = nil
+
+        guard isVoiceSupported else {
+            _ = sessionGate.invalidate()
+            _ = onEdit
+            state = .unavailable(message: "이 기기에서는 음성 인식을 사용할 수 없어요.")
+            return
+        }
+
+        let currentSpeech = authorizationProvider.currentSpeechStatus()
+        let currentMic = authorizationProvider.currentMicrophoneStatus()
+        switch VoicePermissionDecision.evaluate(speech: currentSpeech, microphone: currentMic) {
+        case .speechDenied(let message, let canOpenSettings),
+             .microphoneDenied(let message, let canOpenSettings):
+            _ = sessionGate.invalidate()
+            state = .permissionDenied(message: message, canOpenSettings: canOpenSettings)
+            return
+        case .authorized, .requestSpeechThenMicrophone, .requestMicrophone:
+            break
+        }
+
         let activeGeneration = sessionGate.beginSession(baseText: currentText)
         state = .starting
 
-        #if os(iOS)
         permissionTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.resolvePermissionsAndStart(generation: activeGeneration, onEdit: onEdit)
         }
-        #else
-        _ = activeGeneration
-        _ = onEdit
-        state = .unavailable(message: "이 기기에서는 음성 인식을 사용할 수 없어요.")
-        #endif
     }
 
     public func stopListening() {
         permissionTask?.cancel()
         permissionTask = nil
         _ = sessionGate.invalidate()
-        #if os(iOS)
         pipeline.stopAsync(expectedToken: nil)
-        #endif
+        setRecordingSuppression(false)
         if state.isActive {
             state = .idle()
         }
@@ -623,40 +798,72 @@ public final class ComposerVoiceController: ObservableObject {
         #endif
     }
 
-    #if os(iOS)
-    private func handleAudioInterruption() {
+    public func refreshPermissionsAfterForeground() {
+        guard isVoiceSupported else { return }
+        guard case .permissionDenied = state else { return }
+        let outcome = VoicePermissionDecision.evaluate(
+            speech: authorizationProvider.currentSpeechStatus(),
+            microphone: authorizationProvider.currentMicrophoneStatus()
+        )
+        switch outcome {
+        case .authorized, .requestSpeechThenMicrophone, .requestMicrophone:
+            state = .idle()
+        case .speechDenied(let message, let canOpenSettings),
+             .microphoneDenied(let message, let canOpenSettings):
+            state = .permissionDenied(message: message, canOpenSettings: canOpenSettings)
+        }
+    }
+
+    public func handleAudioSessionEvent(_ event: VoiceAudioSessionEvent) {
         guard state.isActive else { return }
         permissionTask?.cancel()
         permissionTask = nil
         _ = sessionGate.invalidate()
         pipeline.stopAsync(expectedToken: nil)
-        state = .idle(notice: "다른 오디오가 시작되어 음성 입력을 멈췄어요.")
+        setRecordingSuppression(false)
+        switch event {
+        case .interruptionBegan:
+            state = .idle(notice: "다른 오디오가 시작되어 음성 입력을 멈췄어요.")
+        case .routeOldDeviceUnavailable, .routeInputUnavailable:
+            state = .idle(notice: "오디오 기기 연결이 해제되어 음성 입력을 멈췄어요.")
+        case .mediaServicesReset:
+            state = .idle(notice: "오디오 연결이 재설정되어 음성 입력을 멈췄어요.")
+        case .didEnterBackground:
+            state = .idle()
+        }
     }
 
     private func resolvePermissionsAndStart(
         generation: UInt64,
         onEdit: @escaping @MainActor (String) -> Void
     ) async {
-        var speechStatus = VoiceAuthorizationBridge.currentSpeechStatus()
-        var micStatus = VoiceAuthorizationBridge.currentMicrophoneStatus()
+        defer {
+            if sessionGate.isCurrent(generation: generation) {
+                permissionTask = nil
+            }
+        }
+        var speechStatus = authorizationProvider.currentSpeechStatus()
+        var micStatus = authorizationProvider.currentMicrophoneStatus()
 
         switch VoicePermissionDecision.evaluate(speech: speechStatus, microphone: micStatus) {
         case .requestSpeechThenMicrophone:
-            speechStatus = await VoiceAuthorizationBridge.requestSpeechStatus()
+            speechStatus = await authorizationProvider.requestSpeechStatus()
             guard !Task.isCancelled, sessionGate.isCurrent(generation: generation) else { return }
             if speechStatus != .granted {
+                _ = sessionGate.invalidate()
                 applyDecision(VoicePermissionDecision.evaluate(speech: speechStatus, microphone: micStatus))
                 return
             }
             if micStatus == .notDetermined {
-                micStatus = await VoiceAuthorizationBridge.requestMicrophoneStatus()
+                micStatus = await authorizationProvider.requestMicrophoneStatus()
                 guard !Task.isCancelled, sessionGate.isCurrent(generation: generation) else { return }
             }
         case .requestMicrophone:
-            micStatus = await VoiceAuthorizationBridge.requestMicrophoneStatus()
+            micStatus = await authorizationProvider.requestMicrophoneStatus()
             guard !Task.isCancelled, sessionGate.isCurrent(generation: generation) else { return }
         case .speechDenied(let message, let canOpenSettings),
              .microphoneDenied(let message, let canOpenSettings):
+            _ = sessionGate.invalidate()
             state = .permissionDenied(message: message, canOpenSettings: canOpenSettings)
             return
         case .authorized:
@@ -665,6 +872,7 @@ public final class ComposerVoiceController: ObservableObject {
 
         let finalDecision = VoicePermissionDecision.evaluate(speech: speechStatus, microphone: micStatus)
         guard finalDecision == .authorized else {
+            _ = sessionGate.invalidate()
             applyDecision(finalDecision)
             return
         }
@@ -685,6 +893,7 @@ public final class ComposerVoiceController: ObservableObject {
         generation: UInt64,
         onEdit: @escaping @MainActor (String) -> Void
     ) async {
+        setRecordingSuppression(true)
         do {
             try await pipeline.startAsync(
                 token: generation,
@@ -707,11 +916,14 @@ public final class ComposerVoiceController: ObservableObject {
             )
             guard !Task.isCancelled, sessionGate.isCurrent(generation: generation) else {
                 pipeline.stopAsync(expectedToken: generation)
+                setRecordingSuppression(false)
                 return
             }
             state = .listening(partialText: "")
-        } catch let failure as SpeechPipelineFailure {
+        } catch let failure as VoicePipelineFailure {
             guard sessionGate.isCurrent(generation: generation) else { return }
+            _ = sessionGate.invalidate()
+            setRecordingSuppression(false)
             switch failure {
             case .recognizerUnavailable:
                 state = .unavailable(message: "이 기기에서는 음성 인식을 사용할 수 없어요.")
@@ -724,6 +936,8 @@ public final class ComposerVoiceController: ObservableObject {
             }
         } catch {
             guard sessionGate.isCurrent(generation: generation) else { return }
+            _ = sessionGate.invalidate()
+            setRecordingSuppression(false)
             state = .error(message: "음성 인식을 시작하지 못했어요. 다시 시도해 주세요.")
         }
     }
@@ -748,6 +962,7 @@ public final class ComposerVoiceController: ObservableObject {
         }
         if update.isFinal {
             pipeline.stopAsync(expectedToken: generation)
+            setRecordingSuppression(false)
             state = .idle()
         } else {
             state = .listening(partialText: update.partialText)
@@ -758,6 +973,7 @@ public final class ComposerVoiceController: ObservableObject {
         guard sessionGate.isCurrent(generation: generation) else { return }
         pipeline.stopAsync(expectedToken: generation)
         _ = sessionGate.invalidate()
+        setRecordingSuppression(false)
 
         if domain == "kAFAssistantErrorDomain" && code == 216 {
             state = .idle()
@@ -769,7 +985,6 @@ public final class ComposerVoiceController: ObservableObject {
         }
         state = .error(message: "음성 인식 중 문제가 생겼어요. 다시 시도해 주세요.")
     }
-    #endif
 }
 
 private struct ComposerDisabledModifier: ViewModifier {

@@ -31,23 +31,209 @@ public enum DevicePreferences {
 }
 
 #if canImport(AVFoundation)
-/// 읽어 주기: speaks a bot's last message when its turn ends.
-@MainActor
-public final class SpeechReader {
-    public static let shared = SpeechReader()
-    private let synthesizer = AVSpeechSynthesizer()
+public enum SpeechPlaybackState: Equatable, Sendable {
+    case idle
+    case speaking(text: String)
+    case interrupted
+    case stopped
+}
 
-    public func speak(_ text: String) {
-        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return }
-        if synthesizer.isSpeaking { synthesizer.stopSpeaking(at: .immediate) }
-        let utterance = AVSpeechUtterance(string: cleaned)
-        utterance.voice = AVSpeechSynthesisVoice(language: "ko-KR")
+@MainActor
+public protocol SpeechSynthesizerDriver: AnyObject {
+    var isSpeaking: Bool { get }
+    var onFinished: (@MainActor () -> Void)? { get set }
+    func speak(_ text: String, language: String)
+    func stopImmediate()
+}
+
+@MainActor
+private final class LiveSpeechSynthesizerDriver: NSObject, SpeechSynthesizerDriver, AVSpeechSynthesizerDelegate {
+    private let synthesizer = AVSpeechSynthesizer()
+    var onFinished: (@MainActor () -> Void)?
+
+    override init() {
+        super.init()
+        synthesizer.delegate = self
+    }
+
+    var isSpeaking: Bool {
+        synthesizer.isSpeaking
+    }
+
+    func speak(_ text: String, language: String) {
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = AVSpeechSynthesisVoice(language: language)
         synthesizer.speak(utterance)
     }
 
-    public func stop() {
+    func stopImmediate() {
         synthesizer.stopSpeaking(at: .immediate)
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            self?.onFinished?()
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            self?.onFinished?()
+        }
+    }
+}
+
+#if os(iOS)
+private final class SpeechPlaybackObserverBox: @unchecked Sendable {
+    private var tokens: [NSObjectProtocol] = []
+
+    init(
+        onInterruptionBegan: @escaping @Sendable () -> Void,
+        onRouteDisconnect: @escaping @Sendable () -> Void,
+        onDidEnterBackground: @escaping @Sendable () -> Void
+    ) {
+        let center = NotificationCenter.default
+        tokens.append(
+            center.addObserver(
+                forName: AVAudioSession.interruptionNotification,
+                object: nil,
+                queue: .main
+            ) { notification in
+                guard let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      let type = AVAudioSession.InterruptionType(rawValue: rawType),
+                      type == .began else {
+                    return
+                }
+                onInterruptionBegan()
+            }
+        )
+        tokens.append(
+            center.addObserver(
+                forName: AVAudioSession.routeChangeNotification,
+                object: nil,
+                queue: .main
+            ) { notification in
+                guard let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                      let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason),
+                      reason == .oldDeviceUnavailable else {
+                    return
+                }
+                onRouteDisconnect()
+            }
+        )
+        tokens.append(
+            center.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                onDidEnterBackground()
+            }
+        )
+    }
+
+    deinit {
+        for token in tokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+}
+#endif
+
+@MainActor
+public final class SpeechReader {
+    public static let shared = SpeechReader()
+    private let driver: any SpeechSynthesizerDriver
+    public private(set) var state: SpeechPlaybackState = .idle
+    public private(set) var isRecordingSuppressed: Bool = false
+    #if os(iOS)
+    private var observerBox: SpeechPlaybackObserverBox?
+    #endif
+
+    public var isSpeaking: Bool {
+        if case .speaking = state {
+            return true
+        }
+        return false
+    }
+
+    public init(driver: (any SpeechSynthesizerDriver)? = nil) {
+        let resolvedDriver = driver ?? LiveSpeechSynthesizerDriver()
+        self.driver = resolvedDriver
+        resolvedDriver.onFinished = { [weak self] in
+            guard let self else { return }
+            if case .speaking = self.state {
+                self.state = .idle
+            }
+        }
+        #if os(iOS)
+        if driver == nil {
+            self.observerBox = SpeechPlaybackObserverBox(
+                onInterruptionBegan: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.handleAudioInterruptionBegan()
+                    }
+                },
+                onRouteDisconnect: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.handleAudioRouteDisconnect()
+                    }
+                },
+                onDidEnterBackground: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.handleDidEnterBackground()
+                    }
+                }
+            )
+        }
+        #endif
+    }
+
+    public func setRecordingActive(_ active: Bool) {
+        isRecordingSuppressed = active
+        if active && (isSpeaking || driver.isSpeaking) {
+            driver.stopImmediate()
+            state = .stopped
+        }
+    }
+
+    public func speak(_ text: String) {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, !isRecordingSuppressed else { return }
+        if isSpeaking || driver.isSpeaking {
+            driver.stopImmediate()
+        }
+        state = .speaking(text: cleaned)
+        driver.speak(cleaned, language: "ko-KR")
+    }
+
+    public func stop() {
+        let wasActive = isSpeaking || driver.isSpeaking
+        driver.stopImmediate()
+        if wasActive {
+            state = .stopped
+        }
+    }
+
+    public func handleAudioRouteDisconnect() {
+        guard isSpeaking || driver.isSpeaking else { return }
+        driver.stopImmediate()
+        state = .interrupted
+    }
+
+    public func handleAudioInterruptionBegan() {
+        guard isSpeaking || driver.isSpeaking else { return }
+        driver.stopImmediate()
+        state = .interrupted
+    }
+
+    public func handleDidEnterBackground() {
+        guard isSpeaking || driver.isSpeaking else { return }
+        driver.stopImmediate()
+        state = .stopped
     }
 }
 #endif
