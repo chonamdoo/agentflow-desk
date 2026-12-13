@@ -1159,7 +1159,26 @@ fn update_refresh_coord() -> &'static Mutex<HashMap<PathBuf, UpdateRefreshState>
 }
 
 fn normalize_update_cache_key(data_dir: &Path) -> PathBuf {
-    fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf())
+    if let Ok(canon) = fs::canonicalize(data_dir) {
+        return canon;
+    }
+    let mut suffix = Vec::new();
+    let mut cur = data_dir;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if !parent.as_os_str().is_empty()
+            && let Ok(mut canon) = fs::canonicalize(parent)
+        {
+            for part in suffix.into_iter().rev() {
+                canon.push(part);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    data_dir.to_path_buf()
 }
 
 fn begin_update_refresh(data_dir: &Path) -> u64 {
@@ -1172,9 +1191,19 @@ fn begin_update_refresh(data_dir: &Path) -> u64 {
     entry.next_seq
 }
 
+fn normalized_channel_name(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        "stable".to_string()
+    } else {
+        trimmed
+    }
+}
+
 fn commit_update_refresh(
     data_dir: &Path,
     seq: u64,
+    expected_channel: &str,
     outcome: UpdateRefreshOutcome,
 ) -> UpdateCheckCache {
     let key = normalize_update_cache_key(data_dir);
@@ -1187,12 +1216,17 @@ fn commit_update_refresh(
     }
     entry.committed_seq = seq;
 
+    let ch = normalized_channel_name(expected_channel);
     let mut cache = read_update_check_cache(data_dir);
     match outcome {
         UpdateRefreshOutcome::Success(fresh) => {
             cache = fresh;
         }
         UpdateRefreshOutcome::Failure(err) => {
+            if !cache_channel_matches(&cache, &ch) {
+                cache = UpdateCheckCache::default();
+            }
+            cache.channel = Some(ch);
             if cache.checked_at.is_none() && cache.last_success_at.is_some() {
                 cache.checked_at = cache.last_success_at.clone();
             }
@@ -1200,6 +1234,10 @@ fn commit_update_refresh(
             cache.error = Some(redact_sensitive_text(&err));
         }
         UpdateRefreshOutcome::UnconfiguredFeed => {
+            if !cache_channel_matches(&cache, &ch) {
+                cache = UpdateCheckCache::default();
+            }
+            cache.channel = Some(ch);
             if cache.checked_at.is_none() && cache.last_success_at.is_some() {
                 cache.checked_at = cache.last_success_at.clone();
             }
@@ -1406,16 +1444,39 @@ fn feed_platform_matches(feed_platform: &str, host_platform: &str) -> bool {
     }
 }
 
+fn strip_single_v_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+}
+
+fn first_non_empty_str<'a>(payload: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        payload
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn is_loopback_update_feed_host(host: &str) -> bool {
+    let bare = host.trim().trim_matches(['[', ']']);
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 fn validate_remote_update_payload(
     payload: &Value,
     expected_channel: &str,
     host_platform: &str,
 ) -> Result<(String, Vec<Value>), String> {
-    if let Some(product) = payload
-        .get("product")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    if let Some(product) = first_non_empty_str(payload, &["product"])
         && !matches!(
             product.to_ascii_lowercase().as_str(),
             "agentflow-desk" | "agentflow" | "codeden"
@@ -1424,23 +1485,13 @@ fn validate_remote_update_payload(
         return Err("업데이트 피드의 제품 대상이 일치하지 않습니다".to_string());
     }
 
-    if let Some(platform) = payload
-        .get("platform")
-        .or_else(|| payload.get("targetPlatform"))
-        .or_else(|| payload.get("os"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    if let Some(platform) = first_non_empty_str(payload, &["platform", "targetPlatform", "os"])
         && !feed_platform_matches(platform, host_platform)
     {
         return Err("업데이트 피드의 플랫폼 대상이 현재 환경과 일치하지 않습니다".to_string());
     }
 
-    if let Some(channel) = payload
-        .get("channel")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    if let Some(channel) = first_non_empty_str(payload, &["channel"])
         && !channel.eq_ignore_ascii_case(expected_channel)
     {
         return Err("업데이트 피드의 채널이 현재 설정과 일치하지 않습니다".to_string());
@@ -1467,23 +1518,12 @@ fn validate_remote_update_payload(
         return Err("이 기기 또는 배포 대상에 아직 배포되지 않았습니다".to_string());
     }
 
-    let latest = payload
-        .get("latest")
-        .or_else(|| payload.get("version"))
-        .or_else(|| payload.get("tag_name"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .map(|s| {
-            s.strip_prefix('v')
-                .or_else(|| s.strip_prefix('V'))
-                .unwrap_or(s)
-        })
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
+    let raw_version = first_non_empty_str(payload, &["latest", "version", "tag_name"])
         .ok_or_else(|| "업데이트 응답에 version 필드가 없습니다".to_string())?;
-    if parse_strict_semver(&latest).is_none() {
+    if parse_strict_semver(raw_version).is_none() {
         return Err("업데이트 응답의 버전 형식이 올바르지 않습니다".to_string());
     }
+    let latest = strip_single_v_prefix(raw_version).to_string();
     let notes = payload
         .get("notes")
         .and_then(Value::as_array)
@@ -1507,6 +1547,12 @@ async fn fetch_remote_update_check_for(
     let Some(host) = parsed.host_str() else {
         return Err("업데이트 피드 호스트가 비어 있습니다".to_string());
     };
+    if !is_loopback_update_feed_host(host) {
+        return Err(
+            "현재 빌드에서는 루프백(localhost/127.0.0.1/::1) HTTP 업데이트 피드만 조회할 수 있습니다"
+                .to_string(),
+        );
+    }
     let Some(port) = parsed.port_or_known_default() else {
         return Err("업데이트 피드 포트를 확인할 수 없습니다".to_string());
     };
@@ -1618,7 +1664,7 @@ async fn refresh_update_check_cache(
         }
         None => UpdateRefreshOutcome::UnconfiguredFeed,
     };
-    commit_update_refresh(data_dir, seq, outcome)
+    commit_update_refresh(data_dir, seq, expected_channel, outcome)
 }
 
 fn is_readonly_mobile_actor(actor: &str) -> bool {
@@ -1698,7 +1744,11 @@ async fn handle_get_updates(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         "enabled": enabled,
         "mode": mode,
         "checkedAt": visible_checked_at,
-        "error": if enabled { cache.error } else { None },
+        "error": if enabled && channel_matches {
+            cache.error
+        } else {
+            None
+        },
         "command": command,
         "source": source,
         "state": "idle",
@@ -1725,7 +1775,7 @@ fn read_changelog_text_bounded(path: &Path) -> Option<String> {
 }
 
 fn extract_changelog_section(markdown: &str, version: &str) -> Option<String> {
-    let clean = version.trim().strip_prefix('v').unwrap_or(version.trim());
+    let clean = strip_single_v_prefix(version);
     let mut capturing = false;
     let mut section = Vec::new();
     let mut first_section = Vec::new();
@@ -1741,12 +1791,13 @@ fn extract_changelog_section(markdown: &str, version: &str) -> Option<String> {
                 capturing_first = false;
             }
             let heading = trimmed.trim_start_matches('#').trim();
-            let normalized = heading
-                .trim_start_matches('[')
-                .split([']', ' ', '('])
-                .next()
-                .unwrap_or("")
-                .trim_start_matches('v');
+            let normalized = strip_single_v_prefix(
+                heading
+                    .trim_start_matches('[')
+                    .split([']', ' ', '('])
+                    .next()
+                    .unwrap_or(""),
+            );
             if !clean.is_empty() && normalized == clean {
                 capturing = true;
                 continue;
@@ -1772,7 +1823,7 @@ fn extract_changelog_section(markdown: &str, version: &str) -> Option<String> {
 }
 
 fn normalize_update_notes_version(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    let trimmed = strip_single_v_prefix(raw);
     if trimmed.is_empty()
         || trimmed.len() > 64
         || trimmed.contains("..")
@@ -3992,10 +4043,17 @@ exit 1
         assert!(super::parse_strict_semver("0.7.15-").is_none());
         assert!(super::parse_strict_semver("1.2.3.4").is_none());
 
-        let md = "## [1.4.0] - 2026-12-07\n- First bullet\n* Second bullet\n\n## [1.3.0]\n- Older bullet\n";
+        let md = "## [1.4.0] - 2026-12-07\n- First bullet\n* Second bullet\n\n## [V1.5.0]\n- Uppercase heading\n\n## [1.3.0]\n- Older bullet\n";
         let sec = super::extract_changelog_section(md, "v1.4.0").expect("extract section");
         assert_eq!(sec, "- First bullet\n* Second bullet");
+        let sec_upper =
+            super::extract_changelog_section(md, "V1.5.0").expect("extract uppercase section");
+        assert_eq!(sec_upper, "- Uppercase heading");
         assert!(super::extract_changelog_section(md, "9.9.9").is_none());
+        assert_eq!(
+            super::normalize_update_notes_version("V1.5.0").as_deref(),
+            Some("1.5.0")
+        );
         assert!(super::normalize_update_notes_version("1.4.0/../../etc").is_none());
         assert_eq!(
             super::extract_markdown_bullets(&sec),
@@ -4018,6 +4076,17 @@ exit 1
         assert_eq!(ver, "0.7.15+20261213");
         assert_eq!(notes, vec![json!("Fix reply focus")]);
 
+        let fallback_version = json!({ "latest": null, "version": "0.7.15" });
+        let (ver_fb, _) =
+            super::validate_remote_update_payload(&fallback_version, "stable", "macos")
+                .expect("fallback to version");
+        assert_eq!(ver_fb, "0.7.15");
+
+        let fallback_tag = json!({ "latest": "", "version": "   ", "tag_name": "V0.7.15" });
+        let (ver_tag, _) = super::validate_remote_update_payload(&fallback_tag, "stable", "macos")
+            .expect("fallback to tag_name");
+        assert_eq!(ver_tag, "0.7.15");
+
         let wrong_product = json!({ "product": "other-app", "version": "0.7.15" });
         assert!(
             super::validate_remote_update_payload(&wrong_product, "stable", "macos")
@@ -4028,6 +4097,22 @@ exit 1
         let wrong_platform = json!({ "platform": "ios", "version": "0.7.15" });
         assert!(
             super::validate_remote_update_payload(&wrong_platform, "stable", "macos")
+                .unwrap_err()
+                .contains("플랫폼 대상")
+        );
+
+        let null_platform_fallback =
+            json!({ "platform": null, "targetPlatform": "ios", "version": "0.7.15" });
+        assert!(
+            super::validate_remote_update_payload(&null_platform_fallback, "stable", "macos")
+                .unwrap_err()
+                .contains("플랫폼 대상")
+        );
+
+        let empty_platform_fallback =
+            json!({ "platform": "", "os": "android", "version": "0.7.15" });
+        assert!(
+            super::validate_remote_update_payload(&empty_platform_fallback, "stable", "macos")
                 .unwrap_err()
                 .contains("플랫폼 대상")
         );
@@ -4054,12 +4139,18 @@ exit 1
             );
         }
 
-        let bad_semver = json!({ "version": "dev-latest" });
-        assert!(
-            super::validate_remote_update_payload(&bad_semver, "stable", "macos")
-                .unwrap_err()
-                .contains("버전 형식")
-        );
+        for bad_semver in [
+            json!({ "version": "dev-latest" }),
+            json!({ "version": "vv0.7.15" }),
+            json!({ "version": "Vv0.7.15" }),
+        ] {
+            assert!(
+                super::validate_remote_update_payload(&bad_semver, "stable", "macos")
+                    .unwrap_err()
+                    .contains("버전 형식"),
+                "expected semver error for {bad_semver}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4105,11 +4196,16 @@ exit 1
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!("af-upd-unit-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        let nested_uncreated = dir.join("missing-a").join("missing-b");
+        let key_before_create = super::normalize_update_cache_key(&nested_uncreated);
+        std::fs::create_dir_all(&nested_uncreated).expect("mkdir nested");
+        let key_after_create = super::normalize_update_cache_key(&nested_uncreated);
+        assert_eq!(key_before_create, key_after_create);
 
         let unconfigured = super::refresh_update_check_cache(&dir, None, "stable", "macos").await;
         assert!(unconfigured.latest.is_none());
         assert!(unconfigured.checked_at.is_none());
+        assert_eq!(unconfigured.channel.as_deref(), Some("stable"));
         assert!(unconfigured.last_error_at.is_some());
         assert!(unconfigured.error.is_some());
 
@@ -4127,6 +4223,22 @@ exit 1
                 .as_deref()
                 .is_some_and(|e| e.contains("HTTP"))
         );
+
+        for remote_url in [
+            "http://example.com/latest.json",
+            "http://169.254.169.254/latest.json",
+        ] {
+            let non_loopback =
+                super::refresh_update_check_cache(&dir, Some(remote_url), "stable", "macos").await;
+            assert!(non_loopback.latest.is_none());
+            assert!(
+                non_loopback
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("루프백")),
+                "expected loopback rejection for {remote_url}: {non_loopback:?}"
+            );
+        }
 
         let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await

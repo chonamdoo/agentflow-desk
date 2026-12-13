@@ -1133,4 +1133,180 @@ mod updates_boundary_e2e {
 
         feed_task.abort();
     }
+
+    #[tokio::test]
+    async fn updates_cross_channel_errors_do_not_leak_or_contaminate_cache() {
+        let mode = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let feed_port = listener.local_addr().expect("addr").port();
+        let mode_srv = Arc::clone(&mode);
+        let feed_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mode_conn = Arc::clone(&mode_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let (status, body) = match mode_conn.load(Ordering::SeqCst) {
+                        0 => ("503 Service Unavailable", r#"{"error":"canary down"}"#),
+                        1 => (
+                            "200 OK",
+                            r#"{"product":"agentflow-desk","channel":"canary","version":"0.8.0-canary.1","notes":["Canary"]}"#,
+                        ),
+                        2 => ("503 Service Unavailable", r#"{"error":"stable down"}"#),
+                        _ => (
+                            "200 OK",
+                            r#"{"product":"agentflow-desk","channel":"stable","version":"0.7.15","notes":["Stable"]}"#,
+                        ),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let feed_url = format!("http://127.0.0.1:{feed_port}/feed.json");
+        let shared_root = make_temp_root("cross-channel-err");
+
+        {
+            mode.store(0, Ordering::SeqCst);
+            let canary_err_srv = spawn_real_server_in_root(
+                shared_root.clone(),
+                false,
+                "0.7.14",
+                Some(&feed_url),
+                Some("canary"),
+            )
+            .await;
+            let (st, res) = api_req(
+                canary_err_srv.port,
+                Method::GET,
+                "/api/updates?refresh=1",
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{res}");
+            assert!(
+                res["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("HTTP 503")),
+                "{res}"
+            );
+            let disk = read_disk_cache(&canary_err_srv.data_dir);
+            assert_eq!(disk["channel"], json!("canary"));
+        }
+
+        {
+            let stable_plain_srv = spawn_real_server_in_root(
+                shared_root.clone(),
+                false,
+                "0.7.14",
+                Some(&feed_url),
+                Some("stable"),
+            )
+            .await;
+            let (st, res) = api_req(stable_plain_srv.port, Method::GET, "/api/updates", None).await;
+            assert_eq!(st, StatusCode::OK, "{res}");
+            assert_eq!(res["latest"], Value::Null);
+            assert_eq!(res["checkedAt"], Value::Null);
+            assert_eq!(res["error"], Value::Null);
+            assert_eq!(res["updateAvailable"], json!(false));
+            assert_eq!(res["available"], json!(false));
+        }
+
+        {
+            mode.store(1, Ordering::SeqCst);
+            let canary_ok_srv = spawn_real_server_in_root(
+                shared_root.clone(),
+                false,
+                "0.7.14",
+                Some(&feed_url),
+                Some("canary"),
+            )
+            .await;
+            let (st, res) = api_req(
+                canary_ok_srv.port,
+                Method::GET,
+                "/api/updates?refresh=1",
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{res}");
+            assert_eq!(res["latest"], json!("0.8.0-canary.1"));
+            assert_eq!(res["updateAvailable"], json!(true));
+        }
+
+        {
+            mode.store(2, Ordering::SeqCst);
+            let stable_fail_srv = spawn_real_server_in_root(
+                shared_root.clone(),
+                false,
+                "0.7.14",
+                Some(&feed_url),
+                Some("stable"),
+            )
+            .await;
+            let (st, res) = api_req(
+                stable_fail_srv.port,
+                Method::GET,
+                "/api/updates?refresh=1",
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{res}");
+            assert_eq!(res["latest"], Value::Null);
+            assert_eq!(res["checkedAt"], Value::Null);
+            assert_eq!(res["updateAvailable"], json!(false));
+            assert_eq!(res["available"], json!(false));
+            assert!(
+                res["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("HTTP 503")),
+                "{res}"
+            );
+            let disk = read_disk_cache(&stable_fail_srv.data_dir);
+            assert_eq!(disk["channel"], json!("stable"));
+            assert_eq!(disk["latest"], Value::Null);
+            assert_eq!(disk["checkedAt"], Value::Null);
+
+            mode.store(3, Ordering::SeqCst);
+            let (st, ok_res) = api_req(
+                stable_fail_srv.port,
+                Method::GET,
+                "/api/updates?refresh=1",
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{ok_res}");
+            assert_eq!(ok_res["latest"], json!("0.7.15"));
+            assert_eq!(ok_res["updateAvailable"], json!(true));
+            assert_eq!(ok_res["error"], Value::Null);
+        }
+
+        {
+            let canary_plain_srv = spawn_real_server_in_root(
+                shared_root,
+                true,
+                "0.7.14",
+                Some(&feed_url),
+                Some("canary"),
+            )
+            .await;
+            let (st, res) = api_req(canary_plain_srv.port, Method::GET, "/api/updates", None).await;
+            assert_eq!(st, StatusCode::OK, "{res}");
+            assert_eq!(res["latest"], Value::Null);
+            assert_eq!(res["checkedAt"], Value::Null);
+            assert_eq!(res["error"], Value::Null);
+            assert_eq!(res["updateAvailable"], json!(false));
+            assert_eq!(res["available"], json!(false));
+        }
+
+        feed_task.abort();
+    }
 }
