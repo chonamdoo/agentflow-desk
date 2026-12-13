@@ -84,10 +84,9 @@ internal class IncomingDeepLinkGate(
     fun restoreState(savedInstanceState: Bundle?) {
         if (savedInstanceState == null) return
         val restoredLaunchConsumed = savedInstanceState.getBoolean(KEY_LAUNCH_INTENT_CONSUMED, true)
-        val restoredPairing = savedInstanceState.getString(KEY_PENDING_PAIRING_URI)
         val restoredQa = savedInstanceState.getString(KEY_PENDING_QA_URI)?.let(QaDeepLinkParser::parse)
         state = IncomingDeepLinkState(
-            pendingPairingUri = restoredPairing,
+            pendingPairingUri = null,
             pendingQaAnchor = restoredQa,
             launchIntentConsumed = restoredLaunchConsumed,
         )
@@ -95,11 +94,6 @@ internal class IncomingDeepLinkGate(
 
     fun saveState(outState: Bundle) {
         outState.putBoolean(KEY_LAUNCH_INTENT_CONSUMED, state.launchIntentConsumed)
-        if (state.pendingPairingUri != null) {
-            outState.putString(KEY_PENDING_PAIRING_URI, state.pendingPairingUri)
-        } else {
-            outState.remove(KEY_PENDING_PAIRING_URI)
-        }
         val qaAnchor = state.pendingQaAnchor
         if (qaAnchor != null) {
             outState.putString(KEY_PENDING_QA_URI, QaDeepLinkParser.toUriString(qaAnchor))
@@ -141,7 +135,6 @@ internal class IncomingDeepLinkGate(
 
     companion object {
         private const val KEY_LAUNCH_INTENT_CONSUMED = "agentflow.deeplink.launch_intent_consumed"
-        private const val KEY_PENDING_PAIRING_URI = "agentflow.deeplink.pending_pairing_uri"
         private const val KEY_PENDING_QA_URI = "agentflow.deeplink.pending_qa_uri"
     }
 }

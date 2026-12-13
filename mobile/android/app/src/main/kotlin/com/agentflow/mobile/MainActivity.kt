@@ -53,6 +53,7 @@ class MainActivity : FragmentActivity() {
 
     @Inject lateinit var biometricSigner: ActivityBiometricSigner
     @Inject lateinit var devicePrefs: DevicePrefs
+    @Inject lateinit var pendingPairingDraftStore: PendingPairingDraftStore
 
     private val deepLinkGate = IncomingDeepLinkGate()
     private var pendingPairingUri by mutableStateOf<String?>(null)
@@ -68,8 +69,14 @@ class MainActivity : FragmentActivity() {
         applyEdgeToEdgeAppearance(initialDarkTheme, window.decorView)
         biometricSigner.activity = this
         deepLinkGate.restoreState(savedInstanceState)
-        deepLinkGate.onLaunchIntent(intent, restoredFromSavedState = savedInstanceState != null)
+        val launchLink = deepLinkGate.onLaunchIntent(intent, restoredFromSavedState = savedInstanceState != null)
+        if (launchLink is IncomingDeepLink.Pairing) {
+            pendingPairingDraftStore.save(launchLink.uri)
+        }
         syncPendingDeepLinks()
+        if (pendingPairingUri == null && savedInstanceState == null) {
+            pendingPairingUri = pendingPairingDraftStore.readValid()
+        }
 
         setContent {
             val prefs by devicePrefs.state.collectAsStateWithLifecycle()
@@ -137,7 +144,10 @@ class MainActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        deepLinkGate.onNewIntent(intent)
+        val newLink = deepLinkGate.onNewIntent(intent)
+        if (newLink is IncomingDeepLink.Pairing) {
+            pendingPairingDraftStore.save(newLink.uri)
+        }
         syncPendingDeepLinks()
     }
 
