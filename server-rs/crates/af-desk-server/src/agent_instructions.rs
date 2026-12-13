@@ -3567,6 +3567,7 @@ fn discover_loaded_mcp_entries(
         && let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&raw)
     {
         let file_str = stored_mcp.display().to_string();
+        let mut entry_user_names = HashSet::new();
         if let Some(Value::Array(entries)) = root.get("entries") {
             for item in entries {
                 let Some(provider) = item.get("provider").and_then(Value::as_str) else {
@@ -3589,7 +3590,9 @@ fn discover_loaded_mcp_entries(
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                if scope != "user" && (clean_pid.is_none() || entry_pid != clean_pid) {
+                if scope == "user" {
+                    entry_user_names.insert(name.to_string());
+                } else if clean_pid.is_none() || entry_pid != clean_pid {
                     continue;
                 }
                 let key = (provider.to_string(), scope.to_string(), name.to_string());
@@ -3607,19 +3610,26 @@ fn discover_loaded_mcp_entries(
             }
         }
         if let Some(Value::Object(servers)) = root.get("servers") {
-            let fallback_provider = match SupportedProvider::from_id(norm_provider) {
-                Ok(p) => p.id(),
-                Err(_) => SupportedProvider::Claude.id(),
-            };
-            push_mcp_map_entries(
-                servers,
-                fallback_provider,
-                "user",
-                &file_str,
-                None,
-                &mut seen,
-                &mut out,
-            );
+            let remaining: serde_json::Map<String, Value> = servers
+                .iter()
+                .filter(|(name, _)| !entry_user_names.contains(*name))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if !remaining.is_empty() {
+                let fallback_provider = match SupportedProvider::from_id(norm_provider) {
+                    Ok(p) => p.id(),
+                    Err(_) => SupportedProvider::Claude.id(),
+                };
+                push_mcp_map_entries(
+                    &remaining,
+                    fallback_provider,
+                    "user",
+                    &file_str,
+                    None,
+                    &mut seen,
+                    &mut out,
+                );
+            }
         }
     }
 

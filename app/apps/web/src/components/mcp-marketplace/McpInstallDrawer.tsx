@@ -196,7 +196,7 @@ export function McpInstallDrawer({
   }
 
   async function handlePreviewTest() {
-    if (!entry || busyTest) return;
+    if (!entry || busyTest || busyInstall) return;
     if (!confirmedByOwner) {
       setError("연결 테스트를 실행하기 전에 소유자 확인에 체크해 주세요.");
       return;
@@ -532,7 +532,7 @@ export function McpInstallDrawer({
                   type="button"
                   size="xs"
                   variant="outline"
-                  disabled={busyTest}
+                  disabled={busyTest || busyInstall}
                   data-testid="mcp-preview-test-btn"
                   onClick={() => void handlePreviewTest()}
                 >

@@ -1762,6 +1762,201 @@ async fn agent_config_mcp_isolates_same_name_providers_project_scopes_and_concur
     .expect("parse stored json");
     assert_eq!(stored_raw["servers"], json!({}));
 
+    let (st_missing_pid_del, _) = http_req(
+        port,
+        Method::DELETE,
+        "/api/agent-config/mcp?provider=claude&scope=project&name=proj-only",
+        None,
+    )
+    .await;
+    assert_eq!(st_missing_pid_del, StatusCode::BAD_REQUEST);
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn agent_config_mcp_promotes_legacy_servers_without_duplicates_or_cross_provider_leaks() {
+    let root = unique_temp_dir("mcp-legacy-promote");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let home_dir = root.join("home");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&home_dir).expect("mkdir home");
+
+    let mcp_file = data_dir.join("agent-config-mcp.json");
+    fs::write(
+        &mcp_file,
+        serde_json::to_string_pretty(&json!({
+            "servers": {
+                "legacy-fs": {
+                    "type": "stdio",
+                    "command": "node",
+                    "args": ["legacy-fs.js"]
+                }
+            }
+        }))
+        .expect("serialize legacy json"),
+    )
+    .expect("write legacy agent-config-mcp.json");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st_agy, _) = http_req(
+        port,
+        Method::PUT,
+        "/api/agent-config/mcp",
+        Some(json!({
+            "provider": "agy",
+            "scope": "user",
+            "name": "agy-only",
+            "spec": { "type": "http", "url": "https://mcp.example.com/agy-only" }
+        })),
+    )
+    .await;
+    assert_eq!(st_agy, StatusCode::OK);
+
+    let (st_proj, _) = http_req(
+        port,
+        Method::PUT,
+        "/api/agent-config/mcp",
+        Some(json!({
+            "provider": "claude",
+            "scope": "project",
+            "projectId": "proj-legacy",
+            "name": "proj-scoped",
+            "spec": { "type": "stdio", "command": "node", "args": ["proj.js"] }
+        })),
+    )
+    .await;
+    assert_eq!(st_proj, StatusCode::OK);
+
+    let promoted_raw: Value =
+        serde_json::from_str(&fs::read_to_string(&mcp_file).expect("read promoted"))
+            .expect("parse promoted");
+    assert_eq!(promoted_raw["servers"], json!({}));
+
+    let loaded_claude =
+        af_desk_server::agent_instructions::discover_loaded_session_config_with_context(
+            &data_dir, &home_dir, None, None, "s-claude", None, "claude",
+        );
+    let claude_names: Vec<&str> = loaded_claude["mcpServers"]
+        .as_array()
+        .expect("claude mcpServers")
+        .iter()
+        .filter_map(|e| e.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(claude_names, vec!["legacy-fs"]);
+
+    let loaded_agy =
+        af_desk_server::agent_instructions::discover_loaded_session_config_with_context(
+            &data_dir, &home_dir, None, None, "s-agy", None, "agy",
+        );
+    let agy_names: Vec<&str> = loaded_agy["mcpServers"]
+        .as_array()
+        .expect("agy mcpServers")
+        .iter()
+        .filter_map(|e| e.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(agy_names, vec!["agy-only"]);
+
+    let db = af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
+    let bot_preview_promoted = db
+        .preview_mcp_servers(&data_dir, None, None)
+        .expect("preview promoted mcp");
+    let bot_names_promoted: Vec<&str> = bot_preview_promoted
+        .iter()
+        .filter_map(|e| e.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(bot_names_promoted, vec!["legacy-fs", "agy-only"]);
+
+    let mut hybrid_doc = promoted_raw;
+    hybrid_doc.as_object_mut().expect("hybrid object").insert(
+        "servers".to_string(),
+        json!({
+            "legacy-fs": {
+                "type": "stdio",
+                "command": "node",
+                "args": ["stale-duplicate.js"]
+            }
+        }),
+    );
+    fs::write(
+        &mcp_file,
+        serde_json::to_string_pretty(&hybrid_doc).expect("serialize hybrid"),
+    )
+    .expect("write hybrid");
+
+    let loaded_claude_hybrid =
+        af_desk_server::agent_instructions::discover_loaded_session_config_with_context(
+            &data_dir,
+            &home_dir,
+            None,
+            None,
+            "s-claude-2",
+            None,
+            "claude",
+        );
+    let claude_hybrid_names: Vec<&str> = loaded_claude_hybrid["mcpServers"]
+        .as_array()
+        .expect("claude hybrid")
+        .iter()
+        .filter_map(|e| e.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(claude_hybrid_names, vec!["legacy-fs"]);
+
+    let loaded_agy_hybrid =
+        af_desk_server::agent_instructions::discover_loaded_session_config_with_context(
+            &data_dir, &home_dir, None, None, "s-agy-2", None, "agy",
+        );
+    let agy_hybrid_names: Vec<&str> = loaded_agy_hybrid["mcpServers"]
+        .as_array()
+        .expect("agy hybrid")
+        .iter()
+        .filter_map(|e| e.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(agy_hybrid_names, vec!["agy-only"]);
+
+    let bot_preview_hybrid = db
+        .preview_mcp_servers(&data_dir, None, None)
+        .expect("preview hybrid mcp");
+    let bot_names_hybrid: Vec<&str> = bot_preview_hybrid
+        .iter()
+        .filter_map(|e| e.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(bot_names_hybrid, vec!["legacy-fs", "agy-only"]);
+
+    let (st_test_norm, test_norm) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/mcp/test",
+        Some(json!({
+            "provider": " AGY ",
+            "scope": " USER ",
+            "name": "agy-only"
+        })),
+    )
+    .await;
+    assert_eq!(st_test_norm, StatusCode::OK);
+    assert_eq!(test_norm["transport"], "http");
+
+    let (st_del_proj, _) = http_req(
+        port,
+        Method::DELETE,
+        "/api/agent-config/mcp?provider=claude&scope=project&projectId=proj-legacy&name=proj-scoped",
+        None,
+    )
+    .await;
+    assert_eq!(st_del_proj, StatusCode::OK);
+    let after_del_raw: Value =
+        serde_json::from_str(&fs::read_to_string(&mcp_file).expect("read after del"))
+            .expect("parse after del");
+    assert_eq!(after_del_raw["servers"], json!({}));
+
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }

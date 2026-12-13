@@ -2094,7 +2094,7 @@ fn validate_mcp_provider(raw: &str) -> Result<&'static str, String> {
 }
 
 fn validate_mcp_scope(raw: &str) -> Result<&'static str, String> {
-    match raw.trim() {
+    match raw.trim().to_ascii_lowercase().as_str() {
         "user" => Ok("user"),
         "local" => Ok("local"),
         "project" => Ok("project"),
@@ -2284,12 +2284,7 @@ fn apply_scoped_mcp_upsert(
     }
     if let Some(root_obj) = next_val.as_object_mut() {
         root_obj.insert("entries".to_string(), Value::Array(next_entries));
-        if key.0 == SupportedProvider::Claude.id()
-            && key.1 == "user"
-            && let Some(servers_map) = root_obj.get_mut("servers").and_then(Value::as_object_mut)
-        {
-            servers_map.remove(&key.3);
-        }
+        root_obj.insert("servers".to_string(), json!({}));
     }
     Ok((next_val, key.2))
 }
@@ -2303,7 +2298,11 @@ fn apply_scoped_mcp_remove(
 ) -> Result<Value, String> {
     let provider = validate_mcp_provider(provider_raw)?;
     let scope = validate_mcp_scope(scope_raw)?;
-    let key = mcp_entry_identity(provider, scope, project_id, name);
+    let clean_pid = project_id.map(str::trim).filter(|s| !s.is_empty());
+    if scope != "user" && clean_pid.is_none() {
+        return Err("Field `projectId` is required for local and project scopes".to_string());
+    }
+    let key = mcp_entry_identity(provider, scope, clean_pid, name);
     let mut next_val = normalize_mcp_doc_root(old_val);
     let next_entries: Vec<Value> = read_all_stored_mcp_entries(&next_val)
         .into_iter()
@@ -2319,12 +2318,7 @@ fn apply_scoped_mcp_remove(
         .collect();
     if let Some(root_obj) = next_val.as_object_mut() {
         root_obj.insert("entries".to_string(), Value::Array(next_entries));
-        if key.0 == SupportedProvider::Claude.id()
-            && key.1 == "user"
-            && let Some(servers_map) = root_obj.get_mut("servers").and_then(Value::as_object_mut)
-        {
-            servers_map.remove(&key.3);
-        }
+        root_obj.insert("servers".to_string(), json!({}));
     }
     Ok(next_val)
 }
@@ -2424,10 +2418,12 @@ fn find_stored_mcp_spec(
     body_obj: &serde_json::Map<String, Value>,
     srv_name: &str,
 ) -> Option<Value> {
-    if let (Some(provider), Some(scope)) = (
+    if let (Some(provider_raw), Some(scope_raw)) = (
         body_obj.get("provider").and_then(Value::as_str),
         body_obj.get("scope").and_then(Value::as_str),
     ) {
+        let provider = validate_mcp_provider(provider_raw).ok()?;
+        let scope = validate_mcp_scope(scope_raw).ok()?;
         let pid = body_obj.get("projectId").and_then(Value::as_str);
         let key = mcp_entry_identity(provider, scope, pid, srv_name);
         for entry in read_all_stored_mcp_entries(stored) {

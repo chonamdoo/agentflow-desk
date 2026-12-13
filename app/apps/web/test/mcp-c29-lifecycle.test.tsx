@@ -608,6 +608,7 @@ describe("C29 UI lifecycle counterexamples", () => {
     const uninstallDeferredB = Promise.withResolvers<{ uninstalled: true; installId: string }>();
     const previewTestDeferred = Promise.withResolvers<never>();
 
+    const installDeferred = Promise.withResolvers<never>();
     const previewSpy = vi.fn(async () => ({
       intentId: "mcpi_conflict_1",
       intentHash: "d".repeat(64),
@@ -632,9 +633,7 @@ describe("C29 UI lifecycle counterexamples", () => {
       policyEpoch: 1,
     }));
     const previewTestSpy = vi.fn(() => previewTestDeferred.promise);
-    const installSpy = vi.fn(async () => {
-      throw new Error("HTTP 409: intent_mismatch_or_expired");
-    });
+    const installSpy = vi.fn(() => installDeferred.promise);
     const testInstallSpy = vi.fn((id: string) => {
       if (id === "docs-local") return testDeferredA.promise;
       return Promise.reject(new Error("HTTP 403: mobile:readonly forbidden"));
@@ -750,6 +749,13 @@ describe("C29 UI lifecycle counterexamples", () => {
     fireEvent.click(screen.getByTestId("mcp-install-preview-btn"));
     fireEvent.click(await screen.findByTestId("mcp-owner-confirm-checkbox"));
     fireEvent.click(screen.getByTestId("mcp-install-confirm-btn"));
+    await waitFor(() => {
+      expect((screen.getByTestId("mcp-preview-test-btn") as HTMLButtonElement).disabled).toBe(true);
+    });
+    const callsBeforeInstallClick = previewTestSpy.mock.calls.length;
+    fireEvent.click(screen.getByTestId("mcp-preview-test-btn"));
+    expect(previewTestSpy).toHaveBeenCalledTimes(callsBeforeInstallClick);
+    installDeferred.reject(new Error("HTTP 409: intent_mismatch_or_expired"));
 
     await waitFor(() => {
       expect(screen.getByTestId("mcp-install-error").textContent).toContain("409");

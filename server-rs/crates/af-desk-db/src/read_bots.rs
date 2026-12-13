@@ -2377,6 +2377,7 @@ impl DeskDb {
             if let Ok(raw) = fs::read_to_string(&cfg_path)
                 && let Ok(val) = serde_json::from_str::<Value>(&raw)
             {
+                let mut entry_user_names = HashSet::new();
                 if let Some(entries) = val.get("entries").and_then(Value::as_array) {
                     let user_only: Vec<Value> = entries
                         .iter()
@@ -2388,6 +2389,7 @@ impl DeskDb {
                                 .and_then(Value::as_str)
                                 .unwrap_or("claude");
                             let spec = item.get("spec").and_then(Value::as_object)?;
+                            entry_user_names.insert(name.to_string());
                             let mut flat = spec.clone();
                             flat.insert(
                                 "id".to_string(),
@@ -2407,14 +2409,21 @@ impl DeskDb {
                         );
                     }
                 }
-                if let Some(servers_val) = val.get("servers").filter(|v| v.is_object()) {
-                    collect_mcp_entries_from_json(
-                        servers_val,
-                        "user",
-                        bot_id,
-                        &mut seen_ids,
-                        &mut out,
-                    );
+                if let Some(servers_map) = val.get("servers").and_then(Value::as_object) {
+                    let remaining: serde_json::Map<String, Value> = servers_map
+                        .iter()
+                        .filter(|(name, _)| !entry_user_names.contains(*name))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    if !remaining.is_empty() {
+                        collect_mcp_entries_from_json(
+                            &Value::Object(remaining),
+                            "user",
+                            bot_id,
+                            &mut seen_ids,
+                            &mut out,
+                        );
+                    }
                 }
             }
         }
