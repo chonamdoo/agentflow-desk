@@ -1,0 +1,1444 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use af_desk_db::DeskDb;
+use bytes::Bytes;
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TEST_TOKEN: &str = "c53-swarm-e2e-token-0123456789abcdef";
+const TIMEOUT: Duration = Duration::from_secs(25);
+
+const RECORDING_PROVIDER: &str = r#"#!__PY__
+import json, os, sys, urllib.request
+log = "__LOG__"
+argv = sys.argv[1:]
+servers = {}
+for i, arg in enumerate(argv):
+    if arg == "--mcp-config" and i + 1 < len(argv):
+        try:
+            cfg = json.load(open(argv[i + 1]))
+        except Exception:
+            continue
+        servers.update(cfg.get("mcpServers", {}))
+for arg in argv:
+    if arg.startswith("mcp_servers.") and "=" in arg:
+        key, value = arg.split("=", 1)
+        _, name, prop = key.split(".", 2)
+        if prop == "url":
+            servers.setdefault(name, {})["url"] = json.loads(value)
+        if prop == "bearer_token_env_var":
+            servers.setdefault(name, {})["headers"] = {"Authorization": "Bearer " + os.environ[json.loads(value)]}
+
+scenario_file = os.path.join(log, "scenario")
+scenario = open(scenario_file).read().strip() if os.path.exists(scenario_file) else ""
+ctx_file = os.path.join(log, "ctx.json")
+ctx = json.load(open(ctx_file)) if os.path.exists(ctx_file) else {}
+record = {"argv": argv, "servers": sorted(servers), "pm": None, "scenario": scenario}
+
+def rpc(name, method, params=None, rid=1):
+    srv = servers[name]
+    body = json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}}).encode()
+    headers = dict(srv.get("headers", {}))
+    headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(srv["url"], data=body, method="POST", headers=headers)
+    try:
+        return json.loads(urllib.request.urlopen(req, timeout=20).read().decode())
+    except Exception as exc:
+        return {"transport_error": str(exc)}
+
+def pm_tool(tool, args):
+    return rpc("afdesk_pm", "tools/call", {"name": tool, "arguments": args})
+
+pm = []
+if "afdesk_pm" in servers:
+    plan_file = os.path.join(log, "plan_slices.json")
+    if scenario == "custom_plan" and os.path.exists(plan_file):
+        payload = json.load(open(plan_file))
+        pm.append(["plan", pm_tool("plan_slices", payload)])
+    record["pm"] = pm
+
+with open(os.path.join(log, "call-%d.json" % os.getpid()), "w") as f:
+    json.dump(record, f)
+
+if "exec" in argv:
+    print(json.dumps({"type": "thread.started", "thread_id": "codex-pm"}))
+    print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}))
+    print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}))
+    sys.exit(0)
+
+sid = "claude-pm-%d" % os.getpid()
+print(json.dumps({"type": "system", "subtype": "init", "session_id": sid}))
+print(json.dumps({"type": "assistant", "message": {"id": "m" + sid, "content": [{"type": "text", "text": "ok"}]}}))
+print(json.dumps({"type": "result", "subtype": "success", "session_id": sid, "result": "ok"}))
+"#;
+
+fn fake_af_script(root: &Path) -> String {
+    let root = root.display();
+    format!(
+        r#"#!/bin/sh
+set -eu
+cmd="${{1:-}}"
+case "$cmd" in
+  host)
+    printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d'
+    exit 0
+    ;;
+  state-root)
+    exit 1
+    ;;
+  start)
+    if [ "$2" != "--request-id" ] || [ "${{#3}}" != 36 ] || ! printf '%s' "$3" | grep -Eq '^[[:xdigit:]]{{8}}(-[[:xdigit:]]{{4}}){{3}}-[[:xdigit:]]{{12}}$'; then
+      printf '%s\n' 'invalid_request_id' >&2
+      exit 2
+    fi
+    for task do :; done
+    printf '%s\n' "$task" >> "{root}/af-tasks.log"
+    printf '%s\n' "$*" >> "{root}/af-start.log"
+    n=$(wc -l < "{root}/af-start.log" | tr -d ' ')
+    if [ -f "{root}/fail-start-$n" ]; then
+      printf '%s\n' 'simulated_disconnect_on_start' >&2
+      exit 1
+    fi
+    printf '{{"run":"af-run-pm-%s","branch":"af/pm-%s","worktree":"{root}/wt-%s"}}\n' "$n" "$n" "$n"
+    exit 0
+    ;;
+  status)
+    if [ -f "{root}/board-offline" ]; then
+      printf '%s\n' 'board offline' >&2
+      exit 1
+    fi
+    if [ "${{2:-}}" = "--all" ] && [ -f "{root}/board-all.json" ]; then
+      cat "{root}/board-all.json"
+      exit 0
+    fi
+    printf '%s\n' '{{"schema":"af-board/1","runs":[],"requests":[],"prs":[]}}'
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#
+    )
+}
+
+fn write_exec(path: &Path, body: &str) {
+    fs::write(path, body).expect("write executable");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
+}
+
+fn python3_path() -> String {
+    let out = Command::new("python3")
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .expect("python3");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = af_desk_server::git_env::git_std_command()
+        .args([
+            "-c",
+            "user.name=c53-e2e",
+            "-c",
+            "user.email=c53-e2e@example.com",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+struct Fx {
+    child: Child,
+    port: u16,
+    root: PathBuf,
+}
+
+impl Drop for Fx {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+struct Seeded {
+    project_id: String,
+    other_project_id: String,
+    pm_session: String,
+    repo_dir: PathBuf,
+    head: String,
+}
+
+impl Fx {
+    fn sub(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    fn db(&self) -> DeskDb {
+        DeskDb::open(&self.sub("data").join("agentflow.db"), None).expect("db")
+    }
+
+    async fn spawn_child_at(root: &Path) -> (Child, u16) {
+        let token_path = root.join("token.txt");
+        if !token_path.exists() {
+            fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("token");
+            fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod");
+        }
+        let stderr = fs::File::create(root.join("server.stderr")).expect("stderr");
+        let mut cmd = af_desk_server::git_env::command_std_without_git_env(env!(
+            "CARGO_BIN_EXE_af-desk-server"
+        ));
+        cmd.env(
+            "AFDESK_MIGRATIONS_DIR",
+            af_desk_db::test_support::migrations_dir(),
+        )
+        .env("HOME", root.join("home"))
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", root.join("bin").display()),
+        )
+        .env_remove("AFDESK_TEST_PROVIDER_BIN")
+        .env_remove("AFDESK_B_OFF");
+        let mut child = cmd
+            .args(["--host", "127.0.0.1", "--port", "0"])
+            .args(["--token-file", token_path.to_str().unwrap()])
+            .args(["--lock-home", root.join("lock").to_str().unwrap()])
+            .args(["--data-dir", root.join("data").to_str().unwrap()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .expect("spawn");
+        let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).expect("ready") > 0);
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        let port = v["port"].as_u64().unwrap() as u16;
+        std::thread::spawn(move || {
+            let _ = std::io::Read::read_to_end(&mut reader, &mut Vec::new());
+        });
+        (child, port)
+    }
+
+    async fn wait_healthy(&self) {
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        while tokio::time::Instant::now() < deadline {
+            if self
+                .try_api(Method::GET, "/api/health", None)
+                .await
+                .is_some_and(|(s, _)| s == StatusCode::OK)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        panic!("server did not become healthy");
+    }
+
+    async fn start(tag: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("af-c53-{tag}-{}", uuid::Uuid::new_v4()));
+        for d in ["bin", "home", "lock", "data", "logs"] {
+            fs::create_dir_all(root.join(d)).expect("mkdir");
+        }
+        let (child, port) = Self::spawn_child_at(&root).await;
+        let fx = Self { child, port, root };
+        fx.wait_healthy().await;
+        fx
+    }
+
+    async fn restart(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let (child, port) = Self::spawn_child_at(&self.root).await;
+        self.child = child;
+        self.port = port;
+        self.wait_healthy().await;
+    }
+
+    async fn try_api(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Option<(StatusCode, Value)> {
+        self.api_with_token(method, path, body, TEST_TOKEN).await
+    }
+
+    async fn api_with_token(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        token: &str,
+    ) -> Option<(StatusCode, Value)> {
+        let stream = TcpStream::connect(("127.0.0.1", self.port)).await.ok()?;
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .ok()?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let bytes = body
+            .map(|v| serde_json::to_vec(&v).unwrap())
+            .unwrap_or_default();
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{}", self.port))
+            .header("authorization", format!("Bearer {token}"));
+        if !bytes.is_empty() {
+            req = req.header("content-type", "application/json");
+        }
+        let resp = tx
+            .send_request(req.body(Full::new(Bytes::from(bytes))).unwrap())
+            .await
+            .ok()?;
+        let st = resp.status();
+        let raw = resp.into_body().collect().await.ok()?.to_bytes();
+        Some((st, serde_json::from_slice(&raw).unwrap_or(Value::Null)))
+    }
+
+    async fn api(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        self.try_api(method, path, body).await.expect("http")
+    }
+
+    fn install_fakes(&self) {
+        let logs = self.sub("logs");
+        write_exec(
+            &self.sub("bin").join("claude"),
+            &RECORDING_PROVIDER
+                .replace("__PY__", &python3_path())
+                .replace("__LOG__", &logs.display().to_string()),
+        );
+        fs::copy(
+            self.sub("bin").join("claude"),
+            self.sub("bin").join("codex"),
+        )
+        .unwrap();
+        let af_bin = self.sub("fake-af.sh");
+        write_exec(&af_bin, &fake_af_script(&self.root));
+        fs::write(
+            self.sub("data").join("tools.lock.json"),
+            json!({ "schema": 1, "af": { "path": af_bin.display().to_string() } }).to_string(),
+        )
+        .expect("tools lock");
+    }
+
+    fn make_repo(&self, name: &str) -> PathBuf {
+        let dir = self.sub(name);
+        fs::create_dir_all(dir.join("src")).expect("repo dir");
+        git(&dir, &["init", "-q", "-b", "main"]);
+        for file in ["a.rs", "b.rs", "c.rs"] {
+            fs::write(
+                dir.join("src").join(file),
+                format!("pub fn f_{}() {{}}\n", &file[..1]),
+            )
+            .expect("seed file");
+        }
+        fs::write(dir.join("Cargo.lock"), "# lock\n").expect("seed lock");
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "seed"]);
+        dir
+    }
+
+    fn add_worktree(&self, repo_dir: &Path, name: &str, base_oid: &str) -> PathBuf {
+        let wt = self.sub(name);
+        git(
+            repo_dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                name,
+                wt.to_str().unwrap(),
+                base_oid,
+            ],
+        );
+        wt
+    }
+
+    fn write_board(&self, board: Value) {
+        fs::write(self.sub("board-all.json"), board.to_string()).expect("board");
+    }
+
+    async fn seed(&self) -> Seeded {
+        self.install_fakes();
+        let repo_dir = self.make_repo("alpha");
+        let beta_dir = self.make_repo("beta");
+        let (st, out) = self
+            .api(
+                Method::POST,
+                "/api/projects",
+                Some(json!({ "name": "Alpha", "path": repo_dir.display().to_string() })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{out}");
+        let project_id = out["project"]["id"].as_str().unwrap().to_string();
+        let (st, out_b) = self
+            .api(
+                Method::POST,
+                "/api/projects",
+                Some(json!({ "name": "Beta", "path": beta_dir.display().to_string() })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{out_b}");
+        let other_project_id = out_b["project"]["id"].as_str().unwrap().to_string();
+        let head = git(&repo_dir, &["rev-parse", "HEAD"]);
+        self.write_board(json!({
+            "schema": "af-board/1",
+            "projects": [{
+                "id": project_id,
+                "path": repo_dir.display().to_string(),
+                "cards": [],
+                "runs": [],
+                "requests": []
+            }],
+            "global": {}
+        }));
+        let (st, role) = self
+            .api(
+                Method::POST,
+                &format!("/api/orchestration/projects/{project_id}/pm"),
+                Some(json!({ "provider": "claude" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{role}");
+        let (st, resp) = self
+            .api(
+                Method::POST,
+                "/api/orchestration/home/project-request",
+                Some(json!({
+                    "content": "bootstrap pm",
+                    "targetProjectId": project_id,
+                    "homeMessageId": "hm-boot",
+                    "requestId": "rq-boot",
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        let pm_session = resp["sessionId"].as_str().unwrap().to_string();
+        self.wait_idle(&pm_session, 1).await;
+        self.clear_records();
+        Seeded {
+            project_id,
+            other_project_id,
+            pm_session,
+            repo_dir,
+            head,
+        }
+    }
+
+    fn clear_records(&self) {
+        for entry in fs::read_dir(self.sub("logs")).expect("logs").flatten() {
+            if entry.file_name().to_string_lossy().starts_with("call-") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    async fn wait_idle(&self, sid: &str, min_turns: usize) -> Value {
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let (st, detail) = self
+                    .api(Method::GET, &format!("/api/sessions/{sid}"), None)
+                    .await;
+                assert_eq!(st, StatusCode::OK, "{detail}");
+                let turns = detail["turns"].as_array().map_or(0, Vec::len);
+                if turns >= min_turns && detail["session"]["status"] != "running" {
+                    return detail;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("session idle")
+    }
+
+    fn records(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(self.sub("logs")).expect("logs").flatten() {
+            if entry.file_name().to_string_lossy().starts_with("call-")
+                && let Ok(raw) = fs::read_to_string(entry.path())
+                && let Ok(value) = serde_json::from_str::<Value>(&raw)
+            {
+                out.push(value);
+            }
+        }
+        out
+    }
+
+    async fn run_plan_slices(&self, seeded: &Seeded, slices: Value) -> Value {
+        fs::write(
+            self.sub("logs").join("plan_slices.json"),
+            json!({ "baseOid": seeded.head, "slices": slices }).to_string(),
+        )
+        .expect("write plan");
+        fs::write(self.sub("logs").join("scenario"), "custom_plan").expect("scenario");
+        self.clear_records();
+        let prev = self
+            .api(
+                Method::GET,
+                &format!("/api/sessions/{}", seeded.pm_session),
+                None,
+            )
+            .await
+            .1["turns"]
+            .as_array()
+            .map_or(0, Vec::len);
+        let (st, out) = self
+            .api(
+                Method::POST,
+                &format!("/api/sessions/{}/messages", seeded.pm_session),
+                Some(json!({ "text": "propose slices" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{out}");
+        let record = tokio::time::timeout(TIMEOUT, async {
+            loop {
+                if let Some(found) = self.records().into_iter().find(|r| !r["pm"].is_null()) {
+                    return found;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("plan record");
+        self.wait_idle(&seeded.pm_session, prev + 1).await;
+        record["pm"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r[0] == "plan"))
+            .map(|r| r[1].clone())
+            .expect("plan entry")
+    }
+
+    fn af_start_lines(&self) -> Vec<String> {
+        fs::read_to_string(self.sub("af-start.log"))
+            .map(|s| s.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+}
+
+fn slice_spec(slice_ref: &str, path: &str, provider: &str, model: &str, task: &str) -> Value {
+    json!({
+        "ref": slice_ref,
+        "task": task,
+        "ownedPaths": [path],
+        "acceptanceCommand": "cargo test",
+        "provider": provider,
+        "model": model,
+    })
+}
+
+fn ok_plan_data(resp: &Value) -> Value {
+    assert_eq!(resp["result"]["isError"], false, "{resp}");
+    let env = &resp["result"]["structuredContent"];
+    assert_eq!(env["ok"], true, "{resp}");
+    env["data"].clone()
+}
+
+fn err_code(resp: &Value) -> Option<String> {
+    (resp["result"]["isError"] == true).then(|| {
+        resp["result"]["structuredContent"]["error"]["code"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    })
+}
+
+#[tokio::test]
+async fn c53_plan_zero_one_two_slices_concurrent_approve_and_board_record_parity() {
+    let fx = Fx::start("zero-one-two").await;
+    let seeded = fx.seed().await;
+
+    let zero = ok_plan_data(
+        &fx.run_plan_slices(
+            &seeded,
+            json!([
+                slice_spec(
+                    "f1",
+                    "Cargo.lock",
+                    "claude",
+                    "claude-sonnet-4-5",
+                    "Touch lock"
+                ),
+                slice_spec("p1", ".git/config", "codex", "gpt-5-codex", "Touch git"),
+            ]),
+        )
+        .await,
+    );
+    assert!(zero["plan_id"].is_null(), "{zero}");
+    assert_eq!(zero["accepted"].as_array().unwrap().len(), 0);
+    assert_eq!(zero["rejected"].as_array().unwrap().len(), 2);
+    assert!(
+        fx.db()
+            .list_pm_swarm_slices(&seeded.project_id)
+            .unwrap()
+            .is_empty()
+    );
+
+    let one = ok_plan_data(
+        &fx.run_plan_slices(
+            &seeded,
+            json!([
+                slice_spec("ok1", "src/a.rs", "claude", "claude-sonnet-4-5", "Edit a"),
+                slice_spec("bad1", "Cargo.lock", "codex", "gpt-5-codex", "Touch lock"),
+            ]),
+        )
+        .await,
+    );
+    assert_eq!(one["accepted"].as_array().unwrap().len(), 1, "{one}");
+    assert_eq!(one["rejected"].as_array().unwrap().len(), 1, "{one}");
+    let (st, listed) = fx
+        .api(
+            Method::GET,
+            &format!("/api/projects/{}/swarm/batches", seeded.project_id),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(listed["batches"].as_array().unwrap().is_empty(), "{listed}");
+    let one_plan_id = one["plan_id"].as_str().unwrap();
+    let one_plan_sha = one["plan_sha"].as_str().unwrap();
+    let (st, refused_one) = fx
+        .api(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{one_plan_id}/approve",
+                seeded.project_id
+            ),
+            Some(json!({ "planSha": one_plan_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{refused_one}");
+    assert_eq!(refused_one["error"]["code"], "batch_not_proposed");
+    assert!(fx.af_start_lines().is_empty());
+
+    let multi = ok_plan_data(
+        &fx.run_plan_slices(
+            &seeded,
+            json!([
+                slice_spec(
+                    "a",
+                    "src/a.rs",
+                    "claude",
+                    "claude-sonnet-4-5",
+                    "Investigate module a"
+                ),
+                slice_spec(
+                    "b",
+                    "src/b.rs",
+                    "codex",
+                    "gpt-5-codex",
+                    "Investigate module b"
+                ),
+                slice_spec(
+                    "c",
+                    "src/c.rs",
+                    "claude",
+                    "claude-opus-4-6",
+                    "Keep owner on module c"
+                ),
+            ]),
+        )
+        .await,
+    );
+    assert_eq!(multi["accepted"].as_array().unwrap().len(), 3, "{multi}");
+    let plan_id = multi["plan_id"].as_str().unwrap();
+    let plan_sha = multi["plan_sha"].as_str().unwrap();
+    let approve_path = format!(
+        "/api/projects/{}/swarm/batches/{plan_id}/approve",
+        seeded.project_id
+    );
+    let (r1, r2) = tokio::join!(
+        fx.api(
+            Method::POST,
+            &approve_path,
+            Some(json!({ "planSha": plan_sha }))
+        ),
+        fx.api(
+            Method::POST,
+            &approve_path,
+            Some(json!({ "planSha": plan_sha }))
+        ),
+    );
+    let mut statuses = [r1.0, r2.0];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::OK, StatusCode::CONFLICT],
+        "{r1:?} {r2:?}"
+    );
+    let starts = fx.af_start_lines();
+    assert_eq!(starts.len(), 3, "{starts:?}");
+
+    let stored = fx
+        .db()
+        .list_pm_plan_slices(&seeded.project_id, plan_id)
+        .unwrap();
+    assert_eq!(stored.len(), 3);
+    let wt_a = fx.add_worktree(&seeded.repo_dir, "wt-a", &seeded.head);
+    let wt_b = fx.add_worktree(&seeded.repo_dir, "wt-b", &seeded.head);
+    let wt_c = fx.add_worktree(&seeded.repo_dir, "wt-c", &seeded.head);
+    fs::write(wt_a.join("src/a.rs"), "pub fn f_a() { let _ = 1; }\n").unwrap();
+    fs::write(wt_b.join("src/b.rs"), "pub fn f_b() { let _ = 2; }\n").unwrap();
+    fs::write(wt_c.join("src/c.rs"), "pub fn f_c() { let _ = 3; }\n").unwrap();
+
+    fx.write_board(json!({
+        "schema": "af-board/1",
+        "projects": [{
+            "id": seeded.project_id,
+            "path": seeded.repo_dir.display().to_string(),
+            "cards": [
+                {"key": format!("card:{}", stored[0].slice_id), "origin": format!("card:{}", stored[0].slice_id), "card_state": "DONE", "run": stored[0].af_run_id, "provider": "claude"},
+                {"key": format!("card:{}", stored[1].slice_id), "origin": format!("card:{}", stored[1].slice_id), "card_state": "DONE", "run": stored[1].af_run_id, "provider": "codex"},
+                {"key": format!("card:{}", stored[2].slice_id), "origin": format!("card:{}", stored[2].slice_id), "card_state": "DONE", "run": stored[2].af_run_id, "provider": "claude"},
+            ],
+            "runs": [
+                {"run": stored[0].af_run_id, "origin": format!("card:{}", stored[0].slice_id), "desired": "done", "card_state": "DONE", "provider": "claude", "model_observed": "claude-sonnet-4-5", "completed_at": "2026-12-13T10:01:00Z", "worktree": wt_a.display().to_string()},
+                {"run": stored[1].af_run_id, "origin": format!("card:{}", stored[1].slice_id), "desired": "done", "card_state": "DONE", "provider": "codex", "model_observed": "gpt-5-codex", "completed_at": "2026-12-13T10:02:00Z", "worktree": wt_b.display().to_string()},
+                {"run": stored[2].af_run_id, "origin": format!("card:{}", stored[2].slice_id), "desired": "done", "card_state": "DONE", "provider": "claude", "model_observed": "claude-opus-4-6", "completed_at": "2026-12-13T10:03:00Z", "worktree": wt_c.display().to_string()},
+            ],
+            "requests": []
+        }],
+        "global": {}
+    }));
+
+    let (st, detail) = fx
+        .api(
+            Method::GET,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}",
+                seeded.project_id
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{detail}");
+    assert_eq!(detail["state"], "completed", "{detail}");
+    assert_eq!(detail["integration"]["ready"], true, "{detail}");
+    let view_slices = detail["slices"].as_array().unwrap();
+    assert_eq!(view_slices.len(), 3);
+    assert_eq!(view_slices[0]["provider"], "claude");
+    assert_eq!(view_slices[0]["observedModel"], "claude-sonnet-4-5");
+    assert_eq!(view_slices[0]["modelObservationStatus"], "match");
+    assert_eq!(view_slices[0]["completedAt"], "2026-12-13T10:01:00Z");
+    assert_eq!(view_slices[0]["scopeMatchesApproved"], true);
+    assert_eq!(view_slices[1]["provider"], "codex");
+    assert_eq!(view_slices[1]["observedModel"], "gpt-5-codex");
+    assert_eq!(view_slices[1]["modelObservationStatus"], "match");
+    assert_eq!(view_slices[1]["completedAt"], "2026-12-13T10:02:00Z");
+    assert_eq!(view_slices[2]["provider"], "claude");
+    assert_eq!(view_slices[2]["observedModel"], "claude-opus-4-6");
+    assert_eq!(view_slices[2]["completedAt"], "2026-12-13T10:03:00Z");
+}
+
+#[tokio::test]
+async fn c53_second_submit_disconnect_preserves_id_holds_unknown_lease_and_reconciles() {
+    let fx = Fx::start("disconnect").await;
+    let seeded = fx.seed().await;
+    let multi = ok_plan_data(
+        &fx.run_plan_slices(
+            &seeded,
+            json!([
+                slice_spec("a", "src/a.rs", "claude", "claude-sonnet-4-5", "Task a"),
+                slice_spec("b", "src/b.rs", "codex", "gpt-5-codex", "Task b"),
+                slice_spec("c", "src/c.rs", "claude", "claude-sonnet-4-5", "Task c"),
+            ]),
+        )
+        .await,
+    );
+    let plan_id = multi["plan_id"].as_str().unwrap();
+    let plan_sha = multi["plan_sha"].as_str().unwrap();
+    fs::write(fx.sub("fail-start-2"), "").unwrap();
+
+    let (st, approved) = fx
+        .api(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}/approve",
+                seeded.project_id
+            ),
+            Some(json!({ "planSha": plan_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{approved}");
+    assert_eq!(approved["dispatchError"]["code"], "af_start_declined");
+    let outcome_slices = approved["slices"].as_array().unwrap();
+    assert_eq!(outcome_slices[0]["state"], "submitted");
+    assert_eq!(outcome_slices[0]["afRunId"], "af-run-pm-1");
+    assert_eq!(outcome_slices[1]["state"], "unknown");
+    assert!(outcome_slices[1]["afRunId"].is_null());
+    assert_eq!(outcome_slices[2]["state"], "withdrawn");
+    assert!(outcome_slices[2]["afRunId"].is_null());
+    assert_eq!(fx.af_start_lines().len(), 2);
+
+    let slice_a_id = outcome_slices[0]["sliceId"].as_str().unwrap();
+    let slice_b_id = outcome_slices[1]["sliceId"].as_str().unwrap();
+
+    let overlap_probe = ok_plan_data(
+        &fx.run_plan_slices(
+            &seeded,
+            json!([slice_spec(
+                "dup-b",
+                "src/b.rs",
+                "codex",
+                "gpt-5-codex",
+                "Overlap unknown"
+            )]),
+        )
+        .await,
+    );
+    assert!(overlap_probe["plan_id"].is_null(), "{overlap_probe}");
+    assert_eq!(
+        overlap_probe["rejected"][0]["reasons"][0],
+        "overlaps_active_lease"
+    );
+
+    fx.write_board(json!({
+        "schema": "af-board/1",
+        "projects": [{
+            "id": seeded.project_id,
+            "path": seeded.repo_dir.display().to_string(),
+            "cards": [
+                {"key": format!("card:{slice_a_id}"), "origin": format!("card:{slice_a_id}"), "card_state": "WORKING", "run": "af-run-pm-1", "provider": "claude"},
+            ],
+            "runs": [
+                {"run": "af-run-pm-1", "origin": format!("card:{slice_a_id}"), "desired": "live", "card_state": "WORKING", "provider": "claude"},
+            ],
+            "requests": [
+                {"request_id": slice_b_id, "origin": format!("card:{slice_b_id}"), "state": "queued", "run": null, "refused": null},
+            ]
+        }],
+        "global": {}
+    }));
+
+    let (st, detail) = fx
+        .api(
+            Method::GET,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}",
+                seeded.project_id
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{detail}");
+    assert_eq!(detail["state"], "partial_failure");
+    assert_eq!(
+        detail["integration"]["unknownSliceIds"],
+        json!([slice_b_id])
+    );
+
+    let (st, blocked_b) = fx
+        .api(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}/retry",
+                seeded.project_id
+            ),
+            Some(json!({ "planSha": plan_sha, "sliceRefs": ["b"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{blocked_b}");
+    assert_eq!(blocked_b["error"]["code"], "slice_status_unknown");
+    assert_eq!(fx.af_start_lines().len(), 2);
+
+    let (st, retry_c) = fx
+        .api(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}/retry",
+                seeded.project_id
+            ),
+            Some(json!({ "planSha": plan_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{retry_c}");
+    assert_eq!(retry_c["retried"].as_array().unwrap().len(), 1, "{retry_c}");
+    assert_eq!(
+        retry_c["preserved"].as_array().unwrap().len(),
+        1,
+        "{retry_c}"
+    );
+    assert_eq!(retry_c["unknown"].as_array().unwrap().len(), 1, "{retry_c}");
+    assert_eq!(retry_c["preserved"][0]["afRunId"], "af-run-pm-1");
+    assert_eq!(retry_c["unknown"][0]["sliceId"], slice_b_id);
+    assert_eq!(retry_c["retried"][0]["afRunId"], "af-run-pm-3");
+    assert_eq!(fx.af_start_lines().len(), 3);
+
+    fx.write_board(json!({
+        "schema": "af-board/1",
+        "projects": [{
+            "id": seeded.project_id,
+            "path": seeded.repo_dir.display().to_string(),
+            "cards": [
+                {"key": format!("card:{slice_a_id}"), "origin": format!("card:{slice_a_id}"), "card_state": "DONE", "run": "af-run-pm-1", "provider": "claude"},
+                {"key": format!("card:{slice_b_id}"), "origin": format!("card:{slice_b_id}"), "card_state": "WORKING", "run": "af-run-late-b", "provider": "codex"},
+            ],
+            "runs": [
+                {"run": "af-run-pm-1", "origin": format!("card:{slice_a_id}"), "desired": "done", "card_state": "DONE", "provider": "claude"},
+                {"run": "af-run-late-b", "origin": format!("card:{slice_b_id}"), "desired": "live", "card_state": "WORKING", "provider": "codex"},
+            ],
+            "requests": []
+        }],
+        "global": {}
+    }));
+
+    let (st, reconciled) = fx
+        .api(
+            Method::GET,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}",
+                seeded.project_id
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{reconciled}");
+    assert_eq!(reconciled["slices"][1]["afRunId"], "af-run-late-b");
+    assert_eq!(reconciled["slices"][1]["state"], "submitted");
+    assert_eq!(
+        fx.db()
+            .get_pm_swarm_slice(slice_b_id)
+            .unwrap()
+            .unwrap()
+            .af_run_id
+            .as_deref(),
+        Some("af-run-late-b")
+    );
+    let (st, noop) = fx
+        .api(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}/retry",
+                seeded.project_id
+            ),
+            Some(json!({ "planSha": plan_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{noop}");
+    assert_eq!(noop["error"]["code"], "nothing_to_retry");
+    assert_eq!(fx.af_start_lines().len(), 3);
+}
+
+#[tokio::test]
+async fn c53_abort_one_sibling_reconnect_after_restart_and_selective_retry_failed_only() {
+    let mut fx = Fx::start("abort-retry").await;
+    let seeded = fx.seed().await;
+    let multi = ok_plan_data(
+        &fx.run_plan_slices(
+            &seeded,
+            json!([
+                slice_spec("a", "src/a.rs", "claude", "claude-sonnet-4-5", "Work on a"),
+                slice_spec("b", "src/b.rs", "codex", "gpt-5-codex", "Work on b"),
+                slice_spec("c", "src/c.rs", "claude", "claude-opus-4-6", "Work on c"),
+            ]),
+        )
+        .await,
+    );
+    let plan_id = multi["plan_id"].as_str().unwrap().to_string();
+    let plan_sha = multi["plan_sha"].as_str().unwrap().to_string();
+    let (st, _) = fx
+        .api(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}/approve",
+                seeded.project_id
+            ),
+            Some(json!({ "planSha": plan_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(fx.af_start_lines().len(), 3);
+
+    let stored = fx
+        .db()
+        .list_pm_plan_slices(&seeded.project_id, &plan_id)
+        .unwrap();
+    let wt_a = fx.add_worktree(&seeded.repo_dir, "wt-1", &seeded.head);
+    let wt_b = fx.add_worktree(&seeded.repo_dir, "wt-2", &seeded.head);
+    let wt_c = fx.add_worktree(&seeded.repo_dir, "wt-3", &seeded.head);
+    fs::write(wt_a.join("src/a.rs"), "pub fn f_a() { let _ = 10; }\n").unwrap();
+    fs::write(wt_b.join("src/a.rs"), "pub fn f_a() { let _ = 999; }\n").unwrap();
+    fs::write(wt_b.join("src/b.rs"), "pub fn f_b() { let _ = 999; }\n").unwrap();
+    fs::write(wt_c.join("src/c.rs"), "pub fn f_c() { let _ = 0; }\n").unwrap();
+
+    fx.write_board(json!({
+        "schema": "af-board/1",
+        "projects": [{
+            "id": seeded.project_id,
+            "path": seeded.repo_dir.display().to_string(),
+            "cards": [
+                {"key": format!("card:{}", stored[0].slice_id), "origin": format!("card:{}", stored[0].slice_id), "card_state": "DONE", "run": stored[0].af_run_id, "provider": "claude"},
+                {"key": format!("card:{}", stored[1].slice_id), "origin": format!("card:{}", stored[1].slice_id), "card_state": "CANCELLED", "run": stored[1].af_run_id, "provider": "codex"},
+                {"key": format!("card:{}", stored[2].slice_id), "origin": format!("card:{}", stored[2].slice_id), "card_state": "FAILED", "run": stored[2].af_run_id, "provider": "claude"},
+            ],
+            "runs": [
+                {"run": stored[0].af_run_id, "origin": format!("card:{}", stored[0].slice_id), "desired": "done", "card_state": "DONE", "provider": "claude", "model_observed": "claude-sonnet-4-5", "completed_at": "2026-12-13T11:00:00Z", "worktree": wt_a.display().to_string()},
+                {"run": stored[1].af_run_id, "origin": format!("card:{}", stored[1].slice_id), "desired": "aborted", "card_state": "CANCELLED", "provider": "codex", "worktree": wt_b.display().to_string()},
+                {"run": stored[2].af_run_id, "origin": format!("card:{}", stored[2].slice_id), "desired": "live", "card_state": "FAILED", "provider": "claude", "worktree": wt_c.display().to_string()},
+            ],
+            "requests": []
+        }],
+        "global": {}
+    }));
+
+    fx.restart().await;
+
+    let (st, detail) = fx
+        .api(
+            Method::GET,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}",
+                seeded.project_id
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{detail}");
+    assert_eq!(detail["scope"]["completionWithheld"], false, "{detail}");
+    assert!(detail["scope"]["conflicts"].as_array().unwrap().is_empty());
+    assert_eq!(detail["slices"][0]["status"], "done");
+    assert_eq!(detail["slices"][0]["includedInIntegration"], true);
+    assert_eq!(
+        detail["slices"][0]["actualChangedPaths"],
+        json!(["src/a.rs"])
+    );
+    assert_eq!(detail["slices"][1]["status"], "cancelled");
+    assert_eq!(detail["slices"][1]["includedInIntegration"], false);
+    assert_eq!(
+        detail["integration"]["excludedCancelledSliceIds"],
+        json!([stored[1].slice_id])
+    );
+    assert_eq!(detail["slices"][2]["status"], "failed");
+    assert_eq!(detail["slices"][2]["retryable"], true);
+
+    let retry_path = format!(
+        "/api/projects/{}/swarm/batches/{plan_id}/retry",
+        seeded.project_id
+    );
+    let (st, refused_a) = fx
+        .api(
+            Method::POST,
+            &retry_path,
+            Some(json!({ "planSha": plan_sha, "sliceRefs": ["a"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{refused_a}");
+    assert_eq!(refused_a["error"]["code"], "slice_already_succeeded");
+    assert_eq!(fx.af_start_lines().len(), 3);
+
+    let (r1, r2) = tokio::join!(
+        fx.api(
+            Method::POST,
+            &retry_path,
+            Some(json!({ "planSha": plan_sha }))
+        ),
+        fx.api(
+            Method::POST,
+            &retry_path,
+            Some(json!({ "planSha": plan_sha }))
+        ),
+    );
+    let mut statuses = [r1.0, r2.0];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::OK, StatusCode::CONFLICT],
+        "{r1:?} {r2:?}"
+    );
+    let winner = if r1.0 == StatusCode::OK { &r1.1 } else { &r2.1 };
+    assert_eq!(winner["retried"].as_array().unwrap().len(), 1, "{winner}");
+    assert_eq!(winner["preserved"].as_array().unwrap().len(), 1, "{winner}");
+    assert_eq!(
+        winner["excludedCancelled"].as_array().unwrap().len(),
+        1,
+        "{winner}"
+    );
+    assert_eq!(winner["preserved"][0]["afRunId"], "af-run-pm-1");
+    assert_eq!(winner["excludedCancelled"][0]["afRunId"], "af-run-pm-2");
+    assert_eq!(winner["retried"][0]["afRunId"], "af-run-pm-4");
+    assert_eq!(winner["retried"][0]["pinnedProvider"], "claude");
+    assert_eq!(winner["retried"][0]["pinnedModel"], "claude-opus-4-6");
+    let starts = fx.af_start_lines();
+    assert_eq!(starts.len(), 4, "{starts:?}");
+    assert!(starts[3].contains("--provider claude"), "{}", starts[3]);
+
+    let retry_c_slice_id = winner["retried"][0]["sliceId"].as_str().unwrap();
+    let wt_c_retry = fx.add_worktree(&seeded.repo_dir, "wt-4", &seeded.head);
+    fs::write(
+        wt_c_retry.join("src/c.rs"),
+        "pub fn f_c() { let _ = 42; }\n",
+    )
+    .unwrap();
+    fx.write_board(json!({
+        "schema": "af-board/1",
+        "projects": [{
+            "id": seeded.project_id,
+            "path": seeded.repo_dir.display().to_string(),
+            "cards": [
+                {"key": format!("card:{}", stored[0].slice_id), "origin": format!("card:{}", stored[0].slice_id), "card_state": "DONE", "run": "af-run-pm-1", "provider": "claude"},
+                {"key": format!("card:{}", stored[1].slice_id), "origin": format!("card:{}", stored[1].slice_id), "card_state": "CANCELLED", "run": "af-run-pm-2", "provider": "codex"},
+                {"key": format!("card:{}", stored[2].slice_id), "origin": format!("card:{}", stored[2].slice_id), "card_state": "FAILED", "run": "af-run-pm-3", "provider": "claude"},
+                {"key": format!("card:{retry_c_slice_id}"), "origin": format!("card:{retry_c_slice_id}"), "card_state": "DONE", "run": "af-run-pm-4", "provider": "claude"},
+            ],
+            "runs": [
+                {"run": "af-run-pm-1", "origin": format!("card:{}", stored[0].slice_id), "desired": "done", "card_state": "DONE", "provider": "claude", "completed_at": "2026-12-13T11:00:00Z", "worktree": wt_a.display().to_string()},
+                {"run": "af-run-pm-2", "origin": format!("card:{}", stored[1].slice_id), "desired": "aborted", "card_state": "CANCELLED", "provider": "codex", "worktree": wt_b.display().to_string()},
+                {"run": "af-run-pm-3", "origin": format!("card:{}", stored[2].slice_id), "desired": "live", "card_state": "FAILED", "provider": "claude", "worktree": wt_c.display().to_string()},
+                {"run": "af-run-pm-4", "origin": format!("card:{retry_c_slice_id}"), "desired": "done", "card_state": "DONE", "provider": "claude", "completed_at": "2026-12-13T11:05:00Z", "worktree": wt_c_retry.display().to_string()},
+            ],
+            "requests": []
+        }],
+        "global": {}
+    }));
+
+    let (st, final_detail) = fx
+        .api(
+            Method::GET,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}",
+                seeded.project_id
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{final_detail}");
+    assert_eq!(final_detail["state"], "completed", "{final_detail}");
+    assert_eq!(final_detail["integration"]["ready"], true, "{final_detail}");
+    assert_eq!(
+        final_detail["integration"]["includedSliceIds"],
+        json!([stored[0].slice_id, retry_c_slice_id])
+    );
+    assert_eq!(
+        final_detail["integration"]["excludedCancelledSliceIds"],
+        json!([stored[1].slice_id])
+    );
+    assert_eq!(final_detail["slices"][2]["attemptCount"], 2);
+}
+
+#[tokio::test]
+async fn c53_conflict_detection_scope_drift_and_live_dirty_blocks_conflicting_retry() {
+    let fx = Fx::start("conflict-drift").await;
+    let seeded = fx.seed().await;
+    let multi = ok_plan_data(
+        &fx.run_plan_slices(
+            &seeded,
+            json!([
+                slice_spec(
+                    "a",
+                    "src/a.rs",
+                    "claude",
+                    "claude-sonnet-4-5",
+                    "Edit a only"
+                ),
+                slice_spec("b", "src/b.rs", "codex", "gpt-5-codex", "Edit b only"),
+            ]),
+        )
+        .await,
+    );
+    let plan_id = multi["plan_id"].as_str().unwrap();
+    let plan_sha = multi["plan_sha"].as_str().unwrap();
+    let (st, _) = fx
+        .api(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}/approve",
+                seeded.project_id
+            ),
+            Some(json!({ "planSha": plan_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let stored = fx
+        .db()
+        .list_pm_plan_slices(&seeded.project_id, plan_id)
+        .unwrap();
+    let wt_a = fx.add_worktree(&seeded.repo_dir, "wt-a", &seeded.head);
+    let wt_b = fx.add_worktree(&seeded.repo_dir, "wt-b", &seeded.head);
+    fs::write(wt_a.join("src/a.rs"), "pub fn f_a() { let _ = 1; }\n").unwrap();
+    fs::write(wt_a.join("src/b.rs"), "pub fn f_b() { let _ = 99; }\n").unwrap();
+    fs::write(wt_b.join("src/b.rs"), "pub fn f_b() { let _ = 2; }\n").unwrap();
+
+    fx.write_board(json!({
+        "schema": "af-board/1",
+        "projects": [{
+            "id": seeded.project_id,
+            "path": seeded.repo_dir.display().to_string(),
+            "cards": [
+                {"key": format!("card:{}", stored[0].slice_id), "origin": format!("card:{}", stored[0].slice_id), "card_state": "DONE", "run": "af-run-pm-1", "provider": "claude"},
+                {"key": format!("card:{}", stored[1].slice_id), "origin": format!("card:{}", stored[1].slice_id), "card_state": "DONE", "run": "af-run-pm-2", "provider": "codex"},
+            ],
+            "runs": [
+                {"run": "af-run-pm-1", "origin": format!("card:{}", stored[0].slice_id), "desired": "done", "card_state": "DONE", "provider": "claude", "worktree": wt_a.display().to_string()},
+                {"run": "af-run-pm-2", "origin": format!("card:{}", stored[1].slice_id), "desired": "done", "card_state": "DONE", "provider": "codex", "worktree": wt_b.display().to_string()},
+            ],
+            "requests": []
+        }],
+        "global": {}
+    }));
+
+    let (st, conflict_view) = fx
+        .api(
+            Method::GET,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}",
+                seeded.project_id
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{conflict_view}");
+    assert_eq!(conflict_view["state"], "conflict", "{conflict_view}");
+    assert_eq!(conflict_view["scope"]["completionWithheld"], true);
+    assert_eq!(conflict_view["integration"]["ready"], false);
+    assert_eq!(conflict_view["slices"][0]["scopeMatchesApproved"], false);
+    assert_eq!(conflict_view["slices"][0]["includedInIntegration"], false);
+    assert_eq!(
+        conflict_view["scope"]["conflicts"][0]["overlapping_paths"],
+        json!(["src/b.rs"])
+    );
+
+    fx.write_board(json!({
+        "schema": "af-board/1",
+        "projects": [{
+            "id": seeded.project_id,
+            "path": seeded.repo_dir.display().to_string(),
+            "cards": [
+                {"key": format!("card:{}", stored[0].slice_id), "origin": format!("card:{}", stored[0].slice_id), "card_state": "WORKING", "run": "af-run-pm-1", "provider": "claude"},
+                {"key": format!("card:{}", stored[1].slice_id), "origin": format!("card:{}", stored[1].slice_id), "card_state": "FAILED", "run": "af-run-pm-2", "provider": "codex"},
+            ],
+            "runs": [
+                {"run": "af-run-pm-1", "origin": format!("card:{}", stored[0].slice_id), "desired": "live", "card_state": "WORKING", "provider": "claude", "worktree": wt_a.display().to_string()},
+                {"run": "af-run-pm-2", "origin": format!("card:{}", stored[1].slice_id), "desired": "live", "card_state": "FAILED", "provider": "codex", "worktree": wt_b.display().to_string()},
+            ],
+            "requests": []
+        }],
+        "global": {}
+    }));
+
+    let (st, blocked_retry) = fx
+        .api(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}/retry",
+                seeded.project_id
+            ),
+            Some(json!({ "planSha": plan_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{blocked_retry}");
+    assert_eq!(blocked_retry["error"]["code"], "scope_rejected");
+    assert_eq!(fx.af_start_lines().len(), 2);
+}
+
+#[tokio::test]
+async fn c53_retry_guards_offline_auth_estop_rejected_and_agy_refusal_zero_side_effects() {
+    let fx = Fx::start("guards").await;
+    let seeded = fx.seed().await;
+
+    let agy_plan = fx
+        .run_plan_slices(
+            &seeded,
+            json!([
+                slice_spec(
+                    "a",
+                    "src/a.rs",
+                    "agy",
+                    "gemini-2.5-pro",
+                    "Unsupported worker"
+                ),
+                slice_spec(
+                    "b",
+                    "src/b.rs",
+                    "claude",
+                    "claude-sonnet-4-5",
+                    "Valid worker"
+                ),
+            ]),
+        )
+        .await;
+    assert_eq!(
+        err_code(&agy_plan).as_deref(),
+        Some("unsupported_af_coding_provider")
+    );
+    assert!(fx.af_start_lines().is_empty());
+
+    let rejected_plan = ok_plan_data(
+        &fx.run_plan_slices(
+            &seeded,
+            json!([
+                slice_spec("r1", "src/a.rs", "claude", "claude-sonnet-4-5", "Reject a"),
+                slice_spec("r2", "src/b.rs", "codex", "gpt-5-codex", "Reject b"),
+            ]),
+        )
+        .await,
+    );
+    let rej_id = rejected_plan["plan_id"].as_str().unwrap();
+    let rej_sha = rejected_plan["plan_sha"].as_str().unwrap();
+    let (st, _) = fx
+        .api(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{rej_id}/reject",
+                seeded.project_id
+            ),
+            Some(json!({ "planSha": rej_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, rej_retry) = fx
+        .api(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{rej_id}/retry",
+                seeded.project_id
+            ),
+            Some(json!({ "planSha": rej_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{rej_retry}");
+    assert_eq!(rej_retry["error"]["code"], "batch_rejected");
+    assert!(fx.af_start_lines().is_empty());
+
+    let multi = ok_plan_data(
+        &fx.run_plan_slices(
+            &seeded,
+            json!([
+                slice_spec("a", "src/a.rs", "claude", "claude-sonnet-4-5", "Guard a"),
+                slice_spec("b", "src/b.rs", "codex", "gpt-5-codex", "Guard b"),
+            ]),
+        )
+        .await,
+    );
+    let plan_id = multi["plan_id"].as_str().unwrap();
+    let plan_sha = multi["plan_sha"].as_str().unwrap();
+    fs::write(fx.sub("fail-start-2"), "").unwrap();
+    let (st, _) = fx
+        .api(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}/approve",
+                seeded.project_id
+            ),
+            Some(json!({ "planSha": plan_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(fx.af_start_lines().len(), 2);
+
+    let retry_path = format!(
+        "/api/projects/{}/swarm/batches/{plan_id}/retry",
+        seeded.project_id
+    );
+    let (st, pair) = fx
+        .api(
+            Method::POST,
+            "/api/network/mobile-pair",
+            Some(json!({"allowLoopback": true, "scope": "mobile:standard"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, device) = fx
+        .api(
+            Method::POST,
+            "/api/auth/pair/exchange",
+            Some(json!({
+                "code": pair["code"],
+                "env": pair["environmentId"],
+                "deviceId": "c53-mobile",
+                "deviceName": "C53 Mobile",
+                "platform": "ios"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, mobile_denied) = fx
+        .api_with_token(
+            Method::POST,
+            &retry_path,
+            Some(json!({ "planSha": plan_sha })),
+            device["sessionToken"].as_str().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, StatusCode::FORBIDDEN, "{mobile_denied}");
+    assert_eq!(mobile_denied["error"]["code"], "owner_required");
+
+    let (st, _) = fx
+        .api_with_token(
+            Method::POST,
+            &retry_path,
+            Some(json!({ "planSha": plan_sha })),
+            "revoked-invalid-token",
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, cross_proj) = fx
+        .api(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{plan_id}/retry",
+                seeded.other_project_id
+            ),
+            Some(json!({ "planSha": plan_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{cross_proj}");
+
+    fs::write(fx.sub("board-offline"), "1").unwrap();
+    let (st, offline) = fx
+        .api(
+            Method::POST,
+            &retry_path,
+            Some(json!({ "planSha": plan_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{offline}");
+    assert_eq!(offline["error"]["code"], "af_board_unavailable");
+    fs::remove_file(fx.sub("board-offline")).unwrap();
+
+    fx.db().set_estop(true).unwrap();
+    let (st, estop_on) = fx
+        .api(
+            Method::POST,
+            &retry_path,
+            Some(json!({ "planSha": plan_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{estop_on}");
+    assert_eq!(estop_on["error"]["code"], "estop_active");
+
+    fx.db().set_estop(false).unwrap();
+    let (st, epoch_changed) = fx
+        .api(
+            Method::POST,
+            &retry_path,
+            Some(json!({ "planSha": plan_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{epoch_changed}");
+    assert_eq!(epoch_changed["error"]["code"], "estop_epoch_changed");
+    assert_eq!(fx.af_start_lines().len(), 2);
+}
