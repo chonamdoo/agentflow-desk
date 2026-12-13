@@ -76,6 +76,7 @@ pub mod static_web;
 pub mod storage_maintenance_task;
 pub mod swarm_scope_core;
 pub mod tailscale_serve;
+#[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod tool_approvals;
 pub mod triangulation;

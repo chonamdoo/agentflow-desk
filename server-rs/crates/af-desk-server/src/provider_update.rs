@@ -364,6 +364,7 @@ impl ProviderUpdateManager {
         Self::default()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_timeout_override(&self, timeout: Option<Duration>) {
         *self
             .timeout_override

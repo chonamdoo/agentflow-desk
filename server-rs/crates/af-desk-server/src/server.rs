@@ -1402,6 +1402,7 @@ impl RunningServer {
             .configure_for_test(env, ttl);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_test_provider_update_timeout(&self, timeout: Option<Duration>) {
         self.state.provider_update.set_timeout_override(timeout);
     }
