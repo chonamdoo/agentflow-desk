@@ -86,6 +86,45 @@ describe("vision-editor-state", () => {
     expect(afterRestartedDelayedGet.serverDoc).toEqual(docB);
   });
 
+  it("keeps an undo to the original text through a pending save and conflict", () => {
+    const original = makeDoc("A", 1);
+    let state = createVisionEditorState("p-1");
+    state = reduceVisionEditorState(state, { type: "read_started", readGen: 1 });
+    state = reduceVisionEditorState(state, { type: "read_succeeded", readGen: 1, doc: original });
+    state = reduceVisionEditorState(state, { type: "draft_changed", text: "B" });
+    state = reduceVisionEditorState(state, { type: "save_started", saveGen: 2 });
+    state = reduceVisionEditorState(state, { type: "draft_changed", text: "A" });
+    state = reduceVisionEditorState(state, { type: "read_started", readGen: 3 });
+    state = reduceVisionEditorState(state, { type: "read_succeeded", readGen: 3, doc: original });
+    const conflict = reduceVisionEditorState(state, {
+      type: "save_conflict",
+      saveGen: 2,
+      commitGen: 4,
+      submittedText: "B",
+      expectedRev: original.rev,
+      latestDoc: makeDoc("C", 2),
+      message: "Save conflict",
+    });
+    expect(selectVisionEditorView(conflict)).toMatchObject({
+      savedText: "C",
+      draftText: "A",
+      dirty: true,
+      hasConflict: true,
+    });
+    const success = reduceVisionEditorState(state, {
+      type: "save_succeeded",
+      saveGen: 2,
+      commitGen: 4,
+      submittedText: "B",
+      doc: makeDoc("B", 2),
+    });
+    expect(selectVisionEditorView(success)).toMatchObject({
+      savedText: "B",
+      draftText: "A",
+      dirty: true,
+    });
+  });
+
   it("preserves user draft on 409 save_conflict and adopts winner rev for subsequent review", () => {
     const docA = makeDoc("# Vision A", 1);
     const docWinnerB = makeDoc("# Vision B (winner)", 2);

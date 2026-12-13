@@ -1,5 +1,5 @@
 import { type ParsedVision, parseVision, type VisionResponse } from "@codeden/contracts";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { AlertTriangle, Check, ChevronLeft, FileWarning, ShieldAlert, Target } from "lucide-react";
 import { type CSSProperties, useCallback, useEffect, useMemo, useReducer, useRef } from "react";
@@ -158,7 +158,6 @@ export function VisionPage({ projectId }: { projectId: string }) {
   const nextGenRef = useRef(0);
   const mountedRef = useRef(true);
   const activeProjectIdRef = useRef(projectId);
-  const unmountAbortRef = useRef<AbortController | null>(null);
   const stateRef = useRef(state);
   stateRef.current = state;
 
@@ -172,27 +171,38 @@ export function VisionPage({ projectId }: { projectId: string }) {
     [queryClient],
   );
 
-  const loadVision = useCallback(() => {
-    const targetProjectId = projectId;
-    const readGen = ++nextGenRef.current;
-    const sharedGen = advanceProjectVisionGeneration(targetProjectId);
-    dispatch({ type: "read_started", readGen });
-    const signal = unmountAbortRef.current?.signal;
-    void client.factory
-      .vision(targetProjectId, signal ? { signal } : undefined)
-      .then((doc) => {
-        if (!mountedRef.current) return;
-        dispatch({ type: "read_succeeded", readGen, doc });
-        if (activeProjectIdRef.current === targetProjectId && sharedGen > 0) {
-          syncQueryCache(targetProjectId, doc);
+  const { refetch } = useQuery({
+    queryKey: [...factoryKeys.vision(projectId), "editor"],
+    enabled: state.projectId === projectId,
+    retry: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    refetchOnMount: "always",
+    gcTime: 0,
+    networkMode: "always",
+    queryFn: async ({ signal }) => {
+      const readGen = ++nextGenRef.current;
+      advanceProjectVisionGeneration(projectId);
+      dispatch({ type: "read_started", readGen });
+      try {
+        const doc = await client.factory.vision(projectId, { signal });
+        if (!signal.aborted && mountedRef.current && activeProjectIdRef.current === projectId) {
+          dispatch({ type: "read_succeeded", readGen, doc });
+          syncQueryCache(projectId, doc);
         }
-      })
-      .catch((err: unknown) => {
-        if (!mountedRef.current || signal?.aborted) return;
-        const message = err instanceof Error ? err.message : "Could not load the project vision.";
-        dispatch({ type: "read_failed", readGen, message });
-      });
-  }, [client, projectId, syncQueryCache]);
+        return readGen;
+      } catch (err: unknown) {
+        if (!signal.aborted && mountedRef.current && activeProjectIdRef.current === projectId) {
+          const message = err instanceof Error ? err.message : "Could not load the project vision.";
+          dispatch({ type: "read_failed", readGen, message });
+        }
+        throw err;
+      }
+    },
+  });
+  const loadVision = useCallback(() => {
+    void refetch();
+  }, [refetch]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -201,18 +211,10 @@ export function VisionPage({ projectId }: { projectId: string }) {
       const switchGen = ++nextGenRef.current;
       dispatch({ type: "project_switched", projectId, switchGen });
     }
-    const controller = new AbortController();
-    unmountAbortRef.current = controller;
-    loadVision();
-    const handleOnline = () => {
-      loadVision();
-    };
-    window.addEventListener("online", handleOnline);
+    window.addEventListener("online", loadVision);
     return () => {
       mountedRef.current = false;
-      window.removeEventListener("online", handleOnline);
-      controller.abort();
-      unmountAbortRef.current = null;
+      window.removeEventListener("online", loadVision);
     };
   }, [loadVision, projectId]);
 

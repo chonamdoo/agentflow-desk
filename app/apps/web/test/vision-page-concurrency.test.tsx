@@ -119,6 +119,31 @@ describe("VisionPage conditional save and request generation separation", () => 
     expect(screen.queryByTestId("vision-conflict-banner")).toBeNull();
   });
 
+  it("refreshes the editor on socket invalidation without discarding edits", async () => {
+    const client = createMockClient();
+    const get = vi
+      .spyOn(client.factory, "vision")
+      .mockResolvedValueOnce(doc("A", 1))
+      .mockResolvedValueOnce(doc("B", 2))
+      .mockResolvedValue(doc("C", 3));
+    const { queryClient } = renderWithClient(<VisionPage projectId="p-storefront" />, client, {
+      withRouter: true,
+    });
+    const editor = (await screen.findByTestId("mock-vision-textarea")) as HTMLTextAreaElement;
+    expect(editor.value).toBe("A");
+    await act(async () => {
+      await queryClient.invalidateQueries({ predicate: (q) => q.queryKey[0] !== "snapshot" });
+    });
+    await waitFor(() => expect(editor.value).toBe("B"));
+    fireEvent.change(editor, { target: { value: "my draft" } });
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["factory", "vision", "p-storefront"] });
+    });
+    expect(await screen.findByTestId("vision-conflict-banner")).toBeTruthy();
+    expect(editor.value).toBe("my draft");
+    expect(get).toHaveBeenCalledTimes(3);
+  });
+
   it("preserves loser draft on 409 vision_conflict and lets the user re-save against the winner rev", async () => {
     const client = createMockClient();
     const docA = doc("# Vision A", 1);

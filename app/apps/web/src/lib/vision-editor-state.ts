@@ -186,7 +186,7 @@ export function reduceVisionEditorState(
         };
       }
 
-      if (state.draft.text === nextSavedText) {
+      if (state.draft.text === nextSavedText && state.activeSaveGen === null) {
         return {
           ...state,
           serverDoc: action.doc,
@@ -240,7 +240,7 @@ export function reduceVisionEditorState(
     case "draft_changed": {
       if (state.serverDoc === null) return state;
       const savedText = normalizeVisionLineEndings(state.serverDoc.vision);
-      if (action.text === savedText) {
+      if (action.text === savedText && state.activeSaveGen === null) {
         return {
           ...state,
           draft: null,
