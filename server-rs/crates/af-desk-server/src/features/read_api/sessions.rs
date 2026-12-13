@@ -290,6 +290,16 @@ async fn handle_nested_thread_or_item(
 
     if let Some(after_items) = tail.strip_prefix("items/")
         && let Some((item_id, suffix)) = after_items.split_once('/')
+        && suffix == "source"
+        && !item_id.is_empty()
+    {
+        return Some(
+            crate::conversation_recall::handle_get_item_source(session_id, item_id, ctx).await,
+        );
+    }
+
+    if let Some(after_items) = tail.strip_prefix("items/")
+        && let Some((item_id, suffix)) = after_items.split_once('/')
         && suffix == "output"
         && !item_id.is_empty()
     {

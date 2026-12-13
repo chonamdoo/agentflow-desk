@@ -87,6 +87,7 @@ pub(crate) enum SessionTurnDispatchError {
     Db(DbError),
     Attachment(AttachmentError),
     CapabilityUnavailable,
+    Recall(crate::conversation_recall::RecallError),
 }
 
 impl From<DbError> for SessionTurnDispatchError {
@@ -118,6 +119,9 @@ fn session_turn_error_response(
                 ctx.csp_host,
                 ctx.skip_csp,
             )
+        }
+        SessionTurnDispatchError::Recall(recall_err) => {
+            recall_err.into_response(ctx.csp_host, ctx.skip_csp)
         }
     }
 }
@@ -392,6 +396,9 @@ pub(crate) fn dispatch_error_pair(err: SessionTurnDispatchError) -> (String, Str
             crate::providers::CAPABILITY_UNAVAILABLE_CODE.to_string(),
             crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
         ),
+        SessionTurnDispatchError::Recall(recall_err) => {
+            (recall_err.code.to_string(), recall_err.message)
+        }
     }
 }
 
@@ -418,6 +425,8 @@ async fn dispatch_session_turn_action_locked(
     let act = action.clone();
     let sid_c = sid.clone();
     let data_dir_for_db = env.data_dir.to_path_buf();
+    let actor_for_db = env.actor.to_string();
+    let mut body = body;
     let granted = grant.cloned();
     let metrics_enabled = crate::decision_metrics::is_enabled();
     let host_mode = env.state.current_host_mode();
@@ -498,6 +507,18 @@ async fn dispatch_session_turn_action_locked(
                 )?,
             }
         };
+        if !is_control
+            && let Err(recall_err) =
+                crate::conversation_recall::validate_and_prepare_session_message_quotes_on_db(
+                    db,
+                    &data_dir_for_db,
+                    &actor_for_db,
+                    &sid_c,
+                    &mut body,
+                )
+        {
+            return Ok(Err(recall_err));
+        }
         let models = (selection.as_ref(), &effort_patch);
         let val = if !is_control && (pending.has_uploads() || extract_prompt_text(&body).is_some())
         {
@@ -579,15 +600,16 @@ async fn dispatch_session_turn_action_locked(
                 user_turn_id: grant.user_turn_id(&turn_id).to_string(),
                 grant,
             });
-            Ok((
+            Ok(Ok((
                 val,
                 Some((session, thread_id, turn_id, prompt, attachments, turn_wake)),
-            ))
+            )))
         } else {
-            Ok((val, None))
+            Ok(Ok((val, None)))
         }
     })
-    .await?;
+    .await?
+    .map_err(SessionTurnDispatchError::Recall)?;
 
     if val.get("duplicate").and_then(Value::as_bool) != Some(true) {
         if interrupts_queued {

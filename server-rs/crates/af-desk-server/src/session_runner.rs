@@ -7107,6 +7107,30 @@ pub fn spawn_session_turn_with_provenance(
                 anchor_seen_turn_ids.extend(unseen.delta_turn_ids);
             }
         }
+        match crate::conversation_recall::build_turn_one_shot_quote_block(
+            &db, &data_dir, &session, &turn_id,
+        )
+        .await
+        {
+            Ok(Some(quote_block)) => {
+                effective_prompt = crate::conversation_recall::prepend_one_shot_quote_block(
+                    &effective_prompt,
+                    &quote_block,
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let session_lock = state.session_lock(&session.id);
+                let _session_guard = session_lock.lock().await;
+                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                    return;
+                }
+                fail_turn_and_notify(&db, &realtime, &turn, err.code, &err.message, None, None)
+                    .await;
+                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                return;
+            }
+        }
 
         let runtime_account_env = AccountRuntimeEnv {
             env: account_env,

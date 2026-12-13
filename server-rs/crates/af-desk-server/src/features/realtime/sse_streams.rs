@@ -407,6 +407,7 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
             let dummy_host = HostRuntimeState::new(HostMode::Normal);
             let b1 = Batch1Context {
                 grant: af_policy::ElevationGrant::Absent,
+                actor: "anonymous",
                 db: ctx.db,
                 af_attach: None,
                 data_dir: std::path::Path::new("."),

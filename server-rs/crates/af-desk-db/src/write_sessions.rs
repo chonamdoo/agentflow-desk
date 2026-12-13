@@ -1142,13 +1142,21 @@ fn extract_client_message_id(body: &Value) -> Result<Option<String>, DbError> {
     }
 }
 
+struct ExistingClientMessageTurn {
+    item_id: String,
+    thread_id: String,
+    turn_id: String,
+    status: String,
+    data_raw: String,
+}
+
 fn find_turn_by_client_message_id_on_conn(
     tx: &Connection,
     session_id: &str,
     client_message_id: &str,
-) -> Result<Option<(String, String, String, String)>, DbError> {
+) -> Result<Option<ExistingClientMessageTurn>, DbError> {
     tx.query_row(
-        "SELECT i.id, i.thread_id, i.turn_id, COALESCE(t.status, 'completed') \
+        "SELECT i.id, i.thread_id, i.turn_id, COALESCE(t.status, 'completed'), i.data \
          FROM items i \
          LEFT JOIN turns t ON t.session_id = i.session_id AND t.id = i.turn_id \
          WHERE i.session_id = ?1 \
@@ -1157,7 +1165,15 @@ fn find_turn_by_client_message_id_on_conn(
          ORDER BY i.position ASC, i.rowid ASC \
          LIMIT 1",
         params![session_id, client_message_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        |r| {
+            Ok(ExistingClientMessageTurn {
+                item_id: r.get(0)?,
+                thread_id: r.get(1)?,
+                turn_id: r.get(2)?,
+                status: r.get(3)?,
+                data_raw: r.get(4)?,
+            })
+        },
     )
     .optional()
     .map_err(DbError::from)
@@ -2367,9 +2383,15 @@ impl DeskDb {
                 }
                 let client_message_id = extract_client_message_id(&payload)?;
                 if let Some(cmid) = client_message_id.as_deref()
-                    && let Some((existing_item_id, existing_thread_id, existing_turn_id, existing_status)) =
+                    && let Some(existing) =
                         find_turn_by_client_message_id_on_conn(tx, &sid, cmid)?
                 {
+                    let existing_applied_quotes =
+                        crate::conversation_recall::check_client_message_idempotency(
+                            &existing.data_raw,
+                            &text,
+                            &payload,
+                        )?;
                     let last_seq: i64 = tx.query_row(
                         "SELECT MAX(seq) FROM (
                              SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE session_id = ?1
@@ -2379,17 +2401,21 @@ impl DeskDb {
                         [&sid],
                         |r| r.get(0),
                     )?;
-                    return Ok(json!({
+                    let mut dup_resp = json!({
                         "ok": true,
                         "duplicate": true,
                         "seq": last_seq,
                         "sessionId": sid,
-                        "threadId": existing_thread_id,
-                        "turnId": existing_turn_id,
-                        "itemId": existing_item_id,
+                        "threadId": existing.thread_id,
+                        "turnId": existing.turn_id,
+                        "itemId": existing.item_id,
                         "clientMessageId": cmid,
-                        "status": existing_status
-                    }));
+                        "status": existing.status
+                    });
+                    if let Some(applied) = existing_applied_quotes {
+                        dup_resp["appliedQuotes"] = applied;
+                    }
+                    return Ok(dup_resp);
                 }
 
                 let (should_queue, interrupt_queued) = match act.as_str() {
@@ -2482,6 +2508,16 @@ impl DeskDb {
                 }
                 if let Some(cmid) = client_message_id.as_deref() {
                     item_json["clientMessageId"] = Value::String(cmid.to_string());
+                }
+                if let Some(quote_refs) = payload.get("quoteRefs").and_then(Value::as_array)
+                    && !quote_refs.is_empty()
+                {
+                    item_json["quoteRefs"] = Value::Array(quote_refs.clone());
+                }
+                if let Some(applied_quotes) = payload.get("appliedQuotes").and_then(Value::as_array)
+                    && !applied_quotes.is_empty()
+                {
+                    item_json["appliedQuotes"] = Value::Array(applied_quotes.clone());
                 }
                 if let Some(selected) = selection {
                     item_json["subscriptionModel"] = serde_json::to_value(selected)?;
@@ -2579,6 +2615,11 @@ impl DeskDb {
                 });
                 if let Some(cmid) = client_message_id {
                     response["clientMessageId"] = Value::String(cmid);
+                }
+                if let Some(applied_quotes) = payload.get("appliedQuotes").and_then(Value::as_array)
+                    && !applied_quotes.is_empty()
+                {
+                    response["appliedQuotes"] = Value::Array(applied_quotes.clone());
                 }
                 if let Some(publish) = publish {
                     publish()?;
