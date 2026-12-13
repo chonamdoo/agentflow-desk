@@ -1012,7 +1012,10 @@ async fn usage_limits_and_report_satisfy_web_ios_android_and_gpui_contracts() {
     assert!(report["automations"]["automationCostUsd"].is_number());
     assert!(report["automations"]["factoryCostUsd"].is_number());
     assert!(report["automations"]["byAutomation"].is_array());
-    assert!(report["averages"]["perSessionUsd"].is_number());
+    assert_eq!(
+        report["averages"].get("perSessionUsd"),
+        Some(&serde_json::Value::Null)
+    );
     assert!(report["averages"]["mergedPrs"].is_i64());
     assert_eq!(report["billing"]["claude"], "subscription");
     assert_eq!(report["billing"]["codex"], "api");

@@ -699,10 +699,8 @@ async fn run_agy_probe_command(
 
 pub(crate) fn apply_agy_usage_object(meta: &Value, snapshot: &mut CliUsageSnapshot) {
     let prompt_tokens = json_i64(meta, &["promptTokenCount", "prompt_token_count"]);
-    let raw_input = prompt_tokens
-        .or_else(|| json_i64(meta, &["input_tokens", "inputTokens"]))
-        .unwrap_or(0);
-    let cached = json_i64(
+    let raw_input_opt = prompt_tokens.or_else(|| json_i64(meta, &["input_tokens", "inputTokens"]));
+    let cached_opt = json_i64(
         meta,
         &[
             "cachedContentTokenCount",
@@ -713,9 +711,8 @@ pub(crate) fn apply_agy_usage_object(meta: &Value, snapshot: &mut CliUsageSnapsh
             "cached_input_tokens",
             "cacheReadTokens",
         ],
-    )
-    .unwrap_or(0);
-    let output = json_i64(
+    );
+    let output_opt = json_i64(
         meta,
         &[
             "candidatesTokenCount",
@@ -723,9 +720,8 @@ pub(crate) fn apply_agy_usage_object(meta: &Value, snapshot: &mut CliUsageSnapsh
             "output_tokens",
             "outputTokens",
         ],
-    )
-    .unwrap_or(0);
-    let thoughts = json_i64(
+    );
+    let thoughts_opt = json_i64(
         meta,
         &[
             "thoughtsTokenCount",
@@ -735,17 +731,28 @@ pub(crate) fn apply_agy_usage_object(meta: &Value, snapshot: &mut CliUsageSnapsh
             "thinkingTokens",
             "reasoningTokens",
         ],
-    )
-    .unwrap_or(0);
-    let cache_write = json_i64(
+    );
+    let cache_write_opt = json_i64(
         meta,
         &[
             "cache_creation_input_tokens",
             "cache_write_tokens",
             "cacheWriteTokens",
         ],
-    )
-    .unwrap_or(0);
+    );
+    if raw_input_opt.is_some()
+        || cached_opt.is_some()
+        || output_opt.is_some()
+        || thoughts_opt.is_some()
+        || cache_write_opt.is_some()
+    {
+        snapshot.usage_observed = true;
+    }
+    let raw_input = raw_input_opt.unwrap_or(0);
+    let cached = cached_opt.unwrap_or(0);
+    let output = output_opt.unwrap_or(0);
+    let thoughts = thoughts_opt.unwrap_or(0);
+    let cache_write = cache_write_opt.unwrap_or(0);
     snapshot.input_tokens = if prompt_tokens.is_some() {
         raw_input.saturating_sub(cached)
     } else {
@@ -788,12 +795,13 @@ pub(crate) fn ingest_agy_json_value(val: &Value, snapshot: &mut CliUsageSnapshot
     if let Some(m) = meta {
         let mut candidate = CliUsageSnapshot::default();
         apply_agy_usage_object(m, &mut candidate);
-        if candidate.has_tokens() {
+        if candidate.has_tokens() || (candidate.usage_observed && !snapshot.has_tokens()) {
             snapshot.input_tokens = candidate.input_tokens;
             snapshot.output_tokens = candidate.output_tokens;
             snapshot.cache_read_tokens = candidate.cache_read_tokens;
             snapshot.cache_write_tokens = candidate.cache_write_tokens;
             snapshot.reasoning_tokens = candidate.reasoning_tokens;
+            snapshot.usage_observed |= candidate.usage_observed;
             return;
         }
     }
@@ -802,17 +810,25 @@ pub(crate) fn ingest_agy_json_value(val: &Value, snapshot: &mut CliUsageSnapshot
         let mut outp = 0i64;
         let mut cached = 0i64;
         let mut thoughts = 0i64;
+        let mut any_tokens_field = false;
         for (model_name, entry) in models {
             if snapshot.model.is_none() && !model_name.trim().is_empty() {
                 snapshot.model = Some(model_name.trim().to_string());
             }
             if let Some(tokens) = entry.get("tokens") {
-                let p = json_i64(tokens, &["prompt", "input"]).unwrap_or(0);
-                let c = json_i64(tokens, &["cached"]).unwrap_or(0);
+                let p_opt = json_i64(tokens, &["prompt", "input"]);
+                let c_opt = json_i64(tokens, &["cached"]);
+                let o_opt = json_i64(tokens, &["candidates", "output"]);
+                let t_opt = json_i64(tokens, &["thoughts", "reasoning"]);
+                if p_opt.is_some() || c_opt.is_some() || o_opt.is_some() || t_opt.is_some() {
+                    any_tokens_field = true;
+                }
+                let p = p_opt.unwrap_or(0);
+                let c = c_opt.unwrap_or(0);
                 inp += p.saturating_sub(c);
                 cached += c;
-                outp += json_i64(tokens, &["candidates", "output"]).unwrap_or(0);
-                thoughts += json_i64(tokens, &["thoughts", "reasoning"]).unwrap_or(0);
+                outp += o_opt.unwrap_or(0);
+                thoughts += t_opt.unwrap_or(0);
             }
         }
         if inp + outp + cached + thoughts > 0 {
@@ -820,6 +836,9 @@ pub(crate) fn ingest_agy_json_value(val: &Value, snapshot: &mut CliUsageSnapshot
             snapshot.output_tokens = outp;
             snapshot.cache_read_tokens = cached;
             snapshot.reasoning_tokens = thoughts;
+            snapshot.usage_observed = true;
+        } else if any_tokens_field {
+            snapshot.usage_observed = true;
         }
     }
 }
