@@ -6,7 +6,7 @@ import type {
   McpServerTestResult,
 } from "@codeden/contracts";
 import { AlertTriangle, CheckCircle2, Lock, PlugZap, ShieldCheck, X } from "lucide-react";
-import { useId, useMemo, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -44,6 +44,21 @@ function buildDefaultConfigValues(entry: McpCatalogEntry | null): Record<string,
   return defaults;
 }
 
+function isIntentConflictError(err: unknown): boolean {
+  if (typeof err === "object" && err !== null && "status" in err) {
+    if ((err as { status?: unknown }).status === 409) {
+      return true;
+    }
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    /\b409\b/.test(msg) ||
+    msg.includes("intent_mismatch_or_expired") ||
+    msg.includes("Install intent not found or expired") ||
+    msg.includes("Install intent hash mismatch")
+  );
+}
+
 export function McpInstallDrawer({
   entry,
   existingInstall = null,
@@ -72,13 +87,16 @@ export function McpInstallDrawer({
   const [syncNativeFiles, setSyncNativeFiles] = useState(true);
   const [preview, setPreview] = useState<McpMarketplacePreviewResponse | null>(null);
   const [testResult, setTestResult] = useState<McpServerTestResult | null>(null);
+  const [previewTestErrored, setPreviewTestErrored] = useState(false);
   const [confirmedByOwner, setConfirmedByOwner] = useState(false);
   const [busyPreview, setBusyPreview] = useState(false);
   const [busyTest, setBusyTest] = useState(false);
   const [busyInstall, setBusyInstall] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const sessionGenRef = useRef(0);
 
   if (syncedSessionKey !== drawerSessionKey) {
+    sessionGenRef.current += 1;
     setSyncedSessionKey(drawerSessionKey);
     setConfigValues(buildDefaultConfigValues(entry));
     setSecrets({});
@@ -87,7 +105,11 @@ export function McpInstallDrawer({
     setSyncNativeFiles(true);
     setPreview(null);
     setTestResult(null);
+    setPreviewTestErrored(false);
     setConfirmedByOwner(false);
+    setBusyPreview(false);
+    setBusyTest(false);
+    setBusyInstall(false);
     setStep("configure");
     setError(null);
   }
@@ -119,9 +141,14 @@ export function McpInstallDrawer({
   const existingEval = existingInstall ? evaluateMcpInstallState(existingInstall) : null;
 
   const invalidateApprovalState = () => {
+    sessionGenRef.current += 1;
     setPreview(null);
     setTestResult(null);
+    setPreviewTestErrored(false);
     setConfirmedByOwner(false);
+    setBusyPreview(false);
+    setBusyTest(false);
+    setBusyInstall(false);
   };
 
   const trimmedConfig = Object.fromEntries(
@@ -136,11 +163,12 @@ export function McpInstallDrawer({
   );
 
   async function handlePreview() {
-    if (!entry) return;
+    if (!entry || busyPreview) return;
     if (missingRequired) {
       setError(missingRequired);
       return;
     }
+    const gen = sessionGenRef.current;
     setBusyPreview(true);
     setError(null);
     try {
@@ -151,24 +179,32 @@ export function McpInstallDrawer({
         targetProviders,
         targetBotIds,
       });
+      if (gen !== sessionGenRef.current) return;
       setPreview(res);
       setTestResult(null);
+      setPreviewTestErrored(false);
       setConfirmedByOwner(false);
       setStep("confirm");
     } catch (e) {
+      if (gen !== sessionGenRef.current) return;
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusyPreview(false);
+      if (gen === sessionGenRef.current) {
+        setBusyPreview(false);
+      }
     }
   }
 
   async function handlePreviewTest() {
-    if (!entry) return;
+    if (!entry || busyTest) return;
     if (!confirmedByOwner) {
       setError("연결 테스트를 실행하기 전에 소유자 확인에 체크해 주세요.");
       return;
     }
+    const gen = sessionGenRef.current;
     setBusyTest(true);
+    setTestResult(null);
+    setPreviewTestErrored(false);
     setError(null);
     try {
       const res = await client.mcpMarketplace.previewTest({
@@ -177,16 +213,26 @@ export function McpInstallDrawer({
         secrets: trimmedSecrets,
         confirmedByOwner: true,
       });
+      if (gen !== sessionGenRef.current) return;
       setTestResult(res);
+      setPreviewTestErrored(!res.ok);
     } catch (e) {
+      if (gen !== sessionGenRef.current) return;
+      setTestResult(null);
+      setPreviewTestErrored(true);
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusyTest(false);
+      if (gen === sessionGenRef.current) {
+        setBusyTest(false);
+      }
     }
   }
 
   async function handleConfirmInstall() {
-    if (testResult?.ok === false) {
+    if (busyTest || busyInstall) {
+      return;
+    }
+    if (testResult?.ok === false || previewTestErrored) {
       setError(
         "연결 테스트에 실패하여 설치를 확정할 수 없습니다. 설정을 수정하거나 다시 테스트해 주세요.",
       );
@@ -196,6 +242,7 @@ export function McpInstallDrawer({
       setError("실행 미리보기를 확인하고 소유자 승인에 체크해 주세요.");
       return;
     }
+    const gen = sessionGenRef.current;
     setBusyInstall(true);
     setError(null);
     try {
@@ -209,16 +256,22 @@ export function McpInstallDrawer({
         targetBotIds,
         configValues: trimmedConfig,
       });
+      if (gen !== sessionGenRef.current) return;
       setSecrets({});
-      setPreview(null);
-      setTestResult(null);
-      setConfirmedByOwner(false);
+      invalidateApprovalState();
       onInstalled(res.install);
       onClose();
     } catch (e) {
+      if (gen !== sessionGenRef.current) return;
+      if (isIntentConflictError(e)) {
+        invalidateApprovalState();
+        setStep("configure");
+      }
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusyInstall(false);
+      if (gen === sessionGenRef.current) {
+        setBusyInstall(false);
+      }
     }
   }
 
@@ -230,9 +283,14 @@ export function McpInstallDrawer({
         ].join(" ")
       : (preview?.resolvedSpecWithoutSecrets.url ?? "");
 
-  const previewTestFailed = testResult?.ok === false;
+  const previewTestFailed = testResult?.ok === false || previewTestErrored;
   const canConfirmInstall = Boolean(
-    preview && confirmedByOwner && !missingRequired && !busyInstall && !previewTestFailed,
+    preview &&
+      confirmedByOwner &&
+      !missingRequired &&
+      !busyInstall &&
+      !busyTest &&
+      !previewTestFailed,
   );
 
   return (
@@ -400,13 +458,14 @@ export function McpInstallDrawer({
                             ? "chip border-fg/30 bg-s3 font-semibold text-fg"
                             : "chip bg-s2 text-fg3"
                         }
-                        onClick={() =>
+                        onClick={() => {
+                          invalidateApprovalState();
                           setTargetBotIds((prev) =>
                             prev.includes(bot.botId)
                               ? prev.filter((id) => id !== bot.botId)
                               : [...prev, bot.botId],
-                          )
-                        }
+                          );
+                        }}
                       >
                         이 봇에 연결 · {bot.name}
                       </button>
@@ -419,8 +478,12 @@ export function McpInstallDrawer({
             <label className="flex cursor-pointer items-center gap-2 text-xs text-fg2">
               <input
                 type="checkbox"
+                data-testid="mcp-sync-native-checkbox"
                 checked={syncNativeFiles}
-                onChange={(e) => setSyncNativeFiles(e.target.checked)}
+                onChange={(e) => {
+                  invalidateApprovalState();
+                  setSyncNativeFiles(e.target.checked);
+                }}
               />
               <span>네이티브 설정 파일 동기화 (Claude / Codex / AGY)</span>
             </label>

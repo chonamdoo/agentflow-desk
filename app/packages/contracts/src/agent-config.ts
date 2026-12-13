@@ -252,15 +252,6 @@ export type McpServerEntry = z.infer<typeof McpServerEntry>;
 export const McpServerListResponse = z.object({ servers: z.array(McpServerEntry) });
 export type McpServerListResponse = z.infer<typeof McpServerListResponse>;
 
-export const McpStoredConfigDocument = z.object({
-  servers: z.record(z.string(), McpServerSpec),
-  entries: z.array(McpServerEntry).optional(),
-});
-export type McpStoredConfigDocument = z.infer<typeof McpStoredConfigDocument>;
-
-export const McpServerListWireResponse = z.union([McpServerListResponse, McpStoredConfigDocument]);
-export type McpServerListWireResponse = z.infer<typeof McpServerListWireResponse>;
-
 /**
  * Target of an MCP edit. Claude: `user` (~/.claude.json), `local` (~/.claude.json, this
  * project) and `project` (`.mcp.json`). Codex: `user` (~/.codex/config.toml).
@@ -292,11 +283,5 @@ export const McpServerWriteResponse = z.object({
   servers: z.array(McpServerEntry),
 });
 export type McpServerWriteResponse = z.infer<typeof McpServerWriteResponse>;
-
-export const McpServerDeleteWireResponse = z.union([
-  McpServerWriteResponse,
-  z.object({ ok: z.literal(true) }),
-]);
-export type McpServerDeleteWireResponse = z.infer<typeof McpServerDeleteWireResponse>;
 
 // The "what's loaded" view of a session is in `agent-config-loaded.ts`.

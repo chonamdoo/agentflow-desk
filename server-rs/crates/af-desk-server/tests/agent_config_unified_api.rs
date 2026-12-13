@@ -1584,3 +1584,184 @@ async fn agent_config_put_and_delete_create_backups_before_mutating_existing_fil
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn agent_config_mcp_isolates_same_name_providers_project_scopes_and_concurrent_writes() {
+    let root = unique_temp_dir("mcp-scoped-atomic");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st_empty, empty_body) = http_req(port, Method::GET, "/api/agent-config/mcp", None).await;
+    assert_eq!(st_empty, StatusCode::OK);
+    assert_eq!(empty_body["servers"], json!([]));
+
+    let (st_claude, _) = http_req(
+        port,
+        Method::PUT,
+        "/api/agent-config/mcp",
+        Some(json!({
+            "provider": "claude",
+            "scope": "user",
+            "name": "shared-docs",
+            "spec": { "type": "stdio", "command": "node", "args": ["claude-docs.js"] }
+        })),
+    )
+    .await;
+    assert_eq!(st_claude, StatusCode::OK);
+
+    let (st_agy, _) = http_req(
+        port,
+        Method::PUT,
+        "/api/agent-config/mcp",
+        Some(json!({
+            "provider": "agy",
+            "scope": "user",
+            "name": "shared-docs",
+            "spec": { "type": "http", "url": "https://mcp.example.com/agy-docs" }
+        })),
+    )
+    .await;
+    assert_eq!(st_agy, StatusCode::OK);
+
+    let (st_proj, _) = http_req(
+        port,
+        Method::PUT,
+        "/api/agent-config/mcp",
+        Some(json!({
+            "provider": "claude",
+            "scope": "project",
+            "projectId": "proj-alpha",
+            "name": "proj-only",
+            "spec": { "type": "stdio", "command": "node", "args": ["alpha.js"] }
+        })),
+    )
+    .await;
+    assert_eq!(st_proj, StatusCode::OK);
+
+    let (st_test_claude, test_claude) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/mcp/test",
+        Some(json!({
+            "provider": "claude",
+            "scope": "user",
+            "name": "shared-docs"
+        })),
+    )
+    .await;
+    assert_eq!(st_test_claude, StatusCode::OK);
+    assert_eq!(test_claude["transport"], "stdio");
+
+    let (st_test_agy, test_agy) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/mcp/test",
+        Some(json!({
+            "provider": "agy",
+            "scope": "user",
+            "name": "shared-docs"
+        })),
+    )
+    .await;
+    assert_eq!(st_test_agy, StatusCode::OK);
+    assert_eq!(test_agy["transport"], "http");
+
+    let (st_test_wrong_proj, _) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/mcp/test",
+        Some(json!({
+            "provider": "claude",
+            "scope": "project",
+            "projectId": "proj-beta",
+            "name": "proj-only"
+        })),
+    )
+    .await;
+    assert_eq!(st_test_wrong_proj, StatusCode::NOT_FOUND);
+
+    let (st_list_beta, list_beta) = http_req(
+        port,
+        Method::GET,
+        "/api/agent-config/mcp?projectId=proj-beta",
+        None,
+    )
+    .await;
+    assert_eq!(st_list_beta, StatusCode::OK);
+    let beta_names: Vec<String> = list_beta["servers"]
+        .as_array()
+        .expect("servers array")
+        .iter()
+        .map(|s| {
+            format!(
+                "{}:{}",
+                s["provider"].as_str().unwrap(),
+                s["name"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(beta_names, vec!["claude:shared-docs", "agy:shared-docs"]);
+
+    let (r1, r2) = tokio::join!(
+        http_req(
+            port,
+            Method::DELETE,
+            "/api/agent-config/mcp?provider=claude&scope=project&projectId=proj-alpha&name=proj-only",
+            None,
+        ),
+        http_req(
+            port,
+            Method::PUT,
+            "/api/agent-config/mcp",
+            Some(json!({
+                "provider": "codex",
+                "scope": "user",
+                "name": "concurrent-codex",
+                "spec": { "type": "stdio", "command": "node", "args": ["codex.js"] }
+            })),
+        ),
+    );
+    assert_eq!(r1.0, StatusCode::OK);
+    assert_eq!(r2.0, StatusCode::OK);
+
+    let (st_after, after_body) = http_req(
+        port,
+        Method::GET,
+        "/api/agent-config/mcp?projectId=proj-alpha",
+        None,
+    )
+    .await;
+    assert_eq!(st_after, StatusCode::OK);
+    let after_keys: Vec<String> = after_body["servers"]
+        .as_array()
+        .expect("servers array")
+        .iter()
+        .map(|s| {
+            format!(
+                "{}:{}",
+                s["provider"].as_str().unwrap(),
+                s["name"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert!(after_keys.contains(&"claude:shared-docs".to_string()));
+    assert!(after_keys.contains(&"agy:shared-docs".to_string()));
+    assert!(after_keys.contains(&"codex:concurrent-codex".to_string()));
+    assert!(!after_keys.contains(&"claude:proj-only".to_string()));
+
+    let stored_raw: Value = serde_json::from_str(
+        &fs::read_to_string(data_dir.join("agent-config-mcp.json")).expect("read stored json"),
+    )
+    .expect("parse stored json");
+    assert_eq!(stored_raw["servers"], json!({}));
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

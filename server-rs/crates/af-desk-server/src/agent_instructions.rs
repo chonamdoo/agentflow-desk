@@ -3565,23 +3565,62 @@ fn discover_loaded_mcp_entries(
     let stored_mcp = data_dir.join("agent-config-mcp.json");
     if let Some(raw) = read_regular_utf8_guarded(&stored_mcp, Some(data_dir))
         && let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&raw)
-        && let Some(Value::Object(servers)) = root.get("servers")
     {
-        let fallback_provider =
-            if SupportedProvider::from_id(norm_provider) == Ok(SupportedProvider::Codex) {
-                SupportedProvider::Codex.id()
-            } else {
-                SupportedProvider::Claude.id()
+        let file_str = stored_mcp.display().to_string();
+        if let Some(Value::Array(entries)) = root.get("entries") {
+            for item in entries {
+                let Some(provider) = item.get("provider").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(scope) = item.get("scope").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(name) = item.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(raw_spec) = item.get("spec") else {
+                    continue;
+                };
+                let Some(spec) = normalize_mcp_entry_spec(raw_spec) else {
+                    continue;
+                };
+                let entry_pid = item
+                    .get("projectId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if scope != "user" && (clean_pid.is_none() || entry_pid != clean_pid) {
+                    continue;
+                }
+                let key = (provider.to_string(), scope.to_string(), name.to_string());
+                if !seen.insert(key) {
+                    continue;
+                }
+                out.push(json!({
+                    "provider": provider,
+                    "scope": scope,
+                    "name": name,
+                    "spec": spec,
+                    "file": item.get("file").and_then(Value::as_str).unwrap_or(&file_str),
+                    "projectId": if scope == "user" { Value::Null } else { json!(entry_pid) },
+                }));
+            }
+        }
+        if let Some(Value::Object(servers)) = root.get("servers") {
+            let fallback_provider = match SupportedProvider::from_id(norm_provider) {
+                Ok(p) => p.id(),
+                Err(_) => SupportedProvider::Claude.id(),
             };
-        push_mcp_map_entries(
-            servers,
-            fallback_provider,
-            "user",
-            &stored_mcp.display().to_string(),
-            None,
-            &mut seen,
-            &mut out,
-        );
+            push_mcp_map_entries(
+                servers,
+                fallback_provider,
+                "user",
+                &file_str,
+                None,
+                &mut seen,
+                &mut out,
+            );
+        }
     }
 
     out.retain(|entry| {

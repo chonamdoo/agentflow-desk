@@ -176,84 +176,82 @@ describe("C29 MCP wire contract parity", () => {
     }
   });
 
-  it("isolates provider and user/project scopes on real Rust agent-config/mcp object storage", async () => {
-    let storedDoc: Record<string, unknown> = { servers: {} };
-    let deleteCount = 0;
+  it("sends atomic scoped GET/PUT/DELETE requests to /agent-config/mcp without client-side flattening", async () => {
+    const calls: { method: string; path: string; body?: unknown }[] = [];
+    const serverEntries: McpServerEntry[] = [
+      {
+        provider: "claude",
+        scope: "user",
+        name: "shared-docs",
+        spec: { type: "stdio", command: "node", args: ["claude.js"] },
+        file: "agent-config-mcp.json",
+        projectId: null,
+      },
+      {
+        provider: "agy",
+        scope: "user",
+        name: "shared-docs",
+        spec: { type: "http", url: "https://mcp.example.com/agy" },
+        file: "agent-config-mcp.json",
+        projectId: null,
+      },
+    ];
     const fakeFetcher = {
-      get: vi.fn(async (_path: string, parse?: (v: unknown) => unknown) =>
-        parse ? parse(storedDoc) : storedDoc,
-      ),
+      get: vi.fn(async (path: string, parse?: (v: unknown) => unknown) => {
+        calls.push({ method: "GET", path });
+        const payload = { servers: serverEntries };
+        return parse ? parse(payload) : payload;
+      }),
       post: vi.fn(),
       call: vi.fn(
-        async (method: string, _path: string, body?: unknown, parse?: (v: unknown) => unknown) => {
-          if (method === "PUT") {
-            storedDoc = structuredClone(body as Record<string, unknown>);
-            return parse ? parse(storedDoc) : storedDoc;
-          }
-          if (method === "DELETE") {
-            deleteCount += 1;
-            storedDoc = { servers: {} };
-            const payload = { ok: true };
-            return parse ? parse(payload) : payload;
-          }
-          throw new Error(`Unexpected ${method}`);
+        async (method: string, path: string, body?: unknown, parse?: (v: unknown) => unknown) => {
+          calls.push({ method, path, body });
+          const payload = {
+            file: "agent-config-mcp.json",
+            backupPath: null,
+            servers: serverEntries,
+          };
+          return parse ? parse(payload) : payload;
         },
       ),
       raw: vi.fn(),
     };
 
     const api = httpAgentConfigApi(fakeFetcher as never);
-    expect((await api.listMcp(null)).servers).toEqual([]);
+    const listed = await api.listMcp("proj-a");
+    expect(listed.servers).toHaveLength(2);
 
-    await api.upsertMcp({
-      provider: "claude",
-      scope: "user",
-      name: "shared-user",
-      spec: { type: "stdio", command: "node", args: ["user.js"] },
-    });
     await api.upsertMcp({
       provider: "agy",
       scope: "user",
-      name: "agy-user",
+      name: "shared-docs",
       spec: { type: "http", url: "https://mcp.example.com/agy" },
     });
-    await api.upsertMcp({
-      provider: "claude",
-      scope: "project",
-      projectId: "proj-a",
-      name: "proj-a-only",
-      spec: { type: "stdio", command: "node", args: ["a.js"] },
-    });
-
-    const listA = await api.listMcp("proj-a");
-    expect(listA.servers.map((s) => `${s.provider}:${s.scope}:${s.name}`)).toEqual([
-      "claude:user:shared-user",
-      "agy:user:agy-user",
-      "claude:project:proj-a-only",
-    ]);
-
-    const listB = await api.listMcp("proj-b");
-    expect(listB.servers.map((s) => `${s.provider}:${s.scope}:${s.name}`)).toEqual([
-      "claude:user:shared-user",
-      "agy:user:agy-user",
-    ]);
-
     await api.removeMcp({
       provider: "claude",
       scope: "project",
       projectId: "proj-a",
       name: "proj-a-only",
     });
-    expect(deleteCount).toBe(0);
-    expect((await api.listMcp("proj-a")).servers.map((s) => s.name)).toEqual([
-      "shared-user",
-      "agy-user",
-    ]);
 
-    await api.removeMcp({ provider: "claude", scope: "user", name: "shared-user" });
-    await api.removeMcp({ provider: "agy", scope: "user", name: "agy-user" });
-    expect(deleteCount).toBe(1);
-    expect((await api.listMcp(null)).servers).toEqual([]);
+    expect(calls).toEqual([
+      { method: "GET", path: "/agent-config/mcp?projectId=proj-a" },
+      {
+        method: "PUT",
+        path: "/agent-config/mcp",
+        body: {
+          provider: "agy",
+          scope: "user",
+          name: "shared-docs",
+          spec: { type: "http", url: "https://mcp.example.com/agy" },
+        },
+      },
+      {
+        method: "DELETE",
+        path: "/agent-config/mcp?provider=claude&scope=project&projectId=proj-a&name=proj-a-only",
+        body: undefined,
+      },
+    ]);
   });
 });
 
@@ -578,5 +576,185 @@ describe("C29 UI lifecycle counterexamples", () => {
       client,
     );
     expect(screen.getByText(/Config syntax valid \(not connected\)/)).toBeTruthy();
+  });
+
+  it("blocks install on previewTest throw/in-flight, invalidates on 409/bot/sync changes, and enforces 403 readonly and multi-row locks", async () => {
+    const base = createMockClient();
+    const secondEntry: McpCatalogEntry = {
+      ...DOCS_ENTRY,
+      id: "docs-second",
+      name: "docs-second",
+      titleKo: "두 번째 문서 MCP",
+    };
+    const installA = makeInstall({ installId: "docs-local", catalogId: "docs-local" });
+    const installB = makeInstall({
+      installId: "docs-second",
+      catalogId: "docs-second",
+      titleKo: "두 번째 문서 MCP",
+    });
+
+    const testDeferredA = Promise.withResolvers<{
+      install: McpMarketplaceInstallView;
+      result: {
+        ok: true;
+        durationMs: number;
+        server: { name: string; version: string; title: null };
+        protocolVersion: string;
+        toolCount: number;
+        morePages: boolean;
+        tools: { name: string }[];
+      };
+    }>();
+    const uninstallDeferredB = Promise.withResolvers<{ uninstalled: true; installId: string }>();
+    const previewTestDeferred = Promise.withResolvers<never>();
+
+    const previewSpy = vi.fn(async () => ({
+      intentId: "mcpi_conflict_1",
+      intentHash: "d".repeat(64),
+      expiresAt: Date.now() + 600_000,
+      catalogId: "docs-local",
+      installId: "docs-local",
+      pinnedVersion: "@agentflow/docs-mcp@1.2.3",
+      transport: "stdio" as const,
+      hostCompat: "both" as const,
+      currentHostKind: "local_mac" as const,
+      hostCompatible: true,
+      riskTier: "read_only" as const,
+      defaultActionClasses: ["read_local" as const],
+      resolvedSpecWithoutSecrets: {
+        type: "stdio" as const,
+        command: "node",
+        args: ["docs-mcp.js"],
+      },
+      requiredSecrets: [],
+      targetProviders: ["claude" as const],
+      targetBotIds: [],
+      policyEpoch: 1,
+    }));
+    const previewTestSpy = vi.fn(() => previewTestDeferred.promise);
+    const installSpy = vi.fn(async () => {
+      throw new Error("HTTP 409: intent_mismatch_or_expired");
+    });
+    const testInstallSpy = vi.fn((id: string) => {
+      if (id === "docs-local") return testDeferredA.promise;
+      return Promise.reject(new Error("HTTP 403: mobile:readonly forbidden"));
+    });
+    const toggleInstallSpy = vi.fn(async () => {
+      throw new Error("HTTP 403: mobile:readonly forbidden");
+    });
+    const uninstallSpy = vi.fn((id: string) => {
+      if (id === "docs-second") return uninstallDeferredB.promise;
+      return Promise.reject(new Error("HTTP 403: mobile:readonly forbidden"));
+    });
+
+    const client = {
+      ...base,
+      mcpMarketplace: {
+        ...base.mcpMarketplace,
+        catalog: vi.fn(async () => ({
+          entries: [DOCS_ENTRY, secondEntry],
+          source: "builtin" as const,
+          currentHostKind: "local_mac" as const,
+          remoteUpdatedAt: null,
+        })),
+        installs: vi.fn(async () => ({ installs: [installA, installB] })),
+        preview: previewSpy,
+        previewTest: previewTestSpy,
+        install: installSpy,
+        testInstall: testInstallSpy,
+        toggleInstall: toggleInstallSpy,
+        uninstall: uninstallSpy,
+      },
+    };
+
+    renderWithClient(<McpMarketplaceView bots={[{ botId: "bot-1", name: "코딩봇" }]} />, client);
+    expect(await screen.findByTestId("mcp-installed-row-docs-local")).toBeTruthy();
+    expect(screen.getByTestId("mcp-installed-row-docs-second")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("mcp-test-docs-local"));
+    fireEvent.click(screen.getByTestId("mcp-test-docs-local"));
+    await waitFor(() => {
+      expect(testInstallSpy).toHaveBeenCalledTimes(1);
+    });
+    expect((screen.getByTestId("mcp-uninstall-docs-local") as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+
+    fireEvent.click(screen.getByTestId("mcp-uninstall-docs-second"));
+    fireEvent.click(screen.getByTestId("mcp-uninstall-docs-second"));
+    await waitFor(() => {
+      expect(uninstallSpy).toHaveBeenCalledTimes(1);
+    });
+    expect((screen.getByTestId("mcp-configure-docs-second") as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect((screen.getByTestId("mcp-test-docs-second") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("mcp-toggle-docs-second") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("mcp-test-docs-local") as HTMLButtonElement).disabled).toBe(true);
+
+    uninstallDeferredB.reject(new Error("HTTP 403: mobile:readonly forbidden"));
+    await waitFor(() => {
+      expect(screen.getByTestId("mcp-marketplace-error").textContent).toContain("403");
+    });
+    expect((screen.getByTestId("mcp-test-docs-local") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId("mcp-installed-row-docs-second")).toBeTruthy();
+
+    testDeferredA.resolve({
+      install: {
+        ...installA,
+        lastTestOk: true,
+        lastToolCount: 1,
+        discoveredTools: [{ name: "t" }],
+      },
+      result: {
+        ok: true,
+        durationMs: 10,
+        server: { name: "docs", version: "1.0.0", title: null },
+        protocolVersion: "2025-03-26",
+        toolCount: 1,
+        morePages: false,
+        tools: [{ name: "t" }],
+      },
+    });
+    await waitFor(() => {
+      expect((screen.getByTestId("mcp-uninstall-docs-local") as HTMLButtonElement).disabled).toBe(
+        false,
+      );
+    });
+
+    fireEvent.click(screen.getByTestId("mcp-toggle-docs-local"));
+    await waitFor(() => {
+      expect(screen.getByTestId("mcp-marketplace-error").textContent).toContain("403");
+    });
+    expect(screen.getByTestId("mcp-installed-row-docs-local")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("mcp-configure-docs-local"));
+    fireEvent.click(screen.getByTestId("mcp-install-preview-btn"));
+    fireEvent.click(await screen.findByTestId("mcp-owner-confirm-checkbox"));
+    fireEvent.click(screen.getByTestId("mcp-preview-test-btn"));
+    expect((screen.getByTestId("mcp-install-confirm-btn") as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+
+    previewTestDeferred.reject(new Error("Network error: offline"));
+    await waitFor(() => {
+      expect(screen.getByTestId("mcp-preview-test-blocked")).toBeTruthy();
+    });
+    expect((screen.getByTestId("mcp-install-confirm-btn") as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+
+    fireEvent.click(screen.getByTestId("mcp-install-back-btn"));
+    fireEvent.click(screen.getByRole("button", { name: /이 봇에 연결/ }));
+    fireEvent.click(screen.getByTestId("mcp-sync-native-checkbox"));
+    fireEvent.click(screen.getByTestId("mcp-install-preview-btn"));
+    fireEvent.click(await screen.findByTestId("mcp-owner-confirm-checkbox"));
+    fireEvent.click(screen.getByTestId("mcp-install-confirm-btn"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("mcp-install-error").textContent).toContain("409");
+      expect(screen.getByTestId("mcp-install-preview-btn")).toBeTruthy();
+    });
+    expect(screen.queryByTestId("mcp-install-confirm-btn")).toBeNull();
   });
 });

@@ -339,6 +339,127 @@ test("C29-2: real server manual MCP tab isolates 3 providers, user vs project sc
     await expect(page.locator('[data-mcp="proj-alpha-only"]')).toHaveCount(0);
     await expect(page.locator('[data-mcp="agy-global"]')).toBeVisible();
     await expect(page.locator('[data-mcp="codex-global"]')).toBeVisible();
+
+    await page.getByRole("button", { name: /Add server/ }).click();
+    dialog = page.getByTestId("mcp-server-dialog");
+    await dialog.getByRole("button", { name: "Claude Code" }).click();
+    await dialog.getByLabel("Name", { exact: true }).fill("agy-global");
+    await dialog.getByLabel("Command").fill("node");
+    await dialog.getByRole("button", { name: "Review & save" }).click();
+    await page.getByRole("button", { name: "Save to file" }).click();
+    await expect(page.locator('[data-mcp="agy-global"][data-mcp-provider="claude"]')).toBeVisible();
+    await expect(page.locator('[data-mcp="agy-global"][data-mcp-provider="agy"]')).toBeVisible();
+
+    const claudeTestRes = await api("POST", "/agent-config/mcp/test", {
+      provider: "claude",
+      scope: "user",
+      name: "agy-global",
+    });
+    const agyTestRes = await api("POST", "/agent-config/mcp/test", {
+      provider: "agy",
+      scope: "user",
+      name: "agy-global",
+    });
+    expect(claudeTestRes.transport).toBe("stdio");
+    expect(agyTestRes.transport).toBe("http");
+
+    const readonlyPair = await api("POST", "/network/mobile-pair", {
+      allowLoopback: true,
+      scope: "mobile:readonly",
+    });
+    const readonlyBaseUrl: string = readonlyPair.recommendedBaseUrl ?? server.url;
+    const readonlyTokenResp = await fetch(`${readonlyBaseUrl}/api/auth/pair/exchange`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        code: readonlyPair.code,
+        env: readonlyPair.environmentId,
+        deviceId: "dev-c29-ro",
+        deviceName: "c29-readonly-device",
+        platform: "ios",
+      }),
+    });
+    expect(readonlyTokenResp.ok).toBe(true);
+    const readonlyTokenRes = (await readonlyTokenResp.json()) as {
+      sessionToken?: string;
+      accessToken?: string;
+      token?: string;
+    };
+    const readonlyToken =
+      readonlyTokenRes.sessionToken ?? readonlyTokenRes.accessToken ?? readonlyTokenRes.token;
+    expect(typeof readonlyToken).toBe("string");
+    const readonlyRes = await fetch(`${readonlyBaseUrl}/api/mcp-marketplace/install`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${readonlyToken}`,
+      },
+      body: JSON.stringify({
+        intentId: "expired-intent",
+        expectedIntentHash: "a".repeat(64),
+        confirmedByOwner: true,
+      }),
+    });
+    expect(readonlyRes.status).toBe(403);
+    const readonlyManualRes = await fetch(`${readonlyBaseUrl}/api/agent-config/mcp`, {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${readonlyToken}`,
+      },
+      body: JSON.stringify({
+        provider: "claude",
+        scope: "user",
+        name: "ro-blocked",
+        spec: { type: "stdio", command: "node" },
+      }),
+    });
+    expect(readonlyManualRes.status).toBe(403);
+    expect((await api("GET", "/mcp-marketplace/installs")).installs).toHaveLength(0);
+
+    const previewRes = await api("POST", "/mcp-marketplace/preview", {
+      catalogId: "github",
+      targetProviders: ["claude"],
+    });
+    const replayFirst = await page.request.fetch(`${server.url}/api/mcp-marketplace/install`, {
+      method: "POST",
+      data: {
+        intentId: previewRes.intentId,
+        expectedIntentHash: "0".repeat(64),
+        confirmedByOwner: true,
+      },
+      headers: { authorization: `Bearer ${server.token}` },
+    });
+    expect(replayFirst.status()).toBe(409);
+    expect((await api("GET", "/mcp-marketplace/installs")).installs).toHaveLength(0);
+
+    const [delRes, putRes] = await Promise.all([
+      page.request.fetch(
+        `${server.url}/api/agent-config/mcp?provider=codex&scope=user&name=codex-global`,
+        {
+          method: "DELETE",
+          headers: { authorization: `Bearer ${server.token}` },
+        },
+      ),
+      page.request.fetch(`${server.url}/api/agent-config/mcp`, {
+        method: "PUT",
+        data: {
+          provider: "codex",
+          scope: "user",
+          name: "tab2-concurrent",
+          spec: { type: "stdio", command: "node", args: ["tab2.js"] },
+        },
+        headers: { authorization: `Bearer ${server.token}` },
+      }),
+    ]);
+    expect(delRes.ok()).toBe(true);
+    expect(putRes.ok()).toBe(true);
+    const afterConcurrent = await api("GET", `/agent-config/mcp?projectId=${projA.id}`);
+    const afterNames = afterConcurrent.servers.map(
+      (s: { provider: string; name: string }) => `${s.provider}:${s.name}`,
+    );
+    expect(afterNames).toContain("codex:tab2-concurrent");
+    expect(afterNames).not.toContain("codex:codex-global");
   } finally {
     await server.stop();
   }

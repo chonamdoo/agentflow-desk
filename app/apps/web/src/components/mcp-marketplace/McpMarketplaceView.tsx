@@ -5,7 +5,7 @@ import type {
 } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { PlugZap, RefreshCw, Search, Settings2, ShieldCheck, Trash2 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   type ExternalConnectorKind,
   type ExternalConnectorState,
@@ -146,9 +146,38 @@ export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketpla
   const [wizardKind, setWizardKind] = useState<ExternalConnectorKind | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [pendingTestId, setPendingTestId] = useState<string | null>(null);
-  const [pendingToggleId, setPendingToggleId] = useState<string | null>(null);
-  const [pendingUninstallId, setPendingUninstallId] = useState<string | null>(null);
+  const [pendingTestIds, setPendingTestIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [pendingToggleIds, setPendingToggleIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [pendingUninstallIds, setPendingUninstallIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const inFlightTestRef = useRef<Set<string>>(new Set());
+  const inFlightToggleRef = useRef<Set<string>>(new Set());
+  const inFlightUninstallRef = useRef<Set<string>>(new Set());
+
+  const addPendingId = (
+    setter: React.Dispatch<React.SetStateAction<ReadonlySet<string>>>,
+    installId: string,
+  ) => {
+    setter((prev) => {
+      if (prev.has(installId)) return prev;
+      const next = new Set(prev);
+      next.add(installId);
+      return next;
+    });
+  };
+
+  const removePendingId = (
+    setter: React.Dispatch<React.SetStateAction<ReadonlySet<string>>>,
+    installId: string,
+  ) => {
+    setter((prev) => {
+      if (!prev.has(installId)) return prev;
+      const next = new Set(prev);
+      next.delete(installId);
+      return next;
+    });
+  };
 
   const catalogQuery = useQuery({
     queryKey: ["mcp-marketplace", "catalog"],
@@ -176,9 +205,6 @@ export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketpla
   const toggleMutation = useMutation({
     mutationFn: ({ installId, enabled }: { installId: string; enabled: boolean }) =>
       client.mcpMarketplace.toggleInstall(installId, { enabled }),
-    onMutate: ({ installId }) => {
-      setPendingToggleId(installId);
-    },
     onSuccess: (res) => {
       setActionError(null);
       setStatusMessage(
@@ -190,16 +216,14 @@ export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketpla
       setStatusMessage(null);
       setActionError(err instanceof Error ? err.message : String(err));
     },
-    onSettled: () => {
-      setPendingToggleId(null);
+    onSettled: (_data, _err, { installId }) => {
+      inFlightToggleRef.current.delete(installId);
+      removePendingId(setPendingToggleIds, installId);
     },
   });
 
   const testMutation = useMutation({
     mutationFn: (installId: string) => client.mcpMarketplace.testInstall(installId),
-    onMutate: (installId) => {
-      setPendingTestId(installId);
-    },
     onSuccess: (res) => {
       if (res.result.ok) {
         setActionError(null);
@@ -220,16 +244,14 @@ export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketpla
       setStatusMessage(null);
       setActionError(err instanceof Error ? err.message : String(err));
     },
-    onSettled: () => {
-      setPendingTestId(null);
+    onSettled: (_data, _err, installId) => {
+      inFlightTestRef.current.delete(installId);
+      removePendingId(setPendingTestIds, installId);
     },
   });
 
   const uninstallMutation = useMutation({
     mutationFn: (installId: string) => client.mcpMarketplace.uninstall(installId),
-    onMutate: (installId) => {
-      setPendingUninstallId(installId);
-    },
     onSuccess: (res) => {
       setActionError(null);
       setStatusMessage(`MCP 서버(${res.installId})를 제거했습니다.`);
@@ -244,10 +266,42 @@ export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketpla
       setStatusMessage(null);
       setActionError(err instanceof Error ? err.message : String(err));
     },
-    onSettled: () => {
-      setPendingUninstallId(null);
+    onSettled: (_data, _err, installId) => {
+      inFlightUninstallRef.current.delete(installId);
+      removePendingId(setPendingUninstallIds, installId);
     },
   });
+
+  const runTestInstall = (installId: string) => {
+    if (inFlightTestRef.current.has(installId) || inFlightUninstallRef.current.has(installId)) {
+      return;
+    }
+    inFlightTestRef.current.add(installId);
+    addPendingId(setPendingTestIds, installId);
+    testMutation.mutate(installId);
+  };
+
+  const runToggleInstall = (installId: string, enabled: boolean) => {
+    if (inFlightToggleRef.current.has(installId) || inFlightUninstallRef.current.has(installId)) {
+      return;
+    }
+    inFlightToggleRef.current.add(installId);
+    addPendingId(setPendingToggleIds, installId);
+    toggleMutation.mutate({ installId, enabled });
+  };
+
+  const runUninstall = (installId: string) => {
+    if (
+      inFlightUninstallRef.current.has(installId) ||
+      inFlightTestRef.current.has(installId) ||
+      inFlightToggleRef.current.has(installId)
+    ) {
+      return;
+    }
+    inFlightUninstallRef.current.add(installId);
+    addPendingId(setPendingUninstallIds, installId);
+    uninstallMutation.mutate(installId);
+  };
 
   const entries = catalogQuery.data?.entries ?? [];
   const installs = installsQuery.data?.installs ?? [];
@@ -348,9 +402,9 @@ export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketpla
             {installs.map((install) => {
               const catEntry = entries.find((e) => e.id === install.catalogId) ?? null;
               const evaluation = evaluateMcpInstallState(install);
-              const testingThis = pendingTestId === install.installId;
-              const togglingThis = pendingToggleId === install.installId;
-              const uninstallingThis = pendingUninstallId === install.installId;
+              const testingThis = pendingTestIds.has(install.installId);
+              const togglingThis = pendingToggleIds.has(install.installId);
+              const uninstallingThis = pendingUninstallIds.has(install.installId);
               return (
                 <div
                   key={install.installId}
@@ -422,7 +476,7 @@ export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketpla
                       variant="outline"
                       data-testid={`mcp-test-${install.installId}`}
                       disabled={testingThis || uninstallingThis}
-                      onClick={() => testMutation.mutate(install.installId)}
+                      onClick={() => runTestInstall(install.installId)}
                     >
                       <PlugZap className="mr-1 size-3" />
                       {testingThis ? "테스트 중…" : "연결 테스트"}
@@ -433,12 +487,7 @@ export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketpla
                       variant="outline"
                       data-testid={`mcp-toggle-${install.installId}`}
                       disabled={togglingThis || uninstallingThis}
-                      onClick={() =>
-                        toggleMutation.mutate({
-                          installId: install.installId,
-                          enabled: !install.enabled,
-                        })
-                      }
+                      onClick={() => runToggleInstall(install.installId, !install.enabled)}
                     >
                       {install.enabled ? "끄기" : "켜기"}
                     </Button>
@@ -448,7 +497,9 @@ export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketpla
                         size="xs"
                         variant="ghost"
                         data-testid={`mcp-configure-${install.installId}`}
+                        disabled={uninstallingThis}
                         onClick={() => {
+                          if (inFlightUninstallRef.current.has(install.installId)) return;
                           setSelectedEntry(catEntry);
                           setSelectedExisting(install);
                         }}
@@ -462,8 +513,8 @@ export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketpla
                       size="xs"
                       variant="ghost"
                       data-testid={`mcp-uninstall-${install.installId}`}
-                      disabled={uninstallingThis}
-                      onClick={() => uninstallMutation.mutate(install.installId)}
+                      disabled={uninstallingThis || testingThis || togglingThis}
+                      onClick={() => runUninstall(install.installId)}
                     >
                       <Trash2 className="mr-1 size-3 text-[var(--failed)]" />
                       제거
@@ -679,9 +730,11 @@ export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketpla
           setSelectedExisting(null);
         }}
         onInstalled={(installed) => {
+          setActionError(null);
           setStatusMessage(
             `${installed.titleKo} (${installed.installId}) 설치가 완료되었습니다. 연결 시험 후 사용할 수 있습니다.`,
           );
+          void queryClient.invalidateQueries({ queryKey: ["agent-config-mcp"] });
           void refreshAll();
         }}
       />
