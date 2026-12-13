@@ -85,6 +85,15 @@ object AgUiStateReducer {
     private const val MAX_TERMINAL_IDS: Int = 256
 
     fun reduce(state: AgUiStreamState, event: AgUiEvent): AgUiStreamState {
+        val closingRunId = when (event) {
+            is AgUiEvent.RunFinished -> event.runId
+            is AgUiEvent.RunError -> event.runId
+            is AgUiEvent.StepFinished -> event.runId
+            else -> null
+        }
+        if (closingRunId != null && closingRunId != state.activeRunId && closingRunId in state.terminalRunIds) {
+            return state
+        }
         return when (event) {
             is AgUiEvent.RunStarted -> {
                 if (event.runId in state.terminalRunIds) {
