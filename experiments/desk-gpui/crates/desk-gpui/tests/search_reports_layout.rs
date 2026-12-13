@@ -16,10 +16,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 use desk_protocol::{
-    DeskClient, DeskConfig, ServerTranscriptSearchHit, SnippetPart, StartSessionOutcome,
-    StartSessionRequest, TokenCountsSummary, TranscriptSearchRole, UsageBreakdownDimension,
-    UsageBucket, UsageBudget, UsageBudgetEntry, UsageModelPrice, UsageRateLimitWindowRecord,
-    UsageReportResponse, WhenBusy,
+    DeskClient, DeskConfig, ServerTranscriptSearchHit, ServerTranscriptSearchQuery, SnippetPart,
+    StartSessionOutcome, StartSessionRequest, TokenCountsSummary, TranscriptSearchRole,
+    UsageBreakdownDimension, UsageBucket, UsageBudget, UsageBudgetEntry, UsageModelPrice,
+    UsageRateLimitWindowRecord, UsageReportResponse, WhenBusy,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, AvailableSpace, Bounds, Context, Entity,
@@ -27,7 +27,9 @@ use gpui::{
     ScrollHandle, Styled, Window, WindowBounds, WindowOptions, canvas, div, point, px, size,
 };
 
-use crate::backend::{BackendController, BackendMsg, ConnectionMode, TranscriptSearchErrorKind};
+use crate::backend::{
+    BackendController, BackendMsg, ConnectionMode, TranscriptSearchError, TranscriptSearchErrorKind,
+};
 use crate::bench::BenchTracker;
 use crate::cli::Args;
 use crate::global_search_modal::{
@@ -1205,6 +1207,7 @@ fn verify_aux_thread_pane_edge_cases(cx: &mut App) -> Result<(), String> {
             ]);
             pane.update(cx, |p, _| {
                 p.begin_session_load("sess-sub");
+                p.session_status = "completed".to_string();
                 p.set_item_thread_ids(sub_threads.clone());
                 p.set_items("sess-sub".to_string(), delayed_items_stage1.clone());
                 p.request_jump_to_item(
@@ -1225,33 +1228,14 @@ fn verify_aux_thread_pane_edge_cases(cx: &mut App) -> Result<(), String> {
                 ));
             }
             pane.update(cx, |p, _| {
-                p.set_items("sess-sub".to_string(), delayed_items_stage1_extra.clone());
+                p.set_items("sess-sub".to_string(), delayed_items_stage1.clone());
             });
             window.draw(cx).clear();
-            if !pane.read(cx).has_pending_jump() {
-                return Err("expected pending jump to survive unrelated update before child arrival".to_string());
+            if !pane.read(cx).has_pending_jump()
+                || pane.read(cx).selected_item_id.as_deref() != Some("parent-sub")
+            {
+                return Err("expected duplicate unchanged set_items on completed session to keep pending jump until delayed child arrives".to_string());
             }
-            pane.update(cx, |p, cx| {
-                p.open_search(window, cx);
-                p.set_items("sess-sub".to_string(), delayed_items_stage1_extra.clone());
-            });
-            window.draw(cx).clear();
-            if !pane.read(cx).is_transcript_search_open() || pane.read(cx).has_pending_jump() {
-                return Err(format!(
-                    "expected open_search to cancel pending jump and stay open across set_items, open={} pending={}",
-                    pane.read(cx).is_transcript_search_open(),
-                    pane.read(cx).has_pending_jump()
-                ));
-            }
-            pane.update(cx, |p, _| {
-                p.request_jump_to_item(
-                    "sess-sub".to_string(),
-                    "thr-sub".to_string(),
-                    "child-b".to_string(),
-                    "parent-sub".to_string(),
-                );
-            });
-            window.draw(cx).clear();
             pane.update(cx, |p, _| {
                 p.set_items("sess-sub".to_string(), delayed_items_stage2.clone());
             });
@@ -1260,9 +1244,36 @@ fn verify_aux_thread_pane_edge_cases(cx: &mut App) -> Result<(), String> {
                 || pane.read(cx).has_pending_jump()
             {
                 return Err(format!(
-                    "expected delayed child-b promotion, got selected={:?}, pending={}",
+                    "expected delayed child-b promotion after completed-session duplicate refresh, got selected={:?}, pending={}",
                     pane.read(cx).selected_item_id,
                     pane.read(cx).has_pending_jump()
+                ));
+            }
+            pane.update(cx, |p, _| {
+                p.set_items("sess-sub".to_string(), delayed_items_stage1.clone());
+                p.request_jump_to_item(
+                    "sess-sub".to_string(),
+                    "thr-sub".to_string(),
+                    "never-arriving-item".to_string(),
+                    "parent-sub".to_string(),
+                );
+                p.set_items("sess-sub".to_string(), delayed_items_stage1_extra.clone());
+            });
+            window.draw(cx).clear();
+            pane.update(cx, |p, cx| {
+                p.open_search(window, cx);
+                p.set_items("sess-sub".to_string(), delayed_items_stage2.clone());
+            });
+            window.draw(cx).clear();
+            if !pane.read(cx).is_transcript_search_open()
+                || pane.read(cx).has_pending_jump()
+                || pane.read(cx).selected_item_id.as_deref() != Some("parent-sub")
+            {
+                return Err(format!(
+                    "expected open_search to cancel pending jump and stay open across set_items, open={} pending={} sel={:?}",
+                    pane.read(cx).is_transcript_search_open(),
+                    pane.read(cx).has_pending_jump(),
+                    pane.read(cx).selected_item_id
                 ));
             }
             pane.update(cx, |p, _| {
@@ -1272,12 +1283,14 @@ fn verify_aux_thread_pane_edge_cases(cx: &mut App) -> Result<(), String> {
                     "never-arriving-item".to_string(),
                     "parent-sub".to_string(),
                 );
-                p.session_status = "completed".to_string();
+                p.select_item_for_test(Some("root-1".to_string()));
                 p.set_items("sess-sub".to_string(), delayed_items_stage2.clone());
             });
             window.draw(cx).clear();
-            if pane.read(cx).has_pending_jump() {
-                return Err("expected completed session unchanged refresh to clear never-arriving pending jump".to_string());
+            if pane.read(cx).has_pending_jump()
+                || pane.read(cx).selected_item_id.as_deref() != Some("root-1")
+            {
+                return Err("expected user row selection to clear permanently missing pending jump".to_string());
             }
             pane.update(cx, |p, _| {
                 p.request_jump_to_item(
@@ -1353,6 +1366,122 @@ fn verify_aux_thread_pane_edge_cases(cx: &mut App) -> Result<(), String> {
             Ok(())
         })
         .map_err(|e| format!("drive aux thread pane window: {e}"))??;
+
+    let issued_gens: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let issued_gens_cb = Arc::clone(&issued_gens);
+    let modal_holder: Rc<RefCell<Option<Entity<GlobalSearchModal>>>> = Rc::new(RefCell::new(None));
+    let modal_holder_init = Rc::clone(&modal_holder);
+    let modal_win: AnyWindowHandle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(win_bounds)),
+                show: false,
+                focus: true,
+                ..Default::default()
+            },
+            move |_, cx| {
+                let entity = cx.new(|cx| {
+                    GlobalSearchModal::new(
+                        cx,
+                        GlobalSearchCallbacks {
+                            on_search: Arc::new(move |gen_id, _, _| {
+                                issued_gens_cb.lock().expect("lock gens").push(gen_id);
+                            }),
+                            on_jump: Arc::new(|_| {}),
+                            on_close: Arc::new(|| {}),
+                        },
+                    )
+                });
+                *modal_holder_init.borrow_mut() = Some(entity.clone());
+                entity
+            },
+        )
+        .map_err(|e| format!("open aux modal window: {e}"))?
+        .into();
+    let aux_modal = modal_holder
+        .borrow()
+        .clone()
+        .ok_or_else(|| "aux modal entity missing".to_string())?;
+    modal_win
+        .update(cx, |_, window, cx| {
+            let auth_err = || TranscriptSearchError {
+                kind: TranscriptSearchErrorKind::AuthRevoked,
+                message: "인증이 만료되었거나 기기 권한이 철회되었습니다. 다시 연결해 주세요."
+                    .to_string(),
+            };
+            aux_modal.update(cx, |m, cx| {
+                m.open_and_focus(window, cx);
+                m.replace_text_in_range(None, "late-401", window, cx);
+            });
+            window.draw(cx).clear();
+            window.dispatch_keystroke(
+                Keystroke {
+                    modifiers: Modifiers::default(),
+                    key: "enter".to_string(),
+                    key_char: None,
+                },
+                cx,
+            );
+            let gen_dup = *issued_gens
+                .lock()
+                .expect("gens")
+                .last()
+                .ok_or_else(|| "missing gen for duplicate disconnect check".to_string())?;
+            aux_modal.update(cx, |m, cx| {
+                m.on_transport_disconnected(cx);
+                m.on_transport_disconnected(cx);
+                m.apply_search_result(gen_dup, false, Err(auth_err()), cx);
+            });
+            if aux_modal.read(cx).error_kind() != Some(TranscriptSearchErrorKind::AuthRevoked) {
+                return Err(format!(
+                    "expected late 401 to survive duplicate disconnects, got {:?}",
+                    aux_modal.read(cx).error_kind()
+                ));
+            }
+            aux_modal.update(cx, |m, cx| {
+                m.reset_connection(cx);
+                m.open_and_focus(window, cx);
+                m.replace_text_in_range(None, "late-401-closed-reconn", window, cx);
+            });
+            window.draw(cx).clear();
+            window.dispatch_keystroke(
+                Keystroke {
+                    modifiers: Modifiers::default(),
+                    key: "enter".to_string(),
+                    key_char: None,
+                },
+                cx,
+            );
+            let gen_reconn = *issued_gens
+                .lock()
+                .expect("gens")
+                .last()
+                .ok_or_else(|| "missing gen for closed reconnect check".to_string())?;
+            aux_modal.update(cx, |m, cx| {
+                m.on_transport_disconnected(cx);
+                m.on_transport_reconnected(false, cx);
+                m.apply_search_result(gen_reconn, false, Err(auth_err()), cx);
+            });
+            if aux_modal.read(cx).error_kind() != Some(TranscriptSearchErrorKind::AuthRevoked) {
+                return Err(format!(
+                    "expected late 401 on same credentials to survive closed-modal reconnect, got {:?}",
+                    aux_modal.read(cx).error_kind()
+                ));
+            }
+            aux_modal.update(cx, |m, cx| {
+                m.reset_connection(cx);
+                m.apply_search_result(gen_reconn, false, Err(auth_err()), cx);
+            });
+            if aux_modal.read(cx).error_kind().is_some() {
+                return Err(format!(
+                    "expected old connection 401 blocked after reset_connection, got {:?}",
+                    aux_modal.read(cx).error_kind()
+                ));
+            }
+            window.remove_window();
+            Ok(())
+        })
+        .map_err(|e| format!("drive aux modal window: {e}"))??;
     Ok(())
 }
 
@@ -1750,21 +1879,113 @@ async fn verify_global_search_real_app_e2e(cx: &mut gpui::AsyncApp) -> Result<()
         return Err("expected load-more button to disappear once pagination is exhausted".to_string());
     }
 
-    let (page2_target_ix, expected_hit, total_hits) = app_entity
-        .read_with(cx, |desk, cx| {
-            let m = desk.global_search_modal.read(cx);
-            let total = m.visible_hit_count();
-            let ix = 52usize.min(total.saturating_sub(1));
-            (ix, m.hit_at(ix), total)
+    let indep_snap = rt
+        .block_on(client.get_session_snapshot(&session_id, None))
+        .map_err(|e| format!("independent session snapshot: {e}"))?;
+    let snap_item_threads: HashMap<String, String> = indep_snap
+        .items
+        .iter()
+        .filter_map(|rec| {
+            rec.item
+                .id()
+                .map(|id| (id.to_string(), rec.thread_id.clone()))
         })
-        .map_err(|e| format!("read page-2 hit: {e}"))?;
-    let expected_hit = expected_hit.ok_or_else(|| "page-2 target hit missing".to_string())?;
-    if expected_hit.session_id != session_id {
+        .collect();
+    let indep_p1 = rt
+        .block_on(
+            client.search_transcripts_server(&ServerTranscriptSearchQuery {
+                q: "G21-E2E-MATCH".to_string(),
+                include_archived: Some(false),
+                limit: Some(50),
+                ..Default::default()
+            }),
+        )
+        .map_err(|e| format!("independent page 1 search: {e}"))?;
+    if indep_p1.hits.len() != 50 || indep_p1.next_cursor.is_none() {
         return Err(format!(
-            "expected page-2 hit in {session_id}, got {}",
-            expected_hit.session_id
+            "independent page 1 expected 50 hits + next_cursor, got len={} cursor={:?}",
+            indep_p1.hits.len(),
+            indep_p1.next_cursor
         ));
     }
+    let indep_p2 = rt
+        .block_on(
+            client.search_transcripts_server(&ServerTranscriptSearchQuery {
+                q: "G21-E2E-MATCH".to_string(),
+                include_archived: Some(false),
+                limit: Some(50),
+                cursor: indep_p1.next_cursor.clone(),
+                ..Default::default()
+            }),
+        )
+        .map_err(|e| format!("independent page 2 search: {e}"))?;
+    if indep_p2.hits.len() != 5 || indep_p2.next_cursor.is_some() {
+        return Err(format!(
+            "independent page 2 expected 5 hits + None cursor, got len={} cursor={:?}",
+            indep_p2.hits.len(),
+            indep_p2.next_cursor
+        ));
+    }
+    let p1_ids: HashSet<String> = indep_p1.hits.iter().map(|h| h.item_id.clone()).collect();
+    let p2_ids: HashSet<String> = indep_p2.hits.iter().map(|h| h.item_id.clone()).collect();
+    if p1_ids.len() != 50 || p2_ids.len() != 5 || !p1_ids.is_disjoint(&p2_ids) {
+        return Err(format!(
+            "page boundary overlap or duplicate IDs: p1={} p2={} overlap={}",
+            p1_ids.len(),
+            p2_ids.len(),
+            p1_ids.intersection(&p2_ids).count()
+        ));
+    }
+    let indep_all: Vec<_> = indep_p1
+        .hits
+        .iter()
+        .chain(indep_p2.hits.iter())
+        .cloned()
+        .collect();
+    for hit in &indep_all {
+        if hit.session_id != session_id
+            || snap_item_threads.get(&hit.item_id) != Some(&hit.thread_id)
+        {
+            return Err(format!(
+                "independent hit mismatch against session snapshot: hit={hit:?} snap_thread={:?}",
+                snap_item_threads.get(&hit.item_id)
+            ));
+        }
+    }
+
+    let modal_all: Vec<_> = app_entity
+        .read_with(cx, |desk, cx| {
+            let m = desk.global_search_modal.read(cx);
+            (0..m.visible_hit_count())
+                .filter_map(|ix| m.hit_at(ix))
+                .collect()
+        })
+        .map_err(|e| format!("read all modal hits: {e}"))?;
+    let total_hits = modal_all.len();
+    if total_hits != indep_all.len() {
+        return Err(format!(
+            "modal hit count {} != independent server total {}",
+            total_hits,
+            indep_all.len()
+        ));
+    }
+    for (ix, (actual, expected)) in modal_all.iter().zip(indep_all.iter()).enumerate() {
+        if actual.session_id != expected.session_id
+            || actual.thread_id != expected.thread_id
+            || actual.item_id != expected.item_id
+            || actual.anchor_item_id != expected.anchor_item_id
+        {
+            return Err(format!(
+                "modal hit #{ix} diverged from independent server hit: actual={actual:?} expected={expected:?}"
+            ));
+        }
+    }
+    let page2_target_ix = 52usize;
+    let expected_hit = indep_p2
+        .hits
+        .get(page2_target_ix - indep_p1.hits.len())
+        .cloned()
+        .ok_or_else(|| "independent page-2 target hit missing".to_string())?;
 
     let (selected_ix, scroll_y) = cx
         .update(|cx| -> Result<(usize, f32), String> {
@@ -1847,7 +2068,10 @@ async fn verify_global_search_real_app_e2e(cx: &mut gpui::AsyncApp) -> Result<()
         "role=orchestrator returned 0 hits",
         |desk, cx| {
             let m = desk.global_search_modal.read(cx);
-            !m.is_loading() && m.visible_hit_count() == 0
+            !m.is_loading()
+                && m.error_message().is_none()
+                && m.executed_query_for_test() == "G21-E2E-MATCH"
+                && m.visible_hit_count() == 0
         },
     )
     .await?;
@@ -1887,7 +2111,10 @@ async fn verify_global_search_real_app_e2e(cx: &mut gpui::AsyncApp) -> Result<()
         "mismatched project filter returned 0 hits",
         |desk, cx| {
             let m = desk.global_search_modal.read(cx);
-            !m.is_loading() && m.visible_hit_count() == 0
+            !m.is_loading()
+                && m.error_message().is_none()
+                && m.executed_query_for_test() == "G21-E2E-MATCH"
+                && m.visible_hit_count() == 0
         },
     )
     .await?;
@@ -2235,28 +2462,33 @@ async fn verify_global_search_real_app_e2e(cx: &mut gpui::AsyncApp) -> Result<()
     )
     .await?;
 
-    drop(server_guard.take());
-    wait_for_desk_app(
-        &app_entity,
-        app_win,
-        cx,
-        Duration::from_secs(10),
-        "DeskApp surfaced Offline error after server stop",
-        |desk, cx| {
-            let m = desk.global_search_modal.read(cx);
-            m.error_kind() == Some(TranscriptSearchErrorKind::Offline) && m.visible_hit_count() == 0
-        },
-    )
-    .await?;
-
     let _ = ui_tx.try_send(BackendMsg::CloseGlobalSearchModal);
     wait_for_desk_app(
         &app_entity,
         app_win,
         cx,
         Duration::from_secs(5),
-        "DeskApp closed modal while offline",
-        |desk, _| !desk.show_global_search_modal,
+        "DeskApp closed modal before server stop",
+        |desk, cx| {
+            let m = desk.global_search_modal.read(cx);
+            !desk.show_global_search_modal && m.error_kind().is_none()
+        },
+    )
+    .await?;
+
+    drop(server_guard.take());
+    wait_for_desk_app(
+        &app_entity,
+        app_win,
+        cx,
+        Duration::from_secs(10),
+        "DeskApp recorded Offline error while modal stayed closed",
+        |desk, cx| {
+            let m = desk.global_search_modal.read(cx);
+            !desk.show_global_search_modal
+                && m.error_kind() == Some(TranscriptSearchErrorKind::Offline)
+                && m.visible_hit_count() == 0
+        },
     )
     .await?;
 

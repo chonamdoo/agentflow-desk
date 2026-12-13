@@ -239,6 +239,17 @@ pub fn should_apply_search_response(active_gen: u64, response_gen: u64) -> bool 
     active_gen > 0 && active_gen == response_gen
 }
 
+pub fn should_apply_late_auth_revoked(
+    connection_start_gen: u64,
+    last_ok_gen: u64,
+    current_gen: u64,
+    response_gen: u64,
+) -> bool {
+    response_gen > connection_start_gen
+        && response_gen > last_ok_gen
+        && response_gen < current_gen
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DirectoryEntry {
     pub(crate) id: String,
@@ -319,7 +330,8 @@ pub struct GlobalSearchModal {
     error_kind: Option<TranscriptSearchErrorKind>,
     selected_index: usize,
     request_gen: u64,
-    disconnected_in_flight_gen: Option<u64>,
+    connection_start_gen: u64,
+    last_ok_gen: u64,
     debounce_task: Option<Task<()>>,
     directory: Option<Directory>,
     callbacks: GlobalSearchCallbacks,
@@ -355,7 +367,8 @@ impl GlobalSearchModal {
             error_kind: None,
             selected_index: 0,
             request_gen: 0,
-            disconnected_in_flight_gen: None,
+            connection_start_gen: 0,
+            last_ok_gen: 0,
             debounce_task: None,
             directory: None,
             callbacks,
@@ -457,6 +470,11 @@ impl GlobalSearchModal {
         self.sessions.get(session_id).map(|s| s.title.as_str())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn executed_query_for_test(&self) -> &str {
+        self.executed_query.as_str()
+    }
+
     pub fn set_project_filter(&mut self, project_id: Option<String>, cx: &mut Context<Self>) {
         if self.project_filter != project_id {
             self.project_filter = project_id;
@@ -544,9 +562,7 @@ impl GlobalSearchModal {
             cx.notify();
             return;
         }
-        let in_flight = (self.loading || self.loading_more).then_some(self.request_gen);
         self.invalidate_results();
-        self.disconnected_in_flight_gen = in_flight;
         let err = TranscriptSearchError::offline();
         self.error_kind = Some(err.kind);
         self.error = Some(err.message);
@@ -557,7 +573,6 @@ impl GlobalSearchModal {
         if self.directory.is_some() {
             return;
         }
-        self.disconnected_in_flight_gen = None;
         if self.error_kind == Some(TranscriptSearchErrorKind::AuthRevoked) {
             return;
         }
@@ -573,9 +588,10 @@ impl GlobalSearchModal {
     }
 
     pub(crate) fn reset_connection(&mut self, cx: &mut Context<Self>) {
-        self.disconnected_in_flight_gen = None;
         self.leave_directory();
         self.invalidate_results();
+        self.connection_start_gen = self.request_gen;
+        self.last_ok_gen = 0;
         self.query_buffer.clear();
         self.projects.clear();
         self.sessions.clear();
@@ -722,9 +738,13 @@ impl GlobalSearchModal {
         if !should_apply_search_response(self.request_gen, request_gen) {
             if let Err(err) = result
                 && err.kind == TranscriptSearchErrorKind::AuthRevoked
-                && self.disconnected_in_flight_gen == Some(request_gen)
+                && should_apply_late_auth_revoked(
+                    self.connection_start_gen,
+                    self.last_ok_gen,
+                    self.request_gen,
+                    request_gen,
+                )
             {
-                self.disconnected_in_flight_gen = None;
                 self.loading = false;
                 self.loading_more = false;
                 self.hits.clear();
@@ -740,11 +760,11 @@ impl GlobalSearchModal {
             }
             return;
         }
-        self.disconnected_in_flight_gen = None;
         self.loading = false;
         self.loading_more = false;
         match result {
             Ok(resp) => {
+                self.last_ok_gen = request_gen;
                 self.error = None;
                 self.error_kind = None;
                 self.executed_query = resp.query;
@@ -818,7 +838,6 @@ impl GlobalSearchModal {
             (None, false)
         };
         self.request_gen = self.request_gen.wrapping_add(1);
-        self.disconnected_in_flight_gen = None;
         let request_gen = self.request_gen;
         if effective_append {
             self.loading_more = true;
@@ -2631,6 +2650,12 @@ mod tests {
         assert!(!should_apply_search_response(0, 0));
         assert!(!should_apply_search_response(4, 3));
         assert!(should_apply_search_response(4, 4));
+        assert!(should_apply_late_auth_revoked(0, 0, 3, 1));
+        assert!(should_apply_late_auth_revoked(0, 0, 2, 1));
+        assert!(!should_apply_late_auth_revoked(2, 0, 3, 1));
+        assert!(!should_apply_late_auth_revoked(2, 0, 3, 2));
+        assert!(!should_apply_late_auth_revoked(0, 2, 3, 1));
+        assert!(!should_apply_late_auth_revoked(0, 0, 3, 3));
     }
 
     #[test]

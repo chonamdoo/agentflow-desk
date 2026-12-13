@@ -4093,7 +4093,7 @@ impl ThreadPane {
         if !was_same_session {
             self.list_state.reset(self.visible_item_count());
         }
-        self.apply_pending_jump_anchor_for_update(was_same_session && !items_changed);
+        self.apply_pending_jump_anchor();
     }
 
     pub fn set_item_thread_ids(&mut self, map: HashMap<String, String>) {
@@ -4115,33 +4115,25 @@ impl ThreadPane {
             fallback_applied: false,
         });
         if self.displayed_session_id.as_deref() == Some(session_id.as_str()) {
-            self.apply_pending_jump_anchor_for_update(false)
+            self.apply_pending_jump_anchor()
         } else {
             None
         }
     }
 
-    fn apply_pending_jump_anchor_for_update(&mut self, unchanged_same_session: bool) -> Option<usize> {
+    fn apply_pending_jump_anchor(&mut self) -> Option<usize> {
         let anchor = self.pending_jump_anchor.as_ref()?.clone();
         if self.displayed_session_id.as_deref() != Some(anchor.session_id.as_str()) {
             return None;
         }
-        let Some(found) = resolve_jump_target_index(
+        let found = resolve_jump_target_index(
             &self.items,
             &self.item_thread_ids,
             &anchor.thread_id,
             &anchor.item_id,
             &anchor.anchor_item_id,
-        ) else {
-            if unchanged_same_session && !self.is_turn_active() {
-                self.pending_jump_anchor = None;
-            }
-            return None;
-        };
+        )?;
         if !found.exact && anchor.fallback_applied {
-            if unchanged_same_session && !self.is_turn_active() {
-                self.pending_jump_anchor = None;
-            }
             return None;
         }
         let prev_revealed = self.revealed_jump_item_id.clone();
