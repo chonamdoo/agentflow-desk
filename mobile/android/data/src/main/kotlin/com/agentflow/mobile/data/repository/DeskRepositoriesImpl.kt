@@ -70,6 +70,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
             ?: return Result.failure(HostNotConnectedException())
         val sessionKey = requestHost.toSessionKey()
         val generation = approvalFeedStore.nextGeneration()
+        val ledgerGeneration = dispatchLedger.currentGeneration()
         return try {
             val snapRes = try {
                 apiService.getSnapshot()
@@ -149,7 +150,10 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
             if (isStillActiveHost(requestHost)) {
                 approvalFeedStore.record(sessionKey, generation, approvalFeedState)
                 if (approvalFeedState is ApprovalFeedState.Loaded) {
-                    dispatchLedger.reconcileAuthoritativePending(approvals.mapTo(mutableSetOf()) { it.approvalId })
+                    dispatchLedger.reconcileAuthoritativePending(
+                        pendingIds = approvals.mapTo(mutableSetOf()) { it.approvalId },
+                        expectedGeneration = ledgerGeneration,
+                    )
                 }
             }
             val statusRes = runCatching { apiService.getBotsStatus() }.getOrNull()
@@ -295,13 +299,15 @@ class ApprovalRepositoryImpl @Inject constructor(
 
     override suspend fun resolveApproval(decision: ApprovalDecision): Result<ApprovalOutcome> {
         val action = if (decision.scope == ApprovalScopeChoice.REJECT) "deny" else "approve"
-        val profile = hostRepository.activeProfile.value
-        if (profile == null) {
+        val requestHost = hostRepository.activeProfile.value
+        val entryGeneration = dispatchLedger.currentGeneration()
+        if (requestHost == null) {
             dispatchLedger.recordBlockedBeforeDispatch(
                 approvalId = decision.approvalId,
                 action = action,
                 nextState = ApprovalLifecycleState.REFUSED,
                 errorCode = "host_not_connected",
+                expectedGeneration = entryGeneration,
             )
             return Result.success(
                 refused(
@@ -310,13 +316,14 @@ class ApprovalRepositoryImpl @Inject constructor(
                 ),
             )
         }
-        if (!MobileScope.isMobileOwner(profile.scope)) {
+        if (!MobileScope.isMobileOwner(requestHost.scope)) {
             dispatchLedger.recordBlockedBeforeDispatch(
                 approvalId = decision.approvalId,
                 action = action,
                 nextState = ApprovalLifecycleState.REFUSED,
                 httpStatus = 403,
                 errorCode = "mobile_readonly",
+                expectedGeneration = entryGeneration,
             )
             return Result.success(
                 refused(
@@ -332,6 +339,7 @@ class ApprovalRepositoryImpl @Inject constructor(
                 action = action,
                 nextState = ApprovalLifecycleState.REFUSED,
                 errorCode = "invalid_digest_or_epoch",
+                expectedGeneration = entryGeneration,
             )
             return Result.success(
                 refused(
@@ -340,12 +348,14 @@ class ApprovalRepositoryImpl @Inject constructor(
                 ),
             )
         }
-        if (!dispatchLedger.tryBeginFlight(decision.approvalId)) {
+        val flightGeneration = dispatchLedger.tryBeginFlightForGeneration(decision.approvalId)
+        if (flightGeneration == null) {
             dispatchLedger.recordBlockedBeforeDispatch(
                 approvalId = decision.approvalId,
                 action = action,
                 nextState = null,
                 errorCode = "concurrent_decision_in_flight",
+                expectedGeneration = entryGeneration,
             )
             return Result.success(
                 ApprovalOutcome(
@@ -380,6 +390,7 @@ class ApprovalRepositoryImpl @Inject constructor(
                     httpStatus = issueResponse.code(),
                     errorCode = code,
                     releaseFlight = true,
+                    expectedGeneration = flightGeneration,
                 )
                 flightSettled = true
                 return Result.success(
@@ -407,6 +418,7 @@ class ApprovalRepositoryImpl @Inject constructor(
                         httpStatus = challengeResponse.code(),
                         errorCode = code,
                         releaseFlight = true,
+                        expectedGeneration = flightGeneration,
                     )
                     flightSettled = true
                     return Result.success(
@@ -425,6 +437,7 @@ class ApprovalRepositoryImpl @Inject constructor(
                         nextState = ApprovalLifecycleState.REFUSED,
                         errorCode = "missing_signing_payload",
                         releaseFlight = true,
+                        expectedGeneration = flightGeneration,
                     )
                     flightSettled = true
                     return Result.success(
@@ -439,6 +452,7 @@ class ApprovalRepositoryImpl @Inject constructor(
                             nextState = ApprovalLifecycleState.REFUSED,
                             errorCode = "biometric_cancelled",
                             releaseFlight = true,
+                            expectedGeneration = flightGeneration,
                         )
                         flightSettled = true
                         return Result.success(
@@ -455,7 +469,32 @@ class ApprovalRepositoryImpl @Inject constructor(
                 ?.takeIf { action == "deny" && it.isNotEmpty() }
                 ?.let { TextFidelity.truncateCodepoints(it, MAX_REASON_CHARS) }
 
-            val recordId = dispatchLedger.beginNetworkDispatch(decision.approvalId, action)
+            if (hostRepository.activeProfile.value != requestHost) {
+                dispatchLedger.recordBlockedBeforeDispatch(
+                    approvalId = decision.approvalId,
+                    action = action,
+                    nextState = ApprovalLifecycleState.REFUSED,
+                    errorCode = "host_session_changed",
+                    releaseFlight = true,
+                    expectedGeneration = flightGeneration,
+                )
+                flightSettled = true
+                return Result.success(
+                    refused(decision.approvalId, "거부 — 호스트 연결이 변경되어 승인을 전송하지 않았습니다"),
+                )
+            }
+
+            val recordId = dispatchLedger.beginNetworkDispatchForGeneration(
+                approvalId = decision.approvalId,
+                action = action,
+                expectedGeneration = flightGeneration,
+            )
+            if (recordId == null) {
+                flightSettled = true
+                return Result.success(
+                    refused(decision.approvalId, "거부 — 호스트 세션이 초기화되어 승인을 전송하지 않았습니다"),
+                )
+            }
             dispatchRecordId = recordId
             val dispatchResponse = apiService.dispatchBotTicket(
                 SignedTicketDispatchRequestDto(
@@ -474,6 +513,7 @@ class ApprovalRepositoryImpl @Inject constructor(
                     httpStatus = dispatchResponse.code(),
                     errorCode = null,
                     nextState = ApprovalLifecycleState.ACCEPTED_AWAITING_SNAPSHOT,
+                    expectedGeneration = flightGeneration,
                 )
                 flightSettled = true
                 Result.success(
@@ -495,6 +535,7 @@ class ApprovalRepositoryImpl @Inject constructor(
                     httpStatus = dispatchResponse.code(),
                     errorCode = code,
                     nextState = nextFailureState(code),
+                    expectedGeneration = flightGeneration,
                 )
                 flightSettled = true
                 Result.success(
@@ -517,9 +558,10 @@ class ApprovalRepositoryImpl @Inject constructor(
                         httpStatus = null,
                         errorCode = "cancelled_after_dispatch",
                         nextState = ApprovalLifecycleState.REFUSED,
+                        expectedGeneration = flightGeneration,
                     )
                 } else {
-                    dispatchLedger.releaseFlightOnException(decision.approvalId)
+                    dispatchLedger.releaseFlightOnException(decision.approvalId, flightGeneration)
                 }
                 flightSettled = true
             }
@@ -535,16 +577,17 @@ class ApprovalRepositoryImpl @Inject constructor(
                         httpStatus = null,
                         errorCode = t::class.simpleName ?: "network_error",
                         nextState = ApprovalLifecycleState.REFUSED,
+                        expectedGeneration = flightGeneration,
                     )
                 } else {
-                    dispatchLedger.releaseFlightOnException(decision.approvalId)
+                    dispatchLedger.releaseFlightOnException(decision.approvalId, flightGeneration)
                 }
                 flightSettled = true
             }
             Result.failure(t)
         } finally {
             if (!flightSettled) {
-                dispatchLedger.releaseFlightOnException(decision.approvalId)
+                dispatchLedger.releaseFlightOnException(decision.approvalId, flightGeneration)
             }
         }
     }

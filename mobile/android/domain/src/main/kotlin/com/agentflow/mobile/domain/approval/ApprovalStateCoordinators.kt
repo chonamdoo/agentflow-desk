@@ -56,11 +56,14 @@ class ApprovalFeedStateStore @Inject constructor() {
 class ApprovalDispatchLedger @Inject constructor() {
     private val lock = Any()
     private val recordSeq = AtomicLong(0L)
+    private var sessionGeneration: Long = 0L
     private val inFlightIds = mutableSetOf<String>()
     private val mutableSnapshot = MutableStateFlow(ApprovalDispatchSnapshot())
     val state: StateFlow<ApprovalDispatchSnapshot> = mutableSnapshot.asStateFlow()
 
     fun snapshot(): ApprovalDispatchSnapshot = mutableSnapshot.value
+
+    fun currentGeneration(): Long = synchronized(lock) { sessionGeneration }
 
     fun stateOf(approvalId: String): ApprovalLifecycleState =
         mutableSnapshot.value.states[approvalId] ?: ApprovalLifecycleState.PENDING
@@ -69,15 +72,17 @@ class ApprovalDispatchLedger @Inject constructor() {
         approvalId in inFlightIds
     }
 
-    fun tryBeginFlight(approvalId: String): Boolean = synchronized(lock) {
+    fun tryBeginFlight(approvalId: String): Boolean = tryBeginFlightForGeneration(approvalId) != null
+
+    fun tryBeginFlightForGeneration(approvalId: String): Long? = synchronized(lock) {
         if (!inFlightIds.add(approvalId)) {
-            return false
+            return null
         }
         val current = mutableSnapshot.value
         mutableSnapshot.value = current.copy(
             states = current.states + (approvalId to ApprovalLifecycleState.DISPATCHING),
         )
-        true
+        sessionGeneration
     }
 
     fun recordBlockedBeforeDispatch(
@@ -87,8 +92,12 @@ class ApprovalDispatchLedger @Inject constructor() {
         httpStatus: Int? = null,
         errorCode: String? = null,
         releaseFlight: Boolean = false,
+        expectedGeneration: Long? = null,
     ) {
         synchronized(lock) {
+            if (expectedGeneration != null && expectedGeneration != sessionGeneration) {
+                return
+            }
             if (releaseFlight) {
                 inFlightIds.remove(approvalId)
             }
@@ -122,7 +131,16 @@ class ApprovalDispatchLedger @Inject constructor() {
     fun beginNetworkDispatch(
         approvalId: String,
         action: String,
-    ): Long = synchronized(lock) {
+    ): Long = requireNotNull(beginNetworkDispatchForGeneration(approvalId, action, null))
+
+    fun beginNetworkDispatchForGeneration(
+        approvalId: String,
+        action: String,
+        expectedGeneration: Long?,
+    ): Long? = synchronized(lock) {
+        if (expectedGeneration != null && expectedGeneration != sessionGeneration) {
+            return null
+        }
         val current = mutableSnapshot.value
         val previousForId = current.metrics.byApprovalId[approvalId] ?: 0
         val nextTotal = current.metrics.totalDispatchAttempts + 1
@@ -156,8 +174,12 @@ class ApprovalDispatchLedger @Inject constructor() {
         httpStatus: Int?,
         errorCode: String?,
         nextState: ApprovalLifecycleState,
+        expectedGeneration: Long? = null,
     ) {
         synchronized(lock) {
+            if (expectedGeneration != null && expectedGeneration != sessionGeneration) {
+                return
+            }
             inFlightIds.remove(approvalId)
             val current = mutableSnapshot.value
             val nextMetrics = current.metrics.copy(
@@ -187,8 +209,14 @@ class ApprovalDispatchLedger @Inject constructor() {
         }
     }
 
-    fun releaseFlightOnException(approvalId: String) {
+    fun releaseFlightOnException(
+        approvalId: String,
+        expectedGeneration: Long? = null,
+    ) {
         synchronized(lock) {
+            if (expectedGeneration != null && expectedGeneration != sessionGeneration) {
+                return
+            }
             inFlightIds.remove(approvalId)
             val current = mutableSnapshot.value
             if (current.states[approvalId] == ApprovalLifecycleState.DISPATCHING) {
@@ -199,8 +227,14 @@ class ApprovalDispatchLedger @Inject constructor() {
         }
     }
 
-    fun reconcileAuthoritativePending(pendingIds: Set<String>) {
+    fun reconcileAuthoritativePending(
+        pendingIds: Set<String>,
+        expectedGeneration: Long? = null,
+    ) {
         synchronized(lock) {
+            if (expectedGeneration != null && expectedGeneration != sessionGeneration) {
+                return
+            }
             val current = mutableSnapshot.value
             val retained = current.states.filter { (id, lifecycle) ->
                 id in inFlightIds ||
@@ -215,6 +249,7 @@ class ApprovalDispatchLedger @Inject constructor() {
 
     fun reset() {
         synchronized(lock) {
+            sessionGeneration += 1L
             inFlightIds.clear()
             mutableSnapshot.value = ApprovalDispatchSnapshot()
         }
