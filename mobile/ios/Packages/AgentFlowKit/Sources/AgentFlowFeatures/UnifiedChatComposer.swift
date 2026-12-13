@@ -89,6 +89,10 @@ struct ComposerFallbackTypography: ViewModifier {
     ).fittingSize.height
     #endif
 
+    private static func centeredVerticalInset(for leading: CGFloat) -> CGFloat {
+        leading / 2
+    }
+
     func body(content: Content) -> some View {
         #if os(iOS)
         let natural = UIFont.systemFont(ofSize: ComposerLayoutMetrics.inputFontSize).lineHeight
@@ -96,7 +100,7 @@ struct ComposerFallbackTypography: ViewModifier {
         let natural = Self.naturalHeight
         #endif
         let leading = max(0, ComposerLayoutMetrics.inputMinHeight - natural)
-        content.lineSpacing(leading).padding(.vertical, leading / 2)
+        content.lineSpacing(leading).padding(.vertical, Self.centeredVerticalInset(for: leading))
     }
 }
 
