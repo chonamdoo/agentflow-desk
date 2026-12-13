@@ -36,6 +36,11 @@ function writeFakeProviderClis(
       "  fi",
       "  exit 0",
       "fi",
+      `read -r state < '${stateFile}'`,
+      'if [ "$state" = "in" ]; then',
+      `  echo '{"type":"result","subtype":"success","is_error":false,"result":"resumed","session_id":"cl-auth-refresh-1"}'`,
+      "  exit 0",
+      "fi",
       `echo '{"type":"result","subtype":"success","is_error":true,"result":"Invalid API key · Please run /login","session_id":"cl-auth-refresh-1","api_error_status":401}'`,
       "exit 1",
       "",
@@ -213,5 +218,51 @@ test.describe("provider login status refresh after auth_required turn", () => {
     ).toBe(true);
     expect(hitCount(claudeHitsFile)).toBeGreaterThan(claudeHitsBefore);
     expect(hitCount(codexHitsFile)).toBe(codexHitsBefore);
+
+    const sends: string[] = [];
+    page.on("request", (request) => {
+      if (request.method() === "POST" && new URL(request.url()).pathname.endsWith("/messages")) {
+        sends.push(new URL(request.url()).pathname);
+      }
+    });
+    await api(page, "PATCH", "/settings", { appearance: { language: "ko" } });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${server.url}/sessions/${created.sessionId}`);
+    const login = page.getByRole("button", { name: "다시 로그인", exact: true });
+    const retry = page.getByRole("button", { name: "이 요청만 다시 시도", exact: true });
+    await expect(login).toBeVisible();
+    await expect(page.getByText(/Invalid API key/)).toHaveCount(1);
+    await expect(page.getByText(/Turn failed/)).toHaveCount(0);
+    const draft = page.getByRole("combobox", { name: "메시지", exact: true });
+    await page.screenshot({ path: test.info().outputPath("expired.png") });
+    await draft.fill("다음 요청은 초안으로 보존");
+    await login.click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await expect(retry).toHaveCount(0);
+    writeFileSync(claudeStateFile, "in\n", "utf8");
+    await dialog.getByRole("button", { name: "완료, 다시 확인" }).click();
+    await expect(retry).toBeVisible();
+    await expect(login).toHaveCount(0);
+    await expect(draft).toHaveValue("다음 요청은 초안으로 보존");
+    expect(sends).toEqual([]);
+    await page.screenshot({ path: test.info().outputPath("signed-in.png") });
+    await retry.click();
+    const path = `/sessions/${created.sessionId}/snapshot`;
+    await expect
+      .poll(async () => {
+        const snap = await api<{ items: { item: { kind: string; input?: { text: string } } }[] }>(
+          page,
+          "GET",
+          path,
+        );
+        return snap.items
+          .filter(({ item }) => item.kind === "user_message")
+          .map(({ item }) => item.input?.text);
+      })
+      .toEqual(["hello", "hello"]);
+    expect(sends).toEqual([`/api/sessions/${created.sessionId}/messages`]);
+    await expect(draft).toHaveValue("다음 요청은 초안으로 보존");
+    await expect(retry).toHaveCount(0);
   });
 });

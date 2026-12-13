@@ -92,13 +92,13 @@ describe("error card sign-in (#672 A3)", () => {
   it("offers the provider sign-in only when the turn failed with auth_required", () => {
     live.check = claudeCheck({});
     const other = renderCard("cli_error", true);
-    expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Sign in again" })).toBeNull();
     expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
     expect(live.setupCalls).toBe(0);
     other.unmount();
 
     renderCard("auth_required", false);
-    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Sign in again" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
   });
 
@@ -114,7 +114,7 @@ describe("error card sign-in (#672 A3)", () => {
     renderCard("auth_required", false);
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+      fireEvent.click(screen.getByRole("button", { name: "Sign in again" }));
     });
     expect(live.loginCommand).toHaveBeenCalledWith("claude");
     const dialog = await screen.findByRole("dialog");
@@ -132,7 +132,7 @@ describe("error card sign-in (#672 A3)", () => {
     const client = new QueryClient();
     const view = render(<Harness client={client} code="auth_required" retryable={false} />);
 
-    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    fireEvent.click(screen.getByRole("button", { name: "Sign in again" }));
     await screen.findByRole("dialog");
     view.rerender(
       <Harness client={client} code="auth_required" retryable={false} showCard={false} />,
