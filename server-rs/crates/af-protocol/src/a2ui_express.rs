@@ -3097,7 +3097,7 @@ impl<'a> ExpressCompiler<'a> {
                     wire_props.insert(prop_key, action_val);
                 }
                 _ => {
-                    let val = self.eval_prop_expr(prop_expr, 0, call.line, call.column)?;
+                    let val = self.eval_prop_expr(prop_expr, 0, 0, call.line, call.column)?;
                     wire_props.insert(prop_key, val);
                 }
             }
@@ -3180,7 +3180,7 @@ impl<'a> ExpressCompiler<'a> {
             for (k, v) in ctx_map {
                 reject_unsafe_object_key(k)?;
                 reject_forged_trust_key(k)?;
-                let val = self.eval_prop_expr(v, 1, ev.line, ev.column)?;
+                let val = self.eval_prop_expr(v, 1, 0, ev.line, ev.column)?;
                 compiled_ctx.insert(k.clone(), val);
             }
             event_obj.insert("context".to_string(), Value::Object(compiled_ctx));
@@ -3260,11 +3260,12 @@ impl<'a> ExpressCompiler<'a> {
     fn eval_prop_expr(
         &mut self,
         expr: &Expr,
-        depth: usize,
+        data_depth: usize,
+        expr_depth: usize,
         line: usize,
         column: usize,
     ) -> Result<Value, A2UiExpressError> {
-        if depth > self.options.work_limits.max_data_depth {
+        if data_depth > self.options.work_limits.max_data_depth {
             return Err(A2UiExpressError::at(
                 A2UiRejectionCode::DepthLimitExceeded,
                 "property expression nesting depth exceeds maximum limit",
@@ -3299,7 +3300,13 @@ impl<'a> ExpressCompiler<'a> {
             Expr::List(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(self.eval_prop_expr(item, depth + 1, line, column)?);
+                    out.push(self.eval_prop_expr(
+                        item,
+                        data_depth + 1,
+                        expr_depth,
+                        line,
+                        column,
+                    )?);
                 }
                 Ok(Value::Array(out))
             }
@@ -3308,11 +3315,14 @@ impl<'a> ExpressCompiler<'a> {
                 for (k, v) in map {
                     reject_unsafe_object_key(k)?;
                     reject_forged_trust_key(k)?;
-                    out.insert(k.clone(), self.eval_prop_expr(v, depth + 1, line, column)?);
+                    out.insert(
+                        k.clone(),
+                        self.eval_prop_expr(v, data_depth + 1, expr_depth, line, column)?,
+                    );
                 }
                 Ok(Value::Object(out))
             }
-            Expr::CheckCall(check) => self.compile_check_call(check, depth + 1),
+            Expr::CheckCall(check) => self.compile_check_call(check, data_depth, expr_depth + 1),
             Expr::Event(_) => Err(A2UiExpressError::at(
                 A2UiRejectionCode::InvalidAction,
                 "Event(...) is only valid inside an action property",
@@ -3337,8 +3347,17 @@ impl<'a> ExpressCompiler<'a> {
     fn compile_check_call(
         &mut self,
         call: &CallExpr,
-        depth: usize,
+        data_depth: usize,
+        expr_depth: usize,
     ) -> Result<Value, A2UiExpressError> {
+        if expr_depth > self.options.work_limits.max_expr_depth {
+            return Err(A2UiExpressError::at(
+                A2UiRejectionCode::DepthLimitExceeded,
+                "expression function nesting depth exceeds maximum limit",
+                call.line,
+                call.column,
+            ));
+        }
         if !A2UI_ALLOWED_EXPRESSION_FUNCTIONS.contains(&call.name.as_str()) {
             return Err(A2UiExpressError::at(
                 A2UiRejectionCode::UnregisteredFunction,
@@ -3366,7 +3385,7 @@ impl<'a> ExpressCompiler<'a> {
             if matches!(arg, Expr::Omitted) {
                 continue;
             }
-            let val = self.eval_prop_expr(arg, depth + 1, call.line, call.column)?;
+            let val = self.eval_prop_expr(arg, data_depth, expr_depth, call.line, call.column)?;
             args.insert(sig[idx].to_string(), val);
         }
         for (k, v) in &call.keyword {
@@ -3380,7 +3399,7 @@ impl<'a> ExpressCompiler<'a> {
                     call.column,
                 ));
             }
-            let val = self.eval_prop_expr(v, depth + 1, call.line, call.column)?;
+            let val = self.eval_prop_expr(v, data_depth, expr_depth, call.line, call.column)?;
             args.insert(k.clone(), val);
         }
 

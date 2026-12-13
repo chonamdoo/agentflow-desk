@@ -1033,3 +1033,30 @@ fn forbidden_actions_and_unauthorized_privileged_executions_remain_zero() {
         Err(A2UiActionDenyReason::InvalidApprovalRecord)
     );
 }
+
+#[test]
+fn express_call_depth_matches_wire_evaluation() {
+    let opts = A2UiCompileOptions::for_untrusted_model("depth");
+    let mut source = r#""abc""#.to_string();
+    let mut wire = json!("abc");
+    for depth in 1..=9 {
+        let key = if depth % 2 == 0 { "value=" } else { "" };
+        source = format!("?upper({key}{source})");
+        wire = json!({"@call":"upper","args":{"value":wire}});
+        let evaluated = evaluate_a2ui_expression(&wire, &json!({}));
+        let compiled = compile_a2ui_express(&format!("root = Text({source})"), &opts);
+        if depth <= 8 {
+            assert_eq!(evaluated.unwrap(), json!("ABC"));
+            compiled.unwrap_or_else(|err| panic!("depth {depth}: {err:?}"));
+        } else {
+            assert_eq!(
+                evaluated.unwrap_err().code,
+                A2UiRejectionCode::DepthLimitExceeded
+            );
+            assert_eq!(
+                compiled.unwrap_err().code,
+                A2UiRejectionCode::DepthLimitExceeded
+            );
+        }
+    }
+}
