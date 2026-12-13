@@ -23,7 +23,6 @@ pub struct AuthorizedProviderAccounts {
     pub count: usize,
     pub labels: Vec<String>,
     pub ids: Vec<String>,
-    pub allowed_accounts: Vec<String>,
 }
 
 pub fn is_extended_policy_request(body: &Value) -> bool {
@@ -437,10 +436,11 @@ pub fn resolve_authorized_provider_accounts(
                 }
             })
             .collect();
+        let mut seen = BTreeSet::new();
         let mut ids = Vec::new();
         let mut labels = Vec::new();
         for (id, show_label) in show_entries {
-            if inactive_db.contains(&id) {
+            if inactive_db.contains(&id) || !seen.insert(id.clone()) {
                 continue;
             }
             if let Some(lbl) = db_labels_by_id
@@ -454,36 +454,25 @@ pub fn resolve_authorized_provider_accounts(
             ids.push(id);
         }
         let count = ids.len();
-        return AuthorizedProviderAccounts {
-            count,
-            labels,
-            allowed_accounts: ids.clone(),
-            ids,
-        };
+        return AuthorizedProviderAccounts { count, labels, ids };
     }
 
+    let mut seen = BTreeSet::new();
     let mut ids = Vec::new();
     let mut labels = Vec::new();
-    let count = active_db.len();
     for (id, label) in active_db {
-        if !id.is_empty() {
+        if !id.is_empty() && seen.insert(id.clone()) {
             ids.push(id);
-        }
-        if let Some(lbl) = label {
-            labels.push(lbl);
+            if let Some(lbl) = label {
+                labels.push(lbl);
+            }
         }
     }
-    let allowed_accounts = if ids.is_empty() && usable {
-        vec![DEFAULT_ACCOUNT_ID.to_string()]
-    } else {
-        ids.clone()
-    };
-    AuthorizedProviderAccounts {
-        count,
-        labels,
-        ids,
-        allowed_accounts,
+    if ids.is_empty() && usable {
+        ids.push(DEFAULT_ACCOUNT_ID.to_string());
     }
+    let count = ids.len();
+    AuthorizedProviderAccounts { count, labels, ids }
 }
 
 fn extract_show_unit_models(unit: &Value) -> Option<Vec<ReviewModelSupport>> {
@@ -676,7 +665,7 @@ pub fn build_review_support_catalog(
             usable,
             unusable_reason,
             supports_effort,
-            allowed_accounts: resolved_accounts.allowed_accounts,
+            allowed_accounts: resolved_accounts.ids,
             models,
             enforce_model_catalog,
         });

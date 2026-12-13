@@ -777,7 +777,7 @@ async fn build_review_status_bundle(
         "revision": parsed_policy.revision,
         "policy": parsed_policy.policy,
         "hasExtendedPolicy": parsed_policy.has_extended_policy,
-        "policyParseError": parsed_policy.policy_error,
+        "policyParseError": parsed_policy.policy_parse_error,
         "stackPolicies": parsed_policy.stack_policies,
         "stackConflict": parsed_policy.stack_conflict,
         "declared": declared,

@@ -2011,4 +2011,237 @@ mod policy_v9_e2e {
             h.read_af_log()
         );
     }
+
+    #[tokio::test]
+    async fn r2_regression_missing_slots_invalid_and_account_display_parity() {
+        let h = PolicyHarness::start("r2-regressions").await;
+        let port = h.server.port();
+
+        let (st, created) = http_req(
+            port,
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "review-policy-r2-reg",
+                "path": h.repo_dir.to_string_lossy()
+            })),
+        )
+        .await;
+        assert!(st.is_success(), "create project failed: {st} {created}");
+        let pid = created["project"]["id"]
+            .as_str()
+            .expect("project id")
+            .to_string();
+
+        h.write_kit(&["afdesk/1", "afdesk/6", "afdesk/9"], &["claude", "codex"]);
+
+        h.write_show(&json!({
+            "units": [
+                {
+                    "provider": "claude",
+                    "pinned": true,
+                    "launcher": "/usr/local/bin/claude",
+                    "credential": "host_session"
+                },
+                {
+                    "provider": "codex",
+                    "pinned": true,
+                    "launcher": "/usr/local/bin/codex",
+                    "credential": "seeded_login"
+                }
+            ],
+            "backend": "sandbox",
+            "floor": "cross_provider",
+            "required": 2,
+            "profile": "default",
+            "declared": { "slots": [{ "provider": "claude" }], "max_parallel": 1 }
+        }));
+
+        let (st, legacy_status) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/af/review/status?projectId={pid}&refresh=1"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(legacy_status["hasExtendedPolicy"], json!(false));
+        assert_eq!(legacy_status["policyParseError"], Value::Null);
+        assert!(legacy_status.get("policyError").is_none());
+
+        let claude_omitted = legacy_status["units"]
+            .as_array()
+            .expect("units")
+            .iter()
+            .find(|u| u["provider"] == "claude")
+            .expect("claude");
+        assert_eq!(claude_omitted["usable"], json!(true));
+        assert_eq!(claude_omitted["accountCount"], json!(1));
+        assert_eq!(claude_omitted["accountIds"], json!(["default"]));
+
+        h.clear_af_log();
+        let (st, legacy_ok) = http_req(
+            port,
+            Method::PUT,
+            "/api/af/review/config",
+            Some(json!({
+                "projectId": pid,
+                "slots": [{ "provider": "claude" }],
+                "maxParallel": 1
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "legacy write on absent policy: {legacy_ok}"
+        );
+        assert!(
+            h.read_af_log()
+                .iter()
+                .any(|line| line.starts_with("review set")),
+            "expected legacy af review set write when policy is absent"
+        );
+
+        h.clear_af_log();
+        let (st, omitted_default_ok) = http_req(
+            port,
+            Method::PUT,
+            "/api/af/review/config",
+            Some(json!({
+                "projectId": pid,
+                "parallel": false,
+                "maxRounds": 2,
+                "slots": [{
+                    "id": "slot-claude-default",
+                    "primary": { "provider": "claude", "accountId": "default" },
+                    "backups": []
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "usable provider with omitted accounts and 0 DB accounts allows displayed default: {omitted_default_ok}"
+        );
+
+        h.clear_af_log();
+        let (st, omitted_other_denied) = http_req(
+            port,
+            Method::PUT,
+            "/api/af/review/config",
+            Some(json!({
+                "projectId": pid,
+                "parallel": false,
+                "maxRounds": 2,
+                "slots": [{
+                    "id": "slot-claude-other",
+                    "primary": { "provider": "claude", "accountId": "acc-unauth" },
+                    "backups": []
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(
+            omitted_other_denied["error"]["code"],
+            json!("unauthorized_account")
+        );
+        assert!(
+            h.read_af_log()
+                .iter()
+                .all(|line| !line.starts_with("review set")),
+            "unauthorized account must not invoke af review set"
+        );
+
+        h.write_show(&json!({
+            "units": [
+                {
+                    "provider": "claude",
+                    "pinned": true,
+                    "launcher": "/usr/local/bin/claude",
+                    "credential": "host_session",
+                    "accounts": []
+                }
+            ],
+            "backend": "sandbox",
+            "floor": "cross_provider",
+            "required": 2,
+            "revision": "rev-1",
+            "parallel": true,
+            "max_rounds": 2
+        }));
+
+        let (st, broken_status) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/af/review/status?projectId={pid}&refresh=1"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(broken_status["hasExtendedPolicy"], json!(true));
+        assert_eq!(broken_status["policy"], Value::Null);
+        assert!(broken_status["policyParseError"].is_string());
+        assert!(broken_status.get("policyError").is_none());
+
+        let claude_explicit_empty = broken_status["units"]
+            .as_array()
+            .expect("units")
+            .iter()
+            .find(|u| u["provider"] == "claude")
+            .expect("claude");
+        assert_eq!(claude_explicit_empty["usable"], json!(true));
+        assert_eq!(claude_explicit_empty["accountCount"], json!(0));
+        assert_eq!(claude_explicit_empty["accountIds"], json!([]));
+
+        h.clear_af_log();
+        let (st, blocked_legacy_missing_slots) = http_req(
+            port,
+            Method::PUT,
+            "/api/af/review/config",
+            Some(json!({
+                "projectId": pid,
+                "slots": [{ "provider": "claude" }],
+                "maxParallel": 1
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(
+            blocked_legacy_missing_slots["error"]["code"],
+            json!("review_policy_required")
+        );
+
+        let (st, explicit_empty_default_denied) = http_req(
+            port,
+            Method::PUT,
+            "/api/af/review/config",
+            Some(json!({
+                "projectId": pid,
+                "revision": "rev-1",
+                "parallel": false,
+                "maxRounds": 2,
+                "slots": [{
+                    "id": "slot-claude-empty",
+                    "primary": { "provider": "claude", "accountId": "default" },
+                    "backups": []
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(
+            explicit_empty_default_denied["error"]["code"],
+            json!("unauthorized_account")
+        );
+        assert!(
+            h.read_af_log()
+                .iter()
+                .all(|line| !line.starts_with("review set")),
+            "missing-slots legacy overwrite and explicit empty accounts default save must perform 0 writes: {:?}",
+            h.read_af_log()
+        );
+    }
 }
