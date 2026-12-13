@@ -4854,6 +4854,11 @@ async fn handle_bot_subroute(
             .map(ToString::to_string);
         let expected_epoch = body.get("expectedPolicyEpoch").and_then(Value::as_i64);
         let approval_id = aid.to_string();
+        let actor = if ctx.actor.trim().is_empty() {
+            "local-human".to_string()
+        } else {
+            ctx.actor.to_string()
+        };
         let bid_for_genui = bot_id.clone();
         let aid_for_genui = aid.to_string();
         let decision_for_genui = decision.clone();
@@ -4867,7 +4872,7 @@ async fn handle_bot_subroute(
                 expected_payload_sha256: expected_sha.as_deref(),
                 expected_policy_epoch: expected_epoch,
                 channel: channel.as_deref(),
-                actor: "local-human",
+                actor: &actor,
             })
         })
         .await;
