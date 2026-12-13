@@ -170,6 +170,7 @@ struct ParsedAgent {
     title: String,
     summary: String,
     instructions_md: String,
+    routines: Vec<Value>,
 }
 
 fn jstr<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -397,6 +398,7 @@ fn push_yaml_agent(
         title,
         summary,
         instructions_md,
+        routines: Vec::new(),
     });
     r.clear();
     g.clear();
@@ -533,6 +535,7 @@ fn parse_markdown(raw: &str, fallback: &str, dropped: &mut Vec<String>) -> Parse
         title,
         summary,
         instructions_md,
+        routines: Vec::new(),
     }
 }
 
@@ -567,11 +570,34 @@ fn parse_json_recipe(raw: &str, fallback: &str, dropped: &mut Vec<String>) -> Op
     )
     .map(str::to_string)
     .unwrap_or_else(|| format!("# {title}\n\n{summary}"));
+    let mut routines = Vec::new();
+    if let Some(arr) = obj.get("routines").and_then(Value::as_array) {
+        let mut forced_pause = false;
+        for item in arr.iter().take(32) {
+            let Some(robj) = item.as_object() else {
+                continue;
+            };
+            let has_identity = jstr(item, &["routineId", "title", "promptMd"]).is_some();
+            if !has_identity {
+                continue;
+            }
+            if robj.get("paused").and_then(Value::as_bool) == Some(false) {
+                forced_pause = true;
+            }
+            let mut normalized = robj.clone();
+            normalized.insert("paused".to_string(), json!(true));
+            routines.push(Value::Object(normalized));
+        }
+        if forced_pause {
+            dropped.push("routines[].paused".to_string());
+        }
+    }
     Some(ParsedAgent {
         slug: normalize_slug(&title, "imported-json-bot"),
         title,
         summary,
         instructions_md,
+        routines,
     })
 }
 
@@ -612,6 +638,7 @@ fn extract_agents(
             title: fallback.to_string(),
             summary: "가져온 번들로 생성된 안전한 읽기 전용 봇".to_string(),
             instructions_md: format!("# {fallback}\n\n안전한 읽기 전용 모드로 동작합니다."),
+            routines: Vec::new(),
         });
     }
     agents
@@ -754,7 +781,7 @@ async fn persist_preview_resp(
     let pack_id = pack_id_override
         .map(str::to_string)
         .unwrap_or_else(|| format!("pack-{}", chosen.slug));
-    let pack = json!({ "packId": pack_id, "packVersion": 1, "title": chosen.title, "summary": chosen.summary, "instructionsMd": chosen.instructions_md, "skills": [], "autonomyLevel": 0, "providerBinding": Value::Null, "enabledCapabilities": [] });
+    let pack = json!({ "packId": pack_id, "packVersion": 1, "title": chosen.title, "summary": chosen.summary, "instructionsMd": chosen.instructions_md, "skills": [], "routines": chosen.routines, "autonomyLevel": 0, "providerBinding": Value::Null, "enabledCapabilities": [] });
     let pack_sha = sha256_lower_hex(format!("pack:{bundle_sha}").as_bytes());
     let prev_sha =
         sha256_lower_hex(format!("{bundle_sha}:{pack_sha}:{format}:{}", chosen.slug).as_bytes());
@@ -951,7 +978,15 @@ async fn handle_template_preview(
         })?;
     if ctx.body.iter().any(|b| !b.is_ascii_whitespace()) {
         let body = ctx.parse_json()?;
-        if let Some(req_ver) = body.get("packVersion").and_then(Value::as_i64) {
+        if let Some(raw_ver) = body.get("packVersion")
+            && !raw_ver.is_null()
+        {
+            let Some(req_ver) = raw_ver.as_i64().filter(|v| *v >= 1) else {
+                return Err(bad(
+                    "invalid_pack_version",
+                    "packVersion must be a positive integer",
+                ));
+            };
             let current_ver = tpl.listing["packVersion"].as_i64().unwrap_or(1);
             if req_ver != current_ver {
                 return Err(api(

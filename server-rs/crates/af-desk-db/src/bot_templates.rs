@@ -107,13 +107,17 @@ fn insert_intent_row(
 }
 
 fn live_policy_epoch_on_conn(conn: &rusqlite::Connection) -> Result<i64, DbError> {
-    let max_bot_epoch: i64 = conn
-        .query_row("SELECT COALESCE(MAX(policy_epoch), 1) FROM bots", [], |r| {
-            r.get(0)
-        })
-        .unwrap_or(1);
-    let estop_epoch = crate::write_bots::estop_epoch_on_conn(conn)?;
-    Ok(max_bot_epoch.max(estop_epoch.saturating_add(1)).max(1))
+    let bot_epoch_delta: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(CASE WHEN policy_epoch > 1 THEN policy_epoch - 1 ELSE 0 END), 0) FROM bots",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?
+        .max(0);
+    let estop_epoch = crate::write_bots::estop_epoch_on_conn(conn)?.max(0);
+    Ok(1i64
+        .saturating_add(bot_epoch_delta)
+        .saturating_add(estop_epoch))
 }
 
 fn ensure_estop_inactive_on_conn(conn: &rusqlite::Connection) -> Result<(), DbError> {
@@ -529,7 +533,7 @@ impl DeskDb {
         }
         let now = now_millis();
 
-        let pack_json_opt = self.with_conn(|conn| {
+        let bot_id = self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_estop_inactive_on_conn(tx)?;
                 let appr_row: Option<(String, String, i64, String, i64)> = tx
@@ -664,87 +668,85 @@ impl DeskDb {
                     ));
                 }
                 void_open_approvals_for_intent(tx, tid, Some(aid))?;
-                Ok(intent.pack_json)
-            })
-        })?;
 
-        let parsed: Value = pack_json_opt
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or(Value::Null);
-        let pick = |key: &str, fallback: &str| {
-            parsed
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(fallback)
-                .to_string()
-        };
-        let mut bot_payload = json!({
-            "slug": input.slug,
-            "displayName": pick("title", &input.display_name),
-            "kind": "specialist",
-            "role": pick("summary", &input.role),
-            "instructionsMd": pick("instructionsMd", &input.instructions_md),
-            "autonomyLevel": 0,
-            "writeMode": "read_only",
-            "approvalMode": "ask_every_time",
-            "execTier": 1,
-        });
-        if let Some(origin) = &input.origin_template_id
-            && let Some(obj) = bot_payload.as_object_mut()
-        {
-            obj.insert("originTemplateId".to_string(), json!(origin));
-        }
-
-        let created = match self.create_bot(&bot_payload) {
-            Ok(v) => v,
-            Err(err) => {
-                let _ = self.with_conn(|conn| {
-                    with_write_tx(conn, |tx| {
-                        tx.execute(
-                            "UPDATE owner_install_approvals SET status = 'void', consumed_at = NULL \
-                             WHERE approval_id = ?1 AND status = 'consumed'",
-                            params![aid],
-                        )?;
-                        Ok(())
-                    })
+                let parsed: Value = intent
+                    .pack_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or(Value::Null);
+                let pick = |key: &str, fallback: &str| {
+                    parsed
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(fallback)
+                        .to_string()
+                };
+                let mut bot_payload = json!({
+                    "slug": input.slug,
+                    "displayName": pick("title", &input.display_name),
+                    "kind": "specialist",
+                    "role": pick("summary", &input.role),
+                    "instructionsMd": pick("instructionsMd", &input.instructions_md),
+                    "autonomyLevel": 0,
+                    "writeMode": "read_only",
+                    "approvalMode": "ask_every_time",
+                    "execTier": 1,
                 });
-                return Err(err);
-            }
-        };
-        let bot_id = created
-            .get("botId")
-            .or_else(|| created.get("bot").and_then(|b| b.get("botId")))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if bot_id.is_empty() {
-            let _ = self.with_conn(|conn| {
-                with_write_tx(conn, |tx| {
-                    tx.execute(
-                        "UPDATE owner_install_approvals SET status = 'void', consumed_at = NULL \
-                         WHERE approval_id = ?1 AND status = 'consumed'",
-                        params![aid],
-                    )?;
-                    Ok(())
-                })
-            });
-            return Err(invalid(
-                "bot_provision_failed",
-                "Provisioned bot did not return botId",
-            ));
-        }
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                tx.execute(
+                if let Some(origin) = &input.origin_template_id
+                    && let Some(obj) = bot_payload.as_object_mut()
+                {
+                    obj.insert("originTemplateId".to_string(), json!(origin));
+                }
+
+                let bot_id =
+                    crate::write_bots::create_bot_on_tx(tx, &bot_payload, "desktop_owner:local")?;
+                if bot_id.is_empty() {
+                    return Err(invalid(
+                        "bot_provision_failed",
+                        "Provisioned bot did not return botId",
+                    ));
+                }
+                if let Some(routines) = parsed.get("routines").and_then(Value::as_array) {
+                    let mut seen_ids = std::collections::HashSet::new();
+                    for routine in routines.iter().take(32) {
+                        let Some(obj) = routine.as_object() else {
+                            continue;
+                        };
+                        let rid_key = obj
+                            .get("routineId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        if let Some(ref key) = rid_key
+                            && !seen_ids.insert(key.clone())
+                        {
+                            continue;
+                        }
+                        let mut sanitized = obj.clone();
+                        sanitized.insert("paused".to_string(), json!(true));
+                        crate::write_bots::create_bot_routine_on_tx(
+                            tx,
+                            &bot_id,
+                            &Value::Object(sanitized),
+                        )?;
+                    }
+                }
+                let committed = tx.execute(
                     "UPDATE p45_install_intents SET state = 'committed', provisioned_bot_id = ?1, \
                      approval_id = ?2, pack_sha256 = ?3, updated_at = ?4 \
                      WHERE intent_id = ?5 AND state = 'previewed'",
                     params![bot_id, aid, pack_sha, now, tid],
                 )?;
-                Ok(())
+                if committed == 0 {
+                    return Err(conflict(
+                        "intent_already_finalized",
+                        "Install intent could not be finalized",
+                    ));
+                }
+                Ok(bot_id)
             })
         })?;
         Ok(

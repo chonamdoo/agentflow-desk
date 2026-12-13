@@ -1793,6 +1793,237 @@ pub(crate) fn backfill_subscription_bot_channel_bindings_on_conn(
     })
 }
 
+pub(crate) fn create_bot_on_tx(
+    tx: &Connection,
+    input: &Value,
+    actor: &str,
+) -> Result<String, DbError> {
+    let mut settings = BotChatSettingsPatch::parse(input)?;
+    let lock_read_only = should_force_bot_read_only_on_create(input);
+    if lock_read_only {
+        settings.write_mode = Some(Some("read_only"));
+    }
+    settings.execution_mode = settings.execution_mode.or(Some(SINGLE_PASS));
+    let bot_id = input
+        .get("botId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(new_uuid);
+    let requested_display_name = input
+        .get("displayName")
+        .or_else(|| input.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Bot")
+        .to_string();
+    let requested_slug = input
+        .get("slug")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("bot-{}", bot_id.chars().take(8).collect::<String>()));
+    let kind = input
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|k| matches!(*k, "primary" | "specialist" | "ephemeral"))
+        .unwrap_or("specialist")
+        .to_string();
+    let role = input
+        .get("role")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("assistant")
+        .to_string();
+    let requested_soul_sha = input.get("soulSha256").and_then(Value::as_str);
+    let parsed_approval_level = parse_bot_approval_mode(input)?;
+    let autonomy_level = input
+        .get("autonomyLevel")
+        .and_then(Value::as_i64)
+        .or(parsed_approval_level)
+        .unwrap_or(0)
+        .clamp(0, 3);
+    let avatar_seed = parse_optional_clean_patch_text(
+        input,
+        &["avatarSeed", "avatar_seed"],
+        "invalid_avatar_seed",
+        "avatarSeed",
+    )?
+    .flatten();
+    let exec_host_id = parse_optional_clean_patch_text(
+        input,
+        &["execHostId", "exec_host_id"],
+        "invalid_exec_host_id",
+        "execHostId",
+    )?
+    .flatten();
+    let exec_tier = input
+        .get("execTier")
+        .and_then(Value::as_i64)
+        .filter(|v| *v == 1 || *v == 2)
+        .unwrap_or(1);
+    let binding_id = input
+        .get("bindingId")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let parent_bot_id = input
+        .get("parentBotId")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let expires_at = input.get("expiresAt").and_then(Value::as_i64);
+    if kind == "ephemeral" && (parent_bot_id.is_none() || expires_at.is_none()) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_bot",
+            message: "Ephemeral bot requires parentBotId and expiresAt".to_string(),
+        });
+    }
+    let now = now_millis();
+    if let Some(ref host_id) = exec_host_id {
+        validate_bot_exec_host_assignment_on_conn(tx, host_id)?;
+    }
+    let display_name = unique_bot_display_name(tx, &requested_display_name)?;
+    let slug = unique_bot_slug(tx, &requested_slug)?;
+    let soul_sha = ensure_sha256(
+        requested_soul_sha,
+        &format!("{bot_id}:{display_name}:{role}"),
+    );
+    tx.execute(
+        "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, \
+         autonomy_level, exec_tier, binding_id, policy_epoch, state, parent_bot_id, \
+         expires_at, created_at, updated_at, exec_host_id, origin_template_id, avatar_seed) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, 'active', ?10, ?11, ?12, ?12, ?13, ?14, ?15)",
+        params![
+            bot_id,
+            slug,
+            display_name,
+            kind,
+            role,
+            soul_sha,
+            autonomy_level,
+            exec_tier,
+            binding_id,
+            parent_bot_id,
+            expires_at,
+            now,
+            exec_host_id,
+            input.get("originTemplateId").and_then(Value::as_str),
+            avatar_seed
+        ],
+    )?;
+    settings.persist(tx, &bot_id, now)?;
+    crate::write::set_policy_flag_on_tx(
+        tx,
+        &format!("bot_write_mode_actor:{bot_id}"),
+        actor.trim(),
+        now,
+    )?;
+    if lock_read_only {
+        tx.execute(
+            "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, '1', ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![format!("bot_write_mode_locked:{bot_id}"), now],
+        )?;
+    }
+    append_event_on_conn(
+        tx,
+        None,
+        "bot.created",
+        &json!({ "botId": bot_id, "slug": slug }),
+    )?;
+    Ok(bot_id)
+}
+
+pub(crate) fn create_bot_routine_on_tx(
+    tx: &Connection,
+    bid: &str,
+    body: &Value,
+) -> Result<String, DbError> {
+    crate::validation::validate_schedule_payload_dates(body)?;
+    if let Some(trig) = body.get("trigger") {
+        crate::validation::validate_schedule_payload_dates(trig)?;
+    }
+    let paused = body.get("paused").and_then(Value::as_bool).unwrap_or(true);
+    let raw_id = body
+        .get("routineId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(new_uuid);
+    let routine_id = if raw_id.starts_with(&format!("{bid}:")) {
+        raw_id
+    } else {
+        format!("{bid}:{raw_id}")
+    };
+    let watch_id = format!("rt_{bid}_{routine_id}")
+        .chars()
+        .take(128)
+        .collect::<String>();
+    let mut meta = body.as_object().cloned().unwrap_or_default();
+    meta.remove("routineId");
+    meta.remove("paused");
+    normalize_routine_meta_fields(&mut meta);
+    let watermark_json = serde_json::to_string(&json!({ "routineMeta": Value::Object(meta) }))?;
+    let pipeline_state = if paused { "paused" } else { "enabled" };
+    let now = now_millis();
+    if !paused {
+        ensure_not_estopped_on_conn(tx)?;
+    }
+    let dup: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM bot_watch_cursors WHERE bot_id = ?1 AND routine_id = ?2 LIMIT 1",
+            params![bid, routine_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if dup.is_some() {
+        return Err(DbError::Conflict {
+            code: "routine_exists",
+            message: format!("Routine {routine_id} already exists"),
+        });
+    }
+    tx.execute(
+        "INSERT INTO bot_watch_cursors \
+         (watch_id, bot_id, routine_id, baseline_recorded, change_seq, last_digest_sha256, \
+          watermark_json, consecutive_errors, needs_you_card_id, watch_disabled, updated_at) \
+         VALUES (?1, ?2, ?3, 0, 0, NULL, ?4, 0, NULL, ?5, ?6)",
+        params![
+            watch_id,
+            bid,
+            routine_id,
+            watermark_json,
+            i64::from(paused),
+            now
+        ],
+    )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO trigger_routine_state \
+         (routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state) \
+         VALUES (?1, ?2, NULL, 0, ?3)",
+        params![routine_id, bid, pipeline_state],
+    )?;
+    append_event_on_conn(
+        tx,
+        None,
+        "bot.routine.created",
+        &json!({ "botId": bid, "routineId": routine_id }),
+    )?;
+    append_schedule_updated_on_conn(
+        tx,
+        &ScheduleUpdatedEvent {
+            action: "routine_created",
+            bot_id: Some(bid),
+            routine_id: Some(&routine_id),
+            run_id: None,
+            paused: Some(paused),
+            estop: None,
+        },
+    )?;
+    Ok(routine_id)
+}
+
 impl DeskDb {
     /// Returns the current emergency-stop flag and its last update timestamp.
     pub fn get_estop(&self) -> Result<(bool, i64), DbError> {
@@ -1890,147 +2121,8 @@ impl DeskDb {
     }
 
     pub fn create_bot_with_actor(&self, input: &Value, actor: &str) -> Result<Value, DbError> {
-        let mut settings = BotChatSettingsPatch::parse(input)?;
-        let lock_read_only = should_force_bot_read_only_on_create(input);
-        if lock_read_only {
-            settings.write_mode = Some(Some("read_only"));
-        }
-        settings.execution_mode = settings.execution_mode.or(Some(SINGLE_PASS));
-        let bot_id = input
-            .get("botId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(new_uuid);
-        let requested_display_name = input
-            .get("displayName")
-            .or_else(|| input.get("name"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Bot")
-            .to_string();
-        let requested_slug = input
-            .get("slug")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("bot-{}", bot_id.chars().take(8).collect::<String>()));
-        let kind = input
-            .get("kind")
-            .and_then(Value::as_str)
-            .filter(|k| matches!(*k, "primary" | "specialist" | "ephemeral"))
-            .unwrap_or("specialist")
-            .to_string();
-        let role = input
-            .get("role")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("assistant")
-            .to_string();
-        let requested_soul_sha = input.get("soulSha256").and_then(Value::as_str);
-        let parsed_approval_level = parse_bot_approval_mode(input)?;
-        let autonomy_level = input
-            .get("autonomyLevel")
-            .and_then(Value::as_i64)
-            .or(parsed_approval_level)
-            .unwrap_or(0)
-            .clamp(0, 3);
-        let avatar_seed = parse_optional_clean_patch_text(
-            input,
-            &["avatarSeed", "avatar_seed"],
-            "invalid_avatar_seed",
-            "avatarSeed",
-        )?
-        .flatten();
-        let exec_host_id = parse_optional_clean_patch_text(
-            input,
-            &["execHostId", "exec_host_id"],
-            "invalid_exec_host_id",
-            "execHostId",
-        )?
-        .flatten();
-        let exec_tier = input
-            .get("execTier")
-            .and_then(Value::as_i64)
-            .filter(|v| *v == 1 || *v == 2)
-            .unwrap_or(1);
-        let binding_id = input
-            .get("bindingId")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let parent_bot_id = input
-            .get("parentBotId")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let expires_at = input.get("expiresAt").and_then(Value::as_i64);
-        if kind == "ephemeral" && (parent_bot_id.is_none() || expires_at.is_none()) {
-            return Err(DbError::InvalidInput {
-                code: "invalid_bot",
-                message: "Ephemeral bot requires parentBotId and expiresAt".to_string(),
-            });
-        }
-        let now = now_millis();
-        let bid = bot_id.clone();
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                if let Some(ref host_id) = exec_host_id {
-                    validate_bot_exec_host_assignment_on_conn(tx, host_id)?;
-                }
-                let display_name =
-                    unique_bot_display_name(tx, &requested_display_name)?;
-                let slug = unique_bot_slug(tx, &requested_slug)?;
-                let soul_sha = ensure_sha256(
-                    requested_soul_sha,
-                    &format!("{bid}:{display_name}:{role}"),
-                );
-                tx.execute(
-                    "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, \
-                     autonomy_level, exec_tier, binding_id, policy_epoch, state, parent_bot_id, \
-                     expires_at, created_at, updated_at, exec_host_id, origin_template_id, avatar_seed) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, 'active', ?10, ?11, ?12, ?12, ?13, ?14, ?15)",
-                    params![
-                        bid,
-                        slug,
-                        display_name,
-                        kind,
-                        role,
-                        soul_sha,
-                        autonomy_level,
-                        exec_tier,
-                        binding_id,
-                        parent_bot_id,
-                        expires_at,
-                        now,
-                        exec_host_id,
-                        input.get("originTemplateId").and_then(Value::as_str),
-                        avatar_seed
-                    ],
-                )?;
-                settings.persist(tx, &bid, now)?;
-                crate::write::set_policy_flag_on_tx(
-                    tx,
-                    &format!("bot_write_mode_actor:{bid}"),
-                    actor.trim(),
-                    now,
-                )?;
-                if lock_read_only {
-                    tx.execute(
-                        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, '1', ?2) \
-                         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                        params![format!("bot_write_mode_locked:{bid}"), now],
-                    )?;
-                }
-                append_event_on_conn(
-                    tx,
-                    None,
-                    "bot.created",
-                    &json!({ "botId": bid, "slug": slug }),
-                )?;
-                Ok(())
-            })
-        })?;
+        let bot_id =
+            self.with_conn(|conn| with_write_tx(conn, |tx| create_bot_on_tx(tx, input, actor)))?;
         self.get_bot(&bot_id)
     }
 
@@ -5407,10 +5499,6 @@ impl DeskDb {
     }
 
     pub fn create_bot_routine(&self, bot_id: &str, body: &Value) -> Result<Value, DbError> {
-        crate::validation::validate_schedule_payload_dates(body)?;
-        if let Some(trig) = body.get("trigger") {
-            crate::validation::validate_schedule_payload_dates(trig)?;
-        }
         let bot = self.get_bot(bot_id)?;
         let bid = bot
             .get("botId")
@@ -5423,89 +5511,8 @@ impl DeskDb {
                 message: format!("Bot {bid} is archived"),
             });
         }
-        let paused = body.get("paused").and_then(Value::as_bool).unwrap_or(true);
-        let raw_id = body
-            .get("routineId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(new_uuid);
-        let routine_id = if raw_id.starts_with(&format!("{bid}:")) {
-            raw_id
-        } else {
-            format!("{bid}:{raw_id}")
-        };
-        let watch_id = format!("rt_{bid}_{routine_id}")
-            .chars()
-            .take(128)
-            .collect::<String>();
-        let mut meta = body.as_object().cloned().unwrap_or_default();
-        meta.remove("routineId");
-        meta.remove("paused");
-        normalize_routine_meta_fields(&mut meta);
-        let watermark_json = serde_json::to_string(&json!({ "routineMeta": Value::Object(meta) }))?;
-        let pipeline_state = if paused { "paused" } else { "enabled" };
-        let now = now_millis();
-
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                if !paused {
-                    ensure_not_estopped_on_conn(tx)?;
-                }
-                let dup: Option<i64> = tx
-                    .query_row(
-                        "SELECT 1 FROM bot_watch_cursors WHERE bot_id = ?1 AND routine_id = ?2 LIMIT 1",
-                        params![bid, routine_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if dup.is_some() {
-                    return Err(DbError::Conflict {
-                        code: "routine_exists",
-                        message: format!("Routine {routine_id} already exists"),
-                    });
-                }
-                tx.execute(
-                    "INSERT INTO bot_watch_cursors \
-                     (watch_id, bot_id, routine_id, baseline_recorded, change_seq, last_digest_sha256, \
-                      watermark_json, consecutive_errors, needs_you_card_id, watch_disabled, updated_at) \
-                     VALUES (?1, ?2, ?3, 0, 0, NULL, ?4, 0, NULL, ?5, ?6)",
-                    params![
-                        watch_id,
-                        bid,
-                        routine_id,
-                        watermark_json,
-                        i64::from(paused),
-                        now
-                    ],
-                )?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO trigger_routine_state \
-                     (routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state) \
-                     VALUES (?1, ?2, NULL, 0, ?3)",
-                    params![routine_id, bid, pipeline_state],
-                )?;
-                append_event_on_conn(
-                    tx,
-                    None,
-                    "bot.routine.created",
-                    &json!({ "botId": bid, "routineId": routine_id }),
-                )?;
-                append_schedule_updated_on_conn(
-                    tx,
-                    &ScheduleUpdatedEvent {
-                        action: "routine_created",
-                        bot_id: Some(&bid),
-                        routine_id: Some(&routine_id),
-                        run_id: None,
-                        paused: Some(paused),
-                        estop: None,
-                    },
-                )?;
-                Ok(())
-            })
-        })?;
+        let routine_id = self
+            .with_conn(|conn| with_write_tx(conn, |tx| create_bot_routine_on_tx(tx, &bid, body)))?;
 
         let routines = self.list_bot_routines(&bid)?;
         routines
