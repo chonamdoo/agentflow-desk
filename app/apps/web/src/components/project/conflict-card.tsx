@@ -7,7 +7,7 @@ import type {
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { AlertTriangle, Clock, GitMerge, ListPlus, SkipForward, Zap } from "lucide-react";
-import { type CSSProperties, useState } from "react";
+import { type CSSProperties, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { StatusDot } from "@/components/common/status-dot";
 import { Button } from "@/components/ui/button";
@@ -76,23 +76,40 @@ export function ConflictCard({
   const [reason, setReason] = useState("");
   const existing = conflict.existing[0];
   const blocked = Boolean(startBlocked);
+  const active = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    active.current = conflict.id;
+    return () => {
+      active.current = null;
+    };
+  }, [conflict.id]);
   const resolve = useMutation({
+    mutationKey: ["new-session", conflict.projectId, "conflict"],
     mutationFn: (decision: ConflictDecision): Promise<ConflictOutcome> =>
       decideWith ? decideWith(decision) : decide(client, conflict, decision),
-    onSuccess: (result, decision) => {
-      toast.success(doneText[decision.resolution]);
+    onMutate: () => ({ id: conflict.id, onResolved }),
+    onSuccess: (result, decision, origin) => {
       void queryClient.invalidateQueries({ queryKey: ["conflicts"] });
-      onResolved?.(result);
-      const moved = ["started", "joined", "queued"].includes(result.status);
-      if (moved && result.sessionId)
+      const current = active.current === origin.id;
+      origin.onResolved?.(result);
+      if (!current) return;
+      toast.success(doneText[decision.resolution]);
+      if (result.status === "skipped" && replace && conflict.projectId) {
+        void navigate({ to: "/projects/$projectId", params: { projectId: conflict.projectId } });
+      } else if (result.sessionId && ["started", "joined", "queued"].includes(result.status)) {
         void navigate({
           to: "/sessions/$sessionId",
           params: { sessionId: result.sessionId },
           replace,
         });
+      }
     },
     onError: (e) => toast.error("Couldn't resolve the conflict", { description: e.message }),
   });
+  const choose = (decision: ConflictDecision) => {
+    if (queryClient.isMutating({ mutationKey: ["new-session", conflict.projectId] })) return;
+    resolve.mutate(decision);
+  };
 
   return (
     <div
@@ -155,7 +172,7 @@ export function ConflictCard({
               size="sm"
               variant="destructive"
               disabled={!reason.trim() || blocked || resolve.isPending}
-              onClick={() => resolve.mutate({ resolution: "force", reason: reason.trim() })}
+              onClick={() => choose({ resolution: "force", reason: reason.trim() })}
             >
               Start anyway
             </Button>
@@ -169,7 +186,7 @@ export function ConflictCard({
               <Button
                 size="sm"
                 className="bg-[var(--action)] text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
-                onClick={() => resolve.mutate({ resolution: "wait", behindId: existing?.id })}
+                onClick={() => choose({ resolution: "wait", behindId: existing?.id })}
                 disabled={blocked || resolve.isPending}
               >
                 <Clock /> Wait
@@ -180,7 +197,7 @@ export function ConflictCard({
                 disabled={!existing?.sessionId || blocked || resolve.isPending}
                 onClick={() =>
                   existing?.sessionId &&
-                  resolve.mutate({ resolution: "join", sessionId: existing.sessionId })
+                  choose({ resolution: "join", sessionId: existing.sessionId })
                 }
               >
                 <GitMerge /> Join
@@ -188,7 +205,7 @@ export function ConflictCard({
               <Button
                 size="sm"
                 variant="outline"
-                onClick={() => resolve.mutate({ resolution: "skip" })}
+                onClick={() => choose({ resolution: "skip" })}
                 disabled={resolve.isPending}
               >
                 <SkipForward /> Skip

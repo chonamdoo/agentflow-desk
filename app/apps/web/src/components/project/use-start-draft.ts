@@ -6,7 +6,12 @@ import type {
   StartSessionResponse,
   UserInputInit,
 } from "@codeden/contracts";
-import { type QueryClient, useMutation, useQueryClient } from "@tanstack/react-query";
+import {
+  type QueryClient,
+  useIsMutating,
+  useMutation,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
@@ -21,7 +26,7 @@ import {
 } from "@/lib/new-session";
 import { snapshotKey } from "@/lib/queries";
 import { getDraft, newSessionDraftKey, useComposerStore } from "@/stores/composer";
-import { useNewSessionStore } from "@/stores/new-session";
+import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
 import type { ConflictOutcome } from "./conflict-card";
 
 /**
@@ -71,14 +76,21 @@ export function useStartDraft(
   } | null>(null);
   /** The input the conflict's decision started with: the session's first message. */
   const decidedInput = useRef<UserInputInit | undefined>(undefined);
-
-  /** The draft is now a session: forget it and show the session with its first message. */
-  const becomeSession = (sessionId: string, input: UserInputInit | undefined, replace: boolean) => {
-    if (input) useNewSessionStore.getState().setFirstMessage(sessionId, input);
-    useComposerStore.getState().clear(draftKey);
-    useNewSessionStore.getState().reset(projectId);
+  const mutationKey = ["new-session", projectId];
+  const sending = useIsMutating({ mutationKey }) > 0;
+  const capture = () => ({
+    draft: getDraft(useComposerStore.getState(), draftKey),
+    options: getNewSessionDraft(useNewSessionStore.getState(), projectId),
+  });
+  const submitted = useRef<ReturnType<typeof capture> | null>(null);
+  const clearSubmitted = () => {
+    const current = capture();
+    if (current.draft === submitted.current?.draft) {
+      useComposerStore.getState().clear(draftKey);
+      if (current.options === submitted.current.options)
+        useNewSessionStore.getState().reset(projectId);
+    }
     setConflict(null);
-    void navigate({ to: "/sessions/$sessionId", params: { sessionId }, replace });
   };
   const toProject = () => void navigate({ to: "/projects/$projectId", params: { projectId } });
 
@@ -90,6 +102,7 @@ export function useStartDraft(
   };
 
   const start = useMutation({
+    mutationKey,
     mutationFn: async (input: UserInputInit) => {
       // Sent again while the card is up: the server closes the conflict this replaces.
       const replaced = conflict && isPersisted(conflict.record) ? conflict.record.id : undefined;
@@ -116,17 +129,13 @@ export function useStartDraft(
           setConflict(record ? { record, request } : null);
           return;
         case "skipped":
-          toProject();
           return;
         case "queued":
-          toast("Queued behind running work");
-          becomeSession(result.sessionId, request.input, true);
-          return;
         case "started":
-          becomeSession(result.sessionId, request.input, true);
-          return;
         case "joined":
-          becomeSession(result.sessionId, undefined, true);
+          if (result.status !== "joined" && request.input)
+            useNewSessionStore.getState().setFirstMessage(result.sessionId, request.input);
+          clearSubmitted();
           return;
       }
     },
@@ -157,6 +166,7 @@ export function useStartDraft(
     const request = skip
       ? conflict.request
       : { ...currentRequest(), workKey: record.request.workKey };
+    submitted.current = capture();
     decidedInput.current = request.input;
     try {
       if (!isPersisted(record))
@@ -180,14 +190,10 @@ export function useStartDraft(
       if (startedHere) void ensureInSnapshot(client, queryClient, outcome.sessionId);
       if (startedHere && input)
         useNewSessionStore.getState().setFirstMessage(outcome.sessionId, input);
-      useComposerStore.getState().clear(draftKey);
-      useNewSessionStore.getState().reset(projectId);
-      setConflict(null);
+      clearSubmitted();
       return;
     }
-    // Skipped: nothing started, the draft stays for later.
     setConflict(null);
-    toProject();
   };
 
   // The card names what Wait or Force would start: the draft as it is now (the server's purpose
@@ -205,9 +211,22 @@ export function useStartDraft(
 
   return {
     send: (input: UserInputInit) => {
-      if (!start.isPending && !policy.message) start.mutate(input);
+      if (policy.message || queryClient.isMutating({ mutationKey })) return;
+      submitted.current = capture();
+      start.mutate(input, {
+        onSuccess: ({ result }) => {
+          if (result.status === "skipped") return toProject();
+          if (result.status === "conflict") return;
+          if (result.status === "queued") toast("Queued behind running work");
+          void navigate({
+            to: "/sessions/$sessionId",
+            params: { sessionId: result.sessionId },
+            replace: true,
+          });
+        },
+      });
     },
-    sending: start.isPending,
+    sending,
     conflict: shown,
     startBlocked:
       policy.message ??
