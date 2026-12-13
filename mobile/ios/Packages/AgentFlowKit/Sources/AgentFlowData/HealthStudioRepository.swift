@@ -68,64 +68,61 @@ public final class LiveHealthStudioRepository: HealthStudioRepository, Sendable 
         self.profileStore = profileStore
     }
 
-    private func activeContext() async throws -> (profile: RemoteHostProfile, token: String?) {
-        guard let profile = await profileStore.activeProfile() else {
-            throw DomainError.noActiveProfile
-        }
-        return (profile, await profileStore.bearerToken(for: profile.id))
-    }
-
     public func fetchBotSkillHealthSummary(days: Int) async throws -> BotSkillHealthSummary {
-        let (profile, token) = try await activeContext()
-        let dto = try await apiClient.fetchBotSkillHealthSummary(
-            baseURL: profile.baseURL,
-            days: days,
-            bearerToken: token
-        )
-        return try HealthStudioDtoMapper.mapHealthSummary(dto)
+        try await profileStore.executeIsolated { context in
+            let dto = try await apiClient.fetchBotSkillHealthSummary(
+                baseURL: context.profile.baseURL,
+                days: days,
+                bearerToken: context.token
+            )
+            return try HealthStudioDtoMapper.mapHealthSummary(dto)
+        }
     }
 
     public func fetchOncallReproRuns(limit: Int) async throws -> OncallReproRunsSnapshot {
-        let (profile, token) = try await activeContext()
-        let dto = try await apiClient.fetchOncallReproRuns(
-            baseURL: profile.baseURL,
-            limit: limit,
-            bearerToken: token
-        )
-        return try HealthStudioDtoMapper.mapReproRuns(dto)
+        try await profileStore.executeIsolated { context in
+            let dto = try await apiClient.fetchOncallReproRuns(
+                baseURL: context.profile.baseURL,
+                limit: limit,
+                bearerToken: context.token
+            )
+            return try HealthStudioDtoMapper.mapReproRuns(dto)
+        }
     }
 
     public func createOncallReproPlan(_ input: CreateOncallReproPlanInput) async throws -> OncallReproPlan {
-        let (profile, token) = try await activeContext()
-        guard profile.scope == .standard else {
-            throw DomainError.serverRefused(
-                code: "mobile_readonly",
-                message: "보기 전용으로 연결된 기기에서는 새 재현 계획을 만들 수 없습니다."
+        try await profileStore.executeIsolated { context in
+            guard context.profile.scope == .standard else {
+                throw DomainError.serverRefused(
+                    code: "mobile_readonly",
+                    message: "보기 전용으로 연결된 기기에서는 새 재현 계획을 만들 수 없습니다."
+                )
+            }
+            let validated: CreateOncallReproPlanInput
+            switch ReproPlanDraftValidation.validate(input) {
+            case .success(let clean):
+                validated = clean
+            case .failure(let error):
+                throw DomainError.invalidInput(error.messageKo)
+            }
+            let envelope = try await apiClient.createOncallReproPlan(
+                baseURL: context.profile.baseURL,
+                request: CreateOncallReproPlanRequestDTO(from: validated),
+                bearerToken: context.token
             )
+            return try HealthStudioDtoMapper.mapReproPlan(envelope.plan)
         }
-        let validated: CreateOncallReproPlanInput
-        switch ReproPlanDraftValidation.validate(input) {
-        case .success(let clean):
-            validated = clean
-        case .failure(let error):
-            throw DomainError.invalidInput(error.messageKo)
-        }
-        let envelope = try await apiClient.createOncallReproPlan(
-            baseURL: profile.baseURL,
-            request: CreateOncallReproPlanRequestDTO(from: validated),
-            bearerToken: token
-        )
-        return try HealthStudioDtoMapper.mapReproPlan(envelope.plan)
     }
 
     public func fetchHillClimbRuns(limit: Int) async throws -> HillClimbRunsSnapshot {
-        let (profile, token) = try await activeContext()
-        let dto = try await apiClient.fetchHillClimbRuns(
-            baseURL: profile.baseURL,
-            limit: limit,
-            bearerToken: token
-        )
-        return HealthStudioDtoMapper.mapHillClimbRuns(dto)
+        try await profileStore.executeIsolated { context in
+            let dto = try await apiClient.fetchHillClimbRuns(
+                baseURL: context.profile.baseURL,
+                limit: limit,
+                bearerToken: context.token
+            )
+            return HealthStudioDtoMapper.mapHillClimbRuns(dto)
+        }
     }
 }
 

@@ -31,6 +31,7 @@ data class HealthResponseDto(
 data class EnvironmentInfoDto(
     val schema: Int = 1,
     val environmentId: String = "",
+    val version: String = "",
     val serverVersion: String = "",
     val tailscaleIngress: Boolean = false,
     /** `af` version from the host's tools lock; absent when the host does not know it. */
@@ -127,12 +128,14 @@ data class BotApprovalDto(
     val runId: String = "",
     val actionId: String = "",
     val actionClass: String = "write_external",
+    val descriptor: NeedsYouDescriptorDto? = null,
     val reversible: Boolean = true,
     val tainted: Boolean = false,
     val payloadSha256: String = "",
     val policyEpoch: Int = 1,
-    val status: String = "pending",
-    val createdAt: String = "",
+    val status: String,
+    val createdAt: JsonPrimitive? = null,
+    val expiresAt: JsonPrimitive? = null,
     val expiresAtMs: Long = 0L,
     val summary: ApprovalSummaryDto? = null,
     val sendPreview: OutboundSendPreviewDto? = null,
@@ -162,7 +165,7 @@ data class NeedsYouCardDto(
 @Serializable
 data class BotApprovalsResponseDto(
     val estop: Boolean = false,
-    val approvals: List<BotApprovalDto> = emptyList(),
+    val approvals: List<BotApprovalDto>,
     val cards: List<NeedsYouCardDto> = emptyList(),
 )
 

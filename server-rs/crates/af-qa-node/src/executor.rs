@@ -106,6 +106,7 @@ pub struct ExecutionOutput {
     pub device_id: Option<String>,
     pub device_name: Option<String>,
     pub os_version: Option<String>,
+    pub devices: Vec<Value>,
     pub required_test_ids: Vec<String>,
     pub tests: Vec<ReportedTestResult>,
     pub failed_step: Option<String>,
@@ -229,7 +230,6 @@ struct RawAppQaRunSummary {
     checkout_sha: Option<String>,
     artifact_sha256: Option<String>,
     installed_sha256: Option<String>,
-    device_id: Option<String>,
     device_name: Option<String>,
     os_version: Option<String>,
     devices: Option<Vec<RawAppQaDevice>>,
@@ -242,7 +242,17 @@ struct RawAppQaRunSummary {
 }
 
 pub fn parse_app_qa_summary_v2(raw_text: &str, job: &QaJobContext) -> ExecutionOutput {
-    let parsed: RawAppQaRunSummary = match serde_json::from_str(raw_text) {
+    let raw_value: Value = match serde_json::from_str(raw_text) {
+        Ok(v) => v,
+        Err(_) => {
+            return blocked_output(
+                job,
+                "report_parse_error",
+                Some("summary_json_parse".to_string()),
+            );
+        }
+    };
+    let parsed: RawAppQaRunSummary = match serde_json::from_value(raw_value.clone()) {
         Ok(v) => v,
         Err(_) => {
             return blocked_output(
@@ -316,6 +326,7 @@ pub fn parse_app_qa_summary_v2(raw_text: &str, job: &QaJobContext) -> ExecutionO
         tests.push(ReportedTestResult {
             id: id.to_string(),
             status: mapped.as_str().to_string(),
+            device_id: raw_test.device_id.as_deref().and_then(non_empty_opt),
             message,
             duration_ms,
         });
@@ -389,18 +400,38 @@ pub fn parse_app_qa_summary_v2(raw_text: &str, job: &QaJobContext) -> ExecutionO
         override_failed_step = Some("required_test_ids_missing".to_string());
     }
 
+    let expected_device = non_empty_opt(&job.device_id);
+    let (devices_valid, saw_device_match, validated_devices) =
+        validate_summary_devices(&raw_value, &job.platform, expected_device.as_deref());
+    let device_id = if devices_valid && saw_device_match {
+        expected_device
+    } else {
+        None
+    };
+    let devices = if device_id.is_some() {
+        validated_devices
+    } else {
+        for test in &mut tests {
+            test.device_id = None;
+        }
+        Vec::new()
+    };
+    if verdict == QaVerdict::Pass && device_id.is_none() {
+        verdict = QaVerdict::Blocked;
+        override_code = Some("binding_mismatch".to_string());
+        override_failed_step = Some("device_id_mismatch".to_string());
+    }
+
     let matched_device = parsed.devices.as_ref().and_then(|devs| {
-        devs.iter()
-            .find(|d| d.platform.as_deref() == Some(job.platform.as_str()))
-            .or_else(|| devs.first())
+        devs.iter().find(|d| {
+            d.platform
+                .as_deref()
+                .is_some_and(|p| p.trim().eq_ignore_ascii_case(&job.platform))
+                && d.id.as_deref().and_then(non_empty_opt) == device_id
+        })
     });
     let first_test = raw_tests.first();
 
-    let device_id = matched_device
-        .and_then(|d| d.id.clone())
-        .or_else(|| first_test.and_then(|t| t.device_id.clone()))
-        .or(parsed.device_id)
-        .or_else(|| non_empty_opt(&job.device_id));
     let device_name = matched_device
         .and_then(|d| d.name.clone())
         .or_else(|| first_test.and_then(|t| t.device_name.clone()))
@@ -496,6 +527,7 @@ pub fn parse_app_qa_summary_v2(raw_text: &str, job: &QaJobContext) -> ExecutionO
         device_id,
         device_name,
         os_version,
+        devices,
         required_test_ids: job.required_test_ids.clone(),
         tests,
         failed_step,
@@ -561,6 +593,105 @@ fn find_first_failed_step(raw_tests: &[RawAppQaTestResult]) -> Option<String> {
     None
 }
 
+fn validate_summary_devices(
+    raw: &Value,
+    expected_platform: &str,
+    expected_device: Option<&str>,
+) -> (bool, bool, Vec<Value>) {
+    let mut all_valid = true;
+    let mut saw_positive = false;
+    let mut validated_devices = Vec::new();
+
+    if let Some(top_dev) = raw.get("deviceId") {
+        let matched = top_dev
+            .as_str()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && Some(s) == expected_device);
+        if matched {
+            saw_positive = true;
+        } else {
+            all_valid = false;
+        }
+    }
+
+    if let Some(devices_val) = raw.get("devices") {
+        match devices_val.as_array() {
+            Some(arr) if !arr.is_empty() => {
+                for entry in arr {
+                    let Some(obj) = entry.as_object() else {
+                        all_valid = false;
+                        continue;
+                    };
+                    let plat_ok = obj
+                        .get("platform")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(expected_platform));
+                    let id_ok = obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_some_and(|id| !id.is_empty() && Some(id) == expected_device);
+                    let aliases_ok = ["deviceId", "udidOrAvd"].iter().all(|alias_key| {
+                        obj.get(*alias_key).is_none_or(|val| {
+                            val.as_str()
+                                .map(str::trim)
+                                .is_some_and(|s| !s.is_empty() && Some(s) == expected_device)
+                        })
+                    });
+                    if plat_ok && id_ok && aliases_ok {
+                        saw_positive = true;
+                        validated_devices.push(entry.clone());
+                    } else {
+                        all_valid = false;
+                    }
+                }
+            }
+            _ => {
+                all_valid = false;
+            }
+        }
+    }
+
+    if let Some(tests_val) = raw.get("tests") {
+        match tests_val.as_array() {
+            Some(arr) => {
+                for test in arr {
+                    let Some(obj) = test.as_object() else {
+                        all_valid = false;
+                        continue;
+                    };
+                    if let Some(dev_val) = obj.get("deviceId") {
+                        let matched = dev_val
+                            .as_str()
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty() && Some(s) == expected_device);
+                        if matched {
+                            saw_positive = true;
+                        } else {
+                            all_valid = false;
+                        }
+                    }
+                    if let Some(plat_val) = obj.get("platform") {
+                        let matched = plat_val
+                            .as_str()
+                            .map(str::trim)
+                            .is_some_and(|p| p.eq_ignore_ascii_case(expected_platform));
+                        if !matched {
+                            all_valid = false;
+                        }
+                    }
+                }
+            }
+            None => {
+                all_valid = false;
+            }
+        }
+    }
+
+    (all_valid, saw_positive, validated_devices)
+}
+
 fn blocked_output(job: &QaJobContext, code: &str, failed_step: Option<String>) -> ExecutionOutput {
     ExecutionOutput {
         verdict: QaVerdict::Blocked,
@@ -573,6 +704,7 @@ fn blocked_output(job: &QaJobContext, code: &str, failed_step: Option<String>) -
         device_id: non_empty_opt(&job.device_id),
         device_name: non_empty_opt(&job.device_name),
         os_version: job.os_version.clone(),
+        devices: Vec::new(),
         required_test_ids: job.required_test_ids.clone(),
         tests: Vec::new(),
         failed_step,

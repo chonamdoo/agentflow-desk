@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::SemanticNode;
+use super::{ReplayError, SemanticNode, UiSurfaceDriver};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -77,5 +77,15 @@ fn activate(node: &mut SemanticNode) {
     }
     if node.kind == "option" || node.kind == "tab" {
         node.selected = true;
+    }
+}
+
+impl UiSurfaceDriver for SnapshotFixtureDriver {
+    async fn observe(&mut self) -> Result<&[SemanticNode], ReplayError> {
+        Ok(self.nodes())
+    }
+
+    async fn apply(&mut self, index: usize, action: &Action) -> Result<(), ReplayError> {
+        self.act(index, action).map_err(ReplayError::Assertion)
     }
 }

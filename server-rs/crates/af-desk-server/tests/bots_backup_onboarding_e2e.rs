@@ -10,6 +10,7 @@ use af_desk_db::DeskDb;
 use af_desk_db::rusqlite::params;
 use af_desk_db::write_bots::AppendMemoryNoteInput;
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::host_adopt::{OfflineBackupRestoreOptions, restore_backup_offline};
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -549,27 +550,38 @@ async fn backup_restore_persists_lists_validates_and_sanitizes_per_contract() {
     assert_eq!(st, StatusCode::OK, "{original}");
     assert_eq!(original["bot"]["policyEpoch"], 7);
 
-    let (st, restored) = req_json(
+    let (st, online_rejected) = req_json(
         h2.port(),
         "POST",
         "/api/bots/backups/restore",
         Some(json!({ "fileName": file_name })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "{restored}");
-    assert_eq!(restored["ok"], true);
-    assert_eq!(restored["restored"], true);
-    assert_eq!(restored["fileName"], file_name);
-    assert_eq!(restored["sqliteSanitization"]["sanitizedDeskDb"], true);
-    assert_eq!(restored["postRestoreState"]["estopActive"], true);
-    assert!(
-        restored["postRestoreState"]["estopEpoch"]
-            .as_i64()
-            .unwrap_or(0)
-            >= 2
-    );
+    assert_eq!(st, StatusCode::CONFLICT, "{online_rejected}");
+    assert_eq!(online_rejected["error"]["code"], "offline_restore_required");
+    assert_eq!(live_restore_state(&h2, ids), before);
 
-    let (st, bot1_after) = req_json(h2.port(), "GET", &format!("/api/bots/{bot_id}"), None).await;
+    let root = h2.root.clone();
+    let data_dir = h2.data_dir.clone();
+    let lock_home = root.join("home");
+    h2.shutdown().await;
+
+    let mut restore_opts = OfflineBackupRestoreOptions::new(
+        data_dir.clone(),
+        data_dir.join("backups").join(&file_name),
+    );
+    restore_opts.lock_home = Some(lock_home);
+    restore_opts.migrations_dir = Some(migrations_dir());
+    let restored = restore_backup_offline(restore_opts).expect("offline restore must succeed");
+    assert!(restored.ok);
+    assert!(restored.restored);
+    assert!(restored.sqlite_sanitization.sanitized_desk_db);
+    assert!(restored.estop_active);
+    assert!(restored.estop_epoch >= 2);
+
+    let h3 = Harness::start_at(root).await;
+
+    let (st, bot1_after) = req_json(h3.port(), "GET", &format!("/api/bots/{bot_id}"), None).await;
     assert_eq!(st, StatusCode::OK, "{bot1_after}");
     assert_eq!(bot1_after["bot"]["policyEpoch"], 8);
     let routines_after = bot1_after["routines"].as_array().expect("routines");
@@ -580,11 +592,11 @@ async fn backup_restore_persists_lists_validates_and_sanitizes_per_contract() {
     assert_eq!(target_routine["state"], "paused");
     assert_eq!(target_routine["paused"], true);
 
-    let (st, bot2_after) = req_json(h2.port(), "GET", &format!("/api/bots/{bot2_id}"), None).await;
+    let (st, bot2_after) = req_json(h3.port(), "GET", &format!("/api/bots/{bot2_id}"), None).await;
     assert_eq!(st, StatusCode::NOT_FOUND, "{bot2_after}");
 
     let (st, approvals_after) = req_json(
-        h2.port(),
+        h3.port(),
         "GET",
         &format!("/api/bots/{bot_id}/approvals"),
         None,
@@ -600,7 +612,7 @@ async fn backup_restore_persists_lists_validates_and_sanitizes_per_contract() {
     assert_eq!(app_row["status"], "void");
 
     {
-        let db = DeskDb::open(&h2.data_dir.join("agentflow.db"), Some(&migrations_dir()))
+        let db = DeskDb::open(&h3.data_dir.join("agentflow.db"), Some(&migrations_dir()))
             .expect("open post-restore db");
         db.with_conn(|conn| {
             let step_state: String = conn.query_row(
@@ -620,7 +632,7 @@ async fn backup_restore_persists_lists_validates_and_sanitizes_per_contract() {
         .expect("verify sanitized step and run");
     }
 
-    h2.shutdown_and_cleanup().await;
+    h3.shutdown_and_cleanup().await;
 
     let h_quarantine =
         Harness::start_with_mode(temp_root("quarantine"), HostMode::Quarantine).await;
