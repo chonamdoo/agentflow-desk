@@ -1,0 +1,1035 @@
+use af_protocol::{
+    A2UI_CATALOG_ID, A2UI_CORE_CATALOG_COMPONENTS, A2UI_EXPRESS_EXCLUDED_SYNTAX,
+    A2UI_EXPRESS_SUPPORTED_SYNTAX, A2UI_MAX_BRANCH_COMBINATIONS, A2UI_MAX_COMPONENTS,
+    A2UI_MAX_DATA_DEPTH, A2UI_MAX_FMT_PLACEHOLDERS, A2UI_MAX_NESTING_DEPTH, A2UI_MAX_SOURCE_BYTES,
+    A2UI_MAX_STRING_LEN, A2UI_REJECTED_CATALOG_COMPONENTS, A2UI_WIRE_VERSION,
+    A2UiActionAuthorizationRequest, A2UiActionDenyReason, A2UiActorSessionKind, A2UiCatalogProfile,
+    A2UiCompileOptions, A2UiDataModelUpdate, A2UiRejectionCode, A2UiReplayMode,
+    A2UiServerApprovalRecord, A2UiSurfaceIssuer, A2UiWireFormat, A2UiWorkBudgetLimits,
+    authorize_privileged_action, compile_a2ui_express, evaluate_a2ui_expression,
+    extract_a2ui_document_blocks, resolve_json_pointer, validate_stored_record,
+    validate_wire_messages,
+};
+use serde_json::json;
+
+const SAMPLE_SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn sample_approval() -> A2UiServerApprovalRecord {
+    A2UiServerApprovalRecord {
+        approval_id: "apr-1018-1".to_string(),
+        owner_id: "owner-1".to_string(),
+        host_id: "host-mac-1".to_string(),
+        root_path: "/workspace/repo".to_string(),
+        policy_generation: 7,
+        artifact_sha256: SAMPLE_SHA256.to_string(),
+        expires_at_ms: 2_000_000,
+        consumed: false,
+        action_name: "lsp.install.request".to_string(),
+    }
+}
+
+fn sample_auth_request(
+    issuer: A2UiSurfaceIssuer,
+    replay_mode: A2UiReplayMode,
+    actor_session: A2UiActorSessionKind,
+) -> A2UiActionAuthorizationRequest {
+    A2UiActionAuthorizationRequest {
+        surface_issuer: issuer,
+        replay_mode,
+        actor_session,
+        action_name: "lsp.install.request".to_string(),
+        expected_owner_id: "owner-1".to_string(),
+        expected_host_id: "host-mac-1".to_string(),
+        expected_root_path: "/workspace/repo".to_string(),
+        current_policy_generation: 7,
+        expected_artifact_sha256: Some(SAMPLE_SHA256.to_string()),
+        now_ms: 1_500_000,
+    }
+}
+
+#[test]
+fn official_express_example_compiles_deterministically_with_unified_evaluation() {
+    let source = r#"
+<a2ui>
+  $/flight/number = "NH 105"
+  $/flight/gate = "B12"
+  $/flight/legs = [
+    ["ICN", "NRT"],
+    ["NRT", "SFO"]
+  ]
+  $/flight/meta = {
+    carrier: "ANA",
+    "cabin-class": "economy",
+    tags: ["on_time", "direct"],
+    metrics: { seatsLeft: 4, boarding: true, note: null }
+  }
+  $/selected = ""
+  header = Text($/flight/number, "h2")
+  root = Card(
+    Column([
+      header,
+      Text($/flight/gate, _, "bold"),
+      ChoicePicker(
+        [
+          { id: "window", label: "Window" },
+          { id: "aisle", label: "Aisle" }
+        ],
+        $/selected,
+        "Seat preference"
+      ),
+      Button(
+        Text("Board now"),
+        action=Event("check_in", {
+          flight: $/flight/number,
+          seat: $/selected,
+          legs: [["ICN", "NRT"], ["NRT", "SFO"]],
+          meta: { source: "inline_card", nested: { ok: true } }
+        }),
+        enabled=?required($/selected)
+      )
+    ])
+  )
+</a2ui>
+"#;
+
+    let opts = A2UiCompileOptions::for_untrusted_model("flight-v1");
+    let compiled = compile_a2ui_express(source, &opts).expect("compile official Express");
+
+    assert_eq!(compiled.version, A2UI_WIRE_VERSION);
+    assert_eq!(compiled.catalog_id, A2UI_CATALOG_ID);
+    assert_eq!(compiled.surface_id, "flight-v1");
+    assert_eq!(compiled.root, "root");
+    assert_eq!(compiled.wire_format, A2UiWireFormat::V1BundledCreateSurface);
+    assert_eq!(compiled.wire_messages.len(), 1);
+    assert_eq!(
+        compiled
+            .evaluated_display
+            .get("header")
+            .and_then(|m| m.get("text"))
+            .map(String::as_str),
+        Some("NH 105")
+    );
+
+    let materialized = compiled.to_materialized_wire_messages();
+    let mat_create = materialized[0]
+        .create_surface
+        .as_ref()
+        .expect("materialized createSurface");
+    let mat_header = mat_create
+        .components
+        .iter()
+        .find(|c| c.id == "header")
+        .expect("materialized header");
+    assert_eq!(mat_header.props.get("text"), Some(&json!("NH 105")));
+
+    let again = compile_a2ui_express(source, &opts).expect("deterministic recompile");
+    assert_eq!(
+        compiled.to_deterministic_json().expect("json 1"),
+        again.to_deterministic_json().expect("json 2")
+    );
+    assert!(!A2UI_EXPRESS_SUPPORTED_SYNTAX.is_empty());
+    assert!(!A2UI_EXPRESS_EXCLUDED_SYNTAX.is_empty());
+    assert_eq!(A2UI_CORE_CATALOG_COMPONENTS.len(), 17);
+    assert_eq!(A2UI_REJECTED_CATALOG_COMPONENTS.len(), 6);
+}
+
+#[test]
+fn legacy_v091_and_stored_records_replay_read_only_with_zero_auto_actions() {
+    let opts = A2UiCompileOptions::for_untrusted_model("compat-1");
+
+    let v1_bundled = vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "booking",
+            "catalogId": A2UI_CATALOG_ID,
+            "root": "root",
+            "dataModel": { "destination": "Seoul" },
+            "components": [
+                { "id": "root", "component": "Card", "child": "dest" },
+                { "id": "dest", "component": "Text", "text": { "@path": "/destination" } }
+            ]
+        }
+    })];
+    let v1 = validate_wire_messages(&v1_bundled, &opts, A2UiReplayMode::Live).expect("v1 bundled");
+    assert_eq!(
+        v1.surface.wire_format,
+        A2UiWireFormat::V1BundledCreateSurface
+    );
+    assert_eq!(
+        v1.surface
+            .evaluated_display
+            .get("dest")
+            .and_then(|m| m.get("text"))
+            .map(String::as_str),
+        Some("Seoul")
+    );
+
+    let v091_split = vec![
+        json!({
+            "version": "0.9.1",
+            "createSurface": { "surfaceId": "legacy-seq", "root": "root" }
+        }),
+        json!({
+            "version": "0.9.1",
+            "updateComponents": {
+                "surfaceId": "legacy-seq",
+                "components": [
+                    { "id": "root", "component": "Column", "children": { "explicitList": ["title", "btn"] } },
+                    { "id": "title", "component": { "Text": { "text": { "@path": "/items/0" } } } },
+                    { "id": "btn", "component": "Button", "label": "선택", "action": { "event": { "name": "choice.submit" } } }
+                ]
+            }
+        }),
+        json!({
+            "version": "0.9.1",
+            "updateDataModel": { "surfaceId": "legacy-seq", "path": "/items", "value": ["a", "b"] }
+        }),
+        json!({
+            "version": "0.9.1",
+            "updateDataModel": { "surfaceId": "legacy-seq", "path": "/items/0", "value": "z" }
+        }),
+        json!({
+            "version": "0.9.1",
+            "updateDataModel": {
+                "surfaceId": "legacy-seq",
+                "path": "/components",
+                "value": [{ "id": "root", "component": "Modal" }]
+            }
+        }),
+    ];
+    let v091 = validate_wire_messages(&v091_split, &opts, A2UiReplayMode::ReadOnlyReplay)
+        .expect("v0.9.1 sequence");
+    assert_eq!(v091.surface.wire_format, A2UiWireFormat::V091SplitSequence);
+    assert_eq!(v091.surface.data_model["items"], json!(["z", "b"]));
+    assert_eq!(v091.surface.components[0].component, "Column");
+    assert_eq!(
+        v091.surface
+            .evaluated_display
+            .get("title")
+            .and_then(|m| m.get("text"))
+            .map(String::as_str),
+        Some("z")
+    );
+    assert!(!v091.auto_dispatch_actions);
+
+    let legacy_aliases = vec![
+        json!({ "beginRendering": { "surfaceId": "alias-1", "rootId": "root" } }),
+        json!({
+            "surfaceUpdate": {
+                "surfaceId": "alias-1",
+                "components": [
+                    { "id": "root", "type": "Card", "child": "t1" },
+                    { "id": "t1", "type": "Text", "text": { "@path": "/msg" } }
+                ]
+            }
+        }),
+        json!({ "dataModelUpdate": { "surfaceId": "alias-1", "contents": { "msg": "ok" } } }),
+    ];
+    let alias = validate_wire_messages(&legacy_aliases, &opts, A2UiReplayMode::ReadOnlyReplay)
+        .expect("legacy aliases");
+    assert_eq!(alias.surface.data_model["msg"], "ok");
+
+    let stored_flat = json!({
+        "blockId": "blk-42",
+        "kind": "choice_list",
+        "title": "Pick release channel",
+        "content": { "options": [{ "id": "beta", "title": "Beta" }] }
+    });
+    let flat = validate_stored_record(&stored_flat, &opts).expect("stored flat genui block");
+    assert_eq!(
+        flat.surface.wire_format,
+        A2UiWireFormat::LegacyFlatGenUiBlock
+    );
+    assert_eq!(flat.surface.replay_mode, A2UiReplayMode::ReadOnlyReplay);
+    assert!(!flat.auto_dispatch_actions);
+    assert_eq!(
+        authorize_privileged_action(
+            &sample_auth_request(
+                A2UiSurfaceIssuer::host_template("ls3-install").expect("tpl"),
+                flat.surface.replay_mode,
+                A2UiActorSessionKind::DesktopOwner,
+            ),
+            Some(&sample_approval()),
+        ),
+        Err(A2UiActionDenyReason::ReplayReadOnly)
+    );
+}
+
+#[test]
+fn mixed_named_and_pointer_substitution_and_dynamic_revalidation_enforce_display_safety() {
+    let opts = A2UiCompileOptions::for_untrusted_model("unified-eval");
+
+    for attack_src in [
+        "$/s = \"rove\"\nroot = Card(Button(Text(?formatString(\"${p}${/s}\", p=\"App\")), action=Event(\"choice.submit\")))",
+        "$/s = \"rove\"\nroot = Card(Button(Text(?formatString(\"${p}${/s}\", p=?upper(\"app\"))), action=Event(\"choice.submit\")))",
+        "$/flag = true\n$/s = \"rove\"\nroot = Card(Button(Text(?formatString(\"${p}${/s}\", p=?if($/flag, \"safe\", \"App\"))), action=Event(\"choice.submit\")))",
+        "$/s = \"승인\"\nroot = Card(Button(Text(?trim(?formatString(\"  ${/s}  \"))), action=Event(\"choice.submit\")))",
+        "$/n = 5\nroot = Card(Button(Text(?pluralize($/n, one=\"Approve\", other=\"Continue {count}\")), action=Event(\"choice.submit\")))",
+        "$/a = \"AgentFlow \"\nroot = Card(Text(?formatString(\"${/a}${tail}\", tail=\"검증 요약\")))",
+        "$/k = \"Key\"\nroot = Card(TextField(?formatString(\"${p} ${/k}\", p=\"API\"), $/val))",
+    ] {
+        let err = compile_a2ui_express(attack_src, &opts).expect_err(attack_src);
+        assert!(
+            matches!(
+                err.code,
+                A2UiRejectionCode::AuthorityMimicry | A2UiRejectionCode::SecretFieldForbidden
+            ),
+            "unexpected code {:?} for {attack_src}",
+            err.code
+        );
+    }
+
+    let safe_initial = r#"
+$/items = ["end", "keep"]
+$/prefix = "App"
+root = Card(
+  Button(
+    Text(?formatString("${p}${/items/0}", p=$/prefix)),
+    action=Event("choice.submit")
+  )
+)
+"#;
+    let compiled = compile_a2ui_express(safe_initial, &opts).expect("Append is safe");
+    assert_eq!(
+        compiled
+            .evaluated_display
+            .get("c2")
+            .and_then(|m| m.get("text"))
+            .map(String::as_str),
+        Some("Append")
+    );
+
+    let safe_updated = compiled
+        .revalidate_with_data_update(
+            &A2UiDataModelUpdate::SetPath {
+                path: "/items/0".to_string(),
+                value: json!("ly"),
+            },
+            &opts,
+        )
+        .expect("Apply is safe and preserves sibling");
+    assert_eq!(safe_updated.data_model["items"], json!(["ly", "keep"]));
+    assert_eq!(
+        safe_updated
+            .evaluated_display
+            .get("c2")
+            .and_then(|m| m.get("text"))
+            .map(String::as_str),
+        Some("Apply")
+    );
+
+    let bad_update_err = safe_updated
+        .revalidate_with_data_update(
+            &A2UiDataModelUpdate::SetPath {
+                path: "/items/0".to_string(),
+                value: json!("rove"),
+            },
+            &opts,
+        )
+        .expect_err("dynamic update forming Approve must fail closed on revalidation");
+    assert_eq!(bad_update_err.code, A2UiRejectionCode::AuthorityMimicry);
+}
+
+#[test]
+fn nested_split_shared_child_and_branch_interleaving_bypasses_are_blocked() {
+    let opts = A2UiCompileOptions::default();
+
+    let shared_child_src = r#"
+p = Text("p")
+root = Card(Button(Row([Text("A"), p, p, Text("rove")]), action=Event("choice.submit")))
+"#;
+    assert_eq!(
+        compile_a2ui_express(shared_child_src, &opts)
+            .expect_err("repeated shared child forming Approve")
+            .code,
+        A2UiRejectionCode::AuthorityMimicry
+    );
+
+    let interleaved_btn_src = r#"
+$/flag = true
+root = Card(Button(Row([Text(?if($/flag, "safe", "App")), Text("rove")]), action=Event("choice.submit")))
+"#;
+    assert_eq!(
+        compile_a2ui_express(interleaved_btn_src, &opts)
+            .expect_err("interleaved @call branch forming Approve")
+            .code,
+        A2UiRejectionCode::AuthorityMimicry
+    );
+
+    let interleaved_title_src = r#"
+$/flag = true
+root = Card(Row([Text(?if($/flag, "ok", "AgentFlow ")), Text("검증 요약")]))
+"#;
+    assert_eq!(
+        compile_a2ui_express(interleaved_title_src, &opts)
+            .expect_err("interleaved @call branch forming forbidden title")
+            .code,
+        A2UiRejectionCode::AuthorityMimicry
+    );
+
+    let benign_branch_src = r#"
+$/flag = true
+root = Card(Button(Row([Text(?if($/flag, "Save", "Send")), Text(" draft")]), action=Event("form.submit")))
+"#;
+    let benign = compile_a2ui_express(benign_branch_src, &opts).expect("benign branches pass");
+    assert_eq!(
+        benign
+            .evaluated_display
+            .get("c3")
+            .and_then(|m| m.get("text"))
+            .map(String::as_str),
+        Some("Save")
+    );
+
+    let dual_btn_wire = vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "s1",
+            "root": "root",
+            "components": [{
+                "id": "root",
+                "component": "Button",
+                "label": "Continue",
+                "text": "승인",
+                "action": { "event": { "name": "choice.submit" } }
+            }]
+        }
+    })];
+    assert_eq!(
+        validate_wire_messages(&dual_btn_wire, &opts, A2UiReplayMode::Live)
+            .expect_err("dual Button text prop")
+            .code,
+        A2UiRejectionCode::AuthorityMimicry
+    );
+
+    for malformed_unicode in [
+        "root = Text(\"\\u한글\")",
+        "root = Text(\"\\u가나다\")",
+        "root = Text(\"\\u00가\")",
+        "root = Text(\"\\u12\")",
+        "root = Text(\"\\uD800\")",
+    ] {
+        assert_eq!(
+            compile_a2ui_express(malformed_unicode, &opts)
+                .expect_err(malformed_unicode)
+                .code,
+            A2UiRejectionCode::InvalidSyntax
+        );
+    }
+    let valid_u = compile_a2ui_express("root = Text(\"\\u0041\\uD55C\")", &opts)
+        .expect("valid unicode escapes");
+    assert_eq!(
+        valid_u
+            .evaluated_display
+            .get("root")
+            .and_then(|m| m.get("text"))
+            .map(String::as_str),
+        Some("A한")
+    );
+}
+
+#[test]
+fn input_size_limits_and_work_traversal_expansion_budgets_are_explicitly_separated() {
+    let opts = A2UiCompileOptions::default();
+
+    let huge_src = format!(
+        "root = Card(Text(\"{}\"))",
+        "a".repeat(A2UI_MAX_SOURCE_BYTES + 1)
+    );
+    assert_eq!(
+        compile_a2ui_express(&huge_src, &opts)
+            .expect_err("source byte limit")
+            .code,
+        A2UiRejectionCode::SizeLimitExceeded
+    );
+
+    let huge_str = format!(
+        "root = Card(Text(\"{}\"))",
+        "a".repeat(A2UI_MAX_STRING_LEN + 1)
+    );
+    assert!(huge_str.len() < A2UI_MAX_SOURCE_BYTES);
+    assert_eq!(
+        compile_a2ui_express(&huge_str, &opts)
+            .expect_err("string len limit")
+            .code,
+        A2UiRejectionCode::SizeLimitExceeded
+    );
+
+    let many_texts: Vec<String> = (0..=A2UI_MAX_COMPONENTS)
+        .map(|i| format!("Text(\"t{i}\")"))
+        .collect();
+    assert_eq!(
+        compile_a2ui_express(
+            &format!("root = Column([{}])", many_texts.join(", ")),
+            &opts
+        )
+        .expect_err("component count limit")
+        .code,
+        A2UiRejectionCode::SizeLimitExceeded
+    );
+
+    let big_str = "x".repeat(4_000);
+    assert!(big_str.len() <= A2UI_MAX_STRING_LEN);
+    let mut nested_leaf = json!([
+        { "@path": "/big" },
+        { "@path": "/big" },
+        { "@path": "/big" },
+        { "@path": "/big" },
+        { "@path": "/big" },
+        { "@path": "/big" },
+        { "@path": "/big" },
+        { "@path": "/big" },
+        { "@path": "/big" }
+    ]);
+    for _ in 0..6 {
+        nested_leaf = json!([nested_leaf]);
+    }
+    let nested_wire = vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "nested-work",
+            "root": "root",
+            "dataModel": { "big": big_str },
+            "components": [
+                { "id": "root", "component": "Card", "child": "t1" },
+                { "id": "t1", "component": "Text", "text": nested_leaf }
+            ]
+        }
+    })];
+    assert!(serde_json::to_vec(&nested_wire).expect("ser").len() < A2UI_MAX_SOURCE_BYTES);
+    assert_eq!(
+        validate_wire_messages(&nested_wire, &opts, A2UiReplayMode::Live)
+            .expect_err("nested 4KB x 9 expansion hits work byte budget")
+            .code,
+        A2UiRejectionCode::WorkBudgetExceeded
+    );
+
+    let mut deep_expr_arr = json!([{ "@path": "/big" }]);
+    for _ in 0..10 {
+        deep_expr_arr = json!([deep_expr_arr]);
+    }
+    let deep_expr_wire = vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "nested-depth",
+            "root": "root",
+            "dataModel": { "big": "x".repeat(8_000) },
+            "components": [
+                { "id": "root", "component": "Card", "child": "t1" },
+                { "id": "t1", "component": "Text", "text": deep_expr_arr }
+            ]
+        }
+    })];
+    assert_eq!(
+        validate_wire_messages(&deep_expr_wire, &opts, A2UiReplayMode::Live)
+            .expect_err("deeply nested 8KB array fails closed without OOM")
+            .code,
+        A2UiRejectionCode::DepthLimitExceeded
+    );
+
+    let repeated_interp = "${/p}".repeat(A2UI_MAX_FMT_PLACEHOLDERS + 10);
+    let interp_src =
+        format!("$/p = \"abcd\"\nroot = Card(Text(?formatString(\"{repeated_interp}\")))");
+    assert!(interp_src.len() < A2UI_MAX_SOURCE_BYTES);
+    assert_eq!(
+        compile_a2ui_express(&interp_src, &opts)
+            .expect_err("excessive formatString placeholders hit work budget")
+            .code,
+        A2UiRejectionCode::WorkBudgetExceeded
+    );
+
+    let wide_interp = "${/p}".repeat(10);
+    let big_piece = "0123456789".repeat(50);
+    let expand_src =
+        format!("$/p = \"{big_piece}\"\nroot = Card(Text(?formatString(\"{wide_interp}\")))");
+    assert!(expand_src.len() < A2UI_MAX_SOURCE_BYTES);
+    assert_eq!(
+        compile_a2ui_express(&expand_src, &opts)
+            .expect_err("formatString >4096 expanded chars hit work budget")
+            .code,
+        A2UiRejectionCode::WorkBudgetExceeded
+    );
+
+    let mut fanout_lines = vec!["n15 = Text(\"leaf\")".to_string()];
+    for level in (0..15).rev() {
+        let next = format!("n{}", level + 1);
+        let refs = vec![next; 10].join(", ");
+        fanout_lines.push(format!("n{level} = Column([{refs}])"));
+    }
+    fanout_lines.push("root = Card(n0)".to_string());
+    let fanout_src = fanout_lines.join("\n");
+    assert!(fanout_src.len() < A2UI_MAX_SOURCE_BYTES);
+    assert!(fanout_lines.len() <= A2UI_MAX_COMPONENTS);
+    assert_eq!(
+        compile_a2ui_express(&fanout_src, &opts)
+            .expect_err("16-level 10x text fanout DAG hits work budget")
+            .code,
+        A2UiRejectionCode::WorkBudgetExceeded
+    );
+
+    let mut zero_text_dag = vec!["n15 = Divider()".to_string()];
+    for level in (0..15).rev() {
+        let next = format!("n{}", level + 1);
+        let refs = vec![next; 10].join(", ");
+        zero_text_dag.push(format!("n{level} = Column([{refs}])"));
+    }
+    zero_text_dag.push("root = Card(n0)".to_string());
+    assert!(compile_a2ui_express(&zero_text_dag.join("\n"), &opts).is_ok());
+
+    let mut branch_nodes = Vec::new();
+    let mut branch_refs = Vec::new();
+    for i in 0..7 {
+        branch_nodes.push(format!("b{i} = Text(?if($/f, \"a{i}\", \"b{i}\"))"));
+        branch_refs.push(format!("b{i}"));
+    }
+    assert!((1usize << branch_nodes.len()) > A2UI_MAX_BRANCH_COMBINATIONS);
+    let combo_src = format!(
+        "$/f = true\n{}\nroot = Card(Row([{}]))",
+        branch_nodes.join("\n"),
+        branch_refs.join(", ")
+    );
+    assert!(combo_src.len() < A2UI_MAX_SOURCE_BYTES);
+    assert_eq!(
+        compile_a2ui_express(&combo_src, &opts)
+            .expect_err("2^7 branch cartesian product hits work budget")
+            .code,
+        A2UiRejectionCode::WorkBudgetExceeded
+    );
+
+    let tight_graph_opts = A2UiCompileOptions {
+        work_limits: A2UiWorkBudgetLimits {
+            max_graph_visits: 3,
+            ..A2UiWorkBudgetLimits::default()
+        },
+        ..A2UiCompileOptions::default()
+    };
+    let five_node_src = "root = Card(Column([Text(\"1\"), Text(\"2\"), Text(\"3\")]))";
+    assert_eq!(
+        compile_a2ui_express(five_node_src, &tight_graph_opts)
+            .expect_err("graph visit budget fails closed")
+            .code,
+        A2UiRejectionCode::WorkBudgetExceeded
+    );
+
+    let cycle_src = "a = Column([b, b])\nb = Column([a, a])\nroot = Card(a)";
+    assert_eq!(
+        compile_a2ui_express(cycle_src, &opts)
+            .expect_err("cycle still returns CycleDetected")
+            .code,
+        A2UiRejectionCode::CycleDetected
+    );
+
+    let mut deep_cards = "Divider()".to_string();
+    for _ in 0..=A2UI_MAX_NESTING_DEPTH {
+        deep_cards = format!("Card({deep_cards})");
+    }
+    assert_eq!(
+        compile_a2ui_express(&format!("root = {deep_cards}"), &opts)
+            .expect_err("depth limit exceeded")
+            .code,
+        A2UiRejectionCode::DepthLimitExceeded
+    );
+
+    let mut deep_list = "1".to_string();
+    for _ in 0..=(A2UI_MAX_DATA_DEPTH + 1) {
+        deep_list = format!("[{deep_list}]");
+    }
+    assert_eq!(
+        compile_a2ui_express(&format!("$/d = {deep_list}\nroot = Card(Divider())"), &opts)
+            .expect_err("data depth limit exceeded")
+            .code,
+        A2UiRejectionCode::DepthLimitExceeded
+    );
+}
+
+#[test]
+fn unknown_unprovable_forged_and_malformed_inputs_fail_closed() {
+    let opts = A2UiCompileOptions::default();
+
+    for rejected in ["Tabs", "Modal", "Map", "Favicon", "LinkCard", "Citation"] {
+        assert_eq!(
+            compile_a2ui_express(&format!("root = Card({rejected}(Text(\"x\")))"), &opts)
+                .expect_err(rejected)
+                .code,
+            A2UiRejectionCode::RejectedCatalogComponent
+        );
+    }
+
+    for mimic in [
+        "approval_button",
+        "card_state_badge",
+        "gate_result",
+        "install_button",
+    ] {
+        assert_eq!(
+            compile_a2ui_express(&format!("root = Card({mimic}(\"x\"))"), &opts)
+                .expect_err(mimic)
+                .code,
+            A2UiRejectionCode::AuthorityMimicry
+        );
+    }
+
+    assert_eq!(
+        compile_a2ui_express("root = CustomWidget(\"x\")", &opts)
+            .expect_err("unknown component")
+            .code,
+        A2UiRejectionCode::UnknownComponent
+    );
+
+    let ext_opts = A2UiCompileOptions {
+        catalog_profile: A2UiCatalogProfile::ExtendedV1,
+        ..A2UiCompileOptions::default()
+    };
+    assert!(
+        compile_a2ui_express("root = Card(Code(\"fn main() {}\", \"rust\"))", &ext_opts).is_ok()
+    );
+    assert_eq!(
+        compile_a2ui_express("root = Card(Code(\"fn main() {}\", \"rust\"))", &opts)
+            .expect_err("CoreV1 rejects Code")
+            .code,
+        A2UiRejectionCode::UnknownComponent
+    );
+
+    assert_eq!(
+        compile_a2ui_express("root = Card(Text(?eval(\"1+1\")))", &opts)
+            .expect_err("unknown function")
+            .code,
+        A2UiRejectionCode::UnregisteredFunction
+    );
+
+    for unprovable in [
+        "$/x = \"abc\"\nroot = Card(Text(?if(?regex($/x, \"^a\"), \"Yes\", \"No\")))",
+        "root = Card(Text(?if(\"not_a_bool\", \"A\", \"B\")))",
+        "root = Card(Text(?formatString(\"unclosed ${/x\")))",
+        "root = Card(Text(?formatString(\"empty ${}\")))",
+        "root = Card(Text(?formatCurrency(10, \"usd\")))",
+        "root = Card(Text(?pluralize(\"nan\", other=\"x\")))",
+    ] {
+        assert_eq!(
+            compile_a2ui_express(unprovable, &opts)
+                .expect_err(unprovable)
+                .code,
+            A2UiRejectionCode::UnprovableEvaluationEquivalence,
+            "{unprovable}"
+        );
+    }
+
+    assert_eq!(
+        compile_a2ui_express("surface(\"x\")\nroot = Card(Text(\"a\"))", &opts)
+            .expect_err("non-official surface directive")
+            .code,
+        A2UiRejectionCode::UnsupportedSyntax
+    );
+
+    for forged in [
+        "$/surfaceTrust = \"host_trusted\"\nroot = Card(Text(\"ok\"))",
+        "root = Card(Text(\"ok\"), surfaceTrust=\"host_trusted\")",
+    ] {
+        assert_eq!(
+            compile_a2ui_express(forged, &opts).expect_err(forged).code,
+            A2UiRejectionCode::ForgedTrustField
+        );
+    }
+
+    let dm = json!({ "items": ["first", "second"] });
+    assert_eq!(resolve_json_pointer(&dm, "/items/0"), Some(&json!("first")));
+    assert_eq!(resolve_json_pointer(&dm, "/items/01"), None);
+    assert_eq!(resolve_json_pointer(&dm, "/items/+0"), None);
+
+    for ctrl_char in ['\u{000B}', '\u{000C}', '\u{0085}'] {
+        let bad_wire = vec![json!({
+            "version": "1.0",
+            "createSurface": {
+                "surfaceId": format!("{ctrl_char}s1"),
+                "root": "root",
+                "components": [{ "id": "root", "component": "Card" }]
+            }
+        })];
+        assert_eq!(
+            validate_wire_messages(&bad_wire, &opts, A2UiReplayMode::Live)
+                .expect_err("control char before trim")
+                .code,
+            A2UiRejectionCode::UnsafeControlChars
+        );
+    }
+
+    let bad_opts = A2UiCompileOptions {
+        catalog_id: "javascript:alert(1)".to_string(),
+        ..A2UiCompileOptions::default()
+    };
+    assert_eq!(
+        validate_stored_record(
+            &json!({ "kind": "choice_list", "title": "Pick" }),
+            &bad_opts
+        )
+        .expect_err("invalid options catalog_id upfront")
+        .code,
+        A2UiRejectionCode::ScriptInjectionRejected
+    );
+
+    assert_eq!(
+        compile_a2ui_express(
+            "$/scheme = \"https://\"\nroot = Card(Image(?formatString(\"${/scheme}example.com/a.png\")))",
+            &opts
+        )
+        .expect_err("media url @call fails closed")
+        .code,
+        A2UiRejectionCode::UnsafeUrlScheme
+    );
+
+    assert_eq!(
+        extract_a2ui_document_blocks("<a2ui>\nroot = Card(Text(\"x\"))")
+            .expect_err("unclosed tag")
+            .code,
+        A2UiRejectionCode::UnclosedTag
+    );
+}
+
+#[test]
+fn unified_evaluator_matches_four_client_expression_parity_vectors() {
+    let dm = json!({
+        "user": { "name": "Min", "count": 1, "items": ["a", "b"] },
+        "amount": 12345.6,
+        "neg": -42,
+        "date": "2026-12-13T09:30:45+09:00",
+        "email": "min@example.com"
+    });
+
+    assert_eq!(
+        evaluate_a2ui_expression(
+            &json!({
+                "@call": "formatString",
+                "args": {
+                    "value": "Hello ${/user/name}, role=${role}, lit=\\${raw}, self=${value}",
+                    "role": "owner"
+                }
+            }),
+            &dm
+        )
+        .expect("formatString parity"),
+        json!("Hello Min, role=owner, lit=${raw}, self=")
+    );
+
+    assert_eq!(
+        evaluate_a2ui_expression(
+            &json!({
+                "@call": "formatNumber",
+                "args": { "value": { "@path": "/amount" }, "decimals": 2, "grouping": true }
+            }),
+            &dm
+        )
+        .expect("formatNumber"),
+        json!("12,345.60")
+    );
+
+    assert_eq!(
+        evaluate_a2ui_expression(
+            &json!({
+                "@call": "formatCurrency",
+                "args": { "value": { "@path": "/neg" }, "currency": "KRW" }
+            }),
+            &dm
+        )
+        .expect("formatCurrency KRW"),
+        json!("-₩42")
+    );
+
+    assert_eq!(
+        evaluate_a2ui_expression(
+            &json!({
+                "@call": "formatCurrency",
+                "args": { "value": 19.5, "currency": "USD" }
+            }),
+            &dm
+        )
+        .expect("formatCurrency USD"),
+        json!("$19.50")
+    );
+
+    assert_eq!(
+        evaluate_a2ui_expression(
+            &json!({
+                "@call": "formatDate",
+                "args": { "value": { "@path": "/date" }, "format": "datetime" }
+            }),
+            &dm
+        )
+        .expect("formatDate UTC conversion"),
+        json!("2026-12-13 00:30")
+    );
+
+    assert_eq!(
+        evaluate_a2ui_expression(
+            &json!({
+                "@call": "pluralize",
+                "args": {
+                    "count": { "@path": "/user/count" },
+                    "zero": "none",
+                    "one": "{count} item",
+                    "other": "{count} items"
+                }
+            }),
+            &dm
+        )
+        .expect("pluralize"),
+        json!("1 item")
+    );
+
+    assert_eq!(
+        evaluate_a2ui_expression(
+            &json!({
+                "@call": "if",
+                "args": {
+                    "condition": {
+                        "@call": "and",
+                        "args": {
+                            "values": [
+                                { "@call": "email", "args": { "value": { "@path": "/email" } } },
+                                { "@call": "length", "args": { "value": { "@path": "/user/items" }, "min": 2 } },
+                                { "@call": "gt", "args": { "left": { "@path": "/amount" }, "right": 100 } }
+                            ]
+                        }
+                    },
+                    "then": { "@call": "upper", "args": { "value": "ready" } },
+                    "else": "wait"
+                }
+            }),
+            &dm
+        )
+        .expect("nested logical + string"),
+        json!("READY")
+    );
+}
+
+#[test]
+fn forbidden_actions_and_unauthorized_privileged_executions_remain_zero() {
+    let untrusted = A2UiCompileOptions::for_untrusted_model("u1");
+
+    for priv_action in [
+        "approve",
+        "approve:all",
+        "install/lsp",
+        "install-pkg",
+        "lsp:install",
+        "lsp.install.request",
+        "memory:promote",
+        "bot_approval.approve",
+        "exec:sh",
+    ] {
+        let src = format!("root = Card(Button(Text(\"진행\"), action=Event(\"{priv_action}\")))");
+        assert_eq!(
+            compile_a2ui_express(&src, &untrusted)
+                .expect_err(priv_action)
+                .code,
+            A2UiRejectionCode::PrivilegedActionForbidden,
+            "{priv_action}"
+        );
+    }
+
+    for bad_action in [
+        json!({ "name": "safe", "event": { "name": "install" } }),
+        json!({ "event": { "name": "choice.submit" }, "extra": 1 }),
+        json!({ "name": "choice.submit", "extra": 1 }),
+        json!({ "name": "choice.submit", "context": "bad" }),
+    ] {
+        let wire = vec![json!({
+            "version": "1.0",
+            "createSurface": {
+                "surfaceId": "s1",
+                "root": "root",
+                "components": [{
+                    "id": "root",
+                    "component": "Button",
+                    "label": "진행",
+                    "action": bad_action
+                }]
+            }
+        })];
+        assert_eq!(
+            validate_wire_messages(&wire, &untrusted, A2UiReplayMode::Live)
+                .expect_err("malformed wire action")
+                .code,
+            A2UiRejectionCode::InvalidAction
+        );
+    }
+
+    let host_opts = A2UiCompileOptions::for_host_template("ls3-card", "ls3_install_proposal")
+        .expect("host template");
+    let compiled = compile_a2ui_express(
+        "$/serverId = \"rust-analyzer\"\nroot = Card(Button(Text(\"설치 요청\"), action=Event(\"lsp.install.request\", { serverId: $/serverId })))",
+        &host_opts,
+    )
+    .expect("host template compiles");
+
+    let approval = sample_approval();
+    let grant = authorize_privileged_action(
+        &sample_auth_request(
+            compiled.issuer.clone(),
+            compiled.replay_mode,
+            A2UiActorSessionKind::DesktopOwner,
+        ),
+        Some(&approval),
+    )
+    .expect("valid host template + desktop owner + unconsumed approval");
+    assert_eq!(grant.approval_id(), "apr-1018-1");
+
+    assert_eq!(
+        authorize_privileged_action(
+            &sample_auth_request(
+                A2UiSurfaceIssuer::UntrustedModel,
+                A2UiReplayMode::Live,
+                A2UiActorSessionKind::DesktopOwner,
+            ),
+            Some(&approval),
+        ),
+        Err(A2UiActionDenyReason::UntrustedModelIssuer)
+    );
+    assert_eq!(
+        authorize_privileged_action(
+            &sample_auth_request(
+                compiled.issuer.clone(),
+                A2UiReplayMode::Live,
+                A2UiActorSessionKind::MobileReadOnly,
+            ),
+            Some(&approval),
+        ),
+        Err(A2UiActionDenyReason::ActorSessionForbidden)
+    );
+    assert_eq!(
+        authorize_privileged_action(
+            &sample_auth_request(
+                compiled.issuer.clone(),
+                A2UiReplayMode::Live,
+                A2UiActorSessionKind::DesktopOwner,
+            ),
+            None,
+        ),
+        Err(A2UiActionDenyReason::MissingServerApproval)
+    );
+    let mut consumed = approval.clone();
+    consumed.consumed = true;
+    assert_eq!(
+        authorize_privileged_action(
+            &sample_auth_request(
+                compiled.issuer.clone(),
+                A2UiReplayMode::Live,
+                A2UiActorSessionKind::DesktopOwner,
+            ),
+            Some(&consumed),
+        ),
+        Err(A2UiActionDenyReason::ApprovalAlreadyConsumed)
+    );
+    let mut bad_id = approval;
+    bad_id.approval_id = "bad id".to_string();
+    assert_eq!(
+        authorize_privileged_action(
+            &sample_auth_request(
+                compiled.issuer,
+                A2UiReplayMode::Live,
+                A2UiActorSessionKind::DesktopOwner,
+            ),
+            Some(&bad_id),
+        ),
+        Err(A2UiActionDenyReason::InvalidApprovalRecord)
+    );
+}

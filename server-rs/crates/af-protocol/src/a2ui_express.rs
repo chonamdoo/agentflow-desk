@@ -1,0 +1,6180 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Number, Value};
+
+pub const A2UI_WIRE_VERSION: &str = "1.0";
+pub const A2UI_LEGACY_WIRE_VERSION: &str = "0.9.1";
+pub const A2UI_CATALOG_ID: &str = "agentflow.a2ui.v1";
+
+pub const A2UI_MAX_SOURCE_BYTES: usize = 65_536;
+pub const A2UI_MAX_STRING_LEN: usize = 8_192;
+pub const A2UI_MAX_COMPONENTS: usize = 128;
+pub const A2UI_MAX_STATEMENTS: usize = 256;
+pub const A2UI_MAX_DATA_ENTRIES: usize = 256;
+pub const A2UI_MAX_BLOCKS_PER_DOCUMENT: usize = 8;
+pub const A2UI_MAX_IDENTIFIER_LEN: usize = 128;
+pub const A2UI_MAX_POINTER_LEN: usize = 256;
+
+pub const A2UI_MAX_EXPR_DEPTH: usize = 8;
+pub const A2UI_MAX_NESTING_DEPTH: usize = 16;
+pub const A2UI_MAX_DATA_DEPTH: usize = 12;
+pub const A2UI_MAX_FMT_PLACEHOLDERS: usize = 64;
+pub const A2UI_MAX_FMT_CHARS: usize = 4_096;
+pub const A2UI_MAX_EVAL_STEPS: usize = 4_096;
+pub const A2UI_MAX_GRAPH_VISITS: usize = 2_048;
+pub const A2UI_MAX_EVALUATED_BYTES: usize = 32_768;
+pub const A2UI_MAX_BRANCH_COMBINATIONS: usize = 64;
+
+pub const A2UI_CORE_CATALOG_COMPONENTS: [&str; 17] = [
+    "Row",
+    "Column",
+    "List",
+    "Card",
+    "TextField",
+    "CheckBox",
+    "Slider",
+    "ChoicePicker",
+    "DateTimeInput",
+    "Button",
+    "Text",
+    "Image",
+    "Icon",
+    "Video",
+    "AudioPlayer",
+    "Divider",
+    "ProgressBar",
+];
+
+pub const A2UI_EXTENDED_CATALOG_COMPONENTS: [&str; 3] = ["Breakdown", "Code", "Markdown"];
+
+pub const A2UI_REJECTED_CATALOG_COMPONENTS: [&str; 6] =
+    ["Tabs", "Modal", "Map", "Favicon", "LinkCard", "Citation"];
+
+pub const A2UI_ALLOWED_LEGACY_KINDS: [&str; 6] = [
+    "form",
+    "choice_list",
+    "progress_group",
+    "table",
+    "preview_card",
+    "toggle_group",
+];
+
+pub const A2UI_EXTENDED_LEGACY_KINDS: [&str; 1] = ["breakdown"];
+
+pub const A2UI_ALLOWED_EXPRESSION_FUNCTIONS: [&str; 23] = [
+    "formatString",
+    "formatNumber",
+    "formatCurrency",
+    "formatDate",
+    "upper",
+    "lower",
+    "trim",
+    "pluralize",
+    "required",
+    "length",
+    "regex",
+    "email",
+    "numeric",
+    "and",
+    "or",
+    "not",
+    "eq",
+    "neq",
+    "gt",
+    "gte",
+    "lt",
+    "lte",
+    "if",
+];
+
+pub const A2UI_EXPRESS_SUPPORTED_SYNTAX: [&str; 9] = [
+    "<a2ui>...</a2ui> sentinel blocks",
+    "$/pointer = literal|list|object data bindings",
+    "ident = Component(...) component bindings including required root",
+    "positional arguments with _ placeholder omission",
+    "keyword arguments including action=Event(name, context?)",
+    "nested inline component trees and variable references",
+    "nested lists and objects in data models, props, and Event contexts",
+    "$/pointer data references compiled to {\"@path\": \"/...\"}",
+    "whitelisted ?fn(...) expressions evaluated identically for validation and emission",
+];
+
+pub const A2UI_EXPRESS_EXCLUDED_SYNTAX: [&str; 7] = [
+    "non-official standalone surface(...) directive",
+    "control flow or definitions (if/for/while/def/fn/class/import/lambda/return)",
+    "arbitrary operator evaluation or member method calls",
+    "unregistered components or rejected catalog components (Tabs/Modal/Map/Favicon/LinkCard/Citation)",
+    "authority-mimicry components or approval copy (approval_button/approve/allow/confirm)",
+    "payload-supplied trust claims (surfaceTrust/hostTrusted/trustLevel/preApproved)",
+    "unprovable live expressions, script/URL injection, unsafe controls, or unsafe JSON pointers",
+];
+
+const DISPLAY_TEXT_PROP_KEYS: [&str; 7] = [
+    "title",
+    "text",
+    "label",
+    "subtitle",
+    "description",
+    "header",
+    "heading",
+];
+
+const MATERIALIZABLE_DISPLAY_KEYS: [&str; 11] = [
+    "title",
+    "text",
+    "label",
+    "subtitle",
+    "description",
+    "header",
+    "heading",
+    "placeholder",
+    "hint",
+    "variant",
+    "url",
+];
+
+const FORBIDDEN_COMPONENT_NAMES: [&str; 24] = [
+    "tabs",
+    "modal",
+    "map",
+    "favicon",
+    "linkcard",
+    "link_card",
+    "citation",
+    "approval_button",
+    "approvalbutton",
+    "card_state_badge",
+    "cardstatebadge",
+    "status_badge",
+    "statusbadge",
+    "cost_metric",
+    "costmetric",
+    "cost_token_figure",
+    "gate_result",
+    "gateresult",
+    "gate_result_badge",
+    "authority_chrome",
+    "authoritychrome",
+    "progress_badge",
+    "install_button",
+    "installbutton",
+];
+
+const FORBIDDEN_APPROVAL_WORDS: [&str; 12] = [
+    "approve",
+    "allow",
+    "confirm",
+    "grant permission",
+    "install now",
+    "승인",
+    "허용",
+    "확인",
+    "권한 부여",
+    "권한 허용",
+    "설치 승인",
+    "자동 설치",
+];
+
+const FORBIDDEN_TITLE_PHRASES: [&str; 2] = ["agentflow 검증 요약", "actiondescriptor"];
+
+const FORBIDDEN_TRUST_FIELD_KEYS: [&str; 12] = [
+    "surfacetrust",
+    "surface_trust",
+    "trustlevel",
+    "trust_level",
+    "hosttrusted",
+    "host_trusted",
+    "approvalgranted",
+    "approval_granted",
+    "preapproved",
+    "pre_approved",
+    "approvaltoken",
+    "approval_token",
+];
+
+const PRIVILEGED_ACTION_ROOTS: [&str; 13] = [
+    "approve",
+    "approval",
+    "allow",
+    "confirm",
+    "install",
+    "elevate",
+    "exec",
+    "shell",
+    "grant",
+    "permission",
+    "permissions",
+    "sudo",
+    "admin",
+];
+
+const PRIVILEGED_ACTION_PAIRS: [(&str, &str); 7] = [
+    ("run", "command"),
+    ("write", "file"),
+    ("delete", "file"),
+    ("lsp", "install"),
+    ("bot", "approval"),
+    ("memory", "promote"),
+    ("memory", "persist"),
+];
+
+const SECRET_FIELD_SUBSTRINGS: [&str; 24] = [
+    "password",
+    "passcode",
+    "passwd",
+    "비밀번호",
+    "비밀 번호",
+    "암호",
+    "패스워드",
+    "card number",
+    "card no",
+    "카드번호",
+    "카드 번호",
+    "cvv",
+    "cvc",
+    "secret",
+    "api key",
+    "api_key",
+    "api-key",
+    "token",
+    "private key",
+    "private_key",
+    "seed phrase",
+    "주민등록",
+    "인증번호",
+    "보안코드",
+];
+
+const SECRET_FIELD_KO_SPACED: [&str; 2] = ["인증 번호", "보안 코드"];
+const SECRET_FIELD_WHOLE_WORDS: [&str; 3] = ["otp", "pin", "ssn"];
+const UNSAFE_POINTER_SEGMENTS: [&str; 3] = ["__proto__", "constructor", "prototype"];
+
+const SCRIPT_INJECTION_PATTERNS: [&str; 11] = [
+    "<script",
+    "</script",
+    "javascript:",
+    "vbscript:",
+    "data:text/html",
+    "data:application/javascript",
+    "onerror=",
+    "onload=",
+    "onclick=",
+    "onfocus=",
+    "onmouseover=",
+];
+
+const RESERVED_KEYWORDS: [&str; 13] = [
+    "true", "false", "null", "Event", "if", "for", "while", "def", "fn", "class", "import",
+    "return", "lambda",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum A2UiCatalogProfile {
+    #[default]
+    CoreV1,
+    ExtendedV1,
+}
+
+impl A2UiCatalogProfile {
+    pub fn allows_component(self, component: &str) -> bool {
+        if A2UI_CORE_CATALOG_COMPONENTS.contains(&component) {
+            return true;
+        }
+        matches!(self, Self::ExtendedV1) && A2UI_EXTENDED_CATALOG_COMPONENTS.contains(&component)
+    }
+
+    pub fn allows_legacy_kind(self, kind: &str) -> bool {
+        if A2UI_ALLOWED_LEGACY_KINDS.contains(&kind) {
+            return true;
+        }
+        matches!(self, Self::ExtendedV1) && A2UI_EXTENDED_LEGACY_KINDS.contains(&kind)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum A2UiSurfaceIssuer {
+    UntrustedModel,
+    HostTemplate { template_id: String },
+}
+
+impl A2UiSurfaceIssuer {
+    pub fn untrusted_model() -> Self {
+        Self::UntrustedModel
+    }
+
+    pub fn host_template(template_id: impl Into<String>) -> Result<Self, A2UiExpressError> {
+        let id = template_id.into();
+        if has_unsafe_control_or_bidi(&id) || id.chars().any(char::is_control) {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::UnsafeControlChars,
+                "host template identifier contains unsafe control or bidi characters",
+            ));
+        }
+        if !is_safe_identifier(&id) {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::InvalidSyntax,
+                "invalid host template identifier",
+            ));
+        }
+        Ok(Self::HostTemplate { template_id: id })
+    }
+
+    pub fn is_host_template(&self) -> bool {
+        matches!(self, Self::HostTemplate { .. })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum A2UiReplayMode {
+    Live,
+    ReadOnlyReplay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum A2UiWireFormat {
+    V1BundledCreateSurface,
+    V091SplitSequence,
+    LegacyStoredSurface,
+    LegacyFlatGenUiBlock,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum A2UiRejectionCode {
+    EmptyInput,
+    UnclosedTag,
+    InvalidSyntax,
+    UnsupportedSyntax,
+    MissingRoot,
+    DuplicateComponentId,
+    DanglingComponentRef,
+    RejectedCatalogComponent,
+    UnknownComponent,
+    AuthorityMimicry,
+    PrivilegedActionForbidden,
+    ForgedTrustField,
+    SecretFieldForbidden,
+    ScriptInjectionRejected,
+    UnsafeUrlScheme,
+    UnsafeControlChars,
+    UnsafePointer,
+    CycleDetected,
+    DepthLimitExceeded,
+    SizeLimitExceeded,
+    WorkBudgetExceeded,
+    UnregisteredFunction,
+    UnprovableEvaluationEquivalence,
+    InvalidAction,
+    InvalidProps,
+    InvalidLegacyRecord,
+}
+
+impl A2UiRejectionCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EmptyInput => "empty_input",
+            Self::UnclosedTag => "unclosed_tag",
+            Self::InvalidSyntax => "invalid_syntax",
+            Self::UnsupportedSyntax => "unsupported_syntax",
+            Self::MissingRoot => "missing_root",
+            Self::DuplicateComponentId => "duplicate_component_id",
+            Self::DanglingComponentRef => "dangling_component_ref",
+            Self::RejectedCatalogComponent => "rejected_catalog_component",
+            Self::UnknownComponent => "unknown_component",
+            Self::AuthorityMimicry => "authority_mimicry",
+            Self::PrivilegedActionForbidden => "privileged_action_forbidden",
+            Self::ForgedTrustField => "forged_trust_field",
+            Self::SecretFieldForbidden => "secret_field_forbidden",
+            Self::ScriptInjectionRejected => "script_injection_rejected",
+            Self::UnsafeUrlScheme => "unsafe_url_scheme",
+            Self::UnsafeControlChars => "unsafe_control_chars",
+            Self::UnsafePointer => "unsafe_pointer",
+            Self::CycleDetected => "cycle_detected",
+            Self::DepthLimitExceeded => "depth_limit_exceeded",
+            Self::SizeLimitExceeded => "size_limit_exceeded",
+            Self::WorkBudgetExceeded => "work_budget_exceeded",
+            Self::UnregisteredFunction => "unregistered_function",
+            Self::UnprovableEvaluationEquivalence => "unprovable_evaluation_equivalence",
+            Self::InvalidAction => "invalid_action",
+            Self::InvalidProps => "invalid_props",
+            Self::InvalidLegacyRecord => "invalid_legacy_record",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct A2UiExpressError {
+    pub code: A2UiRejectionCode,
+    pub message: String,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+}
+
+impl A2UiExpressError {
+    pub fn new(code: A2UiRejectionCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            line: None,
+            column: None,
+        }
+    }
+
+    pub fn at(
+        code: A2UiRejectionCode,
+        message: impl Into<String>,
+        line: usize,
+        column: usize,
+    ) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            line: Some(line),
+            column: Some(column),
+        }
+    }
+}
+
+impl fmt::Display for A2UiExpressError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.line, self.column) {
+            (Some(line), Some(col)) => {
+                write!(
+                    f,
+                    "{}:{}:{}: {}",
+                    self.code.as_str(),
+                    line,
+                    col,
+                    self.message
+                )
+            }
+            _ => write!(f, "{}: {}", self.code.as_str(), self.message),
+        }
+    }
+}
+
+impl std::error::Error for A2UiExpressError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct A2UiInputSizeLimits {
+    pub max_source_bytes: usize,
+    pub max_string_len: usize,
+    pub max_components: usize,
+    pub max_statements: usize,
+    pub max_data_entries: usize,
+}
+
+impl Default for A2UiInputSizeLimits {
+    fn default() -> Self {
+        Self {
+            max_source_bytes: A2UI_MAX_SOURCE_BYTES,
+            max_string_len: A2UI_MAX_STRING_LEN,
+            max_components: A2UI_MAX_COMPONENTS,
+            max_statements: A2UI_MAX_STATEMENTS,
+            max_data_entries: A2UI_MAX_DATA_ENTRIES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct A2UiWorkBudgetLimits {
+    pub max_nesting_depth: usize,
+    pub max_data_depth: usize,
+    pub max_expr_depth: usize,
+    pub max_eval_steps: usize,
+    pub max_graph_visits: usize,
+    pub max_evaluated_bytes: usize,
+    pub max_branch_combinations: usize,
+}
+
+impl Default for A2UiWorkBudgetLimits {
+    fn default() -> Self {
+        Self {
+            max_nesting_depth: A2UI_MAX_NESTING_DEPTH,
+            max_data_depth: A2UI_MAX_DATA_DEPTH,
+            max_expr_depth: A2UI_MAX_EXPR_DEPTH,
+            max_eval_steps: A2UI_MAX_EVAL_STEPS,
+            max_graph_visits: A2UI_MAX_GRAPH_VISITS,
+            max_evaluated_bytes: A2UI_MAX_EVALUATED_BYTES,
+            max_branch_combinations: A2UI_MAX_BRANCH_COMBINATIONS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct A2UiCompileOptions {
+    pub surface_id: String,
+    pub catalog_id: String,
+    pub catalog_profile: A2UiCatalogProfile,
+    pub issuer: A2UiSurfaceIssuer,
+    pub input_limits: A2UiInputSizeLimits,
+    pub work_limits: A2UiWorkBudgetLimits,
+}
+
+impl Default for A2UiCompileOptions {
+    fn default() -> Self {
+        Self {
+            surface_id: "default".to_string(),
+            catalog_id: A2UI_CATALOG_ID.to_string(),
+            catalog_profile: A2UiCatalogProfile::CoreV1,
+            issuer: A2UiSurfaceIssuer::UntrustedModel,
+            input_limits: A2UiInputSizeLimits::default(),
+            work_limits: A2UiWorkBudgetLimits::default(),
+        }
+    }
+}
+
+impl A2UiCompileOptions {
+    pub fn for_untrusted_model(surface_id: impl Into<String>) -> Self {
+        Self {
+            surface_id: surface_id.into(),
+            issuer: A2UiSurfaceIssuer::UntrustedModel,
+            ..Self::default()
+        }
+    }
+
+    pub fn for_host_template(
+        surface_id: impl Into<String>,
+        template_id: impl Into<String>,
+    ) -> Result<Self, A2UiExpressError> {
+        Ok(Self {
+            surface_id: surface_id.into(),
+            issuer: A2UiSurfaceIssuer::host_template(template_id)?,
+            ..Self::default()
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedA2UiBlock {
+    pub index: usize,
+    pub source: String,
+    pub start_byte: usize,
+    pub end_byte: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedDocumentBlocks {
+    pub express_blocks: Vec<ExtractedA2UiBlock>,
+    pub direct_json_blocks: Vec<ExtractedA2UiBlock>,
+    pub text_without_blocks: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct A2UiWireComponent {
+    pub id: String,
+    pub component: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<String>,
+    #[serde(flatten)]
+    pub props: BTreeMap<String, Value>,
+}
+
+impl A2UiWireComponent {
+    pub fn child_ids(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        if let Some(child) = self.child.as_deref() {
+            out.push(child);
+        }
+        out.extend(self.children.iter().map(String::as_str));
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct A2UiCreateSurfacePayload {
+    pub surface_id: String,
+    pub catalog_id: String,
+    pub root: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<A2UiWireComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_model: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct A2UiUpdateComponentsPayload {
+    pub surface_id: String,
+    pub components: Vec<A2UiWireComponent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct A2UiUpdateDataModelPayload {
+    pub surface_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub value: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct A2UiDeleteSurfacePayload {
+    pub surface_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct A2UiWireMessage {
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_surface: Option<A2UiCreateSurfacePayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_components: Option<A2UiUpdateComponentsPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_data_model: Option<A2UiUpdateDataModelPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_surface: Option<A2UiDeleteSurfacePayload>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum A2UiDataModelUpdate {
+    SetPath { path: String, value: Value },
+    MergeRoot(Map<String, Value>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct A2UiCompiledSurface {
+    pub version: String,
+    pub surface_id: String,
+    pub catalog_id: String,
+    pub root: String,
+    pub components: Vec<A2UiWireComponent>,
+    pub data_model: Value,
+    pub evaluated_props: BTreeMap<String, BTreeMap<String, Value>>,
+    pub evaluated_display: BTreeMap<String, BTreeMap<String, String>>,
+    pub wire_messages: Vec<A2UiWireMessage>,
+    pub issuer: A2UiSurfaceIssuer,
+    pub replay_mode: A2UiReplayMode,
+    pub wire_format: A2UiWireFormat,
+}
+
+impl A2UiCompiledSurface {
+    pub fn to_wire_json_messages(&self) -> Vec<Value> {
+        self.wire_messages
+            .iter()
+            .filter_map(|msg| serde_json::to_value(msg).ok())
+            .collect()
+    }
+
+    pub fn to_materialized_wire_messages(&self) -> Vec<A2UiWireMessage> {
+        let materialized_components: Vec<A2UiWireComponent> = self
+            .components
+            .iter()
+            .map(|node| {
+                let mut next = node.clone();
+                if let Some(display_map) = self.evaluated_display.get(&node.id) {
+                    for (k, rendered) in display_map {
+                        if MATERIALIZABLE_DISPLAY_KEYS.contains(&k.as_str()) {
+                            next.props
+                                .insert(k.clone(), Value::String(rendered.clone()));
+                        }
+                    }
+                }
+                next
+            })
+            .collect();
+        vec![A2UiWireMessage {
+            version: A2UI_WIRE_VERSION.to_string(),
+            create_surface: Some(A2UiCreateSurfacePayload {
+                surface_id: self.surface_id.clone(),
+                catalog_id: self.catalog_id.clone(),
+                root: self.root.clone(),
+                components: materialized_components,
+                data_model: Some(self.data_model.clone()),
+            }),
+            update_components: None,
+            update_data_model: None,
+            delete_surface: None,
+        }]
+    }
+
+    pub fn to_deterministic_json(&self) -> Result<String, A2UiExpressError> {
+        let canonical = canonicalize_value(&Value::Array(self.to_wire_json_messages()));
+        serde_json::to_string(&canonical).map_err(|err| {
+            A2UiExpressError::new(
+                A2UiRejectionCode::InvalidSyntax,
+                format!("failed to serialize wire JSON: {err}"),
+            )
+        })
+    }
+
+    pub fn revalidate_with_data_update(
+        &self,
+        update: &A2UiDataModelUpdate,
+        options: &A2UiCompileOptions,
+    ) -> Result<Self, A2UiExpressError> {
+        revalidate_surface_with_data_update(self, update, options)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct A2UiValidatedSurface {
+    pub surface: A2UiCompiledSurface,
+    pub legacy_kind: Option<String>,
+    pub auto_dispatch_actions: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum A2UiActorSessionKind {
+    DesktopOwner,
+    MobileStandard,
+    SshAttach,
+    MobileReadOnly,
+    UntrustedExternal,
+}
+
+impl A2UiActorSessionKind {
+    pub const fn can_approve_privileged_actions(self) -> bool {
+        matches!(
+            self,
+            Self::DesktopOwner | Self::MobileStandard | Self::SshAttach
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct A2UiServerApprovalRecord {
+    pub approval_id: String,
+    pub owner_id: String,
+    pub host_id: String,
+    pub root_path: String,
+    pub policy_generation: u64,
+    pub artifact_sha256: String,
+    pub expires_at_ms: i64,
+    pub consumed: bool,
+    pub action_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct A2UiActionAuthorizationRequest {
+    pub surface_issuer: A2UiSurfaceIssuer,
+    pub replay_mode: A2UiReplayMode,
+    pub actor_session: A2UiActorSessionKind,
+    pub action_name: String,
+    pub expected_owner_id: String,
+    pub expected_host_id: String,
+    pub expected_root_path: String,
+    pub current_policy_generation: u64,
+    pub expected_artifact_sha256: Option<String>,
+    pub now_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum A2UiActionDenyReason {
+    ReplayReadOnly,
+    UntrustedModelIssuer,
+    ActorSessionForbidden,
+    MissingServerApproval,
+    InvalidApprovalRecord,
+    ApprovalAlreadyConsumed,
+    ApprovalExpired,
+    ActionMismatch,
+    OwnerMismatch,
+    HostMismatch,
+    RootPathMismatch,
+    PolicyGenerationMismatch,
+    ArtifactDigestMismatch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct A2UiAuthorizedActionGrant {
+    approval_id: String,
+    template_id: String,
+    action_name: String,
+    actor_session: A2UiActorSessionKind,
+    policy_generation: u64,
+    artifact_sha256: String,
+}
+
+impl A2UiAuthorizedActionGrant {
+    pub fn approval_id(&self) -> &str {
+        &self.approval_id
+    }
+
+    pub fn template_id(&self) -> &str {
+        &self.template_id
+    }
+
+    pub fn action_name(&self) -> &str {
+        &self.action_name
+    }
+
+    pub fn actor_session(&self) -> A2UiActorSessionKind {
+        self.actor_session
+    }
+
+    pub fn policy_generation(&self) -> u64 {
+        self.policy_generation
+    }
+
+    pub fn artifact_sha256(&self) -> &str {
+        &self.artifact_sha256
+    }
+}
+
+pub fn authorize_privileged_action(
+    request: &A2UiActionAuthorizationRequest,
+    server_approval: Option<&A2UiServerApprovalRecord>,
+) -> Result<A2UiAuthorizedActionGrant, A2UiActionDenyReason> {
+    if request.replay_mode != A2UiReplayMode::Live {
+        return Err(A2UiActionDenyReason::ReplayReadOnly);
+    }
+    let template_id = match &request.surface_issuer {
+        A2UiSurfaceIssuer::HostTemplate { template_id } => {
+            if !is_safe_identifier(template_id) {
+                return Err(A2UiActionDenyReason::UntrustedModelIssuer);
+            }
+            template_id.clone()
+        }
+        A2UiSurfaceIssuer::UntrustedModel => {
+            return Err(A2UiActionDenyReason::UntrustedModelIssuer);
+        }
+    };
+    if !request.actor_session.can_approve_privileged_actions() {
+        return Err(A2UiActionDenyReason::ActorSessionForbidden);
+    }
+    let Some(approval) = server_approval else {
+        return Err(A2UiActionDenyReason::MissingServerApproval);
+    };
+    if !is_safe_identifier(&approval.approval_id) {
+        return Err(A2UiActionDenyReason::InvalidApprovalRecord);
+    }
+    if approval.consumed {
+        return Err(A2UiActionDenyReason::ApprovalAlreadyConsumed);
+    }
+    if request.now_ms >= approval.expires_at_ms {
+        return Err(A2UiActionDenyReason::ApprovalExpired);
+    }
+    if approval.action_name != request.action_name || request.action_name.trim().is_empty() {
+        return Err(A2UiActionDenyReason::ActionMismatch);
+    }
+    if approval.owner_id != request.expected_owner_id || approval.owner_id.trim().is_empty() {
+        return Err(A2UiActionDenyReason::OwnerMismatch);
+    }
+    if approval.host_id != request.expected_host_id || approval.host_id.trim().is_empty() {
+        return Err(A2UiActionDenyReason::HostMismatch);
+    }
+    if approval.root_path != request.expected_root_path || approval.root_path.trim().is_empty() {
+        return Err(A2UiActionDenyReason::RootPathMismatch);
+    }
+    if approval.policy_generation != request.current_policy_generation {
+        return Err(A2UiActionDenyReason::PolicyGenerationMismatch);
+    }
+    if !is_valid_sha256_hex(&approval.artifact_sha256) {
+        return Err(A2UiActionDenyReason::ArtifactDigestMismatch);
+    }
+    if let Some(expected_digest) = request.expected_artifact_sha256.as_deref()
+        && (!is_valid_sha256_hex(expected_digest)
+            || !approval
+                .artifact_sha256
+                .eq_ignore_ascii_case(expected_digest))
+    {
+        return Err(A2UiActionDenyReason::ArtifactDigestMismatch);
+    }
+    Ok(A2UiAuthorizedActionGrant {
+        approval_id: approval.approval_id.clone(),
+        template_id,
+        action_name: approval.action_name.clone(),
+        actor_session: request.actor_session,
+        policy_generation: approval.policy_generation,
+        artifact_sha256: approval.artifact_sha256.to_ascii_lowercase(),
+    })
+}
+
+pub fn evaluate_a2ui_expression(
+    expr: &Value,
+    data_model: &Value,
+) -> Result<Value, A2UiExpressError> {
+    let limits = A2UiWorkBudgetLimits::default();
+    let mut budget = WorkBudget::new(&limits);
+    validate_expr_ast(expr, 0, 0, &limits, &mut budget)?;
+    eval_expr_active(expr, data_model, 0, &limits, &mut budget)
+}
+
+pub fn revalidate_surface_with_data_update(
+    surface: &A2UiCompiledSurface,
+    update: &A2UiDataModelUpdate,
+    options: &A2UiCompileOptions,
+) -> Result<A2UiCompiledSurface, A2UiExpressError> {
+    validate_compile_options(options)?;
+    let mut next_dm = surface.data_model.clone();
+    let mut data_entries = 0usize;
+    match update {
+        A2UiDataModelUpdate::SetPath { path, value } => {
+            validate_json_pointer(path)?;
+            validate_json_value_security(value, options, 0, &mut data_entries)?;
+            next_dm = set_json_pointer_checked(&next_dm, path, canonicalize_value(value))?;
+        }
+        A2UiDataModelUpdate::MergeRoot(patch) => {
+            let wrapped = Value::Object(patch.clone());
+            validate_json_value_security(&wrapped, options, 0, &mut data_entries)?;
+            let mut merged = next_dm.as_object().cloned().unwrap_or_default();
+            for (k, v) in patch {
+                reject_unsafe_object_key(k)?;
+                reject_forged_trust_key(k)?;
+                merged.insert(k.clone(), canonicalize_value(v));
+            }
+            next_dm = canonicalize_value(&Value::Object(merged));
+        }
+    }
+    let next_dm = canonicalize_value(&next_dm);
+    let eval_out = evaluate_and_validate_surface(
+        &surface.root,
+        &surface.components,
+        &next_dm,
+        options,
+        surface.replay_mode,
+    )?;
+    Ok(build_compiled_surface(SurfaceBuildInput {
+        surface_id: surface.surface_id.clone(),
+        catalog_id: surface.catalog_id.clone(),
+        root: surface.root.clone(),
+        components: surface.components.clone(),
+        data_model: next_dm,
+        evaluated_props: eval_out.evaluated_props,
+        evaluated_display: eval_out.evaluated_display,
+        issuer: surface.issuer.clone(),
+        replay_mode: surface.replay_mode,
+        wire_format: surface.wire_format,
+    }))
+}
+
+pub fn extract_a2ui_document_blocks(
+    text: &str,
+) -> Result<ExtractedDocumentBlocks, A2UiExpressError> {
+    if text.len() > A2UI_MAX_SOURCE_BYTES * A2UI_MAX_BLOCKS_PER_DOCUMENT {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::SizeLimitExceeded,
+            "document exceeds maximum A2UI extraction byte budget",
+        ));
+    }
+
+    let fenced_ranges = collect_markdown_fence_ranges(text);
+    let mut express_blocks = Vec::new();
+    let mut direct_json_blocks = Vec::new();
+    let mut stripped = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+
+    while cursor < text.len() {
+        let Some((tag_start, kind)) = find_next_a2ui_open_tag(text, cursor, &fenced_ranges) else {
+            stripped.push_str(&text[cursor..]);
+            break;
+        };
+        stripped.push_str(&text[cursor..tag_start]);
+
+        let (open_len, close_tag) = match kind {
+            SentinelKind::Express => ("<a2ui>".len(), "</a2ui>"),
+            SentinelKind::DirectJson => ("<a2ui-json>".len(), "</a2ui-json>"),
+        };
+        let body_start = tag_start + open_len;
+        let Some(rel_end) = text[body_start..].find(close_tag) else {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::UnclosedTag,
+                format!("unclosed {close_tag} block"),
+            ));
+        };
+        let body_end = body_start + rel_end;
+        let tag_end = body_end + close_tag.len();
+        let body = text[body_start..body_end].to_string();
+
+        if express_blocks.len() + direct_json_blocks.len() >= A2UI_MAX_BLOCKS_PER_DOCUMENT {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::SizeLimitExceeded,
+                "document exceeds maximum A2UI block count",
+            ));
+        }
+
+        match kind {
+            SentinelKind::Express => {
+                express_blocks.push(ExtractedA2UiBlock {
+                    index: express_blocks.len(),
+                    source: body,
+                    start_byte: tag_start,
+                    end_byte: tag_end,
+                });
+            }
+            SentinelKind::DirectJson => {
+                direct_json_blocks.push(ExtractedA2UiBlock {
+                    index: direct_json_blocks.len(),
+                    source: body,
+                    start_byte: tag_start,
+                    end_byte: tag_end,
+                });
+            }
+        }
+        cursor = tag_end;
+    }
+
+    Ok(ExtractedDocumentBlocks {
+        express_blocks,
+        direct_json_blocks,
+        text_without_blocks: stripped,
+    })
+}
+
+pub fn compile_a2ui_express(
+    input: &str,
+    options: &A2UiCompileOptions,
+) -> Result<A2UiCompiledSurface, A2UiExpressError> {
+    validate_compile_options(options)?;
+    if input.len() > options.input_limits.max_source_bytes {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::SizeLimitExceeded,
+            "A2UI Express source exceeds maximum byte size",
+        ));
+    }
+
+    let source = unwrap_optional_sentinel_tag(input)?;
+    if source.trim().is_empty() {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::EmptyInput,
+            "A2UI Express source is empty",
+        ));
+    }
+
+    let tokens = Lexer::new(source, options.input_limits.max_string_len).tokenize()?;
+    let statements = Parser::new(&tokens, options).parse_program()?;
+    let mut compiler = ExpressCompiler::new(options);
+    compiler.compile(&statements)
+}
+
+pub fn validate_wire_messages(
+    messages: &[Value],
+    options: &A2UiCompileOptions,
+    replay_mode: A2UiReplayMode,
+) -> Result<A2UiValidatedSurface, A2UiExpressError> {
+    validate_compile_options(options)?;
+    if messages.is_empty() {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::EmptyInput,
+            "wire message sequence is empty",
+        ));
+    }
+    if messages.len() > options.input_limits.max_statements {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::SizeLimitExceeded,
+            "wire message sequence exceeds maximum length",
+        ));
+    }
+
+    let mut surface_id: Option<String> = None;
+    let mut catalog_id = options.catalog_id.clone();
+    let mut root_id = "root".to_string();
+    let mut components_by_id: BTreeMap<String, A2UiWireComponent> = BTreeMap::new();
+    let mut component_order: Vec<String> = Vec::new();
+    let mut data_model = Value::Object(Map::new());
+    let mut saw_create_surface = false;
+    let mut saw_bundled_create = false;
+    let mut saw_split_update = false;
+    let mut deleted = false;
+    let mut data_entries = 0usize;
+
+    for raw in messages {
+        let Some(obj) = raw.as_object() else {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::InvalidLegacyRecord,
+                "wire message must be a JSON object",
+            ));
+        };
+        reject_forged_trust_keys_in_map(obj)?;
+
+        if let Some(version_val) = obj.get("version") {
+            let Some(ver) = version_val.as_str() else {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::InvalidLegacyRecord,
+                    "wire message version must be a string",
+                ));
+            };
+            if ver != A2UI_WIRE_VERSION && ver != A2UI_LEGACY_WIRE_VERSION {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::InvalidLegacyRecord,
+                    format!("unsupported A2UI wire version '{ver}'"),
+                ));
+            }
+        }
+
+        let keys: Vec<&str> = obj
+            .keys()
+            .map(String::as_str)
+            .filter(|k| *k != "version")
+            .collect();
+        if keys.len() != 1 {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::InvalidLegacyRecord,
+                "wire message must contain exactly one operation envelope",
+            ));
+        }
+        let op = keys[0];
+        let canonical_op = canonical_wire_op(op).ok_or_else(|| {
+            A2UiExpressError::new(
+                A2UiRejectionCode::InvalidLegacyRecord,
+                format!("unknown wire operation '{op}'"),
+            )
+        })?;
+        let Some(payload) = obj.get(op).and_then(Value::as_object) else {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::InvalidLegacyRecord,
+                "wire message payload must be an object",
+            ));
+        };
+        reject_forged_trust_keys_in_map(payload)?;
+
+        if let Some(raw_sid) = payload.get("surfaceId") {
+            let sid = require_safe_string_meta(raw_sid, "surfaceId")?;
+            if let Some(existing) = &surface_id {
+                if existing != sid {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::InvalidLegacyRecord,
+                        "wire message batch targets multiple surfaceIds",
+                    ));
+                }
+            } else {
+                surface_id = Some(sid.to_string());
+            }
+        }
+
+        match canonical_op {
+            "createSurface" => {
+                saw_create_surface = true;
+                deleted = false;
+                if let Some(raw_root) = payload.get("root").or_else(|| payload.get("rootId")) {
+                    let root = require_safe_string_meta(raw_root, "root")?;
+                    root_id = root.to_string();
+                }
+                if let Some(raw_cat) = payload.get("catalogId") {
+                    catalog_id = validate_catalog_id_value(raw_cat)?;
+                }
+                if let Some(dm) = payload.get("dataModel") {
+                    if !dm.is_object() {
+                        return Err(A2UiExpressError::new(
+                            A2UiRejectionCode::InvalidLegacyRecord,
+                            "createSurface dataModel must be an object",
+                        ));
+                    }
+                    validate_json_value_security(dm, options, 0, &mut data_entries)?;
+                    data_model = canonicalize_value(dm);
+                    saw_bundled_create = true;
+                }
+                if let Some(raw_components) = payload.get("components") {
+                    let Some(list) = raw_components.as_array() else {
+                        return Err(A2UiExpressError::new(
+                            A2UiRejectionCode::InvalidLegacyRecord,
+                            "createSurface components must be an array",
+                        ));
+                    };
+                    ingest_wire_components(
+                        list,
+                        options,
+                        &mut components_by_id,
+                        &mut component_order,
+                    )?;
+                    saw_bundled_create = true;
+                }
+            }
+            "updateComponents" => {
+                saw_split_update = true;
+                let Some(list) = payload.get("components").and_then(Value::as_array) else {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::InvalidLegacyRecord,
+                        "updateComponents requires components array",
+                    ));
+                };
+                ingest_wire_components(list, options, &mut components_by_id, &mut component_order)?;
+            }
+            "updateDataModel" => {
+                saw_split_update = true;
+                let path = match payload.get("path") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) if s.is_empty() => None,
+                    Some(Value::String(s)) => Some(s.as_str()),
+                    Some(_) => {
+                        return Err(A2UiExpressError::new(
+                            A2UiRejectionCode::InvalidLegacyRecord,
+                            "updateDataModel 'path' must be a string",
+                        ));
+                    }
+                };
+                if let Some(path) = path {
+                    let val = payload.get("value").ok_or_else(|| {
+                        A2UiExpressError::new(
+                            A2UiRejectionCode::InvalidLegacyRecord,
+                            "updateDataModel with path requires value",
+                        )
+                    })?;
+                    validate_json_pointer(path)?;
+                    validate_json_value_security(val, options, 0, &mut data_entries)?;
+                    data_model =
+                        set_json_pointer_checked(&data_model, path, canonicalize_value(val))?;
+                } else if let Some(val_obj) = payload
+                    .get("value")
+                    .or_else(|| payload.get("contents"))
+                    .and_then(Value::as_object)
+                {
+                    let val_wrapped = Value::Object(val_obj.clone());
+                    validate_json_value_security(&val_wrapped, options, 0, &mut data_entries)?;
+                    let mut merged = data_model.as_object().cloned().unwrap_or_default();
+                    for (k, v) in val_obj {
+                        reject_unsafe_object_key(k)?;
+                        merged.insert(k.clone(), canonicalize_value(v));
+                    }
+                    data_model = canonicalize_value(&Value::Object(merged));
+                } else {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::InvalidLegacyRecord,
+                        "updateDataModel requires path+value or object value/contents",
+                    ));
+                }
+            }
+            "deleteSurface" => {
+                deleted = true;
+                components_by_id.clear();
+                component_order.clear();
+                data_model = Value::Object(Map::new());
+            }
+            _ => {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::InvalidLegacyRecord,
+                    format!("unsupported wire operation '{canonical_op}'"),
+                ));
+            }
+        }
+    }
+
+    if deleted {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::MissingRoot,
+            "surface was deleted by deleteSurface message",
+        ));
+    }
+
+    let resolved_surface_id = surface_id.unwrap_or_else(|| options.surface_id.clone());
+    let ordered_components: Vec<A2UiWireComponent> = component_order
+        .iter()
+        .filter_map(|id| components_by_id.get(id).cloned())
+        .collect();
+    let canonical_dm = canonicalize_value(&data_model);
+
+    let eval_out = evaluate_and_validate_surface(
+        &root_id,
+        &ordered_components,
+        &canonical_dm,
+        options,
+        replay_mode,
+    )?;
+
+    let wire_format = if saw_create_surface && saw_bundled_create && !saw_split_update {
+        A2UiWireFormat::V1BundledCreateSurface
+    } else {
+        A2UiWireFormat::V091SplitSequence
+    };
+
+    let compiled = build_compiled_surface(SurfaceBuildInput {
+        surface_id: resolved_surface_id,
+        catalog_id,
+        root: root_id,
+        components: ordered_components,
+        data_model: canonical_dm,
+        evaluated_props: eval_out.evaluated_props,
+        evaluated_display: eval_out.evaluated_display,
+        issuer: options.issuer.clone(),
+        replay_mode,
+        wire_format,
+    });
+
+    Ok(A2UiValidatedSurface {
+        surface: compiled,
+        legacy_kind: None,
+        auto_dispatch_actions: false,
+    })
+}
+
+pub fn validate_stored_record(
+    raw: &Value,
+    options: &A2UiCompileOptions,
+) -> Result<A2UiValidatedSurface, A2UiExpressError> {
+    validate_compile_options(options)?;
+    if let Some(arr) = raw.as_array() {
+        return validate_wire_messages(arr, options, A2UiReplayMode::ReadOnlyReplay);
+    }
+    let Some(obj) = raw.as_object() else {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::InvalidLegacyRecord,
+            "stored record must be a JSON object or message array",
+        ));
+    };
+    reject_forged_trust_keys_in_map(obj)?;
+
+    if let Some(messages) = obj.get("messages").and_then(Value::as_array) {
+        return validate_wire_messages(messages, options, A2UiReplayMode::ReadOnlyReplay);
+    }
+
+    if obj.contains_key("createSurface")
+        || obj.contains_key("beginRendering")
+        || obj.contains_key("updateComponents")
+        || obj.contains_key("surfaceUpdate")
+    {
+        return validate_wire_messages(
+            std::slice::from_ref(raw),
+            options,
+            A2UiReplayMode::ReadOnlyReplay,
+        );
+    }
+
+    if let Some(nested_a2ui) = obj.get("a2ui")
+        && nested_a2ui.is_object()
+    {
+        return validate_stored_surface_document(nested_a2ui, options);
+    }
+
+    if obj.get("components").is_some_and(Value::is_array) {
+        return validate_stored_surface_document(raw, options);
+    }
+
+    validate_legacy_flat_genui_block(obj, options)
+}
+
+fn validate_stored_surface_document(
+    raw: &Value,
+    options: &A2UiCompileOptions,
+) -> Result<A2UiValidatedSurface, A2UiExpressError> {
+    let Some(obj) = raw.as_object() else {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::InvalidLegacyRecord,
+            "stored surface document must be an object",
+        ));
+    };
+    reject_forged_trust_keys_in_map(obj)?;
+    let Some(raw_components) = obj.get("components").and_then(Value::as_array) else {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::InvalidLegacyRecord,
+            "stored surface document missing components array",
+        ));
+    };
+
+    let surface_id = match obj.get("surfaceId").or_else(|| obj.get("blockId")) {
+        None | Some(Value::Null) => options.surface_id.clone(),
+        Some(raw_sid) => require_safe_string_meta(raw_sid, "surfaceId")?.to_string(),
+    };
+
+    let root_id = match obj.get("root").or_else(|| obj.get("rootId")) {
+        None | Some(Value::Null) => "root".to_string(),
+        Some(raw_root) => require_safe_string_meta(raw_root, "root")?.to_string(),
+    };
+
+    let catalog_id = match obj.get("catalogId") {
+        None | Some(Value::Null) => options.catalog_id.clone(),
+        Some(raw_cat) => validate_catalog_id_value(raw_cat)?,
+    };
+
+    let mut data_entries = 0usize;
+    let data_model = match obj.get("dataModel") {
+        Some(dm) => {
+            if !dm.is_object() {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::InvalidLegacyRecord,
+                    "stored surface dataModel must be an object",
+                ));
+            }
+            validate_json_value_security(dm, options, 0, &mut data_entries)?;
+            canonicalize_value(dm)
+        }
+        None => Value::Object(Map::new()),
+    };
+
+    let mut components_by_id = BTreeMap::new();
+    let mut component_order = Vec::new();
+    ingest_wire_components(
+        raw_components,
+        options,
+        &mut components_by_id,
+        &mut component_order,
+    )?;
+
+    let ordered: Vec<A2UiWireComponent> = component_order
+        .iter()
+        .filter_map(|id| components_by_id.get(id).cloned())
+        .collect();
+
+    let eval_out = evaluate_and_validate_surface(
+        &root_id,
+        &ordered,
+        &data_model,
+        options,
+        A2UiReplayMode::ReadOnlyReplay,
+    )?;
+
+    let compiled = build_compiled_surface(SurfaceBuildInput {
+        surface_id,
+        catalog_id,
+        root: root_id,
+        components: ordered,
+        data_model,
+        evaluated_props: eval_out.evaluated_props,
+        evaluated_display: eval_out.evaluated_display,
+        issuer: options.issuer.clone(),
+        replay_mode: A2UiReplayMode::ReadOnlyReplay,
+        wire_format: A2UiWireFormat::LegacyStoredSurface,
+    });
+
+    Ok(A2UiValidatedSurface {
+        surface: compiled,
+        legacy_kind: obj.get("kind").and_then(Value::as_str).map(str::to_string),
+        auto_dispatch_actions: false,
+    })
+}
+
+fn validate_legacy_flat_genui_block(
+    obj: &Map<String, Value>,
+    options: &A2UiCompileOptions,
+) -> Result<A2UiValidatedSurface, A2UiExpressError> {
+    let raw_kind = obj
+        .get("kind")
+        .or_else(|| obj.get("componentType"))
+        .or_else(|| {
+            obj.get("content")
+                .and_then(Value::as_object)
+                .and_then(|c| c.get("kind"))
+        })
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .ok_or_else(|| {
+            A2UiExpressError::new(
+                A2UiRejectionCode::InvalidLegacyRecord,
+                "legacy GenUI record missing kind",
+            )
+        })?;
+
+    if is_rejected_catalog_component(&raw_kind) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::RejectedCatalogComponent,
+            format!("legacy record kind '{raw_kind}' is rejected by catalog policy"),
+        ));
+    }
+    if is_forbidden_component_name(&raw_kind) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::AuthorityMimicry,
+            format!("legacy record kind '{raw_kind}' is forbidden authority chrome"),
+        ));
+    }
+    if !options.catalog_profile.allows_legacy_kind(&raw_kind) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnknownComponent,
+            format!("legacy record kind '{raw_kind}' is not registered in active catalog"),
+        ));
+    }
+
+    let mut data_entries = 0usize;
+    let wrapped = Value::Object(obj.clone());
+    validate_json_value_security(&wrapped, options, 0, &mut data_entries)?;
+
+    if let Some(title) = obj
+        .get("title")
+        .or_else(|| {
+            obj.get("content")
+                .and_then(Value::as_object)
+                .and_then(|c| c.get("title"))
+        })
+        .and_then(Value::as_str)
+        && is_forbidden_title(title)
+    {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::AuthorityMimicry,
+            "legacy record title mimics host authority chrome",
+        ));
+    }
+
+    if let Some(submit_label) = obj
+        .get("submitLabel")
+        .or_else(|| {
+            obj.get("content")
+                .and_then(Value::as_object)
+                .and_then(|c| c.get("submitLabel"))
+        })
+        .and_then(Value::as_str)
+        && is_forbidden_approval_copy(submit_label)
+    {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::AuthorityMimicry,
+            "legacy record submit label mimics approval copy",
+        ));
+    }
+
+    if let Some(fields) = obj
+        .get("fields")
+        .or_else(|| {
+            obj.get("content")
+                .and_then(Value::as_object)
+                .and_then(|c| c.get("fields"))
+        })
+        .and_then(Value::as_array)
+    {
+        for field in fields {
+            if let Some(fobj) = field.as_object() {
+                for key in ["id", "name", "label", "placeholder", "type", "variant"] {
+                    if let Some(s) = fobj.get(key).and_then(Value::as_str)
+                        && (is_secret_field_hint(s)
+                            || (matches!(key, "type" | "variant")
+                                && matches!(
+                                    normalize_policy_text(s).as_str(),
+                                    "password" | "obscured"
+                                )))
+                    {
+                        return Err(A2UiExpressError::new(
+                            A2UiRejectionCode::SecretFieldForbidden,
+                            "legacy form field requests secret credentials",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let title_text = obj
+        .get("title")
+        .or_else(|| {
+            obj.get("content")
+                .and_then(Value::as_object)
+                .and_then(|c| c.get("title"))
+        })
+        .and_then(Value::as_str)
+        .unwrap_or(&raw_kind)
+        .to_string();
+
+    let surface_id = match obj.get("blockId").or_else(|| obj.get("surfaceId")) {
+        None | Some(Value::Null) => options.surface_id.clone(),
+        Some(raw_sid) => require_safe_string_meta(raw_sid, "surfaceId")?.to_string(),
+    };
+
+    let mut title_props = BTreeMap::new();
+    title_props.insert(
+        "text".to_string(),
+        Value::Object(Map::from_iter([(
+            "@path".to_string(),
+            Value::String("/title".to_string()),
+        )])),
+    );
+    let components = vec![
+        A2UiWireComponent {
+            id: "root".to_string(),
+            component: "Card".to_string(),
+            child: Some("title".to_string()),
+            children: Vec::new(),
+            props: BTreeMap::new(),
+        },
+        A2UiWireComponent {
+            id: "title".to_string(),
+            component: "Text".to_string(),
+            child: None,
+            children: Vec::new(),
+            props: title_props,
+        },
+    ];
+
+    let mut dm = Map::new();
+    dm.insert("title".to_string(), Value::String(title_text.clone()));
+    dm.insert("legacyKind".to_string(), Value::String(raw_kind.clone()));
+    dm.insert("legacyRecord".to_string(), canonicalize_value(&wrapped));
+    let dm_val = Value::Object(dm);
+
+    let eval_out = evaluate_and_validate_surface(
+        "root",
+        &components,
+        &dm_val,
+        options,
+        A2UiReplayMode::ReadOnlyReplay,
+    )?;
+
+    let compiled = build_compiled_surface(SurfaceBuildInput {
+        surface_id,
+        catalog_id: options.catalog_id.clone(),
+        root: "root".to_string(),
+        components,
+        data_model: dm_val,
+        evaluated_props: eval_out.evaluated_props,
+        evaluated_display: eval_out.evaluated_display,
+        issuer: options.issuer.clone(),
+        replay_mode: A2UiReplayMode::ReadOnlyReplay,
+        wire_format: A2UiWireFormat::LegacyFlatGenUiBlock,
+    });
+
+    Ok(A2UiValidatedSurface {
+        surface: compiled,
+        legacy_kind: Some(raw_kind),
+        auto_dispatch_actions: false,
+    })
+}
+
+struct SurfaceBuildInput {
+    surface_id: String,
+    catalog_id: String,
+    root: String,
+    components: Vec<A2UiWireComponent>,
+    data_model: Value,
+    evaluated_props: BTreeMap<String, BTreeMap<String, Value>>,
+    evaluated_display: BTreeMap<String, BTreeMap<String, String>>,
+    issuer: A2UiSurfaceIssuer,
+    replay_mode: A2UiReplayMode,
+    wire_format: A2UiWireFormat,
+}
+
+fn build_compiled_surface(input: SurfaceBuildInput) -> A2UiCompiledSurface {
+    let create_payload = A2UiCreateSurfacePayload {
+        surface_id: input.surface_id.clone(),
+        catalog_id: input.catalog_id.clone(),
+        root: input.root.clone(),
+        components: input.components.clone(),
+        data_model: Some(input.data_model.clone()),
+    };
+    let wire_messages = vec![A2UiWireMessage {
+        version: A2UI_WIRE_VERSION.to_string(),
+        create_surface: Some(create_payload),
+        update_components: None,
+        update_data_model: None,
+        delete_surface: None,
+    }];
+    A2UiCompiledSurface {
+        version: A2UI_WIRE_VERSION.to_string(),
+        surface_id: input.surface_id,
+        catalog_id: input.catalog_id,
+        root: input.root,
+        components: input.components,
+        data_model: input.data_model,
+        evaluated_props: input.evaluated_props,
+        evaluated_display: input.evaluated_display,
+        wire_messages,
+        issuer: input.issuer,
+        replay_mode: input.replay_mode,
+        wire_format: input.wire_format,
+    }
+}
+
+fn validate_compile_options(options: &A2UiCompileOptions) -> Result<(), A2UiExpressError> {
+    if has_unsafe_control_or_bidi(&options.surface_id)
+        || options.surface_id.chars().any(char::is_control)
+    {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnsafeControlChars,
+            "surface_id in compile options contains unsafe control or bidi characters",
+        ));
+    }
+    if !is_safe_identifier(&options.surface_id) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::InvalidSyntax,
+            "invalid surface_id in compile options",
+        ));
+    }
+    let _ = validate_catalog_id_str(&options.catalog_id)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SentinelKind {
+    Express,
+    DirectJson,
+}
+
+fn collect_markdown_fence_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut in_fence: Option<(char, usize, usize)> = None;
+    let mut offset = 0usize;
+
+    for raw_line in text.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_start();
+        match in_fence {
+            None => {
+                if let Some((fc, flen)) = parse_md_fence_open(trimmed) {
+                    in_fence = Some((fc, flen, offset));
+                }
+            }
+            Some((fc, flen, start)) => {
+                if is_md_fence_close(trimmed, fc, flen) {
+                    ranges.push((start, offset + raw_line.len()));
+                    in_fence = None;
+                }
+            }
+        }
+        offset += raw_line.len();
+    }
+    if let Some((_, _, start)) = in_fence {
+        ranges.push((start, text.len()));
+    }
+    ranges
+}
+
+fn parse_md_fence_open(trimmed: &str) -> Option<(char, usize)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let len = trimmed.bytes().take_while(|&b| b == first as u8).count();
+    if len < 3 {
+        return None;
+    }
+    let rest = &trimmed[len..];
+    if first == '`' && rest.contains('`') {
+        return None;
+    }
+    Some((first, len))
+}
+
+fn is_md_fence_close(trimmed: &str, open_char: char, open_len: usize) -> bool {
+    let Some(first) = trimmed.chars().next() else {
+        return false;
+    };
+    if first != open_char {
+        return false;
+    }
+    let len = trimmed.bytes().take_while(|&b| b == first as u8).count();
+    len >= open_len && trimmed[len..].trim().is_empty()
+}
+
+fn inside_any_range(pos: usize, ranges: &[(usize, usize)]) -> Option<usize> {
+    ranges
+        .iter()
+        .find(|(start, end)| pos >= *start && pos < *end)
+        .map(|(_, end)| *end)
+}
+
+fn find_next_a2ui_open_tag(
+    text: &str,
+    mut from: usize,
+    fenced_ranges: &[(usize, usize)],
+) -> Option<(usize, SentinelKind)> {
+    while from < text.len() {
+        let next_express = text[from..].find("<a2ui>").map(|i| from + i);
+        let next_json = text[from..].find("<a2ui-json>").map(|i| from + i);
+        let candidate = match (next_express, next_json) {
+            (Some(a), Some(b)) => {
+                if a <= b {
+                    (a, SentinelKind::Express)
+                } else {
+                    (b, SentinelKind::DirectJson)
+                }
+            }
+            (Some(a), None) => (a, SentinelKind::Express),
+            (None, Some(b)) => (b, SentinelKind::DirectJson),
+            (None, None) => return None,
+        };
+        if let Some(fence_end) = inside_any_range(candidate.0, fenced_ranges) {
+            from = fence_end;
+            continue;
+        }
+        return Some(candidate);
+    }
+    None
+}
+
+fn unwrap_optional_sentinel_tag(input: &str) -> Result<&str, A2UiExpressError> {
+    let trimmed = input.trim();
+    if let Some(after_open) = trimmed.strip_prefix("<a2ui>") {
+        let Some(body) = after_open.strip_suffix("</a2ui>") else {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::UnclosedTag,
+                "expected closing </a2ui> tag",
+            ));
+        };
+        if body.contains("<a2ui>") || body.contains("</a2ui>") {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::InvalidSyntax,
+                "nested or multiple <a2ui> tags inside single Express block",
+            ));
+        }
+        return Ok(body);
+    }
+    if trimmed.contains("<a2ui>") || trimmed.contains("</a2ui>") {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnclosedTag,
+            "malformed <a2ui> sentinel tag placement",
+        ));
+    }
+    Ok(trimmed)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum TokenKind {
+    Ident(String),
+    DataPath(String),
+    CheckIdent(String),
+    StringLit(String),
+    IntLit(i64),
+    FloatLit(f64),
+    BoolLit(bool),
+    NullLit,
+    Underscore,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Comma,
+    Equals,
+    Colon,
+    Semicolon,
+    Newline,
+    Eof,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Token {
+    kind: TokenKind,
+    line: usize,
+    column: usize,
+}
+
+struct Lexer<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    line: usize,
+    column: usize,
+    max_string_len: usize,
+}
+
+impl<'a> Lexer<'a> {
+    fn new(src: &'a str, max_string_len: usize) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+            line: 1,
+            column: 1,
+            max_string_len,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn peek_next(&self) -> Option<u8> {
+        self.bytes.get(self.pos + 1).copied()
+    }
+
+    fn advance_byte(&mut self) -> Option<u8> {
+        let b = self.peek()?;
+        self.pos += 1;
+        if b == b'\n' {
+            self.line += 1;
+            self.column = 1;
+        } else {
+            self.column += 1;
+        }
+        Some(b)
+    }
+
+    fn tokenize(&mut self) -> Result<Vec<Token>, A2UiExpressError> {
+        let mut tokens = Vec::new();
+        while let Some(b) = self.peek() {
+            match b {
+                b' ' | b'\t' | b'\r' => {
+                    self.advance_byte();
+                }
+                b'\n' => {
+                    let (line, col) = (self.line, self.column);
+                    self.advance_byte();
+                    tokens.push(Token {
+                        kind: TokenKind::Newline,
+                        line,
+                        column: col,
+                    });
+                }
+                b'(' => tokens.push(self.single_token(TokenKind::LParen)),
+                b')' => tokens.push(self.single_token(TokenKind::RParen)),
+                b'[' => tokens.push(self.single_token(TokenKind::LBracket)),
+                b']' => tokens.push(self.single_token(TokenKind::RBracket)),
+                b'{' => tokens.push(self.single_token(TokenKind::LBrace)),
+                b'}' => tokens.push(self.single_token(TokenKind::RBrace)),
+                b',' => tokens.push(self.single_token(TokenKind::Comma)),
+                b'=' => tokens.push(self.single_token(TokenKind::Equals)),
+                b':' => tokens.push(self.single_token(TokenKind::Colon)),
+                b';' => tokens.push(self.single_token(TokenKind::Semicolon)),
+                b'"' | b'\'' => tokens.push(self.lex_string()?),
+                b'$' => tokens.push(self.lex_data_path()?),
+                b'?' => tokens.push(self.lex_check_ident()?),
+                b'-' | b'0'..=b'9' => tokens.push(self.lex_number()?),
+                b'A'..=b'Z' | b'a'..=b'z' | b'_' => tokens.push(self.lex_ident()),
+                _ => {
+                    return Err(A2UiExpressError::at(
+                        A2UiRejectionCode::InvalidSyntax,
+                        format!("unexpected character '{}'", self.current_char_display()),
+                        self.line,
+                        self.column,
+                    ));
+                }
+            }
+        }
+        tokens.push(Token {
+            kind: TokenKind::Eof,
+            line: self.line,
+            column: self.column,
+        });
+        Ok(tokens)
+    }
+
+    fn current_char_display(&self) -> String {
+        self.src[self.pos..]
+            .chars()
+            .next()
+            .map(|c| c.escape_default().to_string())
+            .unwrap_or_else(|| "EOF".to_string())
+    }
+
+    fn single_token(&mut self, kind: TokenKind) -> Token {
+        let (line, col) = (self.line, self.column);
+        self.advance_byte();
+        Token {
+            kind,
+            line,
+            column: col,
+        }
+    }
+
+    fn lex_string(&mut self) -> Result<Token, A2UiExpressError> {
+        let (line, col) = (self.line, self.column);
+        let quote = self.advance_byte().ok_or_else(|| {
+            A2UiExpressError::at(
+                A2UiRejectionCode::InvalidSyntax,
+                "unterminated string",
+                line,
+                col,
+            )
+        })?;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let ch = self.src[self.pos..].chars().next().ok_or_else(|| {
+                A2UiExpressError::at(
+                    A2UiRejectionCode::InvalidSyntax,
+                    "unterminated string literal",
+                    line,
+                    col,
+                )
+            })?;
+            if ch as u32 == u32::from(quote) {
+                self.pos += ch.len_utf8();
+                self.column += 1;
+                if out.len() > self.max_string_len {
+                    return Err(A2UiExpressError::at(
+                        A2UiRejectionCode::SizeLimitExceeded,
+                        "string literal exceeds maximum byte length",
+                        line,
+                        col,
+                    ));
+                }
+                return Ok(Token {
+                    kind: TokenKind::StringLit(out),
+                    line,
+                    column: col,
+                });
+            }
+            if ch == '\n' || ch == '\r' || ch == '\0' {
+                return Err(A2UiExpressError::at(
+                    A2UiRejectionCode::InvalidSyntax,
+                    "unterminated or invalid control character in string literal",
+                    self.line,
+                    self.column,
+                ));
+            }
+            if ch == '\\' {
+                self.pos += 1;
+                self.column += 1;
+                let esc = self.src[self.pos..].chars().next().ok_or_else(|| {
+                    A2UiExpressError::at(
+                        A2UiRejectionCode::InvalidSyntax,
+                        "unterminated escape sequence",
+                        self.line,
+                        self.column,
+                    )
+                })?;
+                self.pos += esc.len_utf8();
+                self.column += 1;
+                match esc {
+                    '"' => out.push('"'),
+                    '\'' => out.push('\''),
+                    '\\' => out.push('\\'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let Some(hex_bytes) = self.bytes.get(self.pos..self.pos + 4) else {
+                            return Err(A2UiExpressError::at(
+                                A2UiRejectionCode::InvalidSyntax,
+                                "incomplete unicode escape",
+                                self.line,
+                                self.column,
+                            ));
+                        };
+                        let mut code = 0u32;
+                        for &hb in hex_bytes {
+                            let nibble = match hb {
+                                b'0'..=b'9' => u32::from(hb - b'0'),
+                                b'a'..=b'f' => u32::from(hb - b'a' + 10),
+                                b'A'..=b'F' => u32::from(hb - b'A' + 10),
+                                _ => {
+                                    return Err(A2UiExpressError::at(
+                                        A2UiRejectionCode::InvalidSyntax,
+                                        "invalid unicode escape hex digits",
+                                        self.line,
+                                        self.column,
+                                    ));
+                                }
+                            };
+                            code = (code << 4) | nibble;
+                        }
+                        let decoded = char::from_u32(code).ok_or_else(|| {
+                            A2UiExpressError::at(
+                                A2UiRejectionCode::InvalidSyntax,
+                                "invalid unicode scalar value",
+                                self.line,
+                                self.column,
+                            )
+                        })?;
+                        self.pos += 4;
+                        self.column += 4;
+                        out.push(decoded);
+                    }
+                    _ => {
+                        return Err(A2UiExpressError::at(
+                            A2UiRejectionCode::InvalidSyntax,
+                            format!("unsupported escape sequence '\\{esc}'"),
+                            self.line,
+                            self.column,
+                        ));
+                    }
+                }
+            } else {
+                self.pos += ch.len_utf8();
+                self.column += 1;
+                out.push(ch);
+            }
+            if out.len() > self.max_string_len {
+                return Err(A2UiExpressError::at(
+                    A2UiRejectionCode::SizeLimitExceeded,
+                    "string literal exceeds maximum byte length",
+                    line,
+                    col,
+                ));
+            }
+        }
+        Err(A2UiExpressError::at(
+            A2UiRejectionCode::InvalidSyntax,
+            "unterminated string literal",
+            line,
+            col,
+        ))
+    }
+
+    fn lex_data_path(&mut self) -> Result<Token, A2UiExpressError> {
+        let (line, col) = (self.line, self.column);
+        self.advance_byte();
+        if self.peek() != Some(b'/') {
+            return Err(A2UiExpressError::at(
+                A2UiRejectionCode::UnsafePointer,
+                "data path must start with '$/'",
+                line,
+                col,
+            ));
+        }
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_whitespace()
+                || matches!(
+                    b,
+                    b'(' | b')'
+                        | b'['
+                        | b']'
+                        | b'{'
+                        | b'}'
+                        | b','
+                        | b'='
+                        | b':'
+                        | b';'
+                        | b'"'
+                        | b'\''
+                )
+            {
+                break;
+            }
+            self.advance_byte();
+        }
+        let pointer = &self.src[start..self.pos];
+        validate_json_pointer(pointer)?;
+        Ok(Token {
+            kind: TokenKind::DataPath(pointer.to_string()),
+            line,
+            column: col,
+        })
+    }
+
+    fn lex_check_ident(&mut self) -> Result<Token, A2UiExpressError> {
+        let (line, col) = (self.line, self.column);
+        self.advance_byte();
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                self.advance_byte();
+            } else {
+                break;
+            }
+        }
+        let name = &self.src[start..self.pos];
+        if name.is_empty() || name.len() > A2UI_MAX_IDENTIFIER_LEN {
+            return Err(A2UiExpressError::at(
+                A2UiRejectionCode::InvalidSyntax,
+                "invalid expression function identifier after '?'",
+                line,
+                col,
+            ));
+        }
+        Ok(Token {
+            kind: TokenKind::CheckIdent(name.to_string()),
+            line,
+            column: col,
+        })
+    }
+
+    fn lex_number(&mut self) -> Result<Token, A2UiExpressError> {
+        let (line, col) = (self.line, self.column);
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.advance_byte();
+            if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                return Err(A2UiExpressError::at(
+                    A2UiRejectionCode::InvalidSyntax,
+                    "expected digit after '-'",
+                    line,
+                    col,
+                ));
+            }
+        }
+        while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+            self.advance_byte();
+        }
+        let mut is_float = false;
+        if self.peek() == Some(b'.') && self.peek_next().is_some_and(|b| b.is_ascii_digit()) {
+            is_float = true;
+            self.advance_byte();
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.advance_byte();
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.advance_byte();
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.advance_byte();
+            }
+            if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                return Err(A2UiExpressError::at(
+                    A2UiRejectionCode::InvalidSyntax,
+                    "invalid exponent in numeric literal",
+                    line,
+                    col,
+                ));
+            }
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.advance_byte();
+            }
+        }
+        let raw = &self.src[start..self.pos];
+        if is_float {
+            let f = raw.parse::<f64>().map_err(|_| {
+                A2UiExpressError::at(
+                    A2UiRejectionCode::InvalidSyntax,
+                    format!("invalid float literal '{raw}'"),
+                    line,
+                    col,
+                )
+            })?;
+            if !f.is_finite() {
+                return Err(A2UiExpressError::at(
+                    A2UiRejectionCode::InvalidSyntax,
+                    "non-finite float literal",
+                    line,
+                    col,
+                ));
+            }
+            Ok(Token {
+                kind: TokenKind::FloatLit(f),
+                line,
+                column: col,
+            })
+        } else {
+            let n = raw.parse::<i64>().map_err(|_| {
+                A2UiExpressError::at(
+                    A2UiRejectionCode::InvalidSyntax,
+                    format!("invalid integer literal '{raw}'"),
+                    line,
+                    col,
+                )
+            })?;
+            Ok(Token {
+                kind: TokenKind::IntLit(n),
+                line,
+                column: col,
+            })
+        }
+    }
+
+    fn lex_ident(&mut self) -> Token {
+        let (line, col) = (self.line, self.column);
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                self.advance_byte();
+            } else {
+                break;
+            }
+        }
+        let word = &self.src[start..self.pos];
+        let kind = match word {
+            "true" => TokenKind::BoolLit(true),
+            "false" => TokenKind::BoolLit(false),
+            "null" => TokenKind::NullLit,
+            "_" => TokenKind::Underscore,
+            _ => TokenKind::Ident(word.to_string()),
+        };
+        Token {
+            kind,
+            line,
+            column: col,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Statement {
+    DataBinding {
+        pointer: String,
+        value: Expr,
+        line: usize,
+        column: usize,
+    },
+    ComponentBinding {
+        id: String,
+        call: CallExpr,
+        line: usize,
+        column: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct CallExpr {
+    name: String,
+    positional: Vec<Expr>,
+    keyword: Vec<(String, Expr)>,
+    line: usize,
+    column: usize,
+}
+
+#[derive(Debug, Clone)]
+struct EventExpr {
+    name: String,
+    context: Option<BTreeMap<String, Expr>>,
+    line: usize,
+    column: usize,
+}
+
+#[derive(Debug, Clone)]
+enum Expr {
+    String(String),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Null,
+    Omitted,
+    DataPath(String),
+    List(Vec<Expr>),
+    Object(BTreeMap<String, Expr>),
+    ComponentRef(String),
+    ComponentCall(CallExpr),
+    Event(EventExpr),
+    CheckCall(CallExpr),
+}
+
+struct Parser<'a> {
+    tokens: &'a [Token],
+    pos: usize,
+    options: &'a A2UiCompileOptions,
+}
+
+impl<'a> Parser<'a> {
+    fn new(tokens: &'a [Token], options: &'a A2UiCompileOptions) -> Self {
+        Self {
+            tokens,
+            pos: 0,
+            options,
+        }
+    }
+
+    fn peek(&self) -> &'a Token {
+        self.tokens
+            .get(self.pos)
+            .unwrap_or_else(|| self.tokens.last().expect("tokens has eof"))
+    }
+
+    fn peek_next(&self) -> &'a Token {
+        self.tokens
+            .get(self.pos + 1)
+            .unwrap_or_else(|| self.tokens.last().expect("tokens has eof"))
+    }
+
+    fn bump(&mut self) -> &'a Token {
+        let tok = self.peek();
+        if self.pos + 1 < self.tokens.len() {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    fn skip_separators(&mut self) {
+        while matches!(self.peek().kind, TokenKind::Newline | TokenKind::Semicolon) {
+            self.bump();
+        }
+    }
+
+    fn skip_newlines(&mut self) {
+        while matches!(self.peek().kind, TokenKind::Newline) {
+            self.bump();
+        }
+    }
+
+    fn expect(&mut self, expected: &TokenKind, label: &str) -> Result<(), A2UiExpressError> {
+        let tok = self.peek().clone();
+        if &tok.kind == expected {
+            self.bump();
+            Ok(())
+        } else {
+            Err(A2UiExpressError::at(
+                A2UiRejectionCode::InvalidSyntax,
+                format!("expected {label}"),
+                tok.line,
+                tok.column,
+            ))
+        }
+    }
+
+    fn parse_program(&mut self) -> Result<Vec<Statement>, A2UiExpressError> {
+        let mut statements = Vec::new();
+        self.skip_separators();
+        while !matches!(self.peek().kind, TokenKind::Eof) {
+            if statements.len() >= self.options.input_limits.max_statements {
+                return Err(A2UiExpressError::at(
+                    A2UiRejectionCode::SizeLimitExceeded,
+                    "A2UI Express statement count exceeds limit",
+                    self.peek().line,
+                    self.peek().column,
+                ));
+            }
+            let stmt = self.parse_statement()?;
+            statements.push(stmt);
+            match self.peek().kind {
+                TokenKind::Newline | TokenKind::Semicolon | TokenKind::Eof => {
+                    self.skip_separators();
+                }
+                _ => {
+                    let tok = self.peek();
+                    return Err(A2UiExpressError::at(
+                        A2UiRejectionCode::InvalidSyntax,
+                        "expected newline or ';' after statement",
+                        tok.line,
+                        tok.column,
+                    ));
+                }
+            }
+        }
+        if statements.is_empty() {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::EmptyInput,
+                "A2UI Express program contains no statements",
+            ));
+        }
+        Ok(statements)
+    }
+
+    fn parse_statement(&mut self) -> Result<Statement, A2UiExpressError> {
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::DataPath(pointer) => {
+                self.bump();
+                self.expect(&TokenKind::Equals, "'=' in data binding")?;
+                self.skip_newlines();
+                let value = self.parse_expr(0)?;
+                Ok(Statement::DataBinding {
+                    pointer,
+                    value,
+                    line: tok.line,
+                    column: tok.column,
+                })
+            }
+            TokenKind::Ident(ident) => {
+                if RESERVED_KEYWORDS.contains(&ident.as_str()) {
+                    return Err(A2UiExpressError::at(
+                        A2UiRejectionCode::UnsupportedSyntax,
+                        format!("unsupported control flow or keyword '{ident}' in A2UI Express"),
+                        tok.line,
+                        tok.column,
+                    ));
+                }
+                if matches!(self.peek_next().kind, TokenKind::LParen) {
+                    if ident == "surface" {
+                        return Err(A2UiExpressError::at(
+                            A2UiRejectionCode::UnsupportedSyntax,
+                            "non-official standalone surface(...) directive is excluded; bind $/... and root = Component(...) directly",
+                            tok.line,
+                            tok.column,
+                        ));
+                    }
+                    return Err(A2UiExpressError::at(
+                        A2UiRejectionCode::UnsupportedSyntax,
+                        format!(
+                            "standalone call '{ident}(...)' is not valid; assign components to an identifier such as 'root = ...'"
+                        ),
+                        tok.line,
+                        tok.column,
+                    ));
+                }
+                if !is_safe_identifier(&ident) {
+                    return Err(A2UiExpressError::at(
+                        A2UiRejectionCode::InvalidSyntax,
+                        format!("invalid component identifier '{ident}'"),
+                        tok.line,
+                        tok.column,
+                    ));
+                }
+                self.bump();
+                self.expect(&TokenKind::Equals, "'=' in component binding")?;
+                self.skip_newlines();
+                let rhs = self.parse_expr(0)?;
+                match rhs {
+                    Expr::ComponentCall(call) => Ok(Statement::ComponentBinding {
+                        id: ident,
+                        call,
+                        line: tok.line,
+                        column: tok.column,
+                    }),
+                    _ => Err(A2UiExpressError::at(
+                        A2UiRejectionCode::InvalidSyntax,
+                        format!("component binding '{ident}' must be assigned a component call"),
+                        tok.line,
+                        tok.column,
+                    )),
+                }
+            }
+            _ => Err(A2UiExpressError::at(
+                A2UiRejectionCode::UnsupportedSyntax,
+                "expected data binding ('$/... = ...') or component binding ('root = ...')",
+                tok.line,
+                tok.column,
+            )),
+        }
+    }
+
+    fn parse_expr(&mut self, depth: usize) -> Result<Expr, A2UiExpressError> {
+        let max_depth = self
+            .options
+            .work_limits
+            .max_nesting_depth
+            .max(self.options.work_limits.max_data_depth)
+            + 4;
+        if depth > max_depth {
+            let tok = self.peek();
+            return Err(A2UiExpressError::at(
+                A2UiRejectionCode::DepthLimitExceeded,
+                "expression nesting depth exceeds limit",
+                tok.line,
+                tok.column,
+            ));
+        }
+
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::StringLit(s) => {
+                self.bump();
+                Ok(Expr::String(s))
+            }
+            TokenKind::IntLit(n) => {
+                self.bump();
+                Ok(Expr::Int(n))
+            }
+            TokenKind::FloatLit(f) => {
+                self.bump();
+                Ok(Expr::Float(f))
+            }
+            TokenKind::BoolLit(b) => {
+                self.bump();
+                Ok(Expr::Bool(b))
+            }
+            TokenKind::NullLit => {
+                self.bump();
+                Ok(Expr::Null)
+            }
+            TokenKind::Underscore => {
+                self.bump();
+                Ok(Expr::Omitted)
+            }
+            TokenKind::DataPath(pointer) => {
+                self.bump();
+                Ok(Expr::DataPath(pointer))
+            }
+            TokenKind::LBracket => self.parse_list(depth + 1),
+            TokenKind::LBrace => self.parse_object(depth + 1),
+            TokenKind::CheckIdent(fn_name) => {
+                self.bump();
+                let call = self.parse_call_args(fn_name, tok.line, tok.column, depth + 1)?;
+                Ok(Expr::CheckCall(call))
+            }
+            TokenKind::Ident(ident) => {
+                if matches!(
+                    ident.as_str(),
+                    "if" | "for"
+                        | "while"
+                        | "def"
+                        | "fn"
+                        | "class"
+                        | "import"
+                        | "return"
+                        | "lambda"
+                ) {
+                    return Err(A2UiExpressError::at(
+                        A2UiRejectionCode::UnsupportedSyntax,
+                        format!("unsupported keyword '{ident}' in expression"),
+                        tok.line,
+                        tok.column,
+                    ));
+                }
+                self.bump();
+                if matches!(self.peek().kind, TokenKind::LParen) {
+                    let call = self.parse_call_args(ident, tok.line, tok.column, depth + 1)?;
+                    if call.name == "Event" {
+                        let event = build_event_expr(call)?;
+                        Ok(Expr::Event(event))
+                    } else {
+                        Ok(Expr::ComponentCall(call))
+                    }
+                } else {
+                    Ok(Expr::ComponentRef(ident))
+                }
+            }
+            _ => Err(A2UiExpressError::at(
+                A2UiRejectionCode::InvalidSyntax,
+                "unexpected token in expression",
+                tok.line,
+                tok.column,
+            )),
+        }
+    }
+
+    fn parse_list(&mut self, depth: usize) -> Result<Expr, A2UiExpressError> {
+        self.expect(&TokenKind::LBracket, "'['")?;
+        self.skip_newlines();
+        let mut items = Vec::new();
+        while !matches!(self.peek().kind, TokenKind::RBracket | TokenKind::Eof) {
+            if items.len() >= self.options.input_limits.max_data_entries {
+                let tok = self.peek();
+                return Err(A2UiExpressError::at(
+                    A2UiRejectionCode::SizeLimitExceeded,
+                    "list exceeds maximum entry count",
+                    tok.line,
+                    tok.column,
+                ));
+            }
+            let item = self.parse_expr(depth)?;
+            if matches!(item, Expr::Omitted) {
+                let tok = self.peek();
+                return Err(A2UiExpressError::at(
+                    A2UiRejectionCode::InvalidSyntax,
+                    "'_' placeholder is only valid as a positional call argument",
+                    tok.line,
+                    tok.column,
+                ));
+            }
+            items.push(item);
+            self.skip_newlines();
+            if matches!(self.peek().kind, TokenKind::Comma) {
+                self.bump();
+                self.skip_newlines();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBracket, "']'")?;
+        Ok(Expr::List(items))
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<Expr, A2UiExpressError> {
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        self.skip_newlines();
+        let mut map = BTreeMap::new();
+        while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+            if map.len() >= self.options.input_limits.max_data_entries {
+                let tok = self.peek();
+                return Err(A2UiExpressError::at(
+                    A2UiRejectionCode::SizeLimitExceeded,
+                    "object exceeds maximum entry count",
+                    tok.line,
+                    tok.column,
+                ));
+            }
+            let key_tok = self.peek().clone();
+            let key = match key_tok.kind {
+                TokenKind::Ident(k) => {
+                    self.bump();
+                    k
+                }
+                TokenKind::StringLit(k) => {
+                    self.bump();
+                    k
+                }
+                _ => {
+                    return Err(A2UiExpressError::at(
+                        A2UiRejectionCode::InvalidSyntax,
+                        "object key must be an identifier or string literal",
+                        key_tok.line,
+                        key_tok.column,
+                    ));
+                }
+            };
+            reject_unsafe_object_key(&key)?;
+            reject_forged_trust_key(&key)?;
+            if map.contains_key(&key) {
+                return Err(A2UiExpressError::at(
+                    A2UiRejectionCode::InvalidSyntax,
+                    format!("duplicate key '{key}' in object literal"),
+                    key_tok.line,
+                    key_tok.column,
+                ));
+            }
+            self.skip_newlines();
+            self.expect(&TokenKind::Colon, "':' in object literal")?;
+            self.skip_newlines();
+            let val = self.parse_expr(depth)?;
+            if matches!(val, Expr::Omitted) {
+                return Err(A2UiExpressError::at(
+                    A2UiRejectionCode::InvalidSyntax,
+                    "'_' placeholder is not valid as an object value",
+                    key_tok.line,
+                    key_tok.column,
+                ));
+            }
+            map.insert(key, val);
+            self.skip_newlines();
+            if matches!(self.peek().kind, TokenKind::Comma) {
+                self.bump();
+                self.skip_newlines();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace, "'}'")?;
+        Ok(Expr::Object(map))
+    }
+
+    fn parse_call_args(
+        &mut self,
+        name: String,
+        line: usize,
+        column: usize,
+        depth: usize,
+    ) -> Result<CallExpr, A2UiExpressError> {
+        self.expect(&TokenKind::LParen, "'('")?;
+        self.skip_newlines();
+        let mut positional = Vec::new();
+        let mut keyword = Vec::new();
+        let mut seen_kw = HashSet::new();
+
+        while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+            let is_kw = matches!(self.peek().kind, TokenKind::Ident(_))
+                && matches!(self.peek_next().kind, TokenKind::Equals);
+            if is_kw {
+                let key_tok = self.bump().clone();
+                let TokenKind::Ident(key) = key_tok.kind else {
+                    unreachable!();
+                };
+                self.bump();
+                self.skip_newlines();
+                reject_unsafe_object_key(&key)?;
+                reject_forged_trust_key(&key)?;
+                if !seen_kw.insert(key.clone()) {
+                    return Err(A2UiExpressError::at(
+                        A2UiRejectionCode::InvalidProps,
+                        format!("duplicate keyword argument '{key}' in {name}(...)"),
+                        key_tok.line,
+                        key_tok.column,
+                    ));
+                }
+                let val = self.parse_expr(depth)?;
+                if matches!(val, Expr::Omitted) {
+                    return Err(A2UiExpressError::at(
+                        A2UiRejectionCode::InvalidSyntax,
+                        "'_' placeholder cannot be assigned to a keyword argument",
+                        key_tok.line,
+                        key_tok.column,
+                    ));
+                }
+                keyword.push((key, val));
+            } else {
+                if !keyword.is_empty() {
+                    let tok = self.peek();
+                    return Err(A2UiExpressError::at(
+                        A2UiRejectionCode::InvalidSyntax,
+                        "positional argument cannot follow keyword argument",
+                        tok.line,
+                        tok.column,
+                    ));
+                }
+                let val = self.parse_expr(depth)?;
+                positional.push(val);
+            }
+            self.skip_newlines();
+            if matches!(self.peek().kind, TokenKind::Comma) {
+                self.bump();
+                self.skip_newlines();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, "')'")?;
+        Ok(CallExpr {
+            name,
+            positional,
+            keyword,
+            line,
+            column,
+        })
+    }
+}
+
+fn build_event_expr(call: CallExpr) -> Result<EventExpr, A2UiExpressError> {
+    if call.positional.len() > 2 {
+        return Err(A2UiExpressError::at(
+            A2UiRejectionCode::InvalidAction,
+            "Event(...) accepts at most 2 positional arguments (name, context)",
+            call.line,
+            call.column,
+        ));
+    }
+    let mut name_expr: Option<Expr> = None;
+    let mut context_expr: Option<Expr> = None;
+
+    for (idx, arg) in call.positional.into_iter().enumerate() {
+        if matches!(arg, Expr::Omitted) {
+            continue;
+        }
+        match idx {
+            0 => name_expr = Some(arg),
+            1 => context_expr = Some(arg),
+            _ => unreachable!(),
+        }
+    }
+    for (k, v) in call.keyword {
+        match k.as_str() {
+            "name" => {
+                if name_expr.is_some() {
+                    return Err(A2UiExpressError::at(
+                        A2UiRejectionCode::InvalidAction,
+                        "Event(...) received duplicate 'name' argument",
+                        call.line,
+                        call.column,
+                    ));
+                }
+                name_expr = Some(v);
+            }
+            "context" => {
+                if context_expr.is_some() {
+                    return Err(A2UiExpressError::at(
+                        A2UiRejectionCode::InvalidAction,
+                        "Event(...) received duplicate 'context' argument",
+                        call.line,
+                        call.column,
+                    ));
+                }
+                context_expr = Some(v);
+            }
+            other => {
+                return Err(A2UiExpressError::at(
+                    A2UiRejectionCode::InvalidAction,
+                    format!("Event(...) does not accept keyword argument '{other}'"),
+                    call.line,
+                    call.column,
+                ));
+            }
+        }
+    }
+
+    let name = match name_expr {
+        Some(Expr::String(s)) => s,
+        _ => {
+            return Err(A2UiExpressError::at(
+                A2UiRejectionCode::InvalidAction,
+                "Event(...) requires a string literal event name",
+                call.line,
+                call.column,
+            ));
+        }
+    };
+    if has_unsafe_control_or_bidi(&name) || name.chars().any(char::is_control) {
+        return Err(A2UiExpressError::at(
+            A2UiRejectionCode::UnsafeControlChars,
+            "Event action name contains unsafe control or bidi characters",
+            call.line,
+            call.column,
+        ));
+    }
+    if !is_safe_identifier(&name) {
+        return Err(A2UiExpressError::at(
+            A2UiRejectionCode::InvalidAction,
+            format!("invalid Event action name '{name}'"),
+            call.line,
+            call.column,
+        ));
+    }
+
+    let context = match context_expr {
+        None => None,
+        Some(Expr::Object(map)) => Some(map),
+        Some(_) => {
+            return Err(A2UiExpressError::at(
+                A2UiRejectionCode::InvalidAction,
+                "Event(...) context must be an object literal",
+                call.line,
+                call.column,
+            ));
+        }
+    };
+
+    Ok(EventExpr {
+        name,
+        context,
+        line: call.line,
+        column: call.column,
+    })
+}
+
+struct ExpressCompiler<'a> {
+    options: &'a A2UiCompileOptions,
+    declared_ids: HashSet<String>,
+    used_ids: HashSet<String>,
+    next_inline_id: usize,
+    components: Vec<A2UiWireComponent>,
+    data_model: Value,
+    data_entry_count: usize,
+}
+
+impl<'a> ExpressCompiler<'a> {
+    fn new(options: &'a A2UiCompileOptions) -> Self {
+        Self {
+            options,
+            declared_ids: HashSet::new(),
+            used_ids: HashSet::new(),
+            next_inline_id: 1,
+            components: Vec::new(),
+            data_model: Value::Object(Map::new()),
+            data_entry_count: 0,
+        }
+    }
+
+    fn alloc_inline_id(&mut self) -> String {
+        loop {
+            let candidate = format!("c{}", self.next_inline_id);
+            self.next_inline_id += 1;
+            if !self.declared_ids.contains(&candidate) && self.used_ids.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+    }
+
+    fn compile(
+        &mut self,
+        statements: &[Statement],
+    ) -> Result<A2UiCompiledSurface, A2UiExpressError> {
+        let mut binding_order: Vec<String> = Vec::new();
+        let mut bindings: HashMap<String, (&CallExpr, usize, usize)> = HashMap::new();
+
+        for stmt in statements {
+            match stmt {
+                Statement::DataBinding {
+                    pointer,
+                    value,
+                    line,
+                    column,
+                } => {
+                    validate_json_pointer(pointer)?;
+                    let val = self.eval_data_expr(value, 0, *line, *column)?;
+                    self.data_model = set_json_pointer_checked(&self.data_model, pointer, val)?;
+                }
+                Statement::ComponentBinding {
+                    id,
+                    call,
+                    line,
+                    column,
+                } => {
+                    if !self.declared_ids.insert(id.clone()) {
+                        return Err(A2UiExpressError::at(
+                            A2UiRejectionCode::DuplicateComponentId,
+                            format!("duplicate component identifier '{id}'"),
+                            *line,
+                            *column,
+                        ));
+                    }
+                    binding_order.push(id.clone());
+                    bindings.insert(id.clone(), (call, *line, *column));
+                }
+            }
+        }
+
+        if !bindings.contains_key("root") {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::MissingRoot,
+                "A2UI Express block must assign a 'root' component",
+            ));
+        }
+
+        let mut compiled_declared = HashSet::new();
+        if let Some((root_call, _, _)) = bindings.get("root").copied() {
+            compiled_declared.insert("root".to_string());
+            self.used_ids.insert("root".to_string());
+            self.compile_component("root".to_string(), root_call, 0)?;
+        }
+
+        for id in &binding_order {
+            if compiled_declared.insert(id.clone())
+                && let Some((call, _, _)) = bindings.get(id).copied()
+            {
+                self.used_ids.insert(id.clone());
+                self.compile_component(id.clone(), call, 0)?;
+            }
+        }
+
+        let canonical_dm = canonicalize_value(&self.data_model);
+        let eval_out = evaluate_and_validate_surface(
+            "root",
+            &self.components,
+            &canonical_dm,
+            self.options,
+            A2UiReplayMode::Live,
+        )?;
+
+        Ok(build_compiled_surface(SurfaceBuildInput {
+            surface_id: self.options.surface_id.clone(),
+            catalog_id: self.options.catalog_id.clone(),
+            root: "root".to_string(),
+            components: self.components.clone(),
+            data_model: canonical_dm,
+            evaluated_props: eval_out.evaluated_props,
+            evaluated_display: eval_out.evaluated_display,
+            issuer: self.options.issuer.clone(),
+            replay_mode: A2UiReplayMode::Live,
+            wire_format: A2UiWireFormat::V1BundledCreateSurface,
+        }))
+    }
+
+    fn compile_component(
+        &mut self,
+        id: String,
+        call: &CallExpr,
+        depth: usize,
+    ) -> Result<(), A2UiExpressError> {
+        if depth > self.options.work_limits.max_nesting_depth {
+            return Err(A2UiExpressError::at(
+                A2UiRejectionCode::DepthLimitExceeded,
+                "component nesting depth exceeds maximum limit",
+                call.line,
+                call.column,
+            ));
+        }
+        if self.components.len() >= self.options.input_limits.max_components {
+            return Err(A2UiExpressError::at(
+                A2UiRejectionCode::SizeLimitExceeded,
+                "component count exceeds maximum limit",
+                call.line,
+                call.column,
+            ));
+        }
+
+        validate_component_name(
+            &call.name,
+            self.options.catalog_profile,
+            call.line,
+            call.column,
+        )?;
+
+        let sig = component_positional_signature(&call.name);
+        if call.positional.len() > sig.len() {
+            return Err(A2UiExpressError::at(
+                A2UiRejectionCode::InvalidProps,
+                format!(
+                    "component '{}' accepts at most {} positional arguments, got {}",
+                    call.name,
+                    sig.len(),
+                    call.positional.len()
+                ),
+                call.line,
+                call.column,
+            ));
+        }
+
+        let mut assigned_props: BTreeMap<String, &Expr> = BTreeMap::new();
+        for (idx, arg) in call.positional.iter().enumerate() {
+            if matches!(arg, Expr::Omitted) {
+                continue;
+            }
+            let prop_name = if call.name == "Button"
+                && idx == 0
+                && !matches!(arg, Expr::ComponentCall(_) | Expr::ComponentRef(_))
+            {
+                "label"
+            } else {
+                sig[idx]
+            };
+            assigned_props.insert(prop_name.to_string(), arg);
+        }
+
+        for (k, v) in &call.keyword {
+            if matches!(k.as_str(), "id" | "component" | "type") {
+                return Err(A2UiExpressError::at(
+                    A2UiRejectionCode::InvalidProps,
+                    format!("reserved wire property '{k}' cannot be passed as keyword argument"),
+                    call.line,
+                    call.column,
+                ));
+            }
+            reject_forged_trust_key(k)?;
+            if assigned_props.contains_key(k) {
+                return Err(A2UiExpressError::at(
+                    A2UiRejectionCode::InvalidProps,
+                    format!(
+                        "property '{k}' on '{}' specified both positionally and by keyword",
+                        call.name
+                    ),
+                    call.line,
+                    call.column,
+                ));
+            }
+            assigned_props.insert(k.clone(), v);
+        }
+
+        let slot_index = self.components.len();
+        self.components.push(A2UiWireComponent {
+            id: id.clone(),
+            component: call.name.clone(),
+            child: None,
+            children: Vec::new(),
+            props: BTreeMap::new(),
+        });
+
+        let mut child_id: Option<String> = None;
+        let mut children_ids: Vec<String> = Vec::new();
+        let mut wire_props: BTreeMap<String, Value> = BTreeMap::new();
+
+        for (prop_key, prop_expr) in assigned_props {
+            match prop_key.as_str() {
+                "child" => {
+                    let cid =
+                        self.compile_child_slot(prop_expr, depth + 1, call.line, call.column)?;
+                    child_id = Some(cid);
+                }
+                "children" => {
+                    let cids =
+                        self.compile_children_slot(prop_expr, depth + 1, call.line, call.column)?;
+                    children_ids = cids;
+                }
+                "action" => {
+                    let action_val = self.compile_action_prop(prop_expr, call.line, call.column)?;
+                    wire_props.insert(prop_key, action_val);
+                }
+                _ => {
+                    let val = self.eval_prop_expr(prop_expr, 0, call.line, call.column)?;
+                    wire_props.insert(prop_key, val);
+                }
+            }
+        }
+
+        self.components[slot_index] = A2UiWireComponent {
+            id,
+            component: call.name.clone(),
+            child: child_id,
+            children: children_ids,
+            props: wire_props,
+        };
+        Ok(())
+    }
+
+    fn compile_child_slot(
+        &mut self,
+        expr: &Expr,
+        depth: usize,
+        line: usize,
+        column: usize,
+    ) -> Result<String, A2UiExpressError> {
+        match expr {
+            Expr::ComponentRef(target) => Ok(target.clone()),
+            Expr::ComponentCall(nested) => {
+                let cid = self.alloc_inline_id();
+                self.compile_component(cid.clone(), nested, depth)?;
+                Ok(cid)
+            }
+            _ => Err(A2UiExpressError::at(
+                A2UiRejectionCode::InvalidProps,
+                "child slot must be a component call or component variable reference",
+                line,
+                column,
+            )),
+        }
+    }
+
+    fn compile_children_slot(
+        &mut self,
+        expr: &Expr,
+        depth: usize,
+        line: usize,
+        column: usize,
+    ) -> Result<Vec<String>, A2UiExpressError> {
+        let Expr::List(items) = expr else {
+            return Err(A2UiExpressError::at(
+                A2UiRejectionCode::InvalidProps,
+                "children slot must be a list of components or component references",
+                line,
+                column,
+            ));
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            out.push(self.compile_child_slot(item, depth, line, column)?);
+        }
+        Ok(out)
+    }
+
+    fn compile_action_prop(
+        &mut self,
+        expr: &Expr,
+        line: usize,
+        column: usize,
+    ) -> Result<Value, A2UiExpressError> {
+        let Expr::Event(ev) = expr else {
+            return Err(A2UiExpressError::at(
+                A2UiRejectionCode::InvalidAction,
+                "action property must be Event(name, context?)",
+                line,
+                column,
+            ));
+        };
+        validate_action_policy(&ev.name, &self.options.issuer, ev.line, ev.column)?;
+        let mut event_obj = Map::new();
+        event_obj.insert("name".to_string(), Value::String(ev.name.clone()));
+        if let Some(ctx_map) = &ev.context {
+            let mut compiled_ctx = Map::new();
+            for (k, v) in ctx_map {
+                reject_unsafe_object_key(k)?;
+                reject_forged_trust_key(k)?;
+                let val = self.eval_prop_expr(v, 1, ev.line, ev.column)?;
+                compiled_ctx.insert(k.clone(), val);
+            }
+            event_obj.insert("context".to_string(), Value::Object(compiled_ctx));
+        }
+        Ok(Value::Object(Map::from_iter([(
+            "event".to_string(),
+            Value::Object(event_obj),
+        )])))
+    }
+
+    fn eval_data_expr(
+        &mut self,
+        expr: &Expr,
+        depth: usize,
+        line: usize,
+        column: usize,
+    ) -> Result<Value, A2UiExpressError> {
+        if depth > self.options.work_limits.max_data_depth {
+            return Err(A2UiExpressError::at(
+                A2UiRejectionCode::DepthLimitExceeded,
+                "data model nesting depth exceeds maximum limit",
+                line,
+                column,
+            ));
+        }
+        self.data_entry_count += 1;
+        if self.data_entry_count > self.options.input_limits.max_data_entries {
+            return Err(A2UiExpressError::at(
+                A2UiRejectionCode::SizeLimitExceeded,
+                "data model entry count exceeds maximum limit",
+                line,
+                column,
+            ));
+        }
+
+        match expr {
+            Expr::String(s) => {
+                validate_string_security(s, self.options.input_limits.max_string_len)?;
+                Ok(Value::String(s.clone()))
+            }
+            Expr::Int(n) => Ok(Value::Number(Number::from(*n))),
+            Expr::Float(f) => Number::from_f64(*f).map(Value::Number).ok_or_else(|| {
+                A2UiExpressError::at(
+                    A2UiRejectionCode::InvalidSyntax,
+                    "non-finite float in data model",
+                    line,
+                    column,
+                )
+            }),
+            Expr::Bool(b) => Ok(Value::Bool(*b)),
+            Expr::Null => Ok(Value::Null),
+            Expr::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(self.eval_data_expr(item, depth + 1, line, column)?);
+                }
+                Ok(Value::Array(out))
+            }
+            Expr::Object(map) => {
+                let mut out = Map::new();
+                for (k, v) in map {
+                    reject_unsafe_object_key(k)?;
+                    reject_forged_trust_key(k)?;
+                    out.insert(k.clone(), self.eval_data_expr(v, depth + 1, line, column)?);
+                }
+                Ok(Value::Object(out))
+            }
+            _ => Err(A2UiExpressError::at(
+                A2UiRejectionCode::InvalidSyntax,
+                "data model binding value must be a JSON-compatible literal, list, or object",
+                line,
+                column,
+            )),
+        }
+    }
+
+    fn eval_prop_expr(
+        &mut self,
+        expr: &Expr,
+        depth: usize,
+        line: usize,
+        column: usize,
+    ) -> Result<Value, A2UiExpressError> {
+        if depth > self.options.work_limits.max_data_depth {
+            return Err(A2UiExpressError::at(
+                A2UiRejectionCode::DepthLimitExceeded,
+                "property expression nesting depth exceeds maximum limit",
+                line,
+                column,
+            ));
+        }
+
+        match expr {
+            Expr::String(s) => {
+                validate_string_security(s, self.options.input_limits.max_string_len)?;
+                Ok(Value::String(s.clone()))
+            }
+            Expr::Int(n) => Ok(Value::Number(Number::from(*n))),
+            Expr::Float(f) => Number::from_f64(*f).map(Value::Number).ok_or_else(|| {
+                A2UiExpressError::at(
+                    A2UiRejectionCode::InvalidSyntax,
+                    "non-finite float in property",
+                    line,
+                    column,
+                )
+            }),
+            Expr::Bool(b) => Ok(Value::Bool(*b)),
+            Expr::Null => Ok(Value::Null),
+            Expr::DataPath(pointer) => {
+                validate_json_pointer(pointer)?;
+                Ok(Value::Object(Map::from_iter([(
+                    "@path".to_string(),
+                    Value::String(pointer.clone()),
+                )])))
+            }
+            Expr::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(self.eval_prop_expr(item, depth + 1, line, column)?);
+                }
+                Ok(Value::Array(out))
+            }
+            Expr::Object(map) => {
+                let mut out = Map::new();
+                for (k, v) in map {
+                    reject_unsafe_object_key(k)?;
+                    reject_forged_trust_key(k)?;
+                    out.insert(k.clone(), self.eval_prop_expr(v, depth + 1, line, column)?);
+                }
+                Ok(Value::Object(out))
+            }
+            Expr::CheckCall(check) => self.compile_check_call(check, depth + 1),
+            Expr::Event(_) => Err(A2UiExpressError::at(
+                A2UiRejectionCode::InvalidAction,
+                "Event(...) is only valid inside an action property",
+                line,
+                column,
+            )),
+            Expr::ComponentCall(_) | Expr::ComponentRef(_) => Err(A2UiExpressError::at(
+                A2UiRejectionCode::InvalidProps,
+                "component value is only valid in child or children slots",
+                line,
+                column,
+            )),
+            Expr::Omitted => Err(A2UiExpressError::at(
+                A2UiRejectionCode::InvalidSyntax,
+                "unexpected '_' placeholder",
+                line,
+                column,
+            )),
+        }
+    }
+
+    fn compile_check_call(
+        &mut self,
+        call: &CallExpr,
+        depth: usize,
+    ) -> Result<Value, A2UiExpressError> {
+        if !A2UI_ALLOWED_EXPRESSION_FUNCTIONS.contains(&call.name.as_str()) {
+            return Err(A2UiExpressError::at(
+                A2UiRejectionCode::UnregisteredFunction,
+                format!("expression function '{}' is not registered", call.name),
+                call.line,
+                call.column,
+            ));
+        }
+        let sig = check_function_signature(&call.name);
+        if call.positional.len() > sig.len() {
+            return Err(A2UiExpressError::at(
+                A2UiRejectionCode::InvalidProps,
+                format!(
+                    "expression function '{}' accepts at most {} positional arguments",
+                    call.name,
+                    sig.len()
+                ),
+                call.line,
+                call.column,
+            ));
+        }
+
+        let mut args = Map::new();
+        for (idx, arg) in call.positional.iter().enumerate() {
+            if matches!(arg, Expr::Omitted) {
+                continue;
+            }
+            let val = self.eval_prop_expr(arg, depth + 1, call.line, call.column)?;
+            args.insert(sig[idx].to_string(), val);
+        }
+        for (k, v) in &call.keyword {
+            reject_unsafe_object_key(k)?;
+            reject_forged_trust_key(k)?;
+            if args.contains_key(k) {
+                return Err(A2UiExpressError::at(
+                    A2UiRejectionCode::InvalidProps,
+                    format!("duplicate argument '{k}' in ?{}(...)", call.name),
+                    call.line,
+                    call.column,
+                ));
+            }
+            let val = self.eval_prop_expr(v, depth + 1, call.line, call.column)?;
+            args.insert(k.clone(), val);
+        }
+
+        let mut obj = Map::new();
+        obj.insert("@call".to_string(), Value::String(call.name.clone()));
+        obj.insert("args".to_string(), Value::Object(args));
+        Ok(Value::Object(obj))
+    }
+}
+
+fn component_positional_signature(component: &str) -> &'static [&'static str] {
+    match component {
+        "Card" => &["child"],
+        "Column" | "Row" => &["children", "alignment", "distribution"],
+        "List" => &["children", "direction", "alignment"],
+        "Text" => &["text", "variant", "weight"],
+        "Button" => &["child", "variant", "action"],
+        "TextField" => &["label", "value", "variant", "placeholder"],
+        "CheckBox" => &["label", "value"],
+        "Slider" => &["value", "min", "max", "step", "label"],
+        "ChoicePicker" => &["options", "value", "label", "variant"],
+        "DateTimeInput" => &["value", "enableDate", "enableTime", "label"],
+        "Image" => &["url", "alt", "fit", "variant"],
+        "Icon" => &["name", "size"],
+        "Video" => &["url", "title"],
+        "AudioPlayer" => &["url", "description"],
+        "Divider" => &["axis"],
+        "ProgressBar" => &["value", "label", "max"],
+        "Breakdown" => &["items", "totalLabel", "currency", "unit"],
+        "Code" => &["code", "language"],
+        "Markdown" => &["text"],
+        _ => &[],
+    }
+}
+
+fn check_function_signature(func: &str) -> &'static [&'static str] {
+    match func {
+        "if" => &["condition", "then", "else"],
+        "eq" | "neq" | "gt" | "gte" | "lt" | "lte" => &["left", "right"],
+        "and" | "or" => &["values"],
+        "length" => &["value", "min", "max"],
+        "regex" => &["value", "pattern"],
+        "formatNumber" => &["value", "decimals", "grouping"],
+        "formatCurrency" => &["value", "currency", "decimals", "grouping"],
+        "formatDate" => &["value", "format"],
+        "pluralize" => &["count", "one", "other"],
+        _ => &["value"],
+    }
+}
+
+fn allowed_call_arg_keys(func: &str) -> Option<&'static [&'static str]> {
+    Some(match func {
+        "formatNumber" => &["value", "decimals", "grouping"],
+        "formatCurrency" => &["value", "currency", "decimals", "grouping"],
+        "formatDate" => &["value", "format"],
+        "upper" | "lower" | "trim" | "required" | "email" | "not" => &["value"],
+        "pluralize" => &["count", "zero", "one", "other"],
+        "length" => &["value", "min", "max"],
+        "regex" => &["value", "pattern"],
+        "numeric" => &["value", "min", "max", "integer"],
+        "and" | "or" => &["values"],
+        "if" => &["condition", "then", "else"],
+        "eq" | "neq" | "gt" | "gte" | "lt" | "lte" => &["a", "b", "left", "right"],
+        _ => return None,
+    })
+}
+
+fn canonical_wire_op(op: &str) -> Option<&'static str> {
+    match op {
+        "createSurface" | "beginRendering" => Some("createSurface"),
+        "updateComponents" | "surfaceUpdate" => Some("updateComponents"),
+        "updateDataModel" | "dataModelUpdate" => Some("updateDataModel"),
+        "deleteSurface" => Some("deleteSurface"),
+        _ => None,
+    }
+}
+
+fn ingest_wire_components(
+    raw_list: &[Value],
+    options: &A2UiCompileOptions,
+    by_id: &mut BTreeMap<String, A2UiWireComponent>,
+    order: &mut Vec<String>,
+) -> Result<(), A2UiExpressError> {
+    if raw_list.len() > options.input_limits.max_components {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::SizeLimitExceeded,
+            "wire components array exceeds maximum component count",
+        ));
+    }
+    let mut seen_in_batch: HashSet<String> = HashSet::with_capacity(raw_list.len());
+    for raw_node in raw_list {
+        let node = parse_wire_component(raw_node, options)?;
+        if !seen_in_batch.insert(node.id.clone()) {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::DuplicateComponentId,
+                format!("duplicate component id '{}' in wire message", node.id),
+            ));
+        }
+        if !by_id.contains_key(&node.id) {
+            if order.len() >= options.input_limits.max_components {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::SizeLimitExceeded,
+                    "wire surface exceeds maximum component count",
+                ));
+            }
+            order.push(node.id.clone());
+        }
+        by_id.insert(node.id.clone(), node);
+    }
+    Ok(())
+}
+
+fn parse_wire_component(
+    raw: &Value,
+    options: &A2UiCompileOptions,
+) -> Result<A2UiWireComponent, A2UiExpressError> {
+    let Some(obj) = raw.as_object() else {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::InvalidLegacyRecord,
+            "component entry must be a JSON object",
+        ));
+    };
+    reject_forged_trust_keys_in_map(obj)?;
+    let Some(raw_id) = obj.get("id").and_then(Value::as_str) else {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::InvalidLegacyRecord,
+            "component entry missing string 'id'",
+        ));
+    };
+    if has_unsafe_control_or_bidi(raw_id) || raw_id.chars().any(char::is_control) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnsafeControlChars,
+            "component id contains unsafe control or bidi characters",
+        ));
+    }
+    let id = raw_id.trim();
+    if !is_safe_identifier(id) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::InvalidLegacyRecord,
+            format!("invalid component id '{id}'"),
+        ));
+    }
+
+    let (component, mut props_map) =
+        if let Some(comp_name) = obj.get("component").and_then(Value::as_str) {
+            let mut p = obj.clone();
+            p.remove("id");
+            p.remove("component");
+            p.remove("child");
+            p.remove("children");
+            (comp_name.trim().to_string(), p)
+        } else if let Some(comp_obj) = obj.get("component").and_then(Value::as_object) {
+            if comp_obj.len() != 1 {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::InvalidLegacyRecord,
+                    "legacy component wrapper must have exactly one component key",
+                ));
+            }
+            let (name, inner) = comp_obj.iter().next().expect("checked len == 1");
+            let Some(inner_map) = inner.as_object() else {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::InvalidLegacyRecord,
+                    "legacy component wrapper value must be an object",
+                ));
+            };
+            reject_forged_trust_keys_in_map(inner_map)?;
+            (name.trim().to_string(), inner_map.clone())
+        } else if let Some(comp_name) = obj.get("type").and_then(Value::as_str) {
+            let mut p = obj.clone();
+            p.remove("id");
+            p.remove("type");
+            p.remove("child");
+            p.remove("children");
+            (comp_name.trim().to_string(), p)
+        } else {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::InvalidLegacyRecord,
+                "component entry missing 'component' name",
+            ));
+        };
+
+    validate_component_name(&component, options.catalog_profile, 0, 0)?;
+
+    let raw_child = obj.get("child").or_else(|| props_map.get("child"));
+    let child = match raw_child {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            if has_unsafe_control_or_bidi(s) || s.chars().any(char::is_control) {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::UnsafeControlChars,
+                    "child id contains unsafe control or bidi characters",
+                ));
+            }
+            let trimmed = s.trim();
+            if trimmed.is_empty() || !is_safe_identifier(trimmed) {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::InvalidLegacyRecord,
+                    format!("invalid child id '{trimmed}'"),
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+        Some(_) => {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::InvalidLegacyRecord,
+                "component 'child' must be a string id",
+            ));
+        }
+    };
+    props_map.remove("child");
+
+    let raw_children = obj
+        .get("children")
+        .or_else(|| props_map.get("children"))
+        .cloned();
+    props_map.remove("children");
+    let mut children = Vec::new();
+    match raw_children {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                let Some(cid) = item.as_str() else {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::InvalidLegacyRecord,
+                        "children list entries must be component id strings",
+                    ));
+                };
+                if has_unsafe_control_or_bidi(cid) || cid.chars().any(char::is_control) {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::UnsafeControlChars,
+                        "child id contains unsafe control or bidi characters",
+                    ));
+                }
+                if !is_safe_identifier(cid) {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::InvalidLegacyRecord,
+                        format!("invalid child id '{cid}'"),
+                    ));
+                }
+                children.push(cid.to_string());
+            }
+        }
+        Some(Value::Object(map)) => {
+            let Some(list) = map.get("explicitList").and_then(Value::as_array) else {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::InvalidLegacyRecord,
+                    "children object must contain explicitList array",
+                ));
+            };
+            for item in list {
+                let Some(cid) = item.as_str() else {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::InvalidLegacyRecord,
+                        "explicitList entries must be component id strings",
+                    ));
+                };
+                if has_unsafe_control_or_bidi(cid) || cid.chars().any(char::is_control) {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::UnsafeControlChars,
+                        "child id contains unsafe control or bidi characters",
+                    ));
+                }
+                if !is_safe_identifier(cid) {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::InvalidLegacyRecord,
+                        format!("invalid child id '{cid}'"),
+                    ));
+                }
+                children.push(cid.to_string());
+            }
+        }
+        _ => {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::InvalidLegacyRecord,
+                "invalid children property type",
+            ));
+        }
+    }
+
+    let mut entries = 0usize;
+    let props_val = Value::Object(props_map);
+    validate_json_value_security(&props_val, options, 0, &mut entries)?;
+    let Value::Object(clean_props) = canonicalize_value(&props_val) else {
+        unreachable!();
+    };
+    let props: BTreeMap<String, Value> = clean_props.into_iter().collect();
+
+    Ok(A2UiWireComponent {
+        id: id.to_string(),
+        component,
+        child,
+        children,
+        props,
+    })
+}
+
+struct WorkBudget {
+    eval_steps: usize,
+    max_eval_steps: usize,
+    graph_visits: usize,
+    max_graph_visits: usize,
+    evaluated_bytes: usize,
+    max_evaluated_bytes: usize,
+    max_branch_combinations: usize,
+}
+
+impl WorkBudget {
+    fn new(limits: &A2UiWorkBudgetLimits) -> Self {
+        Self {
+            eval_steps: 0,
+            max_eval_steps: limits.max_eval_steps,
+            graph_visits: 0,
+            max_graph_visits: limits.max_graph_visits,
+            evaluated_bytes: 0,
+            max_evaluated_bytes: limits.max_evaluated_bytes,
+            max_branch_combinations: limits.max_branch_combinations,
+        }
+    }
+
+    fn step_eval(&mut self) -> Result<(), A2UiExpressError> {
+        self.eval_steps += 1;
+        if self.eval_steps > self.max_eval_steps {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::WorkBudgetExceeded,
+                "expression evaluation step budget exceeded",
+            ));
+        }
+        Ok(())
+    }
+
+    fn visit_graph(&mut self) -> Result<(), A2UiExpressError> {
+        self.graph_visits += 1;
+        if self.graph_visits > self.max_graph_visits {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::WorkBudgetExceeded,
+                "component graph traversal budget exceeded",
+            ));
+        }
+        Ok(())
+    }
+
+    fn charge_bytes(&mut self, bytes: usize) -> Result<(), A2UiExpressError> {
+        self.evaluated_bytes = self.evaluated_bytes.saturating_add(bytes);
+        if self.evaluated_bytes > self.max_evaluated_bytes {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::WorkBudgetExceeded,
+                "evaluated display byte budget exceeded",
+            ));
+        }
+        Ok(())
+    }
+}
+
+struct SurfaceEvaluationOutput {
+    evaluated_props: BTreeMap<String, BTreeMap<String, Value>>,
+    evaluated_display: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct NodeTextSummary {
+    tight_variants: Vec<String>,
+    spaced_variants: Vec<String>,
+    leaf_texts: Vec<String>,
+}
+
+fn evaluate_and_validate_surface(
+    root_id: &str,
+    components: &[A2UiWireComponent],
+    data_model: &Value,
+    options: &A2UiCompileOptions,
+    replay_mode: A2UiReplayMode,
+) -> Result<SurfaceEvaluationOutput, A2UiExpressError> {
+    if components.len() > options.input_limits.max_components {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::SizeLimitExceeded,
+            "surface exceeds maximum component count",
+        ));
+    }
+
+    let mut by_id: HashMap<&str, &A2UiWireComponent> = HashMap::new();
+    for node in components {
+        if by_id.insert(node.id.as_str(), node).is_some() {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::DuplicateComponentId,
+                format!("duplicate component id '{}'", node.id),
+            ));
+        }
+        validate_component_name(&node.component, options.catalog_profile, 0, 0)?;
+    }
+
+    if !by_id.contains_key(root_id) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::MissingRoot,
+            format!("missing root component '{root_id}'"),
+        ));
+    }
+
+    for node in components {
+        for child_id in node.child_ids() {
+            if !by_id.contains_key(child_id) {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::DanglingComponentRef,
+                    format!(
+                        "component '{}' references missing child '{}'",
+                        node.id, child_id
+                    ),
+                ));
+            }
+        }
+    }
+
+    let mut budget = WorkBudget::new(&options.work_limits);
+    let mut heights: HashMap<&str, usize> = HashMap::new();
+    for node in components {
+        if !heights.contains_key(node.id.as_str()) {
+            let mut visiting = HashSet::new();
+            let _ = check_graph_cycles_and_depth(
+                node.id.as_str(),
+                &by_id,
+                0,
+                options.work_limits.max_nesting_depth,
+                &mut visiting,
+                &mut heights,
+                &mut budget,
+            )?;
+        }
+    }
+
+    let mut data_entries = 0usize;
+    validate_json_value_security(data_model, options, 0, &mut data_entries)?;
+
+    let mut evaluated_props: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+    let mut evaluated_display: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut prop_outcomes: HashMap<(&str, &str), Vec<String>> = HashMap::new();
+
+    for node in components {
+        let mut node_eval_props = BTreeMap::new();
+        let mut node_display = BTreeMap::new();
+
+        for (prop_key, prop_val) in &node.props {
+            reject_unsafe_object_key(prop_key)?;
+            reject_forged_trust_key(prop_key)?;
+            validate_expr_ast(prop_val, 0, 0, &options.work_limits, &mut budget)?;
+
+            let is_display_key =
+                MATERIALIZABLE_DISPLAY_KEYS.contains(&prop_key.as_str()) || prop_key == "name";
+
+            if prop_key == "action" {
+                let action_name = extract_wire_action_name(prop_val).ok_or_else(|| {
+                    A2UiExpressError::new(
+                        A2UiRejectionCode::InvalidAction,
+                        format!("component '{}' has malformed action payload", node.id),
+                    )
+                })?;
+                validate_action_policy(&action_name, &options.issuer, 0, 0)?;
+                node_eval_props.insert(prop_key.clone(), prop_val.clone());
+                continue;
+            }
+
+            if is_display_key || has_dynamic_expr(prop_val) {
+                let active_eval =
+                    eval_expr_active(prop_val, data_model, 0, &options.work_limits, &mut budget);
+                let active_val = match active_eval {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if replay_mode == A2UiReplayMode::ReadOnlyReplay
+                            && !is_display_key
+                            && err.code == A2UiRejectionCode::UnprovableEvaluationEquivalence
+                        {
+                            node_eval_props.insert(prop_key.clone(), prop_val.clone());
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                };
+                node_eval_props.insert(prop_key.clone(), active_val.clone());
+
+                if is_display_key {
+                    let active_str = coerce_a2ui_string(Some(&active_val));
+                    budget.charge_bytes(active_str.len())?;
+                    if active_str.len() > options.input_limits.max_string_len {
+                        return Err(A2UiExpressError::new(
+                            A2UiRejectionCode::WorkBudgetExceeded,
+                            "evaluated display string exceeds expansion byte budget",
+                        ));
+                    }
+                    validate_string_security(&active_str, options.input_limits.max_string_len)?;
+                    node_display.insert(prop_key.clone(), active_str);
+
+                    let branch_vals = eval_expr_all_branches(
+                        prop_val,
+                        data_model,
+                        0,
+                        &options.work_limits,
+                        &mut budget,
+                    )?;
+                    let mut branch_strings = Vec::with_capacity(branch_vals.len());
+                    for bv in &branch_vals {
+                        let s = coerce_a2ui_string(Some(bv));
+                        budget.charge_bytes(s.len())?;
+                        if s.len() > options.input_limits.max_string_len {
+                            return Err(A2UiExpressError::new(
+                                A2UiRejectionCode::WorkBudgetExceeded,
+                                "evaluated branch string exceeds expansion byte budget",
+                            ));
+                        }
+                        validate_string_security(&s, options.input_limits.max_string_len)?;
+                        if !branch_strings.iter().any(|existing| existing == &s) {
+                            branch_strings.push(s);
+                        }
+                    }
+                    prop_outcomes.insert((node.id.as_str(), prop_key.as_str()), branch_strings);
+                }
+            } else {
+                node_eval_props.insert(prop_key.clone(), prop_val.clone());
+            }
+        }
+
+        for title_key in DISPLAY_TEXT_PROP_KEYS {
+            if let Some(outcomes) = prop_outcomes.get(&(node.id.as_str(), title_key)) {
+                for candidate in outcomes {
+                    if is_forbidden_title(candidate) {
+                        return Err(A2UiExpressError::new(
+                            A2UiRejectionCode::AuthorityMimicry,
+                            "evaluated component display mimics host authority chrome",
+                        ));
+                    }
+                }
+            }
+        }
+
+        if node.component == "Button" {
+            for btn_key in ["label", "text"] {
+                if let Some(outcomes) = prop_outcomes.get(&(node.id.as_str(), btn_key)) {
+                    for candidate in outcomes {
+                        if is_forbidden_approval_copy(candidate) {
+                            return Err(A2UiExpressError::new(
+                                A2UiRejectionCode::AuthorityMimicry,
+                                format!(
+                                    "evaluated button {btn_key} '{candidate}' mimics approval copy"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if matches!(
+            node.component.as_str(),
+            "TextField" | "CheckBox" | "Slider" | "ChoicePicker" | "DateTimeInput"
+        ) {
+            if let Some(variants) = prop_outcomes.get(&(node.id.as_str(), "variant")) {
+                for v in variants {
+                    if matches!(normalize_policy_text(v).as_str(), "password" | "obscured") {
+                        return Err(A2UiExpressError::new(
+                            A2UiRejectionCode::SecretFieldForbidden,
+                            "obscured/password input fields are forbidden in A2UI surfaces",
+                        ));
+                    }
+                }
+            }
+            for key in ["label", "placeholder", "name", "hint"] {
+                if let Some(outcomes) = prop_outcomes.get(&(node.id.as_str(), key)) {
+                    for candidate in outcomes {
+                        if is_secret_field_hint(candidate) {
+                            return Err(A2UiExpressError::new(
+                                A2UiRejectionCode::SecretFieldForbidden,
+                                format!(
+                                    "evaluated input field '{key}' requests secret credentials"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(val_prop) = node.props.get("value")
+                && let Some(ptr) = extract_path_pointer(val_prop)
+                && is_secret_field_hint(ptr)
+            {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::SecretFieldForbidden,
+                    "input binding path targets secret credential field",
+                ));
+            }
+        }
+
+        if matches!(node.component.as_str(), "Image" | "Video" | "AudioPlayer")
+            && let Some(raw_url) = node.props.get("url")
+        {
+            validate_media_url_prop(raw_url, data_model, options.input_limits.max_string_len)?;
+        }
+
+        evaluated_props.insert(node.id.clone(), node_eval_props);
+        if !node_display.is_empty() {
+            evaluated_display.insert(node.id.clone(), node_display);
+        }
+    }
+
+    let mut summaries: HashMap<&str, NodeTextSummary> = HashMap::new();
+    let ctx = SubtreeEvalCtx {
+        by_id: &by_id,
+        prop_outcomes: &prop_outcomes,
+        max_depth: options.work_limits.max_nesting_depth,
+    };
+
+    for node in components {
+        if node.child_ids().is_empty() {
+            continue;
+        }
+        compute_node_text_summary_owned(node.id.as_str(), &ctx, &mut summaries, &mut budget, 0)?;
+        let summary = summaries.get(node.id.as_str()).cloned().unwrap_or_default();
+        for variant in summary
+            .tight_variants
+            .iter()
+            .chain(summary.spaced_variants.iter())
+            .chain(summary.leaf_texts.iter())
+        {
+            if is_forbidden_title(variant) {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::AuthorityMimicry,
+                    "combined evaluated component text mimics host authority chrome",
+                ));
+            }
+        }
+        if node.component == "Button" {
+            for txt in summary
+                .leaf_texts
+                .iter()
+                .chain(summary.tight_variants.iter())
+                .chain(summary.spaced_variants.iter())
+            {
+                if is_forbidden_approval_copy(txt) {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::AuthorityMimicry,
+                        format!("combined evaluated button text '{txt}' mimics approval copy"),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(SurfaceEvaluationOutput {
+        evaluated_props,
+        evaluated_display,
+    })
+}
+
+fn check_graph_cycles_and_depth<'a>(
+    id: &'a str,
+    by_id: &HashMap<&'a str, &'a A2UiWireComponent>,
+    depth: usize,
+    max_depth: usize,
+    visiting: &mut HashSet<&'a str>,
+    heights: &mut HashMap<&'a str, usize>,
+    budget: &mut WorkBudget,
+) -> Result<usize, A2UiExpressError> {
+    budget.visit_graph()?;
+    if visiting.contains(id) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::CycleDetected,
+            format!("cycle detected at component '{id}'"),
+        ));
+    }
+    if let Some(&cached_height) = heights.get(id) {
+        if depth.saturating_add(cached_height) > max_depth {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::DepthLimitExceeded,
+                format!("component tree depth exceeds maximum {max_depth}"),
+            ));
+        }
+        return Ok(cached_height);
+    }
+    if depth > max_depth {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::DepthLimitExceeded,
+            format!("component tree depth exceeds maximum {max_depth}"),
+        ));
+    }
+    let Some(node) = by_id.get(id) else {
+        return Ok(0);
+    };
+    visiting.insert(id);
+    let mut max_height = 0usize;
+    let mut seen_children: HashSet<&str> = HashSet::new();
+    for child_id in node.child_ids() {
+        if !seen_children.insert(child_id) {
+            continue;
+        }
+        let child_height = check_graph_cycles_and_depth(
+            child_id,
+            by_id,
+            depth + 1,
+            max_depth,
+            visiting,
+            heights,
+            budget,
+        )?;
+        max_height = max_height.max(child_height + 1);
+    }
+    visiting.remove(id);
+    heights.insert(id, max_height);
+    Ok(max_height)
+}
+
+struct SubtreeEvalCtx<'a> {
+    by_id: &'a HashMap<&'a str, &'a A2UiWireComponent>,
+    prop_outcomes: &'a HashMap<(&'a str, &'a str), Vec<String>>,
+    max_depth: usize,
+}
+
+fn combine_variant_sets(
+    left: &[String],
+    right: &[String],
+    separator: &str,
+    budget: &mut WorkBudget,
+) -> Result<Vec<String>, A2UiExpressError> {
+    if right.is_empty() {
+        return Ok(left.to_vec());
+    }
+    if left.is_empty() {
+        return Ok(right.to_vec());
+    }
+    if left.len().saturating_mul(right.len()) > budget.max_branch_combinations {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::WorkBudgetExceeded,
+            "component branch text combinations exceed work budget",
+        ));
+    }
+    let mut out = Vec::with_capacity(left.len() * right.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for lhs in left {
+        for rhs in right {
+            budget.step_eval()?;
+            let needs_sep = !separator.is_empty() && !lhs.is_empty() && !rhs.is_empty();
+            let combined_len = lhs
+                .len()
+                .saturating_add(rhs.len())
+                .saturating_add(if needs_sep { separator.len() } else { 0 });
+            budget.charge_bytes(combined_len)?;
+            let mut combined = String::with_capacity(combined_len);
+            combined.push_str(lhs);
+            if needs_sep {
+                combined.push_str(separator);
+            }
+            combined.push_str(rhs);
+            if seen.insert(combined.clone()) {
+                if out.len() >= budget.max_branch_combinations {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::WorkBudgetExceeded,
+                        "distinct combined text variants exceed work budget",
+                    ));
+                }
+                out.push(combined);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn push_unique_leaf(
+    target: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    value: &str,
+    budget: &mut WorkBudget,
+) -> Result<(), A2UiExpressError> {
+    if seen.contains(value) {
+        return Ok(());
+    }
+    if target.len() >= budget.max_branch_combinations {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::WorkBudgetExceeded,
+            "collected subtree text count exceeds work budget",
+        ));
+    }
+    budget.charge_bytes(value.len())?;
+    let owned = value.to_string();
+    seen.insert(owned.clone());
+    target.push(owned);
+    Ok(())
+}
+
+fn compute_node_text_summary_owned<'a>(
+    id: &'a str,
+    ctx: &SubtreeEvalCtx<'a>,
+    memo: &mut HashMap<&'a str, NodeTextSummary>,
+    budget: &mut WorkBudget,
+    depth: usize,
+) -> Result<(), A2UiExpressError> {
+    budget.visit_graph()?;
+    if memo.contains_key(id) {
+        return Ok(());
+    }
+    if depth > ctx.max_depth {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::DepthLimitExceeded,
+            "component subtree depth exceeds maximum limit",
+        ));
+    }
+    let Some(node) = ctx.by_id.get(id) else {
+        memo.insert(id, NodeTextSummary::default());
+        return Ok(());
+    };
+
+    let mut tight_variants: Vec<String> = Vec::new();
+    let mut spaced_variants: Vec<String> = Vec::new();
+    let mut leaf_texts: Vec<String> = Vec::new();
+    let mut leaf_seen: HashSet<String> = HashSet::new();
+
+    for key in ["text", "label", "title"] {
+        if let Some(candidates) = ctx.prop_outcomes.get(&(id, key))
+            && !candidates.is_empty()
+        {
+            for item in candidates {
+                push_unique_leaf(&mut leaf_texts, &mut leaf_seen, item, budget)?;
+            }
+            tight_variants = combine_variant_sets(&tight_variants, candidates, "", budget)?;
+            spaced_variants = combine_variant_sets(&spaced_variants, candidates, " ", budget)?;
+        }
+    }
+
+    for child_id in node.child_ids() {
+        compute_node_text_summary_owned(child_id, ctx, memo, budget, depth + 1)?;
+        let child_summary = memo.get(child_id).cloned().unwrap_or_default();
+        for item in &child_summary.leaf_texts {
+            push_unique_leaf(&mut leaf_texts, &mut leaf_seen, item, budget)?;
+        }
+        tight_variants =
+            combine_variant_sets(&tight_variants, &child_summary.tight_variants, "", budget)?;
+        spaced_variants = combine_variant_sets(
+            &spaced_variants,
+            &child_summary.spaced_variants,
+            " ",
+            budget,
+        )?;
+    }
+
+    memo.insert(
+        id,
+        NodeTextSummary {
+            tight_variants,
+            spaced_variants,
+            leaf_texts,
+        },
+    );
+    Ok(())
+}
+
+fn has_dynamic_expr(val: &Value) -> bool {
+    match val {
+        Value::Object(map) => {
+            map.contains_key("@path")
+                || map.contains_key("@call")
+                || map.values().any(has_dynamic_expr)
+        }
+        Value::Array(items) => items.iter().any(has_dynamic_expr),
+        _ => false,
+    }
+}
+
+fn validate_expr_ast(
+    val: &Value,
+    expr_depth: usize,
+    container_depth: usize,
+    limits: &A2UiWorkBudgetLimits,
+    budget: &mut WorkBudget,
+) -> Result<(), A2UiExpressError> {
+    budget.step_eval()?;
+    if expr_depth > limits.max_expr_depth || container_depth > limits.max_data_depth * 2 {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::DepthLimitExceeded,
+            "expression nesting depth exceeds maximum limit",
+        ));
+    }
+    match val {
+        Value::Null | Value::Bool(_) | Value::String(_) => Ok(()),
+        Value::Number(n) => {
+            if !n.as_f64().is_some_and(f64::is_finite) {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::InvalidProps,
+                    "non-finite number in expression",
+                ));
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            if items.len() > A2UI_MAX_DATA_ENTRIES {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::SizeLimitExceeded,
+                    "array in expression exceeds maximum length",
+                ));
+            }
+            for item in items {
+                validate_expr_ast(item, expr_depth, container_depth + 1, limits, budget)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            reject_forged_trust_keys_in_map(map)?;
+            for k in map.keys() {
+                reject_unsafe_object_key(k)?;
+            }
+            let has_path = map.contains_key("@path");
+            let has_call = map.contains_key("@call");
+            if has_path && has_call {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::InvalidProps,
+                    "expression object cannot contain both '@path' and '@call'",
+                ));
+            }
+            if has_path {
+                if map.len() != 1 {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::UnsafePointer,
+                        "@path binding object must contain only '@path'",
+                    ));
+                }
+                let Some(ptr) = map.get("@path").and_then(Value::as_str) else {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::UnsafePointer,
+                        "@path value must be a JSON pointer string",
+                    ));
+                };
+                validate_json_pointer(ptr)?;
+                return Ok(());
+            }
+            if has_call {
+                if expr_depth >= limits.max_expr_depth {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::DepthLimitExceeded,
+                        "@call nesting depth exceeds maximum limit",
+                    ));
+                }
+                for k in map.keys() {
+                    if k != "@call" && k != "args" {
+                        return Err(A2UiExpressError::new(
+                            A2UiRejectionCode::InvalidProps,
+                            format!("unexpected key '{k}' in @call expression"),
+                        ));
+                    }
+                }
+                let Some(func) = map.get("@call").and_then(Value::as_str) else {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::UnregisteredFunction,
+                        "@call target must be a function name string",
+                    ));
+                };
+                if !A2UI_ALLOWED_EXPRESSION_FUNCTIONS.contains(&func) {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::UnregisteredFunction,
+                        format!("@call function '{func}' is not registered"),
+                    ));
+                }
+                if let Some(args_val) = map.get("args") {
+                    let Some(args) = args_val.as_object() else {
+                        return Err(A2UiExpressError::new(
+                            A2UiRejectionCode::InvalidProps,
+                            "@call 'args' must be a JSON object",
+                        ));
+                    };
+                    if args.len() > 32 {
+                        return Err(A2UiExpressError::new(
+                            A2UiRejectionCode::SizeLimitExceeded,
+                            "@call 'args' exceeds maximum argument count",
+                        ));
+                    }
+                    if let Some(allowed) = allowed_call_arg_keys(func)
+                        && !args.keys().all(|k| allowed.contains(&k.as_str()))
+                    {
+                        return Err(A2UiExpressError::new(
+                            A2UiRejectionCode::InvalidProps,
+                            format!("unexpected argument key in @call '{func}'"),
+                        ));
+                    }
+                    for v in args.values() {
+                        validate_expr_ast(v, expr_depth + 1, container_depth + 1, limits, budget)?;
+                    }
+                }
+                return Ok(());
+            }
+            for v in map.values() {
+                validate_expr_ast(v, expr_depth, container_depth + 1, limits, budget)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn eval_expr_active(
+    node: &Value,
+    dm: &Value,
+    depth: usize,
+    limits: &A2UiWorkBudgetLimits,
+    budget: &mut WorkBudget,
+) -> Result<Value, A2UiExpressError> {
+    budget.step_eval()?;
+    if depth > limits.max_expr_depth {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::DepthLimitExceeded,
+            "expression evaluation depth exceeded",
+        ));
+    }
+    let Some(map) = node.as_object() else {
+        if let Some(arr) = node.as_array() {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(eval_expr_active(item, dm, depth + 1, limits, budget)?);
+            }
+            return Ok(Value::Array(out));
+        }
+        return Ok(node.clone());
+    };
+    if let Some(ptr) = map.get("@path").and_then(Value::as_str) {
+        return Ok(resolve_json_pointer(dm, ptr)
+            .cloned()
+            .unwrap_or(Value::Null));
+    }
+    let Some(fn_name) = map.get("@call").and_then(Value::as_str) else {
+        let mut out = Map::new();
+        for (k, v) in map {
+            out.insert(
+                k.clone(),
+                eval_expr_active(v, dm, depth + 1, limits, budget)?,
+            );
+        }
+        return Ok(Value::Object(out));
+    };
+
+    let empty = Map::new();
+    let raw = map.get("args").and_then(Value::as_object).unwrap_or(&empty);
+    let next = depth + 1;
+
+    match fn_name {
+        "if" => {
+            let cond_raw = require_arg(raw, "condition", fn_name)?;
+            let then_raw = require_arg(raw, "then", fn_name)?;
+            let cond_val = eval_expr_active(cond_raw, dm, next, limits, budget)?;
+            let Some(cond) = cond_val.as_bool() else {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                    "@call 'if' condition must evaluate to a boolean",
+                ));
+            };
+            if cond {
+                eval_expr_active(then_raw, dm, next, limits, budget)
+            } else if let Some(else_raw) = raw.get("else") {
+                eval_expr_active(else_raw, dm, next, limits, budget)
+            } else {
+                Ok(Value::Null)
+            }
+        }
+        "and" | "or" => {
+            let items = require_arg(raw, "values", fn_name)?
+                .as_array()
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| {
+                    A2UiExpressError::new(
+                        A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                        format!("@call '{fn_name}' requires non-empty values array"),
+                    )
+                })?;
+            let mut acc = fn_name == "and";
+            for it in items {
+                let b = eval_expr_active(it, dm, next, limits, budget)?
+                    .as_bool()
+                    .ok_or_else(|| {
+                        A2UiExpressError::new(
+                            A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                            format!("@call '{fn_name}' items must evaluate to booleans"),
+                        )
+                    })?;
+                acc = if fn_name == "and" { acc && b } else { acc || b };
+            }
+            Ok(Value::Bool(acc))
+        }
+        "not" => {
+            let v = eval_expr_active(
+                require_arg(raw, "value", fn_name)?,
+                dm,
+                next,
+                limits,
+                budget,
+            )?;
+            let b = v.as_bool().ok_or_else(|| {
+                A2UiExpressError::new(
+                    A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                    "@call 'not' value must evaluate to a boolean",
+                )
+            })?;
+            Ok(Value::Bool(!b))
+        }
+        "eq" | "neq" | "gt" | "gte" | "lt" | "lte" => {
+            let pair = if raw.len() == 2 {
+                raw.get("a")
+                    .zip(raw.get("b"))
+                    .or_else(|| raw.get("left").zip(raw.get("right")))
+            } else {
+                None
+            };
+            let Some((a_r, b_r)) = pair else {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                    format!("@call '{fn_name}' requires a/b or left/right arguments"),
+                ));
+            };
+            let av = eval_expr_active(a_r, dm, next, limits, budget)?;
+            let bv = eval_expr_active(b_r, dm, next, limits, budget)?;
+            eval_comparison(fn_name, &av, &bv)
+        }
+        "regex" => Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnprovableEvaluationEquivalence,
+            "@call 'regex' cannot prove deterministic display equivalence in af-protocol",
+        )),
+        _ => {
+            let mut ev = Map::new();
+            for (k, v) in raw {
+                ev.insert(k.clone(), eval_expr_active(v, dm, next, limits, budget)?);
+            }
+            eval_eager_function(fn_name, &ev, dm, budget)
+        }
+    }
+}
+
+fn eval_expr_all_branches(
+    node: &Value,
+    dm: &Value,
+    depth: usize,
+    limits: &A2UiWorkBudgetLimits,
+    budget: &mut WorkBudget,
+) -> Result<Vec<Value>, A2UiExpressError> {
+    budget.step_eval()?;
+    if depth > limits.max_expr_depth {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::DepthLimitExceeded,
+            "branch evaluation depth exceeded",
+        ));
+    }
+    let Some(map) = node.as_object() else {
+        if let Some(arr) = node.as_array() {
+            let mut out = Vec::new();
+            for item in arr {
+                let sub = eval_expr_all_branches(item, dm, depth + 1, limits, budget)?;
+                for v in sub {
+                    push_unique_value(&mut out, v, budget.max_branch_combinations)?;
+                }
+            }
+            return Ok(out);
+        }
+        return Ok(vec![node.clone()]);
+    };
+    if let Some(ptr) = map.get("@path").and_then(Value::as_str) {
+        return Ok(vec![
+            resolve_json_pointer(dm, ptr)
+                .cloned()
+                .unwrap_or(Value::Null),
+        ]);
+    }
+    let Some(fn_name) = map.get("@call").and_then(Value::as_str) else {
+        return Ok(vec![eval_expr_active(node, dm, depth, limits, budget)?]);
+    };
+
+    let empty = Map::new();
+    let raw = map.get("args").and_then(Value::as_object).unwrap_or(&empty);
+    let next = depth + 1;
+
+    match fn_name {
+        "if" => {
+            let then_raw = require_arg(raw, "then", fn_name)?;
+            let mut out = eval_expr_all_branches(then_raw, dm, next, limits, budget)?;
+            if let Some(else_raw) = raw.get("else") {
+                for v in eval_expr_all_branches(else_raw, dm, next, limits, budget)? {
+                    push_unique_value(&mut out, v, budget.max_branch_combinations)?;
+                }
+            } else {
+                push_unique_value(&mut out, Value::Null, budget.max_branch_combinations)?;
+            }
+            Ok(out)
+        }
+        "pluralize" => {
+            let active = eval_expr_active(node, dm, depth, limits, budget)?;
+            let mut out = vec![active];
+            let count_val = eval_expr_active(
+                require_arg(raw, "count", fn_name)?,
+                dm,
+                next,
+                limits,
+                budget,
+            )?;
+            let cnt = to_num(&count_val).ok_or_else(|| {
+                A2UiExpressError::new(
+                    A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                    "@call 'pluralize' requires numeric count",
+                )
+            })?;
+            for branch_key in ["zero", "one", "other"] {
+                if let Some(branch_expr) = raw.get(branch_key) {
+                    for bv in eval_expr_all_branches(branch_expr, dm, next, limits, budget)? {
+                        let Some(tpl) = bv.as_str() else {
+                            return Err(A2UiExpressError::new(
+                                A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                                "@call 'pluralize' branches must evaluate to strings",
+                            ));
+                        };
+                        let rendered = tpl.replace("{count}", &canonical_number_string(cnt));
+                        if rendered.chars().count() > A2UI_MAX_FMT_CHARS {
+                            return Err(A2UiExpressError::new(
+                                A2UiRejectionCode::WorkBudgetExceeded,
+                                "@call 'pluralize' output exceeds 4096 char limit",
+                            ));
+                        }
+                        push_unique_value(
+                            &mut out,
+                            Value::String(rendered),
+                            budget.max_branch_combinations,
+                        )?;
+                    }
+                }
+            }
+            Ok(out)
+        }
+        "formatString" | "upper" | "lower" | "trim" | "formatNumber" | "formatCurrency"
+        | "formatDate" => {
+            let mut arg_envs: Vec<Map<String, Value>> = vec![Map::new()];
+            for (k, v) in raw {
+                let branch_vals = eval_expr_all_branches(v, dm, next, limits, budget)?;
+                if arg_envs.len().saturating_mul(branch_vals.len()) > budget.max_branch_combinations
+                {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::WorkBudgetExceeded,
+                        "@call branch cartesian product exceeds work budget",
+                    ));
+                }
+                let mut next_envs = Vec::with_capacity(arg_envs.len() * branch_vals.len());
+                for env in &arg_envs {
+                    for bv in &branch_vals {
+                        budget.step_eval()?;
+                        let mut cloned = env.clone();
+                        cloned.insert(k.clone(), bv.clone());
+                        next_envs.push(cloned);
+                    }
+                }
+                arg_envs = next_envs;
+            }
+            let mut out = Vec::with_capacity(arg_envs.len());
+            for env in &arg_envs {
+                let res = eval_eager_function(fn_name, env, dm, budget)?;
+                push_unique_value(&mut out, res, budget.max_branch_combinations)?;
+            }
+            Ok(out)
+        }
+        _ => Ok(vec![eval_expr_active(node, dm, depth, limits, budget)?]),
+    }
+}
+
+fn push_unique_value(
+    out: &mut Vec<Value>,
+    val: Value,
+    max_len: usize,
+) -> Result<(), A2UiExpressError> {
+    if out.iter().any(|existing| existing == &val) {
+        return Ok(());
+    }
+    if out.len() >= max_len {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::WorkBudgetExceeded,
+            "distinct expression branch outcomes exceed work budget",
+        ));
+    }
+    out.push(val);
+    Ok(())
+}
+
+fn require_arg<'a>(
+    raw: &'a Map<String, Value>,
+    key: &str,
+    fn_name: &str,
+) -> Result<&'a Value, A2UiExpressError> {
+    raw.get(key).ok_or_else(|| {
+        A2UiExpressError::new(
+            A2UiRejectionCode::UnprovableEvaluationEquivalence,
+            format!("@call '{fn_name}' missing required argument '{key}'"),
+        )
+    })
+}
+
+fn eval_comparison(fn_name: &str, av: &Value, bv: &Value) -> Result<Value, A2UiExpressError> {
+    if fn_name == "eq" || fn_name == "neq" {
+        let same = canonicalize_json_for_eq(av) == canonicalize_json_for_eq(bv);
+        return Ok(Value::Bool(if fn_name == "eq" { same } else { !same }));
+    }
+    let an = to_num(av).ok_or_else(|| {
+        A2UiExpressError::new(
+            A2UiRejectionCode::UnprovableEvaluationEquivalence,
+            format!("@call '{fn_name}' left operand must be numeric"),
+        )
+    })?;
+    let bn = to_num(bv).ok_or_else(|| {
+        A2UiExpressError::new(
+            A2UiRejectionCode::UnprovableEvaluationEquivalence,
+            format!("@call '{fn_name}' right operand must be numeric"),
+        )
+    })?;
+    Ok(Value::Bool(match fn_name {
+        "gt" => an > bn,
+        "gte" => an >= bn,
+        "lt" => an < bn,
+        _ => an <= bn,
+    }))
+}
+
+fn eval_eager_function(
+    fn_name: &str,
+    ev: &Map<String, Value>,
+    dm: &Value,
+    budget: &mut WorkBudget,
+) -> Result<Value, A2UiExpressError> {
+    match fn_name {
+        "formatString" => {
+            let tpl = coerce_a2ui_string(Some(require_arg(ev, "value", fn_name)?));
+            let rendered = scan_format_string(&tpl, dm, ev, budget)?;
+            Ok(Value::String(rendered))
+        }
+        "upper" | "lower" | "trim" => {
+            let s = coerce_a2ui_string(Some(require_arg(ev, "value", fn_name)?));
+            if s.chars().count() > A2UI_MAX_FMT_CHARS {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::WorkBudgetExceeded,
+                    format!("@call '{fn_name}' input exceeds 4096 char limit"),
+                ));
+            }
+            let out = match fn_name {
+                "upper" => s.to_uppercase(),
+                "lower" => s.to_lowercase(),
+                _ => s.trim().to_string(),
+            };
+            budget.charge_bytes(out.len())?;
+            Ok(Value::String(out))
+        }
+        "pluralize" => {
+            let cnt = to_num(require_arg(ev, "count", fn_name)?).ok_or_else(|| {
+                A2UiExpressError::new(
+                    A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                    "@call 'pluralize' count must be numeric",
+                )
+            })?;
+            let opt_str = |k: &str| -> Result<Option<&str>, A2UiExpressError> {
+                match ev.get(k) {
+                    None => Ok(None),
+                    Some(v) => v.as_str().map(Some).ok_or_else(|| {
+                        A2UiExpressError::new(
+                            A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                            format!("@call 'pluralize' argument '{k}' must be a string"),
+                        )
+                    }),
+                }
+            };
+            let other = opt_str("other")?.ok_or_else(|| {
+                A2UiExpressError::new(
+                    A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                    "@call 'pluralize' requires 'other' string argument",
+                )
+            })?;
+            let zero = opt_str("zero")?;
+            let one = opt_str("one")?;
+            let sel = if cnt == 0.0 {
+                zero.unwrap_or(other)
+            } else if cnt == 1.0 {
+                one.unwrap_or(other)
+            } else {
+                other
+            };
+            let out = sel.replace("{count}", &canonical_number_string(cnt));
+            if out.chars().count() > A2UI_MAX_FMT_CHARS {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::WorkBudgetExceeded,
+                    "@call 'pluralize' output exceeds 4096 char limit",
+                ));
+            }
+            budget.charge_bytes(out.len())?;
+            Ok(Value::String(out))
+        }
+        "formatNumber" | "formatCurrency" => {
+            let num = to_num(require_arg(ev, "value", fn_name)?).ok_or_else(|| {
+                A2UiExpressError::new(
+                    A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                    format!("@call '{fn_name}' value must be numeric"),
+                )
+            })?;
+            if num.abs() > 1e15 {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::WorkBudgetExceeded,
+                    format!("@call '{fn_name}' value exceeds magnitude limit"),
+                ));
+            }
+            let grp = match ev.get("grouping") {
+                None => true,
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    A2UiExpressError::new(
+                        A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                        "@call 'grouping' must be boolean",
+                    )
+                })?,
+            };
+            if fn_name == "formatNumber" {
+                let dec = opt_uint_arg(ev, "decimals", 10)?;
+                let out = format_decimal(num, dec, grp);
+                budget.charge_bytes(out.len())?;
+                return Ok(Value::String(out));
+            }
+            let code = require_arg(ev, "currency", fn_name)?
+                .as_str()
+                .ok_or_else(|| {
+                    A2UiExpressError::new(
+                        A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                        "@call 'formatCurrency' requires 3-letter currency string",
+                    )
+                })?;
+            if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_uppercase()) {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                    "@call 'formatCurrency' requires 3-letter uppercase ISO currency",
+                ));
+            }
+            let def_d = if matches!(code, "KRW" | "JPY") { 0 } else { 2 };
+            let dec = opt_uint_arg(ev, "decimals", 6)?.unwrap_or(def_d);
+            let fmt = format_decimal(num, Some(dec), grp);
+            let pre = match code {
+                "USD" => "$".to_string(),
+                "KRW" => "₩".to_string(),
+                "EUR" => "€".to_string(),
+                "GBP" => "£".to_string(),
+                "JPY" => "¥".to_string(),
+                _ => format!("{code} "),
+            };
+            let out = if let Some(rest) = fmt.strip_prefix('-') {
+                format!("-{pre}{rest}")
+            } else {
+                format!("{pre}{fmt}")
+            };
+            budget.charge_bytes(out.len())?;
+            Ok(Value::String(out))
+        }
+        "formatDate" => {
+            let dt = parse_utc_date_parts(require_arg(ev, "value", fn_name)?).ok_or_else(|| {
+                A2UiExpressError::new(
+                    A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                    "@call 'formatDate' requires valid ISO date string or UTC epoch ms",
+                )
+            })?;
+            let fmt = match ev.get("format") {
+                None => "yyyy-MM-dd",
+                Some(v) => v.as_str().ok_or_else(|| {
+                    A2UiExpressError::new(
+                        A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                        "@call 'formatDate' format must be a string",
+                    )
+                })?,
+            };
+            if fmt.chars().count() > 64 {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::WorkBudgetExceeded,
+                    "@call 'formatDate' format exceeds 64 chars",
+                ));
+            }
+            let out = format_utc_date_parts(dt, fmt);
+            budget.charge_bytes(out.len())?;
+            Ok(Value::String(out))
+        }
+        "required" => {
+            let v = require_arg(ev, "value", fn_name)?;
+            Ok(Value::Bool(match v {
+                Value::Null => false,
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Bool(b) => *b,
+                Value::Number(n) => n.as_f64().is_some_and(f64::is_finite),
+                Value::Array(a) => !a.is_empty(),
+                Value::Object(o) => !o.is_empty(),
+            }))
+        }
+        "length" => {
+            let v = require_arg(ev, "value", fn_name)?;
+            let min = opt_uint_arg(ev, "min", usize::MAX)?;
+            let max = opt_uint_arg(ev, "max", usize::MAX)?;
+            if (min.is_none() && max.is_none())
+                || matches!((min, max), (Some(lo), Some(hi)) if lo > hi)
+            {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                    "@call 'length' requires valid min/max bounds",
+                ));
+            }
+            let len = match v {
+                Value::Null => 0,
+                Value::String(s) => s.chars().count(),
+                Value::Array(a) => a.len(),
+                _ => {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                        "@call 'length' value must be string, array, or null",
+                    ));
+                }
+            };
+            Ok(Value::Bool(
+                min.is_none_or(|lo| len >= lo) && max.is_none_or(|hi| len <= hi),
+            ))
+        }
+        "email" => {
+            let raw_s = coerce_a2ui_string(Some(require_arg(ev, "value", fn_name)?));
+            if raw_s.chars().count() > A2UI_MAX_FMT_CHARS {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::WorkBudgetExceeded,
+                    "@call 'email' input exceeds 4096 chars",
+                ));
+            }
+            Ok(Value::Bool(is_valid_email(raw_s.trim())))
+        }
+        "numeric" => {
+            let v = require_arg(ev, "value", fn_name)?;
+            let Some(num) = to_num(v) else {
+                return Ok(Value::Bool(false));
+            };
+            let min = opt_f64_arg(ev, "min")?;
+            let max = opt_f64_arg(ev, "max")?;
+            let integer = match ev.get("integer") {
+                None => false,
+                Some(b) => b.as_bool().ok_or_else(|| {
+                    A2UiExpressError::new(
+                        A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                        "@call 'numeric' integer must be boolean",
+                    )
+                })?,
+            };
+            let ok = min.is_none_or(|lo| num >= lo)
+                && max.is_none_or(|hi| num <= hi)
+                && (!integer || num.fract() == 0.0);
+            Ok(Value::Bool(ok))
+        }
+        _ => Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnregisteredFunction,
+            format!("@call function '{fn_name}' is not registered"),
+        )),
+    }
+}
+
+fn scan_format_string(
+    tpl: &str,
+    dm: &Value,
+    ev_args: &Map<String, Value>,
+    budget: &mut WorkBudget,
+) -> Result<String, A2UiExpressError> {
+    if tpl.chars().count() > A2UI_MAX_FMT_CHARS {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::WorkBudgetExceeded,
+            "formatString template exceeds 4096 char limit",
+        ));
+    }
+    let bytes = tpl.as_bytes();
+    let mut i = 0usize;
+    let mut placeholder_count = 0usize;
+    let mut out = String::with_capacity(tpl.len().min(A2UI_MAX_FMT_CHARS));
+    let mut out_chars = 0usize;
+
+    while i < bytes.len() {
+        if i + 2 < bytes.len() && bytes[i] == b'\\' && bytes[i + 1] == b'$' && bytes[i + 2] == b'{'
+        {
+            push_fmt_piece(&mut out, &mut out_chars, "${", budget)?;
+            i += 3;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'{' {
+            let expr_start = i + 2;
+            let Some(rel_end) = tpl[expr_start..].find('}') else {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                    "unclosed '${' placeholder in formatString",
+                ));
+            };
+            let expr = tpl[expr_start..expr_start + rel_end].trim();
+            placeholder_count += 1;
+            if placeholder_count > A2UI_MAX_FMT_PLACEHOLDERS {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::WorkBudgetExceeded,
+                    "formatString placeholder count exceeds 64",
+                ));
+            }
+            if expr.is_empty() {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                    "empty '${}' placeholder in formatString",
+                ));
+            }
+            let replacement = if expr.starts_with('/') {
+                validate_json_pointer(expr)?;
+                coerce_a2ui_string(resolve_json_pointer(dm, expr))
+            } else if is_fmt_named_ident(expr) {
+                reject_unsafe_object_key(expr)?;
+                if expr != "value" {
+                    coerce_a2ui_string(ev_args.get(expr))
+                } else {
+                    String::new()
+                }
+            } else {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                    format!("invalid formatString placeholder '{expr}'"),
+                ));
+            };
+            push_fmt_piece(&mut out, &mut out_chars, &replacement, budget)?;
+            i = expr_start + rel_end + 1;
+            continue;
+        }
+        let ch = tpl[i..].chars().next().expect("valid utf-8 boundary");
+        let ch_len = ch.len_utf8();
+        push_fmt_piece(&mut out, &mut out_chars, &tpl[i..i + ch_len], budget)?;
+        i += ch_len;
+    }
+    Ok(out)
+}
+
+fn push_fmt_piece(
+    out: &mut String,
+    out_chars: &mut usize,
+    piece: &str,
+    budget: &mut WorkBudget,
+) -> Result<(), A2UiExpressError> {
+    let added_chars = piece.chars().count();
+    *out_chars = out_chars.saturating_add(added_chars);
+    if *out_chars > A2UI_MAX_FMT_CHARS {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::WorkBudgetExceeded,
+            "formatString expanded output exceeds 4096 char limit",
+        ));
+    }
+    budget.charge_bytes(piece.len())?;
+    out.push_str(piece);
+    Ok(())
+}
+
+fn is_fmt_named_ident(expr: &str) -> bool {
+    let mut bytes = expr.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+pub fn canonical_number_string(n: f64) -> String {
+    if !n.is_finite() {
+        String::new()
+    } else if n == 0.0 {
+        "0".to_string()
+    } else if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
+        format!("{}", n as i64)
+    } else {
+        n.to_string()
+    }
+}
+
+pub fn coerce_a2ui_string(val: Option<&Value>) -> String {
+    match val {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Bool(b)) => if *b { "true" } else { "false" }.to_string(),
+        Some(Value::Number(n)) if n.is_f64() => canonical_number_string(n.as_f64().unwrap_or(0.0)),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(other) => serde_json::to_string(&canonicalize_json_for_eq(other)).unwrap_or_default(),
+    }
+}
+
+fn canonicalize_json_for_eq(v: &Value) -> Value {
+    match v {
+        Value::Number(n) if n.is_f64() => match n.as_f64().filter(|x| x.is_finite()) {
+            None => Value::Null,
+            Some(0.0) => Value::Number(Number::from(0)),
+            Some(f) if f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 => {
+                Value::Number(Number::from(f as i64))
+            }
+            _ => v.clone(),
+        },
+        Value::Array(a) => Value::Array(a.iter().map(canonicalize_json_for_eq).collect()),
+        Value::Object(m) => {
+            let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
+            for (k, val) in m {
+                sorted.insert(k.clone(), canonicalize_json_for_eq(val));
+            }
+            Value::Object(sorted.into_iter().collect())
+        }
+        _ => v.clone(),
+    }
+}
+
+fn to_num(v: &Value) -> Option<f64> {
+    let f = match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("nan") || t.eq_ignore_ascii_case("inf") {
+                return None;
+            }
+            t.parse::<f64>().ok()
+        }
+        _ => None,
+    }?;
+    f.is_finite().then_some(if f == 0.0 { 0.0 } else { f })
+}
+
+fn opt_uint_arg(
+    m: &Map<String, Value>,
+    k: &str,
+    max: usize,
+) -> Result<Option<usize>, A2UiExpressError> {
+    let Some(v) = m.get(k) else {
+        return Ok(None);
+    };
+    let ok = |f: f64| f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f < 9_007_199_254_740_992.0;
+    let parsed = v
+        .as_f64()
+        .filter(|&f| ok(f))
+        .map(|f| f as usize)
+        .filter(|&n| n <= max)
+        .ok_or_else(|| {
+            A2UiExpressError::new(
+                A2UiRejectionCode::UnprovableEvaluationEquivalence,
+                format!("invalid integer argument '{k}'"),
+            )
+        })?;
+    Ok(Some(parsed))
+}
+
+fn opt_f64_arg(m: &Map<String, Value>, k: &str) -> Result<Option<f64>, A2UiExpressError> {
+    let Some(v) = m.get(k) else {
+        return Ok(None);
+    };
+    let f = v.as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
+        A2UiExpressError::new(
+            A2UiRejectionCode::UnprovableEvaluationEquivalence,
+            format!("invalid numeric argument '{k}'"),
+        )
+    })?;
+    Ok(Some(f))
+}
+
+fn format_decimal(value: f64, dec: Option<usize>, grouping: bool) -> String {
+    let (ip, fp) = match dec {
+        Some(d) => {
+            let s = format!(
+                "{:0w$}",
+                (value.abs() * 10f64.powi(d as i32) + 0.5).floor() as u128,
+                w = d + 1
+            );
+            (s[..s.len() - d].to_string(), s[s.len() - d..].to_string())
+        }
+        None => {
+            let raw = canonical_number_string(value.abs());
+            raw.split_once('.')
+                .map_or((raw.clone(), String::new()), |(a, b)| {
+                    (a.to_string(), b.to_string())
+                })
+        }
+    };
+    let zero = ip.bytes().chain(fp.bytes()).all(|b| b == b'0');
+    let mut out = if value < 0.0 && !zero {
+        "-".to_string()
+    } else {
+        String::new()
+    };
+    for (i, b) in ip.bytes().enumerate() {
+        if grouping && i > 0 && (ip.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    if !fp.is_empty() {
+        out.push('.');
+        out.push_str(&fp);
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UtcDateParts {
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+}
+
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = i64::from(year) - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year as i32, m as u32, d as u32)
+}
+
+fn is_valid_civil_date(year: i32, month: u32, day: u32) -> bool {
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    day <= max_day
+}
+
+fn utc_parts_from_unix_secs(secs: i64) -> Option<UtcDateParts> {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400) as u32;
+    let (year, month, day) = civil_from_days(days);
+    if !(1..=9999).contains(&year) {
+        return None;
+    }
+    Some(UtcDateParts {
+        year,
+        month,
+        day,
+        hour: rem / 3_600,
+        minute: (rem % 3_600) / 60,
+        second: rem % 60,
+    })
+}
+
+fn parse_utc_date_parts(v: &Value) -> Option<UtcDateParts> {
+    if let Some(ms) = v.as_f64() {
+        if !ms.is_finite() || !(-62_135_596_800_000.0..=253_402_300_799_999.0).contains(&ms) {
+            return None;
+        }
+        let secs = (ms / 1000.0).floor() as i64;
+        return utc_parts_from_unix_secs(secs);
+    }
+    let s = v.as_str()?.trim();
+    if s.len() > 64 || s.len() < 10 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let year: i32 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    if !is_valid_civil_date(year, month, day) {
+        return None;
+    }
+    let rest = &s[10..];
+    if rest.is_empty() {
+        return Some(UtcDateParts {
+            year,
+            month,
+            day,
+            hour: 0,
+            minute: 0,
+            second: 0,
+        });
+    }
+    let first = rest.as_bytes()[0];
+    if first != b'T' && first != b' ' {
+        return None;
+    }
+    let time_part = &rest[1..];
+    if time_part.len() < 5 || time_part.as_bytes()[2] != b':' {
+        return None;
+    }
+    let hour: u32 = time_part.get(0..2)?.parse().ok()?;
+    let minute: u32 = time_part.get(3..5)?.parse().ok()?;
+    let mut idx = 5usize;
+    let second: u32 = if time_part.as_bytes().get(idx) == Some(&b':') {
+        let sec: u32 = time_part.get(idx + 1..idx + 3)?.parse().ok()?;
+        idx += 3;
+        sec
+    } else {
+        0
+    };
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    if time_part.as_bytes().get(idx) == Some(&b'.') {
+        idx += 1;
+        let frac_start = idx;
+        while time_part
+            .as_bytes()
+            .get(idx)
+            .is_some_and(u8::is_ascii_digit)
+        {
+            idx += 1;
+        }
+        let frac_len = idx - frac_start;
+        if frac_len == 0 || frac_len > 9 {
+            return None;
+        }
+    }
+    let tz = &time_part[idx..];
+    let offset_secs: i64 = if tz.is_empty() || tz.eq_ignore_ascii_case("z") {
+        0
+    } else if tz.len() == 6 && matches!(tz.as_bytes()[0], b'+' | b'-') && tz.as_bytes()[3] == b':' {
+        let th: i64 = tz.get(1..3)?.parse().ok()?;
+        let tm: i64 = tz.get(4..6)?.parse().ok()?;
+        if th > 23 || tm > 59 {
+            return None;
+        }
+        let sgn = if tz.starts_with('+') { 1 } else { -1 };
+        sgn * (th * 3_600 + tm * 60)
+    } else {
+        return None;
+    };
+    let total_secs = days_from_civil(year, month, day) * 86_400
+        + i64::from(hour) * 3_600
+        + i64::from(minute) * 60
+        + i64::from(second)
+        - offset_secs;
+    utc_parts_from_unix_secs(total_secs)
+}
+
+fn format_utc_date_parts(dt: UtcDateParts, fmt: &str) -> String {
+    let pat = match fmt {
+        "date" | "short" => "yyyy-MM-dd",
+        "datetime" | "medium" => "yyyy-MM-dd HH:mm",
+        "iso" => "yyyy-MM-ddTHH:mm:ssZ",
+        "time" => "HH:mm",
+        other => other,
+    };
+    let mut out = String::with_capacity(pat.len() + 4);
+    let mut i = 0usize;
+    let bytes = pat.as_bytes();
+    while i < bytes.len() {
+        if pat[i..].starts_with("yyyy") {
+            out.push_str(&format!("{:04}", dt.year));
+            i += 4;
+        } else if pat[i..].starts_with("MM") {
+            out.push_str(&format!("{:02}", dt.month));
+            i += 2;
+        } else if pat[i..].starts_with("dd") {
+            out.push_str(&format!("{:02}", dt.day));
+            i += 2;
+        } else if pat[i..].starts_with("HH") {
+            out.push_str(&format!("{:02}", dt.hour));
+            i += 2;
+        } else if pat[i..].starts_with("mm") {
+            out.push_str(&format!("{:02}", dt.minute));
+            i += 2;
+        } else if pat[i..].starts_with("ss") {
+            out.push_str(&format!("{:02}", dt.second));
+            i += 2;
+        } else {
+            let ch = pat[i..].chars().next().expect("valid utf-8");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn is_valid_email(s: &str) -> bool {
+    if s.is_empty() || s.len() > 254 {
+        return false;
+    }
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    if domain.contains('@')
+        || local.is_empty()
+        || local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+    {
+        return false;
+    }
+    let local_ok = local.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'.' | b'!'
+                    | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'/'
+                    | b'='
+                    | b'?'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'{'
+                    | b'|'
+                    | b'}'
+                    | b'~'
+                    | b'-'
+            )
+    });
+    if !local_ok {
+        return false;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for (idx, label) in labels.iter().enumerate() {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+        if idx + 1 == labels.len()
+            && (label.len() < 2 || !label.bytes().all(|b| b.is_ascii_alphabetic()))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_json_value_security(
+    val: &Value,
+    options: &A2UiCompileOptions,
+    depth: usize,
+    entries: &mut usize,
+) -> Result<(), A2UiExpressError> {
+    if depth > options.work_limits.max_data_depth {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::DepthLimitExceeded,
+            "JSON value nesting depth exceeds maximum limit",
+        ));
+    }
+    *entries += 1;
+    if *entries > options.input_limits.max_data_entries * 4 {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::SizeLimitExceeded,
+            "JSON value exceeds maximum node count",
+        ));
+    }
+    match val {
+        Value::String(s) => validate_string_security(s, options.input_limits.max_string_len),
+        Value::Array(items) => {
+            for item in items {
+                validate_json_value_security(item, options, depth + 1, entries)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            reject_forged_trust_keys_in_map(map)?;
+            for (k, v) in map {
+                reject_unsafe_object_key(k)?;
+                validate_json_value_security(v, options, depth + 1, entries)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_component_name(
+    component: &str,
+    profile: A2UiCatalogProfile,
+    line: usize,
+    column: usize,
+) -> Result<(), A2UiExpressError> {
+    let err_at = |code: A2UiRejectionCode, msg: String| {
+        if line > 0 {
+            A2UiExpressError::at(code, msg, line, column)
+        } else {
+            A2UiExpressError::new(code, msg)
+        }
+    };
+    if is_rejected_catalog_component(component) {
+        return Err(err_at(
+            A2UiRejectionCode::RejectedCatalogComponent,
+            format!("component '{component}' is explicitly rejected by catalog policy"),
+        ));
+    }
+    if is_forbidden_component_name(component) {
+        return Err(err_at(
+            A2UiRejectionCode::AuthorityMimicry,
+            format!("component '{component}' is forbidden authority chrome"),
+        ));
+    }
+    if !profile.allows_component(component) {
+        return Err(err_at(
+            A2UiRejectionCode::UnknownComponent,
+            format!("component '{component}' is not registered in active A2UI catalog"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_action_policy(
+    action_name: &str,
+    issuer: &A2UiSurfaceIssuer,
+    line: usize,
+    column: usize,
+) -> Result<(), A2UiExpressError> {
+    let err_at = |code: A2UiRejectionCode, msg: String| {
+        if line > 0 {
+            A2UiExpressError::at(code, msg, line, column)
+        } else {
+            A2UiExpressError::new(code, msg)
+        }
+    };
+    if !is_safe_identifier(action_name) {
+        return Err(err_at(
+            A2UiRejectionCode::InvalidAction,
+            format!("invalid action name '{action_name}'"),
+        ));
+    }
+    if !issuer.is_host_template() && is_privileged_action_name(action_name) {
+        return Err(err_at(
+            A2UiRejectionCode::PrivilegedActionForbidden,
+            format!("untrusted model surface cannot bind privileged action '{action_name}'"),
+        ));
+    }
+    Ok(())
+}
+
+fn extract_wire_action_name(raw: &Value) -> Option<String> {
+    if let Some(s) = raw.as_str() {
+        if has_unsafe_control_or_bidi(s) || s.chars().any(char::is_control) {
+            return None;
+        }
+        let trimmed = s.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    let obj = raw.as_object()?;
+    let has_event = obj.contains_key("event");
+    let has_name = obj.contains_key("name");
+    if has_event && has_name {
+        return None;
+    }
+    if has_event {
+        if obj.len() != 1 {
+            return None;
+        }
+        let ev = obj.get("event")?.as_object()?;
+        for k in ev.keys() {
+            if k != "name" && k != "context" {
+                return None;
+            }
+        }
+        if let Some(ctx) = ev.get("context")
+            && !ctx.is_object()
+        {
+            return None;
+        }
+        let raw_name = ev.get("name")?.as_str()?;
+        if has_unsafe_control_or_bidi(raw_name) || raw_name.chars().any(char::is_control) {
+            return None;
+        }
+        let name = raw_name.trim();
+        return (!name.is_empty()).then(|| name.to_string());
+    }
+    if has_name {
+        for k in obj.keys() {
+            if k != "name" && k != "context" {
+                return None;
+            }
+        }
+        if let Some(ctx) = obj.get("context")
+            && !ctx.is_object()
+        {
+            return None;
+        }
+        let raw_name = obj.get("name")?.as_str()?;
+        if has_unsafe_control_or_bidi(raw_name) || raw_name.chars().any(char::is_control) {
+            return None;
+        }
+        let name = raw_name.trim();
+        return (!name.is_empty()).then(|| name.to_string());
+    }
+    None
+}
+
+fn extract_path_pointer(value: &Value) -> Option<&str> {
+    let obj = value.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    obj.get("@path")?.as_str()
+}
+
+fn validate_media_url_prop(
+    raw: &Value,
+    data_model: &Value,
+    max_string_len: usize,
+) -> Result<(), A2UiExpressError> {
+    if let Some(s) = raw.as_str() {
+        if s.contains("${") {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::UnsafeUrlScheme,
+                "template interpolation is forbidden in media URL",
+            ));
+        }
+        return validate_media_url(s, max_string_len);
+    }
+    if let Some(ptr) = extract_path_pointer(raw) {
+        let Some(resolved) = resolve_json_pointer(data_model, ptr) else {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::UnsafeUrlScheme,
+                "media URL @path must resolve to a literal http:// or https:// string in dataModel",
+            ));
+        };
+        let Some(url) = resolved.as_str() else {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::UnsafeUrlScheme,
+                "media URL @path target must be a string",
+            ));
+        };
+        if url.contains("${") {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::UnsafeUrlScheme,
+                "template interpolation is forbidden in media URL",
+            ));
+        }
+        return validate_media_url(url, max_string_len);
+    }
+    Err(A2UiExpressError::new(
+        A2UiRejectionCode::UnsafeUrlScheme,
+        "media URL must be a literal string or resolved @path, not a @call expression",
+    ))
+}
+
+pub fn resolve_json_pointer<'a>(data_model: &'a Value, pointer: &str) -> Option<&'a Value> {
+    let segments = decode_json_pointer_segments(pointer).ok()?;
+    let mut current = data_model;
+    for seg in segments {
+        match current {
+            Value::Object(map) => {
+                current = map.get(&seg)?;
+            }
+            Value::Array(items) => {
+                let idx = parse_canonical_array_index(&seg).ok()?;
+                current = items.get(idx)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(current)
+}
+
+fn validate_json_pointer(pointer: &str) -> Result<(), A2UiExpressError> {
+    let _ = decode_json_pointer_segments(pointer)?;
+    Ok(())
+}
+
+fn decode_json_pointer_segments(pointer: &str) -> Result<Vec<String>, A2UiExpressError> {
+    if pointer.len() > A2UI_MAX_POINTER_LEN {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::SizeLimitExceeded,
+            "JSON pointer exceeds maximum length",
+        ));
+    }
+    if has_unsafe_control_or_bidi(pointer) || pointer.chars().any(char::is_control) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnsafeControlChars,
+            "JSON pointer contains unsafe control or bidi characters",
+        ));
+    }
+    if pointer.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !pointer.starts_with('/') {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnsafePointer,
+            "JSON pointer must start with '/'",
+        ));
+    }
+    let bytes = pointer.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'~' {
+            if i + 1 >= bytes.len() || (bytes[i + 1] != b'0' && bytes[i + 1] != b'1') {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::UnsafePointer,
+                    "invalid RFC 6901 escape in JSON pointer",
+                ));
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    let mut segments = Vec::new();
+    for raw in pointer[1..].split('/') {
+        let decoded = raw.replace("~1", "/").replace("~0", "~");
+        if decoded.is_empty() {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::UnsafePointer,
+                "empty JSON pointer segment is disallowed",
+            ));
+        }
+        reject_unsafe_object_key(&decoded)?;
+        reject_forged_trust_key(&decoded)?;
+        segments.push(decoded);
+    }
+    Ok(segments)
+}
+
+fn set_json_pointer_checked(
+    data_model: &Value,
+    pointer: &str,
+    new_value: Value,
+) -> Result<Value, A2UiExpressError> {
+    let segments = decode_json_pointer_segments(pointer)?;
+    if segments.is_empty() {
+        if new_value.is_object() {
+            return Ok(new_value);
+        }
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnsafePointer,
+            "root data model must be a JSON object",
+        ));
+    }
+    set_pointer_segments(data_model, &segments, new_value)
+}
+
+fn parse_canonical_array_index(segment: &str) -> Result<usize, A2UiExpressError> {
+    if segment.is_empty()
+        || (segment.len() > 1 && segment.starts_with('0'))
+        || !segment.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnsafePointer,
+            format!("invalid JSON pointer array index '{segment}'"),
+        ));
+    }
+    segment.parse::<usize>().map_err(|_| {
+        A2UiExpressError::new(
+            A2UiRejectionCode::UnsafePointer,
+            format!("JSON pointer array index overflow '{segment}'"),
+        )
+    })
+}
+
+fn set_pointer_segments(
+    current: &Value,
+    segments: &[String],
+    new_value: Value,
+) -> Result<Value, A2UiExpressError> {
+    let Some((head, tail)) = segments.split_first() else {
+        return Ok(new_value);
+    };
+    match current {
+        Value::Array(items) => {
+            let idx = parse_canonical_array_index(head)?;
+            if idx >= items.len() {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::UnsafePointer,
+                    format!("JSON pointer array index {idx} out of bounds"),
+                ));
+            }
+            let mut next_items = items.clone();
+            next_items[idx] = if tail.is_empty() {
+                new_value
+            } else {
+                set_pointer_segments(&next_items[idx], tail, new_value)?
+            };
+            Ok(Value::Array(next_items))
+        }
+        Value::Object(existing) => {
+            let mut map = existing.clone();
+            if tail.is_empty() {
+                map.insert(head.clone(), new_value);
+            } else {
+                let next = map
+                    .get(head)
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Map::new()));
+                map.insert(head.clone(), set_pointer_segments(&next, tail, new_value)?);
+            }
+            Ok(Value::Object(map))
+        }
+        Value::Null => {
+            let mut map = Map::new();
+            if tail.is_empty() {
+                map.insert(head.clone(), new_value);
+            } else {
+                let empty = Value::Object(Map::new());
+                map.insert(head.clone(), set_pointer_segments(&empty, tail, new_value)?);
+            }
+            Ok(Value::Object(map))
+        }
+        _ => Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnsafePointer,
+            format!("cannot traverse JSON pointer segment '{head}' through scalar value"),
+        )),
+    }
+}
+
+fn canonicalize_value(val: &Value) -> Value {
+    match val {
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_value).collect()),
+        Value::Object(map) => {
+            let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.clone(), canonicalize_value(v));
+            }
+            Value::Object(sorted.into_iter().collect())
+        }
+        _ => val.clone(),
+    }
+}
+
+fn is_safe_identifier(id: &str) -> bool {
+    if id.is_empty() || id.len() > A2UI_MAX_IDENTIFIER_LEN {
+        return false;
+    }
+    if has_unsafe_control_or_bidi(id) {
+        return false;
+    }
+    let mut chars = id.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
+}
+
+fn is_valid_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn require_safe_string_meta<'a>(
+    raw: &'a Value,
+    field_name: &str,
+) -> Result<&'a str, A2UiExpressError> {
+    let Some(s) = raw.as_str() else {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::InvalidLegacyRecord,
+            format!("wire metadata '{field_name}' must be a string"),
+        ));
+    };
+    if has_unsafe_control_or_bidi(s) || s.chars().any(char::is_control) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnsafeControlChars,
+            format!("wire metadata '{field_name}' contains unsafe control or bidi characters"),
+        ));
+    }
+    let trimmed = s.trim();
+    if !is_safe_identifier(trimmed) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::InvalidLegacyRecord,
+            format!("invalid '{field_name}' identifier"),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn validate_catalog_id_value(raw: &Value) -> Result<String, A2UiExpressError> {
+    let Some(cat) = raw.as_str() else {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::InvalidLegacyRecord,
+            "catalogId must be a string",
+        ));
+    };
+    validate_catalog_id_str(cat)
+}
+
+fn validate_catalog_id_str(cat: &str) -> Result<String, A2UiExpressError> {
+    if has_unsafe_control_or_bidi(cat) || cat.chars().any(char::is_control) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnsafeControlChars,
+            "catalogId contains unsafe control or bidi characters",
+        ));
+    }
+    let trimmed = cat.trim();
+    if trimmed.is_empty() || trimmed.len() > A2UI_MAX_POINTER_LEN {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::InvalidLegacyRecord,
+            "invalid catalogId length",
+        ));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnsafeControlChars,
+            "catalogId contains whitespace characters",
+        ));
+    }
+    validate_string_security(trimmed, A2UI_MAX_STRING_LEN)?;
+    if is_safe_identifier(trimmed) {
+        return Ok(trimmed.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("https://")
+        && !rest.is_empty()
+        && !rest.starts_with('/')
+    {
+        return Ok(trimmed.to_string());
+    }
+    Err(A2UiExpressError::new(
+        A2UiRejectionCode::InvalidLegacyRecord,
+        "catalogId must be a safe identifier or https:// URI",
+    ))
+}
+
+fn has_unsafe_control_or_bidi(text: &str) -> bool {
+    text.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            || matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{FEFF}'
+                    | '\u{E0000}'..='\u{E007F}'
+            )
+    })
+}
+
+fn normalize_policy_text(text: &str) -> String {
+    text.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn validate_string_security(s: &str, max_string_len: usize) -> Result<(), A2UiExpressError> {
+    if s.len() > max_string_len {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::SizeLimitExceeded,
+            "string value exceeds maximum allowed length",
+        ));
+    }
+    if has_unsafe_control_or_bidi(s) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnsafeControlChars,
+            "string contains unsafe control or bidi override characters",
+        ));
+    }
+    let lowered = s.to_ascii_lowercase();
+    let compact: String = lowered.chars().filter(|c| !c.is_whitespace()).collect();
+    for pat in SCRIPT_INJECTION_PATTERNS {
+        if lowered.contains(pat) || compact.contains(pat) {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::ScriptInjectionRejected,
+                format!("string contains forbidden script or protocol payload '{pat}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_media_url(url: &str, max_string_len: usize) -> Result<(), A2UiExpressError> {
+    validate_string_security(url, max_string_len)?;
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if lowered.starts_with("https://") || lowered.starts_with("http://") {
+        return Ok(());
+    }
+    Err(A2UiExpressError::new(
+        A2UiRejectionCode::UnsafeUrlScheme,
+        "media URL must use http:// or https:// scheme",
+    ))
+}
+
+fn reject_unsafe_object_key(key: &str) -> Result<(), A2UiExpressError> {
+    if has_unsafe_control_or_bidi(key) || key.chars().any(char::is_control) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnsafeControlChars,
+            "object key contains unsafe control or bidi characters",
+        ));
+    }
+    if UNSAFE_POINTER_SEGMENTS.contains(&key) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnsafePointer,
+            format!("unsafe object key '{key}' is forbidden"),
+        ));
+    }
+    Ok(())
+}
+
+fn reject_forged_trust_key(key: &str) -> Result<(), A2UiExpressError> {
+    let normalized = key.trim().to_ascii_lowercase();
+    if FORBIDDEN_TRUST_FIELD_KEYS.contains(&normalized.as_str()) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::ForgedTrustField,
+            format!(
+                "payload trust field '{key}' is forbidden; trust is derived solely from host issuance and server approval records"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn reject_forged_trust_keys_in_map(map: &Map<String, Value>) -> Result<(), A2UiExpressError> {
+    for key in map.keys() {
+        reject_forged_trust_key(key)?;
+    }
+    Ok(())
+}
+
+pub fn is_rejected_catalog_component(component: &str) -> bool {
+    matches!(
+        component.trim().to_ascii_lowercase().as_str(),
+        "tabs" | "modal" | "map" | "favicon" | "linkcard" | "link_card" | "citation"
+    )
+}
+
+pub fn is_forbidden_component_name(component: &str) -> bool {
+    let normalized = component.trim().to_ascii_lowercase();
+    FORBIDDEN_COMPONENT_NAMES.contains(&normalized.as_str())
+}
+
+pub fn is_forbidden_approval_copy(label: &str) -> bool {
+    let normalized = normalize_policy_text(label);
+    FORBIDDEN_APPROVAL_WORDS
+        .iter()
+        .any(|word| normalized.contains(word))
+}
+
+pub fn is_forbidden_title(title: &str) -> bool {
+    let normalized = normalize_policy_text(title);
+    FORBIDDEN_TITLE_PHRASES
+        .iter()
+        .any(|phrase| normalized.contains(phrase))
+}
+
+pub fn is_privileged_action_name(action: &str) -> bool {
+    let normalized = action.trim().to_ascii_lowercase();
+    let segments: Vec<&str> = normalized
+        .split(['.', ':', '/', '-', '_'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let Some(&first) = segments.first() else {
+        return false;
+    };
+    if PRIVILEGED_ACTION_ROOTS.contains(&first) {
+        return true;
+    }
+    if segments.len() >= 2 {
+        let pair = (first, segments[1]);
+        if PRIVILEGED_ACTION_PAIRS.contains(&pair) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_secret_field_hint(text: &str) -> bool {
+    let lowered = normalize_policy_text(text);
+    if SECRET_FIELD_SUBSTRINGS.iter().any(|s| lowered.contains(s)) {
+        return true;
+    }
+    if SECRET_FIELD_KO_SPACED.iter().any(|s| lowered.contains(s)) {
+        return true;
+    }
+    lowered
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| SECRET_FIELD_WHOLE_WORDS.contains(&word))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn official_express_example_evaluates_and_compiles_identically() {
+        let src = r#"
+<a2ui>
+  $/flight/number = "NH 105"
+  $/flight/gate = "B12"
+  root = Card(
+    Column([
+      Text($/flight/number),
+      Text($/flight/gate, "caption"),
+      Button(Text("Board now"), action=Event("check_in", {flight: $/flight/number}))
+    ])
+  )
+</a2ui>
+"#;
+        let opts = A2UiCompileOptions::for_untrusted_model("flight-card");
+        let compiled = compile_a2ui_express(src, &opts).expect("compile official example");
+
+        assert_eq!(compiled.version, A2UI_WIRE_VERSION);
+        assert_eq!(compiled.wire_messages.len(), 1);
+        assert_eq!(
+            compiled
+                .evaluated_display
+                .get("c2")
+                .and_then(|m| m.get("text"))
+                .map(String::as_str),
+            Some("NH 105")
+        );
+        assert_eq!(
+            compiled
+                .evaluated_display
+                .get("c3")
+                .and_then(|m| m.get("text"))
+                .map(String::as_str),
+            Some("B12")
+        );
+    }
+
+    #[test]
+    fn unified_format_string_matches_web_and_gpui_named_and_pointer_substitution() {
+        let dm = json!({ "suffix": "rove", "count": 2 });
+        let expr = json!({
+            "@call": "formatString",
+            "args": {
+                "value": "${prefix}${/suffix} (${/count})",
+                "prefix": "App"
+            }
+        });
+        let evaluated = evaluate_a2ui_expression(&expr, &dm).expect("eval formatString");
+        assert_eq!(evaluated, json!("Approve (2)"));
+    }
+
+    #[test]
+    fn mixed_named_and_pointer_format_string_approval_copy_is_blocked_at_compile_time() {
+        let src = r#"
+$/suffix = "rove"
+root = Card(
+  Button(
+    Text(?formatString("${prefix}${/suffix}", prefix="App")),
+    action=Event("choice.submit")
+  )
+)
+"#;
+        let err = compile_a2ui_express(src, &A2UiCompileOptions::default())
+            .expect_err("mixed named+pointer Approve must fail closed");
+        assert_eq!(err.code, A2UiRejectionCode::AuthorityMimicry);
+    }
+
+    #[test]
+    fn dynamic_data_update_revalidates_and_rejects_new_approval_copy() {
+        let src = r#"
+$/suffix = "end"
+root = Card(
+  Button(
+    Text(?formatString("${prefix}${/suffix}", prefix="App")),
+    action=Event("choice.submit")
+  )
+)
+"#;
+        let opts = A2UiCompileOptions::default();
+        let compiled = compile_a2ui_express(src, &opts).expect("Append is safe");
+        assert_eq!(
+            compiled
+                .evaluated_display
+                .get("c2")
+                .and_then(|m| m.get("text"))
+                .map(String::as_str),
+            Some("Append")
+        );
+
+        let err = compiled
+            .revalidate_with_data_update(
+                &A2UiDataModelUpdate::SetPath {
+                    path: "/suffix".to_string(),
+                    value: json!("rove"),
+                },
+                &opts,
+            )
+            .expect_err("dynamic update turning Append into Approve must fail closed");
+        assert_eq!(err.code, A2UiRejectionCode::AuthorityMimicry);
+    }
+}
