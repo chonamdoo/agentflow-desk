@@ -1,9 +1,9 @@
 package com.agentflow.mobile
 
+import android.os.Build
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -11,6 +11,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
@@ -19,6 +20,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -29,7 +31,7 @@ import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.screens.AppDeviceConnectionUpdateEntryRow
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
-import com.agentflow.mobile.ui.screens.GooglePlayUpdateGuideSheetContent
+import com.agentflow.mobile.update.AppInstallerVerification
 import com.agentflow.mobile.update.AppReleaseAvailability
 import com.agentflow.mobile.update.AppReleaseChannel
 import com.agentflow.mobile.update.AppReleaseCheckOutcome
@@ -75,9 +77,12 @@ class AppReleaseUpdateStateAndUiTest {
         packageName = "com.agentflow.mobile",
     )
 
-    private fun sampleRelease(version: String = "0.7.13") = AppReleaseAvailability(
+    private fun sampleRelease(
+        version: String = "0.7.13",
+        versionCode: Long? = 26L,
+    ) = AppReleaseAvailability(
         versionName = version,
-        versionCode = 26L,
+        versionCode = versionCode,
         channel = AppReleaseChannel.GOOGLE_PLAY,
         summary = "답장 칸의 테두리와 업데이트 안내를 개선했어요.",
         releaseNotes = persistentListOf(
@@ -95,19 +100,34 @@ class AppReleaseUpdateStateAndUiTest {
     }
 
     @Test
-    fun googlePlaySourceNeverFakesCurrentWhenNotInstalledFromGooglePlay() = runTest {
+    fun googlePlaySourceDistinguishesSdkLimitAndNeverFakesCurrent() = runTest {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val source = GooglePlayAppReleaseUpdateSource(context)
         val installed = source.installedBuild()
         assertEquals(BuildConfig.VERSION_NAME, installed.versionName)
         assertEquals(BuildConfig.VERSION_CODE.toLong(), installed.versionCode)
+        assertEquals(
+            AppInstallerVerification.UnsupportedSdk,
+            GooglePlayAppReleaseUpdateSource.verifyInstaller(context, installed.packageName, Build.VERSION_CODES.Q),
+        )
+        assertEquals(
+            AppInstallerVerification.NotFromGooglePlay,
+            GooglePlayAppReleaseUpdateSource.verifyInstaller(context, installed.packageName, Build.VERSION_CODES.R),
+        )
         val outcome = source.checkForAppUpdate(installed)
         assertTrue(outcome is AppReleaseCheckOutcome.Unavailable)
     }
 
     @Test
-    fun reducerBlocksDuplicateChecksDropsStaleOutcomesAndPreservesLastSuccessOnError() {
+    fun reducerGuardsNonCheckingStateDropsStaleOutcomesAndRejectsDowngradesOrBlankVersions() {
         val initial = AppReleaseUpdateUiState(installedBuild = testBuild)
+        val ignoredWhileIdle = AppReleaseUpdateReducer.applyCheckOutcome(
+            state = initial,
+            requestId = 0L,
+            outcome = AppReleaseCheckOutcome.Available(sampleRelease("0.7.13", 26L)),
+        )
+        assertEquals(AppReleasePhase.Idle, ignoredWhileIdle.phase)
+
         val started1 = AppReleaseUpdateReducer.beginCheck(initial)
         assertNotNull(started1)
         val (checking1, req1) = started1!!
@@ -117,12 +137,20 @@ class AppReleaseUpdateStateAndUiTest {
         val availableState = AppReleaseUpdateReducer.applyCheckOutcome(
             state = checking1,
             requestId = req1,
-            outcome = AppReleaseCheckOutcome.Available(sampleRelease("0.7.13")),
+            outcome = AppReleaseCheckOutcome.Available(sampleRelease("  0.7.13  ", 26L)),
         )
         assertTrue(availableState.phase is AppReleasePhase.Available)
+        assertEquals("0.7.13", availableState.availableRelease?.versionName)
         assertTrue(availableState.shouldShowHomeNotice)
         assertEquals(AppReleaseLastKnownStatus.AVAILABLE, availableState.lastSuccess?.status)
         assertEquals("0.7.13", availableState.lastSuccess?.availableVersionName)
+
+        val ignoredWhileAlreadyAvailable = AppReleaseUpdateReducer.applyCheckOutcome(
+            state = availableState,
+            requestId = req1,
+            outcome = AppReleaseCheckOutcome.Current(1_765_000_000_500L),
+        )
+        assertTrue(ignoredWhileAlreadyAvailable.phase is AppReleasePhase.Available)
 
         val (checking2, req2) = AppReleaseUpdateReducer.beginCheck(availableState)!!
         val ignoredStale = AppReleaseUpdateReducer.applyCheckOutcome(
@@ -142,17 +170,25 @@ class AppReleaseUpdateStateAndUiTest {
         assertEquals("0.7.13", failedState.lastSuccess?.availableVersionName)
         assertFalse(failedState.shouldShowHomeNotice)
 
-        val (checking3, req3) = AppReleaseUpdateReducer.beginCheck(failedState)!!
-        val sameVersionRejected = AppReleaseUpdateReducer.applyCheckOutcome(
-            state = checking3,
-            requestId = req3,
-            outcome = AppReleaseCheckOutcome.Available(sampleRelease(testBuild.versionName)),
+        val invalidCandidates = listOf(
+            sampleRelease("   ", 26L),
+            sampleRelease(" ${testBuild.versionName} ", 26L),
+            sampleRelease("0.7.13", 25L),
+            sampleRelease("0.7.11", 24L),
         )
-        assertTrue(sameVersionRejected.phase is AppReleasePhase.Error)
+        invalidCandidates.forEach { bad ->
+            val (checkingBad, reqBad) = AppReleaseUpdateReducer.beginCheck(failedState)!!
+            val rejected = AppReleaseUpdateReducer.applyCheckOutcome(
+                state = checkingBad,
+                requestId = reqBad,
+                outcome = AppReleaseCheckOutcome.Available(bad),
+            )
+            assertTrue("Expected Error for $bad", rejected.phase is AppReleasePhase.Error)
+        }
     }
 
     @Test
-    fun deferHidesOnlyMatchingVersionAndCanBeCancelledWhileDevicePrefsPersistsAlertsToggle() = runTest {
+    fun deferReShowsOnNewerVersionAndInjectConstructorSyncsWithDevicePrefs() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         Dispatchers.setMain(dispatcher)
         try {
@@ -161,26 +197,25 @@ class AppReleaseUpdateStateAndUiTest {
             prefs.setAppUpdateAlerts(true)
 
             var callCount = 0
-            val gate = CompletableDeferred<AppReleaseCheckOutcome>()
+            val gate1 = CompletableDeferred<AppReleaseCheckOutcome>()
+            val gate2 = CompletableDeferred<AppReleaseCheckOutcome>()
             val source = object : AppReleaseUpdateSource {
                 override fun installedBuild() = testBuild
                 override suspend fun checkForAppUpdate(installed: AppReleaseInstalledBuild): AppReleaseCheckOutcome {
                     callCount += 1
-                    return gate.await()
+                    return if (callCount == 1) gate1.await() else gate2.await()
                 }
             }
             val vm = AppReleaseUpdateViewModel(
                 updateSource = source,
-                persistAlertsEnabled = prefs::setAppUpdateAlerts,
-                initialAlertsEnabled = prefs.state.value.appUpdateAlertsEnabled,
-                alertsFlow = null,
+                devicePrefs = prefs,
             )
 
             vm.checkForUpdates()
             vm.checkForUpdates()
             assertTrue(vm.state.value.isChecking)
 
-            gate.complete(AppReleaseCheckOutcome.Available(sampleRelease("0.7.13")))
+            gate1.complete(AppReleaseCheckOutcome.Available(sampleRelease("0.7.13", 26L)))
             advanceUntilIdle()
             assertEquals(1, callCount)
             assertTrue(vm.state.value.shouldShowHomeNotice)
@@ -189,29 +224,41 @@ class AppReleaseUpdateStateAndUiTest {
             assertFalse(vm.state.value.shouldShowHomeNotice)
             assertTrue(vm.state.value.isDeferredForAvailable)
 
+            vm.checkForUpdates()
+            gate2.complete(AppReleaseCheckOutcome.Available(sampleRelease("0.7.14", 27L)))
+            advanceUntilIdle()
+            assertEquals(2, callCount)
+            assertEquals("0.7.14", vm.state.value.availableRelease?.versionName)
+            assertNull(vm.state.value.deferredVersion)
+            assertTrue(vm.state.value.shouldShowHomeNotice)
+
+            assertTrue(vm.toggleDeferCurrentVersion())
+            assertFalse(vm.state.value.shouldShowHomeNotice)
             assertFalse(vm.toggleDeferCurrentVersion())
             assertTrue(vm.state.value.shouldShowHomeNotice)
-            assertFalse(vm.state.value.isDeferredForAvailable)
 
-            vm.toggleAlertsEnabled()
+            prefs.setAppUpdateAlerts(false)
+            advanceUntilIdle()
             assertFalse(vm.state.value.alertsEnabled)
             assertFalse(vm.state.value.shouldShowHomeNotice)
-            assertFalse(DevicePrefs(context).state.value.appUpdateAlertsEnabled)
 
-            prefs.setAppUpdateAlerts(true)
+            vm.toggleAlertsEnabled()
+            advanceUntilIdle()
+            assertTrue(vm.state.value.alertsEnabled)
+            assertTrue(DevicePrefs(context).state.value.appUpdateAlertsEnabled)
         } finally {
             Dispatchers.resetMain()
         }
     }
 
     @Test
-    fun rendersAllSixUpdateStatesAcrossDarkAndLightThemesAt360dpWithVerifiedBounds() {
+    fun rendersAllSixUpdateStatesIncludingRealModalGuideSheetAcrossDarkAndLightThemesAt360dp() {
         var darkTheme by mutableStateOf(true)
         var screenMode by mutableStateOf("notice")
         var uiState by mutableStateOf(
             AppReleaseUpdateUiState(
                 installedBuild = testBuild,
-                phase = AppReleasePhase.Available(sampleRelease("0.7.13")),
+                phase = AppReleasePhase.Available(sampleRelease("0.7.13", 26L)),
                 alertsEnabled = true,
             ),
         )
@@ -236,24 +283,6 @@ class AppReleaseUpdateStateAndUiTest {
                                 availableVersion = "0.7.13",
                                 onOpenUpdates = { openCount += 1 },
                                 modifier = Modifier.padding(top = AgentFlowSpacing.s3u),
-                            )
-                        }
-                        "install" -> Box(modifier = Modifier.fillMaxSize()) {
-                            AppReleaseUpdateScreen(
-                                state = uiState.copy(isGuideSheetOpen = false),
-                                onCheckForUpdates = { checkCount += 1 },
-                                onToggleReleaseNotes = {},
-                                onOpenGuideSheet = {},
-                                onCloseGuideSheet = {},
-                                onToggleDefer = {},
-                                onToggleAlerts = {},
-                                onBack = {},
-                            )
-                            GooglePlayUpdateGuideSheetContent(
-                                channel = AppReleaseChannel.GOOGLE_PLAY,
-                                versionName = "0.7.13",
-                                onClose = {},
-                                modifier = Modifier.fillMaxWidth(),
                             )
                         }
                         else -> AppReleaseUpdateScreen(
@@ -293,9 +322,10 @@ class AppReleaseUpdateStateAndUiTest {
             screenMode = "updates"
             uiState = AppReleaseUpdateUiState(
                 installedBuild = testBuild,
-                phase = AppReleasePhase.Available(sampleRelease("0.7.13")),
+                phase = AppReleasePhase.Available(sampleRelease("0.7.13", 26L)),
                 alertsEnabled = true,
                 isReleaseNotesExpanded = false,
+                isGuideSheetOpen = false,
             )
             composeRule.waitForIdle()
             printBounds("360-$theme-updates", "app-update-header")
@@ -328,8 +358,9 @@ class AppReleaseUpdateStateAndUiTest {
             printBounds("360-$theme-release", "app-update-release-card")
             printBounds("360-$theme-release", "app-update-release-notes-list")
 
-            screenMode = "install"
+            composeRule.onNodeWithTag("app-update-guide-button").performClick()
             composeRule.waitForIdle()
+            assertTrue(uiState.isGuideSheetOpen)
             composeRule.onNodeWithTag("app-update-install-sheet").assertIsDisplayed()
             composeRule.onNodeWithText("Google Play에서 업데이트").assertIsDisplayed()
             printBounds("360-$theme-install", "app-update-install-sheet")
@@ -339,8 +370,11 @@ class AppReleaseUpdateStateAndUiTest {
             assertEquals(44f, (closeBounds.right - closeBounds.left).value, 0.5f)
             val confirmBounds = composeRule.onNodeWithTag("app-update-install-confirm").getUnclippedBoundsInRoot()
             assertTrue((confirmBounds.bottom - confirmBounds.top).value >= 48f)
+            composeRule.onNodeWithTag("app-update-install-confirm").performSemanticsAction(SemanticsActions.OnClick)
+            composeRule.waitForIdle()
+            assertFalse(uiState.isGuideSheetOpen)
+            composeRule.onAllNodesWithTag("app-update-install-sheet").assertCountEquals(0)
 
-            screenMode = "current"
             uiState = AppReleaseUpdateUiState(
                 installedBuild = testBuild,
                 phase = AppReleasePhase.Current(1_765_000_000_000L),
@@ -352,9 +386,9 @@ class AppReleaseUpdateStateAndUiTest {
             composeRule.onAllNodesWithTag("app-update-later-button").assertCountEquals(0)
             composeRule.onNodeWithTag("app-update-check-button").assertIsDisplayed().performClick()
             printBounds("360-$theme-current", "app-update-release-card")
+            printBounds("360-$theme-current", "app-update-status-mark")
             printBounds("360-$theme-current", "app-update-check-button")
 
-            screenMode = "updateerror"
             uiState = AppReleaseUpdateUiState(
                 installedBuild = testBuild,
                 phase = AppReleasePhase.Error("네트워크 연결을 확인해 주세요."),
@@ -364,7 +398,11 @@ class AppReleaseUpdateStateAndUiTest {
             composeRule.onNodeWithText("버전을 확인하지 못했어요").assertIsDisplayed()
             composeRule.onNodeWithTag("app-update-retry-button").assertIsDisplayed().performClick()
             printBounds("360-$theme-updateerror", "app-update-release-card")
+            printBounds("360-$theme-updateerror", "app-update-status-mark")
             printBounds("360-$theme-updateerror", "app-update-retry-button")
+            val errMark = composeRule.onNodeWithTag("app-update-status-mark").getUnclippedBoundsInRoot()
+            assertEquals(46f, (errMark.right - errMark.left).value, 0.5f)
+            assertEquals(46f, (errMark.bottom - errMark.top).value, 0.5f)
         }
 
         assertEquals(2, openCount)
@@ -387,7 +425,7 @@ class AppReleaseUpdateStateAndUiTest {
         var updateState by mutableStateOf(
             AppReleaseUpdateUiState(
                 installedBuild = testBuild,
-                phase = AppReleasePhase.Available(sampleRelease("0.7.13")),
+                phase = AppReleasePhase.Available(sampleRelease("0.7.13", 26L)),
                 alertsEnabled = true,
             ),
         )

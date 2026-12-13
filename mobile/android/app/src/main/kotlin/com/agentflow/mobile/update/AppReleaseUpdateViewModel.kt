@@ -59,13 +59,22 @@ class AppReleaseUpdateViewModel internal constructor(
     }
 
     fun checkForUpdates() {
-        val started = AppReleaseUpdateReducer.beginCheck(mutableState.value) ?: return
-        val (checkingState, requestId) = started
-        mutableState.value = checkingState
-        val installed = checkingState.installedBuild
+        var requestId = 0L
+        var installed: AppReleaseInstalledBuild? = null
+        while (true) {
+            val current = mutableState.value
+            val started = AppReleaseUpdateReducer.beginCheck(current) ?: return
+            val (checkingState, nextRequestId) = started
+            if (mutableState.compareAndSet(current, checkingState)) {
+                requestId = nextRequestId
+                installed = checkingState.installedBuild
+                break
+            }
+        }
+        val targetBuild = installed ?: return
         activeCheckJob = viewModelScope.launch {
             val outcome = try {
-                updateSource.checkForAppUpdate(installed)
+                updateSource.checkForAppUpdate(targetBuild)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {

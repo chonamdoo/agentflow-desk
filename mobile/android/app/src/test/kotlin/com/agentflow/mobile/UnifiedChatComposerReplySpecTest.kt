@@ -1,22 +1,62 @@
 package com.agentflow.mobile
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ApplicationProvider
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.network.di.NetworkModule
+import com.agentflow.mobile.core.network.dto.SendMessageInputDto
+import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
+import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
+import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
+import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
+import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
+import com.agentflow.mobile.update.AppReleaseAvailability
+import com.agentflow.mobile.update.AppReleaseChannel
+import com.agentflow.mobile.update.AppReleaseInstalledBuild
+import com.agentflow.mobile.update.AppReleasePhase
+import com.agentflow.mobile.update.AppReleaseUpdateReducer
+import com.agentflow.mobile.update.AppReleaseUpdateUiState
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -35,32 +75,36 @@ class UnifiedChatComposerReplySpecTest {
     fun composerMeasuresTouchTargetsGapsFocusStateAndTwoFourFiveLineScrollCaps() {
         var darkTheme by mutableStateOf(true)
         var text by mutableStateOf("")
+        var currentFontScale by mutableStateOf(1f)
         val focusRequester = FocusRequester()
 
         composeRule.setContent {
-            AgentFlowTheme(darkTheme = darkTheme) {
-                Box(modifier = Modifier.width(360.dp)) {
-                    UnifiedChatComposer(
-                        value = text,
-                        placeholder = "메시지를 입력하세요",
-                        canSend = text.isNotBlank(),
-                        isSending = false,
-                        onEdit = { text = it },
-                        onSend = {},
-                        onOpenPlus = {},
-                        modelTargetId = "sess-1",
-                        currentModel = "claude-sonnet",
-                        selectedModel = ChatModelOption(
-                            accountId = "acc-1",
-                            provider = "claude",
-                            model = "claude-sonnet",
-                            label = "Claude Sonnet",
-                        ),
-                        showModelPicker = true,
-                        onLoadModels = { Result.success(emptyList()) },
-                        onSelectModel = {},
-                        focusRequester = focusRequester,
-                    )
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(baseDensity.density, currentFontScale)) {
+                AgentFlowTheme(darkTheme = darkTheme) {
+                    Box(modifier = Modifier.width(360.dp)) {
+                        UnifiedChatComposer(
+                            value = text,
+                            placeholder = "메시지를 입력하세요",
+                            canSend = text.isNotBlank(),
+                            isSending = false,
+                            onEdit = { text = it },
+                            onSend = {},
+                            onOpenPlus = {},
+                            modelTargetId = "sess-1",
+                            currentModel = "claude-sonnet",
+                            selectedModel = ChatModelOption(
+                                accountId = "acc-1",
+                                provider = "claude",
+                                model = "claude-sonnet",
+                                label = "Claude Sonnet",
+                            ),
+                            showModelPicker = true,
+                            onLoadModels = { Result.success(emptyList()) },
+                            onSelectModel = {},
+                            focusRequester = focusRequester,
+                        )
+                    }
                 }
             }
         }
@@ -68,6 +112,7 @@ class UnifiedChatComposerReplySpecTest {
         for (isDark in listOf(true, false)) {
             val theme = if (isDark) "dark" else "light"
             darkTheme = isDark
+            currentFontScale = 1f
 
             text = "다시 로그인한 다음에\n멈춘 작업을 확인해 줘."
             composeRule.waitForIdle()
@@ -120,6 +165,250 @@ class UnifiedChatComposerReplySpecTest {
             assertTrue("5+ lines must cap at <= 96dp (actual=$fiveLineH)", fiveLineH <= 96.5f)
 
             composeRule.onNodeWithTag("composer-plus-button").assertIsDisplayed().performClick()
+        }
+
+        currentFontScale = 1.5f
+        text = "첫 줄\n둘째 줄\n셋째 줄\n넷째 줄"
+        composeRule.waitForIdle()
+        val scaledInput4 = composeRule.onNodeWithTag("composer-input").getUnclippedBoundsInRoot()
+        val scaledHeight = (scaledInput4.bottom - scaledInput4.top).value
+        assertTrue("fontScale=1.5 should allow > 96dp for 4 lines (actual=$scaledHeight)", scaledHeight > 120f)
+    }
+
+    @Test
+    fun composerRealHttpJourneyPersistsReplyReEntryUpdatesMenuAndPreservesDraftOnRejection() {
+        val liveBaseUrl = System.getenv("AFDESK_TEST_SERVER_URL")?.trim()?.takeIf { it.isNotEmpty() }
+        val liveToken = System.getenv("AFDESK_TEST_TOKEN")?.trim().orEmpty()
+        val liveRoomId = System.getenv("AFDESK_TEST_ROOM_ID")?.trim()?.takeIf { it.isNotEmpty() }
+        var mockServer: MockWebServer? = null
+        val persistedMockMessages = mutableListOf<String>()
+
+        val baseUrl = if (liveBaseUrl != null) {
+            liveBaseUrl.trimEnd('/')
+        } else {
+            val server = MockWebServer()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.path.orEmpty()
+                    return when {
+                        path == "/api/snapshot" -> MockResponse()
+                            .setResponseCode(200)
+                            .setBody("""{"serverVersion":"9.9.9-remote","generatedAt":"2026-12-13T00:00:00Z","estop":{"active":false}}""")
+                        request.method == "GET" && path == "/api/bots/rooms/room-mock-1047" -> MockResponse()
+                            .setResponseCode(200)
+                            .setBody("""{"roomId":"room-mock-1047","roomSendScope":"${"a".repeat(64)}"}""")
+                        request.method == "POST" && path == "/api/bots/rooms/room-mock-1047/messages" -> {
+                            val body = request.body.readUtf8()
+                            val extracted = Regex(""""content"\s*:\s*"((?:\\.|[^"])*)"""").find(body)?.groupValues?.get(1)
+                                ?.replace("\\n", "\n").orEmpty()
+                            persistedMockMessages.add(extracted)
+                            MockResponse()
+                                .setResponseCode(200)
+                                .setBody("""{"roomId":"room-mock-1047","message":{"messageId":"rmsg-1","content":"실서버 답장 저장 검증\n둘째 줄 확인"}}""")
+                        }
+                        request.method == "GET" && path.startsWith("/api/bots/rooms/room-mock-1047/messages") -> {
+                            val escaped = persistedMockMessages.lastOrNull().orEmpty().replace("\n", "\\n")
+                            MockResponse()
+                                .setResponseCode(200)
+                                .setBody("""{"roomId":"room-mock-1047","items":[{"messageId":"rmsg-1","roomId":"room-mock-1047","senderRole":"user","content":"$escaped"}],"hasMore":false}""")
+                        }
+                        path == "/api/sessions/nonexistent-session-1047/messages" -> MockResponse()
+                            .setResponseCode(404)
+                            .setBody("""{"error":{"code":"session_not_found","message":"No such session"}}""")
+                        else -> MockResponse().setResponseCode(404).setBody("""{"error":"not_found"}""")
+                    }
+                }
+            }
+            server.start()
+            mockServer = server
+            server.url("/").toString().trimEnd('/')
+        }
+        val targetRoomId = liveRoomId ?: "room-mock-1047"
+
+        try {
+            val registry = ActiveHostRegistry()
+            registry.update(baseUrl, liveToken.ifEmpty { null })
+            val endpoint = requireNotNull(registry.snapshot())
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val retrofit = NetworkModule.provideRetrofit(client, NetworkModule.provideJson())
+            val api = NetworkModule.provideApiService(retrofit)
+
+            val snapResp = runBlocking { api.getSnapshot() }
+            assertTrue("GET /api/snapshot failed: HTTP ${snapResp.code()}", snapResp.isSuccessful)
+            val remoteServerVersion = snapResp.body()?.serverVersion.orEmpty()
+            assertTrue("Expected non-blank serverVersion", remoteServerVersion.isNotBlank())
+            val installedAppBuild = AppReleaseInstalledBuild.current()
+            assertEquals(BuildConfig.VERSION_NAME, installedAppBuild.versionName)
+            assertTrue(
+                "Installed app build (${installedAppBuild.versionName}) must stay isolated from remote server ($remoteServerVersion)",
+                installedAppBuild.versionName != remoteServerVersion,
+            )
+
+            val roomDetailResp = runBlocking { api.getRoom(targetRoomId, endpoint.binding) }
+            assertTrue("GET /api/bots/rooms/$targetRoomId failed: HTTP ${roomDetailResp.code()}", roomDetailResp.isSuccessful)
+            val roomBody = roomDetailResp.body()
+            val roomSendScope = ((roomBody?.get("roomSendScope")
+                ?: (roomBody?.get("room") as? JsonObject)?.get("roomSendScope")) as? JsonPrimitive)
+                ?.contentOrNull
+                .orEmpty()
+            assertTrue("Expected server-issued roomSendScope", roomSendScope.isNotBlank())
+
+            val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+            val prefs = DevicePrefs(context)
+            prefs.setAppUpdateAlerts(true)
+
+            val replyContent = "실서버 답장 저장 검증\n둘째 줄 확인"
+            var draft by mutableStateOf(replyContent)
+            var attachments by mutableStateOf<List<ChatAttachmentDraft>>(emptyList())
+            var showingUpdates by mutableStateOf(false)
+            var sendToMissingSession by mutableStateOf(false)
+            var roomSendStatus: Int? = null
+            var missingSendStatus: Int? = null
+            var updateState by mutableStateOf(
+                AppReleaseUpdateUiState(
+                    installedBuild = installedAppBuild,
+                    phase = AppReleasePhase.Available(
+                        AppReleaseAvailability(
+                            versionName = "0.7.13",
+                            versionCode = installedAppBuild.versionCode + 1L,
+                            channel = AppReleaseChannel.GOOGLE_PLAY,
+                            summary = "스토어 안내 검증",
+                            releaseNotes = persistentListOf("답장 입력창 외곽 포커스 유지"),
+                            checkedAtEpochMs = 1_765_000_000_000L,
+                        ),
+                    ),
+                    alertsEnabled = prefs.state.value.appUpdateAlertsEnabled,
+                ),
+            )
+
+            composeRule.setContent {
+                AgentFlowTheme(darkTheme = true) {
+                    Box(modifier = Modifier.width(360.dp).height(740.dp)) {
+                        if (showingUpdates) {
+                            AppReleaseUpdateScreen(
+                                state = updateState,
+                                onCheckForUpdates = {},
+                                onToggleReleaseNotes = { updateState = AppReleaseUpdateReducer.toggleReleaseNotes(updateState) },
+                                onOpenGuideSheet = { updateState = AppReleaseUpdateReducer.openGuideSheet(updateState) },
+                                onCloseGuideSheet = { updateState = AppReleaseUpdateReducer.closeGuideSheet(updateState) },
+                                onToggleDefer = {
+                                    val (next, deferred) = AppReleaseUpdateReducer.toggleDeferCurrentVersion(updateState)
+                                    updateState = next
+                                    if (deferred) showingUpdates = false
+                                },
+                                onToggleAlerts = {
+                                    val nextAlerts = !updateState.alertsEnabled
+                                    prefs.setAppUpdateAlerts(nextAlerts)
+                                    updateState = AppReleaseUpdateReducer.setAlertsEnabled(updateState, nextAlerts)
+                                },
+                                onBack = { showingUpdates = false },
+                            )
+                        } else {
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                if (updateState.shouldShowHomeNotice) {
+                                    AppUpdateHomeNoticeBanner(
+                                        versionName = updateState.availableRelease!!.versionName,
+                                        onOpenUpdates = { showingUpdates = true },
+                                        modifier = Modifier.padding(AgentFlowSpacing.s4u),
+                                    )
+                                }
+                                UnifiedChatComposer(
+                                    value = draft,
+                                    placeholder = "답장을 입력하세요",
+                                    canSend = draft.isNotBlank(),
+                                    isSending = false,
+                                    onEdit = { draft = it },
+                                    onSend = {
+                                        if (!sendToMissingSession) {
+                                            val resp = runBlocking {
+                                                api.sendRoomMessage(
+                                                    roomId = targetRoomId,
+                                                    request = SendRoomMessageRequestDto(
+                                                        clientMessageId = "msg-1047-e2e",
+                                                        roomSendScope = roomSendScope,
+                                                        content = draft,
+                                                    ),
+                                                    binding = endpoint.binding,
+                                                )
+                                            }
+                                            roomSendStatus = resp.code()
+                                            if (resp.isSuccessful) {
+                                                draft = ""
+                                            }
+                                        } else {
+                                            val resp = runBlocking {
+                                                api.sendSessionMessage(
+                                                    sessionId = "nonexistent-session-1047",
+                                                    request = SendMessageRequestDto(
+                                                        input = SendMessageInputDto(text = draft),
+                                                    ),
+                                                )
+                                            }
+                                            missingSendStatus = resp.code()
+                                            if (resp.isSuccessful) {
+                                                draft = ""
+                                            }
+                                        }
+                                    },
+                                    onOpenPlus = {},
+                                    attachments = attachments,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            composeRule.onNodeWithContentDescription("보내기").assertIsDisplayed().performClick()
+            composeRule.waitForIdle()
+            assertEquals(200, roomSendStatus)
+            assertEquals("", draft)
+
+            composeRule.onNodeWithTag("app-update-home-notice").assertIsDisplayed().performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText("현재 ${BuildConfig.VERSION_NAME}").assertIsDisplayed()
+            composeRule.onNodeWithTag("app-update-alert-toggle").performClick()
+            composeRule.waitForIdle()
+            assertFalse(DevicePrefs(context).state.value.appUpdateAlertsEnabled)
+            composeRule.onNodeWithTag("app-update-alert-toggle").performClick()
+            composeRule.waitForIdle()
+            assertTrue(DevicePrefs(context).state.value.appUpdateAlertsEnabled)
+            composeRule.onNodeWithTag("app-update-later-button").performClick()
+            composeRule.waitForIdle()
+            composeRule.onAllNodesWithTag("app-update-home-notice").assertCountEquals(0)
+
+            val reReadResp = runBlocking { api.getRoomMessagesPage(roomId = targetRoomId) }
+            assertTrue("GET /api/bots/rooms/$targetRoomId/messages failed: HTTP ${reReadResp.code()}", reReadResp.isSuccessful)
+            val reReadItems = reReadResp.body()?.items.orEmpty() + reReadResp.body()?.messages.orEmpty()
+            assertTrue(
+                "Expected persisted reply '$replyContent' on re-entry (found=${reReadItems.map { it.content }})",
+                reReadItems.any { it.content == replyContent },
+            )
+
+            sendToMissingSession = true
+            draft = "실패 시 유지할 초안\n둘째 줄"
+            attachments = listOf(
+                ChatAttachmentDraft(
+                    id = "att-http-1",
+                    name = "note.txt",
+                    mimeType = "text/plain",
+                    dataBase64 = "aGk=",
+                    sizeBytes = 2L,
+                ),
+            )
+            composeRule.waitForIdle()
+            composeRule.onNodeWithContentDescription("보내기").assertIsDisplayed().performClick()
+            composeRule.waitForIdle()
+
+            assertNotNull(missingSendStatus)
+            assertTrue("Expected 4xx on missing session (actual=$missingSendStatus)", missingSendStatus!! in 400..499)
+            assertEquals("실패 시 유지할 초안\n둘째 줄", draft)
+            composeRule.onNodeWithText("note.txt").assertIsDisplayed()
+
+            val mode = if (liveBaseUrl != null) "live_af_desk_server" else "mock_wire"
+            println("REAL_SERVER_HTTP_JOURNEY mode=$mode baseUrl=$baseUrl roomId=$targetRoomId serverVersion=$remoteServerVersion appVersion=${installedAppBuild.versionName} roomSendStatus=$roomSendStatus reReadCount=${reReadItems.size} missingSessionStatus=$missingSendStatus draftPreserved=true")
+        } finally {
+            mockServer?.shutdown()
         }
     }
 }

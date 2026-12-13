@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -281,6 +282,8 @@ fun AppReleaseUpdateScreen(
         modifier = modifier
             .fillMaxSize()
             .background(tokens.bg)
+            .statusBarsPadding()
+            .navigationBarsPadding()
             .testTag("app-update-screen"),
     ) {
         AppReleaseHeader(onBack = onBack)
@@ -908,18 +911,12 @@ fun GooglePlayUpdateGuideSheetContent(
     val closeFocused by closeInteraction.collectIsFocusedAsState()
     val confirmInteraction = remember { MutableInteractionSource() }
     val confirmFocused by confirmInteraction.collectIsFocusedAsState()
-    val sheetShape = RoundedCornerShape(
-        topStart = AgentFlowRadius.sheetTop,
-        topEnd = AgentFlowRadius.sheetTop,
-    )
     val confirmShape = RoundedCornerShape(15.dp)
 
     Column(
         modifier = modifier
             .fillMaxWidth()
             .testTag("app-update-install-sheet")
-            .clip(sheetShape)
-            .background(tokens.s1, sheetShape)
             .navigationBarsPadding()
             .padding(
                 start = AgentFlowSpacing.s5u,

@@ -133,28 +133,34 @@ object AppReleaseUpdateReducer {
         requestId: Long,
         outcome: AppReleaseCheckOutcome,
     ): AppReleaseUpdateUiState {
-        if (requestId != state.activeRequestId) {
+        if (state.phase !is AppReleasePhase.Checking || requestId != state.activeRequestId) {
             return state
         }
         return when (outcome) {
             is AppReleaseCheckOutcome.Available -> {
                 val release = outcome.release
-                if (release.versionName.isBlank() || release.versionName == state.installedBuild.versionName) {
+                val candidateVersion = release.versionName.trim()
+                val installedVersion = state.installedBuild.versionName.trim()
+                val nonNewerVersionCode = release.versionCode != null && release.versionCode <= state.installedBuild.versionCode
+                if (candidateVersion.isEmpty() || candidateVersion == installedVersion || nonNewerVersionCode) {
                     state.copy(
-                        phase = AppReleasePhase.Error("스토어 버전 정보가 설치 빌드와 일치하지 않아 확인할 수 없어요."),
+                        phase = AppReleasePhase.Error("스토어 버전 정보가 설치 빌드보다 새 버전이 아니어서 확인할 수 없어요."),
                         isGuideSheetOpen = false,
                     )
                 } else {
-                    val keepDeferral = state.deferredVersion == release.versionName
+                    val normalizedRelease = release.copy(
+                        versionName = candidateVersion,
+                        summary = release.summary.trim(),
+                        releaseNotes = release.releaseNotes.map { it.trim() }.filter { it.isNotEmpty() }.toImmutableList(),
+                    )
+                    val keepDeferral = state.deferredVersion == candidateVersion
                     state.copy(
-                        phase = AppReleasePhase.Available(
-                            release.copy(releaseNotes = release.releaseNotes.filter { it.isNotBlank() }.toImmutableList()),
-                        ),
+                        phase = AppReleasePhase.Available(normalizedRelease),
                         deferredVersion = if (keepDeferral) state.deferredVersion else null,
                         lastSuccess = AppReleaseLastSuccess(
                             status = AppReleaseLastKnownStatus.AVAILABLE,
-                            checkedAtEpochMs = release.checkedAtEpochMs,
-                            availableVersionName = release.versionName,
+                            checkedAtEpochMs = normalizedRelease.checkedAtEpochMs,
+                            availableVersionName = candidateVersion,
                         ),
                     )
                 }
@@ -214,6 +220,12 @@ interface AppReleaseUpdateSource {
     suspend fun checkForAppUpdate(installed: AppReleaseInstalledBuild): AppReleaseCheckOutcome
 }
 
+sealed interface AppInstallerVerification {
+    data object VerifiedGooglePlay : AppInstallerVerification
+    data object NotFromGooglePlay : AppInstallerVerification
+    data object UnsupportedSdk : AppInstallerVerification
+}
+
 @Singleton
 class GooglePlayAppReleaseUpdateSource @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -221,28 +233,38 @@ class GooglePlayAppReleaseUpdateSource @Inject constructor(
 
     override fun installedBuild(): AppReleaseInstalledBuild = AppReleaseInstalledBuild.current()
 
-    override suspend fun checkForAppUpdate(installed: AppReleaseInstalledBuild): AppReleaseCheckOutcome {
-        val installerPackage = readInstallerPackageName(context, installed.packageName)
-        if (installerPackage != GOOGLE_PLAY_PACKAGE) {
-            return AppReleaseCheckOutcome.Unavailable(
+    override suspend fun checkForAppUpdate(installed: AppReleaseInstalledBuild): AppReleaseCheckOutcome =
+        when (verifyInstaller(context, installed.packageName, Build.VERSION.SDK_INT)) {
+            AppInstallerVerification.UnsupportedSdk -> AppReleaseCheckOutcome.Unavailable(
+                detail = "Android 11 미만 기기에서는 설치 출처 확인이 제한되어 Google Play 업데이트를 자동 판정할 수 없어요.",
+            )
+            AppInstallerVerification.NotFromGooglePlay -> AppReleaseCheckOutcome.Unavailable(
                 detail = "Google Play에서 설치된 빌드가 아니라 스토어 업데이트를 확인할 수 없어요.",
             )
+            AppInstallerVerification.VerifiedGooglePlay -> AppReleaseCheckOutcome.Unavailable(
+                detail = "Google Play 스토어 버전 조회가 아직 연결되지 않았어요.",
+            )
         }
-        return AppReleaseCheckOutcome.Unavailable(
-            detail = "Google Play 스토어 버전 조회가 아직 연결되지 않았어요.",
-        )
-    }
 
     companion object {
         const val GOOGLE_PLAY_PACKAGE = "com.android.vending"
 
-        internal fun readInstallerPackageName(context: Context, packageName: String): String? =
-            runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    context.packageManager.getInstallSourceInfo(packageName).installingPackageName
-                } else {
-                    null
-                }
+        internal fun verifyInstaller(
+            context: Context,
+            packageName: String,
+            sdkInt: Int,
+        ): AppInstallerVerification {
+            if (sdkInt < Build.VERSION_CODES.R) {
+                return AppInstallerVerification.UnsupportedSdk
+            }
+            val installer = runCatching {
+                context.packageManager.getInstallSourceInfo(packageName).installingPackageName
             }.getOrNull()
+            return if (installer == GOOGLE_PLAY_PACKAGE) {
+                AppInstallerVerification.VerifiedGooglePlay
+            } else {
+                AppInstallerVerification.NotFromGooglePlay
+            }
+        }
     }
 }

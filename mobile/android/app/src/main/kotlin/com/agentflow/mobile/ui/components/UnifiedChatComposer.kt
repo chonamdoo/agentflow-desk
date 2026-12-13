@@ -49,6 +49,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -281,6 +282,10 @@ internal fun UnifiedChatComposer(
                     PlusActionButton(onClick = onOpenPlus)
                 }
 
+                val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+                val minInputHeight = if (fontScale == 1f) AgentFlowSpacing.s6u else (24f * fontScale).dp
+                val maxInputHeight = (96f * fontScale).dp
+
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -312,7 +317,7 @@ internal fun UnifiedChatComposer(
                         },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = AgentFlowSpacing.s6u, max = 96.dp)
+                            .heightIn(min = minInputHeight, max = maxInputHeight)
                             .testTag("composer-input")
                             .onFocusChanged { isInputFocused = it.isFocused }
                             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
