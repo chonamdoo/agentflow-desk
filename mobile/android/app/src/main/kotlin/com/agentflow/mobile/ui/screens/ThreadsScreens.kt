@@ -501,9 +501,16 @@ fun BotThreadScreen(
         }
     }
     val inlineValues = inlineForm?.let { rememberGenUiFormValues(it.id, it.payload.fields) }
-    var sheetFormId by remember { mutableStateOf<String?>(null) }
-    val sentValues = remember { mutableStateMapOf<String, Map<String, String>>() }
-    val submit = remember(onSubmitForm) {
+    var sheetFormId by remember(bot?.botId) { mutableStateOf<String?>(null) }
+    val sentValues = remember(bot?.botId) { mutableStateMapOf<String, Map<String, String>>() }
+    LaunchedEffect(sentValues, formStates) {
+        formStates.forEach { (blockId, state) ->
+            if (state is FormSubmitState.AlreadySubmitted || state is FormSubmitState.Failed) {
+                sentValues.remove(blockId)
+            }
+        }
+    }
+    val submit = remember(sentValues, onSubmitForm) {
         { block: GenUiGateResult.Allowed, values: Map<String, String> ->
             sentValues[block.id] = values.toMap()
             onSubmitForm(block, values.toMap())
@@ -895,11 +902,18 @@ private fun BotThreadMessageList(
                 ?: approvals.firstOrNull { it.actionId == "genui:${block.blockId}" }?.approvalId
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 BandedFrame(botName = bot.displayName) {
-                    Text("보낸 값", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                    sentValues[block.id]?.let { values ->
-                        block.payload.fields.forEach { field ->
-                            val value = (values[field.id] ?: field.value).trim()
-                            if (value.isNotEmpty()) KeyValueRow(field.label, value)
+                    val frameTitle = when (submitState) {
+                        is FormSubmitState.Accepted -> "보낸 값"
+                        is FormSubmitState.AlreadySubmitted -> "이미 제출된 양식"
+                        else -> "제출된 양식"
+                    }
+                    Text(frameTitle, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                    if (submitState is FormSubmitState.Accepted) {
+                        sentValues[block.id]?.let { values ->
+                            block.payload.fields.forEach { field ->
+                                val value = (values[field.id] ?: field.value).trim()
+                                if (value.isNotEmpty()) KeyValueRow(field.label, value)
+                            }
                         }
                     }
                     when (submitState) {

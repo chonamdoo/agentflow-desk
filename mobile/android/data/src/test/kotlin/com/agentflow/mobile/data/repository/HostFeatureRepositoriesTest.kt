@@ -383,6 +383,8 @@ class HostFeatureRepositoriesTest {
         assertTrue(denied!!.message!!.contains("읽기 전용"))
         code = "invalid_values"; status = 400
         assertTrue(repo.submit("b", "g", emptyMap()).isFailure)
+        code = "estop_active"; status = 423
+        assertTrue(repo.submit("b", "g", emptyMap()).exceptionOrNull()!!.message!!.contains("전체 봇 멈춤"))
         code = "unauthorized"; status = 401
         assertTrue(repo.submit("b", "g", emptyMap()).exceptionOrNull() is com.agentflow.mobile.domain.repository.UnauthorizedSessionException)
     }

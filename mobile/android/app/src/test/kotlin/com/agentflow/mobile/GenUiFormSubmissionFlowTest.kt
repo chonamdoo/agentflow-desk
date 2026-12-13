@@ -3,6 +3,9 @@ package com.agentflow.mobile
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
@@ -66,6 +69,7 @@ import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.coroutines.CompletableDeferred
@@ -117,10 +121,10 @@ class GenUiFormSubmissionFlowTest {
         Dispatchers.resetMain()
     }
 
-    private fun sampleBot() = BotSummary(
-        botId = "bot-c13a",
+    private fun sampleBot(botId: String = "bot-c13a", displayName: String = "Ops Bot") = BotSummary(
+        botId = botId,
         slug = "ops",
-        displayName = "Ops Bot",
+        displayName = displayName,
         role = "worker",
         cardState = CardState.IDLE,
         characterState = BotCharacterState.IDLE,
@@ -130,7 +134,11 @@ class GenUiFormSubmissionFlowTest {
         stateRaw = "active",
     )
 
-    private fun formBlock(blockId: String, status: String = GenUiStatus.OPEN) = GenUiGateResult.Allowed(
+    private fun formBlock(
+        blockId: String,
+        status: String = GenUiStatus.OPEN,
+        initialValue: String = "staging",
+    ) = GenUiGateResult.Allowed(
         id = "genui:$blockId",
         botDisplayName = "Ops Bot",
         kind = GenUiAllowedKind.FORM,
@@ -140,7 +148,7 @@ class GenUiFormSubmissionFlowTest {
                 GenUiFormField(
                     id = "target",
                     label = "대상",
-                    value = "staging",
+                    value = initialValue,
                     required = true,
                 ),
             ),
@@ -279,6 +287,46 @@ class GenUiFormSubmissionFlowTest {
     }
 
     @Test
+    fun botSwitchIsolatesFormStatesAndIgnoresLateCompletionFromPreviousBot() = runTest(mainDispatcher) {
+        val botAGate = CompletableDeferred<Result<GenUiSubmission>>()
+        val genUi = object : GenUiRepository {
+            override suspend fun submit(botId: String, blockId: String, values: Map<String, String>): Result<GenUiSubmission> =
+                when (botId) {
+                    "bot-a" -> botAGate.await()
+                    "bot-b" -> Result.success(GenUiSubmission(blockId, "apr-b", "apr:apr-b", "write_external"))
+                    else -> Result.failure(IllegalStateException("unexpected bot $botId"))
+                }
+        }
+        val vm = makeBotLiveViewModel(genUi)
+        val botA = sampleBot(botId = "bot-a", displayName = "Bot A")
+        val botB = sampleBot(botId = "bot-b", displayName = "Bot B")
+        val sharedBlock = formBlock("blk-shared")
+
+        vm.attach(botA)
+        runCurrent()
+        vm.submitForm(botA.botId, sharedBlock, mapOf("target" to "staging"))
+        runCurrent()
+        assertEquals(FormSubmitState.Submitting, vm.formStates.value[sharedBlock.id])
+
+        vm.attach(botB)
+        runCurrent()
+        assertTrue(vm.formStates.value.isEmpty())
+
+        botAGate.complete(Result.success(GenUiSubmission(sharedBlock.blockId, "apr-a", "apr:apr-a", "write_external")))
+        runCurrent()
+        assertTrue(vm.formStates.value.isEmpty())
+
+        vm.submitForm(botB.botId, sharedBlock, mapOf("target" to "prod"))
+        runCurrent()
+        assertEquals(FormSubmitState.Accepted("apr-b"), vm.formStates.value[sharedBlock.id])
+
+        vm.attach(botA)
+        runCurrent()
+        assertEquals(FormSubmitState.Accepted("apr-a"), vm.formStates.value[sharedBlock.id])
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w360dp-h1800dp-xhdpi")
     fun botThreadScreenDistinguishesInitial201Duplicate409AndRestartSubmittedStates() {
         val acceptedBlock = formBlock("blk-201")
         val duplicateBlock = formBlock("blk-409")
@@ -297,7 +345,7 @@ class GenUiFormSubmissionFlowTest {
 
         composeRule.setContent {
             AgentFlowTheme(darkTheme = true) {
-                Box(modifier = Modifier.width(360.dp).height(844.dp)) {
+                Box(modifier = Modifier.width(360.dp).height(1600.dp)) {
                     BotThreadScreen(
                         bot = sampleBot(),
                         live = live,
@@ -323,12 +371,68 @@ class GenUiFormSubmissionFlowTest {
         }
         composeRule.waitForIdle()
 
+        composeRule.onNodeWithText("보낸 값").assertIsDisplayed()
+        composeRule.onNodeWithText("이미 제출된 양식").assertIsDisplayed()
+        composeRule.onNodeWithText("제출된 양식").assertIsDisplayed()
         composeRule.onNodeWithText("최초 제출 접수됨 · 승인 대기").assertIsDisplayed()
         composeRule.onNodeWithText("이미 제출됨 · 중복 차단").assertIsDisplayed()
+        composeRule.onNodeWithText("제출 기록됨 · 재전송 불가").assertIsDisplayed()
         composeRule.onAllNodesWithText("보내기").assertCountEquals(0)
         composeRule.onAllNodesWithText("제출").assertCountEquals(0)
+        composeRule.onAllNodesWithText("승인 카드 열기").assertCountEquals(3)
         composeRule.onAllNodesWithText("승인 카드 열기")[0].assertIsEnabled().performClick()
-        assertEquals(listOf("apr-201"), openedApprovals)
+        composeRule.onAllNodesWithText("승인 카드 열기")[1].assertIsEnabled().performClick()
+        composeRule.onAllNodesWithText("승인 카드 열기")[2].assertIsEnabled().performClick()
+        assertEquals(listOf("apr-201", "apr-409", "apr-restart"), openedApprovals)
+    }
+
+    @Test
+    fun botThreadScreenHidesRejectedLocalInputOn409AlreadySubmitted() {
+        val dupBlock = formBlock("blk-409-local", initialValue = "prod-rejected-local")
+        val live = BotLiveUiState(
+            bot = sampleBot(),
+            streamState = AgUiStreamState(connectionStatus = AgUiConnectionStatus.LIVE),
+            genUiBlocks = persistentListOf(dupBlock),
+        )
+        val approvals = persistentListOf(pendingApproval("apr-409-local", "blk-409-local"))
+        var currentFormStates by mutableStateOf<ImmutableMap<String, FormSubmitState>>(persistentMapOf())
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(modifier = Modifier.width(360.dp).height(900.dp)) {
+                    BotThreadScreen(
+                        bot = sampleBot(),
+                        live = live,
+                        composerStateFlow = MutableStateFlow(BotChatComposerState()),
+                        approvals = approvals,
+                        inbox = InboxUiState(),
+                        nowMs = 1_765_500_000_000L,
+                        dispatchInbox = {},
+                        formStates = currentFormStates,
+                        onSubmitForm = { block, _ ->
+                            currentFormStates = persistentMapOf(
+                                block.id to FormSubmitState.AlreadySubmitted("이미 보낸 폼입니다 (block_already_submitted)"),
+                            )
+                        },
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        canToggleMcp = true,
+                        onOpenApproval = {},
+                        onBack = {},
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("제출").assertIsEnabled().performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("이미 제출된 양식").assertIsDisplayed()
+        composeRule.onNodeWithText("이미 제출됨 · 중복 차단").assertIsDisplayed()
+        composeRule.onAllNodesWithText("prod-rejected-local").assertCountEquals(0)
+        composeRule.onAllNodesWithText("보낸 값").assertCountEquals(0)
     }
 
     @Test
@@ -383,6 +487,7 @@ class GenUiFormSubmissionFlowTest {
                                   "runId": "run-live-1",
                                   "actionId": "genui:$liveBlockId",
                                   "actionClass": "write_external",
+                                  "status": "pending",
                                   "payloadSha256": "${"b".repeat(64)}",
                                   "policyEpoch": 1,
                                   "createdAt": 1765500000000,

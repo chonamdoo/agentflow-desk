@@ -96,7 +96,7 @@ class GenUiRepositoryImpl @Inject constructor(
         "run_bot_mismatch" -> "실행 대상 봇과 일치하지 않아 보낼 수 없습니다 ($code)"
         "invalid_values", "invalid_genui_submit" -> "입력값을 확인하세요${serverMessage?.let { " — $it" }.orEmpty()} ($code)"
         "invalid_datetime" -> mapInvalidDateTimeError(code, serverMessage) ?: "날짜 또는 시각이 올바르지 않습니다 ($code)"
-        "E_ESTOP" -> "전체 봇 멈춤 중이라 보낼 수 없습니다 ($code)"
+        "E_ESTOP", "estop_active" -> "전체 봇 멈춤 중이라 보낼 수 없습니다 ($code)"
         else -> when {
             httpCode == 403 -> "거부 — 읽기 전용 세션은 폼을 보낼 수 없습니다 (HTTP 403)"
             code != null -> "보내지 못했습니다 (HTTP $httpCode · $code)"
