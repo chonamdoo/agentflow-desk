@@ -331,6 +331,24 @@ impl TurnToolApprovalContext {
             action_hash,
         );
         let now_rfc = Utc::now().to_rfc3339();
+        let sid_stop = self.session_id.clone();
+        let estop_blocked = run_db(&self.db, move |d| {
+            let af_bound = d
+                .get_session(&sid_stop)
+                .map(|s| s.is_af_bound())
+                .unwrap_or(false);
+            if af_bound {
+                return Ok(false);
+            }
+            Ok(crate::policy_shadow::read_estop_fail_closed(d))
+        })
+        .await
+        .unwrap_or(true);
+        if estop_blocked {
+            self.expire_and_notify(&created.approval_id, "estop_active")
+                .await;
+            return ToolApprovalVerdict::Cancelled;
+        }
         match run_db(&self.db, move |d| {
             d.consume_approved_session_tool_action(&ConsumeSessionToolApprovalInput {
                 approval_id: &aid_k,
@@ -1016,6 +1034,27 @@ async fn handle_decision(
     }
     if let Err((code, msg)) = check_actor_can_decide(ctx.actor, decision, existing.risk_level) {
         return ctx.err(StatusCode::FORBIDDEN, code, &msg);
+    }
+
+    if decision == TOOL_APPROVAL_DECISION_APPROVE {
+        let host_mode = ctx.host_state.current_mode();
+        let sid_stop = existing.session_id.clone();
+        let stop_check = run_db(ctx.db, move |d| {
+            let af_bound = d
+                .get_session(&sid_stop)
+                .map(|s| s.is_af_bound())
+                .unwrap_or(false);
+            if af_bound && host_mode == crate::config::HostMode::Normal {
+                return Ok(Ok(()));
+            }
+            Ok(crate::policy_shadow::enforce_stop_policy(
+                d, host_mode, false, false,
+            ))
+        })
+        .await;
+        if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
+            return stop_err.http_response(ctx.csp_host, ctx.skip_csp);
+        }
     }
 
     let (aid_u, sid_u, hash_u, dec_u, actor_u, now_rfc) = (

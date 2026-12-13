@@ -469,6 +469,11 @@ impl ServerState {
                     opened.recover_pm_swarm_slices_on_restart()?;
                     let _ = opened.reconcile_orphaned_bot_messages_on_boot()?;
                     let _ = opened.reconcile_orphaned_rooms_on_boot()?;
+                    let _ = opened.expire_pending_session_tool_approvals(
+                        false,
+                        "server_restarted",
+                        &chrono::Utc::now().to_rfc3339(),
+                    )?;
                     let _ = opened.revoke_all_session_work_items_tokens()?;
                     crate::policy_shadow::log_provider_policy_seed(
                         "boot",
@@ -690,6 +695,11 @@ impl ServerState {
         if config.legacy_upstream.is_none()
             && let Some(notify_db) = &db
         {
+            crate::orchestration::fleet_runtime::sync_global_hold_with_estop(
+                notify_db,
+                &batch3_state.orchestration().fleet,
+            )
+            .await;
             model_discovery.set_on_updated(Some(build_providers_updated_notifier(
                 Arc::clone(notify_db),
                 Arc::clone(&batch4_state),

@@ -532,6 +532,59 @@ impl DeskDb {
         Ok(expired)
     }
 
+    pub fn expire_pending_session_tool_approvals(
+        &self,
+        non_af_only: bool,
+        reason: &str,
+        now_rfc3339: &str,
+    ) -> Result<Vec<SessionToolApprovalRecord>, DbError> {
+        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        self.touch_access_time();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut candidates = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT approval_id, session_id FROM session_tool_approvals WHERE status = ?1",
+            )?;
+            let rows = stmt.query_map([TOOL_APPROVAL_STATUS_PENDING], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for item in rows {
+                candidates.push(item?);
+            }
+        }
+        let mut expired = Vec::new();
+        for (aid, sid) in candidates {
+            if non_af_only
+                && let Ok(sess) = crate::read::get_session_on_conn(&tx, &sid)
+                && sess.is_af_bound()
+            {
+                continue;
+            }
+            let changed = tx.execute(
+                "UPDATE session_tool_approvals \
+                 SET status = ?1, decision = ?2, decision_reason = ?3, \
+                     decided_by = 'system:stop', decided_at = ?4 \
+                 WHERE approval_id = ?5 AND status = ?6",
+                params![
+                    TOOL_APPROVAL_STATUS_EXPIRED,
+                    TOOL_APPROVAL_DECISION_DENY,
+                    reason.trim(),
+                    now_rfc3339,
+                    aid,
+                    TOOL_APPROVAL_STATUS_PENDING,
+                ],
+            )?;
+            if changed == 1
+                && let Some(rec) = select_by_id(&tx, &aid)?
+            {
+                expired.push(rec);
+            }
+        }
+        tx.commit()?;
+        Ok(expired)
+    }
+
     pub fn consume_approved_session_tool_action(
         &self,
         input: &ConsumeSessionToolApprovalInput<'_>,

@@ -1226,3 +1226,753 @@ async fn event_dispatch_skips_global_pause_and_settings_disabled_automations_e2e
 
     fx.shutdown().await;
 }
+
+mod c19_estop_hold_resume {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use af_desk_db::write::now_millis;
+    use af_desk_db::write_bots::ConsumeBotApprovalInput;
+    use af_desk_db::{
+        CreateSessionToolApprovalInput, DeskDb, TOOL_APPROVAL_STATUS_EXPIRED,
+        ToolApprovalRiskLevel, compute_tool_action_hash,
+    };
+    use af_desk_server::config::{Config, HostMode};
+    use af_desk_server::schedule::{RoutineSchedulerState, collect_due_routine_slots};
+    use af_desk_server::server::{ServerState, ShutdownSignals, serve_with_signals};
+    use http::StatusCode;
+    use http_body_util::{BodyExt, Full};
+    use hyper::Request;
+    use hyper_util::rt::TokioIo;
+    use serde_json::{Value, json};
+    use tokio::net::TcpStream;
+
+    const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "af-c19-estop-hold-{label}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn migrations_dir() -> PathBuf {
+        af_desk_db::test_support::migrations_dir()
+    }
+
+    async fn send(
+        port: u16,
+        method: &str,
+        path: &str,
+        bearer: Option<&str>,
+        body: Option<&Value>,
+    ) -> (StatusCode, Value) {
+        let stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{port}"));
+        if let Some(tok) = bearer {
+            builder = builder.header("authorization", format!("Bearer {tok}"));
+        }
+        let payload = match body {
+            Some(v) => {
+                builder = builder.header("content-type", "application/json");
+                serde_json::to_vec(v).expect("serialize body")
+            }
+            None => Vec::new(),
+        };
+        let req = builder
+            .body(Full::new(bytes::Bytes::from(payload)))
+            .expect("build request");
+        let resp = sender.send_request(req).await.expect("send request");
+        let status = resp.status();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect body")
+            .to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    struct RunningServer {
+        port: u16,
+        state: Arc<ServerState>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl RunningServer {
+        async fn start_in(root: &PathBuf, label: &str, host_mode: HostMode) -> Self {
+            let data_dir = root.join("data");
+            let lock_dir = root.join("lock");
+            fs::create_dir_all(&data_dir).expect("mkdir data");
+            fs::create_dir_all(&lock_dir).expect("mkdir lock");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let cfg = Config {
+                host: "127.0.0.1".to_string(),
+                port,
+                token: TEST_TOKEN.to_string(),
+                version: "0.0.0-c19-estop-hold".to_string(),
+                host_mode,
+                attach_port: None,
+                headless_host: true,
+                instance_id: format!("inst-c19-{label}"),
+                legacy_upstream: None,
+                shadow_log: None,
+                allowed_origins: Vec::new(),
+                resume_cmd: None,
+                lock_home: lock_dir,
+                data_dir: Some(data_dir),
+                migrations_dir: Some(migrations_dir()),
+                web_dir: None,
+            };
+            let state = Arc::new(
+                ServerState::from_config(cfg, port, None)
+                    .await
+                    .expect("server state"),
+            );
+            let signals = ShutdownSignals::register().expect("signals");
+            let serve_state = Arc::clone(&state);
+            let task = tokio::spawn(async move {
+                let _ = serve_with_signals(listener, serve_state, signals).await;
+            });
+            Self { port, state, task }
+        }
+
+        fn db(&self) -> Arc<DeskDb> {
+            Arc::clone(self.state.db.as_ref().expect("db"))
+        }
+
+        async fn owner(
+            &self,
+            method: &str,
+            path: &str,
+            body: Option<&Value>,
+        ) -> (StatusCode, Value) {
+            send(self.port, method, path, Some(TEST_TOKEN), body).await
+        }
+
+        async fn stop(self) {
+            let _ = self.state.shutdown_tx.send(true);
+            let _ = self.task.await;
+            if let Some(db) = &self.state.db {
+                let _ = db.close();
+            }
+            if let Ok(mut guard) = self.state.lock.lock() {
+                *guard = None;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn c19_bot_pause_isolates_sibling_blocks_queued_promotion_and_persists_reboot() {
+        let root = temp_dir("bot-pause-isolation");
+        let srv = RunningServer::start_in(&root, "bot-pause-1", HostMode::Normal).await;
+        let db = srv.db();
+
+        let bot_a = db
+            .create_bot(&json!({
+                "botId": "bot-c19-a",
+                "slug": "bot-c19-a",
+                "displayName": "Bot A"
+            }))
+            .expect("create bot a")["botId"]
+            .as_str()
+            .expect("bot a id")
+            .to_string();
+        let bot_b = db
+            .create_bot(&json!({
+                "botId": "bot-c19-b",
+                "slug": "bot-c19-b",
+                "displayName": "Bot B"
+            }))
+            .expect("create bot b")["botId"]
+            .as_str()
+            .expect("bot b id")
+            .to_string();
+
+        let rid_a = format!("{bot_a}:rt-a");
+        db.create_bot_routine(
+            &bot_a,
+            &json!({
+                "routineId": "rt-a",
+                "title": "Routine A",
+                "cron": "* * * * *",
+                "paused": false
+            }),
+        )
+        .expect("create routine a");
+        db.create_bot_routine(
+            &bot_b,
+            &json!({
+                "routineId": "rt-b",
+                "title": "Routine B",
+                "cron": "* * * * *",
+                "paused": false
+            }),
+        )
+        .expect("create routine b");
+
+        let r1 = db
+            .create_bot_run(
+                &bot_a,
+                &json!({ "domain": "custom", "routineId": rid_a, "overlapPolicy": "queue" }),
+            )
+            .expect("run 1");
+        let r1_id = r1["runId"].as_str().expect("r1 id").to_string();
+        let r2 = db
+            .create_bot_run(
+                &bot_a,
+                &json!({ "domain": "custom", "routineId": rid_a, "overlapPolicy": "queue" }),
+            )
+            .expect("run 2 queued");
+        assert_eq!(r2["state"], "QUEUED");
+        let r2_id = r2["runId"].as_str().expect("r2 id").to_string();
+
+        let (st, patched) = srv
+            .owner(
+                "PATCH",
+                &format!("/api/bots/{bot_a}"),
+                Some(&json!({ "state": "paused" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{patched}");
+        assert_eq!(patched["bot"]["state"], "paused");
+
+        db.finish_bot_run(&r1_id, "DONE", None).expect("finish r1");
+
+        assert!(
+            !db.try_promote_queued_bot_run(&bot_a, &rid_a, &r2_id)
+                .expect("try promote"),
+            "paused bot must not promote queued routine run"
+        );
+        assert!(
+            db.promote_ready_queued_routine_runs()
+                .expect("promote ready")
+                .is_empty(),
+            "batch promoter must skip paused bot"
+        );
+
+        let t0 = now_millis();
+        let mut sched = RoutineSchedulerState::new(t0 - 120_000);
+        let due = collect_due_routine_slots(&db, &mut sched, t0).expect("collect due");
+        assert!(
+            !due.iter().any(|slot| slot.bot_id == bot_a),
+            "paused bot A must not produce due routine slots: {due:?}"
+        );
+        assert!(
+            due.iter().any(|slot| slot.bot_id == bot_b),
+            "active sibling bot B must remain schedulable: {due:?}"
+        );
+
+        let (st_a, err_a) = srv
+            .owner(
+                "POST",
+                &format!("/api/bots/{bot_a}/runs"),
+                Some(&json!({ "domain": "custom", "prompt": "blocked" })),
+            )
+            .await;
+        assert_eq!(st_a, StatusCode::CONFLICT, "{err_a}");
+        assert_eq!(err_a["error"]["code"], "scope_paused");
+
+        let (st_b, ok_b) = srv
+            .owner(
+                "POST",
+                &format!("/api/bots/{bot_b}/runs"),
+                Some(&json!({ "domain": "custom", "prompt": "allowed" })),
+            )
+            .await;
+        assert_eq!(st_b, StatusCode::CREATED, "{ok_b}");
+
+        drop(db);
+        srv.stop().await;
+
+        let srv2 = RunningServer::start_in(&root, "bot-pause-2", HostMode::Normal).await;
+        let db2 = srv2.db();
+        assert_eq!(
+            db2.get_bot(&bot_a).expect("bot a after reboot")["state"],
+            "paused"
+        );
+        let mut sched2 = RoutineSchedulerState::new(now_millis() - 120_000);
+        let due2 =
+            collect_due_routine_slots(&db2, &mut sched2, now_millis()).expect("due after boot");
+        assert!(!due2.iter().any(|slot| slot.bot_id == bot_a));
+        assert!(
+            !db2.try_promote_queued_bot_run(&bot_a, &rid_a, &r2_id)
+                .expect("try promote after reboot")
+        );
+
+        let (st_resume, resumed) = srv2
+            .owner(
+                "PATCH",
+                &format!("/api/bots/{bot_a}"),
+                Some(&json!({ "state": "active" })),
+            )
+            .await;
+        assert_eq!(st_resume, StatusCode::OK, "{resumed}");
+        assert_eq!(resumed["bot"]["state"], "active");
+
+        drop(db2);
+        srv2.stop().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn c19_estop_voids_approvals_blocks_factory_rooms_and_persists_reboot() {
+        let root = temp_dir("estop-reboot");
+        let repo_dir = root.join("repo");
+        fs::create_dir_all(&repo_dir).expect("mkdir repo");
+        let srv = RunningServer::start_in(&root, "estop-1", HostMode::Normal).await;
+        let db = srv.db();
+
+        let bot_id = db
+            .create_bot(&json!({
+                "botId": "bot-c19-estop",
+                "slug": "bot-c19-estop",
+                "displayName": "Estop Bot"
+            }))
+            .expect("create bot")["botId"]
+            .as_str()
+            .expect("bot id")
+            .to_string();
+        let run = db
+            .create_bot_run(&bot_id, &json!({ "domain": "custom", "prompt": "work" }))
+            .expect("create run");
+        let run_id = run["runId"].as_str().expect("run id").to_string();
+        let approval = db
+            .create_bot_approval(&bot_id, &run_id, "step-1", "write_external", None)
+            .expect("create approval");
+        let approval_id = approval["approvalId"]
+            .as_str()
+            .expect("approval id")
+            .to_string();
+        let payload_sha = approval["payloadSha256"].as_str().expect("sha").to_string();
+        let policy_epoch = approval["policyEpoch"].as_i64().expect("epoch");
+
+        let (sess, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "cwd": repo_dir.to_string_lossy(),
+            }))
+            .expect("create session");
+        let tool_hash = compute_tool_action_hash(
+            &sess.id,
+            "turn-1",
+            "claude",
+            "req-1",
+            "Bash",
+            &json!({ "command": "echo hi" }),
+        );
+        let now_utc = chrono::Utc::now();
+        db.create_session_tool_approval(&CreateSessionToolApprovalInput {
+            approval_id: "tapp-c19-1",
+            session_id: &sess.id,
+            turn_id: "turn-1",
+            provider: "claude",
+            request_id: "req-1",
+            tool_name: "Bash",
+            tool_input: &json!({ "command": "echo hi" }),
+            risk_level: ToolApprovalRiskLevel::Medium,
+            action_hash: &tool_hash,
+            created_at: &now_utc.to_rfc3339(),
+            expires_at: &(now_utc + chrono::Duration::minutes(5)).to_rfc3339(),
+        })
+        .expect("create tool approval");
+
+        let (project, _) = db
+            .create_project(&json!({
+                "name": "c19-proj",
+                "path": repo_dir.to_string_lossy(),
+            }))
+            .expect("create project");
+        db.set_project_kill_switch(&project.id, true)
+            .expect("set project kill switch");
+
+        let room = db
+            .create_or_upsert_p4_room(&json!({
+                "name": "c19-room",
+                "members": [bot_id],
+            }))
+            .expect("create room");
+        let room_id = room["roomId"].as_str().expect("room id").to_string();
+
+        let (st_on, estop_on) = srv
+            .owner("POST", "/api/bots/estop", Some(&json!({ "active": true })))
+            .await;
+        assert_eq!(st_on, StatusCode::OK, "{estop_on}");
+        assert_eq!(estop_on["estop"], true);
+
+        let (st_reactivate, reactivate_err) = srv
+            .owner(
+                "PATCH",
+                &format!("/api/bots/{bot_id}"),
+                Some(&json!({ "state": "active" })),
+            )
+            .await;
+        assert_eq!(st_reactivate, StatusCode::FORBIDDEN, "{reactivate_err}");
+        assert_eq!(reactivate_err["error"]["code"], "estop_active");
+
+        let tapp_after = db
+            .get_session_tool_approval("tapp-c19-1")
+            .expect("get tapp")
+            .expect("tapp exists");
+        assert_eq!(tapp_after.status, TOOL_APPROVAL_STATUS_EXPIRED);
+
+        let (st_tapp, tapp_err) = srv
+            .owner(
+                "POST",
+                "/api/tool-approvals/tapp-c19-1/decision",
+                Some(&json!({ "decision": "approve", "actionHash": tool_hash })),
+            )
+            .await;
+        assert_eq!(st_tapp, StatusCode::FORBIDDEN, "{tapp_err}");
+        assert_eq!(tapp_err["error"]["code"], "estop_active");
+
+        for path in [
+            format!("/api/projects/{}/factory/resume", project.id),
+            format!("/api/projects/{}/factory/tick", project.id),
+            format!("/api/projects/{}/factory/scout", project.id),
+            format!("/api/projects/{}/factory/admit", project.id),
+        ] {
+            let (st_f, f_err) = srv.owner("POST", &path, Some(&json!({}))).await;
+            assert_eq!(st_f, StatusCode::FORBIDDEN, "{path}: {f_err}");
+            assert_eq!(f_err["error"]["code"], "estop_active", "{path}: {f_err}");
+        }
+        assert!(
+            db.get_project(&project.id)
+                .expect("proj after estop")
+                .kill_switch,
+            "factory resume under estop must not clear project kill_switch"
+        );
+
+        let (st_sum, sum_err) = srv
+            .owner(
+                "POST",
+                &format!("/api/rooms/{room_id}/summary-chain"),
+                Some(&json!({ "prompt": "start new work" })),
+            )
+            .await;
+        assert_eq!(st_sum, StatusCode::FORBIDDEN, "{sum_err}");
+        assert_eq!(sum_err["error"]["code"], "estop_active");
+
+        let (st_q, q_err) = srv
+            .owner(
+                "POST",
+                &format!("/api/rooms/{room_id}/queue"),
+                Some(&json!({ "content": "queued while estopped" })),
+            )
+            .await;
+        assert_eq!(st_q, StatusCode::FORBIDDEN, "{q_err}");
+        assert_eq!(q_err["error"]["code"], "estop_active");
+
+        drop(db);
+        srv.stop().await;
+
+        let srv2 = RunningServer::start_in(&root, "estop-2", HostMode::Normal).await;
+        let db2 = srv2.db();
+        assert!(
+            db2.get_estop_state().expect("estop after reboot").0,
+            "estop must persist across server reboot"
+        );
+        assert!(
+            srv2.state
+                .batch3_state
+                .orchestration()
+                .fleet
+                .with_projector(|p| p.hold_gate().is_active()),
+            "fleet GlobalHoldGate must be synced immediately on boot when estop=1"
+        );
+
+        for provider in ["claude", "codex", "agy"] {
+            let (st_p, p_err) = srv2
+                .owner(
+                    "POST",
+                    "/api/sessions",
+                    Some(&json!({
+                        "provider": provider,
+                        "cwd": repo_dir.to_string_lossy(),
+                        "input": { "text": "must not execute" }
+                    })),
+                )
+                .await;
+            assert_eq!(st_p, StatusCode::FORBIDDEN, "{provider}: {p_err}");
+            assert_eq!(
+                p_err["error"]["code"], "estop_active",
+                "{provider}: {p_err}"
+            );
+        }
+
+        let (st_off, estop_off) = srv2
+            .owner("POST", "/api/bots/estop", Some(&json!({ "active": false })))
+            .await;
+        assert_eq!(st_off, StatusCode::OK, "{estop_off}");
+        assert_eq!(estop_off["estop"], false);
+
+        let stale_approve = db2.approve_bot_approval_only(&bot_id, &approval_id, "owner");
+        assert!(
+            stale_approve.is_err(),
+            "pre-estop bot approval must stay voided after estop release: {stale_approve:?}"
+        );
+        let stale_consume = db2.consume_bot_approval_cas(ConsumeBotApprovalInput {
+            bot_id: &bot_id,
+            approval_id: &approval_id,
+            decision: "approve",
+            run_id: Some(&run_id),
+            step_id: Some("step-1"),
+            expected_payload_sha256: Some(&payload_sha),
+            expected_policy_epoch: Some(policy_epoch),
+            actor: "owner",
+            channel: None,
+        });
+        assert!(
+            stale_consume.is_err(),
+            "pre-estop bot approval must not be consumable after estop release: {stale_consume:?}"
+        );
+
+        drop(db2);
+        srv2.stop().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn c19_estop_on_off_cancels_unregistered_session_usage_limit_retry_epoch() {
+        let root = temp_dir("retry-epoch");
+        let srv = RunningServer::start_in(&root, "retry-epoch", HostMode::Normal).await;
+        let state = &srv.state.batch3_state;
+
+        let epoch_before = state.register_session_limit_retry_epoch("sess-fresh-limit");
+        assert_eq!(epoch_before, 0);
+
+        let (st_on, _) = srv
+            .owner("POST", "/api/bots/estop", Some(&json!({ "active": true })))
+            .await;
+        assert_eq!(st_on, StatusCode::OK);
+        let (st_off, _) = srv
+            .owner("POST", "/api/bots/estop", Some(&json!({ "active": false })))
+            .await;
+        assert_eq!(st_off, StatusCode::OK);
+
+        let epoch_after = state.current_session_limit_retry_epoch("sess-fresh-limit");
+        assert!(
+            epoch_after > epoch_before,
+            "estop sweep must bump limit retry epoch even for a session that never bumped before (before={epoch_before}, after={epoch_after})"
+        );
+
+        srv.stop().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn c19_project_pause_and_kill_switch_persist_reboot_and_require_explicit_resume() {
+        let root = temp_dir("project-hold-reboot");
+        let repo_a = root.join("repo-a");
+        let repo_b = root.join("repo-b");
+        fs::create_dir_all(&repo_a).expect("mkdir repo-a");
+        fs::create_dir_all(&repo_b).expect("mkdir repo-b");
+
+        let srv = RunningServer::start_in(&root, "proj-hold-1", HostMode::Normal).await;
+        let db = srv.db();
+        let (proj_a, _) = db
+            .create_project(&json!({ "name": "proj-a", "path": repo_a.to_string_lossy() }))
+            .expect("proj a");
+        let (proj_b, _) = db
+            .create_project(&json!({ "name": "proj-b", "path": repo_b.to_string_lossy() }))
+            .expect("proj b");
+
+        let settings_path = root.join("data").join("settings.json");
+        fs::write(
+            &settings_path,
+            serde_json::to_vec_pretty(&json!({
+                "factory": { "enabled": true, "killSwitch": false }
+            }))
+            .expect("settings json"),
+        )
+        .expect("write settings");
+
+        let auto_a = db
+            .create_automation(&json!({
+                "name": "Auto A",
+                "enabled": true,
+                "trigger": { "type": "manual" },
+                "action": { "type": "start_session", "provider": "claude", "prompt": "run a" },
+                "target": { "type": "project", "projectId": proj_a.id }
+            }))
+            .expect("auto a");
+
+        let (st_pause, _) = srv
+            .owner(
+                "POST",
+                &format!("/api/automations/{}/pause", auto_a.id),
+                Some(&json!({ "projectId": proj_a.id })),
+            )
+            .await;
+        assert_eq!(st_pause, StatusCode::OK);
+
+        let (st_ks, _) = srv
+            .owner(
+                "POST",
+                &format!("/api/projects/{}/kill-switch", proj_a.id),
+                Some(&json!({})),
+            )
+            .await;
+        assert_eq!(st_ks, StatusCode::OK);
+
+        let (st_run_a, err_run_a) = srv
+            .owner(
+                "POST",
+                &format!("/api/automations/{}/run", auto_a.id),
+                Some(&json!({})),
+            )
+            .await;
+        assert_eq!(st_run_a, StatusCode::CONFLICT, "{err_run_a}");
+        assert_eq!(err_run_a["error"]["code"], "project_paused");
+
+        drop(db);
+        srv.stop().await;
+
+        let srv2 = RunningServer::start_in(&root, "proj-hold-2", HostMode::Normal).await;
+        let db2 = srv2.db();
+
+        assert!(db2.get_project(&proj_a.id).expect("proj a").kill_switch);
+        assert!(!db2.get_project(&proj_b.id).expect("proj b").kill_switch);
+
+        let (st_run_a2, err_run_a2) = srv2
+            .owner(
+                "POST",
+                &format!("/api/automations/{}/run", auto_a.id),
+                Some(&json!({})),
+            )
+            .await;
+        assert_eq!(st_run_a2, StatusCode::CONFLICT, "{err_run_a2}");
+        assert_eq!(err_run_a2["error"]["code"], "project_paused");
+
+        let (st_admit_a, err_admit_a) = srv2
+            .owner(
+                "POST",
+                &format!("/api/projects/{}/factory/admit", proj_a.id),
+                Some(&json!({ "workKey": "issue:acme/a#1", "title": "blocked" })),
+            )
+            .await;
+        assert_eq!(st_admit_a, StatusCode::CONFLICT, "{err_admit_a}");
+        assert_eq!(err_admit_a["error"]["code"], "project_kill_switch_active");
+
+        let (st_resume_a, resumed_a) = srv2
+            .owner(
+                "POST",
+                &format!("/api/projects/{}/factory/resume", proj_a.id),
+                Some(&json!({})),
+            )
+            .await;
+        assert_eq!(st_resume_a, StatusCode::OK, "{resumed_a}");
+        assert_eq!(resumed_a["killSwitch"], false);
+
+        drop(db2);
+        srv2.stop().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn c19_boot_hold_blocks_room_mutations_and_reboot_expires_orphaned_tool_approvals() {
+        let root = temp_dir("boot-hold-reboot");
+        let repo_dir = root.join("repo");
+        fs::create_dir_all(&repo_dir).expect("mkdir repo");
+
+        let srv = RunningServer::start_in(&root, "bh-1", HostMode::Normal).await;
+        let db = srv.db();
+        let (sess, _) = db
+            .create_session(&json!({
+                "provider": "codex",
+                "cwd": repo_dir.to_string_lossy(),
+            }))
+            .expect("session");
+        let hash = compute_tool_action_hash(
+            &sess.id,
+            "turn-bh",
+            "codex",
+            "req-bh",
+            "Edit",
+            &json!({ "path": "a.txt" }),
+        );
+        let now_utc = chrono::Utc::now();
+        db.create_session_tool_approval(&CreateSessionToolApprovalInput {
+            approval_id: "tapp-c19-bh",
+            session_id: &sess.id,
+            turn_id: "turn-bh",
+            provider: "codex",
+            request_id: "req-bh",
+            tool_name: "Edit",
+            tool_input: &json!({ "path": "a.txt" }),
+            risk_level: ToolApprovalRiskLevel::Low,
+            action_hash: &hash,
+            created_at: &now_utc.to_rfc3339(),
+            expires_at: &(now_utc + chrono::Duration::minutes(5)).to_rfc3339(),
+        })
+        .expect("create tool approval");
+        let bot_id = db
+            .create_bot(&json!({ "botId": "bot-bh", "slug": "bot-bh", "displayName": "BH" }))
+            .expect("bot")["botId"]
+            .as_str()
+            .expect("bot id")
+            .to_string();
+        let room_id = db
+            .create_or_upsert_p4_room(&json!({ "name": "bh-room", "members": [bot_id] }))
+            .expect("room")["roomId"]
+            .as_str()
+            .expect("room id")
+            .to_string();
+        drop(db);
+        srv.stop().await;
+
+        let srv2 = RunningServer::start_in(&root, "bh-2", HostMode::BootHold).await;
+        let db2 = srv2.db();
+        let orphaned = db2
+            .get_session_tool_approval("tapp-c19-bh")
+            .expect("get tapp")
+            .expect("exists");
+        assert_eq!(orphaned.status, TOOL_APPROVAL_STATUS_EXPIRED);
+
+        for path in [
+            format!("/api/rooms/{room_id}/summary-chain"),
+            format!("/api/rooms/{room_id}/queue"),
+            format!("/api/bots/rooms/{room_id}/summary-chain"),
+            format!("/api/bots/rooms/{room_id}/queue"),
+        ] {
+            let (st, err) = srv2
+                .owner("POST", &path, Some(&json!({ "content": "blocked" })))
+                .await;
+            assert_eq!(st, StatusCode::CONFLICT, "{path}: {err}");
+            assert_eq!(err["error"]["code"], "host_boot_hold", "{path}: {err}");
+        }
+
+        drop(db2);
+        srv2.stop().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+}

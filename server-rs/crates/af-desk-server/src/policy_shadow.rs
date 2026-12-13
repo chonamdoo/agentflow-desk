@@ -1903,14 +1903,37 @@ pub fn extract_explicit_worker_model(argv: &[String]) -> Option<String> {
 }
 
 pub fn is_bot_scope_paused(db: &DeskDb, bot_id: &str) -> bool {
-    db.get_bot(bot_id)
-        .ok()
-        .and_then(|v| {
-            v.get("state")
-                .and_then(Value::as_str)
-                .map(|s| s.eq_ignore_ascii_case("paused"))
-        })
-        .unwrap_or(false)
+    match db.get_bot(bot_id) {
+        Ok(v) => v
+            .get("state")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("paused")),
+        Err(DbError::NotFound { .. }) => false,
+        Err(_) => true,
+    }
+}
+
+pub fn resolve_unattended_automation_stop_flags(
+    db: &DeskDb,
+    data_dir: &Path,
+    session: &SessionRecord,
+    provenance: TurnProvenance,
+) -> (bool, bool) {
+    if provenance.attended {
+        return (false, false);
+    }
+    let Some(auto_id) = automation_id_for_session_on_db(db, session) else {
+        return (false, false);
+    };
+    let settings = read_settings_json(data_dir);
+    let scope_paused = read_automations_globally_paused(&settings);
+    let project_paused = match session.project_id.as_deref() {
+        Some(pid) => db
+            .is_automation_project_paused(&auto_id, pid)
+            .unwrap_or(true),
+        None => false,
+    };
+    (scope_paused, project_paused)
 }
 
 pub fn bot_requested_harness_and_model(
@@ -2442,13 +2465,37 @@ pub async fn activate_estop_and_sweep(
         if let Err(err) = d.cancel_active_automation_runs_for_estop() {
             first_err.get_or_insert(err);
         }
-        first_err.map_or(Ok(touched_ids), Err)
+        let now_rfc = chrono::Utc::now().to_rfc3339();
+        let expired_tool_approval_ids =
+            match d.expire_pending_session_tool_approvals(true, "estop_active", &now_rfc) {
+                Ok(rows) => {
+                    let mut ids = Vec::with_capacity(rows.len());
+                    for rec in &rows {
+                        let payload = crate::tool_approvals::approval_resolved_event_payload(rec);
+                        let _ = d.append_event(
+                            Some(&rec.session_id),
+                            "session.tool_approval.resolved",
+                            &payload,
+                        );
+                        ids.push(rec.approval_id.clone());
+                    }
+                    ids
+                }
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                    Vec::new()
+                }
+            };
+        first_err.map_or(Ok((touched_ids, expired_tool_approval_ids)), Err)
     })
     .await;
 
-    if let Ok(ref touched_ids) = sweep_result {
+    if let Ok((ref touched_ids, ref expired_tool_approval_ids)) = sweep_result {
         for id in touched_ids {
             state.clear_queued_turn_wakes(id);
+        }
+        for aid in expired_tool_approval_ids {
+            state.tool_approvals.notify_decided(aid);
         }
     }
     crate::event_hub::sync_db_events_and_notify(db, realtime).await;

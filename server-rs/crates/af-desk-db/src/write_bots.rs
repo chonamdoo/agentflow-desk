@@ -2081,6 +2081,18 @@ impl DeskDb {
                          WHERE state IN ('QUEUED','PRECHECK','RUNNING','WAITING_APPROVAL','WAITING_HUMAN_WALL','WAITING_DELEGATION')",
                         [now],
                     );
+                    let _ = tx.execute(
+                        "UPDATE bot_approvals SET status = 'void' WHERE status IN ('pending', 'approved')",
+                        [],
+                    );
+                    let _ = tx.execute(
+                        "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?1 WHERE status = 'waiting'",
+                        [now],
+                    );
+                    let _ = tx.execute(
+                        "UPDATE outbound_send_approvals SET status = 'rejected' WHERE status = 'pending'",
+                        [],
+                    );
                 } else {
                     let _ = tx.execute(
                         "UPDATE bots SET state = 'active', updated_at = ?1 WHERE state = 'estopped'",
@@ -2253,6 +2265,12 @@ impl DeskDb {
         let wants_workspace_write = settings.write_mode == Some(Some("workspace_write"));
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                if state == "active" && is_estop_on_conn(tx)? {
+                    return Err(DbError::Forbidden {
+                        code: "estop_active",
+                        message: "Desk emergency stop is active.".to_string(),
+                    });
+                }
                 if exec_host_patch.is_some()
                     && let Some(ref host_id) = exec_host_id
                 {
@@ -2295,6 +2313,13 @@ impl DeskDb {
                     "UPDATE bot_approvals SET status = 'void' WHERE bot_id = ?1 AND status IN ('pending', 'approved')",
                     [&bid],
                 )?;
+                if state != "active" {
+                    let _ = tx.execute(
+                        "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?2 \
+                         WHERE bot_id = ?1 AND status = 'waiting'",
+                        params![bid, now],
+                    );
+                }
                 settings.persist(tx, &bid, now)?;
                 let touches_write_mode =
                     patch.get("writeMode").is_some() || patch.get("write_mode").is_some();
@@ -2456,6 +2481,36 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_not_estopped_on_conn(tx)?;
+                let tx_bot = get_bot_on_conn(tx, &bid)?;
+                let tx_bot_state = tx_bot
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("active");
+                if tx_bot_state == "archived" {
+                    return Err(DbError::Conflict {
+                        code: "bot_archived",
+                        message: format!("Bot {bid} is archived"),
+                    });
+                }
+                if let Some(reason) =
+                    af_protocol::policy::stop_decision(&af_protocol::policy::StopInput {
+                        host_mode: af_protocol::HostMode::Normal,
+                        estop: tx_bot_state.eq_ignore_ascii_case("estopped"),
+                        scope_paused: tx_bot_state.eq_ignore_ascii_case("paused"),
+                        project_paused: false,
+                    })
+                {
+                    return Err(match reason {
+                        af_protocol::policy::PolicyDenyReason::EstopActive => DbError::Forbidden {
+                            code: reason.as_str(),
+                            message: format!("Bot {bid} is estopped"),
+                        },
+                        _ => DbError::Conflict {
+                            code: reason.as_str(),
+                            message: format!("Bot {bid} is paused"),
+                        },
+                    });
+                }
                 ensure_bot_exec_host_local_ready_on_conn(tx, &bid)?;
                 let mut effective_state = initial_state.clone();
                 let mut resolved_routine_id = routine_id.clone();
@@ -6072,7 +6127,7 @@ impl DeskDb {
                 ensure_not_estopped_on_conn(tx)?;
                 let bot = get_bot_on_conn(tx, bot_id)?;
                 let bot_state = bot.get("state").and_then(Value::as_str).unwrap_or("active");
-                if bot_state == "estopped" || bot_state == "archived" {
+                if bot_state != "active" {
                     return Ok(false);
                 }
                 let Some((canonical_rid, _, watch_disabled, _)) =
@@ -6130,7 +6185,7 @@ impl DeskDb {
                      WHERE r.routine_id IS NOT NULL \
                        AND r.finished_at IS NULL \
                        AND r.state = 'QUEUED' \
-                       AND b.state NOT IN ('archived', 'estopped') \
+                       AND b.state = 'active' \
                        AND NOT EXISTS ( \
                            SELECT 1 FROM bot_runs a \
                            WHERE a.bot_id = r.bot_id AND a.routine_id = r.routine_id \

@@ -1215,6 +1215,11 @@ async fn submit_persisted_delegation(
         }
     };
 
+    let origin_bot_id = match &origin {
+        DelegationOrigin::Room { bot_id, .. } | DelegationOrigin::Bot { bot_id, .. } => {
+            bot_id.clone()
+        }
+    };
     let deleg_host_mode = realtime.current_host_mode();
     let deleg_data_dir = data_dir.to_path_buf();
     let deleg_project_path = project_path.clone();
@@ -1222,16 +1227,18 @@ async fn submit_persisted_delegation(
         crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
             .map(ToString::to_string);
     let deleg_explicit_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
+    let deleg_bot_id = origin_bot_id.clone();
     let recorded_epoch = attempt.estop_epoch;
     let deleg_stop_check = run_db(db, move |d| {
         crate::policy_shadow::seed_provider_policy_logged(d, &deleg_data_dir, "af_delegation");
         let (estop_on, _, epoch_now) = d.get_estop_state()?;
         let epoch_changed = recorded_epoch.is_some_and(|epoch| epoch != epoch_now);
+        let bot_paused = crate::policy_shadow::is_bot_scope_paused(d, &deleg_bot_id);
         Ok(crate::policy_shadow::enforce_af_start_policy_with_stop(
             af_protocol::policy::StopInput {
                 host_mode: deleg_host_mode,
                 estop: estop_on || epoch_changed,
-                scope_paused: false,
+                scope_paused: bot_paused,
                 project_paused: false,
             },
             &deleg_data_dir,
@@ -1269,16 +1276,18 @@ async fn submit_persisted_delegation(
         crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
             .map(ToString::to_string);
     let deleg_explicit_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
+    let deleg_bot_id = origin_bot_id.clone();
     let recorded_epoch = attempt.estop_epoch;
     let deleg_stop_check = run_db(db, move |d| {
         crate::policy_shadow::seed_provider_policy_logged(d, &deleg_data_dir, "af_delegation");
         let (estop_on, _, epoch_now) = d.get_estop_state()?;
         let epoch_changed = recorded_epoch.is_some_and(|epoch| epoch != epoch_now);
+        let bot_paused = crate::policy_shadow::is_bot_scope_paused(d, &deleg_bot_id);
         Ok(crate::policy_shadow::enforce_af_start_policy_with_stop(
             af_protocol::policy::StopInput {
                 host_mode: deleg_host_mode,
                 estop: estop_on || epoch_changed,
-                scope_paused: false,
+                scope_paused: bot_paused,
                 project_paused: false,
             },
             &deleg_data_dir,
