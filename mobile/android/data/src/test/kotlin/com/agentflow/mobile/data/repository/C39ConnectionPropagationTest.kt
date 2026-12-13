@@ -58,8 +58,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import org.junit.rules.Timeout
 
 class C39ConnectionPropagationTest {
+
+    @get:Rule
+    val testTimeout: Timeout = Timeout.seconds(30)
 
     @get:Rule
     val folder = TemporaryFolder()
@@ -403,5 +407,278 @@ class C39ConnectionPropagationTest {
                 repoScope.cancel()
             }
         }
+    }
+
+    @Test
+    fun botStreamRepositoryCancelsIdleOpen200SseImmediatelyOnExpiryAndReconnectsWithNewTokenOnRepair() = runBlocking(Dispatchers.Default) {
+        val idleStreamEntered = CountDownLatch(1)
+        val serverSocket = java.net.ServerSocket(0)
+        val rawPort = serverSocket.localPort
+        val rawIdleClosed = CountDownLatch(1)
+        val rawSecondServed = CountDownLatch(1)
+        val rawAuths = mutableListOf<String?>()
+        val openSockets = java.util.Collections.synchronizedList(mutableListOf<java.net.Socket>())
+        val acceptThread = Thread {
+            try {
+                while (!serverSocket.isClosed) {
+                    val clientSock = try {
+                        serverSocket.accept()
+                    } catch (_: Exception) {
+                        break
+                    }
+                    openSockets += clientSock
+                    clientSock.soTimeout = 10_000
+                    Thread {
+                        try {
+                            val reader = clientSock.getInputStream().bufferedReader()
+                            var auth: String? = null
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (line.isEmpty()) break
+                                if (line.startsWith("Authorization:", ignoreCase = true)) {
+                                    auth = line.substringAfter(":").trim()
+                                }
+                            }
+                            synchronized(rawAuths) { rawAuths += auth }
+                            val out = clientSock.getOutputStream()
+                            if (auth == "Bearer cds_sse_1") {
+                                out.write(
+                                    ("HTTP/1.1 200 OK\r\n" +
+                                        "Content-Type: text/event-stream\r\n" +
+                                        "Transfer-Encoding: chunked\r\n\r\n" +
+                                        "d\r\n: keepalive\n\n\r\n").toByteArray(),
+                                )
+                                out.flush()
+                                idleStreamEntered.countDown()
+                                try {
+                                    while (clientSock.getInputStream().read() != -1) {
+                                        Thread.sleep(10)
+                                    }
+                                } catch (_: Exception) {
+                                } finally {
+                                    rawIdleClosed.countDown()
+                                }
+                            } else if (auth == "Bearer cds_sse_2") {
+                                val payload = "data: {\"type\":\"RUN_STARTED\",\"threadId\":\"t1\",\"runId\":\"r2\",\"timestamp\":200}\n\n"
+                                val hexLen = payload.toByteArray().size.toString(16)
+                                out.write(
+                                    ("HTTP/1.1 200 OK\r\n" +
+                                        "Content-Type: text/event-stream\r\n" +
+                                        "Transfer-Encoding: chunked\r\n\r\n" +
+                                        "$hexLen\r\n$payload\r\n0\r\n\r\n").toByteArray(),
+                                )
+                                out.flush()
+                                rawSecondServed.countDown()
+                            }
+                        } catch (_: Exception) {
+                        } finally {
+                            runCatching { clientSock.close() }
+                        }
+                    }.start()
+                }
+            } catch (_: Exception) {
+            }
+        }
+        acceptThread.isDaemon = true
+        acceptThread.start()
+
+        try {
+            val rawBaseUrl = "http://127.0.0.1:$rawPort"
+            val registry = ActiveHostRegistry()
+            val expiry = SessionExpiry()
+            val host1 = HostProfile(
+                id = "h-sse",
+                displayName = "local",
+                baseUrl = rawBaseUrl,
+                transportKind = TailscaleTransportKind.LAN_FALLBACK,
+                scope = MobileScope.MOBILE_STANDARD.wire,
+                pairedAtEpochMs = 100L,
+                isActive = true,
+            )
+            val hostRepo = MutableHostRepo(host1, "cds_sse_1", registry)
+            val okHttp = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val sseClient = AgUiSseClient(
+                httpClient = okHttp,
+                reconnectPolicy = AgUiReconnectPolicy(initialDelayMs = 20L, maxDelayMs = 40L, maxRetries = 2),
+            )
+            val streamRepo = BotStreamRepositoryImpl(hostRepo, sseClient, registry, expiry)
+
+            val signals = mutableListOf<AgUiStreamSignal>()
+            val job = launch {
+                streamRepo.observeBotStream("bot-1", null).collect { signal ->
+                    synchronized(signals) { signals += signal }
+                }
+            }
+            try {
+                assertTrue(idleStreamEntered.await(5, TimeUnit.SECONDS))
+                withTimeout(5_000) {
+                    while (synchronized(signals) { signals.none { it == AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.LIVE) } }) {
+                        delay(15)
+                    }
+                }
+
+                expiry.expire(host1)
+                assertTrue(rawIdleClosed.await(3, TimeUnit.SECONDS))
+                withTimeout(3_000) {
+                    while (synchronized(signals) { signals.none { it == AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.FAILED) } }) {
+                        delay(15)
+                    }
+                }
+
+                hostRepo.saveAndActivateProfile(host1.copy(pairedAtEpochMs = 200L), "cds_sse_2")
+                assertTrue(rawSecondServed.await(5, TimeUnit.SECONDS))
+                withTimeout(5_000) {
+                    while (synchronized(signals) { signals.none { it is AgUiStreamSignal.EventReceived } }) {
+                        delay(15)
+                    }
+                }
+                assertEquals(listOf("Bearer cds_sse_1", "Bearer cds_sse_2"), synchronized(rawAuths) { rawAuths.toList() })
+            } finally {
+                job.cancel()
+                okHttp.dispatcher.executorService.shutdownNow()
+                okHttp.connectionPool.evictAll()
+            }
+        } finally {
+            openSockets.forEach { sock -> runCatching { sock.close() } }
+            runCatching { serverSocket.close() }
+        }
+    }
+
+    @Test
+    fun removingInactiveHostPreservesBindingSoWebsocketReconnectContinuesCleanly() = runBlocking(Dispatchers.Default) {
+        val ws1Opened = CountDownLatch(1)
+        val ws2Opened = CountDownLatch(1)
+        var connections = 0
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    connections += 1
+                    val idx = connections
+                    return MockResponse().withWebSocketUpgrade(
+                        object : WebSocketListener() {
+                            override fun onOpen(webSocket: WebSocket, response: Response) {
+                                webSocket.send("""{"type":"hello","seq":$idx}""")
+                                if (idx == 1) {
+                                    ws1Opened.countDown()
+                                    Thread {
+                                        Thread.sleep(150)
+                                        webSocket.close(1001, "transient_restart")
+                                    }.start()
+                                } else {
+                                    ws2Opened.countDown()
+                                }
+                            }
+                        },
+                    )
+                }
+            }
+
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val registry = ActiveHostRegistry()
+            val expiry = SessionExpiry()
+            val active = HostProfile(
+                id = "h-active",
+                displayName = "active",
+                baseUrl = baseUrl,
+                transportKind = TailscaleTransportKind.LAN_FALLBACK,
+                scope = MobileScope.MOBILE_STANDARD.wire,
+                pairedAtEpochMs = 1_000L,
+                isActive = true,
+            )
+            val inactive = HostProfile(
+                id = "h-inactive",
+                displayName = "inactive",
+                baseUrl = "http://127.0.0.1:19999",
+                transportKind = TailscaleTransportKind.LAN_FALLBACK,
+                scope = MobileScope.MOBILE_STANDARD.wire,
+                pairedAtEpochMs = 500L,
+                isActive = false,
+            )
+            val tokens = mutableMapOf("h-active" to "cds_active_tok", "h-inactive" to "cds_inactive_tok")
+            val storedProfiles = MutableStateFlow(listOf(active, inactive))
+            val store = object : HostProfileStore {
+                override val profilesFlow: Flow<List<HostProfile>> = storedProfiles
+                override suspend fun readProfiles(): List<HostProfile> = storedProfiles.value
+                override suspend fun saveProfiles(profiles: List<HostProfile>) { storedProfiles.value = profiles }
+                override suspend fun readToken(profileId: String): String? = tokens[profileId]
+                override suspend fun saveToken(profileId: String, token: String?) {
+                    if (token == null) tokens.remove(profileId) else tokens[profileId] = token
+                }
+            }
+            val vpn = object : VpnTransportMonitor {
+                override val state: StateFlow<VpnTransportState> = MutableStateFlow(VpnTransportState())
+                override fun refresh() = Unit
+            }
+            val okHttp = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val json = NetworkModule.provideJson()
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(okHttp, json))
+            val unauthApi = NetworkModule.provideUnauthenticatedApiService(
+                NetworkModule.provideUnauthenticatedOkHttpClient(),
+                json,
+            )
+            val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val hostRepo = HostConnectionRepositoryImpl(
+                store = store,
+                activeHostRegistry = registry,
+                unauthenticatedApiService = unauthApi,
+                vpnMonitor = vpn,
+                apiService = api,
+                biometricKeys = object : BiometricKeyProvider {
+                    override fun publicKeyBase64(): String? = null
+                },
+                scope = repoScope,
+                clockMs = { 1_000L },
+                json = json,
+                sessionExpiry = expiry,
+            )
+            try {
+                withTimeout(5_000) {
+                    while (hostRepo.activeProfile.value?.id != "h-active") delay(10)
+                }
+                val bindingBefore = requireNotNull(registry.snapshot()).binding
+                val realtimeRepo = DeskRealtimeRepositoryImpl(
+                    hostRepository = hostRepo,
+                    realtimeClient = DeskRealtimeClient(okHttp, initialReconnectDelayMs = 20L, maxReconnectDelayMs = 50L),
+                    registry = registry,
+                    sessionExpiry = expiry,
+                )
+                val wsJob = launch { realtimeRepo.observeEvents().collect {} }
+                try {
+                    assertTrue(ws1Opened.await(5, TimeUnit.SECONDS))
+                    hostRepo.removeProfile("h-inactive")
+                    storedProfiles.value = listOf(active)
+                    val bindingAfter = requireNotNull(registry.snapshot()).binding
+                    assertTrue(bindingBefore === bindingAfter)
+                    assertTrue(ws2Opened.await(5, TimeUnit.SECONDS))
+                } finally {
+                    wsJob.cancel()
+                }
+            } finally {
+                repoScope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun sessionExpiryIsMonotonicSoDelayedOldExpiryCannotResurrectNewerSession() {
+        val expiry = SessionExpiry()
+        val oldHost = HostProfile(
+            id = "h1",
+            displayName = "local",
+            baseUrl = "http://127.0.0.1:19129",
+            transportKind = TailscaleTransportKind.LAN_FALLBACK,
+            pairedAtEpochMs = 100L,
+            isActive = true,
+        )
+        val newerHost = oldHost.copy(pairedAtEpochMs = 200L)
+        val repairedHost = oldHost.copy(pairedAtEpochMs = 201L)
+
+        expiry.expire(newerHost)
+        assertTrue(expiry.isExpired(newerHost))
+        assertTrue(expiry.isExpired(oldHost))
+
+        expiry.expire(oldHost)
+        assertTrue(expiry.isExpired(newerHost))
+        assertFalse(expiry.isExpired(repairedHost))
     }
 }

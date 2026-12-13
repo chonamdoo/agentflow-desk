@@ -81,7 +81,9 @@ class HostConnectionRepositoryImpl internal constructor(
     init {
         activeHostRegistry.addUnauthorizedListener { endpoint ->
             val active = mutableActiveProfile.value ?: return@addUnauthorizedListener
-            if (active.baseUrl == endpoint.baseUrl && activeHostRegistry.snapshot() === endpoint) {
+            val matchesHost = endpoint.hostId == null || endpoint.hostId == active.id
+            val matchesEpoch = endpoint.pairedAtEpochMs == 0L || endpoint.pairedAtEpochMs == active.pairedAtEpochMs
+            if (matchesHost && matchesEpoch && active.baseUrl == endpoint.baseUrl && activeHostRegistry.snapshot() === endpoint) {
                 sessionExpiry.expire(active)
             }
         }
@@ -89,11 +91,24 @@ class HostConnectionRepositoryImpl internal constructor(
             store.profilesFlow.collect { stored ->
                 val active = stored.firstOrNull { it.isActive } ?: stored.firstOrNull()
                 val token = active?.let { store.readToken(it.id) }
-                activeHostRegistry.update(active?.baseUrl, token)
-                mutableProfiles.value = stored
-                mutableActiveProfile.value = active
+                publishActiveHost(stored, active, token)
             }
         }
+    }
+
+    private fun publishActiveHost(
+        profiles: List<HostProfile>,
+        active: HostProfile?,
+        token: String?,
+    ) {
+        activeHostRegistry.update(
+            baseUrl = active?.baseUrl,
+            bearerToken = token,
+            hostId = active?.id,
+            pairedAtEpochMs = active?.pairedAtEpochMs ?: 0L,
+        )
+        mutableProfiles.value = profiles
+        mutableActiveProfile.value = active
     }
 
     override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) {
@@ -114,9 +129,7 @@ class HostConnectionRepositoryImpl internal constructor(
         }
         store.saveProfiles(updated)
         val effectiveToken = bearerToken ?: store.readToken(activated.id)
-        activeHostRegistry.update(activated.baseUrl, effectiveToken)
-        mutableProfiles.value = updated
-        mutableActiveProfile.value = activated
+        publishActiveHost(updated, activated, effectiveToken)
     }
 
     override suspend fun switchActiveHost(profileId: String): HostProfile? {
@@ -126,9 +139,7 @@ class HostConnectionRepositoryImpl internal constructor(
         val updated = current.map { it.copy(isActive = it.id == profileId) }
         val token = store.readToken(profileId)
         store.saveProfiles(updated)
-        activeHostRegistry.update(activated.baseUrl, token)
-        mutableProfiles.value = updated
-        mutableActiveProfile.value = activated
+        publishActiveHost(updated, activated, token)
         return activated
     }
 
@@ -139,9 +150,7 @@ class HostConnectionRepositoryImpl internal constructor(
         store.saveProfiles(normalized)
         store.saveToken(profileId, null)
         val token = nextActive?.let { store.readToken(it.id) }
-        activeHostRegistry.update(nextActive?.baseUrl, token)
-        mutableProfiles.value = normalized
-        mutableActiveProfile.value = nextActive
+        publishActiveHost(normalized, nextActive, token)
     }
 
     override suspend fun pairFromPayload(payload: PairingPayload, deviceLabel: String): Result<HostProfile> {

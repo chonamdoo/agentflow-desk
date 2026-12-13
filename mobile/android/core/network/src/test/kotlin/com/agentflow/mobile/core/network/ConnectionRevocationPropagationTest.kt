@@ -154,4 +154,62 @@ class ConnectionRevocationPropagationTest {
             assertEquals(1, server.requestCount)
         }
     }
+
+    @Test
+    fun activeHostRegistryPreservesBindingWhenEndpointUnchangedAndReplacesWhenTokenChanges() {
+        val registry = ActiveHostRegistry()
+        val invalidations = AtomicInteger(0)
+        registry.addInvalidationListener { invalidations.incrementAndGet() }
+
+        registry.update("http://127.0.0.1:19129", "cds_tok_1", hostId = "h1", pairedAtEpochMs = 100L)
+        val first = requireNotNull(registry.snapshot())
+        assertEquals(1, invalidations.get())
+
+        registry.update("http://127.0.0.1:19129", "cds_tok_1", hostId = "h1", pairedAtEpochMs = 100L)
+        val same = requireNotNull(registry.snapshot())
+        assertTrue(first === same)
+        assertTrue(first.binding === same.binding)
+        assertEquals(1, invalidations.get())
+
+        registry.update("http://127.0.0.1:19129", "cds_tok_2", hostId = "h1", pairedAtEpochMs = 200L)
+        val replaced = requireNotNull(registry.snapshot())
+        assertTrue(first !== replaced)
+        assertTrue(first.binding !== replaced.binding)
+        assertEquals(2, invalidations.get())
+    }
+
+    @Test
+    fun dynamicHostInterceptorFailClosesSubsequentRequestsAfter401WithoutHittingServer() {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(401).setBody("""{"error":{"code":"unauthorized"}}"""))
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok":true}"""))
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val registry = ActiveHostRegistry()
+            registry.update(baseUrl, "cds_revoked_token", hostId = "h1", pairedAtEpochMs = 100L)
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+
+            client.newCall(
+                Request.Builder().url("${DynamicHostInterceptor.PLACEHOLDER_BASE_URL}api/snapshot").build(),
+            ).execute().use { first ->
+                assertEquals(401, first.code)
+            }
+            assertEquals(1, server.requestCount)
+            assertTrue(requireNotNull(registry.snapshot()).isRevoked)
+
+            client.newCall(
+                Request.Builder().url("${DynamicHostInterceptor.PLACEHOLDER_BASE_URL}api/bots/estop").build(),
+            ).execute().use { blocked ->
+                assertEquals(401, blocked.code)
+            }
+            assertEquals(1, server.requestCount)
+
+            registry.update(baseUrl, "cds_repaired_token", hostId = "h1", pairedAtEpochMs = 200L)
+            client.newCall(
+                Request.Builder().url("${DynamicHostInterceptor.PLACEHOLDER_BASE_URL}api/snapshot").build(),
+            ).execute().use { recovered ->
+                assertEquals(200, recovered.code)
+            }
+            assertEquals(2, server.requestCount)
+        }
+    }
 }

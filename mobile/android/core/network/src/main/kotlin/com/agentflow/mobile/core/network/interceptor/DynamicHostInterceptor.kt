@@ -2,19 +2,31 @@ package com.agentflow.mobile.core.network.interceptor
 
 import com.agentflow.mobile.core.model.TailscaleHostValidator
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import javax.inject.Singleton
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Protocol
 import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 
 data class ActiveHostEndpoint(
     val baseUrl: String,
     val bearerToken: String?,
+    val hostId: String? = null,
+    val pairedAtEpochMs: Long = 0L,
 ) {
     val binding = HostBinding()
+    private val revokedFlag = AtomicBoolean(false)
+
+    val isRevoked: Boolean
+        get() = revokedFlag.get()
+
+    internal fun markRevoked(): Boolean = revokedFlag.compareAndSet(false, true)
 }
 
 class HostBinding internal constructor()
@@ -25,14 +37,39 @@ class ActiveHostRegistry @Inject constructor() {
     private val invalidationListeners = CopyOnWriteArrayList<() -> Unit>()
     private val unauthorizedListeners = CopyOnWriteArrayList<(ActiveHostEndpoint) -> Unit>()
 
-    fun update(baseUrl: String?, bearerToken: String?) {
-        val next = if (baseUrl.isNullOrBlank()) {
-            null
-        } else {
-            ActiveHostEndpoint(baseUrl = baseUrl, bearerToken = bearerToken)
+    fun update(
+        baseUrl: String?,
+        bearerToken: String?,
+        hostId: String? = null,
+        pairedAtEpochMs: Long = 0L,
+    ) {
+        var changed = false
+        val hasSessionIdentity = bearerToken != null || hostId != null || pairedAtEpochMs != 0L
+        current.updateAndGet { previous ->
+            val next = if (baseUrl.isNullOrBlank()) {
+                null
+            } else if (
+                previous != null &&
+                hasSessionIdentity &&
+                !previous.isRevoked &&
+                previous.baseUrl == baseUrl &&
+                previous.bearerToken == bearerToken &&
+                previous.hostId == hostId &&
+                previous.pairedAtEpochMs == pairedAtEpochMs
+            ) {
+                previous
+            } else {
+                ActiveHostEndpoint(
+                    baseUrl = baseUrl,
+                    bearerToken = bearerToken,
+                    hostId = hostId,
+                    pairedAtEpochMs = pairedAtEpochMs,
+                )
+            }
+            changed = previous !== next
+            next
         }
-        val previous = current.getAndSet(next)
-        if (previous != next) {
+        if (changed) {
             notifyInvalidated()
         }
     }
@@ -51,6 +88,7 @@ class ActiveHostRegistry @Inject constructor() {
 
     fun notifyUnauthorized(endpoint: ActiveHostEndpoint) {
         if (current.get() !== endpoint) return
+        endpoint.markRevoked()
         notifyInvalidated()
         unauthorizedListeners.forEach { listener -> listener(endpoint) }
     }
@@ -99,6 +137,16 @@ class DynamicHostInterceptor @Inject constructor(
                 original.url.port == targetBase.port
         }
 
+        if (isTargetOrigin && endpoint != null && endpoint.isRevoked && !endpoint.bearerToken.isNullOrBlank()) {
+            return Response.Builder()
+                .request(requestBuilder.build())
+                .protocol(Protocol.HTTP_1_1)
+                .code(401)
+                .message("Unauthorized")
+                .body(REVOKED_BODY_JSON.toResponseBody(JSON_MEDIA_TYPE))
+                .build()
+        }
+
         val secureTransport = TailscaleHostValidator.isSecureForBearer(effectiveUrl.scheme, effectiveUrl.host)
         val existingAuth = original.header("Authorization")
 
@@ -121,5 +169,7 @@ class DynamicHostInterceptor @Inject constructor(
         const val PLACEHOLDER_HOST = "agentflow.local"
         const val PLACEHOLDER_BASE_URL = "https://agentflow.local/"
         const val HOST_BINDING_CHANGED_MESSAGE = "호스트 연결이 바뀌었습니다"
+        private const val REVOKED_BODY_JSON = """{"error":{"code":"session_revoked","message":"Session revoked"}}"""
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 }

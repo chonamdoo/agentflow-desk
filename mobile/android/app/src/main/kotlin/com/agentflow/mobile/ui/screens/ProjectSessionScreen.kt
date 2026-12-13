@@ -118,7 +118,6 @@ fun ProjectSessionScreen(
     onSelectModel: (ChatModelOption?) -> Unit,
     onRetry: () -> Unit,
     onBack: () -> Unit,
-    onOpenPairing: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -301,15 +300,6 @@ fun ProjectSessionScreen(
                     color = tokens.fg3,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                 )
-                if (lockReason == ProjectSessionComposerLockReason.AUTH_EXPIRED && onOpenPairing != null) {
-                    PrimaryActionButton(
-                        label = "기기 다시 연결",
-                        onClick = onOpenPairing,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
-                    )
-                }
             }
         } else {
             var showAttachmentSheet by remember(state.sessionId) { mutableStateOf(false) }

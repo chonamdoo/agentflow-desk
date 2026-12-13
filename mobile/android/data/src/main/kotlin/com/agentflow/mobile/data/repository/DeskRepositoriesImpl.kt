@@ -696,7 +696,7 @@ class BotStreamRepositoryImpl @Inject constructor(
                         return@flow
                     }
                     val token = hostRepository.activeBearerToken()
-                    val binding = registry.snapshot()?.takeIf { it.baseUrl == profile.baseUrl }?.binding
+                    val endpoint = registry.snapshot()?.takeIf { it.baseUrl == profile.baseUrl }
                     emitAll(
                         sseClient.streamBot(
                             baseUrl = profile.baseUrl,
@@ -705,11 +705,22 @@ class BotStreamRepositoryImpl @Inject constructor(
                             runId = runId,
                             template = profile.agUiTemplate,
                             configureRequest = { builder ->
-                                if (binding != null) {
-                                    builder.tag(HostBinding::class.java, binding)
+                                if (endpoint != null) {
+                                    builder.tag(HostBinding::class.java, endpoint.binding)
                                 }
                             },
-                            onUnauthorized = { sessionExpiry.expire(profile) },
+                            onUnauthorized = {
+                                val current = hostRepository.activeProfile.value
+                                val matchesActive = current != null &&
+                                    current.id == profile.id &&
+                                    current.baseUrl == profile.baseUrl &&
+                                    current.pairedAtEpochMs == profile.pairedAtEpochMs
+                                val matchesEndpoint = endpoint == null || registry.snapshot() === endpoint
+                                if (matchesActive && matchesEndpoint) {
+                                    endpoint?.let(registry::notifyUnauthorized)
+                                    sessionExpiry.expire(profile)
+                                }
+                            },
                         ),
                     )
                 }
@@ -720,12 +731,22 @@ class BotStreamRepositoryImpl @Inject constructor(
 class EstopRepositoryImpl @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val apiService: AgentFlowApiService,
+    private val registry: ActiveHostRegistry,
+    private val sessionExpiry: SessionExpiry,
 ) : EstopRepository {
 
+    internal constructor(
+        hostRepository: HostConnectionRepository,
+        apiService: AgentFlowApiService,
+    ) : this(hostRepository, apiService, ActiveHostRegistry(), SessionExpiry())
+
     override suspend fun engage(reason: String): Result<EstopState> = runCatching {
-        requireHost()
+        val (host, endpoint) = requireHostSession()
         val response = apiService.setBotEstop(EstopRequestDto(active = true, reason = reason))
-        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (response.code() == 401) {
+            expireIfCurrent(host, endpoint)
+            throw UnauthorizedSessionException()
+        }
         val body = response.body()
         if (response.isSuccessful && body != null) {
             EstopState(active = body.estop, updatedAtEpochMs = System.currentTimeMillis())
@@ -735,9 +756,12 @@ class EstopRepositoryImpl @Inject constructor(
     }
 
     override suspend fun requestReleaseChallenge(): Result<BiometricChallenge> = runCatching {
-        requireHost()
+        val (host, endpoint) = requireHostSession()
         val response = apiService.requestEstopReleaseChallenge()
-        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (response.code() == 401) {
+            expireIfCurrent(host, endpoint)
+            throw UnauthorizedSessionException()
+        }
         val body = response.body()?.takeIf { response.isSuccessful && it.biometricChallengeId.isNotBlank() }
         body?.let { BiometricChallenge(it.biometricChallengeId, it.signingPayload) } ?: throw IllegalStateException(
             estopFailure(response.code(), parseApiError(response.errorBody()?.string())?.code, "전체 봇 멈춤 해제 확인을 받지 못했습니다"),
@@ -745,7 +769,7 @@ class EstopRepositoryImpl @Inject constructor(
     }
 
     override suspend fun release(challengeId: String, signature: String, reason: String): Result<EstopState> = runCatching {
-        requireHost()
+        val (host, endpoint) = requireHostSession()
         val response = apiService.setBotEstop(
             EstopRequestDto(
                 active = false,
@@ -754,7 +778,10 @@ class EstopRepositoryImpl @Inject constructor(
                 biometricSignature = signature,
             ),
         )
-        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (response.code() == 401) {
+            expireIfCurrent(host, endpoint)
+            throw UnauthorizedSessionException()
+        }
         val body = response.body()
         if (response.isSuccessful && body != null) {
             // The host's answer is the only proof: it reports estop=false once it actually released.
@@ -764,9 +791,27 @@ class EstopRepositoryImpl @Inject constructor(
         }
     }
 
-    private fun requireHost() {
-        if (hostRepository.activeProfile.value == null) {
-            throw IllegalStateException("연결된 Desk 호스트가 없어 전체 봇 멈춤 상태를 변경할 수 없습니다")
+    private fun requireHostSession(): Pair<HostProfile, com.agentflow.mobile.core.network.interceptor.ActiveHostEndpoint?> {
+        val active = hostRepository.activeProfile.value
+            ?: throw IllegalStateException("연결된 Desk 호스트가 없어 전체 봇 멈춤 상태를 변경할 수 없습니다")
+        if (sessionExpiry.isExpired(active)) throw UnauthorizedSessionException()
+        val endpoint = registry.snapshot()?.takeIf { it.baseUrl == active.baseUrl }
+        return active to endpoint
+    }
+
+    private fun expireIfCurrent(
+        host: HostProfile,
+        endpoint: com.agentflow.mobile.core.network.interceptor.ActiveHostEndpoint?,
+    ) {
+        val current = hostRepository.activeProfile.value
+        val matchesHost = current != null &&
+            current.id == host.id &&
+            current.baseUrl == host.baseUrl &&
+            current.pairedAtEpochMs == host.pairedAtEpochMs
+        val matchesEndpoint = endpoint == null || registry.snapshot() === endpoint
+        if (matchesHost && matchesEndpoint) {
+            endpoint?.let(registry::notifyUnauthorized)
+            sessionExpiry.expire(host)
         }
     }
 
