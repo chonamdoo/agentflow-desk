@@ -154,7 +154,7 @@ describe("Settings › Network access", () => {
     ];
     const signOutDevice = vi.fn(async (id: string) => {
       devices = devices.filter((d) => d.id !== id);
-      return { ...baseStatus, devices };
+      return { ok: true as const, revoked: true, id };
     });
     const customClient: CodeDenClient = {
       ...client,
@@ -173,6 +173,54 @@ describe("Settings › Network access", () => {
     await user.click(within(mobileRow).getByTestId("tailscale-revoke-device"));
     expect(signOutDevice).toHaveBeenCalledWith("ts-mobile-1");
     await screen.findByText("No mobile devices paired.");
+    expect(screen.getAllByTestId("network-device")).toHaveLength(1);
+  });
+
+  it("separates address-less paired mobile and desktop:attach devices with unknown lastSeenAt", async () => {
+    const client = createMockClient();
+    const baseStatus = await client.network.status();
+    const customClient: CodeDenClient = {
+      ...client,
+      network: {
+        ...client.network,
+        status: async () => ({
+          ...baseStatus,
+          devices: [
+            ...baseStatus.devices,
+            {
+              id: "mob-ios-1",
+              label: "iPhone 16e",
+              address: null,
+              scope: "mobile:standard",
+              platform: "ios",
+              boundHost: "https://desk.tailnet.ts.net",
+              createdAt: new Date(Date.now() - 3_600_000).toISOString(),
+              lastSeenAt: new Date(Date.now() - 120_000).toISOString(),
+              expiresAt: new Date(Date.now() + 29 * 86_400_000).toISOString(),
+              current: false,
+            },
+            {
+              id: "ssh-attach-1",
+              label: "MacBook Pro",
+              address: null,
+              scope: "desktop:attach",
+              boundHost: "http://127.0.0.1:54321",
+              createdAt: new Date(Date.now() - 1_800_000).toISOString(),
+              lastSeenAt: null,
+              expiresAt: new Date(Date.now() + 12 * 3_600_000).toISOString(),
+              current: true,
+            },
+          ],
+        }),
+      },
+    };
+
+    renderWithClient(<NetworkSettings />, customClient);
+    const mobileRow = await screen.findByTestId("tailscale-mobile-device");
+    expect(mobileRow.textContent).toContain("iPhone 16e");
+    const sshRow = await screen.findByTestId("ssh-attach-device");
+    expect(sshRow.textContent).toContain("MacBook Pro");
+    expect(sshRow.textContent).toContain("desktop:attach");
     expect(screen.getAllByTestId("network-device")).toHaveLength(1);
   });
 

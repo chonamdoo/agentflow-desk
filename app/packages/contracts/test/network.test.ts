@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   AuthStatus,
+  classifyRemoteDevice,
   DeviceExchangeRequest,
   DeviceExchangeResponse,
   DeviceIssueRequest,
@@ -13,6 +14,8 @@ import {
   RemoteAccessFile,
   RemoteDevice,
   RemoteSessionRecord,
+  RevokeAllDevicesResponse,
+  RevokeDeviceResponse,
   SetNetworkAccessRequest,
   SetNetworkPasswordRequest,
   SetNetworkPasswordResponse,
@@ -139,6 +142,8 @@ describe("network access contracts", () => {
       label: "iPhone 16",
       address: null,
       boundHost: "https://desk.tailnet.ts.net",
+      scope: "mobile:standard",
+      platform: "ios",
       createdAt: "2026-12-13T10:00:00.000Z",
       lastSeenAt: "2026-12-13T10:05:00.000Z",
       expiresAt: "2027-01-12T10:00:00.000Z",
@@ -160,11 +165,13 @@ describe("network access contracts", () => {
       label: "MacBook Pro",
       address: null,
       boundHost: "http://127.0.0.1:54321",
+      scope: "desktop:attach",
       createdAt: "2026-12-13T11:00:00.000Z",
       lastSeenAt: null,
       expiresAt: "2026-12-13T23:00:00.000Z",
       current: false,
     });
+    expect(classifyRemoteDevice(sshAttachDevice)).toBe("ssh-attach");
 
     const withDevices = NetworkStatus.parse({
       ...loopbackWire,
@@ -196,6 +203,68 @@ describe("network access contracts", () => {
     expect(withDevices.devices[0]?.boundHost).toBe("https://desk.tailnet.ts.net");
     expect(withDevices.devices[1]?.lastSeenAt).toBeNull();
     expect(withDevices.devices[1]?.current).toBe(true);
+  });
+
+  it("classifies paired mobile, desktop:attach, and LAN devices distinctly and validates strict revoke responses", () => {
+    const mobilePaired = RemoteDevice.parse({
+      id: "mob-pair-1",
+      label: "iPhone 16 Pro",
+      scope: "mobile:standard",
+      platform: "ios",
+      boundHost: "https://desk.tailnet.ts.net",
+      createdAt: "2026-12-13T10:00:00.000Z",
+      last_seen_at: "2026-12-13T10:05:00.000Z",
+      expiresAt: "2027-01-12T10:00:00.000Z",
+      is_current: false,
+    });
+    const sshAttach = RemoteDevice.parse({
+      id: "ssh-1",
+      label: "MacBook Pro",
+      scope: "desktop:attach",
+      boundHost: "http://127.0.0.1:54321",
+      createdAt: "2026-12-13T11:00:00.000Z",
+      expiresAt: "2026-12-13T23:00:00.000Z",
+      is_current: true,
+    });
+    const lan = RemoteDevice.parse({
+      id: "lan-1",
+      label: "Workstation",
+      address: "192.168.1.44",
+      createdAt: "2026-12-13T11:00:00.000Z",
+      lastSeenAt: "2026-12-13T11:10:00.000Z",
+      expiresAt: "2027-01-12T11:00:00.000Z",
+      current: false,
+    });
+    expect(classifyRemoteDevice(mobilePaired)).toBe("mobile");
+    expect(classifyRemoteDevice(sshAttach)).toBe("ssh-attach");
+    expect(classifyRemoteDevice(lan)).toBe("lan");
+
+    expect(RevokeDeviceResponse.parse({ ok: true, revoked: true, id: "mob-pair-1" })).toEqual({
+      ok: true,
+      revoked: true,
+      id: "mob-pair-1",
+    });
+    expect(RevokeDeviceResponse.parse({ ok: true, revoked: false, id: "mob-pair-1" })).toEqual({
+      ok: true,
+      revoked: false,
+      id: "mob-pair-1",
+    });
+    expect(RevokeAllDevicesResponse.parse({ ok: true })).toEqual({ ok: true });
+    expect(() =>
+      RevokeDeviceResponse.parse({
+        enabled: false,
+        passwordSet: false,
+        passwordSetAt: null,
+        listening: "loopback",
+        port: 4318,
+        addresses: [],
+        candidates: [],
+        devices: [],
+        remote: false,
+      }),
+    ).toThrow();
+    expect(() => RevokeDeviceResponse.parse({ ok: true, id: "mob-pair-1" })).toThrow();
+    expect(() => RevokeAllDevicesResponse.parse({ ok: false })).toThrow();
   });
 
   it("rejects missing, non-boolean, or conflicting network status and device wire aliases", () => {

@@ -211,6 +211,8 @@ const RemoteDeviceShape = z.object({
   label: z.string(),
   address: z.string().nullable(),
   boundHost: z.string().optional(),
+  scope: z.string().min(1).optional(),
+  platform: z.string().min(1).optional(),
   createdAt: Timestamp,
   lastSeenAt: Timestamp.nullable(),
   expiresAt: Timestamp,
@@ -219,6 +221,32 @@ const RemoteDeviceShape = z.object({
 
 export const RemoteDevice = z.preprocess(normalizeRemoteDeviceWire, RemoteDeviceShape);
 export type RemoteDevice = z.infer<typeof RemoteDevice>;
+
+export const RevokeDeviceResponse = z.object({
+  ok: z.literal(true),
+  revoked: z.boolean(),
+  id: z.string().min(1),
+});
+export type RevokeDeviceResponse = z.infer<typeof RevokeDeviceResponse>;
+
+export const RevokeAllDevicesResponse = z.object({
+  ok: z.literal(true),
+});
+export type RevokeAllDevicesResponse = z.infer<typeof RevokeAllDevicesResponse>;
+
+export type RemoteDeviceKind = "mobile" | "ssh-attach" | "lan";
+
+export function classifyRemoteDevice(device: RemoteDevice): RemoteDeviceKind {
+  if (device.scope === "desktop:attach") return "ssh-attach";
+  if (
+    device.address === "tailscale-serve" ||
+    device.platform ||
+    device.scope?.startsWith("mobile:")
+  ) {
+    return "mobile";
+  }
+  return "lan";
+}
 
 const NetworkStatusShape = z.object({
   enabled: z.boolean(),
