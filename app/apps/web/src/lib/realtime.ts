@@ -13,6 +13,7 @@ import {
 } from "@codeden/contracts";
 import type { QueryClient } from "@tanstack/react-query";
 import { usageKeys } from "@/components/usage/api";
+import { resolveComposerOrigin } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { recordAfSnapshotCards } from "./af-diagnostics";
@@ -231,11 +232,38 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     return queryClient.getQueryData<Snapshot>(snapshotKey) ?? snap;
   };
 
+  const syncPersistentHostEnvironment = async () => {
+    if (client.kind !== "http" || typeof fetch !== "function") return;
+    const origin = resolveComposerOrigin();
+    if (!origin) return;
+    try {
+      const res = await fetch(`${origin}/.well-known/afdesk/environment`, {
+        credentials: "include",
+      });
+      if (!res.ok) return;
+      const body: unknown = await res.json();
+      if (
+        body &&
+        typeof body === "object" &&
+        "environmentId" in body &&
+        typeof body.environmentId === "string" &&
+        body.environmentId.length > 0 &&
+        !stopped
+      ) {
+        conn().setHostEnvironmentId(body.environmentId);
+      }
+    } catch {
+      return;
+    }
+  };
+
   const recoverRestart = async () => {
     const read = snapshotReadGuard(queryClient);
     try {
       const snap = await client.getSnapshot();
       recordAfSnapshotCards(snap.af, { fromLiveUpdate: true });
+      if (stopped) return;
+      await syncPersistentHostEnvironment();
       if (stopped) return;
       const next = mergeGuardedSnapshot(
         queryClient.getQueryData<Snapshot>(snapshotKey),
@@ -250,10 +278,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       retryDelay = 500;
       conn().setSeq(next.seq);
       conn().setRunner(next.runner, next.runners);
-      const restartScope = next.afInboxVersion?.serverId ?? next.runner.runnerId ?? null;
-      if (restartScope) {
-        conn().setAccountScope(restartScope);
-      }
       invalidateOtherQueries();
       connect(next.seq);
     } catch {
@@ -377,14 +401,12 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     try {
       const snap = await loadInitial();
       if (stopped) return;
+      await syncPersistentHostEnvironment();
+      if (stopped) return;
       startupRetryDelay = 1000;
       conn().setAuth("ok");
       conn().setSeq(snap.seq);
       conn().setRunner(snap.runner, snap.runners);
-      const snapshotScope = snap.afInboxVersion?.serverId ?? snap.runner.runnerId ?? null;
-      if (snapshotScope) {
-        conn().setAccountScope(snapshotScope);
-      }
       if (snap.hostMode) {
         conn().setHostMode(snap.hostMode);
       }

@@ -187,26 +187,40 @@ useConnectionStore.subscribe((next, prev) => {
     return;
   }
   const hydrated = getHydratedDraftScope();
+  const envChanged = prev.hostEnvironmentId !== next.hostEnvironmentId;
   const hostChanged = prev.hostInstanceId !== next.hostInstanceId;
   const accountChanged = prev.accountScope !== next.accountScope;
-  if (
-    (hostChanged &&
-      ((prev.hostInstanceId !== null && next.hostInstanceId !== prev.hostInstanceId) ||
-        (hydrated?.hostInstanceId !== null &&
-          hydrated?.hostInstanceId !== undefined &&
-          next.hostInstanceId !== null &&
-          next.hostInstanceId !== hydrated.hostInstanceId))) ||
-    (accountChanged &&
-      ((prev.accountScope !== null && next.accountScope !== prev.accountScope) ||
-        (hydrated?.accountScope !== null &&
-          hydrated?.accountScope !== undefined &&
-          next.accountScope !== null &&
-          next.accountScope !== hydrated.accountScope)))
-  ) {
+  const usesPersistentEnv =
+    next.hostEnvironmentId !== null ||
+    prev.hostEnvironmentId !== null ||
+    (hydrated?.hostEnvironmentId !== null && hydrated?.hostEnvironmentId !== undefined);
+  const envMismatch =
+    envChanged &&
+    ((prev.hostEnvironmentId !== null && next.hostEnvironmentId !== prev.hostEnvironmentId) ||
+      (hydrated?.hostEnvironmentId !== null &&
+        hydrated?.hostEnvironmentId !== undefined &&
+        next.hostEnvironmentId !== null &&
+        next.hostEnvironmentId !== hydrated.hostEnvironmentId));
+  const fallbackHostMismatch =
+    !usesPersistentEnv &&
+    hostChanged &&
+    ((prev.hostInstanceId !== null && next.hostInstanceId !== prev.hostInstanceId) ||
+      (hydrated?.hostInstanceId !== null &&
+        hydrated?.hostInstanceId !== undefined &&
+        next.hostInstanceId !== null &&
+        next.hostInstanceId !== hydrated.hostInstanceId));
+  const accountMismatch =
+    accountChanged &&
+    ((prev.accountScope !== null && next.accountScope !== prev.accountScope) ||
+      (hydrated?.accountScope !== null &&
+        hydrated?.accountScope !== undefined &&
+        next.accountScope !== null &&
+        next.accountScope !== hydrated.accountScope));
+  if (envMismatch || fallbackHostMismatch || accountMismatch) {
     purgePersistedComposerDrafts();
     return;
   }
-  if (hostChanged || accountChanged) {
+  if (envChanged || hostChanged || accountChanged) {
     writeScopedComposerDrafts(useComposerStore.getState().drafts);
   }
 });

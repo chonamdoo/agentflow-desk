@@ -12,6 +12,7 @@ export type DraftStorageWarning = "quota_exceeded" | "cap_exceeded" | null;
 export interface DraftScopeSnapshot {
   readonly origin: string;
   readonly hostInstanceId: string | null;
+  readonly hostEnvironmentId: string | null;
   readonly accountScope: string | null;
 }
 
@@ -19,6 +20,7 @@ interface PersistedScopedDraftEnvelope {
   readonly v: 1;
   readonly origin: string;
   readonly hostInstanceId: string | null;
+  readonly hostEnvironmentId?: string | null;
   readonly accountScope: string | null;
   readonly epoch: number;
   readonly drafts: Record<string, Draft>;
@@ -171,6 +173,7 @@ export function writeScopedComposerDrafts(drafts: Record<string, Draft>): DraftS
     v: 1,
     origin: resolveComposerOrigin(),
     hostInstanceId: conn.hostInstanceId ?? hydratedDraftScope?.hostInstanceId ?? null,
+    hostEnvironmentId: conn.hostEnvironmentId ?? hydratedDraftScope?.hostEnvironmentId ?? null,
     accountScope: conn.accountScope ?? hydratedDraftScope?.accountScope ?? null,
     epoch: draftAuthEpoch,
     drafts: scoped,
@@ -243,7 +246,21 @@ export function readScopedComposerDrafts(): Record<string, Draft> {
       storage.removeItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY);
       return {};
     }
+    const envelopeEnvironmentId =
+      typeof envelope.hostEnvironmentId === "string" && envelope.hostEnvironmentId.length > 0
+        ? envelope.hostEnvironmentId
+        : null;
     if (
+      conn.hostEnvironmentId !== null &&
+      envelopeEnvironmentId !== null &&
+      envelopeEnvironmentId !== conn.hostEnvironmentId
+    ) {
+      storage.removeItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY);
+      return {};
+    }
+    if (
+      conn.hostEnvironmentId === null &&
+      envelopeEnvironmentId === null &&
       conn.hostInstanceId !== null &&
       envelope.hostInstanceId !== null &&
       envelope.hostInstanceId !== conn.hostInstanceId
@@ -263,6 +280,7 @@ export function readScopedComposerDrafts(): Record<string, Draft> {
     hydratedDraftScope = {
       origin: envelope.origin,
       hostInstanceId: envelope.hostInstanceId ?? null,
+      hostEnvironmentId: envelopeEnvironmentId,
       accountScope: envelope.accountScope ?? null,
     };
 

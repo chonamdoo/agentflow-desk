@@ -625,8 +625,15 @@ export function NetworkSettings() {
     onError: (e) => toast.error(t("settings.network.changeError"), { description: e.message }),
   });
   const signOut = useMutation({
-    mutationFn: (id: string | null) =>
-      id ? client.network.signOutDevice(id) : client.network.signOutAll(),
+    mutationFn: (id: string | null) => {
+      const devices = status?.devices ?? [];
+      if (id) {
+        const isCurrent = devices.some((d) => d.id === id && d.current);
+        return client.network.signOutDevice(id, { isCurrent });
+      }
+      const includesCurrent = devices.some((d) => d.current);
+      return client.network.signOutAll({ includesCurrent });
+    },
     onSuccess: apply,
     onError: (e) => toast.error(t("settings.network.signOutError"), { description: e.message }),
   });

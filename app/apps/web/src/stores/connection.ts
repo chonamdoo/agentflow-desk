@@ -19,9 +19,11 @@ interface ConnectionState {
   hostCanResume: boolean;
   headlessHost: boolean;
   hostInstanceId: string | null;
+  hostEnvironmentId: string | null;
   accountScope: string | null;
   setSocket: (socket: SocketState) => void;
   setAuth: (auth: AuthState) => void;
+  setHostEnvironmentId: (hostEnvironmentId: string | null) => void;
   setAccountScope: (accountScope: string | null) => void;
   setSeq: (seq: number) => void;
   setRunner: (runner: RunnerConnectionStatus, runners?: RunnerRecord[]) => void;
@@ -47,6 +49,7 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
   hostCanResume: false,
   headlessHost: false,
   hostInstanceId: null,
+  hostEnvironmentId: null,
   accountScope: null,
   setSocket: (socket) => set({ socket }),
   setAuth: (auth) =>
@@ -54,6 +57,7 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
       auth,
       ...(auth === "unauthorized" ? { accountScope: null } : { accountScope: state.accountScope }),
     })),
+  setHostEnvironmentId: (hostEnvironmentId) => set({ hostEnvironmentId }),
   setAccountScope: (accountScope) => set({ accountScope }),
   setSeq: (seq) => set({ seq }),
   setRunner: (runner, runners) => set(runners ? { runner, runners } : { runner }),
@@ -112,6 +116,7 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
       hostCanResume: false,
       headlessHost: false,
       hostInstanceId: null,
+      hostEnvironmentId: null,
       accountScope: null,
     }),
 }));

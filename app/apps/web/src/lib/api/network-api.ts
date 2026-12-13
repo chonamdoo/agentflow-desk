@@ -28,8 +28,8 @@ export interface NetworkApi {
   setPassword(
     input: { password: string } | { generate: true },
   ): Promise<SetNetworkPasswordResponse>;
-  signOutDevice(id: string): Promise<NetworkStatus>;
-  signOutAll(): Promise<NetworkStatus>;
+  signOutDevice(id: string, options?: { isCurrent?: boolean }): Promise<NetworkStatus>;
+  signOutAll(options?: { includesCurrent?: boolean }): Promise<NetworkStatus>;
   readonly tailscale: TailscaleNetworkApi;
 }
 
@@ -47,13 +47,24 @@ export function httpNetworkApi(http: Fetcher): NetworkApi {
     setEnabled: (enabled) => http.call("PUT", "/network", { enabled }, parse),
     setPassword: (input) =>
       http.post("/network/password", input, (v) => SetNetworkPasswordResponse.parse(v)),
-    signOutDevice: (id) => {
-      purgePersistedComposerDrafts();
-      return http.call("DELETE", `/network/devices/${encodeURIComponent(id)}`, undefined, parse);
+    signOutDevice: async (id, options) => {
+      const next = await http.call(
+        "DELETE",
+        `/network/devices/${encodeURIComponent(id)}`,
+        undefined,
+        parse,
+      );
+      if (options?.isCurrent) {
+        purgePersistedComposerDrafts();
+      }
+      return next;
     },
-    signOutAll: () => {
-      purgePersistedComposerDrafts();
-      return http.call("DELETE", "/network/devices", undefined, parse);
+    signOutAll: async (options) => {
+      const next = await http.call("DELETE", "/network/devices", undefined, parse);
+      if (options?.includesCurrent) {
+        purgePersistedComposerDrafts();
+      }
+      return next;
     },
     tailscale: {
       status: () => http.get("/network/tailscale", parseTailscale),
@@ -73,8 +84,10 @@ export function httpAuthApi(origin: string): AuthApi {
       return AuthStatus.parse(await res.json());
     },
     async signOut() {
-      purgePersistedComposerDrafts();
-      await fetch(`${base}/sign-out`, { method: "POST", credentials: "include" });
+      const res = await fetch(`${base}/sign-out`, { method: "POST", credentials: "include" });
+      if (res.ok || res.status === 401) {
+        purgePersistedComposerDrafts();
+      }
     },
   };
 }

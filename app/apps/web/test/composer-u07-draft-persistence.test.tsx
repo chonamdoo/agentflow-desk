@@ -1,3 +1,4 @@
+import { QueryClient } from "@tanstack/react-query";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionComposer } from "@/components/composer/composer";
@@ -5,6 +6,7 @@ import { ComposerBox } from "@/components/composer/composer-box";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { httpAuthApi, httpNetworkApi } from "@/lib/api/network-api";
+import { startRealtime } from "@/lib/realtime";
 import {
   COMPOSER_SCOPED_DRAFT_STORAGE_KEY,
   type ComposerAttachment,
@@ -43,6 +45,7 @@ beforeEach(() => {
     socket: "open",
     disconnected: false,
     hostInstanceId: "host-alpha",
+    hostEnvironmentId: null,
     accountScope: "acct-alpha",
   });
   useComposerStore.setState({ drafts: {}, storageWarning: null });
@@ -212,6 +215,11 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
     };
     const netApi = httpNetworkApi(fakeFetcher as unknown as Parameters<typeof httpNetworkApi>[0]);
     await netApi.signOutAll();
+    expect(getDraft(useComposerStore.getState(), newKey)).toEqual({
+      text: "@doc.md before signout-all",
+      attachments: [att],
+    });
+    await netApi.signOutAll({ includesCurrent: true });
     expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
     expect(localStorage.getItem(LEGACY_LOCAL_KEY)).toBeNull();
     expect(getDraft(useComposerStore.getState(), newKey)).toEqual({ text: "", attachments: [] });
@@ -340,5 +348,200 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
     });
     expect(readScopedComposerDrafts()[session.id]).toBeUndefined();
     expect(client.sendMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves drafts across server restarts with new ephemeral serverId and instanceId while purging on persistent environment or account switch", async () => {
+    const newKey = newSessionDraftKey("proj-restart");
+    const sessionKey = "sess-restart-1";
+    const att = makeFileAttachment("att-restart", "restart.txt", "keep-across-restart");
+
+    useConnectionStore.setState({
+      auth: "ok",
+      socket: "open",
+      disconnected: false,
+      hostInstanceId: "boot-inst-1",
+      hostEnvironmentId: null,
+      accountScope: null,
+    });
+
+    const baseClient = createMockClient();
+    const initialSnap = await baseClient.getSnapshot();
+    let bootSeq = 1;
+    const subscribeRef: { current: ((msg: unknown) => void) | null } = { current: null };
+    const httpLikeClient = {
+      ...baseClient,
+      kind: "http" as const,
+      getSnapshot: vi.fn(async () => ({
+        ...initialSnap,
+        seq: initialSnap.seq + bootSeq,
+        afInboxVersion: {
+          serverId: `ephemeral-server-${bootSeq}`,
+          revision: bootSeq,
+        },
+      })),
+      getHealth: vi.fn(async () => ({
+        ok: true as const,
+        name: "agentflow" as const,
+        version: "0.1.0",
+        uptimeSec: 1,
+        instanceId: `boot-inst-${bootSeq}`,
+      })),
+      subscribe: vi.fn((_seq: number, handler: (msg: unknown) => void) => {
+        subscribeRef.current = handler;
+        return () => {
+          subscribeRef.current = null;
+        };
+      }),
+    };
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ ok: true, schema: 1, environmentId: "env-same-datadir" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const stop = startRealtime(
+      httpLikeClient as unknown as Parameters<typeof startRealtime>[0],
+      queryClient,
+    );
+
+    try {
+      await waitFor(() => {
+        expect(useConnectionStore.getState().hostEnvironmentId).toBe("env-same-datadir");
+      });
+      expect(useConnectionStore.getState().accountScope).toBeNull();
+
+      useComposerStore.getState().setText(newKey, "@README.md survives server restart");
+      useComposerStore.getState().addAttachments(newKey, [att]);
+      useComposerStore.getState().setText(sessionKey, "@package.json survives server restart");
+      useComposerStore.getState().addAttachments(sessionKey, [att]);
+
+      bootSeq = 2;
+      subscribeRef.current?.({
+        type: "resync",
+        reason: "server_restarted",
+        seq: initialSnap.seq + 2,
+      });
+      useConnectionStore.getState().markHealthy(Date.now(), { instanceId: "boot-inst-2" });
+
+      await waitFor(() => {
+        expect(httpLikeClient.getSnapshot).toHaveBeenCalledTimes(2);
+      });
+      expect(useConnectionStore.getState().accountScope).toBeNull();
+      expect(useConnectionStore.getState().hostEnvironmentId).toBe("env-same-datadir");
+      expect(getDraft(useComposerStore.getState(), newKey)).toEqual({
+        text: "@README.md survives server restart",
+        attachments: [att],
+      });
+      expect(getDraft(useComposerStore.getState(), sessionKey)).toEqual({
+        text: "@package.json survives server restart",
+        attachments: [att],
+      });
+
+      useComposerStore.setState({ drafts: {} });
+      await useComposerStore.persist.rehydrate();
+      expect(getDraft(useComposerStore.getState(), newKey)).toEqual({
+        text: "@README.md survives server restart",
+        attachments: [att],
+      });
+      expect(getDraft(useComposerStore.getState(), sessionKey)).toEqual({
+        text: "@package.json survives server restart",
+        attachments: [att],
+      });
+
+      useConnectionStore.getState().setHostEnvironmentId("env-different-datadir");
+      expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
+      expect(getDraft(useComposerStore.getState(), newKey)).toEqual({ text: "", attachments: [] });
+      expect(getDraft(useComposerStore.getState(), sessionKey)).toEqual({
+        text: "",
+        attachments: [],
+      });
+
+      useConnectionStore.getState().setAccountScope("acct-alpha");
+      useComposerStore.getState().setText(sessionKey, "@secret.md acct-alpha");
+      useComposerStore.getState().addAttachments(sessionKey, [att]);
+      useConnectionStore.getState().setAccountScope("acct-beta");
+      expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
+      expect(getDraft(useComposerStore.getState(), sessionKey)).toEqual({
+        text: "",
+        attachments: [],
+      });
+    } finally {
+      stop();
+    }
+  });
+
+  it("preserves drafts when revoking another device or when revoke fails, and purges only on confirmed self-revoke or sign-out", async () => {
+    const draftKey = newSessionDraftKey("proj-revoke");
+    const att = makeFileAttachment("att-revoke", "keep.txt", "unsent-work");
+    const okStatus = {
+      enabled: false,
+      passwordSet: false,
+      passwordSetAt: null,
+      listening: "loopback",
+      port: 4317,
+      addresses: [],
+      candidates: [],
+      devices: [],
+      remote: false,
+    };
+
+    const callMock = vi.fn().mockResolvedValue(okStatus);
+    const fakeFetcher = {
+      get: vi.fn(),
+      post: vi.fn(),
+      call: callMock,
+      raw: vi.fn(),
+    };
+    const netApi = httpNetworkApi(fakeFetcher as unknown as Parameters<typeof httpNetworkApi>[0]);
+
+    useComposerStore.getState().setText(draftKey, "@README.md keep while revoking phone");
+    useComposerStore.getState().addAttachments(draftKey, [att]);
+
+    await netApi.signOutDevice("dev-other-phone");
+    expect(getDraft(useComposerStore.getState(), draftKey)).toEqual({
+      text: "@README.md keep while revoking phone",
+      attachments: [att],
+    });
+    expect(readScopedComposerDrafts()[draftKey]?.attachments).toEqual([att]);
+
+    callMock.mockRejectedValueOnce(new Error("Server error 500"));
+    await expect(netApi.signOutDevice("dev-other-phone")).rejects.toThrow("Server error 500");
+    expect(getDraft(useComposerStore.getState(), draftKey)).toEqual({
+      text: "@README.md keep while revoking phone",
+      attachments: [att],
+    });
+
+    callMock.mockRejectedValueOnce(new Error("Server error 500"));
+    await expect(
+      netApi.signOutDevice("dev-current", { isCurrent: true }),
+    ).rejects.toThrow("Server error 500");
+    expect(getDraft(useComposerStore.getState(), draftKey)).toEqual({
+      text: "@README.md keep while revoking phone",
+      attachments: [att],
+    });
+
+    callMock.mockResolvedValueOnce(okStatus);
+    await netApi.signOutDevice("dev-current", { isCurrent: true });
+    expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
+    expect(getDraft(useComposerStore.getState(), draftKey)).toEqual({ text: "", attachments: [] });
+
+    useComposerStore.getState().setText(draftKey, "@README.md keep on failed signOut");
+    useComposerStore.getState().addAttachments(draftKey, [att]);
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(null, { status: 500 }));
+    await httpAuthApi("http://localhost:4317").signOut();
+    expect(getDraft(useComposerStore.getState(), draftKey)).toEqual({
+      text: "@README.md keep on failed signOut",
+      attachments: [att],
+    });
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(null, { status: 401 }));
+    await httpAuthApi("http://localhost:4317").signOut();
+    expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
+    expect(getDraft(useComposerStore.getState(), draftKey)).toEqual({ text: "", attachments: [] });
   });
 });
