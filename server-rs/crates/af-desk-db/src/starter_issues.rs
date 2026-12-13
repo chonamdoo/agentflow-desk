@@ -261,30 +261,105 @@ fn parse_explicit_repo_slug(raw: &str) -> Option<ExplicitRepo> {
     parse_explicit_repo_parts(owner, repo)
 }
 
-fn parse_valid_host(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let without_scheme = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or(trimmed);
-    let authority = without_scheme.split(['/', '?', '#']).next()?;
-    if authority.is_empty() || authority.contains('@') {
+fn strip_http_scheme(raw: &str) -> Option<(u16, &str)> {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        Some((443, &raw[8..]))
+    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        Some((80, &raw[7..]))
+    } else {
+        None
+    }
+}
+
+fn parse_port(raw: &str) -> Option<u16> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let host = authority
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if host.is_empty()
-        || host == "issue.invalid"
-        || host.ends_with(".invalid")
-        || host == "localhost"
-        || host == "127.0.0.1"
+    raw.parse::<u16>().ok().filter(|&p| p > 0)
+}
+
+fn is_forbidden_host_literal(host_lower: &str) -> bool {
+    if host_lower.is_empty()
+        || host_lower == "issue.invalid"
+        || host_lower.ends_with(".invalid")
+        || host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+    {
+        return true;
+    }
+    if let Ok(ip) = host_lower.parse::<std::net::IpAddr>() {
+        return ip.is_loopback() || ip.is_unspecified();
+    }
+    false
+}
+
+fn parse_authority_host_key(authority: &str, default_port: Option<u16>) -> Option<String> {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
     {
         return None;
     }
-    Some(host)
+    let (host_raw, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (inside, after) = rest.split_once(']')?;
+        if inside.is_empty() || inside.contains('[') || inside.contains(']') {
+            return None;
+        }
+        inside.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = if after.is_empty() {
+            None
+        } else {
+            let port_str = after.strip_prefix(':')?;
+            Some(parse_port(port_str)?)
+        };
+        (inside, port)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return None;
+        }
+        let colon_count = authority.bytes().filter(|&b| b == b':').count();
+        if colon_count > 1 {
+            return None;
+        }
+        if let Some((h, p)) = authority.split_once(':') {
+            (h, Some(parse_port(p)?))
+        } else {
+            (authority, None)
+        }
+    };
+    let host_lower = host_raw.to_ascii_lowercase();
+    if is_forbidden_host_literal(&host_lower) {
+        return None;
+    }
+    let formatted_host = if host_lower.contains(':') {
+        format!("[{host_lower}]")
+    } else {
+        host_lower
+    };
+    let effective_port = port.filter(|p| Some(*p) != default_port);
+    Some(match effective_port {
+        Some(p) => format!("{formatted_host}:{p}"),
+        None => formatted_host,
+    })
+}
+
+fn parse_valid_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (default_port, rest) = if let Some((def_port, after_scheme)) = strip_http_scheme(trimmed) {
+        (Some(def_port), after_scheme)
+    } else if trimmed.contains("://") {
+        return None;
+    } else {
+        (None, trimmed)
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    parse_authority_host_key(authority, default_port)
 }
 
 fn resolve_explicit_project_repo(project: &ProjectRecord) -> Option<ExplicitRepo> {
@@ -292,12 +367,9 @@ fn resolve_explicit_project_repo(project: &ProjectRecord) -> Option<ExplicitRepo
         return None;
     }
     let gh = project.github.as_ref()?;
-    let explicit_host = gh
-        .get("host")
-        .or_else(|| gh.get("url"))
-        .or_else(|| gh.get("htmlUrl"))
-        .and_then(Value::as_str)
-        .and_then(parse_valid_host);
+    let explicit_host = ["host", "url", "htmlUrl"]
+        .into_iter()
+        .find_map(|k| gh.get(k).and_then(Value::as_str).and_then(parse_valid_host));
     if let (Some(owner), Some(name)) = (
         gh.get("owner").and_then(Value::as_str),
         gh.get("repo")
@@ -322,15 +394,10 @@ fn resolve_explicit_project_repo(project: &ProjectRecord) -> Option<ExplicitRepo
 
 fn parse_issue_url(raw: &str) -> Option<ParsedIssueUrl> {
     let trimmed = raw.trim();
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let (default_port, rest) = strip_http_scheme(trimmed)?;
     let without_query_frag = rest.split(['?', '#']).next()?;
     let (authority, path) = without_query_frag.split_once('/')?;
-    if authority.is_empty() || authority.contains('@') {
-        return None;
-    }
-    let host = parse_valid_host(authority)?;
+    let host = parse_authority_host_key(authority, Some(default_port))?;
     let path_trimmed = path.trim_end_matches('/');
     let mut segs = path_trimmed.split('/');
     let owner = segs.next()?;
@@ -2601,5 +2668,111 @@ mod tests {
             reval_wrong_host.status,
             StarterIssueRevalidationStatus::NotLinked
         );
+    }
+
+    #[test]
+    fn issue_url_and_host_parser_enforce_scheme_port_ipv6_and_fallback_keys() {
+        let upper = parse_issue_url("HTTPS://github.com/acme/desk/issues/80").expect("uppercase");
+        assert_eq!(upper.host, "github.com");
+        assert_eq!(upper.repo, "acme/desk");
+        assert_eq!(upper.number, 80);
+
+        let default_port =
+            parse_issue_url("https://github.com:443/acme/desk/issues/80").expect("default port");
+        assert_eq!(default_port.host, "github.com");
+
+        let custom_port =
+            parse_issue_url("https://github.com:8443/acme/desk/issues/80").expect("custom port");
+        assert_eq!(custom_port.host, "github.com:8443");
+        assert_ne!(custom_port.host, upper.host);
+
+        assert!(parse_issue_url("https://github.com:notaport/acme/desk/issues/80").is_none());
+        assert!(parse_issue_url("https://github.com:0/acme/desk/issues/80").is_none());
+        assert!(parse_issue_url("https://github.com:1:2/acme/desk/issues/80").is_none());
+        assert!(parse_issue_url("http://[::1]/acme/desk/issues/80").is_none());
+        assert!(parse_issue_url("http://[::1]:8080/acme/desk/issues/80").is_none());
+        assert!(parse_issue_url("ssh://git@github.com/acme/desk/issues/80").is_none());
+        assert!(parse_valid_host("ssh://git@github.com/acme/desk").is_none());
+        assert!(parse_valid_host("javascript:alert(1)").is_none());
+        assert!(parse_valid_host("http://[::1]:8080").is_none());
+        assert_eq!(
+            parse_valid_host("HTTPS://github.com:443/acme/desk").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            parse_valid_host("https://github.com:8443/acme/desk").as_deref(),
+            Some("github.com:8443")
+        );
+
+        let (db, _dir) = open_test_db("starter-issues-port-fallback");
+        let now = DateTime::parse_from_rfc3339("2026-12-13T03:10:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let synced = "2026-12-13T03:09:00Z";
+        seed_project(
+            &db,
+            "p-port",
+            Some(json!({
+                "owner": "acme",
+                "repo": "desk",
+                "host": "",
+                "url": "https://github.com/acme/desk"
+            })),
+            None,
+        );
+        seed_sync_state(&db, "p-port", Some(synced), None);
+        seed_issue(
+            &db,
+            "p-port",
+            81,
+            "Port mismatch test",
+            "open",
+            "https://github.com/acme/desk/issues/81",
+            "SECRET 81",
+            synced,
+        );
+        seed_issue(
+            &db,
+            "p-port",
+            82,
+            "Uppercase scheme match",
+            "open",
+            "https://github.com/acme/desk/issues/82",
+            "SECRET 82",
+            synced,
+        );
+        seed_session(
+            &db,
+            "s-81-custom-port",
+            "p-port",
+            Some("Wrong port"),
+            "idle",
+            Some(json!({ "number": 81, "url": "https://github.com:8443/acme/desk/issues/81" })),
+            "2026-12-13T03:08:00Z",
+            None,
+            None,
+        );
+        seed_session(
+            &db,
+            "s-82-upper-scheme",
+            "p-port",
+            Some("Upper scheme"),
+            "idle",
+            Some(json!({ "number": 82, "url": "HTTPS://github.com:443/acme/desk/issues/82" })),
+            "2026-12-13T03:07:00Z",
+            None,
+            None,
+        );
+        let res = db
+            .list_starter_issues_at(
+                "p-port",
+                3,
+                now,
+                DEFAULT_STARTER_ISSUES_STALE_AFTER_SEC,
+                &[],
+            )
+            .expect("list port filtered");
+        assert_eq!(res.items.len(), 1);
+        assert_eq!(res.items[0].number, 82);
     }
 }

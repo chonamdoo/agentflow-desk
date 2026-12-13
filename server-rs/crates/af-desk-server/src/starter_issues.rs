@@ -515,6 +515,7 @@ mod tests {
         let state = Arc::new(Batch2State::default());
         let ingress = IngressMode::Local;
         for mode in [
+            crate::config::HostMode::BootHold,
             crate::config::HostMode::Quarantine,
             crate::config::HostMode::Adopting,
         ] {
