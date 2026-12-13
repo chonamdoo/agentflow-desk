@@ -122,30 +122,27 @@ export function AmbientTopBar({
         data-testid="ambient-bar"
         data-estop={estopActive ? "active" : "idle"}
         className={cn(
-          "hidden shrink-0 items-center gap-2.5 border-b px-4 text-xs sm:flex sm:h-10",
+          "hidden shrink-0 items-center gap-3 border-b px-5 text-[14px] sm:flex sm:h-14",
           estopActive
-            ? "border-[color-mix(in_oklch,var(--failed,var(--status-failed))_44%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_10%,var(--s1,var(--card)))]"
-            : "border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]",
+            ? "border-[var(--halt-line)] bg-[var(--halt-bg)]"
+            : "border-[var(--line)] bg-[var(--bg)]",
         )}
       >
-        <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5 overflow-hidden">
           {estopActive ? (
             <span
               data-testid="ambient-estop-latched"
-              className="inline-flex items-center gap-1.5 rounded-full bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_14%,transparent)] px-2.5 py-0.5 text-2xs font-semibold text-[var(--failed,var(--status-failed))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed,var(--status-failed))_36%,transparent)]"
+              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--halt-line)] bg-[var(--halt-bg)] px-2.5 py-0.5 text-[12px] font-semibold text-[var(--halt-ink)]"
             >
-              <AlertTriangle className="size-3 shrink-0" />
+              <AlertTriangle className="size-3.5 shrink-0" />
               <span>{t("ambient.estopLatched")}</span>
             </span>
           ) : (
-            <span className="inline-flex items-center gap-1.5 text-2xs text-muted-foreground tabular-nums">
+            <span className="inline-flex items-center gap-2 text-[13px] font-medium text-[var(--fg3)] tabular-nums">
               <span
-                className="size-1.5 rounded-full"
+                className="size-2 rounded-full"
                 style={{
-                  background:
-                    runningCount > 0
-                      ? "var(--running, var(--status-running))"
-                      : "var(--done, var(--status-done))",
+                  background: runningCount > 0 ? "var(--running)" : "var(--done)",
                 }}
               />
               <span>
@@ -160,16 +157,9 @@ export function AmbientTopBar({
             <Link
               to="/inbox"
               data-testid="ambient-needs-you"
-              className="ds-press inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-2xs font-semibold tabular-nums"
-              style={{
-                color: "var(--needs, var(--status-waiting))",
-                background:
-                  "color-mix(in oklch, var(--needs, var(--status-waiting)) 15%, transparent)",
-                boxShadow:
-                  "inset 0 0 0 1px color-mix(in oklch, var(--needs, var(--status-waiting)) 30%, transparent)",
-              }}
+              className="ds-press inline-flex items-center gap-1.5 rounded-full border border-[var(--warn-line)] bg-[var(--warn-bg)] px-2.5 py-0.5 text-[12px] font-semibold text-[var(--warn)] tabular-nums"
             >
-              <AlertCircle className="size-3 shrink-0" />
+              <AlertCircle className="size-3.5 shrink-0" />
               <span>{t("ambient.needsYou", { count: openInbox.length })}</span>
             </Link>
           )}
@@ -177,14 +167,7 @@ export function AmbientTopBar({
           {afHold && (
             <span
               data-testid="ambient-hold-chip"
-              className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-3xs font-medium"
-              style={{
-                color: "var(--needs, var(--status-waiting))",
-                background:
-                  "color-mix(in oklch, var(--needs, var(--status-waiting)) 12%, transparent)",
-                boxShadow:
-                  "inset 0 0 0 1px color-mix(in oklch, var(--needs, var(--status-waiting)) 28%, transparent)",
-              }}
+              className="inline-flex items-center gap-1 rounded-full border border-[var(--warn-line)] bg-[var(--warn-bg)] px-2.5 py-0.5 font-mono text-[11px] font-medium text-[var(--warn)]"
             >
               {t("ambient.hold", { mode: afHold.mode })}
             </span>
@@ -194,14 +177,7 @@ export function AmbientTopBar({
             <span
               data-testid="ambient-scope-grade"
               title="이 환경에서는 취소 뒤에 남는 프로세스가 없다는 것을 보증하지 않습니다. 취소는 접수되고, 새 실행은 막히고, 알려진 프로세스는 끝냅니다."
-              className="hidden items-center gap-1 rounded-full px-2 py-0.5 font-mono text-3xs lg:inline-flex"
-              style={{
-                color: "var(--refusal, var(--muted-foreground))",
-                background:
-                  "color-mix(in oklch, var(--refusal, var(--muted-foreground)) 12%, transparent)",
-                boxShadow:
-                  "inset 0 0 0 1px color-mix(in oklch, var(--refusal, var(--muted-foreground)) 26%, transparent)",
-              }}
+              className="hidden items-center gap-1 rounded-full border border-[var(--line)] bg-[var(--s2)] px-2.5 py-0.5 font-mono text-[11px] text-[var(--fg3)] lg:inline-flex"
             >
               <Shield className="size-3 shrink-0" />
               <span>{t("ambient.grade", { grade: limitedGrade })}</span>
@@ -209,14 +185,14 @@ export function AmbientTopBar({
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-2">
           <button
             type="button"
             data-testid="ambient-palette-trigger"
             onClick={() => openPalette(true)}
-            className="ds-press inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--s2,var(--secondary))] px-2.5 text-2xs font-medium text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line-2,var(--border)),var(--lift-1)] hover:bg-[var(--s3,var(--accent))] hover:shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),inset_0_0_0_1px_var(--line-2,var(--border)),var(--lift-2)]"
+            className="ds-press inline-flex h-9 pointer-coarse:h-11 items-center gap-1.5 rounded-[10px] border border-[var(--line)] bg-[var(--s1)] px-[11px] text-[13px] font-medium text-[var(--fg3)] transition-colors hover:bg-[var(--s2)] hover:text-[var(--fg)]"
           >
-            <Search className="size-3 text-muted-foreground" />
+            <Search className="size-3.5 text-[var(--fg3)]" />
             <Hotkey keys={formatCombo(shortcut("palette").combo)} />
           </button>
 
@@ -226,10 +202,10 @@ export function AmbientTopBar({
             onClick={openEstopDialog}
             disabled={estopBusy}
             className={cn(
-              "ds-press inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-2xs font-semibold",
+              "ds-press inline-flex h-9 pointer-coarse:h-11 items-center gap-1.5 rounded-[10px] border px-3 text-[13px] font-semibold transition-colors",
               estopActive
-                ? "bg-[var(--failed,var(--status-failed))] text-white shadow-[var(--lift-1)] hover:opacity-90"
-                : "bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_15%,transparent)] text-[var(--failed,var(--status-failed))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed,var(--status-failed))_30%,transparent)] hover:bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_22%,transparent)]",
+                ? "border-[var(--failed)] bg-[var(--failed)] text-[var(--action-ink)] hover:opacity-90"
+                : "border-[var(--halt-line)] bg-[var(--halt-bg)] text-[var(--halt-ink)] hover:brightness-105",
             )}
           >
             <Square className="size-2.5 fill-current" />
@@ -440,7 +416,7 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
   return (
     <footer
       data-testid="ambient-footer"
-      className="statusbar hidden h-[30px] shrink-0 font-mono sm:flex"
+      className="statusbar hidden h-[30px] shrink-0 tabular-nums sm:flex"
     >
       <span className="sb" data-testid="statusbar-connection">
         <span className="dot" style={{ background: dotColor }} />

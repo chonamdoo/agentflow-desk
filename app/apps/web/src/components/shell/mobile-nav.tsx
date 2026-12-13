@@ -19,7 +19,10 @@ export function MobileNavButton({ className }: { className?: string }) {
     <Button
       variant="ghost"
       size="icon"
-      className={cn("-ml-2 shrink-0 text-muted-foreground", className)}
+      className={cn(
+        "-ml-2 min-h-11 min-w-11 shrink-0 rounded-[11px] text-[var(--fg3)] hover:bg-[var(--s2)] hover:text-[var(--fg)]",
+        className,
+      )}
       onClick={() => setNavOpen(true)}
       aria-label={t("nav.openMenu")}
       data-testid="mobile-nav-button"
@@ -49,7 +52,7 @@ export function MobileNavDrawer() {
       <SheetContent
         side="left"
         showCloseButton={false}
-        className="gap-0 border-sidebar-border bg-[var(--sunk,var(--sidebar))] p-0 data-[side=left]:w-[min(20rem,88vw)] data-[side=left]:sm:max-w-none"
+        className="gap-0 border-[var(--line)] bg-[var(--rail)] p-0 data-[side=left]:w-[min(20rem,88vw)] data-[side=left]:sm:max-w-none"
         data-testid="mobile-nav"
       >
         <SheetTitle className="sr-only">{t("nav.navigation")}</SheetTitle>

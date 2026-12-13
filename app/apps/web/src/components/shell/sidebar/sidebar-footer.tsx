@@ -30,7 +30,7 @@ function IconButton({
         <Button
           variant="ghost"
           size="icon-sm"
-          className="shrink-0 text-muted-foreground"
+          className="size-8 pointer-coarse:size-11 shrink-0 rounded-[10px] text-[var(--fg3)] hover:bg-[var(--s2)] hover:text-[var(--fg)]"
           onClick={onClick}
           aria-label={label}
           data-testid={testId}
@@ -64,7 +64,7 @@ export function SidebarFooter({ compact = false }: { compact?: boolean }) {
   return (
     <div
       className={cn(
-        "flex border-t border-sidebar-border p-2",
+        "flex border-t border-[var(--line)] px-2.5 py-[7px]",
         compact ? "flex-col items-center gap-1" : "items-center gap-0.5",
       )}
     >

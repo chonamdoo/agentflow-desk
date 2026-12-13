@@ -13,7 +13,7 @@ const PERSISTABLE_RIGHT_TABS: ReadonlySet<RightTab> = new Set([
   "side-chat",
 ]);
 
-export const SIDEBAR = { min: 220, max: 420, default: 268, rail: 56 } as const;
+export const SIDEBAR = { min: 220, max: 420, default: 236, rail: 56 } as const;
 export const RIGHT = { min: 340, max: 900, default: 460 } as const;
 const MIN_CHAT_WIDTH = 320;
 

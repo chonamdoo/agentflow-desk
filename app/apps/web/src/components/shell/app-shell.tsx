@@ -86,7 +86,10 @@ export function AppShell() {
   const isDisconnected = Boolean(remoteDisconnect);
 
   return (
-    <div className="flex h-dvh overflow-hidden bg-background text-foreground">
+    <div
+      data-e810-shell="true"
+      className="flex h-dvh overflow-hidden bg-[var(--bg)] text-[var(--fg)]"
+    >
       {inlineSidebar && (
         <div
           inert={isDisconnected || undefined}
