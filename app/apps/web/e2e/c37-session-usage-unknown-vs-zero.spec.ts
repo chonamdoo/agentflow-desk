@@ -9,12 +9,12 @@ async function openSessionDetails(page: Page): Promise<void> {
   const reading = page.getByTestId("context-window-reading");
   if (await reading.isVisible().catch(() => false)) return;
   const moreBtn = page
-    .locator('button[aria-label="More"], button[aria-label="더 보기"]')
+    .locator('button[aria-label="More"], button[aria-label="더보기"]')
     .first();
   await expect(moreBtn).toBeVisible({ timeout: 15_000 });
   await moreBtn.click();
   const detailsItem = page
-    .locator('[role="menuitem"]', { hasText: /Session details|세션 상세|대화 상세/i })
+    .locator('[role="menuitem"]', { hasText: /Session details|세션 세부 정보/i })
     .first();
   await expect(detailsItem).toBeVisible({ timeout: 5_000 });
   await detailsItem.click();
