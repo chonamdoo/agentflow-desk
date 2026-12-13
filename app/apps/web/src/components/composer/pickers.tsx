@@ -1,5 +1,5 @@
 import type { AutonomyLevel } from "@codeden/contracts";
-import { Check, ClipboardList } from "lucide-react";
+import { Check, ChevronDown, ClipboardList } from "lucide-react";
 import { useId } from "react";
 import { useTapTooltip } from "@/components/common/tap-tooltip";
 import { AUTONOMY, AUTONOMY_LEVELS } from "@/components/thread/autonomy";
@@ -144,11 +144,13 @@ export function AutonomyPicker({
           variant="ghost"
           size="sm"
           className={TRIGGER_CLASS}
+          data-composer-picker="permissions"
           aria-label="Permissions"
           disabled={disabled}
         >
           <a.icon className={cn("size-3.5", a.tone)} />
           {a.short}
+          <ChevronDown className="size-4" aria-hidden />
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-80" data-testid="permissions-menu">

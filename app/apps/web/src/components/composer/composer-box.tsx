@@ -68,6 +68,7 @@ export function ComposerBox({
   onCaret,
   textareaRef,
   combobox,
+  shortcuts,
   menu,
   pinnedBanner,
   options,
@@ -82,6 +83,7 @@ export function ComposerBox({
   onCaret?: (caret: number) => void;
   textareaRef?: RefObject<HTMLTextAreaElement | null>;
   combobox?: { listId: string; open: boolean; activeId?: string };
+  shortcuts?: "all" | "commands" | "mentions";
   menu?: ReactNode;
   pinnedBanner?: ReactNode;
   options?: ReactNode;
@@ -117,6 +119,26 @@ export function ComposerBox({
     }
   }, [focusToken, ref]);
 
+  const openSuggestions = (prefix: "@" | "/") => {
+    const field = ref.current;
+    if (!field) return;
+    const start = prefix === "/" ? 0 : field.selectionStart;
+    const before = draft.text.slice(0, start);
+    const token = start && !/\s$/.test(before) ? " @" : prefix;
+    const text =
+      prefix === "/" && draft.text.startsWith("/")
+        ? draft.text
+        : before + token + draft.text.slice(start);
+    const caret = start + token.length;
+    field.focus();
+    setText(draftKey, text);
+    requestAnimationFrame(() => {
+      if (field.value !== text || !field.isConnected) return;
+      field.setSelectionRange(caret, caret);
+      onCaret?.(caret);
+    });
+  };
+
   const attach = async (files: File[]) => {
     if (files.length === 0) return;
     const current = getDraft(useComposerStore.getState(), draftKey).attachments;
@@ -144,7 +166,7 @@ export function ComposerBox({
   };
 
   return (
-    <div className="mx-auto w-full max-w-[46rem] px-3 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-6 sm:pb-6">
+    <div className="message-dock">
       <div className="relative">
         {menu}
         {pinnedBanner}
@@ -158,8 +180,8 @@ export function ComposerBox({
           onDragLeave={() => setDragging(false)}
           onDrop={onDrop}
           className={cn(
-            "m-0 min-w-0 p-0 border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] transition-[border-color,box-shadow,transform] duration-[var(--dur-2)] ease-[var(--e-spring)] focus-within:border-[color-mix(in_oklch,var(--fg,var(--foreground))_28%,transparent)] focus-within:shadow-[0_0_0_3px_color-mix(in_oklch,var(--ring)_22%,transparent),var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))]",
-            pinnedBanner ? "rounded-b-[16px] border-t-0" : "rounded-[16px]",
+            "message-box",
+            pinnedBanner && "rounded-t-none border-t-0",
             dragging &&
               "border-dashed border-[color-mix(in_oklch,var(--ember,var(--primary))_60%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_4%,var(--s1,var(--card)))]",
           )}
@@ -190,10 +212,10 @@ export function ComposerBox({
                   "aria-activedescendant": combobox.open ? combobox.activeId : undefined,
                 }
               : {})}
-            className="keep block max-h-64 min-h-[56px] w-full resize-none bg-transparent px-4 pt-3.5 pb-1 text-[14px] leading-relaxed tracking-normal outline-none [field-sizing:content] placeholder:text-muted-foreground/70"
+            className="message-body keep"
           />
           <DictationStrip dictation={dictation} />
-          <div className="flex flex-wrap items-center gap-0.5 gap-y-1 px-2 pb-2">
+          <div className="message-tools">
             <input
               ref={fileInput}
               type="file"
@@ -219,8 +241,18 @@ export function ComposerBox({
               </TooltipTrigger>
               <TooltipContent>{t("composer.attachTooltip")}</TooltipContent>
             </Tooltip>
+            {shortcuts && shortcuts !== "commands" && (
+              <Button type="button" variant="ghost" size="sm" onClick={() => openSuggestions("@")}>
+                @ {t("composer.mention")}
+              </Button>
+            )}
+            {shortcuts && shortcuts !== "mentions" && (
+              <Button type="button" variant="ghost" size="sm" onClick={() => openSuggestions("/")}>
+                / {t("composer.skillsGroup")}
+              </Button>
+            )}
             {options}
-            <div className="ml-auto flex items-center gap-1">
+            <div className="message-send">
               {actions}
               <VoiceButton dictation={dictation} />
               {children}

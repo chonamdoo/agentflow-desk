@@ -158,6 +158,13 @@ export function Composer({
       onKeyDown={onKeyDown}
       onCaret={setCaret}
       textareaRef={ref}
+      shortcuts={
+        source.kind === "project" && !source.provider
+          ? "mentions"
+          : source.kind === "role" && !source.projectId
+            ? "commands"
+            : "all"
+      }
       combobox={{
         listId,
         open: suggestions.open,
@@ -242,6 +249,7 @@ export function Composer({
               : t("role.send")
           }
         >
+          {!running && <span className="message-submit-label">{t("role.send")}</span>}
           {running ? mode === "steer" && canSteer ? <Zap /> : <ListPlus /> : <ArrowUp />}
         </Button>
       )}

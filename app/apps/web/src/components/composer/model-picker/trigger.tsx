@@ -53,6 +53,7 @@ export function PickerTrigger({
     .join(", ");
   return (
     <Button
+      data-composer-picker="model"
       variant="ghost"
       size="sm"
       aria-label={label}

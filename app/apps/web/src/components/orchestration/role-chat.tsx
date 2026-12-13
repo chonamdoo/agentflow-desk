@@ -285,6 +285,7 @@ export function StartComposer({
         onKeyDown={onKeyDown}
         onCaret={setCaret}
         textareaRef={ref}
+        shortcuts={projectId ? "all" : "commands"}
         combobox={
           suggestions.open
             ? {
@@ -359,6 +360,7 @@ export function StartComposer({
           disabled={!canSend || isBusy}
           aria-label={t("role.send")}
         >
+          <span className="message-submit-label">{t("role.send")}</span>
           <ArrowUp />
         </Button>
       </ComposerBox>

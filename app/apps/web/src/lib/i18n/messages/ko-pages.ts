@@ -300,6 +300,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "composer.boxAria": "메시지 입력창",
   "composer.messageAria": "메시지",
   "composer.attachAria": "파일 첨부",
+  "composer.mention": "멘션",
   "composer.attachTooltip": "파일을 첨부하거나 이미지를 붙여넣으세요",
   "composer.tooLargeTitle": "파일당 최대 {maxMb} MB까지 첨부할 수 있습니다.",
   "composer.whileRunning": "응답이 진행 중일 때",

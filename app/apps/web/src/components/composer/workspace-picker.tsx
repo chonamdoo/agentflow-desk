@@ -20,7 +20,7 @@ export function WorkspacePicker({ path }: { path: string }) {
       <DropdownMenuTrigger asChild>
         <Button variant="ghost" size="sm" className={TRIGGER_CLASS} aria-label="Workspace">
           <FolderOpen className="size-3.5" />
-          Project folder
+          <span className="sr-only">Project folder</span>
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-80" data-testid="workspace-menu">

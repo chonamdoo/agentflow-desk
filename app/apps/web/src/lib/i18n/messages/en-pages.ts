@@ -295,6 +295,7 @@ export const enPages = {
   "composer.boxAria": "Message composer",
   "composer.messageAria": "Message",
   "composer.attachAria": "Attach files",
+  "composer.mention": "Mention",
   "composer.attachTooltip": "Attach files or paste an image",
   "composer.tooLargeTitle": "Files can be up to {maxMb} MB each.",
   "composer.whileRunning": "While a turn runs",
