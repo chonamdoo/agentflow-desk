@@ -1078,8 +1078,8 @@ impl<'a> GenUiFrame<'a> {
         let mut header = div()
             .flex()
             .items_center()
-            .gap_2()
-            .mb_3()
+            .gap(px(space::S2U))
+            .mb(px(space::S3U))
             .text_xs()
             .text_color(rgb(palette.fg4))
             .child(
@@ -1101,7 +1101,7 @@ impl<'a> GenUiFrame<'a> {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1p5()
+                    .gap(px(space::S1_5U))
                     .text_xs()
                     .text_color(rgb(palette.running))
                     .child(
@@ -1138,8 +1138,8 @@ impl<'a> GenUiFrame<'a> {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .px_4()
-                    .py_3p5()
+                    .px(px(space::S4U))
+                    .py(px(space::S3_5U))
                     .child(header)
                     .child(body),
             )
@@ -1330,8 +1330,8 @@ fn render_resolved_genui_view(
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(6.0))
-            .py(px(4.0))
+            .gap(px(space::S1_5U))
+            .py(px(space::S1U))
             .child(body)
     }
 }
@@ -1496,7 +1496,11 @@ pub fn render_genui_block_default(
 }
 
 fn render_block_heading(title: &str, subtitle: Option<&str>, palette: &ThemePalette) -> Div {
-    let mut header = div().flex().flex_col().gap_1().mb_3();
+    let mut header = div()
+        .flex()
+        .flex_col()
+        .gap(px(space::S1U))
+        .mb(px(space::S3U));
     if !title.trim().is_empty() {
         header = header.child(
             div()
@@ -1947,8 +1951,7 @@ impl Element for GenUiFormFieldElement {
         } else {
             Pixels::ZERO
         };
-        let text_origin_y =
-            bounds.top() + (bounds.size.height - px(type_scale::LH_BODY)) * space::legacy::PX0_5;
+        let text_origin_y = bounds.top() + (bounds.size.height - px(type_scale::LH_BODY)) * 0.5;
         let origin = point(bounds.left() + pad_x - scroll_x, text_origin_y);
         model.update(cx, |state, _| {
             state.line = Some(line.clone());
@@ -2188,8 +2191,8 @@ fn render_form_body(
         if field.is_numeric() {
             label_row = label_row.child(
                 div()
-                    .px_1p5()
-                    .py_0p5()
+                    .px(px(space::S1_5U))
+                    .py(px(space::S0_5U))
                     .rounded(px(radius::XS))
                     .bg(rgb(palette.s2))
                     .text_size(px(type_scale::XS3))
@@ -2260,8 +2263,8 @@ fn render_form_body(
 
     let (btn_bg, btn_fg) = primary_action_style(palette, can_submit);
     let mut submit_btn = div()
-        .px_3()
-        .py_1p5()
+        .px(px(space::S3U))
+        .py(px(space::S1_5U))
         .rounded_md()
         .bg(btn_bg)
         .text_color(btn_fg)
@@ -2348,8 +2351,8 @@ fn render_form_body(
         div()
             .flex()
             .items_center()
-            .gap_3()
-            .pt_1()
+            .gap(px(space::S3U))
+            .pt(px(space::S1U))
             .child(
                 div()
                     .flex_1()
@@ -2416,7 +2419,7 @@ fn render_choice_list_body(
     let mut container = div()
         .flex()
         .flex_col()
-        .gap_1p5()
+        .gap(px(space::S1_5U))
         .child(render_block_heading(title, subtitle, palette));
 
     let two_step =
@@ -2471,9 +2474,9 @@ fn render_choice_list_body(
         let mut row = div()
             .flex()
             .items_center()
-            .gap_2p5()
-            .px_3()
-            .py_2()
+            .gap(px(space::S2_5U))
+            .px(px(space::S3U))
+            .py(px(space::S2U))
             .rounded_md()
             .border_1()
             .border_color(if active {
@@ -2498,7 +2501,13 @@ fn render_choice_list_body(
                     .child(if active { "✓" } else { "○" }),
             )
             .child({
-                let mut col = div().flex_1().min_w_0().flex().flex_col().gap_0p5().child(
+                let mut col = div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S0_5U));
+                col = col.child(
                     div()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
@@ -3017,7 +3026,7 @@ fn render_progress_group_body(
     let mut container = div()
         .flex()
         .flex_col()
-        .gap_2p5()
+        .gap(px(space::S2_5U))
         .child(render_block_heading(title, subtitle, palette));
 
     for item in items {
@@ -3034,7 +3043,13 @@ fn render_progress_group_body(
             rgb(ctx.accent_hex)
         };
 
-        let mut text_col = div().flex_1().min_w_0().flex().flex_col().gap_0p5().child(
+        let mut text_col = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(space::S0_5U));
+        text_col = text_col.child(
             div()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
@@ -3050,14 +3065,19 @@ fn render_progress_group_body(
             );
         }
 
+        let status_row = div()
+            .flex()
+            .items_center()
+            .gap(px(space::S2U))
+            .child(text_col);
         container = container.child(
             div()
                 .flex()
                 .flex_col()
-                .gap_1p5()
-                .py_1()
+                .gap(px(space::S1_5U))
+                .py(px(space::S1U))
                 .child(
-                    div().flex().items_center().gap_2().child(text_col).child(
+                    status_row.child(
                         div()
                             .text_xs()
                             .text_color(if done {
@@ -3231,9 +3251,9 @@ fn render_markdown_preview_lines(markdown: &str, palette: &ThemePalette) -> Div 
         .min_w_0()
         .flex()
         .flex_col()
-        .gap_1p5()
-        .px_3()
-        .py_2p5()
+        .gap(px(space::S1_5U))
+        .px(px(space::S3U))
+        .py(px(space::S2_5U))
         .bg(palette.bot_prose_bg())
         .border_t_1()
         .border_color(rgba(palette.line));
@@ -3253,8 +3273,8 @@ fn render_markdown_preview_lines(markdown: &str, palette: &ThemePalette) -> Div 
                 div()
                     .w_full()
                     .min_w_0()
-                    .px_2p5()
-                    .py_1()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::XS))
                     .bg(rgb(palette.sunk))
                     .font_family(MONO_FONT_FAMILY)
@@ -3288,7 +3308,7 @@ fn render_markdown_preview_lines(markdown: &str, palette: &ThemePalette) -> Div 
                 div()
                     .flex()
                     .items_start()
-                    .gap_2()
+                    .gap(px(space::S2U))
                     .text_size(px(type_scale::UI))
                     .line_height(px(type_scale::LH_BODY))
                     .text_color(rgb(palette.fg2))
@@ -3319,7 +3339,7 @@ fn render_preview_card_body(
     palette: &ThemePalette,
     accent_hex: u32,
 ) -> Div {
-    let mut header_row = div().flex().items_center().gap_2().child(
+    let mut header_row = div().flex().items_center().gap(px(space::S2U)).child(
         div()
             .flex_1()
             .min_w_0()
@@ -3337,8 +3357,8 @@ fn render_preview_card_body(
         header_row = header_row.child(
             div()
                 .flex_shrink_0()
-                .px_2()
-                .py_0p5()
+                .px(px(space::S2U))
+                .py(px(space::S0_5U))
                 .rounded(px(radius::XS))
                 .bg(rgb(palette.s2))
                 .font_family(MONO_FONT_FAMILY)
@@ -3351,7 +3371,12 @@ fn render_preview_card_body(
         header_row = header_row.child(status_pill(palette, "•", "공개 중", StatusTone::Done));
     }
 
-    let mut body = div().flex().flex_col().gap_1p5().p_3().child(header_row);
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap(px(space::S1_5U))
+        .p(px(space::S3U))
+        .child(header_row);
     if let Some(subtitle) = preview
         .subtitle
         .as_deref()
@@ -3378,7 +3403,7 @@ fn render_preview_card_body(
         };
         body = body.child(
             div()
-                .pt_1()
+                .pt(px(space::S1U))
                 .text_xs()
                 .text_color(if preview.has_safe_url() {
                     rgb(accent_hex)
@@ -3432,8 +3457,8 @@ fn render_preview_card_body(
             div()
                 .w_full()
                 .min_w_0()
-                .px_3()
-                .py_2p5()
+                .px(px(space::S3U))
+                .py(px(space::S2_5U))
                 .bg(rgb(palette.sunk))
                 .border_t_1()
                 .border_color(rgba(palette.line))
@@ -3497,7 +3522,12 @@ fn render_breakdown_body(
         }
     }
 
-    let mut rows_col = div().w_full().min_w_0().flex().flex_col().gap_2();
+    let mut rows_col = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U));
     for (idx, item) in state.breakdown.items.iter().enumerate() {
         let amount = item.safe_amount();
         let share = state.breakdown.share_for(amount);
@@ -3516,8 +3546,8 @@ fn render_breakdown_body(
             .min_w_0()
             .flex()
             .items_center()
-            .gap_2()
-            .py_1()
+            .gap(px(space::S2U))
+            .py(px(space::S1U))
             .child(
                 div()
                     .w(px(8.0))
@@ -3565,8 +3595,8 @@ fn render_breakdown_body(
                 "-",
                 palette,
             )
-            .px_2()
-            .py_0p5()
+            .px(px(space::S2U))
+            .py(px(space::S0_5U))
             .rounded(px(radius::XS))
             .on_mouse_down(MouseButton::Left, move |_event, window, _cx| {
                 if let Ok(mut guard) = breakdown_state_store().lock() {
@@ -3590,8 +3620,8 @@ fn render_breakdown_body(
                 "+",
                 palette,
             )
-            .px_2()
-            .py_0p5()
+            .px(px(space::S2U))
+            .py(px(space::S0_5U))
             .rounded(px(radius::XS))
             .on_mouse_down(MouseButton::Left, move |_event, window, _cx| {
                 if let Ok(mut guard) = breakdown_state_store().lock() {
@@ -3624,8 +3654,8 @@ fn render_breakdown_body(
         .flex()
         .items_center()
         .justify_between()
-        .gap_2()
-        .pt_2p5()
+        .gap(px(space::S2U))
+        .pt(px(space::S2_5U))
         .border_t_1()
         .border_color(rgba(palette.line))
         .child(
@@ -3636,7 +3666,7 @@ fn render_breakdown_body(
                 .child(total_label),
         )
         .child({
-            let mut right = div().flex().items_center().gap_1().child(
+            let mut right = div().flex().items_center().gap(px(space::S1U)).child(
                 div()
                     .font_family(MONO_FONT_FAMILY)
                     .text_sm()
@@ -3663,9 +3693,9 @@ fn render_breakdown_body(
         .min_w_0()
         .flex()
         .flex_col()
-        .gap_3()
-        .px_4()
-        .py_3p5()
+        .gap(px(space::S3U))
+        .px(px(space::S4U))
+        .py(px(space::S3_5U))
         .rounded(px(radius::LG))
         .bg(rgb(palette.s1))
         .border_1()
@@ -3685,8 +3715,8 @@ fn render_breakdown_body(
             submit_label.unwrap_or("보내기").to_string()
         };
         let mut submit_btn = div()
-            .px_3()
-            .py_1p5()
+            .px(px(space::S3U))
+            .py(px(space::S1_5U))
             .rounded_md()
             .bg(btn_bg)
             .text_color(btn_fg)
@@ -3724,7 +3754,7 @@ fn render_breakdown_body(
         total_row = div()
             .flex()
             .items_center()
-            .gap_3()
+            .gap(px(space::S3U))
             .child(
                 div()
                     .flex_1()
@@ -3757,7 +3787,11 @@ fn render_toggle_group_body(
         })
         .count();
 
-    let mut header = div().flex().items_center().gap_2().mb_2();
+    let mut header = div()
+        .flex()
+        .items_center()
+        .gap(px(space::S2U))
+        .mb(px(space::S2U));
     if !title.trim().is_empty() {
         header = header.child(
             div()
@@ -3780,7 +3814,7 @@ fn render_toggle_group_body(
     if let Some(sub) = subtitle.map(str::trim).filter(|s| !s.is_empty()) {
         container = container.child(
             div()
-                .mb_2()
+                .mb(px(space::S2U))
                 .text_xs()
                 .text_color(rgb(palette.fg3))
                 .child(sub.to_string()),
@@ -3846,7 +3880,13 @@ fn render_toggle_group_body(
             );
         }
 
-        let mut label_col = div().flex_1().min_w_0().flex().flex_col().gap_0p5().child(
+        let mut label_col = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(space::S0_5U));
+        label_col = label_col.child(
             div()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
@@ -3865,8 +3905,8 @@ fn render_toggle_group_body(
         let mut row = div()
             .flex()
             .items_center()
-            .gap_3()
-            .py_2p5()
+            .gap(px(space::S3U))
+            .py(px(space::S2_5U))
             .child(label_col)
             .child(switch);
         if let Some(probe) = ctx.layout_probe.clone() {
@@ -3953,7 +3993,7 @@ fn render_fallback_body(
                 palette,
             )
             .px(px(space::S2U))
-            .py(px(2.0))
+            .py(px(space::S0_5U))
             .rounded(px(radius::SM))
             .on_click(move |_, window, _| {
                 if let Ok(mut guard) = fallback_diag_store().lock() {
@@ -3987,7 +4027,7 @@ fn render_fallback_body(
             div()
                 .w_full()
                 .px(px(space::S2U))
-                .py(px(6.0))
+                .py(px(space::S1_5U))
                 .rounded(px(radius::SM))
                 .bg(rgb(palette.s2))
                 .border_1()
@@ -4469,7 +4509,7 @@ fn render_room_action_proposal_card_inner(
                 body = body.child(header_el);
             }
             let can_click = ctx.enabled && state.is_actionable() && ctx.on_select.is_some();
-            let mut options_col = div().w_full().flex().flex_col().gap(px(6.0));
+            let mut options_col = div().w_full().flex().flex_col().gap(px(space::S1_5U));
             if let Some(probe) = options_bounds_out {
                 options_col = options_col.on_children_prepainted(move |kids, _, _| {
                     *probe.borrow_mut() = kids;
@@ -4483,7 +4523,7 @@ fn render_room_action_proposal_card_inner(
                     .max_w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(space::S0_5U))
                     .child(
                         div()
                             .text_size(px(type_scale::UI))
