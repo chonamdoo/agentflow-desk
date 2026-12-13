@@ -457,7 +457,7 @@ impl<'a> Extractor<'a> {
         }
 
         loop {
-            let unwrapped = unwrap_outer_parens_and_ts_suffix(code, code_only, s, e);
+            let unwrapped = unwrap_outer_parens(code, code_only, s, e);
             if unwrapped == (s, e) {
                 break;
             }
@@ -515,6 +515,12 @@ impl<'a> Extractor<'a> {
             for (ps, pe) in plus_parts {
                 self.eval_expr(ps, pe, ExprMode::ClassValue, ctx.deeper());
             }
+            return;
+        }
+
+        let stripped = strip_ts_postfix_assertion(code, code_only, s, e);
+        if stripped != (s, e) {
+            self.eval_expr(stripped.0, stripped.1, mode, ctx.deeper());
             return;
         }
 
@@ -661,6 +667,9 @@ impl<'a> Extractor<'a> {
         let code = &self.lexed.code_no_strings;
         let code_only = &self.lexed.code_only;
         let (mut s, mut e) = trim_span(code_only.as_bytes(), rhs_range.0, rhs_range.1);
+        if s >= e {
+            return;
+        }
         loop {
             let unwrapped = unwrap_outer_parens_and_ts_suffix(code, code_only, s, e);
             if unwrapped == (s, e) {
@@ -779,19 +788,48 @@ fn is_inside_jsx_opening_tag(code: &str, code_only: &str, attr_start: usize) -> 
 }
 
 fn find_matching_generic_open_backward(bytes: &[u8], close_gt: usize) -> Option<usize> {
-    let mut depth = 0usize;
+    let mut angle = 0usize;
+    let mut brace = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
     let mut i = close_gt + 1;
     while i > 0 {
         i -= 1;
         match bytes[i] {
-            b'>' => depth += 1,
-            b'<' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
+            b'}' => brace += 1,
+            b'{' => {
+                if brace == 0 {
+                    return None;
+                }
+                brace -= 1;
+            }
+            b')' => paren += 1,
+            b'(' => {
+                if paren == 0 {
+                    return None;
+                }
+                paren -= 1;
+            }
+            b']' => bracket += 1,
+            b'[' => {
+                if bracket == 0 {
+                    return None;
+                }
+                bracket -= 1;
+            }
+            b'>' if brace == 0 && paren == 0 && bracket == 0 => {
+                if i > 0 && bytes[i - 1] == b'=' {
+                    continue;
+                }
+                angle += 1;
+            }
+            b'<' if brace == 0 && paren == 0 && bracket == 0 => {
+                angle = angle.saturating_sub(1);
+                if angle == 0 {
                     return Some(i);
                 }
             }
-            b';' | b'{' | b'}' => return None,
+            b';' if brace == 0 && paren == 0 && bracket == 0 => return None,
             _ => {}
         }
     }
@@ -828,17 +866,182 @@ fn is_object_literal_prop_position(code: &str, prop_start: usize) -> bool {
                     {
                         return false;
                     }
+                    if is_js_var_decl_prefix(code, i)
+                        || ends_with_word(prefix, "import")
+                        || ends_with_word(prefix, "as")
+                        || ends_with_word(prefix, "satisfies")
+                        || ends_with_word(prefix, "extends")
+                        || ends_with_word(prefix, "implements")
+                        || prefix.ends_with('<')
+                    {
+                        return false;
+                    }
                     if let Some(stripped) = prefix.strip_suffix(':') {
                         let before_colon = stripped.trim_end();
-                        if before_colon.ends_with('}') || before_colon.ends_with(')') {
+                        if before_colon.ends_with('}')
+                            || before_colon.ends_with(')')
+                            || is_typed_var_decl_colon(before_colon)
+                        {
                             return false;
                         }
+                    }
+                    if let Some(close_brace) = find_matching_delim(code, i, b'{', b'}') {
+                        let mut after_close = close_brace + 1;
+                        while after_close < bytes.len() && bytes[after_close].is_ascii_whitespace()
+                        {
+                            after_close += 1;
+                        }
+                        if after_close < bytes.len() {
+                            if bytes[after_close] == b':' {
+                                return false;
+                            }
+                            if bytes[after_close] == b'='
+                                && bytes.get(after_close + 1) != Some(&b'=')
+                                && bytes.get(after_close + 1) != Some(&b'>')
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    if is_inside_fn_param_parens(code, i) {
+                        return false;
                     }
                     return true;
                 }
                 depth -= 1;
             }
             _ => {}
+        }
+    }
+    false
+}
+
+fn ends_with_word(text: &str, word: &str) -> bool {
+    text.strip_suffix(word)
+        .is_some_and(|rest| rest.bytes().next_back().is_none_or(|b| !is_ident_cont(b)))
+}
+
+fn is_typed_var_decl_colon(before_colon: &str) -> bool {
+    let stmt_start = before_colon
+        .rfind([';', '{', '}', '('])
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let head = before_colon[stmt_start..].trim_start();
+    let rest = head
+        .strip_prefix("export ")
+        .map(str::trim_start)
+        .unwrap_or(head);
+    for kw in ["const ", "let ", "var "] {
+        if let Some(after_kw) = rest.strip_prefix(kw) {
+            let trimmed = after_kw.trim();
+            if is_ascii_ident(trimmed) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_inside_fn_param_parens(code: &str, open_brace: usize) -> bool {
+    let bytes = code.as_bytes();
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    let mut bracket = 0usize;
+    let mut i = open_brace;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' => paren += 1,
+            b'(' => {
+                if paren == 0 {
+                    if let Some(close_paren) = find_matching_delim(code, i, b'(', b')') {
+                        let before_paren = code[..i].trim_end();
+                        let fn_head_start = before_paren
+                            .rfind([';', '{', '}'])
+                            .map(|idx| idx + 1)
+                            .unwrap_or(0);
+                        let fn_head = before_paren[fn_head_start..].trim();
+                        if fn_head.starts_with("function")
+                            || fn_head.starts_with("export function")
+                            || fn_head.starts_with("export default function")
+                            || fn_head.starts_with("async function")
+                            || fn_head.starts_with("export async function")
+                        {
+                            return true;
+                        }
+                        if is_paren_followed_by_arrow_or_fn_body(code, close_paren + 1) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                paren -= 1;
+            }
+            b'}' => brace += 1,
+            b'{' => {
+                if brace == 0 {
+                    return false;
+                }
+                brace -= 1;
+            }
+            b']' => bracket += 1,
+            b'[' => {
+                if bracket == 0 {
+                    return false;
+                }
+                bracket -= 1;
+            }
+            b';' if paren == 0 && brace == 0 && bracket == 0 => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_paren_followed_by_arrow_or_fn_body(code: &str, start: usize) -> bool {
+    let bytes = code.as_bytes();
+    let mut i = start;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i + 1 < bytes.len() && bytes[i] == b'=' && bytes[i + 1] == b'>' {
+        return true;
+    }
+    if i < bytes.len() && bytes[i] == b':' {
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut brace = 0usize;
+        let mut angle = 0usize;
+        i += 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' => paren += 1,
+                b')' => {
+                    if paren == 0 {
+                        return false;
+                    }
+                    paren -= 1;
+                }
+                b'[' => bracket += 1,
+                b']' => bracket = bracket.saturating_sub(1),
+                b'{' => brace += 1,
+                b'}' => brace = brace.saturating_sub(1),
+                b'<' => angle += 1,
+                b'>' => {
+                    if i > 0 && bytes[i - 1] == b'=' {
+                        if paren == 0 && bracket == 0 && brace == 0 && angle == 0 {
+                            return true;
+                        }
+                    } else {
+                        angle = angle.saturating_sub(1);
+                    }
+                }
+                b';' | b',' if paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                    return false;
+                }
+                _ => {}
+            }
+            i += 1;
         }
     }
     false
@@ -993,15 +1196,11 @@ fn collect_ts_fn_param_bindings(
                 None
             };
             if let Some((scope_start, scope_end)) = body_span {
-                let mut before = j;
-                while before > 0 && bytes[before - 1].is_ascii_whitespace() {
-                    before -= 1;
-                }
-                if before > 0 && bytes[before - 1] == b')' {
+                if let Some(close_paren) = find_arrow_param_close_paren(code, j) {
                     if let Some(open_paren) =
-                        find_matching_open_backward(bytes, before - 1, b'(', b')')
+                        find_matching_open_backward(bytes, close_paren, b'(', b')')
                     {
-                        let params_slice = &code[open_paren + 1..before - 1];
+                        let params_slice = &code[open_paren + 1..close_paren];
                         for name in extract_ts_param_names(params_slice) {
                             table.insert(StaticBinding {
                                 name,
@@ -1014,6 +1213,10 @@ fn collect_ts_fn_param_bindings(
                         }
                     }
                 } else {
+                    let mut before = j;
+                    while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+                        before -= 1;
+                    }
                     let mut id_start = before;
                     while id_start > 0 && is_ident_cont(bytes[id_start - 1]) {
                         id_start -= 1;
@@ -1069,67 +1272,152 @@ fn collect_ts_var_bindings(
         }
 
         let mut cur = i + kw_len;
-        while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
-            cur += 1;
-        }
-        if cur >= bytes.len() {
-            break;
-        }
-        let (scope_start, scope_end) = enclosing_scope_for_offset(scopes, cur, code.len());
-        let require_prior_decl = scope_start != 0;
+        loop {
+            while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                cur += 1;
+            }
+            if cur >= bytes.len() {
+                break;
+            }
+            let (scope_start, scope_end) = enclosing_scope_for_offset(scopes, cur, code.len());
+            let require_prior_decl = scope_start != 0;
 
-        if matches!(bytes[cur], b'{' | b'[') {
-            let close_ch = if bytes[cur] == b'{' { b'}' } else { b']' };
-            if let Some(close) = find_matching_delim(code, cur, bytes[cur], close_ch) {
-                let mut names = Vec::new();
-                collect_ts_binding_names(&code[cur..=close], &mut names);
-                for name in names {
+            if matches!(bytes[cur], b'{' | b'[') {
+                let close_ch = if bytes[cur] == b'{' { b'}' } else { b']' };
+                if let Some(close) = find_matching_delim(code, cur, bytes[cur], close_ch) {
+                    let mut names = Vec::new();
+                    collect_ts_binding_names(&code[cur..=close], &mut names);
+                    for name in names {
+                        table.insert(StaticBinding {
+                            name,
+                            def_offset: cur,
+                            scope_start,
+                            scope_end,
+                            require_prior_decl,
+                            rhs_range: None,
+                        });
+                    }
+                    cur = close + 1;
+                    if let Some(eq_idx) = find_var_decl_equals(code, cur) {
+                        cur = find_ts_var_init_end(code, code_only, eq_idx + 1);
+                    }
+                } else {
+                    break;
+                }
+            } else if is_ident_start(bytes[cur]) {
+                let name_start = cur;
+                while cur < bytes.len() && is_ident_cont(bytes[cur]) {
+                    cur += 1;
+                }
+                let name = &code[name_start..cur];
+                let eq_pos = find_var_decl_equals(code, cur);
+                if let Some(eq_idx) = eq_pos {
+                    let rhs_start = eq_idx + 1;
+                    let rhs_end = find_ts_var_init_end(code, code_only, rhs_start);
                     table.insert(StaticBinding {
-                        name,
-                        def_offset: cur,
+                        name: name.to_string(),
+                        def_offset: name_start,
+                        scope_start,
+                        scope_end,
+                        require_prior_decl,
+                        rhs_range: Some((rhs_start, rhs_end)),
+                    });
+                    cur = rhs_end;
+                } else {
+                    table.insert(StaticBinding {
+                        name: name.to_string(),
+                        def_offset: name_start,
                         scope_start,
                         scope_end,
                         require_prior_decl,
                         rhs_range: None,
                     });
                 }
-                i = close + 1;
-                continue;
+            } else {
+                break;
             }
-        } else if is_ident_start(bytes[cur]) {
-            let name_start = cur;
-            while cur < bytes.len() && is_ident_cont(bytes[cur]) {
+
+            while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
                 cur += 1;
             }
-            let name = &code[name_start..cur];
-            let eq_pos = find_var_decl_equals(code, cur);
-            if let Some(eq_idx) = eq_pos {
-                let rhs_start = eq_idx + 1;
-                let rhs_end = find_ts_stmt_end(code, code_only, rhs_start);
-                table.insert(StaticBinding {
-                    name: name.to_string(),
-                    def_offset: name_start,
-                    scope_start,
-                    scope_end,
-                    require_prior_decl,
-                    rhs_range: Some((rhs_start, rhs_end)),
-                });
-                i = eq_idx + 1;
+            if cur < bytes.len() && bytes[cur] == b',' {
+                cur += 1;
                 continue;
             }
-            table.insert(StaticBinding {
-                name: name.to_string(),
-                def_offset: name_start,
-                scope_start,
-                scope_end,
-                require_prior_decl,
-                rhs_range: None,
-            });
-            i = cur;
-            continue;
+            break;
         }
-        i += kw_len;
+        i = cur.max(i + kw_len);
     }
+}
+
+pub(crate) fn find_arrow_param_close_paren(code: &str, arrow_pos: usize) -> Option<usize> {
+    let bytes = code.as_bytes();
+    let mut before = arrow_pos;
+    while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+        before -= 1;
+    }
+    if before > 0 && bytes[before - 1] == b')' {
+        return Some(before - 1);
+    }
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut angle = 0usize;
+    let mut i = before;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' => paren += 1,
+            b'(' => {
+                if paren == 0 {
+                    return None;
+                }
+                paren -= 1;
+            }
+            b']' => bracket += 1,
+            b'[' => {
+                if bracket == 0 {
+                    return None;
+                }
+                bracket -= 1;
+            }
+            b'}' => brace += 1,
+            b'{' => {
+                if brace == 0 {
+                    return None;
+                }
+                brace -= 1;
+            }
+            b'>' if paren == 0 && bracket == 0 && brace == 0 => {
+                if i > 0 && bytes[i - 1] == b'=' {
+                    i -= 1;
+                    continue;
+                }
+                angle += 1;
+            }
+            b'<' if paren == 0 && bracket == 0 && brace == 0 => {
+                if angle == 0 {
+                    return None;
+                }
+                angle -= 1;
+            }
+            b':' if paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                let mut prev = i;
+                while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
+                    prev -= 1;
+                }
+                if prev > 0 && bytes[prev - 1] == b')' {
+                    return Some(prev - 1);
+                }
+                return None;
+            }
+            b';' | b'=' if paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn find_var_decl_equals(code: &str, start: usize) -> Option<usize> {
@@ -1185,13 +1473,76 @@ fn find_var_decl_equals(code: &str, start: usize) -> Option<usize> {
 }
 
 pub(crate) fn find_ts_stmt_end(code_no_strings: &str, code_only: &str, start: usize) -> usize {
+    find_ts_expr_boundary(code_no_strings, code_only, start, false)
+}
+
+fn find_ts_var_init_end(code_no_strings: &str, code_only: &str, start: usize) -> usize {
+    find_ts_expr_boundary(code_no_strings, code_only, start, true)
+}
+
+fn find_ts_expr_boundary(
+    code_no_strings: &str,
+    code_only: &str,
+    start: usize,
+    stop_at_comma: bool,
+) -> usize {
     let bytes = code_no_strings.as_bytes();
     let only_bytes = code_only.as_bytes();
+    let len = bytes.len().min(only_bytes.len());
     let mut paren = 0usize;
     let mut bracket = 0usize;
     let mut brace = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut in_template_text = false;
+    let mut template_interp_braces: Vec<usize> = Vec::new();
     let mut i = start;
-    while i < bytes.len() {
+    while i < len {
+        if let Some(q) = quote {
+            if only_bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if only_bytes[i] == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if in_template_text {
+            if only_bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if only_bytes[i] == b'`' {
+                in_template_text = false;
+                i += 1;
+                continue;
+            }
+            if only_bytes[i] == b'$' && only_bytes.get(i + 1) == Some(&b'{') {
+                template_interp_braces.push(brace);
+                brace += 1;
+                in_template_text = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        match only_bytes[i] {
+            b'\'' | b'"' => {
+                quote = Some(only_bytes[i]);
+                i += 1;
+                continue;
+            }
+            b'`' => {
+                in_template_text = true;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+
         match bytes[i] {
             b'(' => paren += 1,
             b')' => {
@@ -1213,8 +1564,13 @@ pub(crate) fn find_ts_stmt_end(code_no_strings: &str, code_only: &str, start: us
                     return i;
                 }
                 brace -= 1;
+                if template_interp_braces.last().copied() == Some(brace) {
+                    template_interp_braces.pop();
+                    in_template_text = true;
+                }
             }
             b';' if paren == 0 && bracket == 0 && brace == 0 => return i,
+            b',' if stop_at_comma && paren == 0 && bracket == 0 && brace == 0 => return i,
             b'\n' if paren == 0 && bracket == 0 && brace == 0 => {
                 if is_asi_statement_boundary(only_bytes, start, i) {
                     return i;
@@ -1224,7 +1580,7 @@ pub(crate) fn find_ts_stmt_end(code_no_strings: &str, code_only: &str, start: us
         }
         i += 1;
     }
-    bytes.len()
+    len
 }
 
 fn is_asi_statement_boundary(only_bytes: &[u8], start: usize, nl_pos: usize) -> bool {
@@ -1287,7 +1643,18 @@ fn trim_span(bytes: &[u8], mut s: usize, mut e: usize) -> (usize, usize) {
     (s, e)
 }
 
-fn unwrap_outer_parens_and_ts_suffix(
+fn unwrap_outer_parens(code: &str, code_only: &str, start: usize, end: usize) -> (usize, usize) {
+    let (s, e) = trim_span(code_only.as_bytes(), start, end);
+    if s >= e {
+        return (s, e);
+    }
+    if code.as_bytes()[s] == b'(' && find_matching_delim(code, s, b'(', b')') == Some(e - 1) {
+        return trim_span(code_only.as_bytes(), s + 1, e - 1);
+    }
+    (s, e)
+}
+
+fn strip_ts_postfix_assertion(
     code: &str,
     code_only: &str,
     start: usize,
@@ -1297,9 +1664,6 @@ fn unwrap_outer_parens_and_ts_suffix(
     if s >= e {
         return (s, e);
     }
-    if code.as_bytes()[s] == b'(' && find_matching_delim(code, s, b'(', b')') == Some(e - 1) {
-        return trim_span(code_only.as_bytes(), s + 1, e - 1);
-    }
     if code.as_bytes()[e - 1] == b'!' && code_only.as_bytes()[e - 1] == b'!' {
         e -= 1;
         return trim_span(code_only.as_bytes(), s, e);
@@ -1308,6 +1672,19 @@ fn unwrap_outer_parens_and_ts_suffix(
         return trim_span(code_only.as_bytes(), s, kw_pos);
     }
     (s, e)
+}
+
+fn unwrap_outer_parens_and_ts_suffix(
+    code: &str,
+    code_only: &str,
+    start: usize,
+    end: usize,
+) -> (usize, usize) {
+    let unwrapped = unwrap_outer_parens(code, code_only, start, end);
+    if unwrapped != (start, end) {
+        return unwrapped;
+    }
+    strip_ts_postfix_assertion(code, code_only, start, end)
 }
 
 fn find_top_level_word(code: &str, start: usize, end: usize, words: &[&str]) -> Option<usize> {
@@ -1545,6 +1922,9 @@ fn parse_member_or_index_access<'a>(
     let bytes = code.as_bytes();
     if end > start && bytes[end - 1] == b']' {
         let open = find_matching_open_backward(bytes, end - 1, b'[', b']')?;
+        if open <= start {
+            return None;
+        }
         let base = code[start..open].trim();
         if is_ascii_ident(base) {
             let idx_raw = code_only[open + 1..end - 1].trim();

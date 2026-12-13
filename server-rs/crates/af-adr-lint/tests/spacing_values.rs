@@ -828,3 +828,137 @@ fn inline_spacing_checks_quoted_keys_and_ignores_string_values() {
         assert!(!web_spacing_violation(source), "{source}");
     }
 }
+
+#[test]
+fn web_syntax_class_extraction_handles_r2_edge_cases_without_panics_or_false_positives() {
+    let blocked_cases = [
+        (
+            "multiline-template-const",
+            "const cls = `\n  flex\n  p-7\n`;\nexport const C = () => <div className={cls} />;",
+        ),
+        (
+            "multiline-template-dom-assign",
+            "export function apply(el: HTMLElement) {\n  el.className = `\n    flex\n    p-100\n  `\n}",
+        ),
+        (
+            "template-with-semicolon",
+            "export function apply(el: HTMLElement) {\n  el.className = `flex; p-7`;\n}",
+        ),
+        (
+            "as-before-ternary",
+            "export const C = ({ cond }: { cond: unknown }) => <div className={cond as boolean ? \"p-4\" : \"p-7\"} />;",
+        ),
+        (
+            "as-before-or",
+            "export const C = ({ a }: { a: unknown }) => <div className={a as string || \"p-7\"} />;",
+        ),
+        (
+            "satisfies-before-nullish",
+            "export const C = ({ a }: { a: string | null }) => <div className={a satisfies string | null ?? \"p-100\"} />;",
+        ),
+        (
+            "as-before-and",
+            "export const C = ({ cond }: { cond: unknown }) => <div className={cond as boolean && \"p-7\"} />;",
+        ),
+        (
+            "as-before-plus",
+            "export const C = ({ a }: { a: unknown }) => <div className={a as string + \" p-7\"} />;",
+        ),
+        (
+            "ternary-wrapped-with-as",
+            "export const C = ({ cond }: { cond: boolean }) => <div className={(cond ? \"p-4\" : \"p-7\") as string} />;",
+        ),
+        (
+            "comma-separated-var-decl-second-bad",
+            "const a = \"p-4\", b = \"p-7\";\nexport const C = () => <div className={b} />;",
+        ),
+        (
+            "generic-jsx-with-braced-type-arg",
+            "export const C = () => <List<{ id: string }> className=\"p-7\" />;",
+        ),
+    ];
+
+    for (label, body) in blocked_cases {
+        let diff = make_added_file_diff("app/apps/web/src/components/r2-edge.tsx", body);
+        let violations = lint_diff_text(&diff, false);
+        assert!(
+            has_rule(&violations, WEB_SPACING_RULE_ID),
+            "expected {WEB_SPACING_RULE_ID} for {label}, got: {violations:?}"
+        );
+    }
+
+    let allowed = make_added_file_diff(
+        "app/apps/web/src/components/r2-clean.tsx",
+        concat!(
+            "const name = \"p-7\";\n",
+            "const pad = \"17px\";\n",
+            "const a = \"p-7\", b = \"p-4\";\n",
+            "export const CleanSecond = () => <div className={b} />;\n",
+            "export const ArrowReturnTypeClass = ({ name }: { name: string }): JSX.Element => <div className={name} />;\n",
+            "export const ArrowReturnTypeStyle = ({ pad }: { pad: string }): React.ReactNode => {\n",
+            "  return <div style={{ padding: pad }} />;\n",
+            "};\n",
+            "export function DestructTyped({ className: name }: { className?: string }) {\n",
+            "  return <div />;\n",
+            "}\n",
+            "export function DestructUntyped({ className: name }) {\n",
+            "  return <div />;\n",
+            "}\n",
+            "export const DestructArrow = ({ className: name }): JSX.Element => <div />;\n",
+            "export function DestructVar(props: { className?: string }) {\n",
+            "  const { className: name } = props;\n",
+            "  return <div />;\n",
+            "}\n",
+            "export const typedObj: { className: typeof name } = { className: \"p-4\" };\n",
+            "const emptyObj = ;\n",
+            "const arr = [1];\n",
+            "export const MalformedSafe = () => <div className={emptyObj.card}>{arr}</div>;\n",
+            "export const UnmatchedBracketSafe = () => <div className={x]} />;\n",
+        ),
+    );
+    let allowed_violations = lint_diff_text(&allowed, false);
+    assert!(
+        !has_rule(&allowed_violations, WEB_SPACING_RULE_ID),
+        "unexpected {WEB_SPACING_RULE_ID} on r2 clean cases: {allowed_violations:?}"
+    );
+}
+
+#[test]
+fn web_syntax_class_extraction_survives_empty_rhs_and_unclosed_index_inputs() {
+    let panicky_inputs = [
+        ("empty-rhs-eof", "const map ="),
+        ("empty-rhs-eof-newline", "const map =\n"),
+        (
+            "empty-rhs-then-use",
+            "const map =\nexport const C = () => <div className={map.card} />;",
+        ),
+        (
+            "unclosed-index-eof",
+            "const map = { a: \"p-7\" };\nexport const C = () => <div className={map[",
+        ),
+        (
+            "unclosed-index-in-jsx",
+            "const map = { a: \"p-4\" };\nexport const C = () => <div className={map[key} />;",
+        ),
+        (
+            "unclosed-index-multiline",
+            "const map = { a: \"p-4\" };\nexport const C = () => (\n  <div\n    className={map[\n      key\n    }\n  />\n);",
+        ),
+        (
+            "leading-bracket-then-index",
+            "[\nexport const C = () => <div className={x[0]} />;",
+        ),
+        (
+            "multiline-empty-rhs-class",
+            "export const C = () => (\n  <div\n    className={\n",
+        ),
+    ];
+    for (label, body) in panicky_inputs {
+        let diff = make_added_file_diff("app/apps/web/src/components/r2-panic.tsx", body);
+        let violations = lint_diff_text(&diff, false);
+        assert!(
+            !has_rule(&violations, WEB_SPACING_RULE_ID),
+            "unexpected {WEB_SPACING_RULE_ID} for {label}: {violations:?}"
+        );
+    }
+}

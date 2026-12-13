@@ -7,7 +7,9 @@ use crate::diff::FileDiff;
 use crate::lexer::{Language, LexedFile};
 use crate::rules::is_test_path;
 use crate::text::{is_word_end, is_word_start};
-use crate::web_class_extract::{extract_consumed_web_class_fragments, find_ts_stmt_end};
+use crate::web_class_extract::{
+    extract_consumed_web_class_fragments, find_arrow_param_close_paren, find_ts_stmt_end,
+};
 
 pub const WEB_SPACING_RULE_ID: &str = "web-direct-spacing-value";
 pub const ANDROID_SPACING_RULE_ID: &str = "android-direct-spacing-value";
@@ -2272,15 +2274,11 @@ fn collect_fn_param_bindings(
                     && bytes[after] == b'{'
                     && let Some(&(_, body_end)) = scopes.iter().find(|&&(s, _)| s == after)
                 {
-                    let mut before = j;
-                    while before > 0 && bytes[before - 1].is_ascii_whitespace() {
-                        before -= 1;
-                    }
-                    if before > 0 && bytes[before - 1] == b')' {
+                    if let Some(close_paren) = find_arrow_param_close_paren(code, j) {
                         if let Some(open_paren) =
-                            find_matching_open_paren_backward(code, before - 1)
+                            find_matching_open_paren_backward(code, close_paren)
                         {
-                            let params_slice = &code[open_paren + 1..before - 1];
+                            let params_slice = &code[open_paren + 1..close_paren];
                             for name in extract_param_names(params_slice, language) {
                                 table.insert(LocalBinding {
                                     name,
@@ -2294,6 +2292,10 @@ fn collect_fn_param_bindings(
                             }
                         }
                     } else {
+                        let mut before = j;
+                        while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+                            before -= 1;
+                        }
                         let mut id_start = before;
                         while id_start > 0
                             && (bytes[id_start - 1].is_ascii_alphanumeric()
