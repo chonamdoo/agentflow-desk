@@ -289,6 +289,43 @@ final class StateJourneyRealServerTests: XCTestCase {
         return activeRunId == nil || activeRunId?.isEmpty == true
     }
 
+    private static func requestStatus(
+        method: String,
+        url: URL,
+        token: String?,
+        jsonFields: [String: String]? = nil
+    ) async throws -> Int {
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        if let token {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        if let jsonFields {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: jsonFields)
+        }
+        let (_, response) = try await URLSession.shared.data(for: req)
+        return (response as? HTTPURLResponse)?.statusCode ?? 0
+    }
+
+    private func fetchApprovalStatus(
+        server: IsolatedJourneyServer,
+        botId: String,
+        approvalId: String
+    ) async throws -> String? {
+        let (st, body) = try await Self.requestJSON(
+            method: "GET",
+            url: server.baseURL.appendingPathComponent("/api/bots/\(botId)/approvals"),
+            token: server.token
+        )
+        XCTAssertEqual(st, 200)
+        let rows = (body["approvals"] as? [[String: Any]]) ?? (body["items"] as? [[String: Any]]) ?? []
+        let match = rows.first { row in
+            (row["approvalId"] as? String) == approvalId || (row["id"] as? String) == approvalId
+        }
+        return match?["status"] as? String
+    }
+
     private func fetchSettingsCanonical(server: IsolatedJourneyServer) async throws -> String {
         let (st, body) = try await Self.requestJSON(
             method: "GET",
@@ -389,35 +426,53 @@ final class StateJourneyRealServerTests: XCTestCase {
                         ?? ((created["approval"] as? [String: Any])?["approvalId"] as? String)
                 )
 
-                let firstPath = "/api/bots/\(approvalBotId)/approvals/\(approvalId)/\(first.rawValue)"
-                let secondPath = "/api/bots/\(approvalBotId)/approvals/\(approvalId)/\(second.rawValue)"
-                let (firstStatus, _) = try await Self.requestJSON(
+                let firstURL = server.baseURL.appendingPathComponent("/api/bots/\(approvalBotId)/approvals/\(approvalId)/\(first.rawValue)")
+                let secondURL = server.baseURL.appendingPathComponent("/api/bots/\(approvalBotId)/approvals/\(approvalId)/\(second.rawValue)")
+                async let firstTask = Self.requestStatus(
                     method: "POST",
-                    url: server.baseURL.appendingPathComponent(firstPath),
+                    url: firstURL,
                     token: standardToken,
-                    body: ["reason": "screen-1"]
+                    jsonFields: ["reason": "screen-1"]
                 )
-                XCTAssertLessThan(firstStatus, 300)
-                effects.approvalDecisions += 1
+                async let secondTask = Self.requestStatus(
+                    method: "POST",
+                    url: secondURL,
+                    token: standardToken,
+                    jsonFields: ["reason": "screen-2"]
+                )
+                let (rawFirstStatus, rawSecondStatus) = try await (firstTask, secondTask)
 
-                let (rawSecondStatus, _) = try await Self.requestJSON(
-                    method: "POST",
-                    url: server.baseURL.appendingPathComponent(secondPath),
-                    token: standardToken,
-                    body: ["reason": "screen-2"]
-                )
-                let effectiveSecond = (guardControl == .observeFault(.c17ApprovalRaceAcceptsSecondDecision)) ? 200 : rawSecondStatus
-                if effectiveSecond < 400 {
-                    effects.approvalDecisions += 1
+                let outcomes: [(action: IosJourneyApprovalAction, rawStatus: Int)] = [
+                    (first, rawFirstStatus),
+                    (second, rawSecondStatus)
+                ]
+                let observeSecondAccepted = guardControl == .observeFault(.c17ApprovalRaceAcceptsSecondDecision)
+                let observedOutcomes: [(action: IosJourneyApprovalAction, status: Int)] = outcomes.map { item in
+                    if observeSecondAccepted && item.rawStatus >= 400 {
+                        return (item.action, 200)
+                    }
+                    return (item.action, item.rawStatus)
+                }
+                let winners = observedOutcomes.filter { $0.status < 300 }
+                let rejected = observedOutcomes.filter { $0.status >= 400 }
+
+                let persistedStatus = try await fetchApprovalStatus(server: server, botId: approvalBotId, approvalId: approvalId)
+                let expectedPersistedStatus: String? = winners.count == 1
+                    ? (winners[0].action == .approve ? "approved" : "denied")
+                    : nil
+                let persistedMatchesWinner = expectedPersistedStatus != nil && persistedStatus == expectedPersistedStatus
+
+                effects.approvalDecisions += winners.count
+                if winners.count != 1 || rejected.count != 1 || !persistedMatchesWinner {
                     effects.deniedSideEffects += 1
                     return IosJourneyFailure(
                         stepIndex: idx,
                         failureCode: IosJourneyControlledMutation.c17ApprovalRaceAcceptsSecondDecision.violationCode,
-                        detail: "competing second decision \(second.rawValue) returned \(effectiveSecond)",
+                        detail: "concurrent approval race statuses=(\(rawFirstStatus),\(rawSecondStatus)) observedSuccess=\(winners.count) rejected=\(rejected.count) persisted=\(persistedStatus ?? "nil") expected=\(expectedPersistedStatus ?? "nil")",
                         sideEffects: effects
                     )
                 }
-                effects.rejectedMutationAttempts += 1
+                effects.rejectedMutationAttempts += rejected.count
 
             case .revokeAndAttemptStaleCredential(let scope, let attemptWrite):
                 let ephemeral = try await pairMobileSession(
