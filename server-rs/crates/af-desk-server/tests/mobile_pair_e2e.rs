@@ -764,9 +764,33 @@ async fn mobile_pair_e2e_flow_and_revocation() {
         serde_json::from_str(direct_hello.to_text().expect("text")).expect("json");
     assert_eq!(direct_json["type"], "hello");
 
-    let search = "/api/search/transcripts?q=project-notes";
-    let (st, _) = send_http(port, "GET", search, None, Some(&session_token), None).await;
+    let (older, newer) = {
+        let state = srv.state();
+        let db = state.db.as_ref().expect("database");
+        let seed = |name: &str| {
+            let (s, _) = db
+                .create_session(&json!({"provider":"claude", "cwd":root}))
+                .unwrap();
+            db.append_session_turn_message(
+                &s.id,
+                "messages",
+                &json!({"text":format!("project-notes {name}")}),
+                af_desk_db::write_sessions::TurnOrigin::Host,
+            )
+            .unwrap();
+            s.id
+        };
+        (seed("old"), seed("new"))
+    };
+    let first = "/api/search/transcripts?q=project-notes&includeArchived=false&limit=1";
+    let (st, page) = send_http(port, "GET", first, None, Some(&session_token), None).await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(page["hits"][0]["sessionId"], newer);
+    let next = format!("{first}&cursor={}", page["nextCursor"].as_str().unwrap());
+    let search = next.as_str();
+    let (st, page) = send_http(port, "GET", search, None, Some(&session_token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(page["hits"][0]["sessionId"], older);
 
     let (st, del_resp) = send_http(
         port,
@@ -873,6 +897,15 @@ async fn mobile_pair_e2e_flow_and_revocation() {
     let (st, ro_snap) = send_http(port, "GET", "/api/snapshot", None, Some(&token_2), None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(ro_snap.get("seq").is_some());
+    let (st, retry) = send_http(port, "GET", search, None, Some(&token_2), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(retry, page);
+    srv.state()
+        .db
+        .as_ref()
+        .unwrap()
+        .set_session_archived(&older, true)
+        .expect("archive older session");
 
     let (st, ro_ticket) = send_http(
         port,
@@ -1044,6 +1077,19 @@ async fn mobile_pair_e2e_flow_and_revocation() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert!(snap_after_restart.get("seq").is_some());
+    let (st, after) = send_http(restarted_port, "GET", search, None, Some(&token_2), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(after["hits"], json!([]));
+    let (st, _) = send_http(
+        restarted_port,
+        "GET",
+        search,
+        None,
+        Some(&session_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
 
     let restarted_url = format!("ws://127.0.0.1:{restarted_port}/ws");
     assert_eq!(

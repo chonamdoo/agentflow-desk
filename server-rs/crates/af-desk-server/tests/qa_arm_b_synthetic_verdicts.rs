@@ -197,7 +197,11 @@ impl Env {
                 "sessionId": "sess-arm-b",
                 "label": "qa-arm-b",
                 "platforms": ["android", "ios"],
-                "projectIds": [project_id]
+                "projectIds": [project_id],
+                "simulators": [
+                    { "platform": "android", "udidOrAvd": "arm-b-android" },
+                    { "platform": "ios", "udidOrAvd": "arm-b-ios" }
+                ]
             })),
         )
         .await;
@@ -398,11 +402,12 @@ async fn claim_and_start(port: u16, platform: &str) -> (String, String, i64) {
     let rid = job["requestId"].as_str().expect("requestId").to_string();
     let lease = job["leaseId"].as_str().expect("leaseId").to_string();
     let attempt = job["attempt"].as_i64().expect("attempt");
+    let device_id = format!("arm-b-{platform}");
     let (st, started) = send_json(
         port,
         "POST",
         &format!("/api/qa-node/jobs/{rid}/{platform}/{attempt}/started"),
-        Some(&json!({ "leaseId": lease, "nodeId": "node-arm-b", "leaseTtlMs": 30_000 })),
+        Some(&json!({ "leaseId": lease, "nodeId": "node-arm-b", "deviceId": device_id, "leaseTtlMs": 30_000 })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{started}");
@@ -416,6 +421,7 @@ async fn report_pass(
     reported_artifact_sha: &str,
 ) -> (String, Value) {
     let (rid, lease, attempt) = claim_and_start(port, platform).await;
+    let device_id = format!("arm-b-{platform}");
     let (st, rep) = send_json(
         port,
         "POST",
@@ -426,14 +432,18 @@ async fn report_pass(
             "attempt": attempt,
             "leaseId": lease,
             "nodeId": "node-arm-b",
+            "deviceId": device_id,
             "verdict": "PASS",
             "builtCommitSha": commit,
             "checkoutSha": commit,
             "artifactSha256": reported_artifact_sha,
             "installedSha256": reported_artifact_sha,
             "appQaRunId": format!("dq-{rid}-{platform}-{attempt}"),
-            "requiredTestIds": ["smoke.core"],
-            "tests": [{ "id": "smoke.core", "status": "PASS" }]
+            "requiredTestIds": ["smoke.launch", "smoke.sync"],
+            "tests": [
+                { "id": "smoke.launch", "status": "PASS", "deviceId": device_id },
+                { "id": "smoke.sync", "status": "PASS", "deviceId": device_id }
+            ]
         })),
     )
     .await;

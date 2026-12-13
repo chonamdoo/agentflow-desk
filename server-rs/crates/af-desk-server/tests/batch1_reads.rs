@@ -319,8 +319,438 @@ async fn batch1_serves_standalone_reads_static_web_and_containment_guards() {
     assert_eq!(st, StatusCode::OK);
     assert!(String::from_utf8_lossy(&body).contains("SPA"));
 
+    check_search_scope(port, state.db.as_ref().expect("fixture db")).await;
+    check_transcript_windows(port, state.db.as_ref().expect("fixture db")).await;
+
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
+}
+
+async fn check_transcript_windows(port: u16, db: &af_desk_db::DeskDb) {
+    db.with_conn(|conn| {
+        conn.execute_batch(r#"
+            INSERT INTO threads (session_id,id,parent_thread_id,parent_item_id,created_at)
+            VALUES ('s1','child','th1','it1','now'),
+                   ('s1','nested','child','stale-parent','now'),
+                   ('s1','orphan','missing-root',NULL,'now'),
+                   ('s1','fallback-child',NULL,NULL,'now'),
+                   ('s1','cyc-a','cyc-b','cyc-b-it','now'),
+                   ('s1','cyc-b','cyc-a','cyc-a-it','now'),
+                   ('s1','cyc-self',NULL,'cyc-self-it','now');
+            INSERT INTO turns (session_id,id,thread_id,status,started_at)
+            SELECT 's1','tu2','th1',status,started_at FROM turns WHERE session_id='s1' AND id='tu1';
+            INSERT INTO turns (session_id,id,thread_id,status,started_at)
+            VALUES ('s1','tu3','th1','completed','2026-11-28T00:01:03Z'),
+                   ('s1','child-turn','child','completed','now'),
+                   ('s1','nested-turn','nested','completed','now'),
+                   ('s1','orphan-turn','orphan','completed','now'),
+                   ('s1','fallback-turn','fallback-child','completed','now'),
+                   ('s1','cyc-a-turn','cyc-a','completed','now'),
+                   ('s1','cyc-b-turn','cyc-b','completed','now'),
+                   ('s1','cyc-self-turn','cyc-self','completed','now');
+            INSERT INTO items(session_id,id,thread_id,turn_id,position,kind,status,data,created_at,updated_at)
+            VALUES ('s1','bridge','child','child-turn',0,'subagent','completed','{"id":"bridge","kind":"subagent","childThreadId":"nested"}','now','now'),
+                   ('s1','deep','nested','nested-turn',0,'assistant_message','completed','{"id":"deep","kind":"assistant_message","text":"deep-match-988"}','now','now'),
+                   ('s1','orphan-sub','orphan','orphan-turn',0,'subagent','completed','{"id":"orphan-sub","kind":"subagent","childThreadId":"fallback-child"}','now','now'),
+                   ('s1','cyc-sub','cyc-a','cyc-a-turn',1,'subagent','completed','{"id":"cyc-sub","kind":"subagent","childThreadId":"fallback-child"}','now','now'),
+                   ('s1','fallback-root-early','th1','tu1',1,'subagent','completed','{"id":"fallback-root-early","kind":"subagent","childThreadId":"fallback-child"}','now','now'),
+                   ('s1','fallback-root-late','th1','tu3',52,'subagent','completed','{"id":"fallback-root-late","kind":"subagent","childThreadId":"fallback-child"}','now','now'),
+                   ('s1','fallback-deep','fallback-child','fallback-turn',0,'assistant_message','completed','{"id":"fallback-deep","kind":"assistant_message","text":"fallback-match-988"}','now','now'),
+                   ('s1','repeat','th1','tu3',51,'subagent','completed','{"id":"repeat","kind":"subagent","childThreadId":"child"}','now','now'),
+                   ('s1','latest','th1','tu3',50,'agent_message','completed','{"id":"latest","kind":"agent_message"}','now','now'),
+                   ('s1','cyc-a-it','cyc-a','cyc-a-turn',0,'assistant_message','completed','{"id":"cyc-a-it","kind":"assistant_message","text":"cyc-match-988"}','now','now'),
+                   ('s1','cyc-b-it','cyc-b','cyc-b-turn',0,'assistant_message','completed','{"id":"cyc-b-it","kind":"assistant_message"}','now','now'),
+                   ('s1','cyc-self-it','cyc-self','cyc-self-turn',0,'assistant_message','completed','{"id":"cyc-self-it","kind":"assistant_message"}','now','now');
+        "#)?;
+        Ok(())
+    }).expect("seed transcript windows");
+    let (status, _, body) = send_get(
+        port,
+        "/api/search/transcripts?q=deep-match-988&includeArchived=true",
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let hits = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+    assert_eq!(hits["hits"][0]["itemId"], "deep");
+    assert_eq!(hits["hits"][0]["anchorItemId"], "it1");
+    let (status, _, body) = send_get(
+        port,
+        "/api/search/transcripts?q=fallback-match-988&includeArchived=true",
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let fallback_hits = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+    assert_eq!(fallback_hits["hits"][0]["itemId"], "fallback-deep");
+    assert_eq!(
+        fallback_hits["hits"][0]["anchorItemId"],
+        "fallback-root-early"
+    );
+    let (status, _, body) = send_get(
+        port,
+        "/api/search/transcripts?q=cyc-match-988&includeArchived=true",
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let cyc_hits = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+    assert_eq!(cyc_hits["hits"][0]["itemId"], "cyc-a-it");
+    assert_eq!(cyc_hits["hits"][0]["anchorItemId"], "cyc-a-it");
+    let snapshot = |sid: &'static str, query: &'static str| async move {
+        let path = format!("/api/sessions/{sid}/snapshot?turns=1{query}");
+        let (status, _, body) = send_get(port, &path, true).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+    };
+    for q in [
+        "&item=deep&countEarlier=false",
+        "&item=it1&countEarlier=false",
+        "&item=fallback-deep&countEarlier=false",
+    ] {
+        let page = snapshot("s1", q).await;
+        assert_eq!(page["earlierTurns"], 0);
+        assert_eq!(page["hasMoreTurns"], true);
+        assert_eq!(page["turns"].as_array().unwrap().len(), 1);
+        assert_eq!(page["items"][0]["item"]["id"], "latest");
+        assert_eq!(page["threads"].as_array().unwrap().len(), 1);
+        assert_eq!(page["threads"][0]["id"], "th1");
+        assert_eq!(page["items"].as_array().unwrap().len(), 3);
+        let focus = &page["focused"];
+        let mut focus_threads: Vec<&str> = focus["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        focus_threads.sort_unstable();
+        assert_eq!(
+            focus_threads,
+            vec!["child", "fallback-child", "nested", "th1"]
+        );
+        assert_eq!(focus["turns"].as_array().unwrap().len(), 4);
+        assert_eq!(focus["turns"][0]["id"], "tu1");
+        assert!(
+            focus["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["item"]["id"] == "deep")
+        );
+        assert!(
+            focus["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["item"]["id"] == "fallback-deep")
+        );
+    }
+    for (session, q) in [
+        ("s1", "&item=latest"),
+        ("s2", "&item=deep"),
+        ("s1", "&item=missing"),
+        ("s1", "&item=cyc-a-it"),
+        ("s1", "&item=cyc-self-it"),
+    ] {
+        let snap = snapshot(session, q).await;
+        assert!(snap.get("focused").is_none());
+        assert!(
+            !snap["threads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["id"].as_str().is_some_and(|id| id.starts_with("cyc-")))
+        );
+    }
+    let (status, _, body) =
+        send_get(port, "/api/sessions/s1/snapshot?turns=3&item=deep", true).await;
+    assert_eq!(status, StatusCode::OK);
+    let full_window = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+    assert_eq!(full_window["hasMoreTurns"], false);
+    assert_eq!(full_window["earlierTurns"], 0);
+    assert!(full_window.get("focused").is_none());
+    let (status, _, body) =
+        send_get(port, "/api/sessions/s1/snapshot?turns=2&before=tu3", true).await;
+    assert_eq!(status, StatusCode::OK);
+    let exact_prev = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+    assert_eq!(exact_prev["hasMoreTurns"], false);
+    assert_eq!(exact_prev["earlierTurns"], 0);
+    assert_eq!(exact_prev["turns"][0]["id"], "tu1");
+    assert_eq!(exact_prev["turns"][1]["id"], "tu2");
+    let second = snapshot("s1", "&before=tu3").await;
+    assert_eq!(second["turns"][0]["id"], "tu2");
+    assert_eq!(second["earlierTurns"], 1);
+    let first = snapshot("s1", "&before=tu2").await;
+    assert_eq!(first["turns"][0]["id"], "tu1");
+    assert_eq!(first["hasMoreTurns"], false);
+    assert!(
+        first["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == "fallback-child")
+    );
+    assert!(
+        first["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["item"]["id"] == "fallback-deep")
+    );
+    assert_eq!(
+        snapshot("s1", "&before=tu1").await["turns"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        send_get(port, "/api/sessions/s2/snapshot?turns=1&before=tu2", true)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    for q in [
+        "turns=-1",
+        "turns=0",
+        "turns=501",
+        "turns=x",
+        "before=tu2",
+        "item=deep",
+        "turns=1&before=",
+        "turns=1&item=",
+        "turns=1&before=%20",
+        "turns=1&item=%20",
+        "turns=1&item=deep&before=tu2",
+        "turns=1&before=child-turn",
+        "turns=1&before=missing",
+        "countEarlier=null",
+    ] {
+        let path = format!("/api/sessions/s1/snapshot?{q}");
+        assert_eq!(
+            send_get(port, &path, true).await.0,
+            StatusCode::BAD_REQUEST,
+            "{path}"
+        );
+    }
+
+    db.with_conn(|conn| {
+        let mut sql = String::from(
+            "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, root_thread_id, created_at, updated_at)
+             SELECT 's51', project_id, role, started_by, 'Turns51', 'wk51', scope, provider, autonomy, status, cwd, 'th51', created_at, updated_at
+             FROM sessions WHERE id = 's1';
+             INSERT INTO threads (session_id, id, parent_thread_id, parent_item_id, created_at)
+             VALUES ('s51', 'th51', NULL, NULL, '2026-11-28T00:00:00Z');",
+        );
+        for i in 1..=51usize {
+            let turn_id = format!("s51-t{i:02}");
+            let item_id = format!("s51-it{i:02}");
+            let ts = format!("2026-11-28T01:{:02}:{:02}Z", i / 60, i % 60);
+            let text = if i == 1 {
+                "needle-51-turn-oldest"
+            } else {
+                "turn-body"
+            };
+            sql.push_str(&format!(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES ('s51', '{turn_id}', 'th51', 'completed', '{ts}');
+                 INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES ('s51', '{item_id}', 'th51', '{turn_id}', 0, 'assistant_message', 'completed', '{{\"id\":\"{item_id}\",\"kind\":\"assistant_message\",\"text\":\"{text}\"}}', '{ts}', '{ts}');"
+            ));
+        }
+        conn.execute_batch(&sql)?;
+        Ok(())
+    })
+    .expect("seed 51-turn http session");
+
+    let (status, _, body) = send_get(
+        port,
+        "/api/search/transcripts?q=needle-51-turn-oldest&includeArchived=true",
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let hits51 = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+    assert_eq!(hits51["hits"][0]["itemId"], "s51-it01");
+    assert_eq!(hits51["hits"][0]["anchorItemId"], "s51-it01");
+
+    let (status, _, body) = send_get(
+        port,
+        "/api/sessions/s51/snapshot?turns=20&item=s51-it01&countEarlier=false",
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap51 = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+    assert_eq!(snap51["earlierTurns"], 0);
+    assert_eq!(snap51["hasMoreTurns"], true);
+    let turns51 = snap51["turns"].as_array().unwrap();
+    assert_eq!(turns51.len(), 20);
+    assert_eq!(turns51[0]["id"], "s51-t32");
+    assert_eq!(turns51[19]["id"], "s51-t51");
+    let focused51 = &snap51["focused"];
+    assert_eq!(focused51["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(focused51["turns"][0]["id"], "s51-t01");
+    assert_eq!(focused51["items"][0]["item"]["id"], "s51-it01");
+
+    let (status, _, body) = send_get(
+        port,
+        "/api/sessions/s51/snapshot?turns=20&before=s51-t32",
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let page2 = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+    assert_eq!(page2["turns"].as_array().unwrap().len(), 20);
+    assert_eq!(page2["turns"][0]["id"], "s51-t12");
+    assert_eq!(page2["turns"][19]["id"], "s51-t31");
+    assert_eq!(page2["hasMoreTurns"], true);
+    assert_eq!(page2["earlierTurns"], 11);
+
+    let (status, _, body) = send_get(
+        port,
+        "/api/sessions/s51/snapshot?turns=20&before=s51-t12",
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let page3 = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+    assert_eq!(page3["turns"].as_array().unwrap().len(), 11);
+    assert_eq!(page3["turns"][0]["id"], "s51-t01");
+    assert_eq!(page3["turns"][10]["id"], "s51-t11");
+    assert_eq!(page3["hasMoreTurns"], false);
+    assert_eq!(page3["earlierTurns"], 0);
+}
+
+async fn check_search_scope(port: u16, db: &af_desk_db::DeskDb) {
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            r#"INSERT INTO threads (session_id, id, created_at) SELECT 's2',id,created_at FROM threads WHERE session_id='s1';
+               INSERT INTO turns (session_id,id,thread_id,status,started_at) SELECT 's2',id,thread_id,status,started_at FROM turns WHERE session_id='s1';"#,
+        )?;
+        for n in 1..=22 {
+            conn.execute(
+                "INSERT INTO items(session_id,id,thread_id,turn_id,position,kind,status,data,created_at,updated_at)
+                 SELECT ?1,?2,thread_id,turn_id,?3,kind,status,data,created_at,updated_at FROM items WHERE session_id='s1' AND id='it1'",
+                (if n % 2 == 0 { "s2" } else { "s1" }, format!("hit{n}"), n),
+            )?;
+        }
+        Ok(())
+    }).expect("seed equal times");
+    let search = |suffix: String| async move {
+        let path = format!("/api/search/transcripts?q=unique-b1-match&projectId=p1{suffix}");
+        let (status, _, body) = send_get(port, &path, true).await;
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_slice::<Value>(&body).expect("search response")
+    };
+    db.update_session("s1", &serde_json::json!({"title":"renamed"}))
+        .expect("rename");
+    db.with_conn(|conn| {
+        conn.execute("UPDATE projects SET pinned=1 WHERE id='p1'", [])?;
+        Ok(())
+    })
+    .expect("pin");
+    let (status, _, body) = send_get(port, "/api/snapshot", true).await;
+    assert_eq!(status, StatusCode::OK);
+    let snapshot: Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        snapshot["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "p1" && p["pinned"] == true)
+    );
+    assert!(
+        snapshot["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "s1" && s["title"] == "renamed")
+    );
+    let all = search(String::new()).await;
+    assert_eq!(all["hits"].as_array().unwrap().len(), 20);
+    assert_eq!(all["hits"][0]["sessionId"], "s2");
+    let filter = "&role=agent&includeArchived=false&limit=2";
+    let first = search(filter.to_string()).await;
+    assert_eq!(first["hits"][0]["itemId"], "hit21");
+    assert_eq!(first["hits"][1]["itemId"], "hit19");
+    let cursor = first["nextCursor"].as_str().expect("more active rows");
+    let next = format!("{filter}&cursor={cursor}");
+    assert_eq!(search(next.clone()).await["hits"][0]["itemId"], "hit17");
+    assert_eq!(
+        search("&role=pm".into()).await["hits"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        search("&sessionId=s2&includeArchived=false".into()).await["hits"],
+        serde_json::json!([])
+    );
+    db.set_session_archived("s1", true).expect("archive");
+    db.set_session_archived("s2", false).expect("restore");
+    let mut page = search(next).await;
+    let mut seen = Vec::new();
+    for expected in [2, 2, 2, 2, 1] {
+        let hits = page["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), expected);
+        for hit in hits {
+            assert_eq!(hit["sessionId"], "s2");
+            seen.push(hit["itemId"].as_str().unwrap().to_owned());
+        }
+        if expected == 1 {
+            assert_eq!(page.get("nextCursor"), Some(&Value::Null));
+            break;
+        }
+        let cursor = page["nextCursor"].as_str().expect("next page required");
+        page = search(format!("{filter}&cursor={cursor}")).await;
+    }
+    assert_eq!(
+        seen,
+        (1..=9)
+            .rev()
+            .map(|n| format!("hit{}", 2 * n))
+            .collect::<Vec<_>>()
+    );
+    let restored = search("&includeArchived=false".into()).await;
+    assert_eq!(
+        restored["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["itemId"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        (1..=11)
+            .rev()
+            .map(|n| format!("hit{}", 2 * n))
+            .collect::<Vec<_>>()
+    );
+    db.with_conn(|conn| {
+        conn.execute("DELETE FROM items WHERE session_id='s2' AND id='hit22'", [])?;
+        Ok(())
+    })
+    .expect("remove latest hit");
+    assert_eq!(search(filter.into()).await["hits"][0]["itemId"], "hit20");
+    let (status, _, _) = send_get(
+        port,
+        &format!("/api/search/transcripts?q={}a", "+".repeat(10_000)),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for invalid in [
+        "cursor=",
+        "cursor=-1",
+        "cursor=1x",
+        "cursor=11111111111111111",
+        "role=unknown",
+        "includeArchived=0",
+        "limit=0",
+        "limit=101",
+        "projectId=",
+        "role=pm&role=agent",
+    ] {
+        let (status, _, _) = send_get(
+            port,
+            &format!("/api/search/transcripts?q=unique-b1-match&{invalid}"),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+    }
 }
 
 #[tokio::test]

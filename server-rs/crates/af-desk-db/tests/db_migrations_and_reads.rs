@@ -116,7 +116,15 @@ fn applies_all_drizzle_migrations_idempotently_and_reads_core_tables() {
     assert_eq!(db.snapshot_sessions().expect("snapshot_sessions").len(), 1);
 
     let snap = db
-        .session_snapshot("s1", Some(1))
+        .session_snapshot(
+            "s1",
+            Some(af_desk_db::read::SnapshotQuery {
+                turns: 1,
+                before: None,
+                item: None,
+                count_earlier: true,
+            }),
+        )
         .expect("session_snapshot");
     assert_eq!(snap.threads.len(), 1);
     assert_eq!(snap.turns.len(), 1);
@@ -143,7 +151,15 @@ fn applies_all_drizzle_migrations_idempotently_and_reads_core_tables() {
     assert_eq!(db.list_runners().expect("runners").len(), 1);
 
     let search = db
-        .search_transcripts("needle", Some("p1"), None, 20, None)
+        .search_transcripts(
+            "needle",
+            af_desk_db::TranscriptSearchScope {
+                project_id: Some("p1"),
+                ..Default::default()
+            },
+            20,
+            None,
+        )
         .expect("search");
     assert_eq!(search.hits.len(), 1);
     assert_eq!(search.hits[0].item_id, "it1");

@@ -155,6 +155,14 @@ pub struct ItemRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TranscriptPage {
+    pub threads: Vec<ThreadRecord>,
+    pub turns: Vec<TurnRecord>,
+    pub items: Vec<ItemRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionSnapshotResponse {
     pub seq: i64,
     pub session: SessionRecord,
@@ -168,6 +176,8 @@ pub struct SessionSnapshotResponse {
     pub earlier_turns: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub has_more_turns: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focused: Option<TranscriptPage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -329,6 +339,14 @@ pub struct ActivitySummary {
     pub running: i64,
     pub waiting: i64,
     pub inbox: i64,
+}
+
+#[derive(Default)]
+pub struct TranscriptSearchScope<'a> {
+    pub project_id: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub role: Option<&'a str>,
+    pub exclude_archived: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
