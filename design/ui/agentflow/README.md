@@ -1,11 +1,28 @@
 # AgentFlow 최종 화면 시안
 
+## 앱 업데이트와 답장 입력창
+
+[업데이트 48장](journeys.html?section=updates) · [전체 시안 196장](journeys.html) · [입력창 수정 전](journeys/reply-before.jpg) · [수정 후](journeys/reply-after.jpg)
+
+- [Mac 앱](AgentFlow.html?p=Mac&flow=notice)과 [웹](AgentFlow.html?p=웹&flow=notice)에서는 사이드바 하단 알림을 누릅니다. 설정의 기기 · 업데이트에서도 확인할 수 있습니다.
+- [iOS](Mobile.html?p=iOS&flow=notice)와 [Android](Mobile.html?p=Android&flow=notice)에서는 홈 알림 또는 기기 연결 메뉴에서 엽니다.
+- 현재 버전 0.7.14와 새 버전 0.7.15는 화면 검토용입니다. 실제 배포와 설치는 실행하지 않습니다.
+
 ## 프로젝트와 봇으로 대화 시작하기
 
 - [프로젝트 · 봇 · 이슈와 PR](Mobile.html)에서 처음 만든 세 화면을 직접 누를 수 있습니다. 휴대폰에서는 한 화면씩 열립니다.
-- [모바일 홈](Mobile.html?flow=home)에서 받는 프로젝트와 권한을 고릅니다. 최근 작업의 전체 보기에서 대화를 찾습니다.
-- [네 플랫폼의 새 시안](journeys.html)에 다크와 라이트 화면 112장을 추가했습니다. 캡처를 누르면 같은 상태로 시안을 엽니다.
+- [모바일 홈](Mobile.html?flow=home)에서 받는 프로젝트와 권한을 고릅니다. 전체 대화에서 과거 요청을 찾습니다.
+- [네 플랫폼의 새 시안](journeys.html)에서 다크와 라이트 테마를 고릅니다. 첫 화면에서 이전 대화나 예시를 선택해 보세요.
 - [시각 검수와 재현 절차](design-qa.md)에서 기존 화면과의 차이, 조작 결과, 미확인 범위를 확인합니다.
+
+## 새 대화에서 시작하기
+
+- [프로젝트 대화 펼치기](AgentFlow.html?flow=tree)에서 폴더 화살표로 대화를 접고 펼칩니다.
+- [세 줄 입력](journeys/desktop-compose.jpg) · [작업 패널과 첨부](journeys/web-compose.jpg) · [모바일 두 줄](journeys/mobile-compose.jpg) · [모바일 네 줄](journeys/mobile-four.jpg)
+
+- [웹과 Mac](AgentFlow.html?flow=home)은 상단 프로젝트를 확인하고 아래에 입력합니다. 예시 카드는 초안에 문장을 추가합니다.
+- [이전 작업의 오류](AgentFlow.html?flow=test)는 이전 대화에서 근거를 확인합니다. [재로그인](AgentFlow.html?flow=expired)은 인증 뒤에 한 번 더 눌러야 요청을 보냅니다.
+- [작업 패널](AgentFlow.html?flow=files)에서 파일 이름이나 내용을 찾아 첨부해 보세요. 시안은 파일명만 보관합니다.
 
 ## 기존 시안과 설정
 

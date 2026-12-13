@@ -231,6 +231,16 @@ type SessionAndConflictApi = Pick<
   | "resolveConflict"
 >;
 
+const UnarchiveSessionResponse = z.union([
+  Session,
+  z.object({ session: Session }).transform((value) => value.session),
+]);
+
+const ConflictListResponse = z.union([
+  ConflictRecord.array(),
+  z.object({ conflicts: ConflictRecord.array() }).transform((value) => value.conflicts),
+]);
+
 /** `PATCH /api/sessions/:id` and `/api/conflicts` (§8.4). */
 export function httpSessionConflictApi(http: Fetcher): SessionAndConflictApi {
   return {
@@ -251,9 +261,8 @@ export function httpSessionConflictApi(http: Fetcher): SessionAndConflictApi {
     archiveSession: (id, opts) =>
       http.post(`/sessions/${enc(id)}/archive`, opts ?? {}, (v) => ArchiveSessionResponse.parse(v)),
     unarchiveSession: (id) =>
-      http.post(`/sessions/${enc(id)}/unarchive`, {}, (v) => Session.parse(v)),
-    listConflicts: (q = {}) =>
-      http.get(`/conflicts${qs(q)}`, (v) => ConflictRecord.array().parse(v)),
+      http.post(`/sessions/${enc(id)}/unarchive`, {}, (v) => UnarchiveSessionResponse.parse(v)),
+    listConflicts: (q = {}) => http.get(`/conflicts${qs(q)}`, (v) => ConflictListResponse.parse(v)),
     resolveConflict: (id, request) =>
       http.post(`/conflicts/${enc(id)}/resolve`, request, (v) => ResolveConflictResponse.parse(v)),
   };

@@ -10,6 +10,7 @@ import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
+import java.io.IOException
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -1134,5 +1135,56 @@ class ProjectSessionViewModelTest {
             vm.closeSession()
             runCurrent()
         }
+    }
+
+    @Test
+    fun sendMessageIoFailureSetsConnectionLostAndRecoveryRefreshClearsIt() = runTest(testDispatcher) {
+        var failSend = true
+        val repo = object : ProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
+                ProjectSessionDetail(
+                    session = ProjectSessionSummary(
+                        sessionId = sessionId,
+                        projectId = "proj-desk",
+                        title = "Android E2E Session",
+                        status = "idle",
+                    ),
+                    messages = listOf(ProjectSessionMessage("m1", BotChatRole.ASSISTANT, "준비 완료")).toImmutableList(),
+                ),
+            )
+
+            override suspend fun sendMessage(
+                sessionId: String,
+                text: String,
+                selection: ChatModelOption?,
+            ): Result<String> = if (failSend) {
+                Result.failure(IOException("Failed to connect to /10.0.2.2:19122"))
+            } else {
+                Result.success("running")
+            }
+        }
+
+        val vm = ProjectSessionViewModel(repo)
+        vm.openSession("sess-1", projectName = "Alpha Mobile E2E")
+        runCurrent()
+        assertFalse(vm.state.value.isConnectionLost)
+
+        vm.editInput("오프라인 전송")
+        vm.sendMessage()
+        runCurrent()
+        assertTrue(vm.state.value.isConnectionLost)
+
+        failSend = false
+        vm.refresh()
+        runCurrent()
+        assertFalse(vm.state.value.isConnectionLost)
+
+        vm.editInput("복구 후 전송")
+        vm.sendMessage()
+        runCurrent()
+        assertFalse(vm.state.value.isConnectionLost)
+
+        vm.closeSession("sess-1")
+        runCurrent()
     }
 }
