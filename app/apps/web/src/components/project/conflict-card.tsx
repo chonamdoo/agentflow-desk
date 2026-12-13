@@ -4,10 +4,10 @@ import type {
   StartSessionRequestInit,
   StartSessionResponse,
 } from "@codeden/contracts";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { AlertTriangle, Clock, GitMerge, ListPlus, SkipForward, Zap } from "lucide-react";
-import { type CSSProperties, useState } from "react";
+import { type CSSProperties, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { StatusDot } from "@/components/common/status-dot";
 import { Button } from "@/components/ui/button";
@@ -75,24 +75,41 @@ export function ConflictCard({
   const [forcing, setForcing] = useState(false);
   const [reason, setReason] = useState("");
   const existing = conflict.existing[0];
-  const blocked = Boolean(startBlocked);
+  const mutationKey = ["new-session", conflict.projectId];
+  const busy = useIsMutating({ mutationKey }) > 0;
+  const blocked = Boolean(startBlocked) || busy;
+  const active = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    active.current = conflict.id;
+    return () => {
+      active.current = null;
+    };
+  }, [conflict.id]);
   const resolve = useMutation({
+    mutationKey: [...mutationKey, "conflict"],
     mutationFn: (decision: ConflictDecision): Promise<ConflictOutcome> =>
       decideWith ? decideWith(decision) : decide(client, conflict, decision),
-    onSuccess: (result, decision) => {
-      toast.success(doneText[decision.resolution]);
+    onMutate: () => ({ id: conflict.id, onResolved }),
+    onSuccess: (result, decision, origin) => {
       void queryClient.invalidateQueries({ queryKey: ["conflicts"] });
-      onResolved?.(result);
-      const moved = ["started", "joined", "queued"].includes(result.status);
-      if (moved && result.sessionId)
+      const current = active.current === origin.id;
+      origin.onResolved?.(result);
+      if (!current) return;
+      toast.success(doneText[decision.resolution]);
+      if (!replace && result.sessionId && ["started", "joined", "queued"].includes(result.status)) {
         void navigate({
           to: "/sessions/$sessionId",
           params: { sessionId: result.sessionId },
           replace,
         });
+      }
     },
     onError: (e) => toast.error("Couldn't resolve the conflict", { description: e.message }),
   });
+  const choose = (decision: ConflictDecision) => {
+    if (queryClient.isMutating({ mutationKey })) return;
+    resolve.mutate(decision);
+  };
 
   return (
     <div
@@ -154,8 +171,8 @@ export function ConflictCard({
             <Button
               size="sm"
               variant="destructive"
-              disabled={!reason.trim() || blocked || resolve.isPending}
-              onClick={() => resolve.mutate({ resolution: "force", reason: reason.trim() })}
+              disabled={!reason.trim() || blocked}
+              onClick={() => choose({ resolution: "force", reason: reason.trim() })}
             >
               Start anyway
             </Button>
@@ -169,18 +186,18 @@ export function ConflictCard({
               <Button
                 size="sm"
                 className="bg-[var(--action)] text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
-                onClick={() => resolve.mutate({ resolution: "wait", behindId: existing?.id })}
-                disabled={blocked || resolve.isPending}
+                onClick={() => choose({ resolution: "wait", behindId: existing?.id })}
+                disabled={blocked}
               >
                 <Clock /> Wait
               </Button>
               <Button
                 size="sm"
                 variant="outline"
-                disabled={!existing?.sessionId || blocked || resolve.isPending}
+                disabled={!existing?.sessionId || blocked}
                 onClick={() =>
                   existing?.sessionId &&
-                  resolve.mutate({ resolution: "join", sessionId: existing.sessionId })
+                  choose({ resolution: "join", sessionId: existing.sessionId })
                 }
               >
                 <GitMerge /> Join
@@ -188,8 +205,8 @@ export function ConflictCard({
               <Button
                 size="sm"
                 variant="outline"
-                onClick={() => resolve.mutate({ resolution: "skip" })}
-                disabled={resolve.isPending}
+                onClick={() => choose({ resolution: "skip" })}
+                disabled={busy}
               >
                 <SkipForward /> Skip
               </Button>

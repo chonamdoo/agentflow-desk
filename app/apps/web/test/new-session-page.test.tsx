@@ -261,6 +261,40 @@ describe("the draft becoming its session (history)", () => {
     await waitFor(() => expect(pathname(router)).toBe(`/projects/${PROJECT}`));
   });
 
+  it("restores a late conflict and keeps a rewritten draft when Wait finishes after returning", async () => {
+    const first = Promise.withResolvers<StartSessionResponse>();
+    const wait = Promise.withResolvers<StartSessionResponse>();
+    const start = vi.fn<Start>((req) => (req.conflict ? wait.promise : first.promise));
+    const { router, box } = await openDraftInHistory(clientWith(start));
+    const awayAndBack = async () => {
+      act(() => router.history.back());
+      await screen.findByText("Project home");
+      act(() => router.history.forward());
+      await screen.findByTestId("new-session");
+      return screen.getByRole("combobox", { name: "Message" }) as HTMLTextAreaElement;
+    };
+    fireEvent.change(box, { target: { value: "Hold the work key" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+    await awayAndBack();
+    first.resolve(conflict);
+    const card = await screen.findByTestId("conflict-card");
+    fireEvent.click(within(card).getByRole("button", { name: "Wait" }));
+    await waitFor(() => expect(start).toHaveBeenCalledTimes(2));
+    const returned = await awayAndBack();
+    const skip = within(await screen.findByTestId("conflict-card")).getByRole("button", {
+      name: "Skip",
+    });
+    expect(skip.hasAttribute("disabled")).toBe(true);
+    fireEvent.change(returned, { target: { value: "Another task" } });
+    wait.resolve({ status: "queued", sessionId: "s-late", behind: ["s-old"] });
+    await waitFor(() => expect(screen.queryByTestId("conflict-card")).toBeNull());
+    expect(returned.value).toBe("Another task");
+    expect(pathname(router)).toBe(`/projects/${PROJECT}/new`);
+    expect(useNewSessionStore.getState().firstMessages["s-late"]?.text).toBe("Hold the work key");
+    expect(start).toHaveBeenCalledTimes(2);
+  });
+
   it("replaces the draft with the session when a conflict is resolved with Wait", async () => {
     const start = vi.fn<Start>(async (req) =>
       req.conflict ? { status: "queued", sessionId: "s-queued", behind: ["s-old"] } : conflict,
