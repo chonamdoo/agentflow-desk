@@ -166,8 +166,10 @@ class AgentFlowDesignTokensTest {
             )
         }
 
-        assertEquals(62.dp, backHeaderMinHeight(360))
-        assertEquals(74.dp, backHeaderMinHeight(390))
+        assertEquals(62.dp, backHeaderMinHeight(screenWidthDp = 360, screenHeightDp = 740))
+        assertEquals(62.dp, backHeaderMinHeight(screenWidthDp = 390, screenHeightDp = 740))
+        assertEquals(74.dp, backHeaderMinHeight(screenWidthDp = 390, screenHeightDp = 844))
+        assertEquals(74.dp, backHeaderMinHeight(screenWidthDp = 800, screenHeightDp = 740))
         assertEquals(14.dp, dockBottomPadding(0.dp))
         assertEquals(14.dp, dockBottomPadding(10.dp))
         assertEquals(24.dp, dockBottomPadding(24.dp))

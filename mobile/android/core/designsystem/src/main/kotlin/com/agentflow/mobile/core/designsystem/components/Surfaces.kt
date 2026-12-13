@@ -20,14 +20,17 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Badge
@@ -120,8 +123,8 @@ fun ScreenTitle(text: String, modifier: Modifier = Modifier, subtitle: String? =
     }
 }
 
-internal fun backHeaderMinHeight(screenWidthDp: Int): Dp =
-    if (screenWidthDp >= 390) 74.dp else 62.dp
+internal fun backHeaderMinHeight(screenWidthDp: Int, screenHeightDp: Int): Dp =
+    if (screenHeightDp <= 760 && screenWidthDp <= 760) 62.dp else 74.dp
 
 internal fun dockBottomPadding(navBarBottom: Dp): Dp =
     navBarBottom.coerceAtLeast(AgentFlowDockMetrics.bottomInsetMin)
@@ -137,7 +140,8 @@ fun BackHeader(
     subtitle: String? = null,
 ) {
     val tokens = AgentFlowTokens.colors
-    val headerMinHeight = backHeaderMinHeight(LocalConfiguration.current.screenWidthDp)
+    val config = LocalConfiguration.current
+    val headerMinHeight = backHeaderMinHeight(config.screenWidthDp, config.screenHeightDp)
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -654,6 +658,7 @@ fun AgentFlowTabBar(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal))
                 .padding(
                     start = AgentFlowDockMetrics.horizontalInset,
                     end = AgentFlowDockMetrics.horizontalInset,

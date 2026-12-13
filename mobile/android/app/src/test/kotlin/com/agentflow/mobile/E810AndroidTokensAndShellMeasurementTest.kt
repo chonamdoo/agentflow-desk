@@ -306,4 +306,39 @@ class E810AndroidTokensAndShellMeasurementTest {
             assertEquals(54f, (tabHome.bottom - tabHome.top).value, 0.5f)
         }
     }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w390dp-h740dp-xhdpi")
+    fun backHeaderUsesCompact62dpHeightOnShortWide390x740Window() {
+        var darkTheme by mutableStateOf(true)
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = darkTheme) {
+                val tokens = AgentFlowTokens.colors
+                Column(
+                    modifier = Modifier
+                        .width(390.dp)
+                        .height(740.dp)
+                        .background(tokens.bg)
+                        .padding(horizontal = AgentFlowSpacing.s4u),
+                ) {
+                    BackHeader(
+                        onBack = {},
+                        title = "연결 설정",
+                        modifier = Modifier.testTag("e810-header-390x740"),
+                    )
+                }
+            }
+        }
+
+        for (isDark in listOf(true, false)) {
+            darkTheme = isDark
+            composeRule.waitForIdle()
+
+            val header = composeRule.onNodeWithTag("e810-header-390x740")
+                .assertIsDisplayed()
+                .getUnclippedBoundsInRoot()
+            assertEquals(62f, (header.bottom - header.top).value, 0.5f)
+        }
+    }
 }
