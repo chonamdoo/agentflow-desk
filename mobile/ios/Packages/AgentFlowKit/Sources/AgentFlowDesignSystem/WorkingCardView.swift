@@ -723,7 +723,7 @@ public struct WorkingCardView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 15)
-        .padding(.vertical, 12)
+        .padding(.vertical, AgentFlowSpace.u3)
         .overlay(alignment: .top) {
             Rectangle().fill(palette.line).frame(height: 1)
         }
@@ -798,7 +798,7 @@ public struct WorkingCardView: View {
                                     .foregroundStyle(palette.fg3)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
-                                Spacer(minLength: 8)
+                                Spacer(minLength: AgentFlowSpace.u2)
                                 Text(file.lineCountLabelKo)
                                     .font(AgentFlowFont.monoXxs)
                                     .foregroundStyle(palette.fg4)
@@ -968,7 +968,7 @@ public struct WorkingRoomStackView: View {
                     .overlay(Capsule(style: .continuous).strokeBorder(palette.running.opacity(0.38), lineWidth: 1))
                 }
 
-                Spacer(minLength: 4)
+                Spacer(minLength: AgentFlowSpace.u1)
 
                 if activeCount > 0, let onStopAll {
                     WorkingCompactButton(
@@ -980,7 +980,7 @@ public struct WorkingRoomStackView: View {
                     .accessibilityIdentifier("working-room-stop-all")
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.vertical, 6)
             .frame(minHeight: 50)
             .background(palette.s1)
@@ -999,7 +999,7 @@ public struct WorkingRoomStackView: View {
                     )
                 }
             }
-            .padding(16)
+            .padding(AgentFlowSpace.u4)
         }
         .background(palette.sunk)
         .clipShape(shape)

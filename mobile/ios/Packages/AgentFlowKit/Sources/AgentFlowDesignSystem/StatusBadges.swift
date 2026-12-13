@@ -93,7 +93,7 @@ public struct WaitingKindChip: View {
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 4)
+        .padding(.vertical, AgentFlowSpace.u1)
         .background(Capsule(style: .continuous).fill(tint.opacity(0.13)))
         .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.26), lineWidth: 1))
         .accessibilityElement(children: .combine)
@@ -185,7 +185,7 @@ public struct ExitCodeBadge: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let tint = palette.color(for: exitCode.tone)
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+        HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u2) {
             Text("\(exitCode.rawValue)")
                 .font(AgentFlowFont.monoSmall.weight(.bold))
                 .foregroundStyle(tint)
@@ -269,7 +269,7 @@ public struct InlineNotice: View {
             Image(systemName: icon)
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(tint)
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                 Text(title)
                     .font(AgentFlowFont.xxs.weight(.bold))
                     .foregroundStyle(palette.fg)
@@ -350,7 +350,7 @@ public struct ResultButton: View {
     }
 
     private func statusRow(icon: String?, text: String, tint: Color, palette: AgentFlowPalette, spinner: Bool) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: AgentFlowSpace.u2) {
             if spinner {
                 ProgressView().controlSize(.small)
             } else if let icon {
@@ -424,7 +424,7 @@ public struct AgentFlowTabBar: View {
                             .fixedSize(horizontal: true, vertical: true)
                     }
                     .padding(.vertical, 6)
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, AgentFlowSpace.u1)
                     .frame(maxWidth: .infinity, minHeight: 48)
                     .background(
                         Capsule(style: .continuous)
@@ -517,7 +517,7 @@ public struct BotToolActivityStrip: View {
                     let tone = Self.tone(for: entry.activity.kind)
                     let tint = palette.color(for: tone)
                     let textColor = palette.badgeTextColor(for: tone, isDark: isDark)
-                    HStack(spacing: 4) {
+                    HStack(spacing: AgentFlowSpace.u1) {
                         Image(systemName: Self.symbolName(for: entry.activity.kind))
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(tint)
@@ -527,7 +527,7 @@ public struct BotToolActivityStrip: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, AgentFlowSpace.u2)
                     .padding(.vertical, 3)
                     .background(Capsule(style: .continuous).fill(tint.opacity(0.14)))
                     .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.28), lineWidth: 1))
