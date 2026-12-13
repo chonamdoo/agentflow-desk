@@ -320,7 +320,7 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
     await routinesDisclosure.locator("summary").click();
     const routinesPanel = page.getByTestId("inspector-panel-routines");
     await expect(routinesPanel).toBeVisible();
-    const toggleBtn = routinesPanel.getByTestId("routine-toggle-daily_watch_brief");
+    const toggleBtn = routinesPanel.getByTestId(/^routine-toggle-(?:.+:)?daily_watch_brief$/);
     await expect(toggleBtn).toBeVisible();
     await expect(toggleBtn).toHaveText("다시 켜기");
     await Promise.all([
