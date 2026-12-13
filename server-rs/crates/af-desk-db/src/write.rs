@@ -16,7 +16,10 @@ use crate::qa_nodes_leases::{
     is_any_qa_node_online_for_request, now_mono_ms, sweep_expired_qa_leases_on_conn,
 };
 use crate::read::get_project_on_conn;
-use crate::settings::{disabled_providers_from_settings, try_read_settings_json};
+use crate::settings::{
+    disabled_providers_from_settings, project_settings_for_read, try_read_persisted_settings_json,
+    try_read_settings_json,
+};
 use crate::write_bots::{
     ensure_open_channel_bindings_allow_disabled_providers_on_conn,
     ensure_open_channel_bindings_for_account_change_on_conn,
@@ -709,7 +712,13 @@ impl DeskDb {
         }
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                ensure_initial_provider_policy_seeded_on_conn(tx, data_dir, SeedAnnounce::Event)
+                let mut seed = ensure_initial_provider_policy_seeded_on_conn(
+                    tx,
+                    data_dir,
+                    SeedAnnounce::Event,
+                )?;
+                seed.settings = project_settings_for_read(&seed.settings);
+                Ok(seed)
             })
         })
     }
@@ -720,7 +729,13 @@ impl DeskDb {
     ) -> Result<crate::settings::ProviderPolicySeed, DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                ensure_initial_provider_policy_seeded_on_conn(tx, data_dir, SeedAnnounce::Silent)
+                let mut seed = ensure_initial_provider_policy_seeded_on_conn(
+                    tx,
+                    data_dir,
+                    SeedAnnounce::Silent,
+                )?;
+                seed.settings = project_settings_for_read(&seed.settings);
+                Ok(seed)
             })
         })
     }
@@ -800,7 +815,7 @@ impl DeskDb {
         command: GlobalFactoryCommand,
     ) -> Result<GlobalFactoryState, DbError> {
         self.with_write_tx(|tx| {
-            let mut settings = try_read_settings_json(data_dir)?;
+            let mut settings = try_read_persisted_settings_json(data_dir)?;
             let mut state = GlobalFactoryState::from_settings(&settings)?;
             state.kill_switch =
                 match command {
@@ -4260,7 +4275,7 @@ fn ensure_initial_provider_policy_seeded_on_conn(
     data_dir: &Path,
     announce: SeedAnnounce,
 ) -> Result<crate::settings::ProviderPolicySeed, DbError> {
-    let mut base = try_read_settings_json(data_dir)?;
+    let mut base = try_read_persisted_settings_json(data_dir)?;
     if crate::settings::read_provider_allowlist(&base).is_some() {
         return Ok(crate::settings::ProviderPolicySeed {
             settings: base,
@@ -4426,9 +4441,11 @@ fn apply_settings_patch_on_conn(
     crate::settings::validate_response_style_patch(patch)?;
     crate::settings::validate_account_failover_patch(patch)?;
     validate_account_failover_accounts_on_conn(tx, patch)?;
-    let mut base = try_read_settings_json(data_dir)?;
+    let mut base = try_read_persisted_settings_json(data_dir)?;
     let prev_disabled = disabled_providers_from_settings(&base);
     merge_settings_value(&mut base, patch);
+    crate::settings::sync_patch_touched_aliases(&mut base, patch);
+    crate::settings::validate_merged_settings(&base)?;
     crate::settings::sync_setup_completion_fields(&mut base, Some(patch), true);
     crate::settings::sync_appearance_fields(&mut base, Some(patch));
     crate::settings::dedup_disabled_providers(&mut base);
@@ -4492,7 +4509,15 @@ fn persist_settings_on_conn(
     struct SettingsUpdated<'a> {
         settings: &'a Value,
     }
-    append_serialized_event_on_conn(tx, None, "settings.updated", &SettingsUpdated { settings })?;
+    let projected = project_settings_for_read(settings);
+    append_serialized_event_on_conn(
+        tx,
+        None,
+        "settings.updated",
+        &SettingsUpdated {
+            settings: &projected,
+        },
+    )?;
     write_atomic_json_file(&data_dir.join("settings.json"), settings, true)
 }
 

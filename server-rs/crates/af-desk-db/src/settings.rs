@@ -1471,9 +1471,7 @@ fn validate_runtime_settings_sections(patch: &Value) -> Result<(), DbError> {
             }
         }
     }
-    if patch.get("version").is_some() {
-        read_settings_schema_version(patch)?;
-    }
+    crate::settings_contract::validate_settings_versions(patch)?;
     if let Some(theme) = patch.get("theme")
         && theme
             .as_str()
@@ -1515,7 +1513,17 @@ fn validate_runtime_settings_sections(patch: &Value) -> Result<(), DbError> {
     }
     if let Some(autonomy) = patch.get("autonomy") {
         let obj = require_settings_object(autonomy, "autonomy")?;
-        for field in ["default", "ownerCap", "unattendedCap"] {
+        if let Some(val) = obj.get("default")
+            && val
+                .as_str()
+                .and_then(|s| normalize_autonomy_level(Some(s)))
+                .is_none()
+        {
+            return Err(invalid_settings_patch(
+                "autonomy.default must be read_only, supervised, auto, or full",
+            ));
+        }
+        for field in ["ownerCap", "unattendedCap"] {
             if let Some(val) = obj.get(field)
                 && !val.is_null()
                 && val
@@ -1609,61 +1617,137 @@ pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
     validate_account_failover_patch(patch)?;
     validate_provider_policy_patch(patch)?;
     validate_runtime_settings_sections(patch)?;
-    let Some(providers) = patch.get("providers") else {
-        return Ok(());
-    };
-    let Some(obj) = providers.as_object() else {
-        return Err(DbError::InvalidInput {
-            code: "invalid_settings_patch",
-            message: "providers must be a JSON object".to_string(),
-        });
-    };
-    if let Some(hosts) = obj.get("httpEndpointHosts") {
-        let Some(arr) = hosts.as_array() else {
+    if let Some(providers) = patch.get("providers") {
+        let Some(obj) = providers.as_object() else {
             return Err(DbError::InvalidInput {
                 code: "invalid_settings_patch",
-                message: "providers.httpEndpointHosts must be an array".to_string(),
+                message: "providers must be a JSON object".to_string(),
             });
         };
-        for item in arr {
-            let Some(host) = item.as_str() else {
+        if let Some(hosts) = obj.get("httpEndpointHosts") {
+            let Some(arr) = hosts.as_array() else {
                 return Err(DbError::InvalidInput {
                     code: "invalid_settings_patch",
-                    message: "providers.httpEndpointHosts entries must be strings".to_string(),
+                    message: "providers.httpEndpointHosts must be an array".to_string(),
                 });
             };
-            if !is_valid_http_endpoint_host(host) {
+            for item in arr {
+                let Some(host) = item.as_str() else {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_settings_patch",
+                        message: "providers.httpEndpointHosts entries must be strings".to_string(),
+                    });
+                };
+                if !is_valid_http_endpoint_host(host) {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_settings_patch",
+                        message: format!("Invalid host in providers.httpEndpointHosts: '{host}'"),
+                    });
+                }
+            }
+        }
+        if let Some(disabled) = obj.get("disabled") {
+            let Some(arr) = disabled.as_array() else {
                 return Err(DbError::InvalidInput {
-                    code: "invalid_settings_patch",
-                    message: format!("Invalid host in providers.httpEndpointHosts: '{host}'"),
+                    code: "invalid_provider_id",
+                    message: "providers.disabled must be an array of known provider IDs"
+                        .to_string(),
                 });
+            };
+            for item in arr {
+                let Some(id) = item.as_str() else {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_provider_id",
+                        message: "providers.disabled entries must be strings".to_string(),
+                    });
+                };
+                if !is_known_provider_id(id) {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_provider_id",
+                        message: format!("Invalid provider ID in providers.disabled: {id}"),
+                    });
+                }
             }
         }
     }
-    let Some(disabled) = obj.get("disabled") else {
-        return Ok(());
-    };
-    let Some(arr) = disabled.as_array() else {
-        return Err(DbError::InvalidInput {
-            code: "invalid_provider_id",
-            message: "providers.disabled must be an array of known provider IDs".to_string(),
-        });
-    };
-    for item in arr {
-        let Some(id) = item.as_str() else {
-            return Err(DbError::InvalidInput {
-                code: "invalid_provider_id",
-                message: "providers.disabled entries must be strings".to_string(),
-            });
-        };
-        if !is_known_provider_id(id) {
-            return Err(DbError::InvalidInput {
-                code: "invalid_provider_id",
-                message: format!("Invalid provider ID in providers.disabled: {id}"),
-            });
+    crate::settings_contract::validate_settings_contract_patch(patch)?;
+    Ok(())
+}
+
+pub(crate) fn validate_merged_settings(settings: &Value) -> Result<(), DbError> {
+    validate_self_improvement_patch(settings)?;
+    validate_account_failover_patch(settings)?;
+    validate_provider_policy_patch(settings)?;
+    if let Some(usage) = settings.get("usage") {
+        let obj = require_settings_object(usage, "usage")?;
+        for field in ["budgets", "prices"] {
+            if obj.get(field).is_some_and(|v| !v.is_array()) {
+                return Err(invalid_settings_patch(format!(
+                    "usage.{field} must be an array"
+                )));
+            }
         }
     }
-    Ok(())
+    if let Some(projects) = settings.get("projects") {
+        let map = require_settings_object(projects, "projects")?;
+        for (pid, entry) in map {
+            validate_project_override_entry(pid, entry)?;
+        }
+    }
+    crate::settings_contract::validate_merged_settings_contract(settings)
+}
+
+pub(crate) fn sync_patch_touched_aliases(settings: &mut Value, patch: &Value) {
+    let touches_response_style = patch.get("responseStyle").is_some();
+    if touches_response_style {
+        normalize_response_style_in_place(settings);
+    }
+    let touches_af_attach = patch
+        .get("af")
+        .and_then(Value::as_object)
+        .is_some_and(|af| af.contains_key("attach"));
+    if touches_af_attach {
+        normalize_af_attach_in_place(settings);
+    }
+    let patch_theme = normalize_theme_mode(
+        patch
+            .get("appearance")
+            .and_then(|a| a.get("theme"))
+            .and_then(Value::as_str),
+    )
+    .or_else(|| normalize_theme_mode(patch.get("theme").and_then(Value::as_str)));
+    let patch_locale = normalize_ui_locale(
+        patch
+            .get("appearance")
+            .and_then(|a| a.get("language"))
+            .and_then(Value::as_str),
+    )
+    .or_else(|| normalize_ui_locale(patch.get("locale").and_then(Value::as_str)));
+    if let Some(root) = settings.as_object_mut() {
+        if let Some(theme) = patch_theme {
+            root.insert("theme".to_string(), Value::String(theme.to_string()));
+            if !root.get("appearance").is_some_and(Value::is_object) {
+                root.insert("appearance".to_string(), json!({}));
+            }
+            if let Some(app) = root.get_mut("appearance").and_then(Value::as_object_mut) {
+                app.insert("theme".to_string(), Value::String(theme.to_string()));
+            }
+        }
+        if let Some(locale) = patch_locale {
+            root.insert("locale".to_string(), Value::String(locale.to_string()));
+            if !root.get("appearance").is_some_and(Value::is_object) {
+                root.insert("appearance".to_string(), json!({}));
+            }
+            if let Some(app) = root.get_mut("appearance").and_then(Value::as_object_mut) {
+                app.insert("language".to_string(), Value::String(locale.to_string()));
+            }
+        }
+    }
+    let touches_setup = patch.get("setupCompleted").is_some() || patch.get("setup").is_some();
+    if touches_setup {
+        sync_setup_completion_fields(settings, Some(patch), true);
+    }
+    crate::settings_contract::normalize_workflow_defaults_providers_in_place(settings);
 }
 
 pub fn dedup_disabled_providers(settings: &mut Value) {
@@ -2255,7 +2339,7 @@ pub fn read_settings_json(data_dir: &Path) -> Value {
     try_read_settings_json(data_dir).unwrap_or_else(|_| default_settings_json())
 }
 
-pub fn try_read_settings_json(data_dir: &Path) -> Result<Value, DbError> {
+pub(crate) fn try_read_persisted_settings_json(data_dir: &Path) -> Result<Value, DbError> {
     let mut base = default_settings_json();
     let bytes = match fs::read(data_dir.join("settings.json")) {
         Ok(bytes) => bytes,
@@ -2281,7 +2365,7 @@ pub fn try_read_settings_json(data_dir: &Path) -> Result<Value, DbError> {
         )
         .into());
     }
-    if read_settings_schema_version(&parsed).is_err() {
+    if crate::settings_contract::validate_settings_versions(&parsed).is_err() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "Unsupported persisted settings version",
@@ -2295,33 +2379,34 @@ pub fn try_read_settings_json(data_dir: &Path) -> Result<Value, DbError> {
         )
         .into());
     }
-    deep_merge_in_place(&mut base, parsed);
-    normalize_response_style_in_place(&mut base);
-    normalize_af_attach_in_place(&mut base);
-    normalize_account_failover_in_place(&mut base);
-    normalize_projects_in_place(&mut base);
-    sync_appearance_fields(&mut base, None);
-    sync_setup_completion_fields(&mut base, None, false);
+    overlay_persisted_in_place(&mut base, parsed);
     Ok(base)
 }
 
-fn deep_merge_in_place(base: &mut Value, patch: Value) {
-    match (base, patch) {
-        (Value::Object(base_map), Value::Object(patch_map)) => {
-            for (k, v) in patch_map {
-                if v.is_null() {
-                    if let Some(existing) = base_map.get(&k)
-                        && existing.is_object()
-                    {
-                        base_map.remove(&k);
-                        continue;
-                    }
-                    base_map.entry(k).or_insert(Value::Null);
-                    continue;
-                }
+pub fn project_settings_for_read(raw: &Value) -> Value {
+    let mut view = raw.clone();
+    normalize_response_style_in_place(&mut view);
+    normalize_af_attach_in_place(&mut view);
+    normalize_account_failover_in_place(&mut view);
+    normalize_projects_in_place(&mut view);
+    sync_appearance_fields(&mut view, None);
+    sync_setup_completion_fields(&mut view, None, false);
+    crate::settings_contract::sanitize_settings_contract_for_read(&mut view);
+    view
+}
+
+pub fn try_read_settings_json(data_dir: &Path) -> Result<Value, DbError> {
+    let raw = try_read_persisted_settings_json(data_dir)?;
+    Ok(project_settings_for_read(&raw))
+}
+
+fn overlay_persisted_in_place(base: &mut Value, persisted: Value) {
+    match (base, persisted) {
+        (Value::Object(base_map), Value::Object(persisted_map)) => {
+            for (k, v) in persisted_map {
                 match base_map.get_mut(&k) {
                     Some(existing) if existing.is_object() && v.is_object() => {
-                        deep_merge_in_place(existing, v);
+                        overlay_persisted_in_place(existing, v);
                     }
                     _ => {
                         base_map.insert(k, v);
@@ -3721,5 +3806,324 @@ mod tests {
             resolve_default_provider_for_kind(DefaultProviderKind::Session, &custom_default),
             "agy"
         );
+    }
+
+    #[test]
+    fn read_projection_sanitizes_only_corrupted_fields_and_preserves_disk_original() {
+        let dir = temp_dir("read-projection-corrupt");
+        let file = dir.join("settings.json");
+        let favorite = json!({"provider":"agy","model":"kept","accountId":"default:agy"});
+        let legacy = json!({
+            "version": 1,
+            "theme": "dark",
+            "providers": {
+                "orchestrator": { "provider": "claude", "model": 7, "effort": "high" }
+            },
+            "utilityModel": {
+                "provider": "claude",
+                "model": 7,
+                "jobs": { "followups": false, "sessionTitles": "yes" }
+            },
+            "models": {
+                "hidden": { "codex": [7, "x", "", null, "y"], "agy": ["z"], "Bad Key": [], "claude": false },
+                "favorites": [false, favorite, { "provider": "codex", "model": "bad", "accountId": null }],
+                "custom": {
+                    "agy": ["legacy", { "id": " legacy " }, null, { "id": "kept", "label": false }],
+                    "Bad Key": [],
+                    "codex": false,
+                    "claude": [{ "id": "x", "label": "X" }]
+                }
+            }
+        });
+        let raw_text = legacy.to_string();
+        fs::write(&file, &raw_text).expect("write legacy");
+
+        let view = try_read_settings_json(&dir).expect("read sanitized view");
+        assert_eq!(view["theme"], json!("dark"));
+        assert_eq!(
+            view["providers"]["orchestrator"]["provider"],
+            json!("claude")
+        );
+        assert_eq!(view["providers"]["orchestrator"]["model"], Value::Null);
+        assert_eq!(view["providers"]["orchestrator"]["effort"], json!("high"));
+        assert_eq!(view["utilityModel"]["provider"], json!("claude"));
+        assert_eq!(view["utilityModel"]["model"], Value::Null);
+        assert_eq!(view["utilityModel"]["jobs"]["followups"], json!(false));
+        assert!(view["utilityModel"]["jobs"].get("sessionTitles").is_none());
+        assert_eq!(
+            view["models"],
+            json!({
+                "hidden": { "codex": ["x", "y"], "agy": ["z"] },
+                "favorites": [favorite],
+                "custom": {
+                    "agy": [{ "id": "legacy" }, { "id": "kept" }],
+                    "claude": [{ "id": "x", "label": "X" }]
+                }
+            })
+        );
+        assert_eq!(fs::read_to_string(&file).expect("disk unchanged"), raw_text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_boundary_rejects_unrepaired_merged_corruption_without_losing_or_resaving() {
+        let dir = temp_dir("write-boundary-corrupt");
+        let file = dir.join("settings.json");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        let stored = json!({
+            "version": 1,
+            "theme": "dark",
+            "utilityModel": {
+                "provider": "claude",
+                "model": 7,
+                "jobs": { "followups": false }
+            },
+            "models": {
+                "custom": {
+                    "agy": ["legacy"],
+                    "claude": [{ "id": "keep", "label": "Keep" }]
+                }
+            }
+        })
+        .to_string();
+        fs::write(&file, &stored).expect("seed corrupted settings");
+        let seq_before = db.head_seq().expect("seq");
+
+        for partial in [
+            json!({ "theme": "light" }),
+            json!({ "utilityModel": { "jobs": { "sessionTitles": false } } }),
+            json!({ "models": { "custom": { "agy": [{ "id": "fixed" }] } } }),
+            json!({ "utilityModel": { "model": null } }),
+        ] {
+            let err = db
+                .patch_settings_json(&dir, &partial)
+                .expect_err("partial patch leaving corruption unrepaired must fail");
+            assert!(
+                matches!(
+                    err,
+                    DbError::InvalidInput {
+                        code: "invalid_settings_patch",
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+            assert_eq!(fs::read_to_string(&file).expect("disk preserved"), stored);
+            assert_eq!(db.head_seq().expect("seq unchanged"), seq_before);
+        }
+
+        let repaired = db
+            .patch_settings_json(
+                &dir,
+                &json!({
+                    "utilityModel": { "model": null },
+                    "models": { "custom": { "agy": [{ "id": "fixed" }] } }
+                }),
+            )
+            .expect("explicit repair of all corrupted fields must succeed");
+        assert_eq!(repaired["utilityModel"]["provider"], json!("claude"));
+        assert_eq!(repaired["utilityModel"]["model"], Value::Null);
+        assert_eq!(repaired["utilityModel"]["jobs"]["followups"], json!(false));
+        assert_eq!(
+            repaired["models"]["custom"]["agy"],
+            json!([{ "id": "fixed" }])
+        );
+        assert_eq!(
+            repaired["models"]["custom"]["claude"],
+            json!([{ "id": "keep", "label": "Keep" }])
+        );
+        let persisted: Value =
+            serde_json::from_slice(&fs::read(&file).expect("read repaired")).expect("json");
+        validate_merged_settings(&persisted).expect("persisted file is valid");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn internal_writers_preserve_raw_corrupted_fields_and_emit_sanitized_events() {
+        let dir = temp_dir("internal-writers-raw");
+        let file = dir.join("settings.json");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        let stored = json!({
+            "version": 1,
+            "theme": "dark",
+            "utilityModel": { "provider": "claude", "model": 7, "jobs": { "followups": false } },
+            "models": { "custom": { "agy": ["legacy"] } }
+        });
+        fs::write(&file, stored.to_string()).expect("seed");
+
+        let seeded = db
+            .seed_initial_provider_policy_before_clients(&dir)
+            .expect("boot seed succeeds with corrupted utilityModel");
+        assert_eq!(seeded.settings["utilityModel"]["model"], Value::Null);
+        assert_eq!(
+            seeded.settings["models"]["custom"]["agy"],
+            json!([{ "id": "legacy" }])
+        );
+        let disk_after_seed: Value =
+            serde_json::from_slice(&fs::read(&file).expect("read after seed")).expect("json");
+        assert_eq!(disk_after_seed["utilityModel"]["model"], json!(7));
+        assert_eq!(
+            disk_after_seed["models"]["custom"]["agy"],
+            json!(["legacy"])
+        );
+
+        db.apply_global_factory_command(&dir, crate::write::GlobalFactoryCommand::Stop)
+            .expect("kill switch succeeds despite corrupted utilityModel");
+        let disk_after_stop: Value =
+            serde_json::from_slice(&fs::read(&file).expect("read after stop")).expect("json");
+        assert_eq!(disk_after_stop["utilityModel"]["model"], json!(7));
+        assert_eq!(disk_after_stop["factory"]["killSwitch"], json!(true));
+
+        let events = db.list_events_after(0, 50).expect("events");
+        let last = events
+            .iter()
+            .rev()
+            .find(|ev| ev.event_type == "settings.updated")
+            .expect("settings.updated event");
+        assert_eq!(
+            last.payload["settings"]["utilityModel"]["model"],
+            Value::Null
+        );
+        assert_eq!(
+            last.payload["settings"]["factory"]["killSwitch"],
+            json!(true)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_validates_all_model_schema_version_and_contract_sections() {
+        let dir = temp_dir("contract-validate");
+        let file = dir.join("settings.json");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        db.patch_settings_json(
+            &dir,
+            &json!({
+                "version": 1,
+                "schemaVersion": 1,
+                "theme": "dark",
+                "models": {
+                    "custom": {
+                        "local-1": [{ "id": "x", "label": "Local" }],
+                        "codex": [{ "id": "x" }]
+                    },
+                    "hidden": { "local-1": ["x"], "codex": [] },
+                    "favorites": [
+                        { "provider": "local-1", "model": "x", "effort": "minimal", "accountId": "0:_-a" }
+                    ]
+                },
+                "utilityModel": { "provider": "local-1", "model": "m1", "jobs": { "followups": false } }
+            }),
+        )
+        .expect("valid baseline");
+        let saved = fs::read(&file).expect("read baseline");
+        let seq = db.head_seq().expect("seq");
+
+        for invalid in [
+            json!({ "schemaVersion": 2, "theme": "light" }),
+            json!({ "schemaVersion": "1" }),
+            json!({ "models": false }),
+            json!({ "models": { "custom": [] } }),
+            json!({ "models": { "custom": { "Bad Key": [] } } }),
+            json!({ "models": { "custom": { "codex": null } } }),
+            json!({ "models": { "custom": { "codex": ["x"] } } }),
+            json!({ "models": { "custom": { "codex": [{ "id": "\u{feff} " }] } } }),
+            json!({ "models": { "custom": { "codex": [{ "id": "x" }, { "id": " x " }] } } }),
+            json!({ "models": { "custom": { "codex": [{ "id": "x", "label": "" }] } } }),
+            json!({ "models": { "custom": { "codex": [{ "id": "x", "label": null }] } } }),
+            json!({ "models": { "custom": { "codex": [{ "id": "x", "label": "가".repeat(101) }] } } }),
+            json!({ "models": { "custom": { "codex": [{ "id": "\u{20000}".repeat(101) }] } } }),
+            json!({ "models": { "hidden": { "codex": [7] } } }),
+            json!({ "models": { "hidden": { "codex": [""] } } }),
+            json!({ "models": { "favorites": [{ "provider": "codex", "model": "x", "accountId": null }] } }),
+            json!({ "models": { "favorites": [{ "provider": "codex", "model": "x", "effort": "ultra" }] } }),
+            json!({ "utilityModel": { "model": 7 } }),
+            json!({ "utilityModel": { "provider": "Bad" } }),
+            json!({ "utilityModel": { "jobs": { "sessionTitles": "yes" } } }),
+            json!({ "providers": { "orchestrator": { "model": 7 } } }),
+            json!({ "providers": { "failoverCooldownMs": 100 } }),
+            json!({ "voice": { "readAloud": { "quietHours": { "start": "99:00", "end": "07:00" } } } }),
+            json!({ "imageGeneration": { "dailyCap": -1 } }),
+            json!({ "updates": { "mode": "sometimes" } }),
+            json!({ "setup": { "completedAt": "not-a-date" } }),
+            json!({ "mcp": { "remoteRegistryHosts": ["*.bad.example"] } }),
+        ] {
+            let err = db
+                .patch_settings_json(&dir, &invalid)
+                .expect_err(&format!("invalid patch must fail: {invalid}"));
+            assert!(
+                matches!(
+                    err,
+                    DbError::InvalidInput {
+                        code: "invalid_settings_patch",
+                        ..
+                    }
+                ),
+                "{invalid}: {err:?}"
+            );
+            assert_eq!(fs::read(&file).expect("disk unchanged"), saved);
+        }
+        assert_eq!(db.head_seq().expect("seq unchanged"), seq);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_patch_contention_preserves_valid_settings_invariants() {
+        let dir = temp_dir("concurrent-patch");
+        let db = std::sync::Arc::new(
+            DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db"),
+        );
+        db.patch_settings_json(
+            &dir,
+            &json!({
+                "version": 1,
+                "schemaVersion": 1,
+                "utilityModel": { "provider": "claude", "model": "claude-sonnet-4", "jobs": { "followups": true } },
+                "models": { "custom": { "agy": [{ "id": "m0" }] } }
+            }),
+        )
+        .expect("seed clean settings");
+
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let db_c = std::sync::Arc::clone(&db);
+            let dir_c = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                for step in 0..6 {
+                    let bad = match (idx + step) % 3 {
+                        0 => json!({ "utilityModel": { "model": 7 } }),
+                        1 => json!({ "models": { "custom": { "agy": ["bad-str"] } } }),
+                        _ => json!({ "schemaVersion": 2 }),
+                    };
+                    let err = db_c
+                        .patch_settings_json(&dir_c, &bad)
+                        .expect_err("invalid concurrent patch must be rejected");
+                    assert!(matches!(
+                        err,
+                        DbError::InvalidInput {
+                            code: "invalid_settings_patch",
+                            ..
+                        }
+                    ));
+                    let good = json!({
+                        "utilityModel": { "jobs": { "sessionTitles": (idx + step) % 2 == 0 } }
+                    });
+                    let ok = db_c
+                        .patch_settings_json(&dir_c, &good)
+                        .expect("valid concurrent patch must succeed");
+                    validate_merged_settings(&ok).expect("valid merged result");
+                    let view = try_read_settings_json(&dir_c).expect("concurrent read");
+                    validate_merged_settings(&view).expect("concurrent read valid");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread join");
+        }
+        let persisted: Value =
+            serde_json::from_slice(&fs::read(dir.join("settings.json")).expect("read final"))
+                .expect("json");
+        validate_merged_settings(&persisted).expect("final persisted settings valid");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
