@@ -91,13 +91,6 @@ pub fn validate_session_role(role: &str) -> Result<SessionWireRole, crate::DbErr
     })
 }
 
-pub fn filter_visible_sessions(sessions: Vec<SessionRecord>) -> Vec<SessionRecord> {
-    sessions
-        .into_iter()
-        .filter(|session| session.validate_wire_role().is_ok())
-        .collect()
-}
-
 pub fn normalize_session_event_payload(event_type: &str, payload: &mut Value) -> bool {
     let is_session_lifecycle = matches!(
         event_type,
