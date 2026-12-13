@@ -212,4 +212,92 @@ class ConnectionRevocationPropagationTest {
             assertEquals(2, server.requestCount)
         }
     }
+
+    @Test
+    fun republishingRevokedSessionPreservesRevokedStateBindingAndFailClosedBlocking() {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(401).setBody("""{"error":{"code":"unauthorized"}}"""))
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val registry = ActiveHostRegistry()
+            val invalidations = AtomicInteger(0)
+            val unauthorizedCalls = AtomicInteger(0)
+            registry.addInvalidationListener { invalidations.incrementAndGet() }
+            registry.addUnauthorizedListener { unauthorizedCalls.incrementAndGet() }
+
+            registry.update(baseUrl, "cds_revoked_token", hostId = "h1", pairedAtEpochMs = 100L)
+            val revokedEndpoint = requireNotNull(registry.snapshot())
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+
+            client.newCall(
+                Request.Builder().url("${DynamicHostInterceptor.PLACEHOLDER_BASE_URL}api/snapshot").build(),
+            ).execute().use { first ->
+                assertEquals(401, first.code)
+            }
+            assertEquals(1, server.requestCount)
+            assertTrue(revokedEndpoint.isRevoked)
+            assertEquals(1, unauthorizedCalls.get())
+            val invalidationsAfterRevoke = invalidations.get()
+
+            registry.notifyUnauthorized(revokedEndpoint)
+            assertEquals(1, unauthorizedCalls.get())
+            assertEquals(invalidationsAfterRevoke, invalidations.get())
+
+            registry.update(baseUrl, "cds_revoked_token", hostId = "h1", pairedAtEpochMs = 100L)
+            val afterRepublish = requireNotNull(registry.snapshot())
+            assertTrue(afterRepublish === revokedEndpoint)
+            assertTrue(afterRepublish.binding === revokedEndpoint.binding)
+            assertTrue(afterRepublish.isRevoked)
+            assertEquals(invalidationsAfterRevoke, invalidations.get())
+
+            client.newCall(
+                Request.Builder().url("${DynamicHostInterceptor.PLACEHOLDER_BASE_URL}api/rooms").build(),
+            ).execute().use { blocked ->
+                assertEquals(401, blocked.code)
+                assertTrue(blocked.body?.string().orEmpty().contains("session_revoked"))
+            }
+            assertEquals(1, server.requestCount)
+        }
+    }
+
+    @Test
+    fun switchingAwayAndBackToExpiredHostPreservesRevokedFailClosedState() {
+        MockWebServer().use { server1 ->
+            MockWebServer().use { server2 ->
+                server1.enqueue(MockResponse().setResponseCode(401).setBody("""{"error":{"code":"unauthorized"}}"""))
+                server2.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok":true}"""))
+                val baseUrl1 = server1.url("/").toString().trimEnd('/')
+                val baseUrl2 = server2.url("/").toString().trimEnd('/')
+                val registry = ActiveHostRegistry()
+                val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+
+                registry.update(baseUrl1, "cds_h1_tok", hostId = "h1", pairedAtEpochMs = 100L)
+                client.newCall(
+                    Request.Builder().url("${DynamicHostInterceptor.PLACEHOLDER_BASE_URL}api/snapshot").build(),
+                ).execute().use { resp ->
+                    assertEquals(401, resp.code)
+                }
+                assertEquals(1, server1.requestCount)
+                assertTrue(requireNotNull(registry.snapshot()).isRevoked)
+
+                registry.update(baseUrl2, "cds_h2_tok", hostId = "h2", pairedAtEpochMs = 200L, initiallyRevoked = false)
+                assertTrue(!requireNotNull(registry.snapshot()).isRevoked)
+                client.newCall(
+                    Request.Builder().url("${DynamicHostInterceptor.PLACEHOLDER_BASE_URL}api/snapshot").build(),
+                ).execute().use { resp ->
+                    assertEquals(200, resp.code)
+                }
+                assertEquals(1, server2.requestCount)
+
+                registry.update(baseUrl1, "cds_h1_tok", hostId = "h1", pairedAtEpochMs = 100L, initiallyRevoked = true)
+                assertTrue(requireNotNull(registry.snapshot()).isRevoked)
+                client.newCall(
+                    Request.Builder().url("${DynamicHostInterceptor.PLACEHOLDER_BASE_URL}api/rooms").build(),
+                ).execute().use { blocked ->
+                    assertEquals(401, blocked.code)
+                    assertTrue(blocked.body?.string().orEmpty().contains("session_revoked"))
+                }
+                assertEquals(1, server1.requestCount)
+            }
+        }
+    }
 }

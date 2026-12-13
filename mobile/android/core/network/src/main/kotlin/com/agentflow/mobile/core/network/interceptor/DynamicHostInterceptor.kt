@@ -42,6 +42,7 @@ class ActiveHostRegistry @Inject constructor() {
         bearerToken: String?,
         hostId: String? = null,
         pairedAtEpochMs: Long = 0L,
+        initiallyRevoked: Boolean = false,
     ) {
         var changed = false
         val hasSessionIdentity = bearerToken != null || hostId != null || pairedAtEpochMs != 0L
@@ -51,12 +52,12 @@ class ActiveHostRegistry @Inject constructor() {
             } else if (
                 previous != null &&
                 hasSessionIdentity &&
-                !previous.isRevoked &&
                 previous.baseUrl == baseUrl &&
                 previous.bearerToken == bearerToken &&
                 previous.hostId == hostId &&
                 previous.pairedAtEpochMs == pairedAtEpochMs
             ) {
+                if (initiallyRevoked) previous.markRevoked()
                 previous
             } else {
                 ActiveHostEndpoint(
@@ -64,7 +65,9 @@ class ActiveHostRegistry @Inject constructor() {
                     bearerToken = bearerToken,
                     hostId = hostId,
                     pairedAtEpochMs = pairedAtEpochMs,
-                )
+                ).apply {
+                    if (initiallyRevoked) markRevoked()
+                }
             }
             changed = previous !== next
             next
@@ -88,7 +91,7 @@ class ActiveHostRegistry @Inject constructor() {
 
     fun notifyUnauthorized(endpoint: ActiveHostEndpoint) {
         if (current.get() !== endpoint) return
-        endpoint.markRevoked()
+        if (!endpoint.markRevoked()) return
         notifyInvalidated()
         unauthorizedListeners.forEach { listener -> listener(endpoint) }
     }

@@ -106,6 +106,7 @@ class HostConnectionRepositoryImpl internal constructor(
             bearerToken = token,
             hostId = active?.id,
             pairedAtEpochMs = active?.pairedAtEpochMs ?: 0L,
+            initiallyRevoked = active != null && sessionExpiry.isExpired(active),
         )
         mutableProfiles.value = profiles
         mutableActiveProfile.value = active

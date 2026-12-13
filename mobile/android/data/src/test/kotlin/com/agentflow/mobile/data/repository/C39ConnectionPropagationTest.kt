@@ -176,7 +176,7 @@ class C39ConnectionPropagationTest {
                 sessionExpiry = expiry,
             )
 
-            val collected = mutableListOf<DeskRealtimeEvent>()
+            val collected = java.util.concurrent.CopyOnWriteArrayList<DeskRealtimeEvent>()
             val collector = launch {
                 realtimeRepo.observeEvents().collect { collected += it }
             }
@@ -680,5 +680,114 @@ class C39ConnectionPropagationTest {
         expiry.expire(oldHost)
         assertTrue(expiry.isExpired(newerHost))
         assertFalse(expiry.isExpired(repairedHost))
+    }
+
+    @Test
+    fun switchingHostsH1ToH2AndBackToExpiredH1PreservesFailClosedBlocking() = runBlocking(Dispatchers.Default) {
+        MockWebServer().use { server1 ->
+            MockWebServer().use { server2 ->
+                server1.enqueue(MockResponse().setResponseCode(401).setBody("""{"error":{"code":"unauthorized"}}"""))
+                server2.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok":true}"""))
+                val baseUrl1 = server1.url("/").toString().trimEnd('/')
+                val baseUrl2 = server2.url("/").toString().trimEnd('/')
+                val registry = ActiveHostRegistry()
+                val expiry = SessionExpiry()
+                val h1 = HostProfile(
+                    id = "h1",
+                    displayName = "host-1",
+                    baseUrl = baseUrl1,
+                    transportKind = TailscaleTransportKind.LAN_FALLBACK,
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    pairedAtEpochMs = 100L,
+                    isActive = true,
+                )
+                val h2 = HostProfile(
+                    id = "h2",
+                    displayName = "host-2",
+                    baseUrl = baseUrl2,
+                    transportKind = TailscaleTransportKind.LAN_FALLBACK,
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    pairedAtEpochMs = 200L,
+                    isActive = false,
+                )
+                val tokens = mutableMapOf("h1" to "cds_h1_tok", "h2" to "cds_h2_tok")
+                val storedProfiles = MutableStateFlow(listOf(h1, h2))
+                val store = object : HostProfileStore {
+                    override val profilesFlow: Flow<List<HostProfile>> = storedProfiles
+                    override suspend fun readProfiles(): List<HostProfile> = storedProfiles.value
+                    override suspend fun saveProfiles(profiles: List<HostProfile>) { storedProfiles.value = profiles }
+                    override suspend fun readToken(profileId: String): String? = tokens[profileId]
+                    override suspend fun saveToken(profileId: String, token: String?) {
+                        if (token == null) tokens.remove(profileId) else tokens[profileId] = token
+                    }
+                }
+                val vpn = object : VpnTransportMonitor {
+                    override val state: StateFlow<VpnTransportState> = MutableStateFlow(VpnTransportState())
+                    override fun refresh() = Unit
+                }
+                val okHttp = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+                val json = NetworkModule.provideJson()
+                val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(okHttp, json))
+                val unauthApi = NetworkModule.provideUnauthenticatedApiService(
+                    NetworkModule.provideUnauthenticatedOkHttpClient(),
+                    json,
+                )
+                val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+                val hostRepo = HostConnectionRepositoryImpl(
+                    store = store,
+                    activeHostRegistry = registry,
+                    unauthenticatedApiService = unauthApi,
+                    vpnMonitor = vpn,
+                    apiService = api,
+                    biometricKeys = object : BiometricKeyProvider {
+                        override fun publicKeyBase64(): String? = null
+                    },
+                    scope = repoScope,
+                    clockMs = { 1_000L },
+                    json = json,
+                    sessionExpiry = expiry,
+                )
+                try {
+                    withTimeout(5_000) {
+                        while (hostRepo.activeProfile.value?.id != "h1") delay(10)
+                    }
+
+                    okHttp.newCall(
+                        Request.Builder().url("${DynamicHostInterceptor.PLACEHOLDER_BASE_URL}api/snapshot").build(),
+                    ).execute().use { resp ->
+                        assertEquals(401, resp.code)
+                    }
+                    assertEquals(1, server1.requestCount)
+                    assertTrue(expiry.isExpired(h1))
+                    assertTrue(requireNotNull(registry.snapshot()).isRevoked)
+
+                    hostRepo.switchActiveHost("h2")
+                    assertEquals("h2", hostRepo.activeProfile.value?.id)
+                    assertFalse(requireNotNull(registry.snapshot()).isRevoked)
+                    okHttp.newCall(
+                        Request.Builder().url("${DynamicHostInterceptor.PLACEHOLDER_BASE_URL}api/snapshot").build(),
+                    ).execute().use { resp ->
+                        assertEquals(200, resp.code)
+                    }
+                    assertEquals(1, server2.requestCount)
+
+                    hostRepo.switchActiveHost("h1")
+                    assertEquals("h1", hostRepo.activeProfile.value?.id)
+                    assertTrue(expiry.isExpired(h1))
+                    assertTrue(requireNotNull(registry.snapshot()).isRevoked)
+                    okHttp.newCall(
+                        Request.Builder().url("${DynamicHostInterceptor.PLACEHOLDER_BASE_URL}api/rooms").build(),
+                    ).execute().use { blocked ->
+                        assertEquals(401, blocked.code)
+                        assertTrue(blocked.body?.string().orEmpty().contains("session_revoked"))
+                    }
+                    assertEquals(1, server1.requestCount)
+                } finally {
+                    repoScope.cancel()
+                    okHttp.dispatcher.executorService.shutdownNow()
+                    okHttp.connectionPool.evictAll()
+                }
+            }
+        }
     }
 }
