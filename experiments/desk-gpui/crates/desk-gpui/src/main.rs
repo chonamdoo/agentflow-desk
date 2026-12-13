@@ -6493,9 +6493,10 @@ impl DeskApp {
         self.pending_settings_focus = true;
         self.settings_pane.update(cx, |pane, cx| {
             pane.active_field = None;
+            pane.app_update.close_install_guide();
             if let SettingsPage::Native(tab) = page {
                 pane.active_tab = tab;
-                pane.refresh_active_tab_data();
+                pane.refresh_active_tab_data(cx);
             }
             cx.notify();
         });
@@ -6727,8 +6728,10 @@ impl DeskApp {
                 .update(cx, |pane, cx| pane.set_capabilities(None, cx));
             self.diff_pane
                 .update(cx, |pane, cx| pane.set_capabilities(None, cx));
-            self.task_pane
-                .update(cx, |pane, cx| pane.set_capabilities(None, cx));
+            self.task_pane.update(cx, |pane, cx| {
+                pane.set_capabilities(None, cx);
+                pane.set_update_notice_version(None, cx);
+            });
             self.workflow_modal
                 .update(cx, |m, _| m.state.set_capabilities(None));
             self.af_compositions_by_project.clear();
@@ -6941,6 +6944,7 @@ impl DeskApp {
                     });
                 }
                 self.refresh_health_studio_if_open(cx);
+                self.backend.refresh_settings_document();
                 cx.notify();
             }
             BackendMsg::ServerDiscoveryFailed(err) => {
@@ -11833,6 +11837,9 @@ impl DeskApp {
                     self.settings_pane.update(cx, |p, cx| {
                         p.apply_settings_document(*doc, from_patch, cx);
                         p.notify_sidebar_update_notice();
+                        if !from_patch {
+                            let _ = p.maybe_trigger_initial_app_update_check(cx);
+                        }
                     });
                     self.agent_config_pane.update(cx, |p, cx| {
                         p.set_response_style(response_style, cx);
@@ -17105,7 +17112,12 @@ impl DeskApp {
                     return;
                 }
                 if e.keystroke.key == "escape" {
-                    this.switch_session_submode(this.last_workspace_mode, window, cx);
+                    if this.settings_pane.read(cx).app_update.guide_open {
+                        this.settings_pane
+                            .update(cx, |pane, cx| pane.close_app_update_guide(cx));
+                    } else {
+                        this.switch_session_submode(this.last_workspace_mode, window, cx);
+                    }
                     cx.stop_propagation();
                 } else if e.keystroke.key == "f"
                     && crate::theme::is_primary_shortcut_modifier(&e.keystroke.modifiers)
@@ -18944,6 +18956,7 @@ impl Render for DeskApp {
             {
                 let official_url = crate::app_updates::validated_official_release_url(
                     guide_state.update_notes.as_ref(),
+                    &target_version,
                 );
                 let probe = guide_state.app_update_layout_probe.clone();
                 let settings_for_close = self.settings_pane.clone();

@@ -1194,6 +1194,7 @@ impl SettingsPane {
             );
             self.response_style_ui
                 .apply_settings_error(&mut self.settings.response_style);
+            self.notify_sidebar_update_notice();
         }
         self.notice = Some((err, true));
         cx.notify();
@@ -1369,8 +1370,35 @@ impl SettingsPane {
         pane_capability_unavailable_text(self.capabilities.as_ref(), id)
     }
 
+    fn ensure_notes_fetched_for_available(&self) {
+        let Some(target) = self.app_update.available_version() else {
+            return;
+        };
+        let already_loaded = self
+            .update_notes
+            .as_ref()
+            .and_then(|n| n.version.as_deref())
+            .is_some_and(|v| {
+                v.trim().trim_start_matches(['v', 'V'])
+                    == target.trim().trim_start_matches(['v', 'V'])
+            });
+        if !already_loaded {
+            (self.callbacks.on_fetch_update_notes)(Some(target));
+        }
+    }
+
+    pub fn maybe_trigger_initial_app_update_check(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.settings.updates.effective_mode() == UpdateMode::Off
+            || self.app_update.last_success.is_some()
+            || self.app_update.checking
+        {
+            return false;
+        }
+        self.trigger_app_update_check(false, cx)
+    }
+
     /// Triggers initial data fetches relevant to the active tab.
-    pub fn refresh_active_tab_data(&self) {
+    pub fn refresh_active_tab_data(&mut self, cx: &mut Context<Self>) {
         match self.active_tab {
             SettingsTab::General => {
                 (self.callbacks.on_refresh_af_state)();
@@ -1389,9 +1417,7 @@ impl SettingsPane {
                 (self.callbacks.on_refresh_secrets)();
             }
             SettingsTab::UpdatesNetwork => {
-                if !self.app_update.checking {
-                    (self.callbacks.on_refresh_updates)(false);
-                }
+                let _ = self.trigger_app_update_check(false, cx);
             }
             SettingsTab::Shortcuts => {}
         }
@@ -3124,6 +3150,7 @@ impl SettingsPane {
                             this.settings.updates.mode = UpdateMode::Off;
                             this.settings.updates.check = None;
                             this.dispatch_settings_patch(json!({ "updates": { "mode": "off" } }));
+                            this.notify_sidebar_update_notice();
                             cx.notify();
                         },
                         cx,
@@ -3139,6 +3166,7 @@ impl SettingsPane {
                             this.dispatch_settings_patch(
                                 json!({ "updates": { "mode": "notify" } }),
                             );
+                            this.notify_sidebar_update_notice();
                             cx.notify();
                         },
                         cx,
@@ -3152,6 +3180,7 @@ impl SettingsPane {
                             this.settings.updates.mode = UpdateMode::Auto;
                             this.settings.updates.check = None;
                             this.dispatch_settings_patch(json!({ "updates": { "mode": "auto" } }));
+                            this.notify_sidebar_update_notice();
                             cx.notify();
                         },
                         cx,
@@ -4850,17 +4879,8 @@ impl SettingsPane {
                 }),
                 on_toggle_notes: Arc::new(move |app| {
                     let _ = pane_for_notes.update(app, |this, cx| {
-                        let expanded = this.app_update.toggle_notes_expanded();
-                        if expanded {
-                            let target = this.app_update.available_version();
-                            let needs_fetch = this
-                                .update_notes
-                                .as_ref()
-                                .and_then(|n| n.version.as_deref())
-                                != target.as_deref();
-                            if needs_fetch {
-                                (this.callbacks.on_fetch_update_notes)(target);
-                            }
+                        if this.app_update.toggle_notes_expanded() {
+                            this.ensure_notes_fetched_for_available();
                         }
                         cx.notify();
                     });
@@ -4868,6 +4888,7 @@ impl SettingsPane {
                 on_open_guide: Arc::new(move |app| {
                     let _ = pane_for_guide.update(app, |this, cx| {
                         if this.app_update.open_install_guide() {
+                            this.ensure_notes_fetched_for_available();
                             cx.notify();
                         }
                     });
@@ -5019,7 +5040,9 @@ impl SettingsPane {
                     "업데이트 확인",
                     false,
                     palette,
-                    |this, _, _| (this.callbacks.on_refresh_updates)(true),
+                    |this, _, cx| {
+                        let _ = this.trigger_app_update_check(true, cx);
+                    },
                     cx,
                 ))
                 .child(Self::render_action_button(
@@ -5635,7 +5658,8 @@ impl SettingsPane {
                 move |this, _, cx| {
                     this.active_tab = tab;
                     this.active_field = None;
-                    this.refresh_active_tab_data();
+                    this.app_update.close_install_guide();
+                    this.refresh_active_tab_data(cx);
                     cx.notify();
                 },
                 cx,
@@ -5681,8 +5705,10 @@ impl SettingsPane {
 
         let inline_guide = if self.render_inline_guide_modal && self.app_update.guide_open {
             self.app_update.available_version().map(|target| {
-                let official_url =
-                    crate::app_updates::validated_official_release_url(self.update_notes.as_ref());
+                let official_url = crate::app_updates::validated_official_release_url(
+                    self.update_notes.as_ref(),
+                    &target,
+                );
                 let pane_for_close = cx.entity().clone();
                 crate::app_updates::render_mac_manual_install_guide_modal(
                     &target,

@@ -4506,18 +4506,7 @@ impl BackendController {
     }
 
     pub fn refresh_updates(&self, refresh: bool) {
-        let Some(client) = self.current_desk_client() else {
-            let tx = self.ui_tx.clone();
-            let _ = tx.try_send(BackendMsg::UpdatesStatusLoaded(Err(
-                "서버에 연결되지 않았습니다.".to_string(),
-            )));
-            return;
-        };
-        let tx = self.ui_tx.clone();
-        self.runtime.spawn(async move {
-            let res = client.get_updates(refresh).await.map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::UpdatesStatusLoaded(res)).await;
-        });
+        self.refresh_updates_with_seq(refresh, 0);
     }
 
     pub fn refresh_updates_with_seq(&self, refresh: bool, seq: u64) {

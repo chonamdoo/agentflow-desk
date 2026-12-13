@@ -78,6 +78,10 @@ pub fn detect_mac_bundle_build_from_exe(exe_path: &Path) -> Option<InstalledMacA
     if contents_dir.file_name()?.to_str()? != "Contents" {
         return None;
     }
+    let app_bundle = contents_dir.parent()?;
+    if app_bundle.extension()?.to_str()? != "app" {
+        return None;
+    }
     let plist_path: PathBuf = contents_dir.join("Info.plist");
     parse_info_plist_file(&plist_path)
 }
@@ -105,8 +109,7 @@ fn extract_plist_string_value(xml: &str, key: &str) -> Option<String> {
     let needle = format!("<key>{key}</key>");
     let idx = xml.find(&needle)?;
     let rest = &xml[idx + needle.len()..];
-    let open = rest.find("<string>")?;
-    let after_open = &rest[open + "<string>".len()..];
+    let after_open = rest.trim_start().strip_prefix("<string>")?;
     let close = after_open.find("</string>")?;
     let value = after_open[..close].trim();
     if value.is_empty() {
@@ -117,11 +120,36 @@ fn extract_plist_string_value(xml: &str, key: &str) -> Option<String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum PrereleaseIdent {
+    Numeric(u64),
+    AlphaNum(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedSemver {
     major: u64,
     minor: u64,
     patch: u64,
-    prerelease: Option<String>,
+    prerelease: Option<Vec<PrereleaseIdent>>,
+}
+
+fn parse_prerelease_idents(pre: &str) -> Option<Vec<PrereleaseIdent>> {
+    if pre.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for seg in pre.split('.') {
+        if seg.is_empty() {
+            return None;
+        }
+        if seg.bytes().all(|b| b.is_ascii_digit()) {
+            let num = seg.parse::<u64>().ok()?;
+            out.push(PrereleaseIdent::Numeric(num));
+        } else {
+            out.push(PrereleaseIdent::AlphaNum(seg.to_string()));
+        }
+    }
+    Some(out)
 }
 
 fn parse_semver(raw: &str) -> Option<ParsedSemver> {
@@ -135,8 +163,7 @@ fn parse_semver(raw: &str) -> Option<ParsedSemver> {
     }
     let without_build = stripped.split('+').next().unwrap_or(stripped);
     let (core, prerelease) = match without_build.split_once('-') {
-        Some((c, pre)) if !pre.is_empty() => (c, Some(pre.to_string())),
-        Some((c, _)) => (c, None),
+        Some((c, pre)) => (c, Some(parse_prerelease_idents(pre)?)),
         None => (without_build, None),
     };
     let mut parts = core.split('.');
@@ -154,6 +181,21 @@ fn parse_semver(raw: &str) -> Option<ParsedSemver> {
     })
 }
 
+fn compare_prerelease_lists(a: &[PrereleaseIdent], b: &[PrereleaseIdent]) -> Ordering {
+    for (ia, ib) in a.iter().zip(b.iter()) {
+        let ord = match (ia, ib) {
+            (PrereleaseIdent::Numeric(na), PrereleaseIdent::Numeric(nb)) => na.cmp(nb),
+            (PrereleaseIdent::Numeric(_), PrereleaseIdent::AlphaNum(_)) => Ordering::Less,
+            (PrereleaseIdent::AlphaNum(_), PrereleaseIdent::Numeric(_)) => Ordering::Greater,
+            (PrereleaseIdent::AlphaNum(sa), PrereleaseIdent::AlphaNum(sb)) => sa.cmp(sb),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
 pub fn compare_release_versions(candidate: &str, installed: &str) -> Option<Ordering> {
     let a = parse_semver(candidate)?;
     let b = parse_semver(installed)?;
@@ -161,11 +203,11 @@ pub fn compare_release_versions(candidate: &str, installed: &str) -> Option<Orde
     if core_ord != Ordering::Equal {
         return Some(core_ord);
     }
-    match (a.prerelease, b.prerelease) {
+    match (a.prerelease.as_deref(), b.prerelease.as_deref()) {
         (None, None) => Some(Ordering::Equal),
         (Some(_), None) => Some(Ordering::Less),
         (None, Some(_)) => Some(Ordering::Greater),
-        (Some(pa), Some(pb)) => Some(pa.cmp(&pb)),
+        (Some(pa), Some(pb)) => Some(compare_prerelease_lists(pa, pb)),
     }
 }
 
@@ -208,6 +250,7 @@ pub struct MacAppUpdateState {
     pub checking: bool,
     pub request_seq: u64,
     pub active_request_seq: Option<u64>,
+    pub last_applied_seq: u64,
     pub last_success: Option<UpdateStatusResponse>,
     pub current_error: Option<String>,
     pub notes_expanded: bool,
@@ -223,6 +266,7 @@ impl MacAppUpdateState {
             checking: false,
             request_seq: 0,
             active_request_seq: None,
+            last_applied_seq: 0,
             last_success: None,
             current_error: None,
             notes_expanded: false,
@@ -248,6 +292,11 @@ impl MacAppUpdateState {
         self.connection_generation = generation;
         self.checking = false;
         self.active_request_seq = None;
+        self.request_seq = 0;
+        self.last_applied_seq = 0;
+        self.last_success = None;
+        self.current_error = None;
+        self.guide_open = false;
     }
 
     pub fn begin_check(&mut self, generation: u64) -> Option<u64> {
@@ -271,10 +320,24 @@ impl MacAppUpdateState {
         if generation != self.connection_generation {
             return false;
         }
-        if let (Some(resp_seq), Some(active_seq)) = (seq, self.active_request_seq)
-            && resp_seq < active_seq
-        {
-            return false;
+        match seq {
+            Some(resp_seq) => {
+                if resp_seq == 0 || resp_seq < self.request_seq || resp_seq <= self.last_applied_seq
+                {
+                    return false;
+                }
+                if let Some(active_seq) = self.active_request_seq
+                    && resp_seq < active_seq
+                {
+                    return false;
+                }
+                self.last_applied_seq = resp_seq;
+            }
+            None => {
+                if self.checking || self.active_request_seq.is_some() || self.request_seq > 0 {
+                    return false;
+                }
+            }
         }
         self.checking = false;
         self.active_request_seq = None;
@@ -485,8 +548,25 @@ pub fn extract_release_note_items(
     items
 }
 
-pub fn validated_official_release_url(notes: Option<&UpdateNotesResponse>) -> Option<String> {
-    let url = notes?.url.as_deref()?.trim();
+fn versions_match_normalized(a: &str, b: &str) -> bool {
+    a.trim().trim_start_matches(['v', 'V']) == b.trim().trim_start_matches(['v', 'V'])
+}
+
+pub fn validated_official_release_url(
+    notes: Option<&UpdateNotesResponse>,
+    target_version: &str,
+) -> Option<String> {
+    let notes = notes?;
+    if let Some(note_ver) = notes
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !versions_match_normalized(note_ver, target_version)
+    {
+        return None;
+    }
+    let url = notes.url.as_deref()?.trim();
     if is_official_release_url(url) {
         Some(url.to_string())
     } else {
@@ -1356,6 +1436,51 @@ mod tests {
         };
         assert_eq!(extract_release_note_items(Some(&notes), "1.2.4").len(), 2);
         assert!(extract_release_note_items(Some(&notes), "1.2.5").is_empty());
-        assert!(validated_official_release_url(Some(&notes)).is_some());
+        assert!(validated_official_release_url(Some(&notes), "v1.2.4").is_some());
+        assert!(validated_official_release_url(Some(&notes), "1.2.5").is_none());
+    }
+
+    #[test]
+    fn plist_parsing_rejects_non_string_and_non_app_bundle() {
+        let xml = r#"<plist><dict>
+  <key>CFBundleShortVersionString</key>
+  <true/>
+  <key>OtherKey</key>
+  <string>9.9.9</string>
+</dict></plist>"#;
+        assert!(parse_info_plist_xml(xml).is_none());
+
+        let non_app = PathBuf::from("/tmp/NotAnApp/Contents/MacOS/desk-gpui");
+        assert!(detect_mac_bundle_build_from_exe(&non_app).is_none());
+    }
+
+    #[test]
+    fn semver_prerelease_rejects_empty_and_orders_numeric_identifiers() {
+        assert!(compare_release_versions("1.0.0-", "1.0.0").is_none());
+        assert!(compare_release_versions("1.0.0-alpha..1", "1.0.0").is_none());
+        assert_eq!(
+            compare_release_versions("1.0.0-alpha.10", "1.0.0-alpha.2"),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            compare_release_versions("1.0.0-alpha.1", "1.0.0-alpha.beta"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_release_versions("1.0.0", "1.0.0-rc.1"),
+            Some(Ordering::Greater)
+        );
+    }
+
+    #[test]
+    fn unsequenced_or_late_responses_cannot_overwrite_newer_check() {
+        let mut st = MacAppUpdateState::new(installed("1.2.3"));
+        let seq1 = st.begin_check(1).expect("seq1");
+        assert!(!st.apply_status_response(1, None, Ok(desktop_status(Some("1.2.4"), None))));
+        assert!(st.checking);
+        assert!(st.apply_status_response(1, Some(seq1), Ok(desktop_status(Some("1.2.4"), None))));
+        assert!(!st.apply_status_response(1, Some(seq1), Err("duplicate".to_string())));
+        assert!(!st.apply_status_response(1, None, Err("stale unsequenced".to_string())));
+        assert_eq!(st.available_version().as_deref(), Some("1.2.4"));
     }
 }
