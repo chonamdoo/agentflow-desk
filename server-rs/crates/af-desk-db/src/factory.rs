@@ -5,6 +5,7 @@ use af_factory_core::{
     REVERT_WINDOW_SECONDS, RevertCommit, StageData, compute_metrics_with_extras,
     next as next_factory_item_state, shas_match,
 };
+use af_protocol::factory::{SpotCheckVerdict, pending_spot_check_sample};
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -13,6 +14,131 @@ use crate::migrate::{DbError, DeskDb};
 use crate::models::{InboxItemRecord, ProjectRecord};
 use crate::read::{get_inbox_item_on_conn, get_project_on_conn};
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
+
+pub(crate) fn ensure_factory_spot_check_schema(conn: &Connection) -> Result<(), DbError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS factory_spot_check_publications (
+            project_id TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            sampled_at TEXT NOT NULL,
+            status TEXT NOT NULL,
+            attempt_token TEXT NOT NULL,
+            issue_number INTEGER,
+            issue_url TEXT,
+            last_error TEXT,
+            started_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (project_id, item_id, sampled_at),
+            CHECK (status IN ('filing', 'filed', 'failed', 'uncertain'))
+        );",
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct SpotCheckFilingReservation {
+    pub item: Value,
+    pub sample_key: String,
+    pub note: String,
+    pub attempt_token: String,
+}
+
+fn spot_check_publication_conflict(status: &str) -> DbError {
+    let message = if status == "filed" {
+        "A follow-up issue has already been filed for this spot-check"
+    } else {
+        "A follow-up issue filing attempt is already in progress or unconfirmed for this spot-check"
+    };
+    DbError::Conflict {
+        code: "spot_check_issue_filed",
+        message: message.to_string(),
+    }
+}
+
+fn reserve_spot_check_publication_on_tx(
+    tx: &Connection,
+    project_id: &str,
+    item_id: &str,
+    sample_key: &str,
+    now: &str,
+) -> Result<String, DbError> {
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT status FROM factory_spot_check_publications \
+             WHERE project_id = ?1 AND item_id = ?2 AND sampled_at = ?3 LIMIT 1",
+            params![project_id, item_id, sample_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(status) = existing.as_deref()
+        && status != "failed"
+    {
+        return Err(spot_check_publication_conflict(status));
+    }
+    let attempt_token = new_uuid();
+    let changed = tx.execute(
+        "INSERT INTO factory_spot_check_publications \
+            (project_id, item_id, sampled_at, status, attempt_token, issue_number, issue_url, last_error, started_at, updated_at) \
+         VALUES (?1, ?2, ?3, 'filing', ?4, NULL, NULL, NULL, ?5, ?5) \
+         ON CONFLICT(project_id, item_id, sampled_at) DO UPDATE SET \
+            status = 'filing', \
+            attempt_token = excluded.attempt_token, \
+            issue_number = NULL, \
+            issue_url = NULL, \
+            last_error = NULL, \
+            started_at = excluded.started_at, \
+            updated_at = excluded.updated_at \
+         WHERE factory_spot_check_publications.status = 'failed'",
+        params![project_id, item_id, sample_key, attempt_token, now],
+    )?;
+    if changed != 1 {
+        return Err(spot_check_publication_conflict("filing"));
+    }
+    Ok(attempt_token)
+}
+
+fn load_factory_item_for_spot_check_tx(
+    tx: &Connection,
+    project_id: &str,
+    item_id: &str,
+) -> Result<(String, Value), DbError> {
+    let (stage, raw): (String, String) = tx
+        .query_row(
+            "SELECT stage, item FROM factory_items WHERE id = ?1 AND project_id = ?2 LIMIT 1",
+            params![item_id, project_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound {
+            code: "item_not_found",
+            message: format!("Factory item {item_id} not found"),
+        })?;
+    let item = Value::Object(serde_json::from_str(&raw)?);
+    Ok((stage, item))
+}
+
+fn apply_pending_spot_check_verdict(
+    item: &mut Value,
+    verdict: SpotCheckVerdict,
+    note: Option<&str>,
+    now: &str,
+) -> Result<String, DbError> {
+    let spot = item
+        .get_mut("spotCheck")
+        .filter(|spot| {
+            pending_spot_check_sample(spot)
+                .is_some_and(|at| DateTime::parse_from_rfc3339(at).is_ok())
+        })
+        .ok_or_else(|| DbError::Conflict {
+            code: "spot_check_not_pending",
+            message: "This item has no pending spot-check sample".to_string(),
+        })?;
+    let sampled_at = spot["sampledAt"].as_str().unwrap_or_default().to_string();
+    spot["state"] = json!(verdict);
+    spot["note"] = json!(note);
+    spot["checkedAt"] = json!(now);
+    Ok(sampled_at)
+}
 
 /// Migrates legacy session-permission values stored in `projects.autonomy_mode` into `projects.autonomy` and resets `autonomy_mode` to `'assisted'`.
 pub fn migrate_legacy_project_autonomy_mode_on_conn(
@@ -1811,6 +1937,276 @@ impl DeskDb {
                 "stageDurations": duration_report.stage_durations,
                 "totalDurationMs": duration_report.total_duration_ms
             }))
+        })
+    }
+
+    pub fn record_factory_spot_check(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        verdict: SpotCheckVerdict,
+        note: Option<&str>,
+    ) -> Result<Value, DbError> {
+        let note = verdict
+            .validated_note(note)
+            .map_err(|message| DbError::InvalidInput {
+                code: "invalid_request",
+                message: message.to_string(),
+            })?;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let (stage, mut item) =
+                    load_factory_item_for_spot_check_tx(tx, project_id, item_id)?;
+                let now = now_iso();
+                let _ = apply_pending_spot_check_verdict(&mut item, verdict, note, &now)?;
+                tx.execute(
+                    "UPDATE factory_items SET item = ?3, updated_at = ?4 \
+                     WHERE id = ?1 AND project_id = ?2",
+                    params![item_id, project_id, serde_json::to_string(&item)?, now],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "factory.item.updated",
+                    &json!({ "projectId": project_id, "itemId": item_id, "stage": stage }),
+                )?;
+                filter_closed_unmerged_merge_checks(&mut item);
+                Ok(item)
+            })
+        })
+    }
+
+    pub fn record_factory_spot_check_and_reserve_issue(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        note: Option<&str>,
+    ) -> Result<SpotCheckFilingReservation, DbError> {
+        let normalized_note = SpotCheckVerdict::Problem
+            .validated_note(note)
+            .map_err(|message| DbError::InvalidInput {
+                code: "invalid_request",
+                message: message.to_string(),
+            })?
+            .ok_or_else(|| DbError::InvalidInput {
+                code: "invalid_request",
+                message: "A problem verdict requires a non-empty note".to_string(),
+            })?
+            .to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let (stage, mut item) =
+                    load_factory_item_for_spot_check_tx(tx, project_id, item_id)?;
+                let now = now_iso();
+                let sample_key = apply_pending_spot_check_verdict(
+                    &mut item,
+                    SpotCheckVerdict::Problem,
+                    Some(&normalized_note),
+                    &now,
+                )?;
+                let attempt_token = reserve_spot_check_publication_on_tx(
+                    tx,
+                    project_id,
+                    item_id,
+                    &sample_key,
+                    &now,
+                )?;
+                tx.execute(
+                    "UPDATE factory_items SET item = ?3, updated_at = ?4 \
+                     WHERE id = ?1 AND project_id = ?2",
+                    params![item_id, project_id, serde_json::to_string(&item)?, now],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "factory.item.updated",
+                    &json!({ "projectId": project_id, "itemId": item_id, "stage": stage }),
+                )?;
+                filter_closed_unmerged_merge_checks(&mut item);
+                Ok(SpotCheckFilingReservation {
+                    item,
+                    sample_key,
+                    note: normalized_note.clone(),
+                    attempt_token,
+                })
+            })
+        })
+    }
+
+    pub fn reserve_factory_spot_check_issue_filing(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        has_repo: bool,
+    ) -> Result<SpotCheckFilingReservation, DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let (_, mut item) = load_factory_item_for_spot_check_tx(tx, project_id, item_id)?;
+                let Some(spot) = item.get("spotCheck").filter(|v| v.is_object()) else {
+                    return Err(DbError::Conflict {
+                        code: "spot_check_not_problem",
+                        message: "No spot-check verdict recorded for this item".to_string(),
+                    });
+                };
+                if spot.get("state").and_then(Value::as_str) != Some("problem") {
+                    return Err(DbError::Conflict {
+                        code: "spot_check_not_problem",
+                        message: "Spot-check verdict must be 'problem' to file a follow-up issue"
+                            .to_string(),
+                    });
+                }
+                if spot.get("issue").is_some_and(|v| !v.is_null()) {
+                    return Err(spot_check_publication_conflict("filed"));
+                }
+                let normalized_note = SpotCheckVerdict::Problem
+                    .validated_note(spot.get("note").and_then(Value::as_str))
+                    .map_err(|message| DbError::InvalidInput {
+                        code: "invalid_request",
+                        message: message.to_string(),
+                    })?
+                    .ok_or_else(|| DbError::InvalidInput {
+                        code: "invalid_request",
+                        message: "Spot-check problem must include a non-empty note".to_string(),
+                    })?
+                    .to_string();
+                let sample_key = spot
+                    .get("sampledAt")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("")
+                    .to_string();
+                let existing: Option<String> = tx
+                    .query_row(
+                        "SELECT status FROM factory_spot_check_publications \
+                         WHERE project_id = ?1 AND item_id = ?2 AND sampled_at = ?3 LIMIT 1",
+                        params![project_id, item_id, sample_key],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(status) = existing.as_deref()
+                    && status != "failed"
+                {
+                    return Err(spot_check_publication_conflict(status));
+                }
+                if !has_repo {
+                    return Err(DbError::Conflict {
+                        code: "github_repo_not_configured",
+                        message: "Project has no GitHub repository configured".to_string(),
+                    });
+                }
+                let now = now_iso();
+                let attempt_token = reserve_spot_check_publication_on_tx(
+                    tx,
+                    project_id,
+                    item_id,
+                    &sample_key,
+                    &now,
+                )?;
+                filter_closed_unmerged_merge_checks(&mut item);
+                Ok(SpotCheckFilingReservation {
+                    item,
+                    sample_key,
+                    note: normalized_note,
+                    attempt_token,
+                })
+            })
+        })
+    }
+
+    pub fn complete_factory_spot_check_issue_filing(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        sample_key: &str,
+        attempt_token: &str,
+        issue_ref: &Value,
+    ) -> Result<Value, DbError> {
+        let issue_number = issue_ref.get("number").and_then(Value::as_i64);
+        let issue_url = issue_ref.get("url").and_then(Value::as_str);
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let (stage, mut item) =
+                    load_factory_item_for_spot_check_tx(tx, project_id, item_id)?;
+                let Some(spot) = item.get_mut("spotCheck").and_then(Value::as_object_mut) else {
+                    return Err(DbError::Conflict {
+                        code: "spot_check_not_problem",
+                        message: "No spot-check verdict recorded for this item".to_string(),
+                    });
+                };
+                if spot.get("issue").is_some_and(|v| !v.is_null()) {
+                    return Err(spot_check_publication_conflict("filed"));
+                }
+                let now = now_iso();
+                let changed = tx.execute(
+                    "UPDATE factory_spot_check_publications \
+                     SET status = 'filed', issue_number = ?5, issue_url = ?6, last_error = NULL, updated_at = ?7 \
+                     WHERE project_id = ?1 AND item_id = ?2 AND sampled_at = ?3 \
+                       AND status = 'filing' AND attempt_token = ?4",
+                    params![
+                        project_id,
+                        item_id,
+                        sample_key,
+                        attempt_token,
+                        issue_number,
+                        issue_url,
+                        now
+                    ],
+                )?;
+                if changed != 1 {
+                    return Err(spot_check_publication_conflict("filed"));
+                }
+                spot.insert("issue".to_string(), issue_ref.clone());
+                tx.execute(
+                    "UPDATE factory_items SET item = ?3, updated_at = ?4 \
+                     WHERE id = ?1 AND project_id = ?2",
+                    params![item_id, project_id, serde_json::to_string(&item)?, now],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "factory.item.updated",
+                    &json!({ "projectId": project_id, "itemId": item_id, "stage": stage }),
+                )?;
+                filter_closed_unmerged_merge_checks(&mut item);
+                Ok(item)
+            })
+        })
+    }
+
+    pub fn release_factory_spot_check_issue_filing(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        sample_key: &str,
+        attempt_token: &str,
+        definite_failure: bool,
+        error_message: &str,
+    ) -> Result<(), DbError> {
+        let next_status = if definite_failure {
+            "failed"
+        } else {
+            "uncertain"
+        };
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let now = now_iso();
+                tx.execute(
+                    "UPDATE factory_spot_check_publications \
+                     SET status = ?5, last_error = ?6, updated_at = ?7 \
+                     WHERE project_id = ?1 AND item_id = ?2 AND sampled_at = ?3 \
+                       AND status = 'filing' AND attempt_token = ?4",
+                    params![
+                        project_id,
+                        item_id,
+                        sample_key,
+                        attempt_token,
+                        next_status,
+                        error_message,
+                        now
+                    ],
+                )?;
+                Ok(())
+            })
         })
     }
 
@@ -4337,5 +4733,172 @@ mod tests {
         assert_eq!(row["spotProblems"], 1);
         assert_eq!(pairs[1]["reviseRounds"], 2);
         assert_eq!(pairs[1]["firstPass"], 0);
+    }
+
+    #[test]
+    fn spot_check_db_rejects_bom_notes_and_persists_publication_state() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+        let (proj, _) = db
+            .create_project(&json!({ "name": "SpotDb", "path": "/tmp/spot-db" }))
+            .expect("create project");
+        let pending = json!({
+            "state": "pending",
+            "reason": "sampled",
+            "sampledAt": "2026-12-08T00:00:00Z"
+        });
+        db.upsert_factory_item(
+            &proj.id,
+            Some("item-bom"),
+            "merged",
+            "issue:1",
+            &json!({ "id": "item-bom", "spotCheck": pending }),
+        )
+        .unwrap();
+        for blank in ["", " \t ", "\u{FEFF}", "\u{FEFF}\u{200B} "] {
+            let err = db
+                .record_factory_spot_check(
+                    &proj.id,
+                    "item-bom",
+                    SpotCheckVerdict::Problem,
+                    Some(blank),
+                )
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                DbError::InvalidInput {
+                    code: "invalid_request",
+                    ..
+                }
+            ));
+            let err2 = db
+                .record_factory_spot_check_and_reserve_issue(&proj.id, "item-bom", Some(blank))
+                .unwrap_err();
+            assert!(matches!(
+                err2,
+                DbError::InvalidInput {
+                    code: "invalid_request",
+                    ..
+                }
+            ));
+        }
+
+        db.upsert_factory_item(
+            &proj.id,
+            Some("legacy-bom"),
+            "merged",
+            "issue:2",
+            &json!({
+                "id": "legacy-bom",
+                "spotCheck": {
+                    "state": "problem",
+                    "reason": "sampled",
+                    "sampledAt": "2026-12-08T00:00:00Z",
+                    "note": "\u{FEFF}",
+                    "issue": null
+                }
+            }),
+        )
+        .unwrap();
+        let legacy_err = db
+            .reserve_factory_spot_check_issue_filing(&proj.id, "legacy-bom", true)
+            .unwrap_err();
+        assert!(matches!(
+            legacy_err,
+            DbError::InvalidInput {
+                code: "invalid_request",
+                ..
+            }
+        ));
+
+        let res = db
+            .record_factory_spot_check_and_reserve_issue(
+                &proj.id,
+                "item-bom",
+                Some("\u{FEFF} retry fails \u{FEFF}"),
+            )
+            .expect("atomic record and reserve");
+        assert_eq!(res.note, "retry fails");
+        assert_eq!(res.item["spotCheck"]["state"], "problem");
+        assert_eq!(res.item["spotCheck"]["note"], "retry fails");
+
+        let dup_while_filing = db
+            .reserve_factory_spot_check_issue_filing(&proj.id, "item-bom", true)
+            .unwrap_err();
+        assert!(matches!(
+            dup_while_filing,
+            DbError::Conflict {
+                code: "spot_check_issue_filed",
+                ..
+            }
+        ));
+
+        db.release_factory_spot_check_issue_filing(
+            &proj.id,
+            "item-bom",
+            &res.sample_key,
+            &res.attempt_token,
+            true,
+            "rate limit",
+        )
+        .expect("release definite failure");
+        let retry = db
+            .reserve_factory_spot_check_issue_filing(&proj.id, "item-bom", true)
+            .expect("retry after definite failure");
+        let completed = db
+            .complete_factory_spot_check_issue_filing(
+                &proj.id,
+                "item-bom",
+                &retry.sample_key,
+                &retry.attempt_token,
+                &json!({ "number": 402, "url": "https://github.com/acme/demo/issues/402" }),
+            )
+            .expect("complete filing");
+        assert_eq!(completed["spotCheck"]["issue"]["number"], 402);
+
+        let after_filed = db
+            .reserve_factory_spot_check_issue_filing(&proj.id, "item-bom", true)
+            .unwrap_err();
+        assert!(matches!(
+            after_filed,
+            DbError::Conflict {
+                code: "spot_check_issue_filed",
+                ..
+            }
+        ));
+
+        db.upsert_factory_item(
+            &proj.id,
+            Some("item-uncertain"),
+            "merged",
+            "issue:3",
+            &json!({ "id": "item-uncertain", "spotCheck": pending }),
+        )
+        .unwrap();
+        let u_res = db
+            .record_factory_spot_check_and_reserve_issue(
+                &proj.id,
+                "item-uncertain",
+                Some("timeout"),
+            )
+            .expect("reserve uncertain");
+        db.release_factory_spot_check_issue_filing(
+            &proj.id,
+            "item-uncertain",
+            &u_res.sample_key,
+            &u_res.attempt_token,
+            false,
+            "timed out",
+        )
+        .expect("mark uncertain");
+        let blocked = db
+            .reserve_factory_spot_check_issue_filing(&proj.id, "item-uncertain", true)
+            .unwrap_err();
+        assert!(matches!(
+            blocked,
+            DbError::Conflict {
+                code: "spot_check_issue_filed",
+                ..
+            }
+        ));
     }
 }

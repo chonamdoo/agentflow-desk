@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
+use desk_protocol::ops_studios::SpotCheckVerdict;
 use desk_protocol::{
     DeskClient, FactoryAdmitRequest, FactoryAutonomyMode, FactoryItemRecord, FactoryLoopRecord,
     FactoryProjectState, FactoryScorecard, FactoryWorkerStatus, IncidentRecordEntry,
@@ -1470,13 +1471,15 @@ enum FiField {
     IncidentSummary,
     IncidentTarget,
     DailyBudgetUsd,
+    SpotCheckNote,
 }
 
 fn tab_for_field(field: FiField) -> FactoryIncidentsTab {
     match field {
-        FiField::AdmitWorkKey | FiField::AdmitTitle | FiField::DailyBudgetUsd => {
-            FactoryIncidentsTab::Factory
-        }
+        FiField::AdmitWorkKey
+        | FiField::AdmitTitle
+        | FiField::DailyBudgetUsd
+        | FiField::SpotCheckNote => FactoryIncidentsTab::Factory,
         FiField::VisionText => FactoryIncidentsTab::Vision,
         FiField::IncidentSummary | FiField::IncidentTarget => FactoryIncidentsTab::Incidents,
     }
@@ -1678,11 +1681,13 @@ pub struct FactoryIncidentsPane {
     incident_target: ComposerBuffer,
     daily_budget_input: ComposerBuffer,
     daily_budget_dirty: bool,
+    spot_check_target: Option<(String, String)>,
+    spot_check_note: ComposerBuffer,
     active_field: Option<FiField>,
     cursor_blink: CursorBlink,
-    field_bounds: [Option<Bounds<Pixels>>; 6],
-    field_caret_pos: [Option<Point<Pixels>>; 6],
-    field_single_lines: [Option<ShapedLine>; 6],
+    field_bounds: [Option<Bounds<Pixels>>; 7],
+    field_caret_pos: [Option<Point<Pixels>>; 7],
+    field_single_lines: [Option<ShapedLine>; 7],
     vision_wrapped_lines: Vec<WrappedLine>,
     vision_text_origin: Option<Point<Pixels>>,
     main_scroll: ScrollHandle,
@@ -1729,11 +1734,13 @@ impl FactoryIncidentsPane {
             incident_target: ComposerBuffer::new(),
             daily_budget_input: ComposerBuffer::new(),
             daily_budget_dirty: false,
+            spot_check_target: None,
+            spot_check_note: ComposerBuffer::new(),
             active_field: None,
             cursor_blink: CursorBlink::default(),
-            field_bounds: [None, None, None, None, None, None],
-            field_caret_pos: [None, None, None, None, None, None],
-            field_single_lines: [None, None, None, None, None, None],
+            field_bounds: [None; 7],
+            field_caret_pos: [None; 7],
+            field_single_lines: [const { None }; 7],
             vision_wrapped_lines: Vec::new(),
             vision_text_origin: None,
             main_scroll: ScrollHandle::new(),
@@ -1859,6 +1866,7 @@ impl FactoryIncidentsPane {
             self.has_snapshot_limits = false;
             self.daily_budget_input.clear();
             self.daily_budget_dirty = false;
+            self.clear_spot_check_note();
             self.active_field = None;
             self.error_message = None;
             self.status_message = None;
@@ -1895,6 +1903,7 @@ impl FactoryIncidentsPane {
             self.has_snapshot_limits = false;
             self.daily_budget_input.clear();
             self.daily_budget_dirty = false;
+            self.clear_spot_check_note();
             self.active_field = None;
             self.error_message = None;
             self.status_message = None;
@@ -2104,6 +2113,14 @@ impl FactoryIncidentsPane {
                                 if Some(st.project_id.as_str())
                                     == pane.active_project_id.as_deref() =>
                             {
+                                if let Some((id, at)) = &pane.spot_check_target
+                                    && !st.items.iter().any(|row| {
+                                        row.id == *id
+                                            && row.pending_spot_check_at() == Some(at.as_str())
+                                    })
+                                {
+                                    pane.clear_spot_check_note();
+                                }
                                 pane.factory_state = Some(st);
                                 if !pane.has_snapshot_limits && !pane.daily_budget_dirty {
                                     let formatted =
@@ -2146,6 +2163,7 @@ impl FactoryIncidentsPane {
             FiField::IncidentSummary => 3,
             FiField::IncidentTarget => 4,
             FiField::DailyBudgetUsd => 5,
+            FiField::SpotCheckNote => 6,
         }
     }
 
@@ -2157,6 +2175,7 @@ impl FactoryIncidentsPane {
             FiField::IncidentSummary => &self.incident_summary,
             FiField::IncidentTarget => &self.incident_target,
             FiField::DailyBudgetUsd => &self.daily_budget_input,
+            FiField::SpotCheckNote => &self.spot_check_note,
         }
     }
 
@@ -2168,6 +2187,7 @@ impl FactoryIncidentsPane {
             FiField::IncidentSummary => &mut self.incident_summary,
             FiField::IncidentTarget => &mut self.incident_target,
             FiField::DailyBudgetUsd => &mut self.daily_budget_input,
+            FiField::SpotCheckNote => &mut self.spot_check_note,
         }
     }
 
@@ -2675,29 +2695,59 @@ impl FactoryIncidentsPane {
         .detach();
     }
 
+    fn clear_spot_check_note(&mut self) {
+        self.spot_check_target = None;
+        self.spot_check_note.clear();
+        if self.active_field == Some(FiField::SpotCheckNote) {
+            self.active_field = None;
+        }
+    }
+
     fn item_spot_check(&mut self, item_id: String, state: &'static str, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
         let Some(pid) = self.active_project_id.clone() else {
             return;
         };
+        let note = if state == "problem" {
+            match SpotCheckVerdict::Problem.validated_note(Some(self.spot_check_note.text())) {
+                Ok(Some(text)) => Some(text.to_owned()),
+                Ok(None) | Err(_) => {
+                    self.record_error("발견한 문제를 입력해 주세요.", cx);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         self.busy = true;
         self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
-                .spot_check_factory_item(&pid, &item_id, state, None)
+                .spot_check_factory_item(&pid, &item_id, state, note.as_deref())
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(res).await;
+            let _ = tx.send((pid, item_id, res)).await;
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.recv().await {
+            if let Ok((pid, item_id, res)) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    if pane.active_project_id.as_ref() != Some(&pid) {
+                        return;
+                    }
                     pane.busy = false;
                     match res {
                         Ok(_) => {
+                            if let Some((id, _)) = &pane.spot_check_target
+                                && id == &item_id
+                            {
+                                pane.clear_spot_check_note();
+                            }
                             pane.error_message = None;
                             let note = if state == "looks_good" {
                                 "문제 없음으로 기록했습니다."
@@ -4450,8 +4500,11 @@ impl FactoryIncidentsPane {
                 let id_dismiss = item.id.clone();
                 let id_spec_ok = item.id.clone();
                 let id_spec_req = item.id.clone();
-                let id_spot_ok = item.id.clone();
-                let id_spot_prob = item.id.clone();
+                let sample = item.pending_spot_check_at();
+                let editing = self
+                    .spot_check_target
+                    .as_ref()
+                    .is_some_and(|(id, at)| id == &item.id && sample == Some(at.as_str()));
 
                 col = col.child(
                     div()
@@ -4595,46 +4648,70 @@ impl FactoryIncidentsPane {
                                         },
                                     )),
                                 )
-                                .child(
-                                    render_secondary_button(
-                                        ("fi-spot-ok", ix),
-                                        "문제 없음",
-                                        palette,
+                                .when_some(sample, |d, at| {
+                                    let id = item.id.clone();
+                                    let target = (item.id.clone(), at.to_owned());
+                                    d.child(
+                                        render_secondary_button(
+                                            ("fi-spot-ok", ix),
+                                            if editing { "취소" } else { "문제 없음" },
+                                            palette,
+                                        )
+                                        .px(px(space::S2U))
+                                        .py(px(space::legacy::PX4_5))
+                                        .rounded(px(radius::SM))
+                                        .text_color(rgb(palette.done))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if editing {
+                                                    this.clear_spot_check_note();
+                                                    cx.notify();
+                                                } else {
+                                                    this.item_spot_check(
+                                                        id.clone(),
+                                                        "looks_good",
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                        ),
                                     )
-                                    .px(px(space::S2U))
-                                    .py(px(space::legacy::PX4_5))
-                                    .rounded(px(radius::SM))
-                                    .text_color(rgb(palette.done))
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.item_spot_check(
-                                                id_spot_ok.clone(),
-                                                "looks_good",
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    render_secondary_button(
-                                        ("fi-spot-problem", ix),
-                                        "문제 표시",
-                                        palette,
+                                    .child(
+                                        render_secondary_button(
+                                            ("fi-spot-problem", ix),
+                                            if editing {
+                                                "문제 기록"
+                                            } else {
+                                                "문제 표시"
+                                            },
+                                            palette,
+                                        )
+                                        .px(px(space::S2U))
+                                        .py(px(space::legacy::PX4_5))
+                                        .rounded(px(radius::SM))
+                                        .text_color(rgb(palette.needs))
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                if this.spot_check_target.as_ref() == Some(&target)
+                                                {
+                                                    this.item_spot_check(
+                                                        target.0.clone(),
+                                                        "problem",
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    this.clear_spot_check_note();
+                                                    this.spot_check_target = Some(target.clone());
+                                                    this.focus_field(
+                                                        FiField::SpotCheckNote,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                        ),
                                     )
-                                    .px(px(space::S2U))
-                                    .py(px(space::legacy::PX4_5))
-                                    .rounded(px(radius::SM))
-                                    .text_color(rgb(palette.needs))
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.item_spot_check(
-                                                id_spot_prob.clone(),
-                                                "problem",
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                                )
+                                })
                                 .child(
                                     div()
                                         .id(("fi-dismiss", ix))
@@ -4654,7 +4731,17 @@ impl FactoryIncidentsPane {
                                         }))
                                         .child("제외"),
                                 ),
-                        ),
+                        )
+                        .when(editing, |d| {
+                            d.child(self.render_input_box(
+                                "fi-spot-note",
+                                FiField::SpotCheckNote,
+                                "발견한 문제를 입력해 주세요 (필수)",
+                                window,
+                                palette,
+                                cx,
+                            ))
+                        }),
                 );
             }
         }

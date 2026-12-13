@@ -1599,6 +1599,11 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
                 "id": "fi-2",
                 "workKey": "issue-11",
                 "stage": "merged",
+                "spotCheck": {
+                    "state": "pending",
+                    "reason": "sampled",
+                    "sampledAt": "2026-12-08T00:00:00Z"
+                },
                 "builderProvider": "codex",
                 "reviewerProvider": "claude",
                 "attempts": 0

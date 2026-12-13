@@ -226,6 +226,7 @@ fn finish_schema(conn: &Connection) -> Result<(), DbError> {
     ensure_usage_ledger_schema(conn)?;
     crate::self_improvement::ensure_self_improvement_schema(conn)?;
     crate::work_items::ensure_work_items_schema(conn)?;
+    crate::factory::ensure_factory_spot_check_schema(conn)?;
 
     let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check;")?;
     let mut fk_rows = fk_stmt.query([])?;
