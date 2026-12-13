@@ -31,8 +31,8 @@ use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained
 use crate::routes_batch2::{
     Batch2Context, IssuedPairCode, PAIR_VERIFICATION_VERSION, PairExchangeError, PairExchangeInput,
     PairExchangeTxError, QaNodeGrantScope, SCOPE_MOBILE_STANDARD, SCOPE_QA_NODE, hosts_match,
-    is_loopback_bound_host, is_valid_pair_scope, pair_verification_code, parse_json_body,
-    parse_json_body_or_empty_obj,
+    is_loopback_bound_host, is_valid_mobile_scope, is_valid_pair_scope, pair_verification_code,
+    parse_json_body, parse_json_body_or_empty_obj,
 };
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::ssh_attach::DeviceExchangeInput;
@@ -276,6 +276,15 @@ pub async fn handle(
         ));
     }
     if path == "/auth/ws-ticket" && *method == Method::POST {
+        if ctx.attach_session.is_some() || ctx.actor.starts_with("ssh_attach:") {
+            return Some(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Desktop attach sessions use their session cookie for WebSocket connections.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         let ticket = if ctx.actor.starts_with("mobile:") {
             let Some(ticket) = ctx
                 .bearer_token
@@ -312,7 +321,7 @@ pub async fn handle(
         return Some(handle_device_exchange(ctx));
     }
     if path == "/auth/sign-out" && *method == Method::POST {
-        return Some(handle_sign_out(ctx));
+        return Some(handle_sign_out(ctx).await);
     }
 
     if let Some(did) = path.strip_prefix("/mobile/devices/")
@@ -4092,7 +4101,7 @@ fn handle_device_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     }
 }
 
-fn handle_sign_out(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+async fn handle_sign_out(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     let mut resp = with_no_store(json_response_opts(
         StatusCode::OK,
         &json!({ "ok": true }),
@@ -4110,18 +4119,36 @@ fn handle_sign_out(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         }
         return resp;
     }
-    if ctx.tailscale_ingress_host.is_some()
-        && let Some(bearer) = ctx.bearer_token
+    if let Some(bearer) = ctx.bearer_token
         && let Some(verified) = ctx.state.verify_cds_token(bearer)
+        && is_valid_mobile_scope(&verified.scope)
     {
-        let sid = verified.session_id;
-        let _ = ctx.state.revoke_device_with_persist(&sid, || {
-            let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
-            if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
-                arr.retain(|d| d.get("id").and_then(Value::as_str) != Some(sid.as_str()));
+        let host_matches = match ctx.tailscale_ingress_host {
+            Some(ts_host) => hosts_match(&verified.bound_host, ts_host),
+            None => ctx
+                .csp_host
+                .is_some_and(|req_host| hosts_match(&verified.bound_host, req_host)),
+        };
+        if host_matches {
+            let sid = verified.session_id;
+            if let Err(err) = ctx.state.revoke_device_with_persist(&sid, || {
+                let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
+                if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
+                    arr.retain(|d| d.get("id").and_then(Value::as_str) != Some(sid.as_str()));
+                }
+                persist_network_json(ctx.data_dir, &net)
+            }) {
+                return with_no_store(json_error_opts(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "storage_write_failed",
+                    &err,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
             }
-            persist_network_json(ctx.data_dir, &net)
-        });
+            let sid_push = sid;
+            let _ = run_db(ctx.db, move |db| db.delete_mobile_push_token(&sid_push)).await;
+        }
     }
     resp
 }
