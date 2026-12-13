@@ -1,8 +1,21 @@
+import { Snapshot } from "@codeden/contracts";
 import { expect, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 const FOLLOW_UP = "U07 real mention and attachment persistence";
 const EXPECTED_MESSAGE = `@README.md ${FOLLOW_UP}`;
+
+interface SessionDetailResponse {
+  items?: Array<{
+    item?: {
+      kind?: string;
+      input?: {
+        text?: string;
+      };
+    };
+  }>;
+  queuedMessages?: unknown[];
+}
 
 let server: E2eServer;
 
@@ -49,16 +62,28 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
         fetch("/api/settings"),
         fetch("/api/snapshot"),
       ]);
-      const snapshot = snapshotRes.ok ? ((await snapshotRes.json()) as { projects?: { id: string }[] }) : null;
+      const snapshot = snapshotRes.ok ? await snapshotRes.json() : null;
       return {
         settingsStatus: settingsRes.status,
         snapshotStatus: snapshotRes.status,
-        hasProject: Boolean(snapshot?.projects?.some((p) => p.id === expectedProjectId)),
+        snapshot,
+        hasProject: Boolean(
+          snapshot &&
+            Array.isArray((snapshot as { projects?: { id: string }[] }).projects) &&
+            (snapshot as { projects: { id: string }[] }).projects.some(
+              (p) => p.id === expectedProjectId,
+            ),
+        ),
       };
     }, project.id);
     expect(browserAuthCheck.settingsStatus).toBe(200);
     expect(browserAuthCheck.snapshotStatus).toBe(200);
     expect(browserAuthCheck.hasProject).toBe(true);
+    const preSessionSnapshot = Snapshot.safeParse(browserAuthCheck.snapshot);
+    expect(
+      preSessionSnapshot.success,
+      preSessionSnapshot.success ? "" : JSON.stringify(preSessionSnapshot.error.issues.slice(0, 5)),
+    ).toBe(true);
 
     await page.goto(`${origin}/projects/${encodeURIComponent(project.id)}/new`);
     const newTextarea = page.locator("fieldset textarea").first();
@@ -97,12 +122,24 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
         purpose: "caret-determinism",
         role: "agent",
         workKey: "issue:1169",
-        scope: { kind: "write" },
-        autonomy: "standard",
+        autonomy: "supervised",
+        cwd: server.repo,
       },
     });
     expect(sessionRes.status(), await sessionRes.text()).toBe(201);
     const { session } = (await sessionRes.json()) as { session: { id: string } };
+
+    const postSessionSnapshotRes = await page.request.fetch(`${server.url}/api/snapshot`, {
+      headers: authHeaders,
+    });
+    expect(postSessionSnapshotRes.status()).toBe(200);
+    const postSessionSnapshot = Snapshot.safeParse(await postSessionSnapshotRes.json());
+    expect(
+      postSessionSnapshot.success,
+      postSessionSnapshot.success
+        ? ""
+        : JSON.stringify(postSessionSnapshot.error.issues.slice(0, 5)),
+    ).toBe(true);
 
     await page.goto(`${origin}/sessions/${encodeURIComponent(session.id)}`);
     const sessionTextarea = page.locator("fieldset textarea").first();
@@ -137,6 +174,7 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
     const sendResp = await sendRespPromise;
     expect(sendResp.status()).toBe(200);
 
+    let persistedUserTexts: string[] = [];
     await expect
       .poll(
         async () => {
@@ -144,13 +182,18 @@ test.describe("real af-desk-server composer mention caret determinism (#1169)", 
             `${server.url}/api/sessions/${encodeURIComponent(session.id)}`,
             { headers: authHeaders },
           );
-          if (!detailRes.ok()) return "";
-          return await detailRes.text();
+          if (!detailRes.ok()) return 0;
+          const detail = (await detailRes.json()) as SessionDetailResponse;
+          persistedUserTexts = (detail.items ?? [])
+            .filter((entry) => entry.item?.kind === "user_message")
+            .map((entry) => entry.item?.input?.text ?? "");
+          return persistedUserTexts.length;
         },
         { timeout: 15_000 },
       )
-      .toContain(EXPECTED_MESSAGE);
+      .toBe(1);
 
+    expect(persistedUserTexts).toEqual([EXPECTED_MESSAGE]);
     expect(pageErrors).toEqual([]);
   });
 });
