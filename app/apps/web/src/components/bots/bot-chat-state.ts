@@ -130,9 +130,14 @@ export function resolveBotMessagesTarget(
 export function filterBotMessagesByConversation(
   rows: readonly BotChatMessageRow[],
   targetConversationId: string,
+  targetBotId?: string,
 ): BotChatMessageRow[] {
   if (!targetConversationId) return [];
-  return rows.filter((row) => row.conversationId === targetConversationId);
+  return rows.filter(
+    (row) =>
+      row.conversationId === targetConversationId &&
+      (!targetBotId || !row.botId || row.botId === targetBotId),
+  );
 }
 
 function readContentRevision(row: BotChatMessageRow): number {
@@ -263,7 +268,7 @@ export function applyLatestBotMessagesPage(
   if (!target) {
     return { state, applied: false, resetGap: false };
   }
-  const filtered = filterBotMessagesByConversation(resp.messages, target);
+  const filtered = filterBotMessagesByConversation(resp.messages, target, state.botId);
   const respOlderCursor = resp.hasMore && resp.nextBeforeSeq ? resp.nextBeforeSeq : null;
 
   if (state.rows.length === 0) {
@@ -440,7 +445,11 @@ export function applyOlderBotMessagesPage(
       applied: false,
     };
   }
-  const filtered = filterBotMessagesByConversation(resp.messages, token.conversationId);
+  const filtered = filterBotMessagesByConversation(
+    resp.messages,
+    token.conversationId,
+    state.botId,
+  );
   const nextOlderCursor = resp.hasMore && resp.nextBeforeSeq ? resp.nextBeforeSeq : null;
   return {
     state: {
@@ -485,7 +494,7 @@ export function upsertLocalBotMessages(
     state.conversationId !== null && state.conversationId !== target
       ? switchBotTranscript(state, state.botId, target)
       : { ...state, conversationId: target };
-  const filtered = filterBotMessagesByConversation(messages, target);
+  const filtered = filterBotMessagesByConversation(messages, target, base.botId);
   if (filtered.length === 0) return base;
   const existingIds = new Set(base.rows.map((row) => row.messageId));
   const addsNew = filtered.some((row) => !existingIds.has(row.messageId));
@@ -494,4 +503,134 @@ export function upsertLocalBotMessages(
     rows: mergeBotChatMessages(base.rows, filtered),
     ...(addsNew ? { olderLoadGeneration: base.olderLoadGeneration + 1, olderRequest: null } : {}),
   };
+}
+
+export interface BotChatPhaseMeta {
+  readonly phase: ParsedBotMessagePhase;
+  readonly label: string;
+  readonly tone: "idle" | "running" | "done" | "failed";
+  readonly glyph: "queued" | "working" | "done" | "alert";
+  readonly isFinal: boolean;
+  readonly isInProgress: boolean;
+  readonly promotesCodingCompletion: false;
+}
+
+export function resolveBotChatPhaseMeta(
+  row: Pick<BotChatMessageRow, "phase" | "statusCode">,
+): BotChatPhaseMeta {
+  const normalizedStatus = (row.statusCode ?? "").toLowerCase();
+  const phase = resolveBotMessagePhase(row);
+  if (
+    phase === "failed" ||
+    normalizedStatus === "failed" ||
+    normalizedStatus === "error" ||
+    normalizedStatus === "cancelled"
+  ) {
+    return {
+      phase: "failed",
+      label: "실패",
+      tone: "failed",
+      glyph: "alert",
+      isFinal: true,
+      isInProgress: false,
+      promotesCodingCompletion: false,
+    };
+  }
+  if (phase === "pending") {
+    return {
+      phase: "pending",
+      label: "대기 · 진행 중",
+      tone: "idle",
+      glyph: "queued",
+      isFinal: false,
+      isInProgress: true,
+      promotesCodingCompletion: false,
+    };
+  }
+  if (phase === "pass1") {
+    return {
+      phase: "pass1",
+      label: "1단계 진행 중",
+      tone: "running",
+      glyph: "working",
+      isFinal: false,
+      isInProgress: true,
+      promotesCodingCompletion: false,
+    };
+  }
+  if (phase === "pass2") {
+    return {
+      phase: "pass2",
+      label: "2단계 진행 중",
+      tone: "running",
+      glyph: "working",
+      isFinal: false,
+      isInProgress: true,
+      promotesCodingCompletion: false,
+    };
+  }
+  if (phase === "done") {
+    return {
+      phase: "done",
+      label: "응답 완료",
+      tone: "done",
+      glyph: "done",
+      isFinal: true,
+      isInProgress: false,
+      promotesCodingCompletion: false,
+    };
+  }
+  return {
+    phase,
+    label: "응답 기록",
+    tone: "idle",
+    glyph: "done",
+    isFinal: isFinalBotMessagePhase(phase),
+    isInProgress: false,
+    promotesCodingCompletion: false,
+  };
+}
+
+export interface BotChatSpeaker {
+  readonly kind: "user" | "assistant" | "system" | "tool";
+  readonly label: string;
+  readonly ownerId: string;
+  readonly isBot: boolean;
+  readonly avatarSeed: string | null;
+}
+
+export function resolveBotChatSpeaker(
+  msg: Pick<BotChatMessageRow, "role" | "botId">,
+  activeBot: { readonly botId: string; readonly name: string },
+  bots: ReadonlyArray<{ readonly botId: string; readonly name: string }> = [],
+): BotChatSpeaker {
+  if (msg.role === "user") {
+    return { kind: "user", label: "나", ownerId: "user", isBot: false, avatarSeed: null };
+  }
+  if (msg.role === "system") {
+    return { kind: "system", label: "시스템", ownerId: "system", isBot: false, avatarSeed: null };
+  }
+  if (msg.role === "tool") {
+    return { kind: "tool", label: "도구", ownerId: "tool", isBot: false, avatarSeed: null };
+  }
+  const ownerId = msg.botId || activeBot.botId;
+  const matched =
+    ownerId === activeBot.botId ? activeBot : bots.find((candidate) => candidate.botId === ownerId);
+  const label = matched?.name ?? ownerId;
+  return {
+    kind: "assistant",
+    label,
+    ownerId,
+    isBot: true,
+    avatarSeed: `${ownerId}:${label}`,
+  };
+}
+
+export function formatBotChatTimestamp(epochMs: number): string {
+  if (!Number.isFinite(epochMs) || epochMs <= 0) return "";
+  const date = new Date(epochMs);
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  const ss = String(date.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
 }
