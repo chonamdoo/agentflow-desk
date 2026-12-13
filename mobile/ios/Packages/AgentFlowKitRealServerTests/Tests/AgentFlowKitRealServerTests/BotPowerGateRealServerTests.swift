@@ -430,7 +430,7 @@ final class BotPowerGateRealServerTests: XCTestCase {
 
         func submit(_ intent: RoomDetailIntent, expecting conflict: String?) async throws {
             let send = reducer.reduce(state: state, intent: intent)
-            guard case let .postMessage(roomId, content, seq, bot, attachments, mode, resume, drill, reply) = send.effects.first else {
+            guard case let .postMessage(roomId, content, seq, bot, attachments, mode, resume, drill, reply, _) = send.effects.first else {
                 return XCTFail("Missing room submission")
             }
             do {

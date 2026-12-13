@@ -245,6 +245,9 @@ final class MviReducersTests: XCTestCase {
         XCTAssertNotNil(unauthorized.state.errorMessage)
 
         let repaired = reducer.reduce(state: unauthorized.state, intent: .pairingSucceeded(profile, attemptId: unauthorized.state.pairingAttemptId))
+        XCTAssertEqual(repaired.state.pairedGeneration, unauthorized.state.pairedGeneration + 1)
+        let stale = reducer.reduce(state: repaired.state, intent: .pairingSucceeded(profile, attemptId: unauthorized.state.pairingAttemptId))
+        XCTAssertEqual(stale.state.pairedGeneration, repaired.state.pairedGeneration)
         XCTAssertFalse(repaired.state.requiresRepair)
         XCTAssertTrue(repaired.state.shouldPollInForeground)
     }
