@@ -62,6 +62,7 @@ export function SkillSyncPanel({ onSynced }: { readonly onSynced?: () => void })
     setRunning(false);
     if (!res.ok) {
       setRunFeedback({ tone: "error", text: `${res.error} (${res.code})` });
+      await Promise.all([statusQuery.refetch(), proposalsQuery.refetch()]);
       return;
     }
     const fault = res.report.fault?.trim() || null;
@@ -95,10 +96,10 @@ export function SkillSyncPanel({ onSynced }: { readonly onSynced?: () => void })
   return (
     <section
       data-testid="skills-sync-panel"
-      className="card flex shrink-0 flex-col gap-2 px-4 py-3 text-2xs"
+      className="card flex shrink-0 flex-col gap-(--s2u) px-(--s4u) py-(--s3u) text-2xs"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-(--s2u)">
+        <div className="flex flex-wrap items-center gap-(--s2u)">
           <span className="font-semibold text-fg">스킬 동기화</span>
           {loading ? (
             <Chip>확인 중</Chip>
@@ -124,7 +125,7 @@ export function SkillSyncPanel({ onSynced }: { readonly onSynced?: () => void })
             </Chip>
           )}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-(--s2u)">
           <Button
             type="button"
             size="sm"
@@ -177,16 +178,16 @@ export function SkillSyncPanel({ onSynced }: { readonly onSynced?: () => void })
       {proposals.length > 0 ? (
         <div
           data-testid="skills-sync-proposals"
-          className="flex flex-col gap-1 border-t border-line pt-2"
+          className="flex flex-col gap-(--s1u) border-t border-line pt-(--s2u)"
         >
           <span className="font-semibold text-fg">
             버전 교체 제안 ({proposals.length}) · 자동 적용 안 함 (교체 시 이전 실행 승인 무효)
           </span>
-          <ul className="flex flex-col gap-1">
+          <ul className="flex flex-col gap-(--s1u)">
             {proposals.map((proposal) => (
               <li
                 key={`${proposal.botId}:${proposal.skill}:${proposal.availableVersion}`}
-                className="flex flex-wrap items-center justify-between gap-2 font-mono text-3xs text-fg3"
+                className="flex flex-wrap items-center justify-between gap-(--s2u) font-mono text-3xs text-fg3"
               >
                 <span>
                   {proposal.botName ?? proposal.botId} · {proposal.skill}

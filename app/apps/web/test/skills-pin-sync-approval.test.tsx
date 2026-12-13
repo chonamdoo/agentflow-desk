@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SkillsView } from "@/components/agents/memory-editor";
 import {
   type BotPinnedSkill,
+  fetchSkillsSyncProposals,
   fetchSkillsSyncStatus,
   runSkillsSyncNow,
 } from "@/components/agents/skill-sync-api";
@@ -334,6 +335,129 @@ describe("SkillSyncPanel and status normalization", () => {
     expect(feedback.textContent).not.toContain("동기화 완료");
     expect(onSynced).toHaveBeenCalledTimes(0);
   });
+
+  it("rejects HTTP 200 ran:false or missing report and rejects invalid proposals JSON", async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response("not-json", { status: 200, headers: { "content-type": "application/json" } }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ channel: "stable" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ran: false,
+            status: {
+              enabled: true,
+              state: "ok",
+              applied: [],
+              removed: [],
+              rejected: [],
+              trustedKeys: [],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ran: true,
+            status: {
+              enabled: true,
+              state: "ok",
+              applied: [],
+              removed: [],
+              rejected: [],
+              trustedKeys: [],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+
+    const badJsonProposals = await fetchSkillsSyncProposals();
+    expect(badJsonProposals.ok).toBe(false);
+    if (!badJsonProposals.ok) {
+      expect(badJsonProposals.code).toBe("invalid_proposals_payload");
+    }
+
+    const missingArrayProposals = await fetchSkillsSyncProposals();
+    expect(missingArrayProposals.ok).toBe(false);
+    if (!missingArrayProposals.ok) {
+      expect(missingArrayProposals.code).toBe("invalid_proposals_payload");
+    }
+
+    const notRan = await runSkillsSyncNow();
+    expect(notRan.ok).toBe(false);
+    if (!notRan.ok) {
+      expect(notRan.code).toBe("sync_not_ran");
+    }
+
+    const missingReport = await runSkillsSyncNow();
+    expect(missingReport.ok).toBe(false);
+    if (!missingReport.ok) {
+      expect(missingReport.code).toBe("invalid_report_payload");
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it("displays failure and skips onSynced when SkillSyncPanel receives HTTP 200 ran:false", async () => {
+    const onSynced = vi.fn();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/skills/sync/status")) {
+        return new Response(
+          JSON.stringify({
+            enabled: true,
+            state: "ok",
+            applied: [],
+            removed: [],
+            rejected: [],
+            trustedKeys: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/skills/sync/proposals")) {
+        return new Response(
+          JSON.stringify({ channel: "stable", lastAcceptedRevision: 1, proposals: [] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/skills/sync/run") && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            ran: false,
+            status: {
+              enabled: true,
+              state: "ok",
+              applied: [],
+              removed: [],
+              rejected: [],
+              trustedKeys: [],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    renderWithClient(<SkillSyncPanel onSynced={onSynced} />, createMockClient());
+    await screen.findByTestId("skills-sync-state");
+
+    fireEvent.click(screen.getByTestId("skills-sync-run-btn"));
+    const feedback = await screen.findByTestId("skills-sync-feedback");
+    expect(feedback.textContent).toContain("sync_not_ran");
+    expect(feedback.textContent).not.toContain("동기화 완료");
+    expect(onSynced).toHaveBeenCalledTimes(0);
+  });
 });
 
 describe("BotPinnedSkillsSection and BotWorkspace bot-switch & single-source invariants", () => {
@@ -598,5 +722,226 @@ describe("BotPinnedSkillsSection and BotWorkspace bot-switch & single-source inv
     const cmdPanel = await screen.findByTestId("bot-skills-panel");
     expect(cmdPanel.textContent).not.toContain("stale-remote-skill");
     expect(within(cmdPanel).queryAllByTestId("bot-skills-panel-pinned-badge")).toHaveLength(0);
+  });
+
+  it("drops in-flight Bot A ZIP import completion after unmount so Bot B fetch is never aborted or stuck loading", async () => {
+    const deferredImportA: { resolve: ((res: Response) => void) | null } = { resolve: null };
+    const deferredSkillsB: { resolve: ((res: Response) => void) | null } = { resolve: null };
+    let botBSkillsAborted = false;
+    let botBSkillsFetchCount = 0;
+    const onRefreshWorkspace = vi.fn();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.includes("/api/bots/bot-a/skills/import") && method === "POST") {
+        return new Promise<Response>((resolve) => {
+          deferredImportA.resolve = resolve;
+        });
+      }
+      if (url.includes("/api/bots/bot-a/skills") && method === "GET") {
+        return Promise.resolve(
+          new Response(JSON.stringify({ botId: "bot-a", skills: [] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/api/bots/bot-b/skills") && method === "GET") {
+        botBSkillsFetchCount += 1;
+        init?.signal?.addEventListener("abort", () => {
+          botBSkillsAborted = true;
+        });
+        return new Promise<Response>((resolve) => {
+          deferredSkillsB.resolve = resolve;
+        });
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ connectors: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    });
+
+    const bots = [
+      makeBotRoster({ botId: "bot-a", name: "Bot Alpha" }),
+      makeBotRoster({ botId: "bot-b", name: "Bot Beta", isPrimary: false }),
+    ];
+    const client = createMockClient();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>{children}</TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>
+    );
+
+    const { rerender } = render(
+      <BotWorkspace
+        bots={bots}
+        selectedBotId="bot-a"
+        rooms={[]}
+        needsYouCards={[]}
+        studios={[]}
+        afProjects={[]}
+        focusBotTrigger={1}
+        onDispatchTicket={() => {}}
+        onRefreshWorkspace={onRefreshWorkspace}
+      />,
+      { wrapper },
+    );
+
+    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
+    fireEvent.click(
+      within(screen.getByTestId("inspector-disclosure-skills")).getByText("고정 스킬"),
+    );
+
+    const zipInputA = screen.getByTestId("bot-skill-zip-input") as HTMLInputElement;
+    const dummyZip = new File([new Uint8Array([0x50, 0x4b, 0x05, 0x06])], "bot-a.zip", {
+      type: "application/zip",
+    });
+    Object.defineProperty(dummyZip, "arrayBuffer", {
+      value: () => Promise.resolve(new Uint8Array([0x50, 0x4b, 0x05, 0x06]).buffer),
+    });
+    fireEvent.change(zipInputA, { target: { files: [dummyZip] } });
+    fireEvent.submit(screen.getByTestId("bot-skill-import-form"));
+
+    await waitFor(() => {
+      expect(deferredImportA.resolve).not.toBeNull();
+    });
+
+    rerender(
+      <BotWorkspace
+        bots={bots}
+        selectedBotId="bot-b"
+        rooms={[]}
+        needsYouCards={[]}
+        studios={[]}
+        afProjects={[]}
+        focusBotTrigger={2}
+        onDispatchTicket={() => {}}
+        onRefreshWorkspace={onRefreshWorkspace}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(deferredSkillsB.resolve).not.toBeNull();
+    });
+
+    deferredImportA.resolve?.(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          skill: makePinnedSkill({ botId: "bot-a", skillId: "late-a", name: "late-a" }),
+        }),
+        { status: 201, headers: { "content-type": "application/json" } },
+      ),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    expect(botBSkillsAborted).toBe(false);
+    expect(botBSkillsFetchCount).toBe(1);
+    expect(onRefreshWorkspace).toHaveBeenCalledTimes(0);
+
+    deferredSkillsB.resolve?.(
+      new Response(
+        JSON.stringify({
+          botId: "bot-b",
+          skills: [
+            makePinnedSkill({ botId: "bot-b", skillId: "bot-b-skill", name: "bot-b-skill" }),
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+
+    await screen.findByTestId("bot-pinned-skill-bot-b-skill");
+    expect((screen.getByTestId("bot-skills-refresh-btn") as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+  });
+
+  it("does not synthesize owner pinned skills on server error and removes partially unpinned skills from slash autocomplete", async () => {
+    let failNextSkillsFetch = true;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/bots/bot-partial/skills")) {
+        if (failNextSkillsFetch) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ code: "db_error", message: "skills lookup failed" }), {
+              status: 500,
+              headers: { "content-type": "application/json" },
+            }),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              botId: "bot-partial",
+              skills: [
+                makePinnedSkill({
+                  botId: "bot-partial",
+                  skillId: "skill-two",
+                  name: "skill-two",
+                  description: "Still pinned on server",
+                }),
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ connectors: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    });
+
+    renderWithClient(
+      <BotWorkspace
+        bots={[
+          makeBotRoster({
+            botId: "bot-partial",
+            name: "Bot Partial",
+            skills: [
+              { skillId: "skill-one", name: "skill-one", description: "Unpinned remotely" },
+              { skillId: "skill-two", name: "skill-two", description: "Still pinned" },
+            ],
+          }),
+        ]}
+        rooms={[]}
+        needsYouCards={[]}
+        studios={[]}
+        afProjects={[]}
+        focusBotTrigger={1}
+        onDispatchTicket={() => {}}
+      />,
+      createMockClient(),
+    );
+
+    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
+    fireEvent.click(
+      within(screen.getByTestId("inspector-disclosure-skills")).getByText("고정 스킬"),
+    );
+
+    expect((await screen.findByTestId("bot-skills-load-error")).textContent).toContain(
+      "skills lookup failed",
+    );
+    expect(screen.queryByTestId("bot-pinned-skill-skill-one")).toBeNull();
+    expect(screen.queryByTestId("bot-pinned-skill-skill-two")).toBeNull();
+
+    failNextSkillsFetch = false;
+    fireEvent.click(screen.getByTestId("bot-skills-refresh-btn"));
+    await screen.findByTestId("bot-pinned-skill-skill-two");
+    expect(screen.queryByTestId("bot-pinned-skill-skill-one")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("bot-run-slash-trigger-btn"));
+    const listbox = await screen.findByRole("listbox", { name: "명령어 및 스킬" });
+    expect(within(listbox).getByText("/skill:skill-two")).toBeTruthy();
+    expect(within(listbox).queryByText("/skill:skill-one")).toBeNull();
   });
 });

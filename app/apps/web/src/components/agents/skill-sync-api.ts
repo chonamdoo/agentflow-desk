@@ -96,6 +96,10 @@ export type SkillApiFailure = {
 
 const OFFLINE_ERROR = "서버에 연결할 수 없습니다.";
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 async function readErrorPayload(
   res: Response,
   fallback: string,
@@ -235,14 +239,22 @@ export async function fetchSkillsSyncProposals(
       const parsed = await readErrorPayload(res, "스킬 교체 제안을 불러오지 못했습니다.");
       return { ok: false, status: res.status, ...parsed };
     }
-    const raw = (await res.json().catch(() => null)) as Partial<SkillsSyncProposalsPayload> | null;
+    const raw = await res.json().catch(() => null);
+    if (!isRecord(raw) || !Array.isArray(raw.proposals)) {
+      return {
+        ok: false,
+        status: res.status,
+        code: "invalid_proposals_payload",
+        error: "스킬 교체 제안 응답 형식이 올바르지 않습니다.",
+      };
+    }
     return {
       ok: true,
       data: {
-        channel: typeof raw?.channel === "string" ? raw.channel : null,
+        channel: typeof raw.channel === "string" ? raw.channel : null,
         lastAcceptedRevision:
-          typeof raw?.lastAcceptedRevision === "number" ? raw.lastAcceptedRevision : null,
-        proposals: Array.isArray(raw?.proposals) ? raw.proposals : [],
+          typeof raw.lastAcceptedRevision === "number" ? raw.lastAcceptedRevision : null,
+        proposals: raw.proposals as SkillsSyncProposal[],
       },
     };
   } catch {
@@ -253,6 +265,7 @@ export async function fetchSkillsSyncProposals(
 export async function runSkillsSyncNow(): Promise<
   | {
       readonly ok: true;
+      readonly ran: true;
       readonly report: SkillsSyncRunReport;
       readonly status: SkillsSyncStatus;
     }
@@ -269,11 +282,16 @@ export async function runSkillsSyncNow(): Promise<
       const parsed = await readErrorPayload(res, "스킬 동기화를 실행하지 못했습니다.");
       return { ok: false, status: res.status, ...parsed };
     }
-    const raw = (await res.json().catch(() => null)) as {
-      report?: Partial<SkillsSyncRunReport>;
-      status?: unknown;
-    } | null;
-    const status = normalizeSkillsSyncStatus(raw?.status);
+    const raw = await res.json().catch(() => null);
+    if (!isRecord(raw)) {
+      return {
+        ok: false,
+        status: res.status,
+        code: "invalid_sync_payload",
+        error: "스킬 동기화 실행 응답 형식이 올바르지 않습니다.",
+      };
+    }
+    const status = normalizeSkillsSyncStatus(raw.status);
     if (!status) {
       return {
         ok: false,
@@ -282,14 +300,36 @@ export async function runSkillsSyncNow(): Promise<
         error: "스킬 동기화 실행 응답에 유효한 상태가 없습니다.",
       };
     }
+    if (raw.ran !== true) {
+      return {
+        ok: false,
+        status: res.status,
+        code: "sync_not_ran",
+        error: "스킬 동기화가 실행되지 않았습니다.",
+      };
+    }
+    if (
+      !isRecord(raw.report) ||
+      !Array.isArray(raw.report.applied) ||
+      !Array.isArray(raw.report.removed) ||
+      !Array.isArray(raw.report.rejected)
+    ) {
+      return {
+        ok: false,
+        status: res.status,
+        code: "invalid_report_payload",
+        error: "스킬 동기화 실행 보고서가 누락되었거나 올바르지 않습니다.",
+      };
+    }
     return {
       ok: true,
+      ran: true,
       report: {
-        revision: typeof raw?.report?.revision === "number" ? raw.report.revision : null,
-        applied: asStringArray(raw?.report?.applied),
-        removed: asStringArray(raw?.report?.removed),
-        rejected: asStringArray(raw?.report?.rejected),
-        fault: typeof raw?.report?.fault === "string" ? raw.report.fault : null,
+        revision: typeof raw.report.revision === "number" ? raw.report.revision : null,
+        applied: asStringArray(raw.report.applied),
+        removed: asStringArray(raw.report.removed),
+        rejected: asStringArray(raw.report.rejected),
+        fault: typeof raw.report.fault === "string" ? raw.report.fault : null,
       },
       status,
     };
